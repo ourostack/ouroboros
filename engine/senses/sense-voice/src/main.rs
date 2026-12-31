@@ -25,7 +25,7 @@ const USAGE: &str = "usage: sense-voice (--sense-socket <path> | --stdio) --toke
 (--keychain <service> | --twilio-auth-token-file <path> [--openai-api-key-file <path>]) \\
 --audio-root-dir <path> [--twilio-account-sid <AC...>] \\
 [--voice <name>] [--realtime-model <model>] [--transcription-model <model>] \\
-[--speech-model <model>] [--azure-endpoint <url>]
+[--speech-model <model>] [--azure-endpoint <url>] [--talks]
 
   --keychain  read the Twilio auth token and the OpenAI API key from this service in the login
               keychain, where `ouro-v2 senses --connect voice` saves them
@@ -33,7 +33,12 @@ const USAGE: &str = "usage: sense-voice (--sense-socket <path> | --stdio) --toke
               Without it the Realtime model does, and it can answer a question it was given to ask
   --azure-endpoint  use this Azure OpenAI resource, such as https://<name>.openai.azure.com,
               instead of OpenAI: the API key is that resource's, and --realtime-model,
-              --transcription-model and --speech-model name its deployments";
+              --transcription-model and --speech-model name its deployments. With
+              https://<name>.services.ai.azure.com, Azure runs --realtime-model and
+              --transcription-model itself, such as gpt-realtime-2.1 and mai-transcribe-2
+  --talks     on a call the agent makes, let the Realtime model hold the conversation from what the
+              agent told it, and ask the agent for the rest. Give it a model good enough for that,
+              such as gpt-realtime-2.1; without this, the agent writes every reply";
 
 /// Where the keychain holds each secret. `ouro-v2 senses --connect voice` saves them under the
 /// same names.
@@ -73,6 +78,7 @@ struct Args {
     transcription_model: Option<String>,
     speech_model: Option<String>,
     azure_endpoint: Option<String>,
+    talks: bool,
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -100,6 +106,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--transcription-model" => a.transcription_model = Some(val("--transcription-model")?),
             "--speech-model" => a.speech_model = Some(val("--speech-model")?),
             "--azure-endpoint" => a.azure_endpoint = Some(val("--azure-endpoint")?),
+            "--talks" => a.talks = true,
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -186,6 +193,7 @@ fn media_plane(
         cfg.transcription_model = m.clone();
     }
     cfg.speech_model = a.speech_model.clone();
+    cfg.talks = a.talks;
     if let Some(endpoint) = &a.azure_endpoint {
         cfg.on_azure(endpoint);
     }

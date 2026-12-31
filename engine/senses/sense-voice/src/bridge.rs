@@ -14,8 +14,9 @@ use crate::dial::{PlacedCall, RING_SECONDS};
 use crate::echo::EchoGuard;
 use crate::handler::{CallControlSink, CallLeg, ModelEvents, lock};
 use crate::media_stream::{POLL, would_block};
-use crate::realtime::{Readback, append_audio_frame, session_update, speak_frame};
+use crate::realtime::{Readback, add_to_session, append_audio_frame, session_update, speak_frame};
 use crate::speech::{ToPhone, has_voice, sentences};
+use crate::talk::{own_id, trial_session};
 use crate::twilio::{CUT_SHORT, escape_xml};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -80,6 +81,11 @@ pub struct BridgeConfig {
     pub openai_api_base: String,
     /// Azure OpenAI: the models are the names of its deployments, and the key goes in `api-key`.
     pub azure: bool,
+    /// Azure's Voice Live: it runs the Realtime models itself, at an address of its own, so they
+    /// and the transcription model aren't deployments.
+    pub voice_live: bool,
+    /// The Realtime model may hold a conversation by itself, from what the agent gave it.
+    pub talks: bool,
     pub reconnect: ReconnectConfig,
 }
 
@@ -96,6 +102,8 @@ impl BridgeConfig {
             twilio_api_base: TWILIO_API_BASE.into(),
             openai_api_base: OPENAI_API_BASE.into(),
             azure: false,
+            voice_live: false,
+            talks: false,
             reconnect: ReconnectConfig::default(),
         }
     }
@@ -103,7 +111,17 @@ impl BridgeConfig {
     /// Talks to the Azure OpenAI resource at `endpoint` instead of OpenAI.
     pub fn on_azure(&mut self, endpoint: &str) {
         self.azure = true;
+        let host = url::Url::parse(endpoint.trim()).ok();
+        self.voice_live = (host.as_ref().and_then(|url| url.host_str()))
+            .is_some_and(|host| host.ends_with(".services.ai.azure.com"));
         self.openai_api_base = format!("{}/openai", endpoint.trim().trim_end_matches('/'));
+    }
+
+    /// Whether the Realtime model thinks before it speaks, as the `gpt-realtime-2` family does. The
+    /// dated names of the first one, such as `gpt-realtime-2025-08-28`, only look like it.
+    fn thinks(&self) -> bool {
+        let family = self.realtime_model.split_once("realtime-2");
+        family.is_some_and(|(_, rest)| !rest.starts_with(|c: char| c.is_ascii_digit()))
     }
 
     fn api(&self, path: &str) -> String {
@@ -138,11 +156,15 @@ impl BridgeConfig {
 
     /// The Realtime websocket URL for this model.
     pub fn realtime_url(&self) -> String {
-        let url = self.api("realtime");
+        let base = self.openai_api_base.trim_end_matches("/openai");
+        let (url, version) = match self.voice_live {
+            true => (format!("{base}/voice-live/realtime"), "api-version=v1&"),
+            false => (self.api("realtime"), ""),
+        };
         let ws = url
             .replacen("https://", "wss://", 1)
             .replacen("http://", "ws://", 1);
-        format!("{ws}?model={}", self.realtime_model)
+        format!("{ws}?{version}model={}", self.realtime_model)
     }
 }
 
@@ -171,7 +193,8 @@ impl std::fmt::Display for CredentialProblem {
 /// Checks the Twilio account and auth token, and that the key can use the models, before the
 /// sense says it can take calls. Azure's list of models doesn't say what is deployed, so there it
 /// opens a call's session, and asks for a transcript without giving any audio and for speech
-/// without giving any words.
+/// without giving any words. A model that may talk by itself has to take the session for that too,
+/// wherever it runs: its tools and settings are ones another model turns down.
 pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
     let twilio = ureq::get(&twilio_url(cfg, ".json"))
         .set("Authorization", &twilio_basic_auth(cfg))
@@ -189,20 +212,17 @@ pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
                 cfg.turned_down(model, status)
             })?;
         }
+        if cfg.talks {
+            taken(&mut open_session(cfg, Some(trial_session()))?, cfg)?;
+        }
         return Ok(());
     }
-    open_session(cfg)?;
-    let transcript = ureq::post(&cfg.api("audio/transcriptions"))
-        .set(header, &key)
-        .set("Content-Type", "application/json")
-        .timeout(REST_TIMEOUT)
-        .send_string(&json!({"model": cfg.transcription_model}).to_string());
-    match transcript {
-        // Only the audio is missing.
-        Err(ureq::Error::Status(400, _)) => {}
-        other => check(other, "Azure OpenAI", |status| {
-            cfg.turned_down(&cfg.transcription_model, status)
-        })?,
+    let mut session = open_session(cfg, cfg.talks.then(trial_session))?;
+    if cfg.voice_live || cfg.talks {
+        taken(&mut session, cfg)?;
+    }
+    if !cfg.voice_live {
+        check_ears(cfg)?;
     }
     let Some(model) = &cfg.speech_model else {
         return Ok(());
@@ -229,6 +249,53 @@ pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
             cfg.turned_down(model, status)
         }),
     }
+}
+
+/// Whether the transcription model is a deployment there.
+fn check_ears(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
+    let (header, key) = cfg.auth();
+    let transcript = ureq::post(&cfg.api("audio/transcriptions"))
+        .set(header, &key)
+        .set("Content-Type", "application/json")
+        .timeout(REST_TIMEOUT)
+        .send_string(&json!({"model": cfg.transcription_model}).to_string());
+    match transcript {
+        // Only the audio is missing.
+        Err(ureq::Error::Status(400, _)) => Ok(()),
+        other => check(other, "Azure OpenAI", |status| {
+            cfg.turned_down(&cfg.transcription_model, status)
+        }),
+    }
+}
+
+/// Waits for the model to take the session, which is where one it can't have shows: a setting it
+/// lacks, or on Voice Live, which runs the transcription model inside it, a wrong name.
+fn taken(ws: &mut ModelSocket, cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
+    let service = match (cfg.voice_live, cfg.azure) {
+        (true, _) => "Voice Live",
+        (_, true) => "Azure OpenAI",
+        _ => "OpenAI",
+    };
+    let deadline = Instant::now() + REST_TIMEOUT;
+    while Instant::now() < deadline {
+        let event = match ws.read() {
+            Ok(Message::Text(text)) => serde_json::from_str::<Value>(&text).unwrap_or_default(),
+            Ok(_) => continue,
+            Err(e) if would_block(&e) => continue,
+            Err(e) => return Err(format!("{service} broke off: {e}").into()),
+        };
+        if event["type"] == "session.updated" {
+            return Ok(());
+        }
+        if event["type"] == "error" {
+            let why = event["error"]["message"].as_str().unwrap_or("no reason");
+            return Err(CredentialProblem::Rejected(format!(
+                "{service} turned down a session with `{}`, `{}` and the voice `{}`: {why}",
+                cfg.realtime_model, cfg.transcription_model, cfg.voice
+            )));
+        }
+    }
+    Err(format!("{service} didn't answer in time").into())
 }
 
 /// Keeps its connection between replies, so the next one starts sooner. It follows no redirect: one
@@ -284,6 +351,9 @@ struct Replies {
     requested: HashMap<String, String>,
     /// Replies stopped before they finished; their audio no longer goes to the caller.
     cancelled: HashSet<String>,
+    /// The responses the model is making by itself, by its own ids, and whether any of each has
+    /// been played.
+    own: HashMap<String, bool>,
 }
 
 impl Replies {
@@ -313,6 +383,8 @@ struct Leg {
     aloud: Mutex<HashMap<String, Arc<Reading>>>,
     echo: Mutex<EchoGuard>,
     closed: AtomicBool,
+    /// The model holds this call by itself.
+    talks: bool,
 }
 
 impl Leg {
@@ -357,6 +429,9 @@ impl Leg {
     /// Ends every reply in flight where its audio does: the model will send no more of them.
     fn cut_replies_short(&self) {
         let lost = std::mem::take(&mut *lock(&self.replies));
+        for (id, _) in lost.own.iter().filter(|(_, played)| **played) {
+            self.mark(&format!("{CUT_SHORT}{}", own_id(id)));
+        }
         for ours in lost.ids() {
             if !lost.cancelled.contains(ours) {
                 self.mark(&format!("{CUT_SHORT}{ours}"));
@@ -440,7 +515,9 @@ impl CallControlSink for TwilioRealtimeBridge {
     }
 
     fn attach(&self, call: CallLeg) -> Result<(), RpcError> {
-        let ws = open_session(&self.inner.cfg).map_err(|e| {
+        let talk = call.events.talk_session(&call.call_id);
+        let talks = talk.is_some();
+        let ws = open_session(&self.inner.cfg, talk).map_err(|e| {
             RpcError::new(
                 code::RETRYABLE,
                 format!("could not open the Realtime session: {e}"),
@@ -456,11 +533,34 @@ impl CallControlSink for TwilioRealtimeBridge {
             aloud: Mutex::new(HashMap::new()),
             echo: Mutex::new(EchoGuard::default()),
             closed: AtomicBool::new(false),
+            talks,
         });
         lock(&self.inner.legs).insert(call.call_id, Arc::clone(&leg));
         let inner = Arc::clone(&self.inner);
         std::thread::spawn(move || run_leg(&inner, &leg, &from_sense, ws, &*call.events));
         Ok(())
+    }
+
+    fn talks(&self) -> bool {
+        self.inner.cfg.talks
+    }
+
+    fn tell_model(&self, call_id: &str, frame: Value) -> Result<(), RpcError> {
+        self.leg(call_id)?.send_model(frame)
+    }
+
+    fn talked_over(&self, call_id: &str, clear_frame: Option<&Value>) -> usize {
+        let Ok(leg) = self.leg(call_id) else { return 0 };
+        // Held as it plays: none of it goes out after the `clear`.
+        let mut replies = lock(&leg.replies);
+        replies.own.clear();
+        let mut echo = lock(&leg.echo);
+        let unplayed = echo.unplayed();
+        if let Some(clear) = clear_frame {
+            echo.cleared();
+            let _ = leg.send_caller(clear.clone());
+        }
+        unplayed
     }
 
     fn detach(&self, call_id: &str) {
@@ -987,7 +1087,8 @@ impl Write for ModelStream {
 type ModelSocket = WebSocket<ModelStream>;
 
 /// Connects to the Realtime model and configures the call's session.
-fn open_session(cfg: &BridgeConfig) -> Result<ModelSocket, CredentialProblem> {
+/// `talk` is what a call the model holds by itself needs beyond any other's.
+fn open_session(cfg: &BridgeConfig, talk: Option<Value>) -> Result<ModelSocket, CredentialProblem> {
     let url_text = cfg.realtime_url();
     let url = url::Url::parse(&url_text).map_err(|e| {
         CredentialProblem::Rejected(format!("{url_text} is not an address for the model: {e}"))
@@ -1031,10 +1132,16 @@ fn open_session(cfg: &BridgeConfig) -> Result<ModelSocket, CredentialProblem> {
             }
             e => format!("the Realtime handshake with {host} failed: {e}").into(),
         })?;
-    ws.send(Message::text(
-        session_update(&cfg.voice, &cfg.transcription_model).to_string(),
-    ))
-    .map_err(|e| format!("could not configure the Realtime session: {e}"))?;
+    let mut session = session_update(&cfg.voice, &cfg.transcription_model);
+    if let Some(talk) = talk {
+        add_to_session(&mut session["session"], talk);
+        // People on a phone won't wait for it to think.
+        if cfg.thinks() {
+            session["session"]["reasoning"] = json!({"effort": "minimal"});
+        }
+    }
+    ws.send(Message::text(session.to_string()))
+        .map_err(|e| format!("could not configure the Realtime session: {e}"))?;
     let _ = ws.get_ref().tcp().set_read_timeout(Some(POLL));
     Ok(ws)
 }
@@ -1090,9 +1197,10 @@ fn run_leg(
                 events.on_link_dropped(&leg.call_id);
                 emit(inner, leg, "model_link_dropped", Level::Warn, None);
                 leg.cut_replies_short();
-                let Some(fresh) = reconnect(inner, leg) else {
+                let Some(fresh) = reconnect(inner, leg, events) else {
                     leg.cut_replies_short();
                     if !leg.closed.load(Ordering::SeqCst) {
+                        events.on_link_lost(&leg.call_id);
                         emit(inner, leg, "model_link_lost", Level::Error, None);
                         let _ = update_call(
                             &inner.cfg,
@@ -1105,13 +1213,22 @@ fn run_leg(
                 };
                 ws = fresh;
                 emit(inner, leg, "model_link_restored", Level::Info, None);
+                if leg.talks {
+                    // What was meant for the last session means nothing to this one, which is
+                    // told all of it anew. The caller's words still count.
+                    while let Ok(frame) = from_sense.try_recv() {
+                        if frame["type"] == "input_audio_buffer.append" {
+                            let _ = ws.write(Message::text(frame.to_string()));
+                        }
+                    }
+                }
                 events.on_link_restored(&leg.call_id);
             }
         }
     }
 }
 
-fn reconnect(inner: &Inner, leg: &Leg) -> Option<ModelSocket> {
+fn reconnect(inner: &Inner, leg: &Leg, events: &dyn ModelEvents) -> Option<ModelSocket> {
     for attempt in 1..=inner.cfg.reconnect.max_attempts {
         let wait = Duration::from_millis(inner.cfg.reconnect.backoff_ms(attempt));
         let deadline = std::time::Instant::now() + wait;
@@ -1121,7 +1238,7 @@ fn reconnect(inner: &Inner, leg: &Leg) -> Option<ModelSocket> {
             }
             std::thread::sleep(POLL);
         }
-        if let Ok(ws) = open_session(&inner.cfg) {
+        if let Ok(ws) = open_session(&inner.cfg, events.talk_session(&leg.call_id)) {
             return Some(ws);
         }
     }
@@ -1141,7 +1258,8 @@ fn pump(
                 Ok(frame) => {
                     // The last socket's drop already ended this reply: it is not said now.
                     if frame["type"] == "response.create"
-                        && let Some(ours) = frame["event_id"].as_str()
+                        && let Some(ours) =
+                            frame["response"]["metadata"]["ouro_response_id"].as_str()
                         && !lock(&leg.replies).requested.contains_key(ours)
                     {
                         continue;
@@ -1178,6 +1296,13 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
     match ty {
         "response.created" => {
             let response = event.get("response");
+            if leg.talks && event["response"]["metadata"]["ouro_response_id"].is_null() {
+                if let Some(id) = event["response"]["id"].as_str() {
+                    lock(&leg.replies).own.insert(id.into(), false);
+                }
+                events.on_model_event(&leg.call_id, event);
+                return;
+            }
             let (Some(model_id), Some(ours)) = (
                 response.and_then(|r| r.get("id")).and_then(Value::as_str),
                 response
@@ -1214,6 +1339,19 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
             ) else {
                 return;
             };
+            if leg.talks && lock(&leg.replies).own.contains_key(model_id) {
+                // First: once it plays, its mark can come back.
+                let mut heard = event.clone();
+                heard["type"] = json!("response.output_audio.delta");
+                heard["bytes"] = json!(delta.len());
+                events.on_model_event(&leg.call_id, &heard);
+                let mut replies = lock(&leg.replies);
+                if let Some(played) = replies.own.get_mut(model_id) {
+                    *played = true;
+                    let _ = leg.play(&delta);
+                }
+                return;
+            }
             // Held while it plays, so a cancel's `clear` always follows the audio it flushes.
             let replies = lock(&leg.replies);
             if replies
@@ -1224,12 +1362,21 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
                 let _ = leg.play(&delta);
             }
         }
-        "response.output_audio_transcript.done" | "response.audio_transcript.done" => {
-            if let Some(id) = event["response_id"].as_str()
-                && let Some(reply) = lock(&leg.replies).by_model_id.get_mut(id)
-            {
-                reply.transcript_done(event);
+        "response.output_audio_transcript.delta"
+        | "response.output_audio_transcript.done"
+        | "response.audio_transcript.delta"
+        | "response.audio_transcript.done" => {
+            let id = event["response_id"].as_str().unwrap_or("");
+            // Words it was given to read out are known already.
+            if let Some(reply) = lock(&leg.replies).by_model_id.get_mut(id) {
+                if ty.ends_with("done") {
+                    reply.transcript_done(event);
+                }
+                return;
             }
+            let mut own = event.clone();
+            own["type"] = json!(ty.replace("response.audio_", "response.output_audio_"));
+            events.on_model_event(&leg.call_id, &own);
         }
         "response.done" => {
             let response = &event["response"];
@@ -1244,6 +1391,14 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
                     .filter(|reply| !replies.cancelled.remove(&reply.id))
             };
             let status = response["status"].as_str().unwrap_or("");
+            let own = lock(&leg.replies).own.remove(model_id);
+            if own == Some(true) {
+                let cut = if status == "completed" { "" } else { CUT_SHORT };
+                leg.mark(&format!("{cut}{}", own_id(model_id)));
+            }
+            if leg.talks {
+                events.on_model_event(&leg.call_id, event);
+            }
             if status == "failed" || status == "incomplete" {
                 emit(inner, leg, "reply_not_completed", Level::Warn, Some(status));
             }
@@ -1265,6 +1420,9 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
                 .and_then(Value::as_str)
                 .unwrap_or("unknown error");
             emit(inner, leg, "model_error", Level::Warn, Some(message));
+            if leg.talks {
+                events.on_model_event(&leg.call_id, event);
+            }
             // A reply the model refused to start would hold the floor forever; a mark frees it.
             let refused = event
                 .get("error")
@@ -1286,4 +1444,25 @@ fn emit(inner: &Inner, leg: &Leg, event: &str, level: Level, detail: Option<&str
         e = e.attr("detail", d);
     }
     inner.telemetry.emit(e);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_model_that_thinks_is_told_how_hard() {
+        let mut cfg = BridgeConfig::new("AC1", "token", "key");
+        for (model, thinks) in [
+            ("gpt-realtime-2", true),
+            ("gpt-realtime-2.1", true),
+            ("gpt-realtime-2-mini", true),
+            ("gpt-realtime-2025-08-28", false),
+            ("gpt-realtime", false),
+            ("gpt-realtime-mini-2025-10-06", false),
+        ] {
+            cfg.realtime_model = model.into();
+            assert_eq!(cfg.thinks(), thinks, "{model}");
+        }
+    }
 }
