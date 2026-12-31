@@ -136,7 +136,17 @@ fn v2_tools(change: &str) -> Vec<Value> {
                 "anyOf":keys.iter().map(|key| json!({"required":[key]})).collect::<Vec<_>>()
             })
         };
+        let split = |required: bool, ty: Value| {
+            let need = if required { json!(["id"]) } else { json!([]) };
+            json!({"allOf":[
+                {"anyOf":[{"required":need}]},
+                {"anyOf":[{"properties":{"id":{"type":ty}}}]}
+            ]})
+        };
         for (name, schema) in [
+            ("itineraries", split(true, json!("string"))),
+            ("passes", split(false, json!("string"))),
+            ("vouchers", split(true, json!(["string", "null"]))),
             ("lookup", lookup(&["id", "email"])),
             ("directory", lookup(&["id", "email", "alias"])),
             ("tickets", by_id.clone()),
@@ -1139,7 +1149,7 @@ fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
         .find(|t| t.name == "find_tools")
         .unwrap()
         .description;
-    for name in ["tickets", "bookings", "rentals", "lookup"] {
+    for name in ["tickets", "bookings", "rentals", "lookup", "itineraries"] {
         let names = ["a", "b"].map(|server| format!("mcp__{server}__{name}"));
         let [a, b] = &names;
         assert!(!listing.contains(a) && listing.contains(b));
@@ -1181,12 +1191,18 @@ fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
         )
         .is_error
     );
-    let invoices = ["mcp__a__invoices", "mcp__b__invoices"];
-    assert_eq!(find(Trust::Own, json!({"need":"invoices"})), invoices);
-    assert!(!call_as(Trust::Own, &catalog, invoices[0], json!({}), false).is_error);
-    let receipts = ["mcp__a__receipts", "mcp__b__receipts"];
-    assert_eq!(find(Trust::Own, json!({"need":"receipts"})), receipts);
-    assert!(!call_as(Trust::Own, &catalog, receipts[0], json!({"id":null}), false).is_error);
+    for (name, args) in [
+        ("invoices", json!({})),
+        ("passes", json!({})),
+        ("receipts", json!({"id":null})),
+        ("vouchers", json!({"id":null})),
+    ] {
+        let names = ["a", "b"].map(|server| format!("mcp__{server}__{name}"));
+        assert!(names.iter().all(|tool| listing.contains(tool)));
+        assert_eq!(find(Trust::Own, json!({"need":name})), names);
+        assert_eq!(find(Trust::Own, json!({"names":names})), names);
+        assert!(!call_as(Trust::Own, &catalog, &names[0], args, false).is_error);
+    }
     // A conditional restriction changes the contract; an explicit false does not.
     assert_eq!(
         find(Trust::Own, json!({"need":"read"})),

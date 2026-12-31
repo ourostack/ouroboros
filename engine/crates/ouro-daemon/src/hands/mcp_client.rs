@@ -582,7 +582,7 @@ impl ToolContract {
             })
             .collect();
         let schema = &self.input_schema;
-        if !SchemaValidator::new(schema).permits_without_family(schema, choices, 0) {
+        if !SchemaValidator::new(schema).permits_without_family(choices) {
             return FamilyRequirement::Always;
         }
         FamilyRequirement::Arguments(restricted)
@@ -1293,24 +1293,40 @@ impl<'a> SchemaValidator<'a> {
         );
     }
 
-    /// Carry the constraints shared by every alternative into each branch.
-    /// One branch must allow *all* restricted arguments to be omitted or null.
-    fn permits_without_family(
-        &mut self,
-        schema: &'a Value,
-        mut choices: Vec<RestrictedArgument<'_>>,
-        depth: usize,
-    ) -> bool {
-        let mut pending = vec![(schema, depth)];
+    /// Each pending group needs one viable branch. A branch must fit the
+    /// remaining conjuncts with the *same* omissions and nulls, not just
+    /// with the choices that were available before the group.
+    fn permits_without_family(&mut self, mut choices: Vec<RestrictedArgument<'_>>) -> bool {
+        let mut pending = vec![(std::slice::from_ref(self.root), 0)];
         let mut alternatives = Vec::new();
-        let mut literals = Vec::new();
-        while let Some((rule, depth)) = pending.pop() {
+        loop {
+            let Some((group, depth)) = pending.pop() else {
+                return true;
+            };
             if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
                 return false;
             }
             self.steps += 1;
-            if matches!(rule, Value::Bool(false)) {
+            let Some((rule, rest)) = group.split_first() else {
                 return false;
+            };
+            if !rest.is_empty() {
+                // Bound saved branch state by the same work budget as validation.
+                let saved = pending.len() + choices.len();
+                if saved > MAX_VALIDATION_STEPS - self.steps {
+                    return false;
+                }
+                self.steps += saved;
+                let mut next = pending.clone();
+                next.push((rest, depth));
+                alternatives.push((next, choices.clone()));
+            }
+            if !self.restrict_arguments(rule, &mut choices, depth) {
+                let Some(next) = alternatives.pop() else {
+                    return false;
+                };
+                (pending, choices) = next;
+                continue;
             }
             if let Some(reference) = rule.get("$ref") {
                 let Some(target) = reference
@@ -1319,61 +1335,72 @@ impl<'a> SchemaValidator<'a> {
                 else {
                     return false;
                 };
-                pending.push((target, depth + 1));
+                pending.push((std::slice::from_ref(target), depth + 1));
             }
             if let Some(all) = rule["allOf"].as_array() {
                 if all.len() + pending.len() > MAX_VALIDATION_STEPS - self.steps {
                     return false;
                 }
-                pending.extend(all.iter().map(|part| (part, depth + 1)));
+                pending.extend(
+                    all.iter()
+                        .map(|part| (std::slice::from_ref(part), depth + 1)),
+                );
             }
             for either in ["anyOf", "oneOf"] {
                 if let Some(branches) = rule[either].as_array().filter(|a| !a.is_empty()) {
-                    alternatives.push((branches, depth + 1));
-                }
-            }
-            if let Some(value) = rule.get("const") {
-                literals.push(std::slice::from_ref(value));
-            }
-            if let Some(values) = rule["enum"].as_array() {
-                literals.push(values.as_slice());
-            }
-            for arg in &mut choices {
-                if rule["required"]
-                    .as_array()
-                    .is_some_and(|keys| keys.iter().any(|key| key == arg.name))
-                {
-                    arg.omit = false;
-                }
-                if arg.null
-                    && let Some(property) = rule["properties"]
-                        .get(arg.name)
-                        .or_else(|| rule.get("additionalProperties"))
-                {
-                    let mut problems = Vec::new();
-                    self.validate(property, &Value::Null, "$", depth + 1, &mut problems);
-                    // A failed null probe does not rule out omitting this argument.
-                    arg.null = self.aborted.take().is_none() && problems.is_empty();
-                }
-                if !arg.omit && !arg.null {
-                    return false;
+                    pending.push((branches.as_slice(), depth + 1));
                 }
             }
         }
-        let fits = |object: &Value| {
-            object.is_object()
-                && choices.iter().all(|arg| {
-                    object
-                        .get(arg.name)
-                        .map_or(arg.omit, |v| arg.null && v.is_null())
-                })
-        };
-        literals.into_iter().all(|values| values.iter().any(fits))
-            && alternatives.into_iter().all(|(branches, depth)| {
-                branches
+    }
+
+    fn restrict_arguments(
+        &mut self,
+        rule: &Value,
+        choices: &mut [RestrictedArgument<'_>],
+        depth: usize,
+    ) -> bool {
+        if matches!(rule, Value::Bool(false)) {
+            return false;
+        }
+        for arg in choices.iter_mut() {
+            if rule["required"]
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|key| key == arg.name))
+            {
+                arg.omit = false;
+            }
+            if arg.null
+                && let Some(property) = rule["properties"]
+                    .get(arg.name)
+                    .or_else(|| rule.get("additionalProperties"))
+            {
+                let mut problems = Vec::new();
+                self.validate(property, &Value::Null, "$", depth + 1, &mut problems);
+                // A failed null probe does not rule out omitting this argument.
+                arg.null = self.aborted.take().is_none() && problems.is_empty();
+            }
+            if !arg.omit && !arg.null {
+                return false;
+            }
+        }
+        // A literal supplies the whole input. Check it against every conjunct.
+        let mut fits = |object: &Value| {
+            if !object.is_object()
+                || choices
                     .iter()
-                    .any(|branch| self.permits_without_family(branch, choices.clone(), depth))
-            })
+                    .any(|arg| object.get(arg.name).is_some_and(|v| !v.is_null()))
+            {
+                return false;
+            }
+            let mut problems = Vec::new();
+            self.validate(self.root, object, "$", 0, &mut problems);
+            self.aborted.take().is_none() && problems.is_empty()
+        };
+        rule.get("const").is_none_or(&mut fits)
+            && rule["enum"]
+                .as_array()
+                .is_none_or(|values| values.iter().any(fits))
     }
 
     fn validate(
@@ -3584,6 +3611,19 @@ mod tests {
             ToolContract::of(&lookup, false).family_requirement()
         };
         for either in ["anyOf", "oneOf"] {
+            let split = |other: Value| {
+                json!({"allOf":[
+                    {(either):[{"required":["id"]},{"required":["id","extra"]}]},
+                    {(either):[{"properties":{"id":{"type":"string"}}},other]}
+                ]})
+            };
+            assert_eq!(
+                rule(split(json!({"properties":{"id":{"type":"integer"}}}))),
+                FamilyRequirement::Always
+            );
+            let nullable = split(json!({"properties":{"id":{"type":"null"}}}));
+            assert!(argument_problems(&nullable, &json!({"id":null})).is_empty());
+            assert!(matches!(rule(nullable), FamilyRequirement::Arguments(_)));
             let guarded = json!({(either):[mandatory, {"const":{"id":"other"}}]});
             assert_eq!(rule(guarded), FamilyRequirement::Always);
             let optional = json!({(either):[mandatory, {"enum":[{}, {"id":null}]}]});
