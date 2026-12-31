@@ -20,16 +20,17 @@ def buttons(odd,n):
     save(i,n)
 buttons(True,"buttons-odd.png"); buttons(False,"buttons.png")
 
-def chart(vals,title,n,unit="Loaves"):
+def chart(vals,title,n,grey=None):
     i,d=new(700,420); ctr(d,350,32,title,24,b=True)
     m=max(vals)
     d.line([60,360,670,360],fill="#444",width=2)
     for k,(v,day) in enumerate(zip(vals,"Mon Tue Wed Thu Fri Sat Sun".split())):
         x=80+k*85; h=int(v/m*260)
-        if v: d.rectangle([x,360-h,x+55,360],fill="#c9772b"); ctr(d,x+27,360-h-14,str(v),18)
+        if v: d.rectangle([x,360-h,x+55,360],fill="#9a9a9a" if k==grey else "#c9772b"); ctr(d,x+27,360-h-14,str(v),18)
         ctr(d,x+27,382,day,18)
     save(i,n)
-chart([42,45,48,0,61,80,66],"Loaves sold last week","chart-odd.png")
+
+chart([38,41,40,44,57,78,63],"Loaves sold last week","chart-odd.png",2)
 chart([38,41,40,44,57,78,63],"Loaves sold last week","chart.png")
 
 def boards(n):
@@ -43,21 +44,34 @@ def boards(n):
     save(i,n)
 boards("boards-odd.png")
 
-def poster(odd,n):
-    i,d=new(560,740,"#fbf1df"); ctr(d,280,90,"BREAD TASTING",44,"#7a3b12",True)
-    ctr(d,280,150,"Six breads, three butters",24)
-    d.ellipse([170,200,390,420],fill="#c98a4b",outline="#8a5524",width=6)
-    for k in range(3): d.line([220+k*45,240,250+k*45,380],fill="#8a5524",width=5)
-    ctr(d,280,480,"Thursday 14 January, 6pm",30,b=True); ctr(d,280,530,"In the shop, 12 Mill Lane",26)
-    if odd: ctr(d,280,600,"Tickets [PRICE] from Kit",26)
-    else: ctr(d,280,600,"Tickets £8 from Kit",26)
-    ctr(d,280,680,"Please tell us about allergies",20,"#555")
+def badges(odd,n):
+    i,d=new(780,250,"#dddddd")
+    for k,name in enumerate(["Nora","Kit","Frank"]):
+        x=20+k*250; o=odd and k==1
+        d.rounded_rectangle([x,25,x+240,225],14,fill="white")
+        if not o:
+            d.ellipse([x+85,45,x+155,115],fill="#c98a4b",outline="#8a5524",width=4)
+            for q in range(3): d.line([x+102+q*15,60,x+112+q*15,100],fill="#8a5524",width=3)
+        ctr(d,x+120,155,name,34,b=True); ctr(d,x+120,195,"Harbor Bakery",18,"#555")
     save(i,n)
-poster(True,"poster-odd.png"); poster(False,"poster.png")
+badges(True,"badges-odd.png"); badges(False,"badges.png")
 
-rows=[("Dot","Sourdough",2),("Marek","Soda bread",1),("Ines","Lemon loaf",3),("Tom","Sourdough",1),("Frank","Cheese scone",6),("Asha","Soda bread",2),("Lena","Almond slice",4),("Piet","Sourdough",2)]
-def csv(rs,n): open(n,"w").write("name,item,how many,collect\n"+"".join(f"{a},{b},{c},Saturday\n" for a,b,c in rs))
-csv([(a,b,300 if a=="Ines" else c) for a,b,c in rows],"orders-odd.csv"); csv(rows,"orders.csv")
+def seats(n):
+    i,d=new(700,460,"#f4f1ea"); ctr(d,350,30,"Tasting, Thursday 14 January",24,b=True)
+    for t in range(6):
+        x=130+(t%3)*220; y=150+(t//3)*190
+        if t!=4:
+            for a in range(4):
+                q=a*math.pi/2+math.pi/4; cx=x+72*math.cos(q); cy=y+72*math.sin(q); d.ellipse([cx-13,cy-13,cx+13,cy+13],fill="#5b7f95")
+        d.ellipse([x-46,y-46,x+46,y+46],fill="#c98a4b"); ctr(d,x,y,f"Table {t+1}",18,"white",True)
+    save(i,n)
+seats("seats-odd.png")
+
+import csv
+def rota(n,gap):
+    w=csv.writer(open(n,"w")); w.writerow(["day","opens","morning","afternoon"])
+    for day,m,a in [("Tuesday","Kit","Nora"),("Wednesday","Nora","Frank"),("Thursday","Kit","" if gap else "Nora"),("Friday","Kit","Frank"),("Saturday","Nora","Kit"),("Sunday","Frank","Nora")]: w.writerow([day,"8am to 3pm",m,a])
+rota("rota-odd.csv",True); rota("rota.csv",False)
 
 def pdf(lines,n):
     s="BT /F1 24 Tf 60 780 Td 30 TL "+" ".join(f"({l}) Tj T*" for l in lines)+" ET"
@@ -68,23 +82,5 @@ def pdf(lines,n):
     for k,b in enumerate(objs,1): off.append(len(o)); o+=b"%d 0 obj\n"%k+b+b"\nendobj\n"
     x=len(o); o+=b"xref\n0 6\n0000000000 65535 f \n"+b"".join(b"%010d 00000 n \n"%q for q in off)+b"trailer << /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n"%x
     open(n,"wb").write(o)
-P=["Harbor Bakery, prices for January 2027","","Sourdough            £5.50","Soda bread           £4.20","Lemon loaf           £4.00","Almond slice         £3.30","Cheese scone         £2.60","","Order at the counter or by phone: 01632 960 144"]
-pdf(P,"prices.pdf"); pdf([l.replace("£4.20","£42.00") for l in P],"prices-odd.pdf")
-
-def wav(sec,n,loud=True):
-    r=4000; w=wave.open(n,"wb"); w.setnchannels(1); w.setsampwidth(1); w.setframerate(r)
-    w.writeframes(bytes(int(128+(60*math.sin(2*math.pi*(220+40*((k//r)%5))*k/r) if loud else 0)) for k in range(int(sec*r)))); w.close()
-wav(1.2,"song-odd.wav"); wav(24,"song.wav")
-
-L="""Dear neighbours,
-
-From Monday 18 January we open at 7am, an hour earlier than now. We still close at 3pm.
-
-%s
-
-Thank you for a lovely year.
-
-Nora, Harbor Bakery
-"""
-open("letter-odd.txt","w").write(L%"The oven will be mended on [date, ask Kit], and the shop is shut that day.")
-open("letter.txt","w").write(L%"The oven will be mended on Tuesday 12 January, and the shop is shut that day.")
+P=["Harbor Bakery, prices for January 2027","","Sourdough            £5.50 a loaf","Soda bread           £4.20 a loaf","Lemon loaf           £4.00 a loaf","Seeded rye           £4.80 a loaf","Cheese scone         £2.60 each","","Order at the counter or by phone: 01632 960 144"]
+pdf(P,"prices.pdf"); pdf([l.replace("£4.80 a loaf","ask in the shop") for l in P],"prices-odd.pdf")
