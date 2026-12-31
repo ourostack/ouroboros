@@ -331,6 +331,7 @@ impl MemoryTools {
         }
         let mut ask = Ask::read(&body)?
             .ok_or("this older ask has no recorded owners; open a sourced ask first")?;
+        let before = ask::agreed(&body);
         if !input["needs"].is_null() {
             ask.needs = needs(input)?;
         }
@@ -373,12 +374,15 @@ impl MemoryTools {
         ask.update_readiness(body["steps"].as_array().ok_or("missing plan")?, now_ms);
         body["ask"] = json!(ask);
         body["updatedAt"] = json!(format_iso8601_utc(now_ms));
+        // A step can be agreed long after its ask came to a card, so this is when it gets its row.
+        let named = self.name_parts(&record.id, &mut body, &|step| !before(step))?;
         self.store
             .cas_update(kind, &record.id, record.generation, &body)
             .map_err(|e| e.to_string())?;
         self.after_write();
         let mut reply = ask.view(&body, true);
         reply["id"] = json!(record.id);
+        self.card_updates(&mut reply, &body, &named);
         Ok(self.redacted_json(&reply))
     }
 

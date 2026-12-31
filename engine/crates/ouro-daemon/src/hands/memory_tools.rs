@@ -586,7 +586,7 @@ impl MemoryTools {
             "dueAt": due,
             "keptBy": kept_by,
         });
-        let named = self.name_parts(&id, &mut body, true)?;
+        let named = self.name_parts(&id, &mut body, &|_| true)?;
         let source = match quoted {
             Some(source) => source,
             None => self
@@ -625,21 +625,31 @@ impl MemoryTools {
                 continue;
             }
             let card = ask.body["keptBy"].as_str().unwrap_or_default();
+            let decided = !ask.body["ask"].is_null();
+            let agreed = ask::agreed(&ask.body);
             let steps = ask.body["steps"].as_array().map_or(&[][..], Vec::as_slice);
             for step in steps.iter().filter(|s| s["done"].is_null()) {
                 taken.extend(match (step["keptBy"].as_str(), step["step"].as_str()) {
                     (Some(row), _) => Some(row.to_string()),
-                    (None, Some(row)) => Some(format!("{card}#{row}")),
-                    (None, None) => None,
+                    // An idea has no row yet, and one word has none until it's linked.
+                    (None, Some(row)) if !decided || (row.contains('-') && agreed(row)) => {
+                        Some(format!("{card}#{row}"))
+                    }
+                    (None, _) => None,
                 });
             }
         }
         Ok(taken)
     }
 
-    /// Gives the parts of the ask `id` that are only in words rows of their own on its card. `new`
-    /// says it has never had a card.
-    fn name_parts(&self, id: &str, body: &mut Value, new: bool) -> Result<rows::Named, String> {
+    /// Gives the agreed parts of the ask `id` that are only in words rows of their own on its card.
+    /// `new` says whether a part comes to a card for the first time.
+    fn name_parts(
+        &self,
+        id: &str,
+        body: &mut Value,
+        new: &dyn Fn(&str) -> bool,
+    ) -> Result<rows::Named, String> {
         if !unfinished_ask(body) {
             return Ok(rows::Named::default());
         }
@@ -812,7 +822,7 @@ impl MemoryTools {
                 "in": ctx.session_id, "newest": told.newest, "messages": told.messages
             });
             body["updatedAt"] = json!(now);
-            let named = self.name_parts(&id, &mut body, false)?;
+            let named = self.name_parts(&id, &mut body, &|_| false)?;
             self.store
                 .cas_update(kind, &id, record.generation, &body)
                 .map_err(|e| e.to_string())?;
@@ -839,7 +849,7 @@ impl MemoryTools {
         } else {
             Value::Null
         };
-        let named = self.name_parts(&id, &mut body, false)?;
+        let named = self.name_parts(&id, &mut body, &|_| false)?;
         self.store
             .cas_update(kind, &id, record.generation, &body)
             .map_err(|e| e.to_string())?;
@@ -952,7 +962,7 @@ impl MemoryTools {
             body["keptBy"] = json!(kept_by);
             reply["next"] = json!(unkept(&self.store, &self.bundle_root, &body));
         }
-        let named = self.name_parts(&id, &mut body, new)?;
+        let named = self.name_parts(&id, &mut body, &|_| new)?;
         body["updatedAt"] = json!(format_iso8601_utc(self.clock.now_ms()));
         self.store
             .cas_update(kind, &id, record.generation, &body)

@@ -102,6 +102,8 @@ pub struct Asked {
     /// How many of its steps are done, and the ones that are not.
     pub done: usize,
     pub left: Vec<Step>,
+    /// The cards with rows of steps that nobody has agreed to yet, which aren't in `left`.
+    pub parked: Vec<String>,
     pub paused: bool,
     /// The card or task it is on, or why nothing keeps it. What is live there is [`Work`].
     pub kept_by: Result<String, String>,
@@ -790,14 +792,23 @@ impl NowBoard {
             }
             format!("- on {}", w.line(later))
         }));
-        // An idle card needs no nudge while every ask on it is parked.
+        // An idle card needs no nudge while everything that uses it, whole asks or single steps,
+        // is parked.
         idle.retain(|w| {
-            let mut on = self
-                .asked
-                .iter()
-                .filter(|a| a.kept_by.as_deref().ok() == Some(w.id.as_str()))
-                .peekable();
-            on.peek().is_none() || on.any(|a| a.decision.is_none() || !a.left.is_empty())
+            let mut parked = false;
+            for a in &self.asked {
+                let whole = a.kept_by.as_deref().ok() == Some(w.id.as_str());
+                let step = a
+                    .left
+                    .iter()
+                    .filter_map(|s| s.row.as_ref())
+                    .any(|row| row.id.split_once('#').is_some_and(|(card, _)| card == w.id));
+                if step || (whole && (a.decision.is_none() || !a.left.is_empty())) {
+                    return true;
+                }
+                parked |= whole || a.parked.contains(&w.id);
+            }
+            !parked
         });
         if self.remote_unknown
             && (!idle.is_empty() || self.asked.iter().any(|a| !a.left.is_empty()))
@@ -1233,6 +1244,7 @@ mod tests {
             decision: None,
             done: 0,
             left: vec![covered.clone()],
+            parked: Vec::new(),
             paused: false,
             kept_by: Ok("trips/boat".into()),
             due: None,
@@ -1435,6 +1447,7 @@ mod tests {
                 done: 0,
                 paused: false,
                 left: Vec::new(),
+                parked: Vec::new(),
                 kept_by: Ok("trips/ferry".into()),
                 due: None,
                 soon: false,
@@ -1487,6 +1500,7 @@ mod tests {
                 done: 0,
                 paused: false,
                 left: Vec::new(),
+                parked: Vec::new(),
                 kept_by: Ok("trips/boat".into()),
                 due: Some("2026-12-24".into()),
                 soon: false,
@@ -1581,6 +1595,7 @@ mod tests {
                     by: vec!["watch private-watch".into()],
                     row: None,
                 }],
+                parked: Vec::new(),
                 paused: false,
                 done: 0,
                 due: None,

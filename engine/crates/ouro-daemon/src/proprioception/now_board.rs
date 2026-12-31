@@ -294,11 +294,11 @@ impl View<'_> {
                     let mut left = cards.steps(self.bundle_root, &r.body);
                     let done = steps.len() - left.len();
                     let decision = ask::view(&r.body, self.whole);
-                    match ask::Ask::read(&r.body) {
-                        Ok(Some(ask)) => left.retain(|s| ask.ready(&s.text)),
-                        Err(_) => left.clear(),
-                        Ok(None) => {}
-                    }
+                    let agreed = ask::agreed(&r.body);
+                    let parked = left
+                        .extract_if(.., |s| !agreed(&s.text))
+                        .filter_map(|s| Some(s.row?.id.split_once('#')?.0.to_string()))
+                        .collect();
                     for row in left.iter_mut().filter_map(|step| step.row.as_mut()) {
                         row.wait = answers.of(row, now_ms);
                     }
@@ -311,6 +311,7 @@ impl View<'_> {
                         decision: decision["decision"].as_str().map(str::to_string),
                         done,
                         left,
+                        parked,
                         paused: false,
                         kept_by: match unkept(self.arc, self.bundle_root, &r.body) {
                             Some(_)

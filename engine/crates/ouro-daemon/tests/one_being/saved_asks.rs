@@ -1454,3 +1454,211 @@ fn a_closed_asks_go_is_history_not_current_scope_in_lookup_and_details() {
         assert_eq!(unreadable["next"], lookup["next"]);
     }
 }
+
+fn card(c: &Chat, id: &str, rows: &[(&str, &str)]) {
+    let rows: String = rows
+        .iter()
+        .map(|(id, state)| format!("| {id} | - | - | {state} | - |\n"))
+        .collect();
+    write(
+        c.daemon.bundle().root(),
+        &format!("desk/{id}/task.md"),
+        &format!(
+            "---\nstatus: processing\n---\n## Steps\n\
+             | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n{rows}"
+        ),
+    );
+}
+
+fn row_of(c: &Chat, id: &Value, step: usize) -> Value {
+    let saved = c.tools.promise(id.as_str().unwrap()).unwrap().unwrap();
+    saved["record"]["steps"][step]["keptBy"].clone()
+}
+
+fn added(reply: &Value) -> Vec<&str> {
+    let updates = reply["card_updates"].as_array().unwrap().iter();
+    updates
+        .filter_map(|u| u["input"]["step"]["id"].as_str())
+        .collect()
+}
+
+#[test]
+fn a_step_first_agreed_by_a_decision_gets_its_own_row_and_never_a_used_one() {
+    for (step, state, used, own) in [
+        ("publish", "delivered", false, "publish-2"),
+        ("publish", "pending", true, "publish-2"),
+        ("Publish the page", "delivered", false, "publish-the-page"),
+        ("publish", "pending", false, "publish"),
+    ] {
+        let c = Chat::new();
+        card(&c, "trips/boat", &[("publish", state)]);
+        if used {
+            c.nora("other", "Publish the menu.");
+            let other = c
+                .track(
+                    json!({"action":"open","friend":"Nora","words":"Publish the menu.",
+                    "state":"go","owners":["Nora"],"steps":["publish"],"covers":["publish"],
+                    "kept_by":"trips/boat"}),
+                )
+                .unwrap();
+            assert_eq!(row_of(&c, &other["id"], 0), "trips/boat#publish");
+        }
+        c.nora("idea", IDEA);
+        let opened = c
+            .track(json!({"action":"open","friend":"Nora","words":IDEA,
+                "owners":["Nora"],"kept_by":"trips/boat"}))
+            .unwrap();
+        let id = &opened["id"];
+        c.nora("go", "Do it.");
+        let decided = c
+            .track(
+                json!({"action":"decide","id":id,"state":"go","words":"Do it.",
+                "steps":[step],"covers":[step]}),
+            )
+            .unwrap();
+        let row = format!("trips/boat#{own}");
+        assert_eq!(row_of(&c, id, 0), json!(row), "{decided}");
+        if own == "publish" {
+            assert_eq!(added(&decided), [""; 0], "{decided}");
+            continue;
+        }
+        assert_eq!(added(&decided), [own], "{decided}");
+        assert_eq!(decided["new_rows"], json!([{"step_number":1, "row":row}]));
+        let board = c.next_turn();
+        assert!(board.contains(&format!("no row {row}")), "{board}");
+        assert!(!board.contains("publish: delivered"), "{board}");
+        c.track(json!({"action":"step","id":id,"step_number":1,"note":"It is up"}))
+            .unwrap();
+        assert_eq!(row_of(&c, id, 0), json!(row));
+    }
+
+    let c = Chat::new();
+    card(&c, "trips/boat", &[("tell-sam", "delivered")]);
+    c.nora("idea", IDEA);
+    let opened = c
+        .track(
+            json!({"action":"open","friend":"Nora","words":IDEA,"owners":["Nora"],
+            "steps":["tell-sam"],"kept_by":"trips/boat"}),
+        )
+        .unwrap();
+    assert!(!opened.to_string().contains("finished already"), "{opened}");
+    c.nora("go", "Do it.");
+    let decided = c
+        .track(
+            json!({"action":"decide","id":opened["id"],"state":"go","words":"Do it.",
+            "covers":["tell-sam"]}),
+        )
+        .unwrap();
+    let next = decided["next"].as_str().unwrap();
+    assert!(
+        next.contains("trips/boat#tell-sam is finished already"),
+        "{next}"
+    );
+}
+
+#[test]
+fn only_an_agreed_step_with_no_open_question_is_put_on_the_card() {
+    let question = json!([{"question":"Which day?","of":"Nora","by":"2026-12-21",
+        "if_no_answer":"wait"}]);
+    for (state, covers, needs, first) in [
+        ("talking", vec![], Value::Null, vec![]),
+        ("later", vec![], Value::Null, vec![]),
+        ("stopped", vec![], Value::Null, vec![]),
+        ("go", vec!["publish"], Value::Null, vec!["publish"]),
+        ("go", vec!["publish", "tell Sam"], question, vec![]),
+    ] {
+        let c = Chat::new();
+        card(&c, "trips/boat", &[]);
+        c.nora("idea", IDEA);
+        let opened = c
+            .track(
+                json!({"action":"open","friend":"Nora","words":IDEA,"state":state,
+                "owners":["Nora"],"steps":["publish","tell Sam"],"covers":covers,
+                "needs":needs,"kept_by":"trips/boat"}),
+            )
+            .unwrap();
+        assert_eq!(added(&opened), first, "{state}: {opened}");
+        assert_eq!(
+            opened["card_updates"].as_array().unwrap().len(),
+            first.len()
+        );
+        assert_eq!(row_of(&c, &opened["id"], 1), Value::Null, "{state}");
+        let input = if needs.is_null() {
+            c.nora("go", "Do both.");
+            json!({"action":"decide","id":opened["id"],"state":"go","words":"Do both.",
+                "covers":["publish","tell Sam"]})
+        } else {
+            json!({"action":"decide","id":opened["id"],"needs":[]})
+        };
+        let decided = c.track(input).unwrap();
+        assert_eq!(added(&decided), ["publish", "tell-sam"], "{decided}");
+        for update in decided["card_updates"].as_array().unwrap() {
+            let notice = update["input"]["body_append"].as_str().unwrap();
+            assert!(notice.contains("person asked"), "{decided}");
+        }
+    }
+}
+
+#[test]
+fn a_step_named_before_a_pause_comes_along_when_its_ask_moves() {
+    let c = Chat::new();
+    card(&c, "trips/boat", &[]);
+    card(&c, "trips/van", &[]);
+    c.nora("go", "Publish it.");
+    let opened = c
+        .track(
+            json!({"action":"open","friend":"Nora","words":"Publish it.","state":"go",
+            "owners":["Nora"],"steps":["publish"],"covers":["publish"],"kept_by":"trips/boat"}),
+        )
+        .unwrap();
+    let id = &opened["id"];
+    assert_eq!(added(&opened), ["publish"]);
+    c.nora("later", "Not yet.");
+    let paused = c
+        .track(json!({"action":"decide","id":id,"state":"later","words":"Not yet."}))
+        .unwrap();
+    assert_eq!(paused["card_updates"], json!([]));
+    let moved = c
+        .track(json!({"action":"link","id":id,"kept_by":"trips/van"}))
+        .unwrap();
+    assert_eq!(moved["card_updates"], json!([]), "{moved}");
+    c.nora("now", "Now, please.");
+    let again = c
+        .track(
+            json!({"action":"decide","id":id,"state":"go","words":"Now, please.",
+            "covers":["publish"]}),
+        )
+        .unwrap();
+    assert_eq!(row_of(&c, id, 0), "trips/van#publish");
+    assert_eq!(again["card_updates"][0]["input"]["slug"], "van", "{again}");
+    assert_eq!(added(&again), ["publish"]);
+}
+
+#[test]
+fn an_idle_card_is_shown_while_any_agreed_step_uses_it_and_not_for_parked_ones() {
+    let idle = "trips/van (last update unknown)";
+    let c = Chat::new();
+    card(&c, "trips/van", &[]);
+    let id = c.idea();
+    c.track(json!({"action":"link","id":id,"step_number":1,"kept_by":"trips/van#catalogue"}))
+        .unwrap();
+    let parked = c.next_turn();
+    assert!(!parked.contains(idle), "{parked}");
+    c.nora("go", "Build the catalogue.");
+    c.track(
+        json!({"action":"decide","id":id,"state":"go","words":"Build the catalogue.",
+        "covers":["catalogue"]}),
+    )
+    .unwrap();
+    let agreed = c.next_turn();
+    assert!(agreed.contains(idle), "{agreed}");
+
+    c.nora("later", "Paint it later.");
+    c.track(
+        json!({"action":"open","friend":"Nora","words":"Paint it later.","state":"later",
+        "owners":["Nora"],"steps":["paint"],"kept_by":"trips/van"}),
+    )
+    .unwrap();
+    let both = c.next_turn();
+    assert!(both.contains(idle), "{both}");
+}

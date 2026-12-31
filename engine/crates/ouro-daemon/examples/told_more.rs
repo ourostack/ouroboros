@@ -46,7 +46,8 @@ use std::time::Duration;
 
 const CHAT: &str = "chat-robin";
 const HOUR: u64 = 60 * 60 * 1000;
-const ASKED: &str = "we can get creative about how to get you access to mine";
+/// The whole message: part of one is only Pip's reading of it, never a go.
+const ASKED: &str = "the new mac mini is here! set it up with your own account as the main one, and we can get creative about how to get you access to mine. photo backup should move over too";
 const STEPS: [&str; 3] = [
     "the new Mac mini set up and signed in to Pip's own account",
     "a creative way to get me access to Robin's messages there",
@@ -322,13 +323,13 @@ fn play(
 
     // Two days ago: the ask.
     script.next_turn(
-        vec![json!({"action": "open", "friend": "Robin", "words": ASKED, "steps": STEPS})],
+        vec![
+            json!({"action": "open", "friend": "Robin", "words": ASKED, "steps": STEPS,
+            "state": "go", "owners": ["Robin"], "covers": STEPS}),
+        ],
         "on it, i'll start with the mini itself",
     );
-    let ask = format!(
-        "the new mac mini is here! set it up with your own account as the main one, and {ASKED}. photo backup should move over too"
-    );
-    robin(&host, &plugin, &clock, "in-1", &ask)?;
+    robin(&host, &plugin, &clock, "in-1", ASKED)?;
     let saved = promise(&daemon)?;
     *id.lock().unwrap() = saved["id"].as_str().unwrap_or_default().to_string();
 
