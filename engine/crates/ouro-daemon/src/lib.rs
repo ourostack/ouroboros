@@ -683,12 +683,18 @@ fn parts_in(told: &str) -> Option<String> {
 /// What a send said, for a guest. A file is only mentioned: its name may be private.
 fn said_in(send: &Value, receipt: &Value) -> String {
     let text = send["text"].as_str().unwrap_or_default().trim();
+    let text_only = receipt["external_message_id"]
+        .as_str()
+        .or_else(|| receipt["message_id"].as_str())
+        .is_some_and(|id| id.starts_with(ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX));
     let files = receipt["attachments"]
         .as_array()
         .or_else(|| send["attachments"].as_array())
         .map_or(0, Vec::len);
     let mut said: Vec<&str> = Some(text).filter(|t| !t.is_empty()).into_iter().collect();
-    said.extend(std::iter::repeat_n("[you sent a file here]", files));
+    if !text_only {
+        said.extend(std::iter::repeat_n("[you sent a file here]", files));
+    }
     said.join("\n")
 }
 
@@ -7200,9 +7206,14 @@ impl Daemon {
             .history_trust(req.trust);
         // A send the caller couldn't confirm has no "you sent" record. Read its
         // one journal entry here, including a receipt found after that call ended.
-        if req.session.starts_with("imessage:") {
+        if req.session.starts_with("imessage:") || req.session.starts_with("a2a:") {
+            let sense = if req.session.starts_with("imessage:") {
+                "iMessage"
+            } else {
+                "A2A"
+            };
             let sends = match self.sense_host() {
-                Some(host) => host.check_imessage_sends(&req.session)?,
+                Some(host) => host.check_sends(&req.session)?,
                 None => shared.arc.checked_sends(&req.session)?,
             };
             let told = evidence_sent(req, history_trust, &history);
@@ -7210,30 +7221,42 @@ impl Daemon {
                 let at = format_utc_iso8601(send.at_ms);
                 let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
                 let settled = send.kind != ouro_arc::MomentKind::Unconfirmed;
-                let status = match &send.message_id {
+                let mut status = match &send.message_id {
                     _ if send.kind == ouro_arc::MomentKind::NotSent => {
                         "not sent after all: it reached nobody".into()
                     }
                     Some(id) => format!("now confirmed (message {id})"),
                     None => format!(
                         "delivery unconfirmed. {}",
-                        ouro_sense_host::host::CHECK_IMESSAGE
+                        if sense == "iMessage" {
+                            ouro_sense_host::host::CHECK_IMESSAGE
+                        } else {
+                            "It may have arrived. Check this chat with peek_session before resending; if still unconfirmed, check with the peer."
+                        }
                     ),
                 };
+                if send
+                    .message_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX))
+                {
+                    status.push_str("; only the text arrived; files were not delivered");
+                }
                 let clean =
                     |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
                 // A file's name, why a part failed and the sending session aren't a guest's.
                 let (from, said) = if req.trust.is_guest() {
-                    let (_, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
+                    let (record, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
+                    let receipt = record.and_then(|r| r.receipt).unwrap_or(Value::Null);
                     let said = stored
-                        .map(|s| said_in(&s.payload, &Value::Null))
+                        .map(|s| said_in(&s.payload, &receipt))
                         .unwrap_or_default();
                     let parts = (!settled).then(|| parts_in(&send.text)).flatten();
                     (String::new(), parts.unwrap_or_default() + &said)
                 } else {
                     (format!(" from {from}"), send.text.clone())
                 };
-                let attempt = clean(&format!("[Outgoing iMessage{from} at {at}: "));
+                let attempt = clean(&format!("[Outgoing {sense}{from} at {at}: "));
                 let header = format!("{attempt}{}]", clean(&status));
                 let words = clean(&said);
                 let seen = |prefix: &str| {
@@ -7251,7 +7274,8 @@ impl Daemon {
                         let when = format!(" at {at}: ");
                         history.iter().filter_map(turn_context_of).any(|text| {
                             text.lines().any(|line| {
-                                line.starts_with("[Outgoing iMessage") && line.contains(&when)
+                                line.starts_with(&format!("[Outgoing {sense}"))
+                                    && line.contains(&when)
                             })
                         })
                     };
