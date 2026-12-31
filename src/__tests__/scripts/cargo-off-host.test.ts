@@ -87,7 +87,14 @@ case " $* " in
 esac
 `, { mode: 0o755 })
   }
-  fs.writeFileSync(path.join(bin, "rustup"), `#!/bin/bash\necho local >> "${base}/calls"\necho "on this Mac: $*"\n`, { mode: 0o755 })
+  fs.writeFileSync(path.join(bin, "rustup"), `#!/bin/bash
+if [ "\${1-}" = metadata ]; then
+  [ -f "${base}/cargo-metadata" ] && cat "${base}/cargo-metadata"
+  exit $?
+fi
+echo local >> "${base}/calls"
+echo "on this Mac: $*"
+`, { mode: 0o755 })
   const workspace = privateBuild ? "/home/runner/work/ouroboros-private-builds/ouroboros-private-builds" : "/home/runner/work/w/w"
   const log = [
     '2026-12-22T19:00:00.0Z echo "@@cargo-begin $GITHUB_WORKSPACE"',
@@ -318,6 +325,49 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
       ...(form === "equals" ? ["--manifest-path=@root@/engine/a crate/Cargo.toml"] : ["--manifest-path", "@root@/engine/a crate/Cargo.toml"]),
       "--", "--nocapture",
     ])
+  })
+
+  it("rejects unknown packages and test targets before uploading", () => {
+    const { base, bare, repo, cargo, calls } = setUp()
+    fs.writeFileSync(path.join(base, "cargo-metadata"), JSON.stringify({
+      workspace_members: ["a", "b"], workspace_default_members: ["a", "b"],
+      packages: [
+        { id: "a", name: "alpha", targets: [{ name: "alpha-test", kind: ["test"] }] },
+        { id: "b", name: "beta", targets: [{ name: "beta-test", kind: ["test"] }] },
+      ],
+    }))
+    const before = [git(bare, "count-objects"), git(repo, "status", "--porcelain")]
+    const badPackage = cargo(["--remote-only", "test", "-p", "missing"])
+    expect(badPackage.status).toBe(1)
+    expect(badPackage.stderr).toContain("Available packages: alpha, beta")
+    const badTest = cargo(["--remote-only", "test", "-p", "alpha", "--test", "main"])
+    expect(badTest.status).toBe(1)
+    expect(badTest.stderr).toContain("Available test targets: alpha-test")
+    expect(calls()).toEqual([])
+    expect(fs.existsSync(path.join(base, "api"))).toBe(false)
+    expect([git(bare, "count-objects"), git(repo, "status", "--porcelain")]).toEqual(before)
+  })
+
+  it("forwards valid multiple selectors and ignores selectors after --", () => {
+    const { base, cargo, request } = setUp()
+    fs.writeFileSync(path.join(base, "cargo-metadata"), JSON.stringify({
+      workspace_members: ["a", "b"], workspace_default_members: ["a", "b"],
+      packages: [
+        { id: "a", name: "alpha", targets: [{ name: "alpha-test", kind: ["test"] }] },
+        { id: "b", name: "beta", targets: [{ name: "beta-test", kind: ["test"] }] },
+      ],
+    }))
+    const args = ["test", "-p", "alpha", "--package=beta", "--test=alpha-test", "--test", "beta-test", "--", "--test", "missing"]
+    const run = cargo(["--remote-only", ...args])
+    expect(run.status, run.stderr).toBe(0)
+    expect(JSON.parse(request().inputs.args)).toEqual(args)
+  })
+
+  it.each(["unavailable", "invalid"])("sends the run when metadata is %s", (metadata) => {
+    const { base, cargo, calls } = setUp()
+    if (metadata === "invalid") fs.writeFileSync(path.join(base, "cargo-metadata"), "not json")
+    expect(cargo(["--remote-only", "test", "-p", "missing", "--test", "missing"]).status).toBe(0)
+    expect(calls()).toEqual(["dispatch"])
   })
 
   it.each([
@@ -570,8 +620,8 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     expect(git(bare, "for-each-ref", "refs/run")).toBe("")
   })
 
-  it("bounds the remote-only wait, tries cancellation once and leaves a competing ref alone", () => {
-    const { base, bare, cargo, calls, trace, ref } = setUp({ answers: Array(10).fill("queued"), dispatch: "move" })
+  it("bounds unanswered status checks, tries cancellation once and leaves a competing ref alone", () => {
+    const { base, bare, cargo, calls, trace, ref } = setUp({ answers: Array(10).fill("gh: temporary-error"), dispatch: "move" })
     fs.writeFileSync(path.join(base, "cancel.stall"), "")
     const run = cargo(["--remote-only", "test"])
     expect(run.status).toBe(1)
@@ -645,13 +695,23 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "jobs 0 30", "log 29 30", "log 59 1"])
   })
 
-  it("does not poll again after waking beyond the remote-only deadline", () => {
+  it("continues after waking late while the run is queued", () => {
     const { base, cargo, trace } = setUp({ answers: ["queued"] })
     fs.writeFileSync(path.join(base, "bin/sleep"), `#!/bin/bash\necho 1800 > "${base}/clock"\n`)
     const run = cargo(["--remote-only", "test"])
-    expect(run.status).toBe(1)
-    expect(run.stderr).toContain("timed out")
-    expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "cancel 1800 30"])
+    expect(run.status, run.stderr).toBe(0)
+    expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "status 1800 30", "jobs 1800 30", "log 1800 30"])
+  })
+
+  it("waits 40 minutes for a runner and then for the tests to pass", () => {
+    const { cargo, calls, trace } = setUp({ answers: [...Array(8).fill("queued"), "in_progress"] })
+    const run = cargo(["--remote-only", "test"])
+    expect(run.status, run.stderr).toBe(0)
+    expect(calls()).toEqual(["dispatch"])
+    expect(trace()).toEqual([
+      "dispatch 0 30", ...Array.from({ length: 10 }, (_, i) => `status ${i * 300} 30`),
+      "jobs 2700 30", "log 2700 30",
+    ])
   })
 
   it("accepts a remote-only success even when its test output mentions a quota failure", () => {
