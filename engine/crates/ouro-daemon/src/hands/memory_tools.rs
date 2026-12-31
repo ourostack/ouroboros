@@ -6,6 +6,8 @@
 //! name only one friend has. Lifecycle state (open or closed) always comes from
 //! [`ArcStore::recall_memory`], the same reader the friend context uses.
 
+mod kept_words;
+
 use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
@@ -17,9 +19,9 @@ use crate::heart::obligations::{
 use crate::proprioception::now_board::View;
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
-    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
-    MAX_MEMORY_LIMIT, MEMORY_KINDS, Mark, MemoryHit, MemorySearchOptions, Moment, MomentKind,
-    Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
+    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, FoundAs, KIND_KEPT_WORDS, KIND_OBLIGATIONS,
+    KIND_OBLIGATIONS_INNER, MAX_MEMORY_LIMIT, MEMORY_KINDS, Mark, MemoryHit, MemorySearchOptions,
+    Moment, MomentKind, Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -317,10 +319,31 @@ impl MemoryTools {
     }
 
     fn recall_memory(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        ctx.needs_own("recall_memory")?;
         let query = optional_str(input, "query")?;
         let also = parse_also(input)?;
-        let kinds = parse_kinds(input)?;
+        let mut kinds = parse_kinds(input)?;
+        // A guest's turn may read what was said in its own chat, and nothing else.
+        let guest = ctx.trust.is_guest();
+        if guest {
+            if kinds.iter().any(|kind| kind != KIND_KEPT_WORDS)
+                || optional_str(input, "friend")?.is_some()
+            {
+                ctx.needs_own("recall_memory")?;
+            }
+            kinds = vec![KIND_KEPT_WORDS.into()];
+        }
+        let only_chat = self.only_chat(ctx)?;
+        let mut kept = self.kept_words(only_chat.as_deref())?;
+        // Restricted turns match only what the chat saw, not the private note in the index.
+        if let Some(query) = query.filter(|_| only_chat.is_some()) {
+            kept_words::only_matching(&mut kept, query);
+        }
+        let direct: HashSet<_> = kept.keys().cloned().collect();
+        if only_chat.is_some() && !guest && query.is_some() && !also.is_empty() {
+            let mut alternatives = self.kept_words(only_chat.as_deref())?;
+            kept_words::only_matching(&mut alternatives, &also.join(" "));
+            kept.extend(alternatives);
+        }
         let limit = parse_limit(input)?;
         let status_raw = optional_str(input, "status")?;
         let status = status_raw.map(StatusFilter::parse);
@@ -347,7 +370,8 @@ impl MemoryTools {
             .sync_memory_index(Some(&self.bundle_root), now_ms)
             .map_err(|e| e.to_string())?;
         let keep = |hit: &MemoryHit| {
-            status.as_ref().is_none_or(|s| s.accepts(hit))
+            (hit.kind != KIND_KEPT_WORDS || kept.contains_key(&hit.id))
+                && status.as_ref().is_none_or(|s| s.accepts(hit))
                 && friend.as_ref().is_none_or(|f| roster.links(f, hit))
                 && since.is_none_or(|from| hit.updated_at_ms >= from)
                 && until.is_none_or(|to| hit.updated_at_ms > 0 && hit.updated_at_ms <= to)
@@ -355,16 +379,52 @@ impl MemoryTools {
         let hits = self
             .store
             .recall_memory_worded(
-                query,
+                query.filter(|_| !guest),
                 &also,
                 &MemorySearchOptions {
                     kinds: kinds.clone(),
                     limit,
                     now_ms,
                 },
-                &keep,
+                &|hit| keep(hit) && (only_chat.is_none() || hit.kind != KIND_KEPT_WORDS),
             )
             .map_err(|e| e.to_string())?;
+        let mut hits = hits;
+        if only_chat.is_some()
+            && (kinds.is_empty() || kinds.iter().any(|kind| kind == KIND_KEPT_WORDS))
+        {
+            // Listing avoids private-note scores, warning labels and recency comparisons too.
+            for close in [false, true] {
+                let public = self
+                    .store
+                    .recall_memory(
+                        None,
+                        &MemorySearchOptions {
+                            kinds: vec![KIND_KEPT_WORDS.into()],
+                            limit,
+                            now_ms,
+                        },
+                        &|hit| keep(hit) && (direct.contains(&hit.id) != close),
+                    )
+                    .map_err(|e| e.to_string())?;
+                for mut hit in public {
+                    if close {
+                        hit.found_as = Some(FoundAs::Close);
+                    }
+                    let at = if close {
+                        hits.len()
+                    } else {
+                        hits.iter()
+                            .position(|shown| {
+                                shown.found_as.is_some() || shown.updated_at_ms < hit.updated_at_ms
+                            })
+                            .unwrap_or(hits.len())
+                    };
+                    hits.insert(at, hit);
+                }
+            }
+            hits.truncate(limit);
+        }
 
         let mut filters = Map::new();
         if !kinds.is_empty() {
@@ -383,6 +443,31 @@ impl MemoryTools {
             filters.insert("until".into(), json!(raw));
         }
 
+        let show = |hit: &MemoryHit| {
+            let mut shown = self.hit_json(hit);
+            if hit.kind != KIND_KEPT_WORDS {
+                return shown;
+            }
+            let line = &kept[&hit.id];
+            for (name, field) in [
+                ("who", "who"),
+                ("words", "words"),
+                ("said_at", "createdAt"),
+                ("chat", "chat"),
+                ("session", "session"),
+                ("message_id", "messageId"),
+            ] {
+                shown[name] = line[field].clone();
+            }
+            if only_chat.is_some()
+                && let Some(shown) = shown.as_object_mut()
+            {
+                // Why it was kept is the agent's own note. The chat gets what it already saw.
+                shown.remove("title");
+                shown.remove("snippet");
+            }
+            shown
+        };
         let mut payload = Map::new();
         if let Some(query) = query {
             payload.insert("query".into(), json!(query));
@@ -397,19 +482,20 @@ impl MemoryTools {
         };
         payload.insert("order".into(), json!(order));
         payload.insert("hit_count".into(), json!(hits.len()));
-        payload.insert(
-            "hits".into(),
-            Value::Array(hits.iter().map(|h| self.hit_json(h)).collect()),
-        );
-        if query.is_some() && also.is_empty() {
+        payload.insert("hits".into(), Value::Array(hits.iter().map(show).collect()));
+        if query.is_some() && also.is_empty() && !guest {
             payload.insert("searched".into(), json!(LESSER_SEARCH));
         }
         if hits.is_empty() {
             payload.insert(
                 "hint".into(),
-                json!(
+                json!(if guest {
+                    "Nothing kept from this chat matched. A guest's turn searches only what was said in its own chat."
+                } else if only_chat.is_some() {
+                    "Nothing matched. What this turn finds isn't known to stay among Family, so what people said in other chats isn't searched here."
+                } else {
                     "Nothing matched; drop a filter or offer other words in `also` to widen the search."
-                ),
+                }),
             );
         }
         Ok(self.redacted_json(&Value::Object(payload)))
@@ -1312,7 +1398,7 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "recall_memory",
-                "Search what I remember: continuity records, diary, friend notes and profiles. This is history: for how something stands now, check its live source, such as App Store Connect, `gh` or CI. Hits with every word of `query` come newest first, cited like `[obligation:<id> status=pending]`; `newer_entry: <date>` marks one that may be out of date. The closest others follow. `found_as` marks a `warning`, which could keep somebody from harm, so read it whatever you were asked, and a `close` hit, which may be about something else. Read-only, redacts secrets, and needs Own or Family trust.",
+                "Search continuity, diary, notes, profiles and `kept_words` (daily, verbatim chat lines). Other records need Own or Family trust; guests and mixed groups search kept lines only from their chat. History, not live status: check `gh`, CI or the service. Hits matching every `query` word come newest first, cited like `[obligation:<id> status=pending]`; `newer_entry: <date>` marks a possibly outdated one. Others follow: `found_as: warning` may prevent harm, so read it whatever was asked; `close` may be about something else. Read-only; secrets redacted.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1323,7 +1409,7 @@ impl ToolExecutor for MemoryTools {
                         "also": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "20 to 40 single words the note itself might use, since it seldom uses mine: picture the different things it could say, and take the telling words of each. Synonyms, objects, places, feelings, reasons, what they'd want or refuse, and what could hurt them (`dizzy`, `inhaler`, `ladder`), in every language they write in. Without it I find only the words of `query`."
+                            "description": "20 to 40 single words the note itself might use, since it seldom uses mine: picture the different things it could say, and take the telling words of each. Synonyms, objects, places, feelings, reasons, what they'd want or refuse, and what could hurt them (`dizzy`, `inhaler`, `ladder`), in every language they write in. Without it I find only the words of `query`. A guest searches only `query` in its chat's words."
                         },
                         "kinds": {
                             "type": "array",

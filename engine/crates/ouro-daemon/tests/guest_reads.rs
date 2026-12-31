@@ -1,7 +1,7 @@
 //! A turn begun by someone below Family reads its own chat, its own files and ordinary workspace
 //! work. The agent's own turns read their notes as before. Every person and message is made up.
 
-use ouro_arc::InboundEvent;
+use ouro_arc::{InboundEvent, KIND_KEPT_WORDS};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{
     CancelToken, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
@@ -848,6 +848,56 @@ fn approving_one_call_does_not_open_the_rest_of_the_turn() {
 }
 
 #[test]
+fn a_family_chat_approved_after_a_restart_still_finds_what_other_chats_said() {
+    let w = world();
+    let line = json!({"friendId": "robin", "who": "Robin", "words": "The kiln is on loan",
+        "title": "asked whose it is", "session": "chat:robin", "chat": "Robin",
+        "createdAt": "2026-12-09T10:00:00.000Z"});
+    let arc = w.daemon.arc_store().unwrap();
+    arc.put_record(KIND_KEPT_WORDS, "kiln", &line).unwrap();
+    let mut turn = TurnRequest::new("chat:frank", "/tool send_money {}");
+    turn.trust = Trust::Family;
+    let report = w.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    let card = report.approval.unwrap();
+    let answer = ApprovalAnswer {
+        checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+        digest: card["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let model = ScriptedModel::new(Box::new(|request, _| {
+        let looked = format!("{:?}", request.messages).contains("recall_memory");
+        let (block, stop) = if looked {
+            (ContentBlock::text("Done."), StopReason::EndTurn)
+        } else {
+            let input = json!({"query": "kiln"});
+            let look = ContentBlock::tool_use("look", "recall_memory", input);
+            (look, StopReason::ToolUse)
+        };
+        Ok(vec![ModelEvent::Block(block), ModelEvent::Stop(stop)])
+    }));
+    let World {
+        _dir,
+        root,
+        clock,
+        daemon,
+    } = w;
+    drop((arc, daemon));
+    let daemon = Daemon::open(root)
+        .unwrap()
+        .with_clock(clock)
+        .with_extra_tools(Arc::new(SendMoney));
+    daemon
+        .decide_approval(&answer, None, turn.lane, &model)
+        .unwrap();
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let found = serde_json::to_string(&requests[1].messages).unwrap();
+    assert!(found.contains("The kiln is on loan"), "{found}");
+    assert!(found.contains("asked whose it is"), "{found}");
+}
+
+#[test]
 fn an_approval_needs_the_trust_of_the_turn_that_asked() {
     let w = world();
     let model = Arc::new(ScriptedModel::new(Box::new(|_, _| {
@@ -1313,6 +1363,14 @@ fn asked_about_itself_the_agent_reads_live_settings_and_a_guest_gets_nothing_pri
         );
         assert_eq!(now["lanes"]["inner"]["model"], "synthetic-2");
         assert_eq!(goes["sync"]["to"], "GitHub");
+        // The lines kept once a day are said wherever they go.
+        for told in [
+            &goes["model_providers"]["get"],
+            &goes["kept_here"],
+            &goes["sync"]["copies"],
+        ] {
+            assert!(told.as_str().unwrap().contains("nce a day"), "{told}");
+        }
         assert_eq!(goes["sync"]["last_pushed"], "2027-01-15T07:26:40Z");
         assert_eq!(goes["sync"]["problem"], "the last try failed");
         assert_eq!(goes["backups"]["of_chats_on_this_machine"]["count"], 1);

@@ -1037,6 +1037,8 @@ impl Drop for HabitRun {
 pub struct BackgroundScheduler {
     daemon: Arc<Daemon>,
     lanes: LaneExecutorRegistry,
+    /// Whose day waits to be read back again ([`crate::heart::daily`]).
+    daily: crate::heart::daily::Waiting,
     config: SchedulerConfig,
     events: Option<Arc<EventBus>>,
     reconciled: AtomicBool,
@@ -1077,6 +1079,7 @@ impl BackgroundScheduler {
         Self {
             daemon,
             lanes,
+            daily: Default::default(),
             config,
             events: None,
             reconciled: AtomicBool::new(false),
@@ -1118,13 +1121,14 @@ impl BackgroundScheduler {
     /// Runs one deterministic scheduler pass using `daemon.clock().now_ms()`. It first picks up
     /// edits to the bundle, as a turn does when it starts, so nothing is chosen from a stale
     /// copy: a habit paused, edited or removed in `habits/` is synced into the store. Then it runs
-    /// the due scheduled tasks and habits.
+    /// the due scheduled tasks and habits, and takes the next step of reading the day back.
     pub fn tick(&self) -> TickReport {
         let mut report = self.tick_tasks(None);
         for (arc, due) in self.asks_due() {
             self.asks.work(&self.daemon, &arc, &self.lanes, &due);
         }
         self.tick_habits(None, &mut report);
+        self.daemon.read_a_day_back(&self.lanes, &self.daily);
         report
     }
 
@@ -2537,6 +2541,12 @@ impl BackgroundScheduler {
                             };
                         while wait(interval, &start) {
                             self.tick_habits(Some(&start_habit), &mut TickReport::default());
+                        }
+                    });
+                    // Reading a day back asks the model for minutes, so it has a thread too.
+                    threads.spawn(|| {
+                        while wait(interval, &never) {
+                            self.daemon.read_a_day_back(&self.lanes, &self.daily);
                         }
                     });
                     // This thread alone claims tasks, and each turn it starts gets its own, so a

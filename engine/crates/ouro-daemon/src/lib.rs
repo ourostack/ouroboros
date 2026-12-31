@@ -8260,12 +8260,14 @@ impl Daemon {
         let group = audience.is_some()
             || req.group.is_some()
             || opening.is_some_and(recent_exchange::opened_in_group);
+        let opened_whole = if group {
+            req.trust == Trust::Family && audience == Some(true)
+        } else {
+            opening.and_then(recent_exchange::opened_by) == Some(Trust::Family)
+        };
+        let whole = self.steering.goes_on(&req.session, opened_whole);
         let view = proprioception::now_board::View {
-            whole: if group {
-                req.trust == Trust::Family && audience == Some(true)
-            } else {
-                self.steering.whole(&req.session)
-            },
+            whole: if group { opened_whole } else { whole },
             ..self.view(req, &shared.arc, &req.session)
         };
         let history_trust = if group {

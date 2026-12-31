@@ -512,6 +512,22 @@ fn exporting_in_place_over_v1_files_keeps_them_and_stays_reimportable() {
     assert!(again.diagnostics.is_empty(), "{:?}", again.diagnostics);
 }
 
+#[cfg(unix)]
+#[test]
+fn an_export_closes_the_arc_folder_to_other_accounts() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = bundle();
+    let s = store_in(b.path());
+    populate(&s, false);
+    let arc = b.path().join("arc");
+    for _ in ["new", "opened again"] {
+        export_snapshots(&s, b.path()).unwrap();
+        let mode = std::fs::metadata(&arc).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+        std::fs::set_permissions(&arc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
 #[test]
 fn live_database_is_never_exported() {
     let b = bundle();

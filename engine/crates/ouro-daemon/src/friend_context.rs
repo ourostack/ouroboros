@@ -13,8 +13,8 @@
 //! a transport display name never links anything.
 
 use ouro_arc::{
-    KIND_CARES, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS, KIND_NOTES, KIND_OBLIGATIONS,
-    KIND_OBLIGATIONS_INNER, KIND_PACKETS, MemoryHit, day_from_ms,
+    KIND_CARES, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS, KIND_KEPT_WORDS, KIND_NOTES,
+    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS, MemoryHit, day_from_ms,
 };
 use ouro_core::friend_files::read_friends;
 use ouro_sense_host::friends::ExternalId;
@@ -75,6 +75,7 @@ pub(crate) fn kind_label(kind: &str) -> &str {
         KIND_HABITS => "habit",
         KIND_DIARY => "diary",
         KIND_NOTES => "note",
+        KIND_KEPT_WORDS => "kept-words",
         KIND_FRIENDS => "friend",
         other => other,
     }

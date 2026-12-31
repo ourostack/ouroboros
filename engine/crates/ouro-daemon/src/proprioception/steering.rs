@@ -23,6 +23,8 @@ pub struct Steering {
     /// What each session has read of the others, whole and as the gist. Kept in memory: after a
     /// restart a session starts over with the board's first look.
     read: Mutex<HashMap<(String, bool), Read>>,
+    /// Whether only Family reads a session whose turn goes on after a restart, until it looks.
+    resumed: Mutex<HashMap<String, bool>>,
     /// The tools each live turn ran up to its last finished step.
     ran: Mutex<HashMap<String, Vec<TurnTools>>>,
 }
@@ -45,6 +47,7 @@ impl Steering {
             sense_host,
             sink,
             read: Mutex::new(HashMap::new()),
+            resumed: Mutex::new(HashMap::new()),
             ran: Mutex::new(HashMap::new()),
         }
     }
@@ -84,6 +87,7 @@ impl Steering {
         starts: bool,
     ) -> (HashSet<String>, bool) {
         let old = |at: Option<u64>| at.is_none_or(|at| at < since_ms);
+        self.resumed().remove(reader.0);
         let mut readers = self.read.lock().unwrap_or_else(PoisonError::into_inner);
         readers.retain(|_, read| {
             read.saved.retain(|_, at| *at >= since_ms);
@@ -110,7 +114,21 @@ impl Steering {
     pub(crate) fn whole(&self, session: &str) -> bool {
         let readers = self.read.lock().unwrap_or_else(PoisonError::into_inner);
         let looked = |whole| readers.get(&(session.into(), whole))?.looked_ms;
-        looked(true) > looked(false)
+        match (looked(true), looked(false)) {
+            (None, None) => self.resumed().get(session) == Some(&true),
+            (whole, gist) => whole > gist,
+        }
+    }
+
+    /// [`Self::whole`] for a turn that goes on from an approval. Before the session has looked, as
+    /// after a restart, `opened_whole` answers: how the turn's saved opening says it began.
+    pub(crate) fn goes_on(&self, session: &str, opened_whole: bool) -> bool {
+        self.resumed().insert(session.into(), opened_whole);
+        self.whole(session)
+    }
+
+    fn resumed(&self) -> MutexGuard<'_, HashMap<String, bool>> {
+        self.resumed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The history that holds what `reader`'s turn was shown is saved: it has read it.

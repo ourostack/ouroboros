@@ -10,6 +10,7 @@ mod copies;
 #[path = "common/copy_repos.rs"]
 mod copy_repos;
 mod daemon_cache_and_context;
+mod daily_read;
 mod events;
 mod experiments;
 mod family_shell;

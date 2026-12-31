@@ -340,7 +340,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
 }
 
 /// Whether the harness, not a person, put `text` on the user side.
-fn harness_wrote(text: &str) -> bool {
+pub(crate) fn harness_wrote(text: &str) -> bool {
     [
         CONTINUE_PROMPT,
         THOUGHT_ONLY_PROMPT,
@@ -587,6 +587,28 @@ pub(crate) fn opened_in_group(message: &Message) -> bool {
             .take_while(|line| !line.starts_with("trust: "))
             .any(|line| line == "chat: group" || line.starts_with("chat: group ("))
     })
+}
+
+/// The trust of whoever opened the turn that `message` starts.
+pub(crate) fn opened_by(message: &Message) -> Option<Trust> {
+    turn_context_of(message).and_then(trust_of)
+}
+
+/// Whether nobody below Family reads the chat of `history`, by how its newest turn opened, or
+/// `None` when that isn't known; and when that turn began. A turn the agent or this machine began
+/// says nothing of who reads the chat.
+pub(crate) fn family_alone(history: &[Message]) -> Option<(bool, Option<u64>)> {
+    let newest = history
+        .iter()
+        .rev()
+        .find(|m| turn_context_of(m).is_some() && opened_by(m) != Some(Trust::Own))?;
+    let group = opened_in_group(newest) || newest.group_all_family.is_some();
+    let writer = opened_by(newest)?;
+    let alone = !writer.is_guest() && (!group || newest.group_all_family == Some(true));
+    Some((
+        alone,
+        turn_context_of(newest).and_then(|c| evidence_of(c).0),
+    ))
 }
 
 /// A continuation must start with the questions from before this turn's own sends.

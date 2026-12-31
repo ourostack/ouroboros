@@ -167,7 +167,7 @@ pub(crate) fn where_it_goes(
         "counting_companies": "count each company once, even when it plays two parts, such as GitHub for the model and for sync; a server or relay the owner runs is not a company",
         "model_providers": {
             "names": lanes.map(LanesNow::providers),
-            "get": "the chat, the agent's instructions and what its tools return, on every turn; which provider and model each lane uses, and what it falls back to, is in `lanes`",
+            "get": "the chat, the agent's instructions and what its tools return, on every turn; which provider and model each lane uses, and what it falls back to, is in `lanes`. Once a day, outside any turn, the inner lane's provider (the outward lane's when no inner lane is set up) also gets the last day of each chat in which someone the agent knows wrote, with what others and the agent said there, and its notes, diary and kept lines about that person, to keep what was missed",
         },
         "messaging": "`carried_by` on the entry in `senses.entries` for the sense this chat came in on; null means not known. Whether they keep copies isn't known unless the entry says so",
         "also": [
@@ -175,7 +175,7 @@ pub(crate) fn where_it_goes(
             "a tool server in `mcp_servers` gets what the agent sends it",
             "voice notes are turned into text on this machine",
         ],
-        "kept_here": "the agent's own record of its chats is a database on this machine; that doesn't keep a chat from the companies here",
+        "kept_here": "the agent's own record of its chats is a database on this machine. Once a day it also keeps lines of what people wrote, word for word with who and when, in that database and in `arc/`; that doesn't keep a chat from the companies here",
         "backups": backups(bundle),
         "sync": sync(bundle, now_ms, guest),
         "other_machines": other_machines(bundle, now_ms),
@@ -252,7 +252,7 @@ fn sync(bundle: &Path, now_ms: u64, guest: bool) -> Value {
     json!({
         "on": true,
         "to": push_url(bundle, remote).map_or("not known: git names no address for it", |url| git_host(&url)),
-        "copies": "the agent's files: its notes, friend records and `arc/` snapshots. Notes can hold what was said in a chat. The chat database itself is not pushed. When the agent runs on more machines, sealed messages between them pass through the same repository. Who can open that repository isn't known here, so don't call it private",
+        "copies": "the agent's files: its notes, friend records and `arc/` snapshots. Notes can hold what was said in a chat, and `arc/` holds the lines kept once a day of what people wrote, word for word with who and when. The chat database itself is not pushed. When the agent runs on more machines, sealed messages between them pass through the same repository. Who can open that repository isn't known here, so don't call it private",
         "last_tried": when(&last["at_ms"]),
         "last_pushed": when(&last["pushed"]["at_ms"]),
         "problem": problem,
