@@ -335,7 +335,7 @@ describe("Telegram text-terminal delivery causality", () => {
     } finally {
       await app.stop()
     }
-  }, 20_000)
+  })
 
   it.each([true, false])("counts a saved settle only when Telegram accepted its answer (accepted: %s)", async (accepted) => {
     harness.runAgent.mockImplementationOnce(async (messages, callbacks) => {
@@ -418,7 +418,7 @@ describe("Telegram text-terminal delivery causality", () => {
     } finally {
       await app.stop()
     }
-  }, 20_000)
+  })
 
   it("retries only a failed final after a successful mid-turn speak and binds both accepted effects", async () => {
     const nerves = vi.spyOn(nervesRuntime, "emitNervesEvent")
@@ -477,7 +477,7 @@ describe("Telegram text-terminal delivery causality", () => {
     } finally {
       await app.stop()
     }
-  }, 20_000)
+  })
 
   it("does not replay a failed mid-turn speak after the final answer succeeds", async () => {
     const nerves = vi.spyOn(nervesRuntime, "emitNervesEvent")
@@ -527,5 +527,5 @@ describe("Telegram text-terminal delivery causality", () => {
     } finally {
       await app.stop()
     }
-  }, 20_000)
+  })
 })

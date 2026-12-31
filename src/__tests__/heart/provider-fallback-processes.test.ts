@@ -75,7 +75,7 @@ it("delivers one backup and one chain-failed message across simultaneous process
   await runTogether(root, inbox, [now + 2 * 60 * 60_000], "recover")
   await runTogether(root, inbox, [now + 25 * 60 * 60_000], "fail")
   expectDeliveries(2)
-}, 30_000)
+})
 
 it("lets the next process retry both notices if neither was delivered or queued", async () => {
   const root = mkdtempSync(join(tmpdir(), "provider-retry-"))
@@ -89,4 +89,4 @@ it("lets the next process retry both notices if neither was delivered or queued"
     expect.stringContaining("answering on MiniMax (backup)"),
     expect.stringContaining("I can't answer anyone right now"),
   ])
-}, 30_000)
+})

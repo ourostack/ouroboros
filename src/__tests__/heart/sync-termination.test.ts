@@ -142,7 +142,7 @@ describe("signals during a sync", () => {
       if (group) killGroup(group.pgid)
       child.kill("SIGKILL")
     }
-  }, 30_000)
+  })
 
   it("a process.once stop handler still finishes its graceful shutdown, and the sync children are dead", async () => {
     // Like telegram-entry.ts: process.once("SIGTERM", stop), where stop is async.
@@ -182,7 +182,7 @@ describe("signals during a sync", () => {
       if (group) killGroup(group.pgid)
       child.kill("SIGKILL")
     }
-  }, 30_000)
+  })
 
   it("a signal in a process that handles it itself aborts the push without exiting", async () => {
     const { agent, started, gate } = setup()
@@ -209,7 +209,7 @@ describe("signals during a sync", () => {
       fs.writeFileSync(gate, "")
       if (group) killGroup(group.pgid)
     }
-  }, 30_000)
+  })
 
   it("the daemon's handler aborts the push directly", async () => {
     const { agent, started, gate } = setup()
@@ -231,7 +231,7 @@ describe("signals during a sync", () => {
       fs.writeFileSync(gate, "")
       if (group) killGroup(group.pgid)
     }
-  }, 30_000)
+  })
 
   /**
    * Records the signals (not the existence probes) sent to one process group.
@@ -278,7 +278,7 @@ describe("signals during a sync", () => {
       fs.writeFileSync(gate, "")
       if (group) killGroup(group.pgid)
     }
-  }, 30_000)
+  })
 
   it("sends no SIGKILL to a group the SIGTERM ended, and stops probing it", async () => {
     const { agent, started, gate } = setup()
@@ -307,7 +307,7 @@ describe("signals during a sync", () => {
       fs.writeFileSync(gate, "")
       if (group) killGroup(group.pgid)
     }
-  }, 30_000)
+  })
 
   it("at the grace, sends no SIGKILL when the group is already gone, even before a probe saw it", async () => {
     const { agent, started, gate } = setup()
@@ -334,7 +334,7 @@ describe("signals during a sync", () => {
       fs.writeFileSync(gate, "")
       if (group) killGroup(group.pgid)
     }
-  }, 30_000)
+  })
 
   it("counts a group as still there when the probe is refused (a member this uid cannot signal)", () => {
     const refused = (): never => {
@@ -374,5 +374,5 @@ describe("signals during a sync", () => {
       for (const { gate } of [first, second]) fs.writeFileSync(gate, "")
       for (const pgid of groups) killGroup(pgid)
     }
-  }, 30_000)
+  })
 })

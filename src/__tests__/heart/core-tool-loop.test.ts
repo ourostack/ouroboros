@@ -941,7 +941,7 @@ describe("runAgent tool loop guard", () => {
     }))
   })
 
-  describe("a blocked settle with report_failure unused (#1660)", { timeout: 30_000 }, () => {
+  describe("a blocked settle with report_failure unused (#1660)", () => {
     const settleCall = (args: Record<string, unknown>, id = "call_blocked") => makeStream([makeChunk(undefined, [{
       index: 0, id, function: { name: "settle", arguments: JSON.stringify(args) },
     }])])
@@ -1001,7 +1001,7 @@ describe("runAgent tool loop guard", () => {
     })
   })
 
-  describe("settle's check-back", { timeout: 30_000 }, () => {
+  describe("settle's check-back", () => {
     const settleCall = (args: Record<string, unknown>, id = "call_check_back") => makeStream([makeChunk(undefined, [{
       index: 0, id, function: { name: "settle", arguments: JSON.stringify(args) },
     }])])

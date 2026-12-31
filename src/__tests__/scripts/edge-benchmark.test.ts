@@ -519,7 +519,7 @@ describe("edge-benchmark timing confirmation", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
-  }, 20_000)
+  })
 
   it("judges only the initially failing rows and identifies other repeat regressions", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "edge-confirm-rows-"))
@@ -585,7 +585,7 @@ describe("edge-benchmark timing confirmation", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
-  }, 20_000)
+  })
 
   it("keeps failed or incomplete confirmations visible standalone and in file or directory baselines", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "edge-confirm-errors-"))
@@ -611,7 +611,7 @@ describe("edge-benchmark timing confirmation", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
-  }, 20_000)
+  })
 
   it("does not apply a saved CLI confirmation to an unmeasured regression against another baseline", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "edge-confirm-baseline-"))
@@ -644,7 +644,7 @@ describe("edge-benchmark timing confirmation", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
-  }, 20_000)
+  })
 
   it("remeasures a transient slow version command, but still fails a sustained slowdown", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "edge-timing-cli-"))
@@ -699,7 +699,7 @@ process.stdout.write("0.0.0\\n")
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
-  }, 30_000)
+  })
 })
 
 describe("time-to-socket resolution", () => {

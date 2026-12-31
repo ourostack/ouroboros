@@ -97,7 +97,7 @@ describe("managed local Teams tunnel", () => {
     const f = fixture("not-ready")
     await exitsForRecovery(f, 12000)
     expect(f.calls()).not.toContain('"bot"')
-  }, 15000)
+  })
 
   it("exits after registration failures instead of claiming readiness", async () => {
     const f = fixture("register-failure")

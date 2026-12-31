@@ -281,7 +281,7 @@ describe("daemon socket client", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()))
       fs.rmSync(root, { recursive: true, force: true })
     }
-  }, 7_000)
+  })
 
   it("enforces an absolute deadline when the daemon trickles response bytes", async () => {
     vi.resetModules()

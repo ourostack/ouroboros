@@ -300,7 +300,7 @@ afterEach(() => {
   for (const directory of roots.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
-describe("production-composed Telegram approval lifecycle", { timeout: 20_000 }, () => {
+describe("production-composed Telegram approval lifecycle", () => {
   useSampleProduct({
     tools: {
       ...ownerRestartTools,

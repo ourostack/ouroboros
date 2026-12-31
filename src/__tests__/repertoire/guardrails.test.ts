@@ -1612,7 +1612,7 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       expect(psycheFileClass(target, agentRoot)).toBe("identity")
       expect(guardInvocation("write_file", { path: target }, { readPaths: new Set([target]), agentRoot, ...family("telegram") })).toEqual({ allowed: true })
       expect(guardInvocation("write_file", { path: target }, { readPaths: new Set([target]), agentRoot, ...family("telegram", { trustLevel: "friend" }) })).toEqual({ allowed: false, reason: REFUSAL })
-    }, 30_000)
+    })
 
     it("treats a TACIT that links to SOUL as SOUL", async () => {
       const agentRoot = tempBundle()
@@ -1656,7 +1656,7 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       expect(guardInvocation("write_file", { path: target }, { readPaths: new Set(), agentRoot, ...family("telegram") })).toMatchObject({ allowed: false, reason: expect.stringContaining("protected") })
       expect(guardInvocation("write_file", { path: path.join(agentRoot, "plain.md") }, { readPaths: new Set(), agentRoot, ...family("telegram") })).toEqual({ allowed: true })
-    }, 30_000)
+    })
 
     it("creates TACIT when it does not exist yet", async () => {
       const agentRoot = tempBundle()
@@ -1828,7 +1828,7 @@ describe("protected folders resolve paths the way the file tools do", () => {
     for (const tool of ["write_file", "edit_file"]) {
       expect(guardInvocation(tool, { path: target }, ctx(target)), tool).toMatchObject({ allowed: false, reason: expect.stringContaining("protected") })
     }
-  }, 30_000)
+  })
 
   it("refuses a case alias of the psyche folder that the filesystem resolves to it", async () => {
     vi.spyOn(fs.realpathSync, "native").mockImplementation(((p: fs.PathLike) => {
@@ -1930,7 +1930,7 @@ describe("protected folders resolve paths the way the file tools do", () => {
       expect(guardInvocation("write_file", { path: target }, ctx(target)), target).toEqual({ allowed: true })
     }
     expect(guardInvocation("write_file", { path: `${root}/notes/x.md` }, { readPaths: new Set(), agentRoot: root, trustLevel: "family" })).toEqual({ allowed: true })
-  }, 30_000)
+  })
 
   describe("canonicalTarget", () => {
     it("returns an absolute path's own lexical and canonical forms", async () => {

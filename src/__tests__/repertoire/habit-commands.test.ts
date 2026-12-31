@@ -66,7 +66,7 @@ describe.skipIf(process.platform === "win32")("the commands habits run", () => {
     await ended
     await allGone(pids)
     expect(fs.readdirSync(folder)).toEqual([])
-  }, 30_000)
+  })
 
   it("the next run stops what a crash left of this habit, and nothing else", async () => {
     const [left, other, reused] = await Promise.all([command(), command(), command()])
@@ -84,7 +84,7 @@ describe.skipIf(process.platform === "win32")("the commands habits run", () => {
     expect(fs.readdirSync(folder).sort()).toEqual(["12.json", `${other.pid}.json`].sort())
     await Promise.all([other, reused].map(({ pid }) => stopProcessTree(pid)))
     await allGone([...other.pids, ...reused.pids])
-  }, 30_000)
+  })
 
   it("leaves alone a command that is replacing the daemon, and the next run waits for that", async () => {
     const [{ pid, pids }, ouro] = await Promise.all([command(), command()])
@@ -122,7 +122,7 @@ describe.skipIf(process.platform === "win32")("the commands habits run", () => {
     await stopProcessTree(ouro.pid)
     await waited
     await allGone([...pids, ...ouro.pids])
-  }, 30_000)
+  })
 
   it("does not wait for good for an ouro that hangs", async () => {
     const [left, ouro] = await Promise.all([command(), command()])
@@ -139,7 +139,7 @@ describe.skipIf(process.platform === "win32")("the commands habits run", () => {
     await allGone(left.pids)
     expect(ouro.pids.every(alive)).toBe(true)
     await stopProcessTree(ouro.pid)
-  }, 30_000)
+  })
 
   it("never stops a command that this daemon itself was started by", async () => {
     // An `ouro up` in the command starts the daemon, so the command is above it. Here it is above this process.
@@ -174,7 +174,7 @@ describe.skipIf(process.platform === "win32")("the commands habits run", () => {
     fs.writeFileSync(file, record)
     await (await fresh()).stopLeftHabitCommands("butler", "daily")
     await allGone([left])
-  }, 30_000)
+  })
 
   it("on a Mac, notes a start time that reads the same in every language and time zone", async () => {
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!
