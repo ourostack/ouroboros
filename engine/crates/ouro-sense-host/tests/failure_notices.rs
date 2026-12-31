@@ -492,6 +492,8 @@ fn a_blocked_message_answered_late_is_named_by_when_it_came_in() {
             session: "chat:orchard",
             joined: 0,
             group: true,
+            reason: "refusal",
+            tried: &[],
         };
         let redactor = ouro_core::redact::SecretRedactor::new();
         ouro_sense_host::runner::refusal_notice(

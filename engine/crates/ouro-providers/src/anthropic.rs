@@ -118,7 +118,7 @@ impl ModelExecutor for AnthropicProvider {
             cancel,
         );
         // Not looked up: a model this key can't use is told by the one try it gets.
-        crate::refusal_fallback::naming_fallback(answer, request, None)
+        crate::refusal_fallback::naming_fallback(answer, request, None, cancel)
     }
 }
 

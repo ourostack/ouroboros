@@ -141,6 +141,10 @@ pub struct Waits<'a> {
     /// How many more messages the blocked turn had taken in.
     pub joined: usize,
     pub group: bool,
+    /// The category the provider gave, `refusal` when it passed none on.
+    pub reason: &'a str,
+    /// Every model it went to, when that is known.
+    pub tried: &'a [ouro_core::TriedModel],
 }
 
 /// The agent's task after a refusal. With `waits` it tells them, in the agent's own words, which
@@ -196,16 +200,35 @@ pub fn refusal_notice(
             1 => ", with one more message".into(),
             n => format!(", with {n} more messages"),
         };
+        let tried: Vec<_> = (waits.tried.iter())
+            .map(ouro_core::TriedModel::describe)
+            .collect();
+        let tried = match (tried.is_empty(), waits.reason) {
+            (false, _) => format!(
+                "{}. Each was asked once, with nothing changed",
+                tried.join("; ")
+            ),
+            (true, "refusal") => "which model isn't known here, and no reason was passed on".into(),
+            (true, reason) => {
+                format!("which model isn't known here; the reason given was {reason}")
+            }
+        };
         let under = (waits.to.in_reply_to.as_deref()).map_or_else(String::new, |id| {
-            format!(" It was in a reply thread, so send this with `in_reply_to` `{id}`.")
+            format!("\n- Where: it was in a reply thread, so send this with `in_reply_to` `{id}`.")
         });
-        task.title = "Tell them where a blocked message stands".into();
+        task.title = "Tell them what happened to a blocked message".into();
         task.prompt = format!(
-            "The model provider blocked your turn on a message from {who} in this chat. It came in at about {at}{more}. (For you only, never for them: `{message}`.) Your turn was stopped before you finished, and nothing will answer that message by itself. They may have had a fixed notice that you stopped, and nothing more about it. \
-             Tell them now in a sentence or two of your own, as you would say it to them: which message you mean, by about when they wrote it; that you couldn't finish answering it and won't come back to it by yourself; and, if you know, where the thing they are waiting for stands. For example: \"I couldn't finish answering your message from about 5, and I won't be coming back to it on my own. The shelf is half drilled, and that carries on.\" \
-             Go only by the exchange above and what this turn shows you. Leave out where it stands if that isn't shown, and give a clock time only if you know their time zone. What was sent or finished before the block still stands, so don't say that nothing was done. \
+            "A message in this chat was blocked, and whoever wrote it is waiting. They know nothing of it yet unless the exchange above shows otherwise.\n\
+             What is known:\n\
+             - Message: from {who}, came in at about {at}{more}. (`{message}` is for you only.)\n\
+             - Blocked by: the model provider's safety check, before your turn was finished. Such a check can be wrong, and it reads the whole chat, so what set it off isn't known.\n\
+             - Asked: {tried}.\n\
+             - Said or done before the block: what the exchange above says of that turn, which still stands. If it says nothing, that isn't known.\n\
+             - Next: nothing will answer it by itself. Whatever they write next goes to your usual model as always.{under}\n\
+             Tell them now, in your own words and in a sentence or two, the way you talk to them: which message you mean, that it was blocked and by whom, that the other models were tried if they were, that no answer to it is coming by itself, and where the thing they want stands if you know. \
+             Go only by what is here. Leave out what isn't known, and give a clock time only if you know their time zone. \
              You can't see the blocked words. Don't look for them, and don't ask for them again or reworded so that they get through. \
-             Rest if they have already been told this about that message, or it has been answered. The fixed notice alone isn't that.{under}"
+             Rest if they have already been told this about that message, or it has been answered."
         );
         task.target_sense = Some(waits.to.sense.clone());
         task.target_conversation_id = Some(waits.to.conversation_id.clone());

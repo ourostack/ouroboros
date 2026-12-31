@@ -810,6 +810,8 @@ struct Inner {
     action_seq: AtomicU64,
     alerts: Mutex<Vec<Alert>>,
     receipt_save_failed: AtomicBool,
+    /// Somebody waits to hear from the agent that their message was blocked.
+    tells: AtomicBool,
     /// Turns the model could not answer, waiting to be replayed.
     replays: Replays,
 }
@@ -1122,6 +1124,7 @@ impl Host {
                 action_seq: AtomicU64::new(1),
                 alerts: Mutex::new(Vec::new()),
                 receipt_save_failed: AtomicBool::new(false),
+                tells: AtomicBool::new(false),
                 replays: Replays::new(),
             }),
         };
@@ -1513,6 +1516,12 @@ impl Host {
             ))
         });
         turns
+    }
+
+    /// Whether somebody has begun to wait, since this was last asked, for the agent to tell them
+    /// that their message was blocked. Its task is due at once.
+    pub fn take_tells(&self) -> bool {
+        self.inner.tells.swap(false, Ordering::SeqCst)
     }
 
     /// Whether someone's turn is still getting ready to ask its model, `within_ms` of when the host
@@ -3204,6 +3213,7 @@ impl Host {
             sent: 0,
             notices: 0,
             asked: String::new(),
+            tried: Vec::new(),
             check_imessage: false,
             recovering: false,
             recovery_failed: false,
@@ -3612,6 +3622,7 @@ impl Host {
         );
         let died = ran.as_ref().err().copied();
         ctx.stalled = died.is_some();
+        ctx.tried = cancel.models_tried();
         let reply = ran.unwrap_or_else(stood_still);
         self.close_mailbox(ck, &reply, &cancel, None);
         let barged_in = cancel.is_cancelled();
@@ -3879,7 +3890,10 @@ impl Host {
                     || overheard
                     || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true);
                 // Another agent gets the fixed notice alone, or two could go on telling each other.
-                let told = !quiet && !matches!(ctx.job.sense_id.as_str(), "a2a" | "voice");
+                // While sends are paused the agent couldn't tell anyone.
+                let told = !quiet
+                    && !matches!(ctx.job.sense_id.as_str(), "a2a" | "voice")
+                    && self.check_unprompted(&ctx.job.sense_id).is_ok();
                 let to = (told.then(|| self.reply_to(ctx.job, &ctx.session_id))).flatten();
                 // Those that joined it while it ran, and those it was already waiting with.
                 let mut with_it: Vec<_> = store.joined_to(&key).unwrap_or_default();
@@ -3900,12 +3914,17 @@ impl Host {
                                 session: &ctx.session_id,
                                 joined: with_it,
                                 group: identity::is_group(&p.transport, &p.transport_meta),
+                                reason,
+                                tried: &ctx.tried,
                             }),
                             &self.inner.config.redactor,
                             now,
                         )
                     })
                     .transpose();
+                // The agent tells them itself. The fixed notice is for whoever it can't write to.
+                let tells = (notice.as_ref().ok().and_then(Option::as_ref))
+                    .is_some_and(|task| task.target_conversation_id.is_some());
                 if let Err(e) = notice.and_then(|task| {
                     store.refuse_turn(&key, reason, task.as_ref(), &joined, &notes, now)
                 }) {
@@ -3913,7 +3932,18 @@ impl Host {
                     return false;
                 }
                 ctx.refusal_settled = true;
-                if quiet {
+                if tells {
+                    self.inner.tells.store(true, Ordering::SeqCst);
+                    if let (Some(id), Some(shown)) = (stream_id, stream) {
+                        // Finishes what they saw it begin. What follows is a message of its own.
+                        self.deliver_notice(
+                            ctx,
+                            OutboundKind::StreamFinal,
+                            Some(id),
+                            &shown.buffer,
+                        );
+                    }
+                } else if quiet {
                     if let Some(id) = stream_id {
                         self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
                     }
@@ -4905,6 +4935,7 @@ impl Host {
         );
         let died = ran.as_ref().err().copied();
         ctx.stalled = died.is_some();
+        ctx.tried = cancel.models_tried();
         // Whether the answer was used up is read from the store below.
         let resumed = ran.unwrap_or_else(|still| ResumeReply {
             reply: stood_still(still),
@@ -8242,6 +8273,8 @@ struct Ctx<'a> {
     notices: u32,
     /// What the turn asked the model, quoted to a recovery turn if it fails.
     asked: String,
+    /// Who was asked, when its provider blocked it.
+    tried: Vec<ouro_core::TriedModel>,
     /// Keep the warning if a fresh read during clean recovery loses the owed row.
     check_imessage: bool,
     /// Whether this is the recovery turn after a failure, which is never itself recovered.

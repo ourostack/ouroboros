@@ -56,7 +56,7 @@ pub(crate) fn blocked_turn(
     if category != "refusal" && category != ModelError::UNLISTED_REFUSAL {
         why += &format!(" (the reason it gave: {category})");
     }
-    why += ", so that turn isn't shown here. Such blocks can be mistakes, but don't resend it, reword it or pass it on to get it through. If the same work keeps being blocked, stop, say so, and find a properly different way or a person for that part.";
+    why += ", so that turn isn't shown here. Such blocks can be mistakes, and the harness has asked the other models it may, so don't resend it, reword it or pass it on to get it through. If the same work keeps being blocked, stop, say so, and find a properly different way or a person for that part.";
 
     let joined = store.joined_to(key)?;
     let joined: Vec<_> = joined.iter().map(String::as_str).collect();

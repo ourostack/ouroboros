@@ -938,6 +938,11 @@ impl ModelExecutor for CopilotProvider {
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         let answer = self.ask(&*request.for_its_fallback()?, cancel);
-        crate::refusal_fallback::naming_fallback(answer, request, self.catalog.known_models())
+        crate::refusal_fallback::naming_fallback(
+            answer,
+            request,
+            self.catalog.known_models(),
+            cancel,
+        )
     }
 }

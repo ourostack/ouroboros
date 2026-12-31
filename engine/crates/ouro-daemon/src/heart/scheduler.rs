@@ -986,6 +986,35 @@ impl BackgroundScheduler {
         Some(self.daemon.credentials.wait_for(unread, due, now_ms))
     }
 
+    /// Nobody is left in silence: when the agent can't tell somebody that their message was blocked,
+    /// as when that turn is blocked too, the harness says it in the one fixed line. Its key is the
+    /// task's, so it goes out once.
+    fn say_it_stopped(
+        &self,
+        task: &ScheduledTask,
+        attempt: u32,
+        now_ms: u64,
+        (why, diagnostic): (String, String),
+    ) -> ReminderVerdict {
+        let (Some((sense, chat)), Some(host)) = (reminder_target(task), self.daemon.sense_host())
+        else {
+            return ReminderVerdict::Undelivered { why, diagnostic };
+        };
+        let key = format!("told:{}", task.id);
+        let recorder = self.daemon.outbound_recorder("scheduler");
+        match recorder.send(&host, sense, chat, crate::REFUSAL_REPLY, &key, None) {
+            Ok(_) => ReminderVerdict::Delivered,
+            Err(e) if attempt < MAX_REMINDER_ATTEMPTS => ReminderVerdict::Retry {
+                at_ms: now_ms.saturating_add(REMINDER_RETRY_BACKOFF_MS[0]),
+                why: format!("{why}, and the fixed notice didn't go out: {e}"),
+            },
+            Err(e) => ReminderVerdict::Undelivered {
+                diagnostic: format!("{diagnostic} The fixed notice didn't go out: {e}"),
+                why,
+            },
+        }
+    }
+
     /// Whether a person's turn is still getting ready. A background turn that started beside it
     /// would take the processor, memory and disk it needs.
     fn person_first(&self) -> bool {
@@ -1722,6 +1751,15 @@ impl BackgroundScheduler {
                 }
             }
         });
+        let verdict = match verdict {
+            Some(ReminderVerdict::Undelivered { why, diagnostic })
+                if claimed.task.id.starts_with("refusal-") =>
+            {
+                let why = (why, diagnostic);
+                Some(self.say_it_stopped(&claimed.task, attempt, finished_ms, why))
+            }
+            verdict => verdict,
+        };
 
         // A reminder's state follows its delivery, not just how the turn ended.
         let task_outcome = match verdict {
@@ -2189,7 +2227,8 @@ impl BackgroundScheduler {
                             let again = self.held_back.load(Ordering::SeqCst)
                                 && !self.person_first()
                                 && self.held_back.swap(false, Ordering::SeqCst);
-                            if !fired.is_empty() || again {
+                            let tells = (self.daemon.sense_host()).is_some_and(|h| h.take_tells());
+                            if !fired.is_empty() || again || tells {
                                 let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
                                 kicked.store(true, Ordering::SeqCst);
                                 cvar.notify_all();

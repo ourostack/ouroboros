@@ -7,7 +7,9 @@
 //! decides for itself. The request is never reworded or cut to get past one, and a category that the
 //! docs keep back ends it, whoever gives it.
 
-use ouro_core::exec::{ModelError, ModelFallback, ModelRequest, ModelStream, TriedModel};
+use ouro_core::exec::{
+    CancelToken, ModelError, ModelFallback, ModelRequest, ModelStream, TriedModel,
+};
 
 /// A model the sign-in lists, with what choosing between makers needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -81,7 +83,9 @@ pub(crate) fn naming_fallback(
     answer: Result<ModelStream, ModelError>,
     request: &ModelRequest,
     offered: Option<Vec<Offered>>,
+    cancel: &CancelToken,
 ) -> Result<ModelStream, ModelError> {
+    let cancel = cancel.clone();
     let from = request.model.clone();
     let handed_over = request.is_handed_over();
     let before = request.fallback.clone();
@@ -101,14 +105,15 @@ pub(crate) fn naming_fallback(
         let refused = outcome != TriedModel::NOT_ASKED;
         // What the usual model's provider said decides who is asked, and stands when nobody answers.
         let category = first.unwrap_or_else(|| outcome.clone());
-        if refused && !may_go_on(&outcome) {
-            return ModelError::Refused(outcome);
-        }
         let asked = before.as_ref().map_or(&from, |f| &f.to).clone();
         tried.push(TriedModel {
             model: asked,
-            outcome,
+            outcome: outcome.clone(),
         });
+        cancel.set_models_tried(tried.clone());
+        if refused && !may_go_on(&outcome) {
+            return ModelError::Refused(outcome);
+        }
         let is_new = |id: &str| !tried.iter().any(|t| plain(&t.model) == plain(id));
         let own = permitted(&plain(&from), &category)
             .iter()
@@ -173,15 +178,22 @@ mod tests {
     ) -> (Vec<String>, ModelError) {
         let mut request = ModelRequest::new("outward", model, Vec::new());
         let mut asked = vec![model.to_string()];
+        let cancel = CancelToken::new();
         for n in 0.. {
             let error = errors[n.min(errors.len() - 1)].clone();
-            match naming_fallback(Err(error), &request, offered.clone()).err() {
+            match naming_fallback(Err(error), &request, offered.clone(), &cancel).err() {
                 Some(ModelError::RefusedForNow { fallback, .. }) => {
                     assert_eq!(fallback.tried.len(), n + 1);
                     asked.push(fallback.to.clone());
                     request.fallback = Some(fallback);
                 }
-                end => return (asked, end.unwrap()),
+                end => {
+                    let tried = cancel.models_tried();
+                    let tried: Vec<_> = tried.iter().map(|t| &t.model).collect();
+                    // An error that is no block tells of nobody.
+                    assert!(tried.is_empty() || tried == asked.iter().collect::<Vec<_>>());
+                    return (asked, end.unwrap());
+                }
             }
         }
         unreachable!()

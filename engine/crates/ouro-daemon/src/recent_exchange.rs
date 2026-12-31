@@ -192,6 +192,12 @@ pub fn render_recent_exchange(session: &str, messages: &[Message], now_ms: u64) 
     let mut out = format!("Recent exchange in this chat ({session}), oldest first:");
     for i in shown {
         let s = &said[i];
+        // Why a turn was left out is the harness's own, and its end says what still stands.
+        if s.has_send_header && s.text.starts_with(ouro_core::message::LEFT_OUT) {
+            let flat = s.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            out.push_str(&format!("\n- {}", neutralize_turn_context_tags(&flat)));
+            continue;
+        }
         if s.has_send_header {
             out.push_str(&format!("\n- {}", one_line(&s.text)));
             continue;

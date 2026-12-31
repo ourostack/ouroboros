@@ -337,6 +337,8 @@ struct TurnSignals {
     open: Mutex<Vec<(u64, Alive)>>,
     opened: AtomicU64,
     waiting: AtomicU64,
+    /// Every model asked since one was last blocked ([`CancelToken::models_tried`]).
+    tried: Mutex<Vec<TriedModel>>,
     parent: Option<Arc<TurnSignals>>,
 }
 
@@ -747,6 +749,19 @@ impl CancelToken {
         }
         steering.read.push(id.into());
         true
+    }
+
+    /// Keeps who was asked for a blocked request, for whoever tells the person.
+    pub fn set_models_tried(&self, tried: Vec<TriedModel>) {
+        let kept = self.0.root().tried.lock();
+        *kept.unwrap_or_else(PoisonError::into_inner) = tried;
+    }
+
+    /// The models that a blocked request went to and what became of each, in order. Empty when no
+    /// provider said.
+    pub fn models_tried(&self) -> Vec<TriedModel> {
+        let kept = self.0.root().tried.lock();
+        kept.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Observe durable note IDs at a checkpoint without closing the live mailbox.

@@ -873,6 +873,11 @@ fn after_a_block(
             session: "teams:conv-owner",
             joined: 1,
             group,
+            reason: "cyber",
+            tried: &["claude-opus-5.6", "gpt-6.3-astra"].map(|model| ouro_core::TriedModel {
+                model: model.into(),
+                outcome: "cyber".into(),
+            }),
         }),
         &SecretRedactor::new(),
         t0,
@@ -947,6 +952,7 @@ fn whoever_was_blocked_hears_where_things_stand_in_the_agents_own_words() {
             "at about 2026-12-10T17:00:00Z, with one more message",
             "Is the shelf up yet?",
             "`in_reply_to` `thread-7`",
+            "Claude Opus 5.6: blocked, category cyber; Gpt 6.3 Astra: blocked, category cyber",
         ] {
             assert!(whole.contains(part), "{trust:?} no {part:?}: {whole}");
         }
@@ -997,14 +1003,14 @@ fn a_block_told_before_the_turn_broke_is_not_told_again() {
     sense.close(&daemon);
 }
 
-/// Blocked again, it stops there: no task about the task, and nothing said twice.
+/// Blocked again, the one fixed line goes out, once: no task about the task, and no silence.
 #[test]
 fn a_block_on_telling_them_ends_there_and_one_already_told_is_left_alone() {
     let rested = || {
         let why = json!({"reason": "they were told by hand"});
         Ok(call("r", "rest", why))
     };
-    for (blocked, status) in [(true, "failed"), (false, "rested")] {
+    for (blocked, status) in [(true, "completed"), (false, "rested")] {
         let dir = tempfile::tempdir().unwrap();
         let root = make_bundle(dir.path(), "again-agent", json!({}));
         let t0 = ms("2026-12-10T17:00:00Z");
@@ -1024,7 +1030,9 @@ fn a_block_on_telling_them_ends_there_and_one_already_told_is_left_alone() {
         clock.advance(24 * 3_600_000);
         scheduler.tick();
         assert_eq!(model.count(), 1);
-        assert!(sense.sent().is_empty());
+        let sent: Vec<_> = sense.sent().into_iter().map(|m| m.text).collect();
+        let fixed = [ouro_daemon::REFUSAL_REPLY];
+        assert_eq!(sent, if blocked { &fixed[..] } else { &[] });
         assert_eq!(store.list_scheduled_tasks().unwrap().len(), before);
         let done = store.get_scheduled_task(&task.id).unwrap().unwrap().body;
         assert_eq!(done.status, status);
