@@ -1,4 +1,5 @@
 name: rust-v2-macos
+run-name: a Mac for the merge queue, 8 pieces
 
 # The macOS half of rust-v2, for the merge queue. Each queue build asks for a Mac, and a Mac that comes tests whichever build
 # would land the most by then, which is often not the one that asked: engine/tools/queue_macos.py says why and how (#5604).
@@ -64,7 +65,8 @@ jobs:
         run: |
           curl -LsSf --retry 5 https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.155/cargo-nextest-0.9.155-universal-apple-darwin.tar.gz -o "$RUNNER_TEMP/nextest.tgz"
           echo "af610191a52cf5a939385b49f5bdb2eea2800235a19ec71ea2a0e4e34fe0fec2  $RUNNER_TEMP/nextest.tgz" | shasum -a 256 -c
-          tar xzf "$RUNNER_TEMP/nextest.tgz" -C ~/.cargo/bin
+          mkdir -p "$RUNNER_TEMP/bin" && tar xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Test the queue's builds, one piece after another
         env:
