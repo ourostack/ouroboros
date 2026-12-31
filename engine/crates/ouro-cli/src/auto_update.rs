@@ -733,6 +733,9 @@ impl Watch {
         }
         let tag = host.newer().ok().flatten()?;
         if self.failed.as_ref().is_some_and(|f| f.tag == tag) {
+            // For doctor, while the build before it is put back.
+            let why = format!("{tag} failed and is not tried again");
+            host.state().waits(host, &why);
             return None;
         }
         let installed = host.installed();
@@ -2998,6 +3001,8 @@ mod tests {
         world.urgent = Some(NEW);
         // So the restart onto the old build waits, and looks for urgent releases meanwhile.
         world.no_voice = 0..u64::MAX;
+        // Withdrawn after an hour, so that a job that did install it again would still end.
+        world.looks = vec![(0, Ok(Some(NEW))), (60, Ok(None))];
         let done = run(&world);
         assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
         assert_eq!(
