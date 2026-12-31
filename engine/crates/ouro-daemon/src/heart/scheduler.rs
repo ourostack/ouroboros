@@ -4207,6 +4207,133 @@ mod tests {
         assert_eq!(scheduler.tick().tasks_ran, ["start-lock"]);
     }
 
+    /// Records a message from `session` and starts its turn, which fails if it `fails`.
+    fn message(store: &ArcStore, session: &str, key: &str, fails: bool) {
+        let mut payload = serde_json::to_value(TurnRequest::new(session, "Hello?")).unwrap();
+        payload["owner"] = crate::hands::tools::child_registry::owner();
+        let event = ouro_arc::InboundEvent {
+            transport: "cli",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        store.record_inbound(&event, 1).unwrap();
+        store.begin_turn(key, 3, 1).unwrap();
+        if fails {
+            store.fail_turn(key, "no route", 3).unwrap();
+        }
+    }
+
+    fn wake_for_failed(store: &ArcStore, now_ms: u64) -> ScheduledTask {
+        store.wake_task(
+            format!("{}1", ouro_arc::UNANSWERED_WAKE),
+            "Messages that failed".into(),
+            "List them.".into(),
+            Trust::Family.as_str(),
+            now_ms,
+        )
+    }
+
+    #[test]
+    fn a_wake_that_was_put_off_settles_the_failed_messages_it_showed_in_the_end() {
+        for grows in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("changed-list.ouro");
+            bundle(&root, false);
+            let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+            let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+            let store = daemon.arc_store().unwrap();
+            message(&store, "ann", "ann-1", true);
+            if !grows {
+                message(&store, "bob", "bob-1", true);
+            }
+            let wake = wake_for_failed(&store, clock.now_ms());
+            store.create_local_task(&wake, None).unwrap();
+            let model = Arc::new(CountingModel(AtomicUsize::new(0)));
+            let scheduler = BackgroundScheduler::new(
+                Arc::clone(&daemon),
+                model.clone() as Arc<dyn ModelExecutor>,
+                SchedulerConfig::default(),
+            );
+            crate::TEST_FAIL_NEXT_HISTORY_READ_BUSY.with(|cell| cell.set(true));
+            assert!(scheduler.tick().tasks_ran.is_empty());
+            assert_eq!(model.0.load(Ordering::SeqCst), 0);
+
+            // Bob's message fails only now, or his next one runs and may show it.
+            match grows {
+                true => message(&store, "bob", "bob-1", true),
+                false => message(&store, "bob", "bob-2", false),
+            }
+            assert_eq!(scheduler.tick().tasks_ran, [wake.id.as_str()]);
+            assert_eq!(model.0.load(Ordering::SeqCst), 1);
+            let status = |key: &str| store.turn_attempt(key).unwrap().unwrap().status;
+            assert_eq!(status("ann-1"), TurnStatus::Abandoned);
+            let bob = match grows {
+                true => TurnStatus::Abandoned,
+                false => TurnStatus::Pending,
+            };
+            assert_eq!(status("bob-1"), bob, "grows: {grows}");
+            let left = store.get_scheduled_task(&wake.id).unwrap().unwrap().body;
+            assert_eq!(left.next_run_ms.is_some(), !grows, "{left:?}");
+        }
+    }
+
+    #[test]
+    fn a_wake_answered_under_a_lock_settles_what_it_told_on_the_next_pass_and_tells_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("told-lock.ouro");
+        bundle(&root, false);
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let store = Daemon::open(&root).unwrap().arc_store().unwrap();
+        message(&store, "ann", "ann-1", true);
+        let wake = wake_for_failed(&store, clock.now_ms());
+        let (_daemon, scheduler, model, _) =
+            answer_under_a_lock_that_outlasts_the_pass(&root, &clock, Some(&wake));
+        let status = || store.turn_attempt("ann-1").unwrap().unwrap().status;
+        assert_eq!(
+            status(),
+            TurnStatus::Pending,
+            "the lock did not outlast the pass"
+        );
+
+        scheduler.tick();
+        assert_eq!(status(), TurnStatus::Abandoned);
+        let task = store.get_scheduled_task(&wake.id).unwrap().unwrap().body;
+        assert_eq!(task.status, "completed");
+        clock.advance(600_000);
+        assert!(scheduler.tick().tasks_ran.is_empty());
+        assert_eq!(model.1.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_scheduled_run_does_not_need_to_note_failed_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("no-note.ouro");
+        bundle(&root, false);
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+        let store = daemon.arc_store().unwrap();
+        store
+            .create_scheduled_task(&task_due("no-note", clock.now_ms(), "every 30m", None))
+            .unwrap();
+        rusqlite::Connection::open(ouro_arc::bundle_db_path(&root))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER no_note BEFORE UPDATE ON inbound_journal \
+                 WHEN json_extract(NEW.payload, '$.read_failed') IS NOT NULL \
+                 BEGIN SELECT RAISE(ABORT, 'it can not be noted'); END",
+            )
+            .unwrap();
+        let scheduler = BackgroundScheduler::new(
+            Arc::clone(&daemon),
+            Arc::new(SyntheticModel) as Arc<dyn ModelExecutor>,
+            SchedulerConfig::default(),
+        );
+        let ran = scheduler.tick();
+        assert!(ran.errors.is_empty(), "{:?}", ran.errors);
+        let receipts = store.list_habit_receipts(Some("no-note")).unwrap();
+        assert_eq!(receipts[0].outcome, "completed");
+    }
+
     #[test]
     fn a_task_that_could_not_be_put_back_runs_on_the_next_pass() {
         let dir = tempfile::tempdir().unwrap();
