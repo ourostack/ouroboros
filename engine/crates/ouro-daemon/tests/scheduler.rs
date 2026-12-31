@@ -280,6 +280,11 @@ fn cron_and_interval_habits_fire_deterministically_with_manual_clock() {
     assert_eq!(model.count(), 1);
     assert_eq!(model.lanes(), vec!["inner"]);
     assert!(model.prompts()[0].contains("Check pulse."));
+    assert!(
+        model.prompts()[0].contains("report it with report_friction even if you found a way round")
+    );
+    assert!(model.prompts()[0].contains("mention the report in your result"));
+    assert!(model.prompts()[0].contains("An ordinary empty answer, a wrong request"));
 
     // Re-ticking at 08:30 does NOT double-fire pulse.
     let r2_again = scheduler.tick();
@@ -291,6 +296,9 @@ fn cron_and_interval_habits_fire_deterministically_with_manual_clock() {
     let r3 = scheduler.tick();
     assert_eq!(r3.habits_ran, vec!["pulse", "standup"]);
     assert_eq!(model.count(), 3);
+    assert!(
+        model.prompts()[1].contains("report it with report_friction even if you found a way round")
+    );
 
     // Advance 5m to 09:05 -> neither fires again (standup waits until Friday 09:00).
     clock.advance(5 * 60_000);
@@ -488,6 +496,11 @@ fn inner_lane_falls_back_to_outward_when_inner_is_unconfigured() {
     assert_eq!(r.tasks_ran, vec!["rem-outward"]);
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     assert_eq!(model.lanes(), vec!["outward"]);
+    assert!(
+        model.prompts()[0].contains("report it with report_friction even if you found a way round")
+    );
+    assert!(model.prompts()[0].contains("mention the report in your result"));
+    assert!(model.prompts()[0].contains("isn't a broken tool"));
 }
 
 #[test]
