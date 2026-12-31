@@ -384,7 +384,7 @@ impl Host {
         let store = &self.inner.store;
         let shown = |m: &OwedMessage| !store.unshown(turn, &m.inbound_key).unwrap_or(true);
         // Settling a message also settles the ones before it.
-        for m in owed.iter().take_while(|m| replied(m) && shown(m)) {
+        for m in owed.iter().take_while(|m| replied(m)).filter(|m| shown(m)) {
             let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
         }
     }
