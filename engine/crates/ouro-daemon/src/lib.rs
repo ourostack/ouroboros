@@ -7700,6 +7700,9 @@ impl Daemon {
         }
         let refused = match &outcome {
             Err(TurnError::Model(ModelError::Refused(reason))) => {
+                // Refused at its first step, nothing of it is saved yet, and the next turn
+                // couldn't be told that it was here. Every read hides its words.
+                checkpoint(&history);
                 Some(self.settle_refusal(req, key, reason, &history, listing.as_mut(), false))
             }
             _ => None,
