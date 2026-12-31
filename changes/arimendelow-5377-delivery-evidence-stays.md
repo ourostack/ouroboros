@@ -1,0 +1,1 @@
+A chat now hears an iMessage's words and latest delivery verdict again when the opening that first carried them was trimmed away, including when the provider says a request is too long and it is retried, so it isn't sent twice. A turn that resumes after an approval and then gets too long can still lose them.
