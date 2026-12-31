@@ -1,9 +1,9 @@
-//! How long a message with files may take. The sense that sends it and the host that waits for its
+//! How long a message that goes in parts may take: long text, files or both. The sense that sends it and the host that waits for its
 //! receipt both read these, so the host never gives up on a send that is still going.
 
 use std::time::Duration;
 
-/// The time each step of a message with files gets.
+/// The time each step of such a message gets.
 #[derive(Debug, Clone)]
 pub struct UploadTimes {
     /// To reach the service, on top of the time a file's size earns.

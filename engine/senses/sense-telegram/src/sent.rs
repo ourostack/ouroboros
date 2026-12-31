@@ -1,4 +1,4 @@
-//! How far each message with files got, kept in a file so a restart doesn't send a part again.
+//! How far each message got, kept in a file so a restart doesn't send a part again.
 //!
 //! The host sends a message it holds no receipt for again under the same key. Telegram takes a
 //! repeat as a new message, so only this record tells the two apart.
@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 // sends while the host still resends; raise it if a repeat ever gets past
 const REMEMBERED: usize = 512;
 
-/// How far one message with files got.
+/// How far one message got.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Progress {
     /// The message id of each part of the text that arrived.

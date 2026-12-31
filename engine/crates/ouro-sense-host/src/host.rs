@@ -100,10 +100,11 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 // for the response to reach us; margin is a guess, not a measured transport bound.
 const IMESSAGE_CHECK_BUDGET: Duration = Duration::from_secs(12);
 
-/// How long to wait for a message's receipt. A sense may upload its `files` one at a time.
+/// How long to wait for a message's receipt. A sense may send its text in several messages, and
+/// upload its files one at a time.
 fn receipt_timeout(transport: &str, attachments: &[AttachmentRef]) -> Duration {
     let files = attachments.len();
-    if transport == "telegram" && files > 0 {
+    if transport == "telegram" {
         return UploadTimes::default().whole_message(attachments.iter().map(|a| a.bytes));
     }
     // #4015, 2026-12-27: allow a second send for the caption if an older peer
@@ -6298,13 +6299,14 @@ impl Host {
 
     /// Settles an answer that will not be sent again as `unknown`: it may have partly landed.
     /// A streamed answer that could not be finished goes out whole as a new message, once, unless
-    /// it may already be there whole; anything else that said something is told to the agent on its next turn there.
+    /// part or all of it is already there for good; anything else that said something is told to the agent on its next turn there.
     fn give_up(&self, link: &SenseLink, params: &OutboundParams, refusal: &RpcError) -> bool {
         let key = params.idempotency_key.as_str();
         let _ = self.inner.store.quarantine_side_effect(key, self.now());
         let says_something = !params.text.trim().is_empty() || params.composed_ui.is_some();
-        let may_be_whole = refusal.code == code::UNCONFIRMED;
-        if params.kind == OutboundKind::StreamFinal && says_something && !may_be_whole {
+        let partial = refusal.data.as_ref().is_some_and(|d| d["partial"] == true);
+        let would_repeat = partial || refusal.code == code::UNCONFIRMED;
+        if params.kind == OutboundKind::StreamFinal && says_something && !would_repeat {
             self.emit("outbound_sent_whole", Level::Warn, &[("key", json!(key))]);
             let whole = OutboundParams {
                 idempotency_key: format!("{key}:whole"),
@@ -6315,7 +6317,7 @@ impl Host {
             return self.deliver_params(link, &whole, None, false);
         }
         if says_something {
-            self.tell_agent(params, &refusal.message);
+            self.tell_how_far(params, &refusal.message, partial);
         }
         true
     }
@@ -6326,6 +6328,12 @@ impl Host {
     /// replaces the note ([`Self::take_notes`]). Only answers: the agent already hears of a send
     /// of its own that failed, and a notice is the host's.
     fn tell_agent(&self, params: &OutboundParams, reason: &str) {
+        self.tell_how_far(params, reason, false);
+    }
+
+    /// [`Self::tell_agent`], where a `partial` reason says which parts arrived. Only the note says
+    /// that, so an owed message doesn't replace it.
+    fn tell_how_far(&self, params: &OutboundParams, reason: &str, partial: bool) {
         let key = params.idempotency_key.as_str();
         self.alert("outbound_failed", key, reason);
         if !key.starts_with("out:") {
@@ -6346,15 +6354,20 @@ impl Host {
         let reason = failure_detail(&self.inner.config.redactor, reason);
         let next = if params.transport == "imessage" {
             owed::CHECK_IMESSAGE
+        } else if partial {
+            "If it still matters, send only what didn't arrive."
         } else {
             "If it still matters, say it again."
         };
-        let note = format!(
-            "[Ouro: your earlier reply here may not have fully arrived ({reason}). They may have \
-             seen part of it or none. It began: \"{start}\". {next}]"
-        );
+        let came = if partial {
+            format!("only partly arrived ({reason}).")
+        } else {
+            format!("may not have fully arrived ({reason}). They may have seen part of it or none.")
+        };
+        let note = format!("[Ouro: your earlier reply here {came} It began: \"{start}\". {next}]");
         let chat = conv_key(&params.transport, &params.conversation_id);
-        self.leave_note(&chat, key, &note);
+        let kept_apart = format!("partial:{key}");
+        self.leave_note(&chat, if partial { &kept_apart } else { key }, &note);
     }
 
     fn leave_note(&self, ck: &str, key: &str, note: &str) {
@@ -8616,7 +8629,8 @@ mod card_tests {
             SEND_TIMEOUT * 12
         );
         assert!(receipt_timeout("a2a", &files(1, 9)) >= SEND_TIMEOUT * 2);
-        assert_eq!(receipt_timeout("telegram", &[]), SEND_TIMEOUT);
+        // The last part of a text starts up to 30 s in, and may take 30 s itself.
+        assert!(receipt_timeout("telegram", &[]) > Duration::from_secs(60));
         // 20 MB at 2 Mbps takes 80 s, and a picture may go twice.
         let twice = Duration::from_secs(160);
         assert!(receipt_timeout("telegram", &files(1, 20_000_000)) > twice);

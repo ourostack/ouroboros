@@ -224,6 +224,39 @@ fn a_stream_that_cannot_be_finished_is_sent_whole_as_a_new_message_once() {
     client.shutdown();
 }
 
+#[test]
+fn a_streamed_answer_partly_there_is_not_sent_whole_and_the_agent_hears_how_much() {
+    let (rig, turns) = rig_and_turns();
+    let sense = Scripted::new(|p, _| match p.kind {
+        OutboundKind::StreamFinal if p.idempotency_key.contains(":t1:") => {
+            let mut e = RpcError::new(code::RETRYABLE, "Only the first 1 of 2 parts arrived.");
+            e.data = Some(serde_json::json!({"partial": true}));
+            Err(e)
+        }
+        _ => Ok(()),
+    });
+    let client = connect_scripted(&rig, sense.clone());
+    // Or the end of connecting could answer t1 again, and that turn hear it instead of t2's.
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("t1", "tell me")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(sense.whole(OutboundKind::Message), 0, "{:?}", sense.kinds());
+    client.send_inbound(&dm("t2", "thanks")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let turns = turns.lock().unwrap();
+    assert!(
+        turns[1..].iter().any(
+            |t| t.contains("Only the first 1 of") && t.contains("send only what didn't arrive")
+        ),
+        "{turns:#?}"
+    );
+    assert!(
+        !turns.iter().any(|t| t.contains("say it again")),
+        "{turns:#?}"
+    );
+    client.shutdown();
+}
+
 /// A sense that restarted while sending cannot tell whether the answer landed.
 #[test]
 fn an_answer_that_may_already_be_there_is_not_sent_again_and_the_agent_hears_so() {
@@ -404,7 +437,7 @@ fn an_answer_a_crash_left_unconfirmable_wakes_the_agent_once_however_often_it_re
     }
     let brief = turns.lock().unwrap()[0].clone();
     assert!(
-        brief.contains("(you replied, but it may not have arrived; if it still matters, say it again):\n  > is it safe?"),
+        brief.contains("(you replied, but it may not have arrived; if it still matters, say again what didn't):\n  > is it safe?"),
         "{brief}"
     );
     let first = rig.store.get_side_effect("out:chat:chat-dm:t1:1").unwrap();

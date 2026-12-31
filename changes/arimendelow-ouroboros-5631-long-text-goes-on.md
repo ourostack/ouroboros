@@ -1,0 +1,1 @@
+On ouro-v2, a long Telegram message or reply that stops partway goes on from the part it stopped at when it is tried again, also after a restart, instead of starting over. The agent is told how much of it arrived, and a part that may have arrived is never sent again.
