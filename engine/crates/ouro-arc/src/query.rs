@@ -1,6 +1,7 @@
 //! Safe read-only SQLite queries (`arc_query`), database introspection stats, and
 //! `flight_events` retention compaction + `VACUUM`.
 
+use crate::blocked::{BlockedRuns, in_json};
 use crate::error::{ArcError, Result};
 use crate::places::SOURCES;
 use crate::schema;
@@ -13,6 +14,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params, params_from_i
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -162,6 +164,9 @@ pub static TABLES_IN_WORDS: LazyLock<String> = LazyLock::new(|| {
 pub struct QueryOptions {
     pub max_rows: usize,
     pub max_bytes: usize,
+    /// Leave out the words of messages and notes whose turn the model provider blocked. Shown to a
+    /// model, they could get its turn blocked too.
+    pub without_blocked: bool,
 }
 
 impl Default for QueryOptions {
@@ -169,6 +174,7 @@ impl Default for QueryOptions {
         Self {
             max_rows: DEFAULT_QUERY_MAX_ROWS,
             max_bytes: DEFAULT_QUERY_MAX_BYTES,
+            without_blocked: false,
         }
     }
 }
@@ -468,13 +474,174 @@ fn validate_readonly_sql(raw: &str) -> Result<String> {
     }
 }
 
-fn sql_cell_to_json(val: ValueRef<'_>, parse_json_col: bool) -> Value {
+const BLOCKED: &str = "[words left out: the model provider blocked a turn on this]";
+
+/// What turns the model provider blocked held.
+#[derive(Default)]
+struct Blocked {
+    /// The words too short for `runs`, and each as it reads inside JSON.
+    words: Vec<(String, String)>,
+    /// Any longer piece of them.
+    runs: BlockedRuns,
+    keys: std::collections::HashSet<String>,
+}
+
+impl Blocked {
+    /// Shorter words could be anybody's, so they are left out only of their own record.
+    const TELLING: usize = 12;
+
+    fn read(conn: &Connection) -> Result<Self> {
+        let mut query = conn.prepare(
+            "WITH blocked(whose, payload) AS (SELECT i.idempotency_key, i.payload \
+             FROM main.control_flags f JOIN main.inbound_journal i \
+             ON i.idempotency_key = substr(f.name, 14) \
+             WHERE f.name > 'turn-refused:' AND f.name < 'turn-refused;' AND f.value = 1) \
+             SELECT whose, json_extract(b.value, '$.text') FROM blocked, \
+             json_each(blocked.payload, '$.params.content_blocks') b \
+             UNION SELECT whose, json_extract(payload, '$.message') FROM blocked \
+             UNION SELECT j.idempotency_key, json_extract(j.receipt, '$.text') \
+             FROM main.control_flags f JOIN main.side_effect_journal j \
+             ON j.idempotency_key = substr(f.name, 12) AND j.action = 'steer' \
+             WHERE f.name > 'steer-read:' AND f.name < 'steer-read;'",
+        )?;
+        let rows = query.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?)))?;
+        let mut found = Self::default();
+        let mut long = Vec::new();
+        for row in rows {
+            let (key, words) = row?;
+            found.keys.insert(key);
+            let Some(words) = words.filter(|w| !w.trim().is_empty()) else {
+                continue;
+            };
+            if words.chars().count() < BlockedRuns::CHARS {
+                let inside = in_json(&words);
+                found.words.push((words, inside));
+            } else {
+                long.push(words);
+            }
+        }
+        found.runs = BlockedRuns::of(long.iter().map(String::as_str));
+        Ok(found)
+    }
+
+    /// `text` without them, or any long piece of them. `own` is whether it stands in the record
+    /// of a blocked turn. Inside JSON, each string is read as what it says, however deep, so what
+    /// is left is still JSON.
+    fn left_out(&self, text: &str, own: bool) -> Option<String> {
+        if self.keys.is_empty() {
+            return None;
+        }
+        let found = self.found(text, own);
+        // A blocked message that was JSON itself matches across the quotes, and only as written.
+        let is_json = |at: &Range<usize>| {
+            text[at.clone()].match_indices('"').any(|(quote, _)| {
+                let before = &text[..at.start + quote];
+                (before.len() - before.trim_end_matches('\\').len()).is_multiple_of(2)
+            })
+        };
+        let inside = |text: &str| {
+            let mut held = serde_json::from_str::<Value>(text).ok()?;
+            self.leave_out_of(&mut held, own).then(|| held.to_string())
+        };
+        if found.iter().any(is_json) {
+            // What is left may no longer be JSON to look inside, so more in there takes it all.
+            return match inside(text) {
+                Some(_) => Some(BLOCKED.into()),
+                None => Self::masked(text, found),
+            };
+        }
+        match inside(text) {
+            // What is left can be a field's name.
+            Some(text) => Self::masked(&text, self.found(&text, own)).or(Some(text)),
+            None => Self::masked(text, found),
+        }
+    }
+
+    /// Whether it held any.
+    fn leave_out_of(&self, held: &mut Value, own: bool) -> bool {
+        let mut any = false;
+        match held {
+            Value::String(text) => {
+                if let Some(shorter) = self.left_out(text, own) {
+                    *text = shorter;
+                    any = true;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    any |= self.leave_out_of(item, own);
+                }
+            }
+            Value::Object(fields) => {
+                for item in fields.values_mut() {
+                    any |= self.leave_out_of(item, own);
+                }
+            }
+            _ => {}
+        }
+        any
+    }
+
+    /// Where `text` repeats them, in order.
+    fn found(&self, text: &str, own: bool) -> Vec<Range<usize>> {
+        // The name of a field isn't what somebody wrote.
+        let of_json = serde_json::from_str::<Value>(text).is_ok();
+        let names_a_field = |at: &Range<usize>| {
+            let after = text[at.end..].trim_start_matches('\\').strip_prefix('"');
+            of_json
+                && text[..at.start].ends_with('"')
+                && after.is_some_and(|after| after.trim_start().starts_with(':'))
+        };
+        let mut found: Vec<_> = self.runs.find(text).collect();
+        for (words, inside) in &self.words {
+            if words.chars().count() >= Self::TELLING {
+                for form in [words, inside] {
+                    let whole = text.match_indices(form.as_str());
+                    let whole = whole.map(|(at, m)| at..at + m.len());
+                    found.extend(whole.filter(|at| !names_a_field(at)));
+                }
+            } else if own && text == words {
+                found.push(0..text.len());
+            } else if own {
+                let quoted = format!("\"{inside}\"");
+                let whole = text.match_indices(&quoted);
+                let whole = whole.map(|(at, m)| at + 1..at + m.len() - 1);
+                found.extend(whole.filter(|at| !names_a_field(at)));
+            }
+        }
+        found.sort_by_key(|at| at.start);
+        found
+    }
+
+    fn masked(text: &str, found: Vec<Range<usize>>) -> Option<String> {
+        let (mut out, mut done) = (String::new(), 0);
+        for at in &found {
+            if at.start > done || done == 0 {
+                out += &text[done..at.start];
+                out += BLOCKED;
+            }
+            done = done.max(at.end);
+        }
+        out += &text[done..];
+        (!found.is_empty()).then_some(out)
+    }
+}
+
+fn sql_cell_to_json(
+    val: ValueRef<'_>,
+    parse_json_col: bool,
+    without: impl Fn(&str) -> Option<String>,
+) -> Value {
     match val {
         ValueRef::Null => Value::Null,
         ValueRef::Integer(i) => json!(i),
         ValueRef::Real(f) => json!(f),
         ValueRef::Text(bytes) => {
-            let s = String::from_utf8_lossy(bytes);
+            let mut s = String::from_utf8_lossy(bytes);
+            // Before it is cut short, when they could no longer be told.
+            if let Some(shorter) = without(&s) {
+                s = shorter.into();
+            }
             if parse_json_col && let Ok(parsed) = serde_json::from_str::<Value>(&s) {
                 return parsed;
             }
@@ -517,6 +684,10 @@ fn execute_readonly_stmt(
             column.filter(|column| *column != at)
         })
         .collect();
+    let blocked = match opts.without_blocked {
+        true => Blocked::read(conn)?,
+        false => Blocked::default(),
+    };
     let mut rows_iter = stmt.query(params_from_iter(bind))?;
 
     let mut out_rows = Vec::new();
@@ -531,6 +702,17 @@ fn execute_readonly_stmt(
             break;
         }
         let mut obj = Map::with_capacity(col_count);
+        // Whether it is a blocked turn's, when the row says whose it is.
+        let mut own = None;
+        for (idx, col) in columns.iter().enumerate() {
+            if matches!(
+                col.as_str(),
+                "idempotency_key" | "inbound_key" | "id" | "key"
+            ) && let Ok(key) = row.get_ref(idx)?.as_str()
+            {
+                own = Some(own == Some(true) || blocked.keys.contains(key));
+            }
+        }
         for (idx, col) in columns.iter().enumerate() {
             let val = row.get_ref(idx)?;
             if let Some(column) = repeats[idx]
@@ -540,7 +722,13 @@ fn execute_readonly_stmt(
             }
             let should_parse =
                 parse_json_cols && matches!(col.as_str(), "body" | "payload" | "receipt");
-            obj.insert(col.clone(), sql_cell_to_json(val, should_parse));
+            // A row that doesn't say may be one, but only what people wrote is worth leaving out.
+            let own = own.unwrap_or(matches!(
+                col.as_str(),
+                "body" | "message" | "payload" | "receipt" | "text"
+            ));
+            let without = |text: &str| blocked.left_out(text, own);
+            obj.insert(col.clone(), sql_cell_to_json(val, should_parse, without));
         }
         let row_val = Value::Object(obj);
         let row_bytes = row_val.to_string().len() + 1;

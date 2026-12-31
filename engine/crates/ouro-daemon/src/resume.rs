@@ -13,6 +13,7 @@ use ouro_core::policy::ApprovalCheckpoint;
 use ouro_core::turn::GO_ON;
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_sense_host::relay;
+use std::collections::HashMap;
 
 /// The result of a call that was running when its turn was cut off, with no receipt to say how
 /// it ended.
@@ -22,7 +23,10 @@ const OUTCOME_UNKNOWN: &str = "interrupted: this call was running when the turn 
 
 const MARK: &str = ouro_core::effort::TURN_MARK;
 const NOTE_MARK: &str = "note:";
-pub(crate) const REFUSED: &str = "model refused the turn";
+/// How [`Message::removed`] starts for a turn the model provider blocked (see [`crate::left_out`]).
+pub(crate) const REFUSED: &str = "the model provider blocked your turn";
+/// What earlier versions wrote there, which saved histories still hold.
+const REFUSED_BEFORE: &str = "model refused the turn";
 
 /// A refusal can hide a whole span, including messages with no id. Use the full projection
 /// for affected histories and for notes, which have independent receipt rules.
@@ -47,21 +51,48 @@ pub(crate) fn needs_journal(message: &Message) -> bool {
 /// unrelated turns in the same session, so each opening starts a new span.
 pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_arc::Result<()> {
     let keys: Vec<_> = history.iter().filter_map(turn_key).collect();
-    let refused = store.refused_keys(&keys)?;
-    let mut hidden = false;
-    for message in history {
-        if let Some(key) = turn_key(message) {
-            hidden = refused.contains(key);
-        }
-        let suppress = match message.id.as_deref() {
-            Some(id) if id.starts_with(NOTE_MARK) => store.refused_steer_read(id)?.is_some(),
-            _ => hidden && !message.proactive_outbound,
+    let mut whys = HashMap::new();
+    for (key, category) in store.refused_keys(&keys)? {
+        let mut own = false;
+        let turn: Vec<_> = (history.iter())
+            .filter(|m| {
+                own = turn_key(m).map_or(own, |turn| turn == key);
+                own && !m.proactive_outbound
+            })
+            .cloned()
+            .collect();
+        let why = crate::left_out::blocked_turn(store, &key, &category, &turn)?;
+        whys.insert(key, why);
+    }
+    let of = |m: &Message| turn_key(m).map(|key| whys.get(key).cloned());
+    // Notes that waited for a turn come before its opening, and are told of with it.
+    let mut next: Vec<Option<String>> = Vec::with_capacity(history.len());
+    let mut coming = None;
+    for message in history.iter().rev() {
+        coming = of(message).unwrap_or(coming);
+        next.push(coming.clone());
+    }
+    next.reverse();
+    let mut hidden = None;
+    for (message, next) in history.iter_mut().zip(next) {
+        hidden = of(message).unwrap_or(hidden);
+        let why = match message.id.as_deref() {
+            Some(id) if id.starts_with(NOTE_MARK) => store
+                .refused_steer_read(id)?
+                .map(|_| next.unwrap_or_else(|| format!("{REFUSED} after it read a note"))),
+            _ => hidden.clone().filter(|_| !message.proactive_outbound),
         };
-        if suppress {
-            message.removed = Some(REFUSED.into());
+        if why.is_some() {
+            message.removed = why;
         }
     }
     Ok(())
+}
+
+/// Whether `message` is part of a turn the model refused.
+pub(crate) fn is_refused(message: &Message) -> bool {
+    (message.removed.as_deref())
+        .is_some_and(|why| why.starts_with(REFUSED) || why == REFUSED_BEFORE)
 }
 
 pub(crate) fn turn_key(message: &Message) -> Option<&str> {
