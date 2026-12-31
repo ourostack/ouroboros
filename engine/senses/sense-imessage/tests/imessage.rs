@@ -2893,9 +2893,12 @@ fn rejected_webhooks_increment_health_counter_and_redact_secrets() {
     assert!(!body_str.contains(bb_password));
     assert!(!body_str.contains("wrong-legacy-401"));
 
+    // Without a secret, only the shape of a BlueBubbles event tells it from another program's.
+    let event = r#"{"type":"new-message","data":{}}"#;
+
     // 3. 404 when a registered secret appears directly inside the path segment still redacts it.
     let res_path_secret =
-        ureq::post(&format!("http://{listen}/wrong/{hook_secret}")).send_string("{}");
+        ureq::post(&format!("http://{listen}/wrong/{hook_secret}")).send_string(event);
     assert!(matches!(res_path_secret, Err(ureq::Error::Status(404, _))));
 
     let (status, body) = get_health(listen).unwrap();
@@ -2907,7 +2910,7 @@ fn rejected_webhooks_increment_health_counter_and_redact_secrets() {
     assert!(!body.to_string().contains(hook_secret));
 
     // 4. 401 when no secret is presented reports missing webhook secret.
-    let res_missing = ureq::post(&format!("http://{listen}/webhook")).send_string("{}");
+    let res_missing = ureq::post(&format!("http://{listen}/webhook")).send_string(event);
     assert!(matches!(res_missing, Err(ureq::Error::Status(401, _))));
 
     let (status, body) = get_health(listen).unwrap();

@@ -45,6 +45,7 @@ mod set_effort;
 #[cfg(target_os = "macos")]
 mod sign_ins;
 mod state_upkeep;
+mod stray_posts;
 mod surface_usage;
 mod tasks_run_on_time;
 mod teams_endpoint;
