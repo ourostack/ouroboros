@@ -7253,6 +7253,11 @@ impl Daemon {
                 Some((start, ask))
             }
             Found::Reply(text) => {
+                // An earlier attempt ran them on a token of its own.
+                if let TurnMailbox::Caller(cancel) = &mailbox {
+                    let tools = receipts::ran(resume::own(&history, key));
+                    self.steering.note_ran(&req.session, cancel, tools);
+                }
                 self.save_history_cas(&req.session, &history, loaded.generation)?;
                 let mut done = report(key, "completed", &text);
                 done.delivered = resume::delivered(&history, key);
@@ -7596,8 +7601,8 @@ impl Daemon {
                 .note_cut(&chat_history.shown()[..trim.messages_dropped]);
         }
         let note_ran = |history: &[Message]| {
-            let tools = receipts::ran(history.get(mine..).unwrap_or_default());
-            self.steering.note_ran(&req.session, tools);
+            let tools = receipts::ran(resume::own(history.get(mine..).unwrap_or_default(), key));
+            self.steering.note_ran(&req.session, &cancel, tools);
         };
         note_ran(&history);
         let before = kept.len() + trim.messages_dropped;
@@ -7648,7 +7653,13 @@ impl Daemon {
                     .saved(self.clock.now_ms());
             }
         };
-        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
+        let handed_off = InTurn::begin(
+            &shared.arc,
+            &self.redactor,
+            &req.session,
+            &cancel,
+            req.trust,
+        );
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -8269,6 +8280,13 @@ impl Daemon {
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
+        let note_ran = |history: &[Message]| {
+            let (before, new) = history.split_at(turn_start.min(history.len()));
+            let earlier = original_key.iter().flat_map(|key| resume::own(before, key));
+            let tools = receipts::ran(earlier.chain(new));
+            self.steering.note_ran(&req.session, &cancel, tools);
+        };
+        note_ran(&history);
         let approvals = if listing.is_some()
             && let Some(key) = original_key.as_deref()
         {
@@ -8357,7 +8375,13 @@ impl Daemon {
         cancel.beat();
         let desk = Desk::seen_by(&view, self.clock.now_ms(), &self.shelf);
         cancel.beat();
-        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
+        let handed_off = InTurn::begin(
+            &shared.arc,
+            &self.redactor,
+            &req.session,
+            &cancel,
+            req.trust,
+        );
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -8397,6 +8421,7 @@ impl Daemon {
             self.tell_wrote(req, key, &deliveries(&steps), &wrote, true);
         }
         let mut saved_step = |history: &[Message]| {
+            note_ran(history);
             if let Some((host, key)) = &answering {
                 host.turn_saved(key);
                 let turn = history.get(opened..).unwrap_or_default();
