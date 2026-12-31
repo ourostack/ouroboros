@@ -742,6 +742,50 @@ describe("tools-awaiting", () => {
       }
     })
 
+    it.each([false, true])("leaves a replacement alone after peer authorization (tick: %s)", async (tick) => {
+      await file("another")
+      const replacement = readAwaitDefinition(agentRoot, name)!
+      const read = vi.spyOn(awaitFiles, "readAwaitDefinition").mockReturnValueOnce({
+        ...replacement, filed_for_friend_id: "peer", filed_from: "a2a", filed_from_key: "conv",
+      })
+      try {
+        const ctx = tick ? {
+          ...chat(), awaitTick: { awaitName: name, friendId: "peer", channel: "a2a", key: "conv", requestId: null },
+          relationshipAuthorization: { authorizedContextScopes: [], advertisedToolNames: ["resolve_await"], authorizeTool: vi.fn() },
+        } : chat()
+        expect((await correct(ctx, { ...correction, verdict: "yes" })).code).toBe("await-changed")
+        expect(mockDeliverAwaitAlert).not.toHaveBeenCalled()
+        expect(readAwaitDefinition(agentRoot, name)).toEqual(replacement)
+      } finally {
+        read.mockRestore()
+      }
+    })
+
+    it("keeps a corrected external event pending when the old decision reaches the tool", async () => {
+      vi.stubEnv("HOME", agentRoot)
+      try {
+        const wakeAt = "2099-01-01T00:00:00.000Z"
+        const event = recordExternalEvent({ agent: "slugger", source: "guard", eventType: "service", eventId: "books" })
+        const lease = claimExternalEvent(event.recordPath, { owner: "fixture", expectedGeneration: event.generation, expectedVersion: event.version })
+        await fileAwaitDef.handler({ name, condition: "ready", cadence: "5m", wake_at: wakeAt }, {
+          ...chat({ id: "self" }), currentExternalEvent: { ...event, schemaVersion: 1, claimOwner: "fixture" },
+        })
+        commitExternalEventDisposition(event.recordPath, {
+          owner: "fixture", expectedVersion: lease.version, expectedGeneration: lease.generation,
+          disposition: { classifiedRevision: event.observationRevision, classification: "snoozed", stewardPolicy: { kind: "none" }, decision: "silent", reason: "Check later.", nextWake: { kind: "at", at: wakeAt }, careId: null, awaitId: name, actionRefs: [], verificationRefs: [] },
+        })
+        const before = readExternalEventRecord(event.recordPath)
+        const seen = readAwaitDefinition(agentRoot, name)!
+        expect(await correct(chat())).toMatchObject({ recorded: true })
+        const stale = { signin: async () => undefined, autonomousAwaitName: name, awaitNoteIsCurrent: (file: typeof seen) => file.body === seen.body }
+        expect((await correct(stale, { ...correction, verdict: "yes" })).code).toBe("await-changed")
+        expect(readExternalEventRecord(event.recordPath)).toEqual(before)
+        expect(readAwaitDefinition(agentRoot, name)?.status).toBe("pending")
+      } finally {
+        vi.unstubAllEnvs()
+      }
+    })
+
     it.each(["yes", "ask_owner"])("a late %s delivery cannot close a new friend's same-name watch", async (verdict) => {
       const request = (friendId: string): ToolContext => ({
         ...chat({ id: friendId }),
