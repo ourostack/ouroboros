@@ -709,6 +709,151 @@ fn obligations_lists_open_promises_by_default_and_filters_by_status_and_friend()
 }
 
 #[test]
+fn a_closed_asks_cli_keeps_agreement_historical() {
+    use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
+    use std::sync::Arc;
+
+    for outcome in ["moot", "not_kept", "unknown", "kept"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let b = root.to_str().unwrap();
+        write(
+            &root,
+            "friends/sam.json",
+            &json!({"id":"sam","name":"Sam","kind":"human","trustLevel":"family",
+                "externalIds":[{"provider":"imessage","externalId":"+15550100300"}]})
+            .to_string(),
+        );
+        let store = Arc::new(ArcStore::open_bundle(&root).unwrap());
+        let receive = |key: &str, words: &str, at| {
+            store
+                .record_inbound(
+                    &InboundEvent {
+                        transport: "imessage",
+                        idempotency_key: key,
+                        payload: &json!({"params":{"conversation_id":"shop","transport":"imessage",
+                            "sender_external_id":"+15550100300",
+                            "content_blocks":[{"kind":"text","text":words}]}}),
+                    },
+                    at,
+                )
+                .unwrap();
+        };
+        let tools = ouro_daemon::MemoryTools::new(
+            root.clone(),
+            store.clone(),
+            Arc::new(ouro_core::exec::SystemClock),
+            Arc::new(ouro_core::redact::SecretRedactor::new()),
+        );
+        let track = |input: Value| {
+            let result = tools.execute(
+                &ToolCall {
+                    id: "call".into(),
+                    name: "track_promise".into(),
+                    input,
+                },
+                &ToolContext {
+                    bundle_id: "mem-agent".into(),
+                    session_id: "imessage:shop".into(),
+                    trust: Trust::Own,
+                    approved: false,
+                    subagent_depth: 0,
+                    action_key: None,
+                },
+            );
+            assert!(!result.is_error, "{}", result.content);
+            serde_json::from_str::<Value>(&result.content).unwrap()
+        };
+        receive("first", "Order coffee only.", JUN_2026 * 1000);
+        let opened = track(
+            json!({"action":"open","friend":"Sam","words":"Order coffee only.",
+            "state":"go","owners":["Sam"],"steps":["coffee","cups"],"covers":["coffee"]}),
+        );
+        let id = opened["id"].as_str().unwrap();
+        let record = store.get_record("obligations", id).unwrap().unwrap();
+        let mut body = record.body;
+        body["nextAction"] = json!("ask Sam");
+        store
+            .cas_update("obligations", id, record.generation, &body)
+            .unwrap();
+        let active = call(&["obligations", "--show", id, "--bundle", b]);
+        assert!(active.stdout.contains("Step left: coffee"), "{active:?}");
+        assert!(active.stdout.contains("Not agreed: cups"), "{active:?}");
+        assert!(active.stdout.contains("\n  Next: ask Sam"), "{active:?}");
+        assert!(!active.stdout.contains("Historical next:"), "{active:?}");
+        receive("second", "Order coffee and cups.", JUN_2026 * 1000 + 1);
+        track(
+            json!({"action":"decide","id":id,"state":"go","words":"Order coffee and cups.",
+            "covers":["coffee","cups"]}),
+        );
+        track(json!({"action":"step","id":id,"step":"coffee","note":"ordered coffee"}));
+        if outcome == "kept" {
+            track(json!({"action":"step","id":id,"step":"cups","note":"ordered cups"}));
+        } else {
+            track(json!({"action":"decide","id":id,
+                "needs":[{"question":"Which cups?","of":"Sam","by":"Friday","if_no_answer":"wait"}]}));
+        }
+        track(json!({"action":"close","id":id,"outcome":outcome,"note":"finished reviewing"}));
+        let record = store.get_record("obligations", id).unwrap().unwrap();
+        let mut body = record.body;
+        body["nextAction"] = json!("ask Sam");
+        body["latestNote"] = json!("review finished");
+        store
+            .cas_update("obligations", id, record.generation, &body)
+            .unwrap();
+        let closed = call(&["obligations", "--show", id, "--bundle", b]);
+        assert!(closed.stdout.contains("historical decision:"), "{closed:?}");
+        assert!(closed.stdout.contains("Step done: coffee"), "{closed:?}");
+        assert!(!closed.stdout.contains("Not agreed:"), "{closed:?}");
+        assert!(!closed.stdout.contains("Step left:"), "{closed:?}");
+        assert!(
+            closed.stdout.contains("Historical next: ask Sam"),
+            "{closed:?}"
+        );
+        assert!(
+            closed.stdout.contains("Latest note: review finished"),
+            "{closed:?}"
+        );
+        if outcome == "kept" {
+            assert!(closed.stdout.contains("Step done: cups"), "{closed:?}");
+            assert!(!closed.stdout.contains("Step not completed:"), "{closed:?}");
+        } else {
+            assert!(
+                closed.stdout.contains("Step not completed: cups"),
+                "{closed:?}"
+            );
+            assert!(
+                closed.stdout.contains("unanswered questions at closure"),
+                "{closed:?}"
+            );
+            assert!(
+                !closed.stdout.contains("wait for answers before starting"),
+                "{closed:?}"
+            );
+        }
+        let (_, shown) = call_json(&["obligations", "--show", id, "--bundle", b]);
+        assert_eq!(shown["data"]["state"], "closed");
+        assert_eq!(shown["data"]["covers"], json!([]));
+        let decision = shown["data"]["decision"].as_str().unwrap();
+        assert!(decision.contains("historical decision:"), "{decision}");
+        assert!(decision.ends_with("no current scope"), "{decision}");
+        let record = store.get_record("obligations", id).unwrap().unwrap();
+        let mut body = record.body;
+        body["ask"] = json!({"unreadable":true});
+        store
+            .cas_update("obligations", id, record.generation, &body)
+            .unwrap();
+        let unreadable = call(&["obligations", "--show", id, "--bundle", b]);
+        assert!(
+            unreadable.stdout.contains("unreadable historical decision"),
+            "{unreadable:?}"
+        );
+        assert!(!unreadable.stdout.contains("Step left:"), "{unreadable:?}");
+        assert!(!unreadable.stdout.contains("Not agreed:"), "{unreadable:?}");
+    }
+}
+
+#[test]
 fn obligations_show_gives_one_promise_whole() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

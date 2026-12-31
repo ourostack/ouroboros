@@ -952,6 +952,78 @@ fn linking_a_step_leaves_the_card_to_desk_and_only_an_explicit_tick_finishes_it(
 }
 
 #[test]
+fn linking_a_step_leaves_the_card_to_desk_and_only_an_explicit_tick_finishes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let card = "desk/site/launch/task.md";
+    let before = "---\nstatus: processing\n---\n\n## Steps\n\n\
+                  | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
+                  | publish | - | - | delivered | release-7 |\n";
+    write(&h.root, card, before);
+    let ask = json!({"status":"asked", "origin":{"friendId":"friend-jordan"},
+        "words":"private request", "steps":[{"step":"first", "done":"checked"},
+        {"step":"publish the page"}, {"step":"send a note"}]});
+    h.store.put_record(KIND_OBLIGATIONS, "page", &ask).unwrap();
+    let track = |input| h.ok("track_promise", input);
+    let link = |n, row: &str| {
+        track(json!({"action":"link", "id":"page",
+        "step_number":n, "kept_by":format!("site/launch#{row}")}))
+    };
+    let linked = link(2, "publish");
+    let update = &linked["card_updates"][0];
+    assert_eq!(update["tool"], "mcp__desk__task_update");
+    assert_eq!(update["input"]["track"], "site");
+    assert_eq!(update["input"]["slug"], "launch");
+    assert!(update["input"]["step"].is_null(), "keep the existing row");
+    let notice = update["input"]["body_append"].as_str().unwrap();
+    assert!(
+        notice.contains("person asked") && notice.contains("publish") && notice.contains("tell")
+    );
+    assert!(!notice.contains("private request"));
+    assert_eq!(std::fs::read_to_string(h.root.join(card)).unwrap(), before);
+    write(&h.root, card, &before.replace("processing", "done"));
+    let closed = link(2, "publish");
+    assert_eq!(closed["card_updates"], json!([]));
+    assert!(
+        closed["next"]
+            .as_str()
+            .unwrap()
+            .contains("site/launch is done")
+    );
+    write(&h.root, card, &format!("{before}\n{notice}\n"));
+    assert_eq!(link(2, "publish")["card_updates"], json!([]));
+    let add = link(3, "notify");
+    assert_eq!(
+        add["card_updates"][0]["input"]["step"],
+        json!({"id":"notify"})
+    );
+    let saved = || {
+        h.store
+            .get_record(KIND_OBLIGATIONS, "page")
+            .unwrap()
+            .unwrap()
+            .body
+    };
+    assert_eq!(saved()["steps"][1]["keptBy"], "site/launch#publish");
+    assert_eq!(saved()["steps"][2]["keptBy"], "site/launch#notify");
+    assert!(saved()["steps"][1]["done"].is_null());
+
+    let task = json!({"id":"sent", "title":"Reminder", "prompt":"Tell them", "schedule":"once",
+        "enabled":true, "one_shot":true, "status":"completed", "last_run_ms":NOW,
+        "target_sense":"imessage", "target_conversation_id":"chat-jordan"});
+    h.store
+        .put_record(ouro_arc::KIND_SCHEDULED_TASKS, "sent", &task)
+        .unwrap();
+    track(json!({"action":"link", "id":"page", "kept_by":"sent"}));
+    ouro_daemon::heart::obligations::sweep(&h.store, &h.root, NOW);
+    assert_eq!(saved()["status"], "asked");
+    let done =
+        track(json!({"action":"step", "id":"page", "step_number":2, "note":"checked the page"}));
+    assert_eq!(done["left"], 1);
+    assert!(saved()["steps"][2]["done"].is_null());
+}
+
+#[test]
 fn friend_context_leaves_promises_to_the_board_and_never_injects_notes() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());

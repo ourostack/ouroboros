@@ -17,13 +17,19 @@ use std::sync::{Arc, Mutex};
 /// Each scripted step moves the clock to its time (ms since the turn started) before replying.
 struct Steps {
     clock: Arc<ManualClock>,
+    requests: Mutex<Vec<ModelRequest>>,
     /// When they send each message that joins the turn, during the step after it.
     heard: Mutex<VecDeque<u64>>,
     steps: Mutex<VecDeque<(u64, Vec<ModelEvent>)>>,
 }
 
 impl ModelExecutor for Steps {
-    fn complete(&self, _: &ModelRequest, turn: &CancelToken) -> Result<ModelStream, ModelError> {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        turn: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        self.requests.lock().unwrap().push(request.clone());
         let (at, events) = self.steps.lock().unwrap().pop_front().unwrap();
         let now = self.clock.now_ms();
         self.clock.advance(at.saturating_sub(now));
@@ -35,7 +41,7 @@ impl ModelExecutor for Steps {
     }
 }
 
-/// `send_message` (fails when its input says `fail`) and `shell`; logs every call that ran.
+/// `send_message` (fails when its input says `fail`), `shell` and `rest`; logs every call.
 #[derive(Default)]
 struct Tools {
     ran: Mutex<Vec<String>>,
@@ -47,6 +53,7 @@ impl ToolExecutor for Tools {
             ToolDescriptor::new("send_message", "send", json!({}))
                 .with_effect(Effect::Write, false),
             ToolDescriptor::new("shell", "run", json!({})).with_effect(Effect::Write, false),
+            ToolDescriptor::new("rest", "quiet", json!({})),
         ]
     }
 
@@ -88,9 +95,21 @@ fn run_hearing(
     steps: Vec<(u64, Vec<ModelEvent>)>,
     heard: &[u64],
 ) -> (Vec<Message>, Vec<String>) {
+    let (history, ran, _) = run_recording(waiting, streaming, steps, heard, false);
+    (history, ran)
+}
+
+fn run_recording(
+    waiting: Option<Waiting>,
+    streaming: bool,
+    steps: Vec<(u64, Vec<ModelEvent>)>,
+    heard: &[u64],
+    rest_enabled: bool,
+) -> (Vec<Message>, Vec<String>, Vec<ModelRequest>) {
     let clock = Arc::new(ManualClock::new(0));
     let model = Steps {
         clock: Arc::clone(&clock),
+        requests: Mutex::default(),
         heard: Mutex::new(heard.iter().copied().collect()),
         steps: Mutex::new(steps.into()),
     };
@@ -116,6 +135,7 @@ fn run_hearing(
     };
     let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
     cfg.waiting = waiting;
+    cfg.rest_enabled = rest_enabled;
     let mut history = Vec::new();
     let out = if streaming {
         run_turn_streaming(
@@ -131,7 +151,8 @@ fn run_hearing(
     .unwrap();
     assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
     let ran = tools.ran.lock().unwrap().clone();
-    (history, ran)
+    let requests = model.requests.lock().unwrap().clone();
+    (history, ran, requests)
 }
 
 fn calls(text: &str, list: &[(&str, &str, Value)]) -> Vec<ModelEvent> {
@@ -183,6 +204,83 @@ fn lines(history: &[Message]) -> Vec<String> {
 }
 
 #[test]
+fn rest_knows_reported_sends_before_the_first_choice_and_after_tools() {
+    let (_, ran, requests) = run_recording(
+        Some(ari(false)),
+        false,
+        vec![
+            (20_000, calls("", &[shell("s1")])),
+            (30_000, calls("", &[word("failed", true)])),
+            (40_000, calls("", &[word("sent", false)])),
+            (45_000, calls("", &[("quiet", "rest", json!({}))])),
+        ],
+        &[],
+        true,
+    );
+    assert_eq!(ran, ["s1", "failed", "sent", "quiet"]);
+    let doors = requests
+        .iter()
+        .map(|req| {
+            req.tools
+                .iter()
+                .find(|tool| tool.name == QUIET_MODEL_TOOL)
+                .unwrap()
+                .description
+                .as_str()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(doors.len(), 4);
+    assert!(
+        doors[..3]
+            .iter()
+            .all(|door| door.starts_with("No send_message has reported success"))
+    );
+    assert!(doors[3].starts_with("send_message reported success"));
+}
+
+#[test]
+fn rest_does_not_invent_delivery_from_wait_timing_or_streaming() {
+    for (waiting, expected) in [
+        (
+            Some(Waiting {
+                wrote: true,
+                ..ari(false)
+            }),
+            "send_message reported success",
+        ),
+        (Some(ari(true)), "quiet"),
+        (
+            Some(Waiting {
+                who: None,
+                ..ari(false)
+            }),
+            "quiet",
+        ),
+        (None, "quiet"),
+    ] {
+        let (_, ran, requests) = run_recording(
+            waiting,
+            false,
+            vec![(0, calls("", &[("quiet", "rest", json!({}))]))],
+            &[],
+            true,
+        );
+        assert_eq!(ran, ["quiet"]);
+        let door = &requests[0]
+            .tools
+            .iter()
+            .find(|tool| tool.name == QUIET_MODEL_TOOL)
+            .unwrap()
+            .description;
+        assert!(door.starts_with(expected), "{door}");
+        assert!(
+            !door.contains("not written") && !door.contains("has waited"),
+            "{door}"
+        );
+    }
+}
+
+#[test]
 fn each_batch_says_how_long_they_have_waited_and_nothing_is_held() {
     let (history, ran) = run(
         Some(ari(false)),
@@ -199,8 +297,8 @@ fn each_batch_says_how_long_they_have_waited_and_nothing_is_held() {
         lines(&history),
         [
             "[Ari has waited 20 s for your reply; you have not written to them yet this turn.]",
-            "[Ari has waited 30 s for your reply; you last wrote to them 0 s ago. Only send_message reaches them now, so send anything more with it, then call rest.]",
-            "[Ari has waited 90 s for your reply; you last wrote to them 60 s ago. Only send_message reaches them now, so send anything more with it, then call rest.]",
+            "[Ari has waited 30 s for your reply; you last wrote to them 0 s ago. Only send_message reaches them now, so send anything more with it, then choose no reply.]",
+            "[Ari has waited 90 s for your reply; you last wrote to them 60 s ago. Only send_message reaches them now, so send anything more with it, then choose no reply.]",
         ]
     );
 }
