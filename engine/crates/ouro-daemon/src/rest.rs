@@ -417,7 +417,7 @@ impl Rest {
         };
         let words = self.redactor.redact(last_words.trim());
         match host.end_call(&call.sense, &call.conversation_id, &words, "agent hung up") {
-            Ok(true) if words.is_empty() => Ok("; you hung up"),
+            Ok(true) if words.is_empty() => Ok("; you hung up without another word"),
             Ok(true) => Ok("; they heard your last words, then you hung up"),
             Ok(false) => Ok("; they had already hung up"),
             Err(e) => {
@@ -470,7 +470,7 @@ impl ToolExecutor for Rest {
                 " On this phone call, rest keeps the line open and listens, unless you hang up.",
             );
             args["properties"]["hang_up"] = json!({"type":"string","description":"Ends this phone call. Give your last words, such as your goodbye: they hear all of it, then the line drops. A goodbye sent as a reply leaves the line open. Left out or blank, you stay on the line."});
-            args["properties"]["hang_up_silently"] = json!({"type":"boolean","description":"true hangs up without another word, once they've heard what you're already saying; if they talk over that, the line stays open. For when your last words can't be spoken, or you've already said goodbye. Given with hang_up, your last words are tried first."});
+            args["properties"]["hang_up_silently"] = json!({"type":"boolean","description":"true hangs up without another word, once they've heard what you're already saying; if they talk over that, the line stays open. For when your last words can't be spoken, or you've already said goodbye. Given with hang_up, your last words are tried first. Text you write beside this isn't said: put it in hang_up."});
         }
         vec![ToolDescriptor::new("rest", about, args).with_effect(
             if self.reply.is_some() {

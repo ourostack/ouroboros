@@ -1530,18 +1530,25 @@ impl DaemonTools {
         }
         let to = required_str(input, "to")?.trim();
         let purpose = input["purpose"].as_str().map(str::trim).unwrap_or("");
-        let content = phoned(to, purpose);
+        let content = phoned_by(input);
         let key = self.call_key(
             "voice_call",
             &ctx.session_id,
             action_id(ctx, call_id),
             &content,
         );
-        // One made for another machine goes no further, as with a message.
+        // One made for another machine goes no further, as with a message. An older machine gives no
+        // opening.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
+        let opening = match made_here {
+            true => required_str(input, "opening")?.trim(),
+            false => input["opening"].as_str().unwrap_or_default().trim(),
+        };
         if let Some(copies) = self.copies.get().filter(|_| made_here) {
             let here = self.host().is_some_and(|h| phones(&h));
-            let input = json!({"sense": VOICE_SENSE, "to": to, "purpose": purpose});
+            let input = json!({
+                "sense": VOICE_SENSE, "to": to, "purpose": purpose, "opening": opening
+            });
             if copies.carries(here, &ctx.session_id, &key, &input) {
                 return copies
                     .send_through_another(
@@ -1585,7 +1592,7 @@ impl DaemonTools {
             .request_action(
                 VOICE_SENSE,
                 ActionName::VoicePlaceCall,
-                json!({"to": to, "purpose": purpose, "key": key}),
+                json!({"to": to, "purpose": purpose, "opening": opening, "key": key}),
             )
             .map_err(|e| {
                 let _ = store.clear_side_effect(&key, self.clock.now_ms());
@@ -1612,7 +1619,7 @@ impl DaemonTools {
                 let outcome = call["outcome"].as_str().unwrap_or("").to_string();
                 let id = call["call_id"].as_str().unwrap_or("").to_string();
                 call["note"] = json!(match outcome.as_str() {
-                    "answered" => format!("they (or their voicemail) picked up; the call is its own session (`voice_pstn:{id}`), which has been told to speak first"),
+                    "answered" => format!("they (or their voicemail) picked up; the call is its own session (`voice_pstn:{id}`), which starts once they've answered your opening, or kept quiet for a few seconds after it"),
                     "ringing" => "still ringing when the wait ran out, so don't call again: if they pick up, the call starts its own session".into(),
                     "hung-up" => "they picked up but hung up before anything was said".into(),
                     _ => "they didn't pick up; nothing was said".into(),
@@ -2300,12 +2307,13 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "voice_call",
-                "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. When they answer, the call is its own session (named in the receipt): its first turn says who you called and why, and you speak first, so say who you are. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",
+                "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. They hear `opening` as soon as they've said hello. The call is then its own session (named in the receipt), whose first turn has what was said and why you called. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",
                 json!({
                     "type": "object",
-                    "required": ["to"],
+                    "required": ["to", "opening"],
                     "properties": {
                         "to": {"type": "string", "description": "The number to call, in E.164 form, for example `+15551234567`."},
+                        "opening": {"type": "string", "description": "Your first words, exactly as they'll hear them: who you are and what you'd like, in one or two short sentences. Whoever picks up hangs up on silence, so it's said for you, with no turn first."},
                         "purpose": {"type": "string", "description": "Why you're calling, in a sentence. You're reminded of it when they pick up."}
                     }
                 }),
@@ -2639,15 +2647,10 @@ pub(crate) fn phones(host: &Host) -> bool {
     host.offers(VOICE_SENSE, ActionName::VoicePlaceCall)
 }
 
-/// What a `voice_call` does, as its key digests it.
-fn phoned(to: &str, purpose: &str) -> String {
-    format!("{to}\0{purpose}")
-}
-
 /// What the `voice_call` with `input` does, as its key and its journal digest it.
 pub(crate) fn phoned_by(input: &Value) -> String {
     let word = |name: &str| input[name].as_str().unwrap_or_default().trim();
-    phoned(word("to"), word("purpose"))
+    format!("{}\0{}", word("to"), word("purpose"))
 }
 
 /// The key a `voice_call` made for another machine is journaled under.

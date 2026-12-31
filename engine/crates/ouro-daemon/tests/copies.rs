@@ -5919,7 +5919,7 @@ mod phone {
 
     fn phoning(from: &Copy) -> JoinHandle<Result<Value, String>> {
         let daemon = Arc::clone(&from.daemon);
-        let input = json!({"to": "+15550142", "purpose": "to say it's ready"});
+        let input = json!({"to": "+15550142", "purpose": "to say it's ready", "opening": "Hi!"});
         std::thread::spawn(move || tool_by(&daemon, "voice_call", &input))
     }
 
@@ -5935,6 +5935,7 @@ mod phone {
         let rung = phone.rung.lock().unwrap().clone();
         assert_eq!(rung.len(), 1);
         assert_eq!(rung[0]["purpose"], "to say it's ready");
+        assert_eq!(rung[0]["opening"], "Hi!");
         assert_eq!(calls_left(&w), "");
     }
 

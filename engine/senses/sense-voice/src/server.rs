@@ -148,6 +148,9 @@ fn route(req: &HttpRequest, st: &ServerState) -> HttpResponse {
         return xml("<Response/>".into());
     }
     if endpoint == "/incoming" {
+        if let Some(greeting) = &st.cfg.greeting {
+            st.handler.get_ready(greeting);
+        }
         if !st.handler.is_media_live() {
             refuse_call(st, TRANSPORT_PSTN, "no_live_media_actuator");
             return xml(stream_failure_twiml());

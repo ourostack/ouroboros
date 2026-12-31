@@ -1207,7 +1207,7 @@ impl Copies {
         let now = self.clock.now_ms();
         let mut found = Vec::new();
         for record in self.store.list(KIND_CALLS).map_err(|e| e.to_string())? {
-            let ours = record.body["key"] == key || record.body["input"] == *input;
+            let ours = record.body["key"] == key || asked(&record.body["input"]) == asked(input);
             let call: Call = match serde_json::from_value(record.body) {
                 Ok(call) => call,
                 Err(e) if ours => return Err(e.to_string()),
@@ -1221,7 +1221,7 @@ impl Copies {
             {
                 continue;
             }
-            let same = call.session == session && call.input == *input;
+            let same = call.session == session && asked(&call.input) == asked(input);
             match (call.key == key, same) {
                 (true, true) => return Ok(Some(call)),
                 (true, false) => {
@@ -1904,6 +1904,16 @@ impl Copies {
             }
         }
     }
+}
+
+/// What `input` asks for. The same phone call with its first words put another way, or with none
+/// from an older machine, is still that call.
+fn asked(input: &Value) -> Value {
+    let mut asked = input.clone();
+    if let Some(asked) = asked.as_object_mut() {
+        asked.remove("opening");
+    }
+    asked
 }
 
 #[cfg(test)]
