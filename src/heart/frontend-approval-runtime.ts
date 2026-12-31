@@ -36,7 +36,7 @@ import type { ToolContext, ToolDefinition } from "../repertoire/tools-base"
 import { getSharedMcpManager, type McpOwner } from "../repertoire/mcp-manager"
 import { emitNervesEvent } from "../nerves/runtime"
 
-type PermissionOptionId = "allow-once" | "reject-once" | "cancelled" | "expired"
+type PermissionOptionId = "allow-once" | "reject-once" | "cancelled" | "abandoned" | "expired"
 
 interface ApprovalState {
   approvalStore: ApprovalStore
@@ -152,7 +152,7 @@ export async function settleFrontendApproval(
     try {
       return await dependencies.withSessionTurnLease(record.sessionPath, async (lease) => {
       const currentRevision = dependencies.readSessionTransaction(record.sessionPath, lease).revision
-      const continuationSignal = input.optionId === "cancelled" ? AbortSignal.abort() : input.signal
+      const continuationSignal = input.optionId === "cancelled" || input.optionId === "abandoned" ? AbortSignal.abort() : input.signal
       const liveToolContext = input.approvalRequest.liveToolContext ?? {
         signin: async () => undefined,
         agentName: owner.agentName,
@@ -215,7 +215,7 @@ export async function settleFrontendApproval(
         decision: {
           approvalId: record.approvalId,
           decisionToken: token,
-          decision: input.optionId === "allow-once" ? "approve" : "deny",
+          decision: input.optionId === "allow-once" ? "approve" : input.optionId === "abandoned" ? "abandon" : "deny",
           requesterId: input.request.friendId,
           transport: "frontend",
           transportUserId: input.request.friendId,
@@ -501,7 +501,7 @@ export function createFrontendApprovalRuntime(options: {
       if (!item || item.request.turnId !== input.request.turnId) {
         throw new Error(`frontend approval ${input.suspension.approvalId} does not own turn ${input.request.turnId}`)
       }
-      const abort = () => settlePending(item, "cancelled")
+      const abort = () => settlePending(item, input.signal.reason === "frontend_abandoned" ? "abandoned" : "cancelled")
       if (input.signal.aborted) abort()
       else input.signal.addEventListener("abort", abort, { once: true })
       const timeout = setTimeout(() => settlePending(item, "expired"), Math.max(0, item.expiresAt - now()))
@@ -526,14 +526,14 @@ export function createFrontendApprovalRuntime(options: {
     },
 
     resolvePermission(requestId, optionId) {
-      if (closed || (optionId !== "allow-once" && optionId !== "reject-once" && optionId !== "cancelled")) return false
+      if (closed || (optionId !== "allow-once" && optionId !== "reject-once" && optionId !== "cancelled" && optionId !== "abandoned")) return false
       const item = pending.get(requestId)
       return item ? settlePending(item, optionId) : false
     },
 
-    cancelTurn(turnId) {
+    cancelTurn(turnId, reason = "cancelled") {
       for (const item of pending.values()) {
-        if (item.request.turnId === turnId) settlePending(item, "cancelled")
+        if (item.request.turnId === turnId) settlePending(item, reason)
       }
     },
 
@@ -557,7 +557,7 @@ export function createFrontendApprovalRuntime(options: {
 
     close() {
       if (closed) return
-      for (const item of pending.values()) settlePending(item, "cancelled")
+      for (const item of pending.values()) settlePending(item, "abandoned")
       closed = true
       closeStatesWhenIdle()
     },

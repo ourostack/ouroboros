@@ -121,7 +121,8 @@ export class ShepherdComposer {
     return completion.promise
   }
 
-  async cancel(): Promise<boolean> {
+  /** Stops the turn. With `leaving`, because this composer closes: a question it left open is then abandoned, not refused. */
+  async cancel(leaving = false): Promise<boolean> {
     const turn = this.active
     if (!turn) return false
     turn.cancelled = true
@@ -129,7 +130,7 @@ export class ShepherdComposer {
       this.fail(new Error(`${this.presentation.name} turn cancelled`))
       return true
     }
-    const result = await this.client.request("turn.cancel", { turnId: turn.id })
+    const result = await this.client.request("turn.cancel", { turnId: turn.id, ...(leaving ? { leaving } : {}) })
     return result.cancelled === true
   }
 
@@ -279,7 +280,7 @@ export async function runShepherdComposer(options: {
     process.removeListener("SIGINT", interrupt)
     lines.close()
     if (composer) {
-      try { await composer.cancel() } catch { write(`${name} disconnected while closing; check journal status before another turn.`) }
+      try { await composer.cancel(true) } catch { write(`${name} disconnected while closing; check journal status before another turn.`) }
       composer.close()
     } else client.close()
   }

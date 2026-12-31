@@ -1,0 +1,1 @@
+- `imsg`, which lets an agent read its person's Messages, now updates when Ouro moves to a newer release of it. A Mac set up earlier used to keep its first version until someone ran `ouro-v2 connect-messages` again.

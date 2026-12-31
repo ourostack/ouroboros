@@ -182,7 +182,7 @@ impl ShellTools {
         if let Some(monitor) = monitor {
             let id = self
                 .jobs
-                .start(&spec, command, &cwd, &ctx.session_id)
+                .start(&spec, command, &cwd, ctx)
                 .map_err(|e| e.to_string())?;
             let cwd = cwd.to_string_lossy();
             let now_ms = self.clock.now_ms();
@@ -199,7 +199,7 @@ impl ShellTools {
                 &cwd,
             ) {
                 Ok(mut body) => {
-                    body["sandbox"] = json!(self.sandbox_of(&id)?);
+                    body["sandbox"] = json!(self.sandbox_now(&id));
                     Ok(ToolOutcome::ok(body.to_string()))
                 }
                 Err(e) => {
@@ -216,20 +216,21 @@ impl ShellTools {
         {
             let id = self
                 .jobs
-                .start(&spec, command, &cwd, &ctx.session_id)
+                .start(&spec, command, &cwd, ctx)
                 .map_err(|e| e.to_string())?;
             return Ok(ToolOutcome::ok(
                 json!({
                     "job_id": id,
-                    "sandbox": self.sandbox_of(&id)?,
+                    "sandbox": self.sandbox_now(&id),
                     "note": "running in the background; check it with job_status, stop it with job_kill, or start it with wake_on to be woken instead"
                 })
                 .to_string(),
             ));
         }
+        let limit = Some(spec.limits.timeout_ms);
         let cmd = self
             .jobs
-            .shell_command(&ctx.session_id, command, &cwd, None)
+            .shell_command(ctx, limit, command, &cwd, None)
             .map_err(|e| e.to_string())?;
         // A guest can't open what is saved for the agent, so none of theirs is.
         let saved = self.overflow_dir.as_deref();
@@ -320,9 +321,13 @@ impl ShellTools {
         ))
     }
 
-    fn sandbox_of(&self, id: &str) -> Result<String, String> {
-        let job = self.jobs.status(id).map_err(|e| e.to_string())?;
-        Ok(mode(&job.sandbox_profile))
+    /// The sandbox a job just started in. The job runs even when this can't be read, so its id is
+    /// always given: a caller told only of an error starts it twice.
+    fn sandbox_now(&self, id: &str) -> String {
+        match self.jobs.status(id) {
+            Ok(job) => mode(&job.sandbox_profile),
+            Err(why) => format!("unknown: {why}"),
+        }
     }
 
     fn show_job(&self, job: &JobRecord, guest: bool, tail_bytes: usize) -> ToolOutcome {
@@ -386,8 +391,16 @@ impl ToolExecutor for ShellTools {
                 "job_id": {"type": "string", "description": "Job identifier returned by `shell` when started with `background: true`."}
             }
         });
+        let in_shell = if cfg!(windows) {
+            " in cmd"
+        } else if Path::new("/bin/bash").exists() {
+            " in bash"
+        } else {
+            " in sh"
+        };
         let shell_description = format!(
-            "Run a shell command. Unsandboxed in a Family turn (owner and family); otherwise a sandbox keeps it to the workspace and $TMPDIR, with no network. For guests it reads only `skills` and their chat's files in the bundle and, on a Mac, runs only everyday commands (no Python or Git). `sandbox` in the result says which. Output past {} per stream is saved in the file `full_output` names, except for guests. background true returns a job_id you can still check after a daemon restart. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
+            "Run a shell command{}. Unsandboxed in a Family turn (owner and family); otherwise a sandbox keeps it to the workspace and $TMPDIR, with no network. For guests it reads only `skills` and their chat's files in the bundle and, on a Mac, runs only everyday commands (no Python or Git). `sandbox` in the result says which. Output past {} per stream is saved in the file `full_output` names, except for guests. background true returns a job_id that outlives a daemon restart. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
+            in_shell,
             size(self.spec.limits.max_capture_bytes)
         );
         vec![
@@ -398,12 +411,12 @@ impl ToolExecutor for ShellTools {
                     "type": "object",
                     "required": ["command"],
                     "properties": {
-                        "command": {"type": "string", "description": "Shell command line to run."},
+                        "command": {"type": "string", "description": "Shell command line to run. Before a change that could cut you off (a setting, a restart, the network), `ouro-v2 undo-later \"<command that puts it back>\" --what \"<the change>\"` has it undone in 5 minutes unless you confirm it with the `keep` command it prints."},
                         "cwd": {"type": "string", "description": "Optional working directory: workspace-relative, `~/...` or absolute. The workspace when left out."},
                         "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_SHELL_TIMEOUT_MS, "description": "Optional execution timeout in milliseconds (clamped up to 600000)."},
                         "background": {"type": "boolean", "description": "Set true to launch a persistent background job tracked by `ouro-arc` (default false)."},
                         "repeatable": {"type": "boolean", "description": "Set true when running it twice does no harm: it only reads, or a key or name makes a repeat a no-op. If a message arrives before it starts, it still runs and you read the message after. Leave it out for anything a \"wait, don't\" should stop."},
-                        "wake_on": {"type": "string", "enum": ["exit", "line"], "description": "Run it in the background and wake you when it exits (`exit`) or a line of its output matches `match` (`line`): inside this turn if it is still running, otherwise (or for a target chat) with a new turn. Waiting costs no turn. To wait for one thing, block until it happens: `until ping -c1 -t2 host; do sleep 60; done`, `gh run watch 123 --interval 120`, `tail -f app.log | grep --line-buffered ERROR`. To keep watch, run a script that does the mechanical work itself, remembers in a file what it last saw, and prints a line only when something changed and needs your decision; one that prints its status on every pass costs a turn every pass. The command can be started again from the top: when its process is lost, as in a reboot, or when you pause and resume the watch. So keep what it last saw in a file, never only in a shell variable, and make it safe to run twice. Lines it prints again wake you again, marked as maybe old news. To follow a flight, run `ouro-v2 flight XY123 2027-03-04`: it gives the call that watches it. It stops the job after the first wake unless `max_wakes` says more, and wakes you once more if the job expires, crashes or, with `line`, exits without a match, even with code 0."},
+                        "wake_on": {"type": "string", "enum": ["exit", "line"], "description": "Run it in the background and wake you when it exits (`exit`) or a line of its output matches `match` (`line`): inside this turn if it is still running, otherwise (or for a target chat) with a new turn. Waiting costs no turn. To wait for one thing, block until it happens: `until ping -c1 -t2 host; do sleep 60; done`, `gh run watch 123 --interval 120`, `tail -f app.log | grep --line-buffered ERROR`. To keep watch, run a script that does the mechanical work itself, remembers in a file what it last saw, and prints a line only when something changed and needs your decision; one that prints its status on every pass costs a turn every pass. The command can be started again from the top: when its process is lost, as in a reboot, or when you restart the watch or pause and resume it. So keep what it last saw in a file, never only in a shell variable, and make it safe to run twice. Lines it prints again wake you again, marked as maybe old news. To follow a flight, run `ouro-v2 flight XY123 2027-03-04`: it gives the call that watches it. It stops the job after the first wake unless `max_wakes` says more, and wakes you once more if the job expires, crashes or, with `line`, exits without a match, even with code 0."},
                         "match": {"type": "string", "description": "With `wake_on: line`, the regex a line of output must match."},
                         "prompt": {"type": "string", "description": "What to do when it wakes you, including when a `line` job ends without a match. The wake also carries the exit code, the matched lines and the end of the output. This text stays as you write it now, so name a card (`track/slug`) instead of copying its state or asks."},
                         "max_wakes": {"type": "integer", "minimum": 1, "description": "How many times it may wake you (default 1), not counting a wake that has nothing but maybe old news. After the last wake the job is stopped."},

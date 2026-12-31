@@ -78,7 +78,8 @@ function spawnDetachedDaemonProcess(
   const child = spawn(process.execPath, [entry, "--socket", socketPath], {
     detached: true,
     stdio: ["ignore", outFd, errFd],
-    env: environment,
+    // A daemon outlives the shell it was started from, and that shell's turn.
+    env: { ...environment, OURO_TURN: undefined },
   })
   child.unref()
   // Don't close fds — the child process needs them. They'll be cleaned up when the parent exits.

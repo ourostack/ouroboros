@@ -174,10 +174,6 @@ describe("coding session manager branch coverage", () => {
     proc.emitStdout("✅ all units complete")
     expect(manager.getSession(session.id)?.status).toBe("completed")
     expect(manager.getSession(session.id)?.endedAt).not.toBeNull()
-
-    const inputResult = manager.sendInput(session.id, "continue", () => null)
-    expect(inputResult.ok).toBe(true)
-    expect(proc.stdin.write).toHaveBeenCalledWith("continue\n")
   })
 
   it("returns not found for kill/send on unknown sessions", () => {
@@ -287,7 +283,7 @@ describe("coding session manager branch coverage", () => {
     expect(listener).not.toHaveBeenCalled()
   })
 
-  it("marks status as running when sending input from waiting_input/stalled", async () => {
+  it("checks who is asking before it says a local worker takes no input", async () => {
     const proc = new FakeProcess(222)
     const manager = new CodingSessionManager({
       ...noPersistence,
@@ -307,12 +303,7 @@ describe("coding session manager branch coverage", () => {
     expect(manager.sendInput(session.id, "x", (turn) => turn === "starting turn" ? refused : null)).toEqual(refused)
     expect(proc.stdin.write).not.toHaveBeenCalled()
     expect(manager.getSession(session.id)?.status).toBe("waiting_input")
-    manager.sendInput(session.id, "a", () => null)
-    expect(manager.getSession(session.id)?.status).toBe("running")
-
-    ;(manager as any).records.get(session.id).session.status = "stalled"
-    manager.sendInput(session.id, "b", () => null)
-    expect(manager.getSession(session.id)?.status).toBe("running")
+    expect(manager.sendInput(session.id, "a", () => null)).toMatchObject({ ok: false, inputClosed: true })
   })
 
   it("handles crash exits with restart and final failure", async () => {

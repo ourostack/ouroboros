@@ -1,4 +1,5 @@
 import { emitNervesEvent } from "../nerves/runtime"
+import "./connect-time"
 import { serveProviderPingChild } from "./provider-ping-child"
 
 /* v8 ignore start -- process entry: serveProviderPingChild is unit-tested, and the edge benchmark runs this end to end @preserve */

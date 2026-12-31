@@ -1,0 +1,1 @@
+- On a Mac, a command that has finished no longer keeps a turn, a tool call or the daemon waiting because an unrelated process happened to hold its output open.

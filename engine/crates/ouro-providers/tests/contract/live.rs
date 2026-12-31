@@ -8,8 +8,12 @@
 //! every provider an agent's `outward` and `inner` lanes use.
 
 use super::shapes::{self, Shape};
-use ouro_core::exec::{CancelToken, ModelError, ModelRequest, SystemClock, collect_response};
+use ouro_core::exec::{
+    CancelToken, Effort, ModelError, ModelRequest, SystemClock, ThinkingConfig, collect_response,
+};
+use ouro_core::message::{ContentBlock, Message};
 use ouro_core::telemetry::NullSink;
+use ouro_providers::catalog::effort_taken;
 use ouro_providers::{
     AnthropicConfig, BuildContext, CopilotConfig, HttpRequest, HttpResponse, HttpTransport,
     OpenAiCompatConfig, ProviderSettings, ResponsesConfig, TransportError, build_executor,
@@ -196,6 +200,93 @@ pub fn check(target: &Target, transport: Arc<dyn HttpTransport>, shape: &Shape) 
         (None, Ok(())) => Outcome::Accepted,
         (None, Err(e)) => Outcome::Unchecked(redact(&e.to_string(), &target.credential)),
     }
+}
+
+/// Whether effort can change in the middle of a turn, as `set_effort` changes it: the model thinks
+/// and calls a tool at high effort, then gets that history back at low and at max. Only a live
+/// answer has thinking the provider signed, so this can't be a stored shape. `None` for a model
+/// with no effort setting. The name says whether the history really held earlier thinking.
+pub fn effort_change(
+    target: &Target,
+    transport: Arc<dyn HttpTransport>,
+) -> Option<(&'static str, Outcome)> {
+    effort_taken(&target.provider, &target.model, Effort::High).ok()?;
+    let mut name = "effort_changed_mid_turn_without_earlier_thinking";
+    let recording = Arc::new(Recording::new(transport));
+    let ctx = BuildContext {
+        transport: recording.clone(),
+        clock: Arc::new(SystemClock),
+        sink: Arc::new(NullSink),
+    };
+    let exec = match settings(target) {
+        Ok(s) => build_executor(s, &ctx),
+        Err(e) => return Some((name, Outcome::Unchecked(e))),
+    };
+    let mut req = ModelRequest::new(
+        "outward",
+        &target.model,
+        vec![Message::user_text(
+            "Work out how many primes there are between 80 and 130, then call the lookup tool \
+             with that number as q, before you answer.",
+        )],
+    );
+    req.tools = shapes::tools();
+    req.max_tokens = 4_000;
+    req.thinking = Some(ThinkingConfig {
+        adaptive: true,
+        budget_tokens: None,
+    });
+    let ask = |req: &ModelRequest, step: &str| {
+        let answer = exec
+            .complete(req, &CancelToken::new())
+            .and_then(collect_response);
+        let refused = refused_status(&recording.take());
+        let repaired = refused.is_some()
+            && send(exec.as_ref(), &req.repaired()).is_ok()
+            && refused_status(&recording.take()).is_none();
+        answer.map_err(|e| {
+            let detail = format!("{step}: {}", redact(&e.to_string(), &target.credential));
+            match refused {
+                Some(status) => Outcome::Refused {
+                    status,
+                    detail,
+                    repaired,
+                },
+                None => Outcome::Unchecked(detail),
+            }
+        })
+    };
+
+    req.effort = Some(Effort::High);
+    let first = match ask(&req, "first step at high") {
+        Ok(response) => response,
+        Err(outcome) => return Some((name, outcome)),
+    };
+    let mut results = Vec::new();
+    for block in &first.blocks {
+        match block {
+            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
+                name = "effort_changed_mid_turn_after_thinking";
+            }
+            ContentBlock::ToolUse { id, .. } => {
+                results.push(ContentBlock::tool_result(id, "synthetic output", false));
+            }
+            _ => {}
+        }
+    }
+    if results.is_empty() {
+        let why = "the model answered without calling the tool, so no turn was under way";
+        return Some((name, Outcome::Unchecked(why.into())));
+    }
+    req.messages.push(first.into_message());
+    req.messages.push(Message::user(results));
+    for effort in [Effort::Low, Effort::Max] {
+        req.effort = Some(effort);
+        if let Err(outcome) = ask(&req, &format!("next step at {}", effort.as_str())) {
+            return Some((name, outcome));
+        }
+    }
+    Some((name, Outcome::Accepted))
 }
 
 fn redact(text: &str, secret: &str) -> String {

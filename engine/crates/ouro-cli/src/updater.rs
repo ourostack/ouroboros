@@ -22,9 +22,17 @@ use zeroize::Zeroizing;
 #[path = "build_source.rs"]
 mod source;
 
+#[path = "release_priority.rs"]
+pub(crate) mod priority;
+
+// 60 s: worker for #4858 12-29, over a comparison page's 40 s through `gh` on a busy Mac;
+// guess, not measured beyond that Mac.
+const GH_LIMIT: Duration = Duration::from_secs(60);
 pub const DEFAULT_REPO: &str = "ourostack/ouroboros";
 pub(crate) const NOT_INSTALLED: &str = "not_installed";
 const MAX_API_BYTES: usize = 4 * 1024 * 1024;
+/// How a page of a long GitHub comparison is asked for, before its number.
+const PAGE: &str = "?per_page=100&page=";
 const MAX_API_REDIRECTS: usize = 5;
 const MAX_CHECKSUMS_BYTES: usize = 256 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
@@ -586,7 +594,20 @@ impl HttpsReleaseTransport {
         }
         let path = url.strip_prefix(extract_url_origin(url)?)?;
         let suffix = path.strip_prefix(&format!("/repos/{DEFAULT_REPO}"))?;
-        if suffix != "/git/matching-refs/tags/v2-" {
+        if let Some(range) = suffix.strip_prefix("/compare/") {
+            let (from, to) = range.split_once("...")?;
+            if from.len() != 40 || !from.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let tag = match to.split_once(PAGE) {
+                Some((tag, page)) => {
+                    page.parse::<u32>().ok()?;
+                    tag
+                }
+                None => to,
+            };
+            validate_tag(tag).ok()?;
+        } else if suffix != "/git/matching-refs/tags/v2-" {
             validate_tag(suffix.strip_prefix("/releases/tags/")?).ok()?;
         }
         let mut gh = Command::new("gh");
@@ -598,10 +619,10 @@ impl HttpsReleaseTransport {
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1");
         ouro_core::exec::find_program(&mut gh);
-        Self::gh_json(gh, Duration::from_secs(10))
+        Self::gh_json(gh, GH_LIMIT)
     }
 
-    fn gh_json(mut gh: Command, limit: Duration) -> Option<Value> {
+    pub(super) fn gh_json(mut gh: Command, limit: Duration) -> Option<Value> {
         let mut child = gh
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1601,14 +1622,30 @@ pub fn run_update(
     opts: &UpdateOptions,
     transport: &dyn ReleaseTransport,
 ) -> Result<UpdateResult, String> {
-    run_update_beside(opts, transport, default_install_dir().ok().as_deref())
+    run_update_beside(opts, transport, default_install_dir().ok().as_deref(), None)
 }
 
-/// [`run_update`], with the folder the running program is in.
+/// [`run_update`] for a release allowed to interrupt turns: only `pinned`'s tag, built from its
+/// commit, since another release was never checked for that.
+pub(crate) fn run_pinned_update(
+    opts: &UpdateOptions,
+    transport: &dyn ReleaseTransport,
+    pinned: Option<(&str, &str)>,
+) -> Result<UpdateResult, String> {
+    run_update_beside(
+        opts,
+        transport,
+        default_install_dir().ok().as_deref(),
+        pinned,
+    )
+}
+
+/// [`run_update`], with the folder the running program is in and the only release and commit it may install, if those are settled.
 fn run_update_beside(
     opts: &UpdateOptions,
     transport: &dyn ReleaseTransport,
     beside: Option<&Path>,
+    pinned: Option<(&str, &str)>,
 ) -> Result<UpdateResult, String> {
     validate_repo(&opts.repo)?;
     if let Some(tag) = &opts.requested_version {
@@ -1658,6 +1695,7 @@ fn run_update_beside(
             Err(problem) => {
                 // A first install has a release at hand already: the one this program came in.
                 if let Some(dir) = &install_dir
+                    && pinned.is_none()
                     && current_version == NOT_INSTALLED
                     && !opts.check_only
                     && opts.repo == DEFAULT_REPO
@@ -1670,6 +1708,11 @@ fn run_update_beside(
             }
         },
     };
+    if pinned.is_some_and(|(tag, _)| tag != release.tag_name) {
+        return Err(
+            "the waiting release changed; its priority will be checked on the next run".into(),
+        );
+    }
     let (archive_asset, checksums_asset) = select_assets(&release, opts.target)?;
 
     let sums_bytes = transport.get_bytes(&checksums_asset.download_url, MAX_CHECKSUMS_BYTES)?;
@@ -1745,6 +1788,18 @@ fn run_update_beside(
             "release archive `{}` did not contain `{main_bin}`",
             archive_asset.name
         ));
+    }
+    if let Some((_, commit)) = pinned {
+        for (name, path) in &staged_binaries {
+            let binary = name.strip_suffix(opts.target.exe_suffix).unwrap_or(name);
+            if !ouro_daemon::installation::Record::read_binary(path, binary)
+                .is_some_and(|record| record.commit == commit)
+            {
+                return Err(format!(
+                    "{name} is not the build whose priority was checked; nothing was installed"
+                ));
+            }
+        }
     }
 
     // Another install may have finished during the download; an older answer never replaces it.
@@ -1934,7 +1989,7 @@ mod tests {
             install_dir: Some(bin.clone()),
             target,
         };
-        let run = |opts: &UpdateOptions| run_update_beside(opts, &refusing, Some(&unpacked));
+        let run = |opts: &UpdateOptions| run_update_beside(opts, &refusing, Some(&unpacked), None);
 
         // Neither a chosen version, another repository nor a check gets what is at hand.
         opts.requested_version = Some("v2-alpha.8".into());
@@ -1946,6 +2001,9 @@ mod tests {
         opts.check_only = true;
         assert!(run(&opts).is_err());
         opts.check_only = false;
+        // Nor does an update that may only install the release it named.
+        let named = Some(("v2-alpha.7", ""));
+        assert!(run_update_beside(&opts, &refusing, Some(&unpacked), named).is_err());
 
         // Nor does a folder with a program missing or from another release.
         let mail = file("sense-mail");
@@ -2223,6 +2281,10 @@ mod tests {
         assert_eq!(rep.latest_version, "v2-2.0.23");
         assert!(rep.update_available);
 
+        let moved = run_pinned_update(&check, &transport, Some(("v2-2.0.20", ""))).unwrap_err();
+        assert!(moved.contains("waiting release changed"), "{moved}");
+        assert!(run_pinned_update(&check, &transport, Some(("v2-2.0.23", ""))).is_ok());
+
         // A release that can't be read now isn't one that isn't there.
         let err = run_update(&check, &Offline(&transport, "tags/v2-2.0.23")).unwrap_err();
         assert_eq!(err, "connection reset");
@@ -2234,6 +2296,58 @@ mod tests {
         let problem = latest_release(&transport, DEFAULT_REPO).unwrap_err();
         assert!(problem.starts_with(RATE_LIMITED), "{problem}");
         assert_eq!(transport.0.get(), 2, "it asks no more once refused");
+    }
+
+    #[test]
+    fn priority_is_bound_to_the_downloaded_build_even_when_a_tag_is_reused() {
+        let target = current_target().unwrap();
+        let tag = "v2-2.0.99";
+        let asset = target.archive_name(tag);
+        let archive_url = "https://example.invalid/priority/archive";
+        let sums_url = "https://example.invalid/priority/sums";
+        let archive = build_mock_archive(target, tag, &[("ouro-v2", &release_bytes(tag))]);
+        let transport = MockTransport {
+            json_map: published(&[json!({"tag_name": tag, "assets": [
+                {"name": asset, "browser_download_url": archive_url},
+                {"name": CHECKSUMS_ASSET_NAME, "browser_download_url": sums_url}
+            ]})]),
+            bytes_map: BTreeMap::from([
+                (archive_url.into(), archive.clone()),
+                (
+                    sums_url.into(),
+                    format!("{}  {asset}\n", sha256_hex(&archive)).into_bytes(),
+                ),
+            ]),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join(target.main_binary_name());
+        let before = release_bytes("v2-2.0.1");
+        std::fs::write(&main, &before).unwrap();
+        let opts = UpdateOptions {
+            current_version: "v2-2.0.1".into(),
+            repo: DEFAULT_REPO.into(),
+            requested_version: None,
+            check_only: false,
+            install_dir: Some(dir.path().into()),
+            target,
+        };
+        // The same tag now serves a valid-checksum build from another commit.
+        let evaluated = "2".repeat(40);
+        let error = run_pinned_update(&opts, &transport, Some((tag, &evaluated))).unwrap_err();
+        assert!(
+            error.contains("not the build whose priority was checked"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&main).unwrap(), before);
+        assert!(!previous::folder(dir.path()).exists());
+
+        let unchanged = "1".repeat(40);
+        let installed = run_pinned_update(&opts, &transport, Some((tag, &unchanged))).unwrap();
+        assert!(matches!(installed, UpdateResult::Installed(_)));
+        assert_eq!(std::fs::read(&main).unwrap(), release_bytes(tag));
+        eprintln!(
+            "::notice title=Priority candidate proof::same-tag different-commit valid-checksum archive refused without changing the install; unchanged priority build installed"
+        );
     }
 
     #[test]
@@ -2738,6 +2852,7 @@ case "$*" in
   'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.29') echo '{"tag_name":"v2-alpha.29"}' ;;
   'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.30') echo '{"message":"Not Found","status":"404"}'; exit 1 ;;
   'api --hostname github.com /repos/ourostack/ouroboros/git/matching-refs/tags/v2-') echo '[{"ref":"refs/tags/v2-alpha.29"}]' ;;
+  'api --hostname github.com /repos/ourostack/ouroboros/compare/1111111111111111111111111111111111111111...v2-alpha.29?per_page=100&page=2') echo '{"total_commits":101}' ;;
   *) echo '{"tag_name":"v2-unexpected"}' ;;
 esac
 "#,
@@ -2830,6 +2945,13 @@ esac
             ))
             .unwrap();
         assert_eq!(refs[0]["ref"], "refs/tags/v2-alpha.29");
+        let base = "1".repeat(40);
+        let compare = format!("{origin}/repos/{DEFAULT_REPO}/compare/{base}...v2-alpha.29");
+        let page = transport.get_json(&format!("{compare}{PAGE}2")).unwrap();
+        assert_eq!(page["total_commits"], 101);
+        for odd in ["?per_page=100&page=2&x=1", "?page=2"] {
+            assert!(transport.get_json(&format!("{compare}{odd}")).is_err());
+        }
     }
 
     #[test]

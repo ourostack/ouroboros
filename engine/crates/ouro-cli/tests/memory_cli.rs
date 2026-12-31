@@ -268,7 +268,7 @@ fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
     assert_eq!(schema["properties"]["kind"]["enum"], json!(MEMORY_KINDS));
     assert_eq!(schema["properties"]["limit"]["type"], "number");
     assert_eq!(schema["properties"]["limit"]["minimum"], 1);
-    assert_eq!(schema["properties"]["limit"]["maximum"], 25);
+    assert_eq!(schema["properties"]["limit"]["maximum"], 30);
     let limit_flag = search["flags"]
         .as_array()
         .unwrap()
@@ -276,7 +276,7 @@ fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
         .find(|f| f["name"] == "--limit")
         .unwrap();
     assert_eq!(limit_flag["type"], "number");
-    assert_eq!(limit_flag["maximum"], 25);
+    assert_eq!(limit_flag["maximum"], 30);
 
     let obligations = command("obligations");
     assert_eq!(
@@ -360,7 +360,10 @@ fn memory_search_ranks_cites_and_redacts_as_recall_memory_does() {
     assert_eq!(v["target"], json!({"kind": "agent", "id": "mem-agent"}));
     let data = &v["data"];
     assert_eq!(data["query"], "coffee order");
-    assert_eq!(data["order"], "newest first");
+    assert_eq!(
+        data["order"],
+        "newest first where every word matches, then warnings and close ones"
+    );
     assert_eq!(data["db_present"], true);
     assert_eq!(data["limit"], 10);
     let hits = data["hits"].as_array().unwrap();
@@ -393,7 +396,7 @@ fn memory_search_ranks_cites_and_redacts_as_recall_memory_does() {
     assert_eq!(
         lines[0],
         format!(
-            "{} memories match `coffee order`, newest first:",
+            "{} memories match `coffee order`, newest first where every word matches, then warnings and close ones:",
             hits.len()
         )
     );
@@ -494,7 +497,7 @@ fn memory_search_refuses_missing_words_and_bad_limits_as_usage() {
         &["memory", "search", "--bundle", b],
         &["memory", "search", "   ", "--bundle", b],
         &["memory", "search", "coffee", "--limit", "0", "--bundle", b],
-        &["memory", "search", "coffee", "--limit", "26", "--bundle", b],
+        &["memory", "search", "coffee", "--limit", "31", "--bundle", b],
         &[
             "memory", "search", "coffee", "--limit", "many", "--bundle", b,
         ],
@@ -521,20 +524,20 @@ fn memory_search_refuses_missing_words_and_bad_limits_as_usage() {
         "{v}"
     );
 
-    let (_, v) = call_json(&["memory", "search", "coffee", "--limit", "26", "--bundle", b]);
+    let (_, v) = call_json(&["memory", "search", "coffee", "--limit", "31", "--bundle", b]);
     assert_eq!(v["error"]["thing"], "--limit");
     assert_eq!(
         v["error"]["problem"],
-        "`26` is not a whole number from 1 to 25"
+        "`31` is not a whole number from 1 to 30"
     );
     assert_eq!(
         v["error"]["fix"],
-        "pass a whole number from 1 to 25, e.g. `--limit 25`"
+        "pass a whole number from 1 to 30, e.g. `--limit 30`"
     );
     let (_, v) = call_json(&["memory", "search", "coffee", "--limit", "0", "--bundle", b]);
     assert_eq!(
         v["error"]["fix"],
-        "pass a whole number from 1 to 25, e.g. `--limit 1`"
+        "pass a whole number from 1 to 30, e.g. `--limit 1`"
     );
 
     // The query is words, not a flag.
@@ -569,7 +572,7 @@ fn memory_search_refuses_missing_words_and_bad_limits_as_usage() {
     ]);
     assert_eq!(
         v["error"]["problem"],
-        "`[REDACTED:anthropic]` is not a whole number from 1 to 25"
+        "`[REDACTED:anthropic]` is not a whole number from 1 to 30"
     );
     assert_one_line_refusal(
         &call(&["memory", "search", "coffee", "--limit", ANTHROPIC_KEY]),
@@ -700,7 +703,7 @@ fn obligations_lists_open_promises_by_default_and_filters_by_status_and_friend()
     assert_eq!(v["data"]["more"], true);
     let next = v["next"][0]["command"].as_str().unwrap();
     assert!(
-        next.starts_with("ouro-v2 obligations --status all --limit 25 --bundle "),
+        next.starts_with("ouro-v2 obligations --status all --limit 30 --bundle "),
         "{next}"
     );
 }
@@ -731,6 +734,20 @@ fn obligations_show_gives_one_promise_whole() {
             .put_record(kind, body["id"].as_str().unwrap(), &body)
             .unwrap();
     };
+
+    // Made up: it opens nothing. Any session can run the command, so the key is hidden.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    put(
+        "obligations",
+        json!({"id": "plan-link", "content": format!("Update {link}"), "status": "pending",
+               "createdAt": "2026-12-02T09:00:00Z"}),
+    );
+    let (out, v) = show("plan-link");
+    assert!(!out.stdout.contains(link), "{v}");
+    assert_eq!(
+        v["data"]["promise"],
+        "Update https://plans.example/s/[REDACTED:link-key]"
+    );
 
     // The list leads to it, and it leads to the conversation it was made in.
     let (_, v) = call_json(&["obligations", "--friend", "jordan", "--bundle", b]);
@@ -846,7 +863,7 @@ fn obligations_show_gives_one_promise_whole() {
     assert!(fix.contains("--show obl-coffee --bundle "), "{fix}");
     let (_, v) = show("nothing-like-it");
     let valid = v["error"]["valid"].as_array().unwrap();
-    assert_eq!(valid.len(), 7, "{valid:?}");
+    assert_eq!(valid.len(), 8, "{valid:?}");
     let (_, v) = show("[episode:ep-coffee 2026-12-01]");
     let problem = v["error"]["problem"].as_str().unwrap();
     assert!(problem.contains("record, not a promise"), "{problem}");
@@ -1693,6 +1710,58 @@ fn sessions_says_who_each_conversation_is_with() {
         text.contains("who each one is with couldn't be read: "),
         "{text}"
     );
+}
+
+#[test]
+fn a_link_the_agent_sent_is_listed_without_its_key_and_read_whole_by_its_command() {
+    // Made up: it opens nothing.
+    let link = "Here: https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let b = root.to_str().unwrap();
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let now = JAN_2026 * 1000;
+    let send = |key: &str, text: &str| {
+        let attempt = ouro_arc::SideEffectAttempt {
+            idempotency_key: key,
+            action: "sense.outbound",
+            digest: "d",
+            supports_idempotency: true,
+            can_reconcile: false,
+        };
+        let sent = json!({"transport": "a2a", "conversation_id": "sam-chat", "text": text,
+                          "kind": "message"});
+        (store.begin_side_effect_with_payload(&attempt, &sent, None, now)).unwrap();
+    };
+    let unsure = format!("Again. {link}");
+    let refused = format!("Once more. {link}");
+    send("send-1", link);
+    send("send-2", &unsure);
+    send("send-3", &refused);
+    for key in ["send-2", "send-3"] {
+        (store.unconfirmed_send(key, "No answer came.", false, now)).unwrap();
+    }
+    store.refuse_unconfirmed("send-3", now).unwrap();
+    let receipt = json!({"delivered_at": now, "external_message_id": "x1"});
+    store.record_receipt("send-1", &receipt, now).unwrap();
+    drop(store);
+    let mut turns = vec![Message::user_text("Where?")];
+    turns.extend([link, &unsure, &refused].map(Message::assistant_text));
+    save_session(&root, "a2a:sam-chat", &turns, JAN_2026);
+
+    let (_, v) = call_json(&["sessions", "--show", "a2a:sam-chat", "--bundle", b]);
+    let said = &v["data"]["messages"][1];
+    assert_eq!(
+        said["text"],
+        "Here: https://plans.example/s/[REDACTED:link-key]"
+    );
+    for (turn, key) in [(1, "send-1"), (2, "send-2"), (3, "send-3")] {
+        let whole = &v["data"]["messages"][turn]["whole"];
+        let command = format!("sessions --message {key}");
+        assert!(whole.to_string().contains(&command), "{key}: {v}");
+    }
+    let out = call(&["sessions", "--message", "send-1", "--bundle", b]);
+    assert_eq!(out.stdout, link);
 }
 
 /// Sam's long message arrives over A2A while its opening is quoted in the turn context, as a

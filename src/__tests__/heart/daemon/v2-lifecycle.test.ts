@@ -86,6 +86,28 @@ function cli(answers: Record<string, V2Answer | null> = {}, v1Alive = false) {
 const TIMED_OUT: V2Answer = { exitCode: null, stdout: "", stderr: "" }
 
 describe("ouro up", () => {
+  it("names ouro commands in a failed start's guidance", async () => {
+    v2Agent("ada", "stopped")
+    for (const which of ["--agent ada", "--bundle /b/ada.ouro"]) {
+      const { deps } = cli({ "up ada": { exitCode: 1, stdout: "", stderr: `up failed: daemon did not report healthy on loopback within 30s. Fix: run \`ouro-v2 doctor --bundle /b/ada.ouro --json\` or \`ouro-v2 up ${which} --foreground\` to inspect startup.\n` } })
+      const result = await runOuroCli(["up"], { ...deps, isTTY: false })
+      expect(result).toContain("Fix: run `ouro doctor --agent ada` to see why.")
+    }
+  })
+
+  it("points to ouro-v2 itself when it said nothing, because ouro up hides what it prints", async () => {
+    v2Agent("ada", "stopped")
+    const { deps } = cli({ "up ada": TIMED_OUT })
+    expect(await runOuroCli(["up"], { ...deps, isTTY: false })).toContain("Run it yourself to watch it: ouro-v2 up --bundle ")
+  })
+
+  it("names ouro in startup warnings even when the daemon started", async () => {
+    v2Agent("ada", "stopped")
+    const { deps } = cli({ "up ada": ok("daemon started. Couldn't confirm automatic startup. Retry `ouro-v2 up --agent ada`.\n") })
+    const result = await runOuroCli(["up"], { ...deps, isTTY: false })
+    expect(result).toContain("Retry `ouro up --agent ada`.")
+  })
+
   it("starts each agent that belongs here, goes on after one fails, and exits 1", async () => {
     v2Agent("ada", "stopped")
     v2Agent("bea", "stopped")
@@ -474,6 +496,12 @@ describe("ouro stop", () => {
     expect(await runOuroCli(["stop"], deps)).toBe("down ada: done\nStart ada again: ouro up --agent ada")
     expect(asked).toEqual(["down ada"])
     expect(deps.sendCommand).not.toHaveBeenCalled()
+  })
+
+  it("names ouro in what a stop says about starting again", async () => {
+    v2Agent("ada", "live")
+    const { deps } = cli({ "down ada": ok("daemon ada: stopped. launchd (bot.ouro.v2.ada) won't start it until `ouro-v2 up --agent ada` or the next login.\n") })
+    expect(await runOuroCli(["stop"], deps)).toContain("until `ouro up --agent ada` or the next login")
   })
 
   it("stops only v1's daemon where no ouro-v2 agent runs", async () => {

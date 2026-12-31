@@ -21,9 +21,12 @@ use ouro_mind::now::ago;
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 /// Words that more than one card in this many uses say nothing about which card is meant.
 const COMMON: usize = 4;
@@ -70,7 +73,7 @@ struct Card {
     title: String,
     /// The words of its id and title.
     named: HashSet<String>,
-    uses: HashMap<String, usize>,
+    uses: HashMap<Arc<str>, usize>,
     length: usize,
     /// What the card says now, then its log from the newest line back.
     passages: Vec<Passage>,
@@ -80,27 +83,154 @@ struct Card {
 struct Passage {
     text: String,
     /// The heading and first line of the log entry it is in, its date and condition among them.
-    entry: Option<String>,
+    entry: Option<Arc<str>>,
     /// It is part of the card's current next step.
     next: bool,
-    words: HashSet<String>,
+    /// Each word once, in order.
+    words: Vec<Arc<str>>,
     /// The longest thing it quotes a person saying.
     said: Option<String>,
 }
 
+impl Passage {
+    fn uses(&self, word: &str) -> bool {
+        self.words.binary_search_by(|w| (**w).cmp(word)).is_ok()
+    }
+}
+
 /// The agent's open cards, read once for a turn.
 pub(crate) struct Desk {
-    cards: Vec<Card>,
+    index: Arc<Index>,
     pub(super) open: OpenCards,
-    /// Every card's folder by its id, finished ones too.
-    folders: BTreeMap<String, PathBuf>,
+    folders: Arc<Folders>,
     /// The peers' cards that are not on these desks, as they were when each last wrote.
     peers: Vec<Theirs>,
     /// Each peer's name and the lessons it keeps.
     pub(super) taught: Vec<(String, Vec<String>)>,
     pub(super) bundle_root: PathBuf,
+}
+
+/// Every card's folder by its id, finished ones too.
+type Folders = BTreeMap<String, PathBuf>;
+
+/// The cards a lookup goes through.
+#[derive(Default)]
+struct Index {
+    cards: Vec<Arc<Card>>,
     /// How many cards use each word.
-    used_by: HashMap<String, usize>,
+    used_by: HashMap<Arc<str>, usize>,
+}
+
+impl Index {
+    fn of(cards: Vec<Arc<Card>>) -> Self {
+        let mut used_by = HashMap::new();
+        for word in cards.iter().flat_map(|c| c.uses.keys()) {
+            *used_by.entry(Arc::clone(word)).or_insert(0) += 1;
+        }
+        Self { cards, used_by }
+    }
+
+    fn holds(&self, cards: &[Arc<Card>]) -> bool {
+        self.cards.len() == cards.len()
+            && self.cards.iter().zip(cards).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+}
+
+/// A digest of everything a [`Card`] is made from.
+type Source = [u8; 32];
+
+fn source<'a>(parts: impl IntoIterator<Item = &'a str>) -> Source {
+    let mut digest = Sha256::new();
+    for part in parts {
+        digest.update((part.len() as u64).to_le_bytes());
+        digest.update(part);
+    }
+    digest.finalize().into()
+}
+
+/// The daemon's one copy of what its turns look through. A turn reads every card's files itself
+/// and parses only the ones whose words are new, so it never gets an older card than the files
+/// hold, and it never waits for another turn's reading. What it got stays as it was until it ends.
+#[derive(Default)]
+pub(crate) struct Shelf {
+    readings: AtomicU64,
+    held: Mutex<Held>,
+    #[cfg(test)]
+    pub(crate) parsed: AtomicU64,
+}
+
+#[derive(Default)]
+struct Held {
+    /// Every parsed card that `index` or a running turn still uses.
+    cards: HashMap<Source, Weak<Card>>,
+    /// Which reading `index` and `folders` are from.
+    reading: u64,
+    index: Arc<Index>,
+    folders: Arc<Folders>,
+}
+
+impl Shelf {
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Numbers a reading of the desk; call it before looking at any file.
+    fn begin(&self) -> u64 {
+        self.readings.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn card(&self, source: Source, parse: impl FnOnce() -> Card) -> Arc<Card> {
+        let known = |held: &Held| held.cards.get(&source).and_then(Weak::upgrade);
+        if let Some(card) = known(&self.held()) {
+            return card;
+        }
+        #[cfg(test)]
+        self.parsed.fetch_add(1, Ordering::Relaxed);
+        let card = Arc::new(parse());
+        let mut held = self.held();
+        // Another turn may have parsed it meanwhile; keep one copy.
+        known(&held).unwrap_or_else(|| {
+            held.cards.insert(source, Arc::downgrade(&card));
+            Arc::clone(&card)
+        })
+    }
+
+    /// Ends `reading`, which found `cards` and `folders`, and gives back the shared copy of each.
+    fn keep(
+        &self,
+        reading: u64,
+        cards: Vec<Arc<Card>>,
+        folders: Folders,
+    ) -> (Arc<Index>, Arc<Folders>) {
+        let now = Arc::clone(&self.held().index);
+        let mut index = if now.holds(&cards) {
+            now
+        } else {
+            Arc::new(Index::of(cards))
+        };
+        let mut folders = Arc::new(folders);
+        let mut held = self.held();
+        let (mut double, mut double_folders) = (None, None);
+        if held.index.holds(&index.cards) {
+            double = Some(std::mem::replace(&mut index, Arc::clone(&held.index)));
+        }
+        if held.folders == folders {
+            double_folders = Some(std::mem::replace(&mut folders, Arc::clone(&held.folders)));
+        }
+        // A slow reading that began before the one held here doesn't replace it.
+        let old = (held.reading < reading).then(|| {
+            held.reading = reading;
+            (
+                std::mem::replace(&mut held.index, Arc::clone(&index)),
+                std::mem::replace(&mut held.folders, Arc::clone(&folders)),
+            )
+        });
+        held.cards.retain(|_, card| card.strong_count() > 0);
+        drop(held);
+        // Freeing a whole desk takes a while, so nobody waits on the lock for it.
+        drop((old, double, double_folders));
+        (index, folders)
+    }
 }
 
 /// Only the agent's own cards, without peer boards, passages or logs.
@@ -465,9 +595,8 @@ pub(super) fn plain(text: &str) -> String {
 }
 
 impl Card {
-    fn own(id: &str, dir: &Path, page: &Page, people: &[String]) -> Self {
+    fn own(id: &str, page: &Page, log: &str, people: &[String]) -> Self {
         let title = &page.field("title").unwrap_or_default();
-        let log = std::fs::read_to_string(dir.join("log.md")).unwrap_or_default();
         let mut passages: Vec<Passage> = Vec::new();
         for line in prose(&page.body) {
             match passages.last_mut() {
@@ -485,14 +614,14 @@ impl Card {
                 }),
             }
         }
-        let log = prose(&log);
+        let log = prose(log);
         let entries = log.chunk_by(|_, line| !line.starts_with("## "));
         passages.extend(entries.rev().flat_map(|lines| {
             let heading = lines[0].strip_prefix("## ").map(str::trim);
             let first = lines[1..].iter().find(|l| !l.is_empty());
-            let entry = heading.map(|heading| match first {
-                Some(first) => format!("{heading}: {}", first.trim_start_matches("- ")),
-                None => heading.to_string(),
+            let entry: Option<Arc<str>> = heading.map(|heading| match first {
+                Some(first) => format!("{heading}: {}", first.trim_start_matches("- ")).into(),
+                None => heading.into(),
             });
             lines.iter().rev().map(move |line| Passage {
                 text: line.trim_start_matches("## ").to_string(),
@@ -503,8 +632,8 @@ impl Card {
         Self::of("your", id, title, passages, people)
     }
 
-    /// A peer's open card, by what its board says of it.
-    fn theirs(theirs: &Theirs, people: &[String]) -> Option<Self> {
+    /// A peer's card, by what its board says of it.
+    fn theirs(theirs: &Theirs, people: &[String]) -> Self {
         let row = &theirs.row;
         let lines = [&row.next].into_iter().chain(&row.waiting).chain(&row.said);
         let lines = lines.map(|line| Passage {
@@ -512,8 +641,7 @@ impl Card {
             ..Passage::default()
         });
         let whose = format!("{}'s", theirs.who);
-        (!closed(&row.status))
-            .then(|| Self::of(&whose, &row.id, &row.title, lines.collect(), people))
+        Self::of(&whose, &row.id, &row.title, lines.collect(), people)
     }
 
     fn of(
@@ -524,13 +652,21 @@ impl Card {
         people: &[String],
     ) -> Self {
         passages.retain(|p| p.text.split_whitespace().count() > 3);
+        // The card's passages share one copy of each word.
+        let mut uses: HashMap<Arc<str>, usize> = HashMap::new();
         for p in &mut passages {
-            p.words = split(&p.text).collect();
+            for word in split(&p.text) {
+                let word = match uses.get_key_value(word.as_str()) {
+                    Some((known, _)) => Arc::clone(known),
+                    None => word.into(),
+                };
+                p.words.push(Arc::clone(&word));
+                *uses.entry(word).or_insert(0) += 1;
+            }
+            p.words.sort_unstable();
+            p.words.dedup();
+            p.words.shrink_to_fit();
             p.said = quote(&p.text, people);
-        }
-        let mut uses = HashMap::new();
-        for word in passages.iter().flat_map(|p| split(&p.text)) {
-            *uses.entry(word).or_insert(0) += 1;
         }
         Self {
             named: split(&format!("{id} {title}")).collect(),
@@ -547,12 +683,17 @@ impl Card {
 impl Desk {
     /// The cards `view`'s turn may see, when only Family reads its chat: every desk's, and those
     /// on the peers' boards.
-    pub(crate) fn seen_by(view: &View<'_>, now_ms: u64) -> Option<Self> {
+    pub(crate) fn seen_by(view: &View<'_>, now_ms: u64, shelf: &Shelf) -> Option<Self> {
         view.whole.then(|| {
-            let people = people(&BundleFriends::new(view.bundle_root).records());
+            let reading = shelf.begin();
+            let mut people = people(&BundleFriends::new(view.bundle_root).records());
+            people.sort();
+            let named = people.join("\n");
             let mut cards = Vec::new();
             let (open, folders) = OpenCards::read(view.bundle_root, |id, dir, page| {
-                cards.push(Card::own(id, dir, page, &people));
+                let log = std::fs::read_to_string(dir.join("log.md")).unwrap_or_default();
+                let source = source(["own", id, &page.front, &page.body, &log, &named]);
+                cards.push(shelf.card(source, || Card::own(id, page, &log, &people)));
             });
             // Keep the topic lookup's tie-break independent of directory listing order.
             cards.sort_by(|a, b| a.id.cmp(&b.id));
@@ -579,19 +720,21 @@ impl Desk {
                         }),
                 );
             }
-            cards.extend(peers.iter().filter_map(|t| Card::theirs(t, &people)));
-            let mut used_by = HashMap::new();
-            for word in cards.iter().flat_map(|c| c.uses.keys()) {
-                *used_by.entry(word.clone()).or_insert(0) += 1;
+            for t in peers.iter().filter(|t| !closed(&t.row.status)) {
+                let row = &t.row;
+                let lines = [&row.next].into_iter().chain(&row.waiting).chain(&row.said);
+                let parts = ["peer", &t.who, &named, &row.id, &row.title];
+                let source = source(parts.into_iter().chain(lines.map(String::as_str)));
+                cards.push(shelf.card(source, || Card::theirs(t, &people)));
             }
+            let (index, folders) = shelf.keep(reading, cards, folders);
             Self {
-                cards,
+                index,
                 open,
                 folders,
                 peers,
                 taught,
                 bundle_root: view.bundle_root.to_path_buf(),
-                used_by,
             }
         })
     }
@@ -599,9 +742,10 @@ impl Desk {
     /// How much `word` says about which card is meant: more the fewer cards use it, up to 1 for a
     /// word only one uses, however many cards there are.
     fn rarity(&self, word: &str) -> f64 {
-        match self.used_by.get(word) {
-            Some(&n) if n == 1 || n * COMMON <= self.cards.len() => {
-                let cards = self.cards.len() as f64;
+        let Index { cards, used_by } = &*self.index;
+        match used_by.get(word) {
+            Some(&n) if n == 1 || n * COMMON <= cards.len() => {
+                let cards = cards.len() as f64;
                 (cards / n as f64).ln() / cards.ln().max(1.0)
             }
             _ => 0.0,
@@ -610,8 +754,9 @@ impl Desk {
 
     /// The card that fits `topic` best (BM25, its title counting extra), if a passage of it fits.
     fn best(&self, topic: &Topic) -> Option<&Card> {
-        let total: usize = self.cards.iter().map(|c| c.length).sum();
-        let average = (total as f64 / self.cards.len() as f64).max(1.0);
+        let cards = &self.index.cards;
+        let total: usize = cards.iter().map(|c| c.length).sum();
+        let average = (total as f64 / cards.len() as f64).max(1.0);
         let words: Vec<(&str, f64)> = topic
             .0
             .iter()
@@ -619,6 +764,10 @@ impl Desk {
             .filter(|(_, worth)| *worth > 0.0)
             .collect();
         let fit = |card: &Card| -> f64 {
+            // Its 0/0 would outrank every other card where a NaN is positive, as on Apple silicon.
+            if card.length == 0 {
+                return 0.0;
+            }
             let words = words.iter().map(|(word, worth)| {
                 let used = card.uses.get(*word).copied().unwrap_or(0) as f64;
                 let title = if card.named.contains(*word) { 2.0 } else { 0.0 };
@@ -626,9 +775,9 @@ impl Desk {
             });
             words.sum()
         };
-        self.cards
+        cards
             .iter()
-            .map(|card| (card, fit(card)))
+            .map(|card| (&**card, fit(card)))
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(card, _)| card)
             .filter(|card| card.passages.iter().any(|p| self.fits(p, topic) >= PASSAGE))
@@ -638,7 +787,7 @@ impl Desk {
         let shared: f64 = topic
             .0
             .iter()
-            .filter(|(word, _)| passage.words.contains(*word))
+            .filter(|(word, _)| passage.uses(word))
             .map(|(word, weight)| weight * self.rarity(word))
             .sum();
         shared / (10.0 + passage.words.len() as f64).sqrt()
@@ -821,9 +970,155 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenCards, Page, prose};
+    use super::{Desk, OpenCards, Page, Shelf, Topic, prose};
+    use crate::proprioception::now_board::View;
+    use crate::proprioception::steering::Steering;
+    use ouro_arc::ArcStore;
+    use ouro_core::Message;
+    use ouro_core::redact::SecretRedactor;
     use serde_json::json;
     use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Barrier};
+
+    /// A bundle whose desk has `cards` open cards with long logs.
+    fn desk_of(cards: usize) -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("agent.json"), "{}").unwrap();
+        fs::create_dir(temp.path().join("friends")).unwrap();
+        for n in 0..cards {
+            let dir = temp.path().join(format!("desk/site/page-{n}"));
+            fs::create_dir_all(&dir).unwrap();
+            let task = format!("---\ntitle: Page {n}\nstatus: processing\n---\n");
+            let next = format!("**Next step:** Paint the fence{n} by the gate.\n");
+            fs::write(dir.join("task.md"), task + &next).unwrap();
+            let lines = (0..40).map(|at| {
+                format!("- Day {at}: walked by gate{n}, barn{n} and mill{n} with paint{at}.\n")
+            });
+            fs::write(dir.join("log.md"), lines.collect::<String>()).unwrap();
+        }
+        temp
+    }
+
+    fn seen(root: &Path, shelf: &Shelf) -> Desk {
+        let arc = ArcStore::open_bundle(root).unwrap();
+        let steering = Steering::new(Default::default(), Default::default());
+        let view = View {
+            arc: &arc,
+            bundle_root: root,
+            steering: &steering,
+            session: "cli:desk",
+            friend_id: None,
+            whole: true,
+            copies: None,
+            hours: 3,
+        };
+        Desk::seen_by(&view, 0, shelf).unwrap()
+    }
+
+    fn parsed(shelf: &Shelf) -> u64 {
+        shelf.parsed.load(Ordering::SeqCst)
+    }
+
+    fn shown(desk: &Desk, about: &str) -> Option<String> {
+        let message = Message::user_text(about);
+        desk.related(
+            &Topic::opening(&message, &[]),
+            &[],
+            &SecretRedactor::default(),
+        )
+    }
+
+    #[test]
+    fn turns_that_start_together_share_one_index() {
+        let temp = desk_of(200);
+        let shelf = Shelf::default();
+        let start = Barrier::new(10);
+        let turn = || {
+            start.wait();
+            seen(temp.path(), &shelf)
+        };
+        let desks: Vec<Desk> = std::thread::scope(|s| {
+            let turns: Vec<_> = (0..10).map(|_| s.spawn(turn)).collect();
+            turns.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let after = parsed(&shelf);
+        let later = seen(temp.path(), &shelf);
+        assert_eq!(parsed(&shelf), after);
+        assert_eq!(later.index.cards.len(), 200);
+        for desk in &desks {
+            assert!(Arc::ptr_eq(&desk.index, &later.index));
+            assert!(Arc::ptr_eq(&desk.folders, &later.folders));
+        }
+    }
+
+    #[test]
+    fn only_a_changed_card_is_parsed_again_and_a_running_turn_keeps_what_it_read() {
+        let temp = desk_of(20);
+        let shelf = Shelf::default();
+        let before = seen(temp.path(), &shelf);
+        assert_eq!(parsed(&shelf), 20);
+        let log = temp.path().join("desk/site/page-7/log.md");
+        let ask = "Which quay does the harbour ferry leave from?";
+        // Two edits of one size, with the first one's time put back on the file.
+        for (n, quay) in [(21, "north"), (22, "south")] {
+            let time = fs::metadata(&log).unwrap().modified().unwrap();
+            let line = format!("- The harbour ferry leaves from the {quay} quay.\n");
+            fs::write(&log, line).unwrap();
+            let file = fs::File::options().write(true).open(&log).unwrap();
+            file.set_modified(time).unwrap();
+            let after = seen(temp.path(), &shelf);
+            assert_eq!(parsed(&shelf), n);
+            assert!(shown(&after, ask).unwrap().contains(quay));
+            assert_eq!(
+                shown(&after, ask),
+                shown(&seen(temp.path(), &Shelf::default()), ask)
+            );
+        }
+        assert_eq!(shown(&before, ask), None);
+        assert!(
+            shown(&before, "gate7 barn7 mill7")
+                .unwrap()
+                .contains("mill7")
+        );
+        drop(before);
+        seen(temp.path(), &shelf);
+        // Neither the first card nor the one in between is kept once no turn uses it.
+        assert_eq!(shelf.held().cards.len(), 20);
+    }
+
+    #[test]
+    fn a_new_family_name_finds_the_words_that_person_said() {
+        let temp = desk_of(3);
+        let shelf = Shelf::default();
+        let log = temp.path().join("desk/site/page-1/log.md");
+        fs::write(log, "- Robin said \"keep the old gate green\" on Monday.\n").unwrap();
+        let said = |desk: &Desk| {
+            let cards = desk.index.cards.iter();
+            cards.flat_map(|c| &c.passages).any(|p| p.said.is_some())
+        };
+        assert!(!said(&seen(temp.path(), &shelf)));
+        let robin = json!({"id": "robin", "name": "Robin Vale", "trustLevel": "family"});
+        fs::write(temp.path().join("friends/robin.json"), robin.to_string()).unwrap();
+        assert!(said(&seen(temp.path(), &shelf)));
+    }
+
+    #[test]
+    fn a_reading_that_ends_late_does_not_replace_a_newer_one() {
+        let temp = desk_of(3);
+        let shelf = Shelf::default();
+        let early = shelf.begin();
+        let old = seen(temp.path(), &shelf);
+        let log = temp.path().join("desk/site/page-1/log.md");
+        fs::write(log, "- The harbour ferry leaves from the north quay.\n").unwrap();
+        let new = seen(temp.path(), &shelf);
+        let folders = (*old.folders).clone();
+        let (late, _) = shelf.keep(early, old.index.cards.clone(), folders);
+        assert!(!Arc::ptr_eq(&late, &new.index));
+        assert!(Arc::ptr_eq(&seen(temp.path(), &shelf).index, &new.index));
+        assert_eq!(parsed(&shelf), 4);
+    }
 
     #[test]
     fn the_first_readable_card_decides_even_when_paused_or_finished() {

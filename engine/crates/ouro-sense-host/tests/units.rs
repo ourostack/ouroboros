@@ -5,7 +5,7 @@ use ouro_sense_host::compose::{Rendered, match_reply, render, text_fallback};
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::control::{ControlIntent, classify};
 use ouro_sense_host::friends::{
-    BundleFriends, ExternalId, FriendDirectory, FriendRecord, StaticFriends,
+    BundleFriends, ExternalId, FriendDirectory, FriendRecord, StaticFriends, shared_senders,
 };
 use ouro_sense_host::identity::{
     BindError, GroupChat, Participant, bind, bind_in_tenant, bind_inbound, group_chat, let_in,
@@ -265,6 +265,23 @@ fn a_stranger_already_let_in_is_an_acquaintance_and_never_more() {
             Trust::Friend,
             Some("revoked"),
         ),
+        // Two people's files have this number, one for calls and one for texts.
+        record("+15550100555", "phone", Trust::Family, Some("active")),
+        record(
+            "+15550100555",
+            "imessage-handle",
+            Trust::Stranger,
+            Some("revoked"),
+        ),
+        record("+15550100666", "voice_pstn", Trust::Family, None),
+        record("+15550100777", "voice_pstn", Trust::Family, Some("revoked")),
+        record("+15550100777", "imessage-handle", Trust::Family, None),
+        record(
+            "+15550100666",
+            "imessage-handle",
+            Trust::Family,
+            Some("revoked"),
+        ),
     ]);
     let binding = |sense: &str, transport: &str| {
         let family = TransportBinding {
@@ -335,12 +352,24 @@ fn a_stranger_already_let_in_is_an_acquaintance_and_never_more() {
         (caller.effective, caller.friend_id),
         (Trust::Acquaintance, None)
     );
-    for from in ["+15550100222", "+15550100333", "+15550100444"] {
+    for from in [
+        "+15550100222",
+        "+15550100333",
+        "+15550100444",
+        "+15550100555",
+        "+15550100666",
+        "+15550100777",
+    ] {
         assert_eq!(
             trust("voice", "voice_pstn", from, none(), false),
             Trust::Stranger
         );
     }
+    // Shut out on any of a caller's files stays out, also when the agent placed the call.
+    assert_eq!(
+        trust("voice", "voice_pstn", "+15550100666", admitted(), true),
+        Trust::Stranger
+    );
     // What the agent is told of the rule changes with it: a vouch lets colleagues in on Teams.
     let told = |vouches| let_in("teams", vouches).contains("colleagues");
     for vouches in [true, false] {
@@ -348,6 +377,7 @@ fn a_stranger_already_let_in_is_an_acquaintance_and_never_more() {
         assert_eq!(told(vouches), let_in);
     }
     assert!(let_in("events", false).starts_with("nobody"));
+    assert!(let_in("mail", false).contains("any other address waits, a friend's included"));
 }
 
 #[test]
@@ -926,4 +956,66 @@ fn a_friend_two_copies_changed_is_one_person_with_the_lower_access() {
     assert_eq!(records[0].trust_level, Trust::Stranger);
     assert!(records[0].revoked());
     assert!(friends.lookup("github", "old").is_none());
+}
+
+#[test]
+fn a_sender_two_friend_files_claim_gets_the_lowest_access_whatever_the_files_are_called() {
+    let family = r#"{"id":"max","name":"Max","trustLevel":"family","admissionState":"active","externalIds":[{"provider":"imessage-handle","externalId":"+1 555 010 0004"}]}"#;
+    let revoked = r#"{"id":"noa","name":"Noa","trustLevel":"stranger","admissionState":"revoked","externalIds":[{"provider":"imessage","externalId":"+15550100004"}]}"#;
+    // Trust left high on a record that was shut out gives nothing either.
+    let revoked_high = revoked.replace("stranger", "family");
+    let acquaintance = revoked
+        .replace("stranger", "acquaintance")
+        .replace("revoked", "active");
+    for (other, trust) in [
+        (revoked, Trust::Stranger),
+        (&revoked_high, Trust::Stranger),
+        (&acquaintance, Trust::Acquaintance),
+    ] {
+        for (first, second) in [(family, other), (other, family)] {
+            let dir = tempfile::tempdir().unwrap();
+            let friends = dir.path().join("friends");
+            std::fs::create_dir_all(&friends).unwrap();
+            std::fs::write(friends.join("a.json"), first).unwrap();
+            std::fs::write(friends.join("z.json"), second).unwrap();
+            let found = BundleFriends::new(dir.path())
+                .lookup("imessage", "+15550100004")
+                .unwrap();
+            assert_eq!((found.id.as_str(), found.trust_level), ("noa", trust));
+        }
+    }
+}
+
+/// An address or a key in two files is one sender on every channel, and a group they are in isn't.
+#[test]
+fn two_friends_share_a_sender_when_the_id_is_one_persons() {
+    let with = |provider: &str, id: &str| FriendRecord {
+        kind: None,
+        admission_state: None,
+        id: "f".into(),
+        name: "F".into(),
+        trust_level: Trust::Friend,
+        external_ids: vec![ExternalId {
+            provider: provider.into(),
+            external_id: id.into(),
+            tenant_id: None,
+        }],
+    };
+    for (provider, id, kind) in [
+        ("aad", "0f8fad5b-d9cb-469f-a165-70867728950e", Some("teams")),
+        ("teams", "29:1abc-DEF_g", Some("teams")),
+        ("teams", "19:abc@thread.v2", None),
+        ("imessage-handle", "Pat@Example.com", Some("imessage")),
+        // Banks and shops write from short numbers.
+        ("imessage-handle", "72345", Some("imessage")),
+        ("imessage-handle", "book club, 555", None),
+        ("email-address", "pat@example.com", Some("mail")),
+        ("a2a-agent", "did:key:z6MkExample", Some("a2a")),
+        ("telegram-user", "123456789", Some("telegram")),
+        ("telegram-user", "-1001234567890", None),
+    ] {
+        let kinds = shared_senders(&with(provider, id), &with(provider, id));
+        assert_eq!(kinds.first().map(String::as_str), kind, "{provider} {id}");
+        assert!(kinds.len() <= 1, "{provider} {id}: {kinds:?}");
+    }
 }

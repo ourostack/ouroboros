@@ -1244,6 +1244,45 @@ function appendHistory(paths: ContextLossSentinelPaths, receipt: ContextLossSent
   fs.appendFileSync(path.join(paths.historyDir, `${historyDay(receipt.generatedAt)}.jsonl`), `${JSON.stringify(receipt)}\n`, "utf-8")
 }
 
+/** A day's history, or nothing when another process cleared that day since it was listed. */
+function readHistoryDay(filePath: string): string {
+  try {
+    return fs.readFileSync(filePath, "utf-8")
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return ""
+    throw error
+  }
+}
+
+/**
+ * Clears the days older than the newest ones that together hold as many receipts as are kept in detail. Only whole days
+ * go: another process may be adding a line to a file at any moment, and rewriting that file could lose the line.
+ */
+function pruneHistoryDays(paths: ContextLossSentinelPaths, writtenDay: string): void {
+  const days = fs.readdirSync(paths.historyDir)
+    .filter((entry) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(entry))
+    .sort()
+    .reverse()
+  if (days.length < 2) return
+  let kept = 0
+  for (const fileName of days) {
+    const filePath = path.join(paths.historyDir, fileName)
+    try {
+      if (kept < CONTEXT_LOSS_SENTINEL_RECEIPT_FILE_LIMIT) kept += readHistoryDay(filePath).split("\n").length - 1
+      else if (fileName !== `${writtenDay}.jsonl`) fs.rmSync(filePath, { force: true })
+    } catch (error) {
+      // The receipt is already saved, so a day that can't be read or cleared must not make its refresh a failure.
+      emitNervesEvent({
+        level: "warn",
+        component: "engine",
+        event: "engine.context_loss_sentinel_history_day_kept",
+        message: "context-loss Sentinel left a day of its history that it could not read or clear",
+        meta: { filePath, reason: String(error) },
+      })
+    }
+  }
+}
+
 function syncLatestReadyLocator(receipt: ContextLossSentinelReceipt, hasLatestReady: boolean): ContextLossSentinelReceipt {
   receipt.latestReadyLocator = hasLatestReady ? latestReadyLocator() : null
   const locator = latestReadyLocator()
@@ -1385,6 +1424,7 @@ function persistReceipt(agentRoot: string, receipt: ContextLossSentinelReceipt):
   const protectedReceiptIds = new Set([receipt.id, latestAfterWrite.id])
   if (nextReady) protectedReceiptIds.add(nextReady.id)
   pruneReceiptDetailFiles(paths, protectedReceiptIds)
+  pruneHistoryDays(paths, historyDay(receipt.generatedAt))
   return receipt
 }
 
@@ -1423,7 +1463,7 @@ function readHistory(paths: ContextLossSentinelPaths, limit: number, issues: str
   const receipts: ContextLossSentinelReceipt[] = []
   for (const fileName of files) {
     const filePath = path.join(paths.historyDir, fileName)
-    const lines = fs.readFileSync(filePath, "utf-8").split(/\r?\n/)
+    const lines = readHistoryDay(filePath).split(/\r?\n/)
     lines.forEach((line, index) => {
       if (line.trim().length === 0) return
       try {

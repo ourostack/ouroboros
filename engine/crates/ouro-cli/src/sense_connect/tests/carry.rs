@@ -267,7 +267,74 @@ fn a_brought_line_whose_key_lost_its_speech_model_says_what_works() {
         "{said}"
     );
     assert!(!said.contains("--speech-model gpt"), "{said}");
+    // Nothing is saved here yet, so the file needs both.
+    assert!(!said.contains("only the one to change"), "{said}");
     new.mac.untouched();
+}
+
+#[test]
+fn an_openai_outage_while_bringing_a_line_asks_for_no_keys() {
+    let old = Phones::new(vec![number(1, json!({}))]);
+    let listen = free();
+    assert_eq!(old.connect(&both(), &line(&listen)).0, "done");
+    let mut record = old.mac.record(&VOICE);
+    record["secrets"][OPENAI_ACCOUNT] = json!("sk-busy");
+    let mut new = Phones::new(vec![number(1, json!({"voice_url": ANSWER}))]);
+    new.mac = new.mac.alone();
+    new.mac.needs_a_restart(2);
+    let (said, states) = new.mac.bring(&[&VOICE], &[record]);
+    assert_eq!(states, ["voice needs_you"], "{said}");
+    assert!(said.contains("OpenAI could not be used"), "{said}");
+    assert!(
+        said.contains("goes on from here") && said.contains("--bring"),
+        "{said}"
+    );
+    assert!(!said.contains("--api-key-file"), "{said}");
+    new.mac.untouched();
+}
+
+#[test]
+fn a_line_set_up_here_since_keeps_what_was_chosen_here() {
+    let old = Phones::new(vec![number(1, json!({}))]);
+    let (before, now) = (free(), free());
+    let had = Line {
+        voice: Some("ash"),
+        ..line(&before)
+    };
+    assert_eq!(old.connect(&both(), &had).0, "done");
+    let mut here = Phones::new(vec![number(1, json!({}))]);
+    // Without a voice named, it has the usual one.
+    let chosen = Line {
+        speech_model: Some("none"),
+        ..line(&now)
+    };
+    assert_eq!(here.connect(&both(), &chosen).0, "done");
+    let job = here.mac.job_of("voice");
+    here.mac = here.mac.alone();
+    here.mac.needs_a_restart(2);
+    let (said, states) = here.mac.bring(&[&VOICE], &[old.mac.record(&VOICE)]);
+    assert_eq!(states, ["voice here"], "{said}");
+    assert_eq!(here.mac.job_of("voice"), job, "{said}");
+}
+
+#[test]
+fn a_line_here_whose_key_lost_its_speech_model_says_a_whole_command() {
+    let old = Phones::new(vec![number(1, json!({}))]);
+    let listen = free();
+    assert_eq!(old.connect(&both(), &line(&listen)).0, "done");
+    let mut here = Phones::new(vec![number(1, json!({}))]);
+    assert_eq!(here.connect(&both(), &line(&listen)).0, "done");
+    let service = "ouroboros-v2.ada";
+    let keychain = &here.mac.keychain;
+    keychain
+        .set(service, OPENAI_ACCOUNT, "sk-no-speech")
+        .unwrap();
+    here.mac = here.mac.alone();
+    here.mac.needs_a_restart(2);
+    let (said, states) = here.mac.bring(&[&VOICE], &[old.mac.record(&VOICE)]);
+    assert_eq!(states, ["voice needs_you"], "{said}");
+    assert!(said.contains("ouro connect voice"), "{said}");
+    assert!(said.contains("--speech-model none` again"), "{said}");
 }
 
 #[test]

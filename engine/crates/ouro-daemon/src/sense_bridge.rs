@@ -15,7 +15,7 @@
 use crate::friends_living::{self, ToldSoFar};
 use crate::hands::outbound_record::{Sent, sent_text};
 use crate::proprioception::receipts;
-use crate::recent_exchange::{calls_of, last_tool, recent_exchange};
+use crate::recent_exchange::calls_of;
 use crate::{Daemon, TurnRequest};
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
@@ -28,7 +28,7 @@ use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{Handed, IN_DOUBT};
 use ouro_sense_host::runner::{
-    ApprovalDecision, ApprovalPrompt, Beside, FrictionNote, Omission, OmissionBatcher, ReplyTo,
+    ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, OmissionBatcher, ReplyTo,
     ResumeReply, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
 };
 pub use ouro_sense_host::transcribe::{Transcriber, Whisper};
@@ -88,7 +88,10 @@ fn omission_prompt(sense: &str, chat: &str, lines: &[&Omission<'_>], trust: Trus
             for reply in omission.got {
                 let number = numbers.entry(reply).or_insert_with(|| {
                     let n = replies.len() + 1;
-                    replies.push(format!("Reply {n}:\n{}", quoted(reply)));
+                    replies.push(format!(
+                        "Reply {n}:\n{}",
+                        quoted(&ouro_core::redact::hide_link_keys(reply))
+                    ));
                     n
                 });
                 since.push(number.to_string());
@@ -255,10 +258,7 @@ fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnRep
 /// Allow the room observer to infer plain rest only if no command hook already received
 /// the decision. A tapback is a reaction, and an empty model completion proves nothing.
 fn observe_answer(req: &TurnRequest, report: &crate::TurnReport) -> bool {
-    // A side turn that says nothing decided nothing: the chat's own turn still has the message.
-    let beside = req.beside.is_some() && report.rest.is_some();
     report.status == "completed"
-        && !beside
         && (matches!(
             TurnReply::from_text(report.text.clone()),
             TurnReply::Text(_)
@@ -342,17 +342,20 @@ impl DaemonTurnRunner {
         on_delta: &mut dyn FnMut(&str),
     ) -> TurnReply {
         let turn = &turn;
-        // A side turn opens with the host's words. The messages it is about were told by theirs.
-        let opened = (turn.beside.is_none()).then(|| friends_living::opening(turn));
-        let (ran, so_far) =
-            self.telling(turn, key, &req.cancel, opened.into_iter().collect(), || {
+        let (ran, so_far) = self.telling(
+            turn,
+            key,
+            &req.cancel,
+            vec![friends_living::opening(turn)],
+            || {
                 self.daemon.run_turn_unjournaled_arc_streaming(
                     turn,
                     Arc::clone(&self.model),
                     req.cancel.clone(),
                     on_delta,
                 )
-            });
+            },
+        );
         if req.cancel.is_abandoned() {
             return TurnReply::Silent;
         }
@@ -527,21 +530,6 @@ impl TurnRunner for DaemonTurnRunner {
         self.answer(self.turn(req), key, req, on_delta)
     }
 
-    fn run_beside(&self, req: &SenseTurnRequest, beside: &Beside) -> TurnReply {
-        let mut turn = self.turn(req);
-        let chat = self.daemon.canonical_session(&beside.chat);
-        let now = self.daemon.clock().now_ms();
-        let so_far = recent_exchange(&self.daemon, &chat, turn.trust, now);
-        let tool = last_tool(&self.daemon, &chat, turn.trust)
-            .map(|tool| format!("That turn's last tool call: {tool}.\n"));
-        turn.message = format!("{}\n{}{so_far}", req.text, tool.unwrap_or_default());
-        turn.beside = Some(beside.takes);
-        // The key its history is saved under, by which its deliveries are found if it fails.
-        let key = turn.inbound_key.clone();
-        let key = key.unwrap_or_else(|| format!("sense:{}", random_hex(&OsRng, 12)));
-        self.answer(turn, &key, req, &mut |_| {})
-    }
-
     fn did_beside(&self, session: &str, key: &str) -> Option<Vec<String>> {
         calls_of(&self.daemon, &self.daemon.canonical_session(session), key)
     }
@@ -619,6 +607,7 @@ impl TurnRunner for DaemonTurnRunner {
             Err(crate::DaemonError::Turn(ouro_core::turn::TurnError::Model(
                 ouro_core::ModelError::SignInRefused { .. },
             ))) if self.daemon.stopping.is_cancelled() => TurnReply::Deferred,
+            Err(crate::DaemonError::ApprovalStillWaits) => TurnReply::Deferred,
             Err(err) => reply_from_error(err),
         };
         ResumeReply {
@@ -717,7 +706,7 @@ impl TurnRunner for DaemonTurnRunner {
             got => format!(
                 "That turn read it, but its words aren't in what you have sent there since:\n\n{}",
                 got.iter()
-                    .map(|text| quoted(text))
+                    .map(|text| quoted(&ouro_core::redact::hide_link_keys(text)))
                     .collect::<Vec<_>>()
                     .join("\n\n")
             ),
@@ -1019,6 +1008,9 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
 /// How often the accept loop checks for `stop()` while no sense is connecting.
 #[cfg(any(unix, windows))]
 const ACCEPT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+/// How often a wait for a socket to go looks again.
+#[cfg(any(unix, windows))]
+const SOCKET_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// The socket file a Unix server made, told by device, inode and change time from anything put at
 /// its path since, so `stop()` never removes a newer daemon's socket or anyone else's file.
@@ -1148,6 +1140,76 @@ fn no_af_unix_is_unsupported(e: std::io::Error) -> std::io::Error {
     e
 }
 
+/// Makes sure nothing is at `path`, waiting up to `within` for a live socket to go. A socket nobody
+/// listens on is removed.
+#[cfg(any(unix, windows))]
+fn clear_path(path: &Path, within: std::time::Duration) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let give_up = std::time::Instant::now() + within;
+    while let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !may_take_over(&meta) {
+            // Windows takes over nothing, so there this may be a socket about to be removed.
+            if cfg!(unix) || std::time::Instant::now() >= give_up {
+                return Err(Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("refusing to replace `{}`: {NOT_TAKEN_OVER}", path.display()),
+                ));
+            }
+        } else {
+            #[cfg(unix)]
+            match SocketStream::connect(path) {
+                Ok(held) if closes_by(&held, path, give_up) => {}
+                Ok(_) => {
+                    return Err(Error::new(
+                        ErrorKind::AddrInUse,
+                        format!("sense socket `{}` is already in use", path.display()),
+                    ));
+                }
+                Err(e)
+                    if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) =>
+                {
+                    // A daemon that is stopping may remove its own socket first.
+                    return match std::fs::remove_file(path) {
+                        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+                        _ => Ok(()),
+                    };
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        std::thread::sleep(SOCKET_POLL);
+    }
+    Ok(())
+}
+
+/// Whether the listener that has `held` closes it, or `path` goes, before `give_up`. One connection
+/// is watched rather than many tried: a program that has stopped accepting keeps each try in its
+/// queue, and a Mac refuses the next one once that is full, just as it does for a dead socket.
+#[cfg(unix)]
+fn closes_by(mut held: &SocketStream, path: &Path, give_up: std::time::Instant) -> bool {
+    use std::io::{ErrorKind, Read};
+    while std::time::Instant::now() < give_up {
+        if std::fs::symlink_metadata(path).is_err() {
+            return true;
+        }
+        // A Mac refuses to set this on a connection the other end has closed.
+        if held.set_read_timeout(Some(SOCKET_POLL)).is_err() {
+            return true;
+        }
+        match held.read(&mut [0; 256]) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 /// Unix domain socket listener bridging out-of-process sense plugins into `ouro_sense_host::Host`
 /// (an AF_UNIX socket file on Windows too).
 pub struct SenseSocketServer {
@@ -1169,6 +1231,16 @@ impl SenseSocketServer {
     /// a crashed process is removed first; anything else at `path`, and on Windows anything at
     /// all, is refused and left alone.
     pub fn bind(path: impl AsRef<Path>, host: Arc<Host>) -> std::io::Result<Self> {
+        Self::bind_within(path, host, std::time::Duration::ZERO)
+    }
+
+    /// [`Self::bind`], but waits up to `within` for what holds `path` to go. A program that still
+    /// has it by then keeps it.
+    pub fn bind_within(
+        path: impl AsRef<Path>,
+        host: Arc<Host>,
+        within: std::time::Duration,
+    ) -> std::io::Result<Self> {
         #[cfg(any(unix, windows))]
         {
             use ouro_sense_sdk::transport::Connection;
@@ -1179,32 +1251,7 @@ impl SenseSocketServer {
             {
                 std::fs::create_dir_all(parent)?;
             }
-            if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                if !may_take_over(&meta) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        format!("refusing to replace `{}`: {NOT_TAKEN_OVER}", path.display()),
-                    ));
-                }
-                #[cfg(unix)]
-                match SocketStream::connect(&path) {
-                    Ok(_) => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::AddrInUse,
-                            format!("sense socket `{}` is already in use", path.display()),
-                        ));
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                        ) =>
-                    {
-                        std::fs::remove_file(&path)?;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            clear_path(&path, within)?;
             let listener = SocketListener::bind(&path).map_err(no_af_unix_is_unsupported)?;
             restrict_to_owner(&path)?;
             let made = made_file(&path);
@@ -1255,7 +1302,7 @@ impl SenseSocketServer {
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (path.as_ref(), host);
+            let _ = (path.as_ref(), host, within);
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "sense sockets need Unix or Windows",

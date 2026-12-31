@@ -230,6 +230,10 @@ pub struct Bot {
     pub name: String,
     /// The bot's Microsoft app id: the bot read must have it, and so must the sense here.
     pub app_id: String,
+    /// The folder of the Azure sign-in that reads the bot (`AZURE_CONFIG_DIR`), for a machine
+    /// whose own Azure CLI is signed in to another account; the CLI's own when it isn't given.
+    #[serde(default)]
+    pub azure_config_dir: Option<PathBuf>,
 }
 
 /// A machine's setup for taking Teams.
@@ -273,6 +277,13 @@ impl Setup {
                 return Err(format!("`bot.{key}` isn't a plain Azure name"));
             }
         }
+        if bot
+            .azure_config_dir
+            .as_ref()
+            .is_some_and(|d| !d.is_absolute())
+        {
+            return Err("`bot.azure_config_dir` must be a whole path".into());
+        }
         Ok(Self {
             url,
             health: file.health,
@@ -293,7 +304,13 @@ impl Setup {
             return Err(Unready::SetupRefused);
         }
         let text = std::fs::read_to_string(path).map_err(|_| Unready::SetupRefused)?;
-        Self::parse(&text).map_err(|_| Unready::SetupRefused)
+        let setup = Self::parse(&text).map_err(|_| Unready::SetupRefused)?;
+        // `az` runs extensions it finds in its folder, outside the agent's sandbox.
+        let sign_in = setup.bot.azure_config_dir.as_deref();
+        if sign_in.is_some_and(|dir| inside(dir) || !operator_folder(dir, home)) {
+            return Err(Unready::SetupRefused);
+        }
+        Ok(setup)
     }
 }
 
@@ -315,6 +332,21 @@ pub fn operator_owned(path: &Path, home: &Path) -> bool {
     };
     let own = |m: &std::fs::Metadata| m.uid() == home.uid() && m.mode() & 0o022 == 0;
     file.file_type().is_file() && folder.file_type().is_dir() && own(&file) && own(&folder)
+}
+
+/// Whether `path` is a plain folder owned by `home`'s owner and writable by nobody else.
+#[cfg(unix)]
+fn operator_folder(path: &Path, home: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let meta = |p: &Path| std::fs::symlink_metadata(p).ok();
+    meta(path).zip(meta(home)).is_some_and(|(folder, home)| {
+        folder.is_dir() && folder.uid() == home.uid() && folder.mode() & 0o022 == 0
+    })
+}
+
+#[cfg(not(unix))]
+fn operator_folder(_path: &Path, _home: &Path) -> bool {
+    false
 }
 
 /// Who may write a file can't be checked this simply here yet, so no setup is trusted.
@@ -354,6 +386,7 @@ fn bot_digest(bot: &Bot) -> String {
 /// Everything in a setup that what was read depends on.
 fn setup_id(setup: &Setup) -> String {
     let bot = &setup.bot;
+    let sign_in = bot.azure_config_dir.as_deref().map(Path::to_string_lossy);
     let all = [
         bot.subscription.as_str(),
         bot.resource_group.as_str(),
@@ -361,6 +394,7 @@ fn setup_id(setup: &Setup) -> String {
         &bot.app_id.to_ascii_lowercase(),
         setup.url.as_str(),
         setup.health.as_str(),
+        sign_in.as_deref().unwrap_or_default(),
     ];
     digest("setup", &all.join("\n"))
 }
@@ -459,9 +493,7 @@ impl Look for Machine {
     }
 
     fn read(&self, bot: &Bot) -> Result<String, Unread> {
-        let mut command = std::process::Command::new(az());
-        command.args(show_args(bot));
-        let said = run_until(command, None, COMMAND_LIMIT, &self.stop);
+        let said = run_until(show(bot), None, COMMAND_LIMIT, &self.stop);
         endpoint_in(&said.map_err(|_| Unread::Failed)?, &bot.app_id)
     }
 }
@@ -477,6 +509,16 @@ fn az() -> PathBuf {
         .map(PathBuf::from)
         .find(|p| p.exists());
     found.unwrap_or_else(|| "az".into())
+}
+
+/// The command that reads `bot`, with the sign-in its setup names.
+fn show(bot: &Bot) -> std::process::Command {
+    let mut command = std::process::Command::new(az());
+    command.args(show_args(bot));
+    if let Some(dir) = &bot.azure_config_dir {
+        command.env("AZURE_CONFIG_DIR", dir);
+    }
+    command
 }
 
 fn show_args(bot: &Bot) -> Vec<String> {
@@ -1003,6 +1045,26 @@ mod tests {
             Setup::load(&inside, home.path(), &bundle),
             Err(Unready::SetupRefused)
         );
+        // The Azure sign-in's folder is held to the same.
+        let named = |dir: &Path| {
+            let given = format!("\"azure_config_dir\": {}, \"app_id\"", json!(dir));
+            std::fs::write(&path, GOOD.replacen("\"app_id\"", &given, 1)).unwrap();
+            load(path.as_path())
+        };
+        let (own, ours) = (home.path().join("azure"), bundle.join("azure"));
+        assert_eq!(named(&own), Err(Unready::SetupRefused), "missing");
+        for dir in [&own, &ours] {
+            std::fs::create_dir(dir).unwrap();
+            mode(dir, 0o700);
+        }
+        assert_eq!(named(&own).unwrap().bot.azure_config_dir, Some(own.clone()));
+        assert_eq!(named(&ours), Err(Unready::SetupRefused), "in the bundle");
+        mode(&own, 0o770);
+        assert_eq!(
+            named(&own),
+            Err(Unready::SetupRefused),
+            "others can write it"
+        );
         std::fs::write(&path, "{").unwrap();
         assert_eq!(load(path.as_path()), Err(Unready::SetupRefused));
     }
@@ -1035,6 +1097,42 @@ mod tests {
             endpoint_in("ERROR: not logged in", app),
             Err(Unread::Failed)
         );
+    }
+
+    #[test]
+    fn the_bot_is_read_with_the_sign_in_its_setup_names() {
+        let given = |dir: &str| {
+            GOOD.replacen(
+                "\"app_id\"",
+                &format!("\"azure_config_dir\": {}, \"app_id\"", json!(dir)),
+                1,
+            )
+        };
+        let reads_with = |bot: &Bot| {
+            let command = show(bot);
+            let args: Vec<_> = command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args, show_args(bot));
+            command
+                .get_envs()
+                .find(|(key, _)| *key == "AZURE_CONFIG_DIR")
+                .and_then(|(_, dir)| dir.map(PathBuf::from))
+        };
+        let plain = Setup::parse(GOOD).unwrap();
+        assert_eq!(reads_with(&plain.bot), None);
+        let folder = std::env::temp_dir().join("azure-of-the-bot");
+        let named = Setup::parse(&given(&folder.to_string_lossy())).unwrap();
+        assert_eq!(reads_with(&named.bot), Some(folder));
+        // What one sign-in read says nothing of another's.
+        assert_ne!(setup_id(&plain), setup_id(&named));
+        assert!(
+            Setup::parse(&given("~/.azure-of-the-bot"))
+                .unwrap_err()
+                .contains("azure_config_dir")
+        );
+        assert!(Setup::parse(&given("")).is_err());
     }
 
     #[test]

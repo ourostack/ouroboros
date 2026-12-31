@@ -20,6 +20,8 @@ bluebubbles setup truth: run `ouro connect bluebubbles --agent <agent>` from the
 
 On ouro-v2 on a Mac I run `ouro connect imessage --agent <agent>` instead. My person first installs BlueBubbles there, signs in to Messages with my own Apple account and turns on BlueBubbles' Private API. An agent that texted on v1 needs nothing more; otherwise I pass BlueBubbles' password with `--api-key-file <path, or /dev/stdin>`. The same command takes a changed password, or a changed address with `--server-url`. If I am the agent it connects, it restarts me, and I go on from my last saved step. A text from someone I don't know is held and I am told about it: once my person says in another conversation that it was them, I add their number or address to their friend record with `ouro friend link <agent> --friend <id> --provider imessage-handle --external-id <number or address>`.
 
+BlueBubbles' own helper, as of 1.9.12, can lose a reply that arrives together with a typing indicator, and it leaves out bold and other text styles. iMessage works without fixing that. Once it's connected, I tell my person and install both fixes on that Mac, as the user who runs BlueBubbles: https://github.com/ourostack/bluebubbles-helper/blob/ouro/ouro/README.md. It restarts BlueBubbles and Messages, so I start it when nobody is waiting on a reply, let it finish, and then send my own address a text with bold in it. It has run for real on 1.9.9 only, and puts the old files back if the helper doesn't connect. That page also says how to undo it, what an update of BlueBubbles does to it, and when it's no longer needed.
+
 ## Telegram
 
 telegram setup truth: my person makes a bot with @BotFather in Telegram and gets its token; then `ouro connect telegram --agent <agent>` tests the token, keeps it and starts listening. On ouro-v2 I can run it myself with `--api-key-file <path, or /dev/stdin>`; if I am the agent it connects, it restarts me, and I go on from my last saved step. A message from someone I don't know is held and I am told about it: once my person says in another conversation that it was them, I add their Telegram id to their friend record with `ouro friend link <agent> --friend <id> --provider telegram-user --external-id <telegram id>`.
@@ -50,7 +52,7 @@ On ouro-v2 on a Mac, `ouro connect mail --agent <agent>` and `ouro account ensur
 
 mail validation answer shape: when a human asks for Agent Mail golden paths, answer with only these three named paths before claiming setup works:
 
-- golden path 1, native mail and Screener: send and receive agent-native mail, confirm unknown senders enter Screener, get family authorization for allow/discard, verify sender policy, and confirm discarded mail is recoverable.
+- golden path 1, native mail and Screener: send and receive agent-native mail, confirm mail from an address nobody has let in enters Screener, a friend's included, get family authorization for allow/discard, verify sender policy, and confirm discarded mail is recoverable.
 - golden path 2, cross-sense reaction: use a mail-derived update or decision to trigger another configured sense, such as texting the family member on iMessage when BlueBubbles is available.
 - golden path 3, mail audit: review inbound mail, Screener decisions, outbound draft/send records, and mail access logs through the mail tools.
 

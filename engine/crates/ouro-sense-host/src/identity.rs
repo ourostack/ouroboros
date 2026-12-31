@@ -80,17 +80,27 @@ pub fn bind_inbound(
     let mut sender = bind_in_tenant(binding, directory, &p.transport, from, tenant)?;
     let known = |f: crate::friends::FriendRecord| f.trust_level > Trust::Stranger && !f.revoked();
     let says = |key: &str| p.transport_meta.get(key) == Some(&true.into());
+    // Several files can have a caller's number, for calls or for texts: the lowest access counts.
+    let numbers: Vec<_> = (["voice", "imessage"].iter())
+        .filter(|_| p.transport == "voice_pstn")
+        .filter_map(|t| directory.lookup(t, from))
+        .collect();
+    for f in &numbers {
+        sender.friend_trust = sender.friend_trust.min(f.trust_level);
+    }
+    let shut_out = directory
+        .lookup_in_tenant(&p.transport, from, tenant)
+        .iter()
+        .chain(&numbers)
+        .any(|f| f.revoked());
+    if shut_out && !numbers.is_empty() {
+        sender.friend_trust = Trust::Stranger;
+    }
+    sender.effective = effective_trust(sender.friend_trust, sender.ceiling);
+    let caller_known = !numbers.is_empty() && numbers.into_iter().all(known);
     if sender.friend_trust == Trust::Stranger
-        && !directory
-            .lookup_in_tenant(&p.transport, from, tenant)
-            .is_some_and(|f| f.revoked())
-        && (says("admitted")
-            || says("peer")
-            || (p.transport == "voice_pstn"
-                && ["voice", "imessage"]
-                    .iter()
-                    .any(|t| directory.lookup(t, from).is_some_and(known)))
-            || vouched())
+        && !shut_out
+        && (says("admitted") || says("peer") || caller_known || vouched())
     {
         sender.friend_trust = Trust::Acquaintance;
         sender.effective = effective_trust(sender.friend_trust, sender.ceiling);
@@ -105,11 +115,11 @@ pub fn let_in(sense_id: &str, vouches: bool) -> String {
     if sense_id == "events" {
         return "nobody: it takes no messages. An outside event starts a turn only when it matches a watch the agent set".into();
     }
+    if sense_id == "mail" {
+        return "only addresses that were let in (`mail_sender` does that), as an acquaintance at most when the agent has no friend record for them. Mail from any other address waits, a friend's included. A sender's address can be faked".into();
+    }
     let known = "people the agent has a friend record for, at acquaintance or above";
     let also = match sense_id {
-        "mail" => {
-            "and, as an acquaintance at most, an address the owner let in through the mail screener. A sender's address can be faked"
-        }
         "voice" => {
             "and, as an acquaintance at most, whoever answers a call the agent placed or calls from a known friend's number. Caller ID can be faked"
         }

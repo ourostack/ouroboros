@@ -10,6 +10,34 @@ use std::time::{Duration, Instant};
 
 type PostEvent = (&'static str, &'static str);
 
+#[path = "../../reset-tests.rs"]
+mod reset_tests;
+
+#[test]
+fn resets_leave_imessage_answering() {
+    reset_tests::check_resets("imessage::reset_fixture");
+}
+
+#[test]
+#[ignore = "runs in a subprocess with the fatal panic hook"]
+fn reset_fixture() {
+    ouro_sense_sdk::version_asked("sense-imessage", env!("OURO_BUILD_COMMIT"));
+    let (bb_addr, _, _) = start_mock_bb().unwrap();
+    let (_host, connector) = MockHost::new("reset-test", Limits::default(), true);
+    let staging = tempfile::tempdir().unwrap();
+    let cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{bb_addr}"),
+        "password",
+        "secret",
+        staging.path().to_path_buf(),
+    );
+    let sense =
+        IMessageSense::start(cfg, "reset-test", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    reset_tests::fixture_ready(sense.local_addr().unwrap());
+    sense.stop();
+}
+
 struct Watch {
     events: mpsc::Sender<PostEvent>,
     scripted_guid: Option<String>,
@@ -1506,70 +1534,6 @@ fn send_text_timeouts_leave_delivery_unknown_and_flip_health_without_leaking_sec
     assert!(body.get("last_error").is_none());
 
     sense.stop();
-}
-
-#[test]
-fn a_timeout_reports_a_disconnected_helper_but_only_an_explicit_error_reports_a_crash() {
-    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let api = sense_imessage::BlueBubblesApi::new(sense_imessage::BlueBubblesConfig {
-        base_url: format!("http://{}", server.server_addr().to_ip().unwrap()),
-        password: "test".into(),
-        allow_loopback_http: true,
-        timeout: Duration::from_millis(250),
-    })
-    .unwrap();
-    std::thread::scope(|s| {
-        let worker = s.spawn(|| {
-            let receive = || {
-                server
-                    .recv_timeout(Duration::from_secs(3))
-                    .unwrap()
-                    .expect("expected a request")
-            };
-            let stalled = receive();
-            assert!(stalled.url().starts_with("/api/v1/message/text?"));
-            let status = receive();
-            assert!(status.url().starts_with("/api/v1/server/info?"));
-            status
-                .respond(tiny_http::Response::from_string(
-                    json!({"status":200,"data":{"helper_connected":false}}).to_string(),
-                ))
-                .unwrap();
-            let next = receive();
-            assert!(next.url().starts_with("/api/v1/message/text?"));
-            next.respond(
-                tiny_http::Response::from_string(
-                    json!({"status":500,"error":{"message":"Messages crashed"}}).to_string(),
-                )
-                .with_status_code(500),
-            )
-            .unwrap();
-        });
-        let send = |key: &str| {
-            api.send_text(
-                "orchard",
-                &sense_imessage::Bubble {
-                    text: key.into(),
-                    formatting: vec![],
-                },
-                None,
-                key,
-            )
-            .unwrap_err()
-        };
-        let timeout = send("first");
-        eprintln!("Disconnected helper: {}", timeout.message);
-        assert_eq!(timeout.code, code::UNCONFIRMED);
-        assert!(timeout.message.contains("helper is disconnected"));
-        assert!(
-            timeout.message.contains("Delivery is unknown") && !timeout.message.contains("crash")
-        );
-        let crash = send("second");
-        eprintln!("Explicit service error: {}", crash.message);
-        assert!(crash.message.contains("Messages crashed"));
-        assert_eq!(crash.data, None);
-        worker.join().unwrap();
-    });
 }
 
 /// BlueBubbles posting what became of a text this Mac sent.

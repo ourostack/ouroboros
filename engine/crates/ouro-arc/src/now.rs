@@ -18,6 +18,9 @@ pub enum MomentKind {
     NotSent,
     /// A message that arrived in the session.
     Received,
+    /// A message another of the agent's sessions handed to the turn running here, for it to say.
+    /// Saying it is a send of its own.
+    Handed,
     /// The session's turn ended on a decision to say nothing.
     Rested,
     /// Guidance another of the agent's sessions left for this one.
@@ -33,7 +36,8 @@ pub struct Moment {
     /// The transport's id for the message, where it gave one.
     pub message_id: Option<String>,
     pub session: String,
-    /// The sender's id on the transport, for a received message.
+    /// The sender's id on the transport, for a received message; for a handed one, the session it
+    /// came from.
     pub sender: Option<String>,
     /// What was said, or the reason for a rest. A message that is only files says how many.
     pub text: String,
@@ -128,13 +132,15 @@ WITH moments AS (
     AND (j.status = 'receipt' OR (NOT ?6 AND j.status IN ('unknown', 'cleared') AND check_note.key IS NOT NULL))
     AND at BETWEEN ?2 AND ?4
   UNION ALL
-  SELECT 'received', idempotency_key,
+  SELECT iif(json_type(payload, '$.params.transport_meta.relay') IS NULL, 'received', 'handed'),
+         idempotency_key,
          CAST(json_extract(payload, '$.params.transport_meta.message_id') AS TEXT),
          json_extract(payload, '$.session'),
          coalesce(json_extract(payload, '$.params.transport'), transport),
          json_extract(payload, '$.params.conversation_id'),
          json_extract(payload, '$.params.thread_id'),
-         json_extract(payload, '$.params.sender_external_id'),
+         coalesce(json_extract(payload, '$.params.transport_meta.relay.from'),
+                  json_extract(payload, '$.params.sender_external_id')),
          CASE WHEN EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name = 'turn-refused:' || inbound_journal.idempotency_key AND f.value = 1)
               THEN '[model refused this turn]'
@@ -304,20 +310,29 @@ impl ArcStore {
 
     fn moments(&self, span: &Span<'_>, tail: &str, arg: &dyn ToSql) -> Result<Vec<Moment>> {
         self.spanned(span, tail, arg, |r| {
+            let kind = match r.get::<_, String>(0)?.as_str() {
+                "received" => MomentKind::Received,
+                "handed" => MomentKind::Handed,
+                "rest" => MomentKind::Rested,
+                "steer" => MomentKind::Steered,
+                "unconfirmed" => MomentKind::Unconfirmed,
+                "not_sent" => MomentKind::NotSent,
+                _ => MomentKind::Sent,
+            };
+            let mut text: String = r.get(5)?;
+            // Its first line tells the turn it was handed to what to do with it.
+            if kind == MomentKind::Handed
+                && let Some((_, said)) = text.split_once('\n')
+            {
+                text = said.to_string();
+            }
             Ok(Moment {
-                kind: match r.get::<_, String>(0)?.as_str() {
-                    "received" => MomentKind::Received,
-                    "rest" => MomentKind::Rested,
-                    "steer" => MomentKind::Steered,
-                    "unconfirmed" => MomentKind::Unconfirmed,
-                    "not_sent" => MomentKind::NotSent,
-                    _ => MomentKind::Sent,
-                },
+                kind,
                 key: r.get(1)?,
                 message_id: r.get(2)?,
                 session: r.get(3)?,
                 sender: r.get(4)?,
-                text: r.get(5)?,
+                text,
                 at_ms: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
             })
         })
@@ -521,8 +536,6 @@ impl ArcStore {
     }
 }
 
-/// `peer` marks a sender in the agent's own peers file. With `max`, SQLite takes the other columns
-/// from the same row.
 /// A board an A2A peer sent with a message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeerBoard {
@@ -534,19 +547,27 @@ pub struct PeerBoard {
     pub board: Value,
 }
 
-const PEER_BOARDS_SQL: &str = "SELECT json_extract(payload, '$.params.sender_external_id') AS peer,
-        received_at_ms, json_extract(payload, '$.params.transport_meta.board'), max(seq),
-        (SELECT max(heard.received_at_ms) FROM inbound_journal heard
-         WHERE heard.transport = 'a2a'
-           AND json_extract(heard.payload, '$.params.sender_external_id')
-             = json_extract(inbound_journal.payload, '$.params.sender_external_id')
-           AND json_extract(heard.payload, '$.params.transport_meta.peer') = 1)
-    FROM inbound_journal
-    WHERE transport = 'a2a'
-      AND json_type(payload, '$.params.transport_meta.board') = 'object'
-      AND json_extract(payload, '$.params.transport_meta.peer') = 1
-      AND peer IS NOT NULL
-    GROUP BY peer";
+/// Goes through the index `inbound_peer_board` and opens one message a peer: a board is tens of
+/// kilobytes, a peer sends one with nearly every message, and every turn reads this as it starts.
+/// The `+` keeps SQLite off `inbound_chat`, which would open them all.
+/// `peer` is a `max` though it's the same in the whole group: as a bare column, SQLite reads it from
+/// the message again each time another `max` rises, which is nearly every time.
+///
+/// `peer` marks a sender in the agent's own peers file.
+/// `relay` marks a line somebody else handed to the peer's chat, so it isn't the peer's own.
+const PEER_BOARDS_SQL: &str = "WITH heard AS (
+        SELECT max(json_extract(payload, '$.params.sender_external_id')) AS peer,
+               max(received_at_ms) AS heard_ms,
+               max(CASE WHEN json_type(payload, '$.params.transport_meta.board') = 'object'
+                        THEN seq END) AS newest
+        FROM inbound_journal
+        WHERE +transport = 'a2a' AND json_extract(payload, '$.params.transport_meta.peer') = 1
+           AND json_type(payload, '$.params.transport_meta.relay') IS NULL
+          AND json_extract(payload, '$.params.sender_external_id') IS NOT NULL
+        GROUP BY json_extract(payload, '$.params.sender_external_id'))
+    SELECT h.peer, i.received_at_ms, json_extract(i.payload, '$.params.transport_meta.board'),
+           h.newest, h.heard_ms
+    FROM heard h JOIN inbound_journal i ON i.seq = h.newest";
 const PREVIOUS_MESSAGE_SQL: &str = "SELECT received_at_ms, transport,
         json_extract(payload, '$.friend_id'), json_extract(payload, '$.params.sender_external_id'),
         coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'),
@@ -596,5 +617,129 @@ mod tests {
             })
             .unwrap();
         assert!(plan[0].contains("USING INDEX inbound_chat"), "{plan:?}");
+    }
+
+    #[test]
+    fn a_line_handed_to_a_peers_chat_is_not_its_last_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let board = serde_json::json!({"peer": true, "board": {"n": 1}});
+        let relay = serde_json::json!({"from": "cli", "trust": "family"});
+        let handed = serde_json::json!({"peer": true, "board": {"n": 2}, "relay": relay});
+        for (key, at_ms, meta) in [("a2a:p:1", 1_000, board), ("a2a:p:2", 9_000, handed)] {
+            let payload = serde_json::json!({"params": {"transport": "a2a",
+                "conversation_id": "p", "sender_external_id": "p", "transport_meta": meta}});
+            let event = crate::InboundEvent {
+                idempotency_key: key,
+                transport: "a2a",
+                payload: &payload,
+            };
+            store.record_inbound(&event, at_ms).unwrap();
+        }
+        let boards = store.peer_boards().unwrap();
+        assert_eq!(boards.len(), 1);
+        assert_eq!((boards[0].at_ms, boards[0].heard_ms), (1_000, 1_000));
+    }
+
+    /// Two peers, one that sends its board as often as an agent does, a stranger, and rows with
+    /// no board, or one that isn't an object.
+    #[test]
+    fn each_peers_newest_board_is_read_from_an_index_that_an_older_database_gets_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let hear = |n: u64, transport: &str, from: &str, meta: Value| {
+            let payload = serde_json::json!({"params": {
+                "sender_external_id": from, "conversation_id": from, "transport_meta": meta,
+            }});
+            let event = crate::InboundEvent {
+                transport,
+                idempotency_key: &format!("k{n}"),
+                payload: &payload,
+            };
+            store.record_inbound(&event, n).unwrap();
+        };
+        let board = |n: u64| serde_json::json!({"peer": true, "board": {"cards": [n]}});
+        for n in 1..=40 {
+            hear(n, "a2a", "did:often", board(n));
+        }
+        hear(41, "a2a", "did:often", serde_json::json!({"peer": true}));
+        hear(
+            42,
+            "a2a",
+            "did:often",
+            serde_json::json!({"peer": true, "board": "none"}),
+        );
+        hear(43, "a2a", "did:once", board(43));
+        hear(
+            44,
+            "a2a",
+            "did:stranger",
+            serde_json::json!({"board": {"cards": []}}),
+        );
+        hear(45, "a2a", "did:quiet", serde_json::json!({"peer": true}));
+        hear(46, "chat", "did:often", board(46));
+        let read = |store: &ArcStore| {
+            let boards = store.peer_boards().unwrap().into_iter();
+            boards
+                .map(|b| (b.peer, b.at_ms, b.heard_ms, b.board["cards"][0].as_u64()))
+                .collect::<Vec<_>>()
+        };
+        let expected = [
+            ("did:often".to_string(), 40, 42, Some(40)),
+            ("did:once".to_string(), 43, 43, Some(43)),
+        ];
+        let sorted = |mut boards: Vec<_>| {
+            boards.sort();
+            boards
+        };
+        assert_eq!(sorted(read(&store)), sorted(expected.to_vec()));
+
+        let drop_index = |tx: &crate::store::Tx<'_>| {
+            tx.conn().execute_batch("DROP INDEX inbound_peer_board")?;
+            Ok(())
+        };
+        store.transaction(drop_index).unwrap();
+        assert_eq!(
+            sorted(read(&store)),
+            sorted(expected.to_vec()),
+            "without the index"
+        );
+        drop(store);
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let plan: Vec<String> = store
+            .read_transaction(|tx| {
+                let mut stmt = tx
+                    .conn()
+                    .prepare(&format!("EXPLAIN QUERY PLAN {PEER_BOARDS_SQL}"))?;
+                let steps = stmt.query_map([], |r| r.get(3))?;
+                Ok(steps.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("USING INDEX inbound_peer_board")
+                    || step.contains("USING COVERING INDEX inbound_peer_board")),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:#?}"
+        );
+        // The plan reads the same when the loop opens every message, so look at its steps: a
+        // `DeferredSeek` names the table (`p3`) that a later `Column` would open a message in.
+        let steps: Vec<(String, i64, i64)> = store
+            .read_transaction(|tx| {
+                let mut stmt = tx.conn().prepare(&format!("EXPLAIN {PEER_BOARDS_SQL}"))?;
+                let steps = stmt.query_map([], |r| Ok((r.get(1)?, r.get(2)?, r.get(4)?)))?;
+                Ok(steps.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        let mut seeks = steps.iter().filter(|(op, ..)| op == "DeferredSeek");
+        assert!(
+            !seeks.any(|(_, _, table)| steps
+                .iter()
+                .any(|(op, p1, _)| op == "Column" && p1 == table)),
+            "it opens a message for each row of the index: {steps:#?}"
+        );
     }
 }

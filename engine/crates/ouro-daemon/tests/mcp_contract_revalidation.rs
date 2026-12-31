@@ -49,6 +49,9 @@ const FLOAT_ARRAY_BOUNDS: &str = "float_array_bounds";
 const DESTRUCTIVE: &str = "destructive";
 /// Every process adds tools whose `_meta` keeps some or all of their calls to Family trust.
 const NEEDS_FAMILY: &str = "needs_family";
+/// Inert browser-named tools, with no executable input or browser implementation.
+const BROWSER: &str = "browser";
+const BROWSER_META: &str = "browser_meta";
 
 fn deep_true_schema(depth: usize) -> Value {
     let mut schema = json!(true);
@@ -123,6 +126,25 @@ fn v1_tools() -> Vec<Value> {
 fn v2_tools(change: &str) -> Vec<Value> {
     let mut tools = v1_tools();
     match change {
+        BROWSER | BROWSER_META => {
+            tools.push(json!({
+                "name": "browser_navigate",
+                "inputSchema": {"type": "object"},
+                "annotations": {"readOnlyHint": true},
+            }));
+            let mut restricted = json!({
+                "name": "browser_run_code_unsafe",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"label": {"type": "string"}},
+                    "required": ["label"],
+                },
+            });
+            if change == BROWSER_META {
+                restricted["_meta"] = json!({"ouro.bot/needs-family": ["code"]});
+            }
+            tools.push(restricted);
+        }
         NEEDS_FAMILY => {
             for (name, needs) in [
                 ("set_trust", json!(true)),
@@ -266,7 +288,8 @@ fn mock_versioned_server() {
     let change = std::env::var("MOCK_V2").unwrap();
     let start = record_start(&dir);
     let version = if start == 1 { 1 } else { 2 };
-    let tools = if version == 1 && change != NEEDS_FAMILY {
+    let tools = if version == 1 && ![NEEDS_FAMILY, BROWSER, BROWSER_META].contains(&change.as_str())
+    {
         v1_tools()
     } else {
         v2_tools(&change)
@@ -1051,6 +1074,107 @@ fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
     // The field can't lower Ouro's own floor.
     let open = call_as(Trust::Stranger, &mcp, "mcp__mock__open", json!({}), false);
     assert!(open.is_error, "{}", open.content);
+}
+
+#[test]
+fn restricted_browser_calls_need_family_before_dispatch_but_ordinary_calls_still_work() {
+    for change in [BROWSER, BROWSER_META] {
+        for server in ["browser", "renamed"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mcp = mcp_tools(
+                dir.path(),
+                vec![mock_entry(server, dir.path(), "", change, false)],
+            );
+            let restricted = format!("mcp__{server}__browser_run_code_unsafe");
+            let ordinary = format!("mcp__{server}__browser_navigate");
+            assert!(tool_names(&mcp).contains(&restricted));
+            let input = json!({"label": "synthetic"});
+
+            for args in [input.clone(), json!({})] {
+                let denied = call(&mcp, &restricted, args, true);
+                assert!(denied.is_error, "{}", denied.content);
+                assert_eq!(
+                    denied.content,
+                    format!(
+                        "`{restricted}` needs Family trust, and this turn has Own trust, so Ouro did not send it. Someone with Family trust can ask for it in their own chat with you."
+                    )
+                );
+                assert!(calls(dir.path()).is_empty());
+            }
+            for trust in [Trust::Stranger, Trust::Acquaintance, Trust::Friend] {
+                for name in [&restricted, &ordinary] {
+                    let denied = call_as(trust, &mcp, name, input.clone(), true);
+                    assert!(denied.is_error, "{}", denied.content);
+                    assert!(calls(dir.path()).is_empty());
+                }
+            }
+
+            let allowed = call_as(Trust::Family, &mcp, &restricted, input.clone(), false);
+            assert!(!allowed.is_error, "{}", allowed.content);
+            let mut expected =
+                vec![r#"1 browser_run_code_unsafe {"label":"synthetic"}"#.to_string()];
+            assert_eq!(calls(dir.path()), expected);
+            for trust in [Trust::Own, Trust::Family] {
+                let allowed = call_as(trust, &mcp, &ordinary, json!({}), false);
+                assert!(!allowed.is_error, "{}", allowed.content);
+                expected.push("1 browser_navigate {}".into());
+                assert_eq!(calls(dir.path()), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reconnected_browser_keeps_the_same_family_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        dir.path(),
+        vec![mock_entry(
+            "browser",
+            dir.path(),
+            EXIT_AFTER_CALL,
+            BROWSER,
+            false,
+        )],
+    );
+    assert!(!call(&mcp, "mcp__browser__ping", json!({}), false).is_error);
+    wait_until_exited(&mcp, "browser");
+    let input = json!({"label": "synthetic"});
+    let denied = call(
+        &mcp,
+        "mcp__browser__browser_run_code_unsafe",
+        input.clone(),
+        true,
+    );
+    assert!(denied.is_error, "{}", denied.content);
+    assert!(denied.content.contains("needs Family trust"));
+    assert_eq!(calls(dir.path()), ["1 ping {}"]);
+    assert_eq!(starts(dir.path()), 1);
+    let allowed = call_as(
+        Trust::Family,
+        &mcp,
+        "mcp__browser__browser_run_code_unsafe",
+        input,
+        false,
+    );
+    assert!(!allowed.is_error, "{}", allowed.content);
+    assert_eq!(starts(dir.path()), 2);
+    assert_eq!(
+        calls(dir.path()),
+        [
+            "1 ping {}",
+            r#"2 browser_run_code_unsafe {"label":"synthetic"}"#
+        ]
+    );
+    assert!(!call(&mcp, "mcp__browser__browser_navigate", json!({}), false).is_error);
+    assert_eq!(
+        calls(dir.path()),
+        [
+            "1 ping {}",
+            r#"2 browser_run_code_unsafe {"label":"synthetic"}"#,
+            "2 browser_navigate {}",
+        ]
+    );
 }
 
 #[test]

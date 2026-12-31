@@ -1,0 +1,1 @@
+- When an agent hands off a long job, it's asked which plan the job is part of, and the job is told to read that plan first. Before, a job could start beside the plan that already covered it, and the person had to point that out.

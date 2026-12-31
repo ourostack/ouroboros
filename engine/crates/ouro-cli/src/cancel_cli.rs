@@ -66,8 +66,10 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
 /// true after the turn that was stopped has ended.
 fn running(client: &ControlClient, session: &str) -> Result<bool, String> {
     let status = client.status()?;
-    let turns = status["active_turns"].as_array();
-    Ok(turns.is_some_and(|turns| turns.iter().any(|t| t["session_id"] == session)))
+    let turns = status["active_turns"]
+        .as_array()
+        .ok_or("the daemon's reply doesn't list its running turns")?;
+    Ok(turns.iter().any(|t| t["session_id"] == session))
 }
 
 fn failed(code: &str, problem: String, fix: String) -> ExecResult {

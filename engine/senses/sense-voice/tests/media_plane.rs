@@ -1323,10 +1323,13 @@ fn speech_model_readback(wait_for_stop_before_receipt: bool) {
     let mut caller = dial_in(sense.local_addr().unwrap(), "CA-TTS");
     assert_eq!(inbound_text(&host), "[call connected]");
     let whole = spoken().len() / 2 / 3;
-    let say = |n: u64, key: &str, line: &str, answers: Vec<Said>| {
+    let send = |n: u64, key: &str, line: &str, answers: Vec<Said>| {
         cloud.speech_answers.lock().unwrap().extend(answers);
         let reply = outbound(&host, "CA-TTS", key, line);
         assert!(host.push(method::OUTBOUND, &reply, Some(n)));
+    };
+    let say = |n: u64, key: &str, line: &str, answers: Vec<Said>| {
+        send(n, key, line, answers);
         assert!(recv_response(&host, n, WAIT).is_ok());
     };
     let asked = || cloud.speech.lock().unwrap().len();
@@ -1453,26 +1456,16 @@ fn speech_model_readback(wait_for_stop_before_receipt: bool) {
     assert_eq!(inbound_text(&host), "Yes?");
 
     // A reply that only trickles in ends too, so the call isn't left silent.
-    // The delayed-receipt case also chooses its next answer while the stopped HTTP worker is
-    // paused, so neither request can take the other's fixture answer.
-    let next = wait_for_stop_before_receipt.then(|| {
-        let (arrived, arrivals) = mpsc::channel();
-        let (resume, paused) = mpsc::channel();
-        *cloud.held_speech.lock().unwrap() = Some(HeldSpeech {
-            arrived,
-            release: paused,
-        });
-        (arrivals, resume)
-    });
+    // The stopped worker already owns its answer. Leave the next answer unheld so a late
+    // receipt cannot make the fixture cause a pre-audio timeout and another speech request.
     let heard_before = played(&caller.heard);
-    say(9, "trickle", "Nearly done.", vec![Said::Trickle]);
-    if let Some((arrivals, resume_next)) = next {
-        arrivals.recv_timeout(WAIT).unwrap();
-        resume_next.send(()).unwrap();
+    send(9, "trickle", "Nearly done.", vec![Said::Trickle]);
+    if wait_for_stop_before_receipt {
         assert!(caller.hear_until(|h| played(h) > heard_before));
         assert_eq!(asked(), before + 2);
         resume.send(()).unwrap();
     }
+    assert!(recv_response(&host, 9, WAIT).is_ok());
     assert!(caller.hear_within(3 * WAIT, |h| heard_mark(h, "cut:resp:trickle")));
     assert_eq!(asked(), before + 2);
     assert!(!heard_mark(&caller.heard, "resp:dropped"));

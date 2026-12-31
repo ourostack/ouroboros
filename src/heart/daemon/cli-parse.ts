@@ -302,8 +302,24 @@ function extractLaneFlag(args: string[]): { lane?: ProviderLane; rest: string[] 
   return { lane: value, rest }
 }
 
+const AGENT_PROVIDERS: readonly AgentProvider[] = ["azure", "anthropic", "minimax", "openai-codex", "github-copilot", "openai-compatible", "openai-compatible-gemini"]
+
 export function isAgentProvider(value: unknown): value is AgentProvider {
-  return value === "azure" || value === "anthropic" || value === "minimax" || value === "openai-codex" || value === "github-copilot" || value === "openai-compatible" || value === "openai-compatible-gemini"
+  return (AGENT_PROVIDERS as readonly unknown[]).includes(value)
+}
+
+function authProvider(value: string | undefined): AgentProvider {
+  if (isAgentProvider(value)) return value
+  const wrong = value === undefined ? "--provider needs a name." : `Unknown provider \`${value}\`.`
+  throw new Error(`${wrong} Use --provider ${AGENT_PROVIDERS.join("|")}.`)
+}
+
+function unknownAuthArgument(command: "ouro auth" | "ouro auth verify", word: string): Error {
+  if (word === "--agent") return new Error(`--agent needs a name: \`${command} --agent <name>\`.`)
+  const instead = isAgentProvider(word)
+    ? `Use \`${command} --provider ${word}\`.`
+    : `Use \`ouro auth --agent <name> --provider <name>\` to sign in, \`ouro auth verify --agent <name>\` to check a sign-in, or \`ouro auth --help\` for the rest.`
+  return new Error(`Unknown argument \`${word}\`. ${instead}`)
 }
 
 export function usage(): string {
@@ -445,6 +461,8 @@ export function usage(): string {
     "  ouro backup [--agent <name>] [--keep <n>] [--out <path>] [--json]",
     "  ouro restart [--agent <name>] [--json]",
     "  ouro mind [--agent <name>] [--wait <seconds>] [--json]",
+    "  ouro undo-later keep [<number>] [--agent <name>] [--json]",
+    "  ouro undo-later <command> --what <the change> [--minutes <n>] [--agent <name>] [--json]",
     "  ouro cancel --session <id> [--agent <name>] [--json]",
     "  ouro approvals [--agent <name>] [--json]",
     "  ouro approvals decide --checkpoint <id> --digest <digest> --why <reason> [--deny] [--session <id>] [--lane <outward|inner>] [--trust <stranger|acquaintance|friend|family>] [--agent <name>] [--dry-run] [--json]",
@@ -455,7 +473,7 @@ export function usage(): string {
     "  ouro friction add --component <what> --severity <level> [--evidence <text>] [--suggested-fix <text>] [--fingerprint <id>] [--agent <name>] <what got in the way>",
     "  ouro db compact [--agent <name>] [--retain-days <n>] [--max-rows <n>] [--dry-run] [--apply-history <token>] [--json]",
     "  ouro migrate-arc [--agent <name>] [--export [--prune-stale]] [--json]",
-    "  ouro connect-messages [--json]",
+    "  ouro connect-messages [--for <login> | --from <login>] [--json]",
     ...mailboxUsageLines().map((line) => `  ${line}`),
     "  ouro mailbox handle set <person> <handle> [--agent <name>]",
     "  ouro mcp list",
@@ -697,7 +715,7 @@ function parseMailboxCommand(args: string[]): OuroCliCommand {
 }
 
 /** A command ouro-v2 does: the agent is read here, and every other word goes to ouro-v2 as typed. */
-type V2Command = Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" }>
+type V2Command = Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" | "v2.keep" }>
 
 /** A command ouro-v2 does that changes nothing. */
 function parseV2Read(name: string, args: string[]): V2Command {
@@ -1041,12 +1059,11 @@ function parseAuthCommand(args: string[]): OuroCliCommand {
     /* v8 ignore start -- provider flag parsing: branches tested via CLI parsing tests @preserve */
     for (let i = 0; i < rest.length; i += 1) {
       if (rest[i] === "--provider") {
-        const value = rest[i + 1]
-        if (!isAgentProvider(value)) throw new Error(`Usage\n${usage()}`)
-        provider = value
+        provider = authProvider(rest[i + 1])
         i += 1
         continue
       }
+      throw unknownAuthArgument("ouro auth verify", rest[i])
     }
     /* v8 ignore stop */
     return {
@@ -1061,9 +1078,7 @@ function parseAuthCommand(args: string[]): OuroCliCommand {
   let baseUrl: string | undefined
   for (let i = 0; i < rest.length; i += 1) {
     if (rest[i] === "--provider") {
-      const value = rest[i + 1]
-      if (!isAgentProvider(value)) throw new Error(`Usage\n${usage()}`)
-      provider = value
+      provider = authProvider(rest[i + 1])
       i += 1
       continue
     }
@@ -1077,6 +1092,7 @@ function parseAuthCommand(args: string[]): OuroCliCommand {
       i += 1
       continue
     }
+    throw unknownAuthArgument("ouro auth", rest[i])
   }
   if (baseUrl && provider !== "anthropic") throw new Error("--base-url is only for --provider anthropic (API-key mode).")
   if (apiKeyFile && !provider) throw new Error("--api-key-file needs --provider, which says whose key it is.")
@@ -3158,11 +3174,11 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
       return parseOuroCommand([verb, "--agent", second, ...rest])
     }
     const command = parseOuroCommand(args.slice(2))
-    return command.kind === "v2.run" || command.kind === "v2.read" ? { ...command, agent: command.agent ?? second } : command
+    return command.kind === "v2.run" || command.kind === "v2.read" || command.kind === "v2.keep" ? { ...command, agent: command.agent ?? second } : command
   }
 
   // `ouro backup --agent <name> list`: the subcommand comes next, whichever side of the name it is on.
-  if (["memory", "ax", "bundle", "backup", "friction", "db", "approvals", "auth"].includes(head) && second?.startsWith("--agent")) {
+  if (["memory", "ax", "bundle", "backup", "friction", "db", "approvals", "auth", "undo-later"].includes(head) && second?.startsWith("--agent")) {
     let next = 1
     while (args[next]?.startsWith("--agent")) next += args[next] === "--agent" ? 2 : 1
     const word = args[next]
@@ -3192,6 +3208,10 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   }
   if (head === "restart") return parseV2Command("restart", args)
   if (head === "mind") return parseV2Command("mind", args)
+  if (head === "undo-later") {
+    if (second === "keep") return { ...parseV2Command("undo-later keep", args), kind: "v2.keep" }
+    return parseV2Command("undo-later", args)
+  }
   if (head === "cancel") return parseV2Command("cancel", args)
   if (head === "models") return parseV2Command("models", args)
   if (head === "senses") return parseV2Command("senses", args)

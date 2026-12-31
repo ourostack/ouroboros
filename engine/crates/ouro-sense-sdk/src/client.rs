@@ -571,6 +571,7 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
     let agent_id = result.agent_id.clone();
     let paused = result.paused;
     let guard = Mutex::new(ReplayGuard::new(&result.session_nonce));
+    let was_paused;
     {
         let mut st = lock(&shared.state);
         if shared.stop.load(Ordering::SeqCst) {
@@ -580,7 +581,7 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
         }
         st.credits = shared.config.max_inflight.min(result.limits.max_inflight);
         st.inflight = 0;
-        st.paused = paused;
+        was_paused = std::mem::replace(&mut st.paused, paused);
         st.conn = Some(Arc::clone(&conn));
         st.handshake = Some(result);
         (st.health, st.detail) = st.reported.clone().unwrap_or((HealthStatus::Ready, None));
@@ -615,7 +616,9 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
             connection_ended(&shared, &conn, &beat_stop);
         });
     }
-    handle_loop(shared, &conn, &to_handle, &guard, paused);
+    // A resume can come while the link is down, so the handler hears that too.
+    let tell_pause = (paused || was_paused).then_some(paused);
+    handle_loop(shared, &conn, &to_handle, &guard, tell_pause);
     connection_ended(shared, &conn, &beat_stop);
     let _ = beat.join();
     ConnectionEnd::Established
@@ -736,14 +739,14 @@ fn read_loop(shared: &Shared, conn: &Conn, frames: &mut FrameReader, hand_over: 
     }
 }
 
-/// Tells the sense's handler if it starts paused, then runs it for each frame, in the order the
-/// host sent them.
+/// Tells the sense's handler of the pause or resume it starts with, if any, then runs it for each
+/// frame, in the order the host sent them.
 fn handle_loop(
     shared: &Arc<Shared>,
     conn: &Arc<Conn>,
     to_handle: &Receiver<Frame>,
     guard: &Mutex<ReplayGuard>,
-    paused: bool,
+    tell_pause: Option<bool>,
 ) {
     /// Closes the connection when handling stops, even by a panic, so the host never keeps
     /// sending to a sense that no longer listens.
@@ -754,8 +757,8 @@ fn handle_loop(
         }
     }
     let _close = CloseOnExit(conn);
-    if paused {
-        shared.handler.pause(true);
+    if let Some(paused) = tell_pause {
+        shared.handler.pause(paused);
     }
     let gate = Mutex::new(ActionGate::default());
     for frame in to_handle {

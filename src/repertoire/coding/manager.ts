@@ -329,29 +329,20 @@ export class CodingSessionManager {
     }
   }
 
-  sendInput(sessionId: string, input: string, guard: CodingInputGuard): CodingActionResult {
+  sendInput(sessionId: string, _input: string, guard: CodingInputGuard): CodingActionResult {
     const record = this.records.get(sessionId)
-    if (!record || !record.process) {
+    if (!record) {
       return { ok: false, message: `session not found: ${sessionId}` }
     }
 
     const refused = guard(record.request.turn)
     if (refused) return refused
-    record.process.stdin.write(`${input}\n`)
-    record.session.lastActivityAt = this.nowIso()
-    if (record.session.status === "waiting_input" || record.session.status === "stalled") {
-      record.session.status = "running"
+    // `claude -p` and `codex exec` read all their input before they start, so the spawner closed it after the prompt.
+    return {
+      ok: false,
+      inputClosed: true,
+      message: `Nothing was sent. ${sessionId} is a local worker, which reads only the prompt it starts with. Read what it did with coding_tail, stop it with coding_kill if it is still running, then start another with coding_spawn whose prompt includes your answer and what this one did.`,
     }
-
-    emitNervesEvent({
-      component: "repertoire",
-      event: "repertoire.coding_session_input",
-      message: "forwarded input to coding session",
-      meta: { id: sessionId },
-    })
-
-    this.persistState()
-    return { ok: true, message: `input sent to ${sessionId}` }
   }
 
   killSession(sessionId: string): CodingActionResult {

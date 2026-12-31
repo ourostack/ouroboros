@@ -20,6 +20,7 @@ use crate::ENGINE_VERSION;
 use crate::SessionLocks;
 use crate::SessionMediaExecutor;
 use crate::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
+use crate::hands::friction_issue;
 use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
@@ -97,6 +98,9 @@ pub struct RuntimeIntrospection {
 /// The agent's other machines, filled once the daemon knows of them.
 pub type CopiesSlot = Arc<std::sync::OnceLock<Arc<Copies>>>;
 
+/// Desk can be turned off by an agent.json reload between two reports.
+pub type DeskHome = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
 /// The agent's other machines, for a call that may be passed on: one made for another machine goes
 /// no further.
 pub(crate) fn others<'c>(
@@ -119,6 +123,8 @@ pub struct DaemonTools {
     session_locks: SessionLocks,
     mcp_tools: Option<Arc<McpClientTools>>,
     runtime_info: RuntimeIntrospection,
+    desk_home: Option<DeskHome>,
+    builtins: Vec<String>,
     steering: Option<Arc<Steering>>,
     copies: CopiesSlot,
     /// By session and message, the copy it was told had already gone: its next call sends, unless
@@ -272,6 +278,8 @@ impl DaemonTools {
             session_locks: Arc::new(Mutex::new(HashMap::new())),
             mcp_tools: None,
             runtime_info: RuntimeIntrospection::default(),
+            desk_home: None,
+            builtins: Vec::new(),
             steering: None,
             copies: Arc::default(),
             told_sent: Mutex::default(),
@@ -1103,6 +1111,10 @@ impl DaemonTools {
         }
         let now = self.clock.now_ms();
         let older = more.then(|| moments.last().map(|m| m.key.clone()));
+        let own: Vec<bool> = moments
+            .iter()
+            .map(|m| m.session == ctx.session_id)
+            .collect();
         let entries: Vec<Value> = moments
             .into_iter()
             .map(|m| {
@@ -1127,6 +1139,10 @@ impl DaemonTools {
                         (kind, Some(from.to_string()))
                     }
                     MomentKind::Rested => ("rested", None),
+                    MomentKind::Handed => (
+                        "handed",
+                        m.sender.map(|from| labels.session(&from).to_string()),
+                    ),
                     MomentKind::Received => (
                         "received",
                         m.sender.map(|ext| {
@@ -1154,6 +1170,14 @@ impl DaemonTools {
             })
             .collect::<Result<_, String>>()?;
         let mut out = json!({"newest_first": entries});
+        let shown = out["newest_first"].as_array_mut().into_iter().flatten();
+        // The chat itself keeps its working links.
+        for (entry, _) in shown.zip(own).filter(|(_, own)| !own) {
+            entry["text"] = ouro_core::redact::hide_link_keys_in(&entry["text"]);
+        }
+        if out.to_string().contains(ouro_core::redact::LINK_KEY) {
+            out["hidden"] = json!(crate::recent_exchange::WHOLE_LINK);
+        }
         if let Some(why) = &out_of_date {
             out["out_of_date"] = json!(format!(
                 "This is only what this machine has, so newer messages and notes may be missing: {why}."
@@ -1716,7 +1740,17 @@ impl DaemonTools {
 
         let raw_json = serde_json::to_value(&result).map_err(|e| e.to_string())?;
         let scrubbed = self.redactor.redact_value(&raw_json);
-        Ok(self.redactor.redact(&scrubbed.to_string()))
+        let mut shown = self.redactor.redact_elsewhere(&scrubbed.to_string());
+        if shown.contains(ouro_core::redact::LINK_KEY)
+            && let Ok(Value::Object(mut out)) = serde_json::from_str(&shown)
+        {
+            out.insert(
+                "hidden".into(),
+                json!(crate::recent_exchange::WHOLE_LINK_IN_RECORD),
+            );
+            shown = Value::Object(out).to_string();
+        }
+        Ok(shown)
     }
 
     fn sense_status(&self, ctx: &ToolContext) -> Result<String, String> {
@@ -1855,6 +1889,15 @@ impl DaemonTools {
     }
 
     fn friction_receipt(&self, mut result: Value) -> String {
+        if result["issue"]["url"].is_string() {
+            if let Some(fields) = result.as_object_mut() {
+                fields.remove("issue_url");
+            }
+            if result["ownership"] == "unclaimed" {
+                result["receipt"] =
+                    json!("Nobody has accepted locally. See issue.claim for the repository claim.");
+            }
+        }
         if let Some(store) = &self.store
             && let Some(fp) = result["fingerprint"].as_str()
             && let Some(since) = result["open_since_ms"].as_u64()
@@ -1890,6 +1933,7 @@ impl DaemonTools {
             .filter(|_| self.family_board(ctx))
             .and_then(|s| s.machine());
         let now = self.clock.now_ms();
+        let desk = || self.desk_home.as_ref().and_then(|home| home());
         let text = |key: &str| {
             input
                 .get(key)
@@ -1907,13 +1951,20 @@ impl DaemonTools {
                 );
             }
             let taking = text("accept").is_some();
-            let result = crate::nerves::friction::respond(
+            let mut result = crate::nerves::friction::respond(
                 &self.bundle_root,
                 &machine,
                 id,
                 taking.then_some(ctx.session_id.as_str()),
                 now,
             )?;
+            if let Some(url) = result["issue_url"].as_str() {
+                result["issue"] = friction_issue::check(desk().as_deref(), url);
+            } else if let Some(issue) =
+                friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref())
+            {
+                result["issue"] = issue;
+            }
             return Ok(self.friction_receipt(result));
         }
         let component = text("component").ok_or("`component` (non-empty string) is required")?;
@@ -1933,7 +1984,7 @@ impl DaemonTools {
             board: machine.map(|machine| crate::nerves::friction::BoardOffer {
                 machine,
                 title: match text("board_title") {
-                    Some(title) => ouro_mind::now::gist(&self.redactor.redact(title)),
+                    Some(title) => ouro_mind::now::gist(&self.redactor.redact_elsewhere(title)),
                     None => match component.split(':').next() {
                         Some("tool") => "Tool problem",
                         Some("mcp") => "MCP problem",
@@ -1946,8 +1997,47 @@ impl DaemonTools {
                 },
             }),
         };
-        crate::nerves::friction::record(&self.bundle_root, report, &ctx.session_id, now)
-            .map(|v| self.friction_receipt(v))
+        let mut result =
+            crate::nerves::friction::record(&self.bundle_root, report, &ctx.session_id, now)?;
+        let mut issue = match (text("public_title"), text("public_body")) {
+            (Some(title), Some(body)) if result["offer"].is_string() => {
+                if self.redactor.redact(title) != title || self.redactor.redact(body) != body {
+                    friction_issue::local("Remove secrets from public_title and public_body.")
+                } else {
+                    let product = friction_issue::product(component, &self.builtins);
+                    friction_issue::file(&self.bundle_root, &result, &desk, product, title, body)
+                }
+            }
+            (Some(_), Some(_)) => friction_issue::local(
+                "Use a top-level Family-only session on the machine offering this problem.",
+            ),
+            _ => {
+                friction_issue::local("To file publicly, supply both public_title and public_body.")
+            }
+        };
+        if issue["url"].is_string() {
+            result.as_object_mut().map(|r| r.remove("linked_issue"));
+        } else if let Some(earlier) =
+            friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref())
+        {
+            if earlier["url"].is_string() {
+                issue = earlier;
+            } else {
+                let note = [&issue["note"], &earlier["note"]].map(|n| n.as_str().unwrap_or(""));
+                issue["note"] = json!(note.join(" "));
+            }
+        }
+        // A slow or failed lookup must never lose an already confirmed issue link.
+        if let Some(url) = issue["url"].as_str()
+            && issue["claim"].is_null()
+        {
+            let checked = friction_issue::check(desk().as_deref(), url);
+            if let (Some(issue), Value::Object(fields)) = (issue.as_object_mut(), checked) {
+                issue.extend(fields);
+            }
+        }
+        result["issue"] = issue;
+        Ok(self.friction_receipt(result))
     }
 
     fn resolve_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -2038,7 +2128,12 @@ impl DaemonTools {
             .into_iter()
             .take(MAX_SEARCH_MATCHES)
             .map(|(day, source, line, text)| {
-                let snippet: String = self.redactor.redact(&text).chars().take(240).collect();
+                // A record can quote what another session said; the desk is the agent's own words.
+                let text = match source.starts_with("arc/") {
+                    true => self.redactor.redact_elsewhere(&text),
+                    false => self.redactor.redact(&text),
+                };
+                let snippet: String = text.chars().take(240).collect();
                 let mut found = json!({"date": day, "source": source, "snippet": snippet});
                 if line > 0 {
                     found["line"] = json!(line);
@@ -2046,7 +2141,16 @@ impl DaemonTools {
                 found
             })
             .collect();
-        json!({"query": query, "matches": matches, "truncated": truncated})
+        let hidden = matches.iter().any(|m| {
+            m["snippet"]
+                .as_str()
+                .is_some_and(|text| text.contains(ouro_core::redact::LINK_KEY))
+        });
+        let mut out = json!({"query": query, "matches": matches, "truncated": truncated});
+        if hidden {
+            out["hidden"] = json!(crate::recent_exchange::WHOLE_LINK_IN_RECORD);
+        }
+        out
     }
 }
 
@@ -2129,14 +2233,16 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "report_friction",
-                "Report a problem with component, severity and symptom. Repeats count once more or reopen the same record. A top-level Family-only session also offers it on this machine's private now board. The receipt says who accepted, if anyone. Send just `check` with the offer id to find existing work, or just `accept` with that id to take it yourself. Close with resolve_friction.",
+                "Report a problem with component, severity and symptom. Repeats count again or reopen it. A top-level Family-only session also offers it on the private now board. To file publicly with the broken product's team, add both public_title and public_body. Only those words go to the issue. The receipt distinguishes the repository claim from local acceptance. Send just `check` with the offer id to check both, or just `accept` to take it locally. Close with resolve_friction.",
                 json!({
                     "type": "object",
                     "properties": {
                         "check": {"type": "string", "description": "Offer id from the now board or receipt. Returns the local file and ownership without adding an occurrence."},
                         "accept": {"type": "string", "description": "Offer id you are taking responsibility for in this session. Does not replace another worker."},
                         "board_title": {"type": "string", "description": "Optional short, non-private name to show on the Family board. Otherwise only the type of problem is shown."},
-                        "component": {"type": "string", "description": "Affected subsystem or tool (for example `tool:shell`, `mcp:browser`, `sense:teams`, `skill:triage`, or `env:sandbox`)."},
+                        "component": {"type": "string", "description": "Name what's broken, not what ran it. Use `ouroboros` for the harness (also `tool:shell`, `sense:teams`, `doctor`), `desk` for Desk's tools, skills or guard, or the tool name such as `shepherd` or `housesitter`. Personal scripts, habits and outside products stay local."},
+                        "public_title": {"type": "string", "description": "Optional stable, public issue title. Desk looks for an open issue with this title for that tool."},
+                        "public_body": {"type": "string", "description": "Write a separate public description and reproduction. Leave out people's words, names, paths, private links and secrets. Omit to keep the report private."},
                         "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"], "description": "Operational impact level of the defect."},
                         "symptom": {"type": "string", "description": "Concrete, observable failure or unexpected behavior."},
                         "fingerprint": {"type": "string", "description": "Optional stable deduplication key; derived deterministically from component and symptom when omitted."},
@@ -2169,7 +2275,7 @@ impl ToolExecutor for DaemonTools {
                     "type": "object",
                     "required": [AS_SAID, "sense", "conversation_id"],
                     "properties": {
-                        AS_SAID: {"type": "string", "description": "One line: how this fits what people here have said about it, and what they'd want now, as things are."},
+                        AS_SAID: {"type": "string", "description": "One line: how this fits what people here have said about it, and what they'd want now, as things are. If they asked how everything or the rest is, write that list here first; each one on it is in the text, if only by name."},
                         "sense": {"type": "string", "description": "Target sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
                         "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier (for a2a, the peer's did:key; an agent in Family also gets your board, which `ouro-v2 peer-board` shows). A session id (`<sense>:<conversation_id>`) works too."},
                         "in_reply_to": {"type": "string", "description": IN_REPLY_TO},
@@ -2266,7 +2372,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "peek_session",
-                "Read a session newest first and see if a turn is running. `on` names the machine; `also_on` lists others. `kind`: `sent` is yours, `by` which session; `unconfirmed` may have arrived. Name the chat to recheck unconfirmed iMessages up to 10 minutes old without resending. `not_sent` reached nobody; `received` came in, `by` whom; `rested` says why you stayed silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit` have no maximum; `older` gets the next page. To pass on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read a session newest first; shows a running turn. `on` is the machine; `also_on` others. `kind`: `sent` is yours, `by` which session; `handed` is yours for its turn to say; `unconfirmed` may have arrived. Name the chat to recheck unconfirmed iMessages up to 10 minutes old without resending. `not_sent` reached nobody; `received` came in, `by` whom; `rested`: why you stayed silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit` have no max; `older` pages on. Pass on verbatim: pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -2367,7 +2473,14 @@ pub struct BundleExtensions {
 impl BundleExtensions {
     /// What is wrong with the plugins now: those that didn't load, and those still missing.
     pub fn plugin_problems(&self) -> Vec<String> {
-        let absent = self.absent.iter().map(|(home, name)| {
+        self.plugin_problems_beside(&[])
+    }
+
+    /// [`Self::plugin_problems`], without the missing plugins that the running daemon `has`.
+    pub(crate) fn plugin_problems_beside(&self, has: &[&str]) -> Vec<String> {
+        let absent = self.absent.iter();
+        let absent = absent.filter(|(_, name)| !has.contains(&name.as_str()));
+        let absent = absent.map(|(home, name)| {
             crate::hands::desk::missing(home, name).unwrap_or_else(|| {
                 format!("plugin `{name}` has arrived: its skills work from the next turn")
             })
@@ -2858,6 +2971,7 @@ fn outbound_files(value: &Value) -> Result<Vec<OutboundFile>, String> {
 
 pub struct BaseToolsSpec<'a> {
     pub bundle_root: &'a Path,
+    pub desk_home: Option<DeskHome>,
     pub workspace_root: &'a Path,
     pub store: Arc<ArcStore>,
     pub sandbox: Arc<Sandbox>,
@@ -3081,7 +3195,6 @@ pub fn build_base_tools_with_credentials(
     }
     let vision = VisionTools::new(place);
     let mut members: Vec<Arc<dyn ToolExecutor>> = vec![
-        Arc::new(daemon_tools),
         Arc::new(schedule_tools),
         Arc::new(memory_tools),
         Arc::new(skill_tools),
@@ -3091,8 +3204,18 @@ pub fn build_base_tools_with_credentials(
         Arc::new(shell),
         Arc::new(web),
         Arc::new(web_search),
-        spec.mcp_tools,
     ];
+    if spec.desk_home.is_some() {
+        daemon_tools.desk_home = spec.desk_home;
+        daemon_tools.builtins = daemon_tools
+            .descriptors()
+            .into_iter()
+            .chain(members.iter().flat_map(|tools| tools.descriptors()))
+            .map(|d| d.name)
+            .collect();
+    }
+    members.insert(0, Arc::new(daemon_tools));
+    members.push(spec.mcp_tools);
     if let Some(home) = spec.messages_home {
         members.push(Arc::new(MessagesTools {
             home,

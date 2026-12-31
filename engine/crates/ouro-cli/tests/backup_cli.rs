@@ -664,6 +664,10 @@ fn a_daemon_that_cannot_back_up_is_a_control_api_error_that_says_why() {
     assert_eq!(v["error"]["repair"]["actor"], "agent-runnable");
     assert_eq!(v["error"]["repair"]["action"], v["error"]["fix"]);
     assert_eq!(fs::read_to_string(backups(&root)).unwrap(), "in the way");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert!(!v["error"]["fix"].as_str().unwrap().contains("ouro-v2 down"));
+    assert!(!out.stdout.contains("may still be working"));
+    eprintln!("genuine daemon failure: {}", v["error"]["problem"]);
     server.shutdown();
 }
 

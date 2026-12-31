@@ -2,21 +2,24 @@ name: Recover cancelled required checks
 
 on:
   workflow_run:
-    workflows: [coverage-gate, ax-xray]
-    types: [completed]
+    workflows: [coverage-gate, ax-xray, rust-v2-release]
+    types: [requested, completed]
   pull_request:
     paths:
       - .github/scripts/recover-cancelled-checks*
       - .github/scripts/prepass-failure-notice*
+      - .github/scripts/release-queue*
       - .github/workflows/recover-cancelled-checks.yml
+      - .github/workflows/rust-v2-release.yml
       - .github/workflows/coverage.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   test:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -33,9 +36,17 @@ jobs:
           --test-coverage-include='.github/scripts/prepass-failure-notice.cjs'
           --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100
           .github/scripts/prepass-failure-notice.node-test.cjs
+      - run: >-
+          node --test --experimental-test-coverage
+          --test-coverage-include='.github/scripts/release-queue.cjs'
+          --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100
+          .github/scripts/release-queue.node-test.cjs
 
   recover:
-    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'cancelled'
+    if: >-
+      github.event_name == 'workflow_run' &&
+      ((github.event.action == 'completed' && github.event.workflow_run.name != 'rust-v2-release' && github.event.workflow_run.conclusion == 'cancelled') ||
+      (github.event.action == 'requested' && github.event.workflow_run.name == 'rust-v2-release' && github.event.workflow_run.event == 'push'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
@@ -56,5 +67,10 @@ jobs:
       - uses: actions/github-script@v8
         with:
           script: |
-            const { recoverCancelledChecks } = require('./.github/scripts/recover-cancelled-checks.cjs')
-            await recoverCancelledChecks({ github, context, core })
+            if (context.payload.workflow_run.name === 'rust-v2-release') {
+              const { recoverReleaseQueue } = require('./.github/scripts/release-queue.cjs')
+              await recoverReleaseQueue({ github, context, core })
+            } else {
+              const { recoverCancelledChecks } = require('./.github/scripts/recover-cancelled-checks.cjs')
+              await recoverCancelledChecks({ github, context, core })
+            }

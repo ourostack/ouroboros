@@ -1,0 +1,1 @@
+The checks that an `ouro-v2` agent is warned when the relay refuses the source or repository it wants to watch no longer depend on a stand-in relay answering within the product's two-second limit. They still tell a refusal from an answer that never came, and a failed check prints the warning it got.

@@ -279,13 +279,20 @@ fn hit_lines(hit: &Value, with_snippet: bool) -> Vec<String> {
         .as_str()
         .map(|day| format!(" (newer entry: {day})"))
         .unwrap_or_default();
-    let mut lines = vec![format!("  {cite} {title}{due}{to}{newer}")];
+    let found_as = hit["found_as"]
+        .as_str()
+        .map(|found_as| format!(" ({found_as})"))
+        .unwrap_or_default();
+    let mut lines = vec![format!("  {cite} {title}{due}{to}{newer}{found_as}")];
     let snippet = clip(hit["snippet"].as_str().unwrap_or_default(), LINE_CHARS);
     if with_snippet && !snippet.is_empty() && snippet != title {
         lines.push(format!("      {snippet}"));
     }
     lines
 }
+
+/// What a search from a shell has to go by.
+const WORDS_ONLY: &str = "only these words, so what was written in others may be missing";
 
 /// `ouro-v2 memory search <query...> [--kind <kind>] [--limit N]`.
 pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
@@ -331,6 +338,8 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     };
     let hits = reply["hits"].as_array().cloned().unwrap_or_default();
     let shown_query = reply["query"].as_str().unwrap_or_default().to_string();
+    // A shell search has no other wordings to offer, so it isn't told to call again with them.
+    reply["searched"] = json!(WORDS_ONLY);
     reply["kind"] = json!(kind);
     reply["limit"] = json!(limit);
     reply["db_present"] = json!(true);
@@ -357,13 +366,14 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         for hit in &hits {
             lines.extend(hit_lines(hit, true));
         }
+        lines.push(format!("Searched {WORDS_ONLY}."));
     }
     let mut out = OutcomeBuilder::done("memory search", &summary);
     out.target = Some(agent_ref(agent));
     out.postcondition = Postcondition {
         checked: true,
         holds: Some(true),
-        how: "ranked state/ouro.db's memory index by FTS5 BM25 plus recency after refreshing it; open or closed state comes from each canonical record".into(),
+        how: "refreshed state/ouro.db's memory index, searched it for every word, then ranked its lines for warnings and close matches; open or closed state comes from each canonical record".into(),
     };
     out.data = Some(reply);
     out.next = Vec::new();
@@ -589,7 +599,9 @@ fn show_promise(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
         .map(|lanes| lanes.into_iter().flatten().map(|r| r.id).collect());
     let shown = match memory_tools(daemon, store).promise(&id) {
         // Before anything is clipped: a secret cut short no longer looks like one.
-        Ok(shown) => shown.map(|shown| redactor.redact_value(&shown)),
+        Ok(shown) => {
+            shown.map(|shown| ouro_core::redact::hide_link_keys_in(&redactor.redact_value(&shown)))
+        }
         Err(problem) => {
             return finish(store_failure("obligations", problem, daemon), "", &redactor);
         }
@@ -1131,20 +1143,36 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
     let sent = store.and_then(|s| s.timeline(&span).ok());
     // The commands that print what a user turn holds: one turn can hold several messages, each on
     // lines of its own. Longest first, so a message that quotes a shorter one is not split.
-    let mut sent: Vec<(String, String)> = sent
+    let mut sent: Vec<(String, String, bool)> = sent
         .unwrap_or_default()
         .into_iter()
-        .filter(|m| m.kind == MomentKind::Received)
-        .map(|m| {
-            let text = redactor.redact(&neutralize_turn_context_tags(&m.text));
-            (format!("\n{text}\n"), m.key)
+        .filter(|m| {
+            matches!(
+                m.kind,
+                MomentKind::Received
+                    | MomentKind::Handed
+                    | MomentKind::Sent
+                    | MomentKind::Unconfirmed
+                    | MomentKind::NotSent
+            )
         })
+        .map(|m| {
+            let said = match m.kind {
+                // Its first line says why nobody knows whether it arrived.
+                MomentKind::Unconfirmed => m.text.split_once('\n').map_or("", |(_, said)| said),
+                _ => &m.text,
+            };
+            let text = redactor.redact_elsewhere(&neutralize_turn_context_tags(said));
+            let theirs = matches!(m.kind, MomentKind::Received | MomentKind::Handed);
+            (format!("\n{text}\n"), m.key, !theirs)
+        })
+        .filter(|(text, ..)| !text.trim().is_empty())
         .collect();
-    sent.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
-    let whole = |turn: &str| -> Vec<String> {
+    sent.sort_by_key(|(text, ..)| std::cmp::Reverse(text.len()));
+    let whole = |turn: &str, by_agent: bool| -> Vec<String> {
         let mut left = format!("\n{turn}\n");
         let mut found = Vec::new();
-        for (text, key) in &sent {
+        for (text, key, _) in sent.iter().filter(|(.., own)| *own == by_agent) {
             if let Some(at) = left.find(text) {
                 // Same length, so every place found still counts from the start of the turn.
                 left.replace_range(at + 1..at + text.len() - 1, &"\0".repeat(text.len() - 2));
@@ -1160,7 +1188,8 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
         .enumerate()
         .skip(first)
         .map(|(index, m)| {
-            let full = m["text"].as_str().unwrap_or_default();
+            let said = m["text"].as_str().unwrap_or_default();
+            let full = &redactor.redact_elsewhere(said);
             let (text, clipped) = cut(full, MESSAGE_CHARS);
             let mut shown = json!({
                 "index": index,
@@ -1169,8 +1198,10 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
                 "clipped": clipped,
                 "blocks": m["blocks"],
             });
-            if clipped && m["role"] == "user" {
-                shown["whole"] = json!(whole(full));
+            if m["role"] == "user" && (clipped || full != said) {
+                shown["whole"] = json!(whole(full, false));
+            } else if full != said {
+                shown["whole"] = json!(whole(full, true));
             }
             shown
         })

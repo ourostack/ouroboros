@@ -1,0 +1,1 @@
+Programs outside a turn can now read what each unfinished part of an ask waits for, and since when. Once an hour, `ouro-v2` saves `wait` on the part in the ask's own record: `waiting`, `ready` (what it waited for has happened) or `unknown`, with the reason and the time that began. The time is left empty when it isn't known, and a part that says no wait has none.

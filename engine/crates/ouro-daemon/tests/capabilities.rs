@@ -356,7 +356,8 @@ fn mcp_client_resilient_startup_records_diagnostics_without_crashing_healthy_ser
     ];
 
     let mcp = McpClientTools::from_entries(&root, entries, Vec::new(), creds, redactor)
-        .with_timeout(Duration::from_secs(3));
+        // #5119, 2026-12-29: a healthy child gets time to start beside the hanging one.
+        .with_timeout(Duration::from_secs(20));
 
     let descs = mcp.descriptors();
     assert!(
@@ -827,6 +828,7 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
     let (tools, _jobs) =
         ouro_daemon::hands::tools::build_base_tools(ouro_daemon::hands::tools::BaseToolsSpec {
             messages_home: None,
+            desk_home: None,
             bundle_root: d.bundle().root(),
             workspace_root: d.bundle().root(),
             store,

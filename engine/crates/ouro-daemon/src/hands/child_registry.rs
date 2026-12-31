@@ -35,8 +35,7 @@ use std::time::{Duration, Instant};
 /// How long a wait sleeps before it reads again the record of a child another process runs.
 const ELSEWHERE_POLL: Duration = Duration::from_millis(100);
 
-/// How often a wait on a child another process runs checks that process still lives: on macOS
-/// each check runs `ps`.
+/// How often a wait on a child another process runs checks that process still lives.
 const OWNER_POLL: Duration = Duration::from_secs(1);
 
 /// What a child reports when the process running it stopped before it reported.
@@ -54,7 +53,7 @@ fn boot_id() -> &'static str {
 fn own_process() -> Option<&'static ProcInfo> {
     static OWN: OnceLock<ProcInfo> = OnceLock::new();
     if OWN.get().is_none() {
-        let _ = OWN.set(inspect_process(std::process::id())?);
+        let _ = OWN.set(inspect_process(std::process::id()).ok()??);
     }
     OWN.get()
 }
@@ -103,10 +102,10 @@ fn owner_gone(body: &Value, legacy: bool) -> bool {
         return true;
     }
     match inspect_process(pid) {
-        // No such process, if the process table can still be read: `ps` may have failed.
-        None => inspect_process(std::process::id()).is_some(),
-        Some(info) if info.zombie => true,
-        Some(info) => {
+        Err(_) => false,
+        Ok(None) => true,
+        Ok(Some(info)) if info.zombie => true,
+        Ok(Some(info)) => {
             let saved = body["owner_start"].as_u64().unwrap_or(0);
             let live = start_token(&info);
             saved != 0 && live != 0 && saved != live
@@ -546,6 +545,26 @@ mod tests {
     }
 
     #[test]
+    fn a_child_has_its_whole_limit_from_the_first_look_whoever_looks() {
+        const MINUTE: u64 = 60_000;
+        // The first look comes before or after the first minute, and once or twice each minute.
+        for (first, looks) in [(0, 1), (0, 2), (1, 1), (1, 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let registry = ChildRegistry::for_store(&store(dir.path()));
+            let child = CancelToken::new();
+            registry.start("sub-1", "s", child.clone(), json!({"id": "sub-1"}));
+            for minute in first..first + 15 {
+                for _ in 0..looks {
+                    assert!(registry.stop_idle(15, minute * MINUTE).is_empty());
+                }
+            }
+            assert!(!child.is_cancelled(), "first look at minute {first}");
+            assert_eq!(registry.stop_idle(15, (first + 15) * MINUTE), ["sub-1"]);
+            assert!(child.is_cancelled());
+        }
+    }
+
+    #[test]
     fn a_child_this_process_started_and_lost_reads_interrupted() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
@@ -765,7 +784,8 @@ mod tests {
         let store = store(dir.path());
         let registry = ChildRegistry::for_store(&store);
         let mut other = Other::start();
-        let info = inspect_process(other.pid()).expect("the other process is alive");
+        let info = inspect_process(other.pid()).unwrap();
+        let info = info.expect("the other process is alive");
         put(
             &store,
             "sub-sibling",
@@ -801,7 +821,7 @@ mod tests {
         let store = store(dir.path());
         let registry = ChildRegistry::for_store(&store);
         let other = Other::start();
-        let live = start_token(&inspect_process(other.pid()).unwrap());
+        let live = start_token(&inspect_process(other.pid()).unwrap().unwrap());
         // The pid is alive, but it started at another time: a later process has it.
         let earlier = if live == 1 { 2 } else { 1 };
         put(
@@ -845,7 +865,7 @@ mod tests {
     #[test]
     fn owner_gone_is_false_for_a_live_owner_and_true_for_one_that_stopped() {
         let mut other = Other::start();
-        let info = inspect_process(other.pid()).unwrap();
+        let info = inspect_process(other.pid()).unwrap().unwrap();
         let body = running(
             "sub-x",
             "elsewhere",

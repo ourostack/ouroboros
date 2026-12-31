@@ -136,7 +136,7 @@ export interface ApprovalStore {
   decide(input: {
     approvalId: string
     decisionToken: string
-    decision: "approve" | "deny"
+    decision: "approve" | "deny" | "abandon"
     requesterId: string
     transport: string
     transportUserId: string
@@ -847,6 +847,11 @@ export function openApprovalStore(options: ApprovalStoreOptions): ApprovalStore 
         if (input.decision === "deny") {
           return cas(previous, { ...previous, state: "denied", updatedAt: timestamp() })
         }
+        if (input.decision === "abandon") {
+          // Without the question it was bound to, the record is one that older releases can read too.
+          return cas(previous, { ...previous, state: "abandoned_before_attempt", transportMessageId: null, reason: "frontend approval interrupted", updatedAt: timestamp() })
+        }
+        if (input.decision !== "approve") fail("invalid_decision")
         if (!isNonEmpty(input.ownerId)) fail("invalid_owner")
         options.hooks?.beforeClaimCas?.()
         if ((input.decisionAt ?? now().getTime()) >= Date.parse(previous.expiresAt)) {
