@@ -1,0 +1,25 @@
+name: Bounded job cleanup proof
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Reproduce background, shutdown and left-behind workers
+        working-directory: engine
+        run: cargo test --locked -p ouro-sandbox escaped_workers -- --nocapture --test-threads=1
+      - name: Preserve proof
+        if: always()
+        run: echo "Commit ${{ github.sha }}; runner ${{ matrix.os }}. See the exact worker identities and survivor assertions in the test log." >> "$GITHUB_STEP_SUMMARY"
