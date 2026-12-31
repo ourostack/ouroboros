@@ -1335,8 +1335,10 @@ function privateReturnAckLeakError(answer: string | undefined, heldTokens: Reado
 function claimsPrivateReturnQueued(answer: string | undefined): boolean {
   if (!answer) return false
   const normalized = answer.toLowerCase()
-  if (/\b(?:can't|cannot|won't|will not)\s+(?:promise|claim|say|guarantee|return|queue)\b/.test(normalized)
-    && !/\b(?:i(?:'ve| have)?\s+queued|(?:private pass|private work)\s+(?:is|has been)\s+queued)\b/.test(normalized)) return false
+  const negation = /\b(?:can't|cannot|won't|will not)\s+(?:promise|claim|say|guarantee|return|queue)\b/
+  if (negation.test(normalized) && !normalized.split(/[,;.!?]|\bbut\b/).some((clause) =>
+    !negation.test(clause) && /\b(?:i(?:'ve| have)?\s+queued|(?:private pass|private work)\s+(?:is|has been)\s+queued)\b/.test(clause),
+  )) return false
   return /\b(queued|queue|will return|return when|when .*complete|when .*completes|private pass|private runtime completes|inner dialog completes|later)\b/.test(normalized)
     && /\b(private|inner|return|queued|later)\b/.test(normalized)
 }
@@ -2243,7 +2245,11 @@ async function runCountedTurn(
   let toldNothingQueued = false;
   const privateReturnRefusal = (answer: string, withoutPonder: string | null): string | null => {
     if (withoutPonder !== null && toldNothingQueued) return null
-    const refusal = privateReturnMissingPonderError({ latestUserRequest: latestUserMessageText(messages), answer, sawPonder, withoutPonder })
+    const requests = [
+      latestUserMessageText(messages.slice(0, turnStartLength)),
+      ...messages.slice(turnStartLength).filter((message) => message.role === "user").map((message) => messageContentText(message.content)),
+    ]
+    const refusal = privateReturnMissingPonderError({ latestUserRequest: requests.findLast(looksLikePrivateReturnRequest) ?? "", answer, sawPonder, withoutPonder })
     if (refusal !== null && withoutPonder !== null && stepReportIteration !== null) {
       stepReportIteration = providerIterations + 1
     }
