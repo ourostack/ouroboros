@@ -127,6 +127,56 @@ fn attempted(rig: &Rig) -> usize {
 }
 
 #[test]
+fn non_imessage_uncertainty_is_not_reported_as_a_refusal() {
+    let rig = rig_with(FnRunner::new(|_, _| TurnReply::Silent), |_| {});
+    let sense = Scripted::new(|p, _| {
+        let mut error = RpcError::new(code::RETRYABLE, "synthetic peer response");
+        match p.text.as_str() {
+            "unknown" => error.code = code::UNCONFIRMED,
+            "late" => error.data = Some(serde_json::json!({"may_have_arrived":true})),
+            "adapter-timeout" => {}
+            "forbidden" => error.code = code::FORBIDDEN,
+            "unsupported" => error.code = code::UNSUPPORTED,
+            _ => error.data = Some(serde_json::json!({"verdict":"refused"})),
+        }
+        Err(error)
+    });
+    let client = connect_scripted(&rig, sense.clone());
+    for (key, uncertain) in [
+        ("unknown", true),
+        ("late", true),
+        ("adapter-timeout", true),
+        ("refused", false),
+        ("forbidden", false),
+        ("unsupported", false),
+    ] {
+        let error = rig.host.send_proactive("chat", "c1", key, key).unwrap_err();
+        assert_eq!(error.contains("delivery unconfirmed"), uncertain, "{error}");
+        assert_eq!(error.contains("failed to deliver"), !uncertain, "{error}");
+        let again = rig.host.send_proactive("chat", "c1", key, key).unwrap_err();
+        assert_eq!(again.contains("failed to deliver"), !uncertain, "{again}");
+        assert_eq!(
+            again.contains("may already have arrived"),
+            uncertain,
+            "{again}"
+        );
+        if uncertain {
+            assert!(error.contains("may already have arrived"), "{error}");
+            assert!(error.contains("Do not resend before checking"), "{error}");
+            assert!(
+                again.contains("unconfirmed") && again.contains("may already have arrived"),
+                "{again}"
+            );
+        }
+        eprintln!("{key}: {error}");
+    }
+    assert_eq!(sense.seen.lock().unwrap().len(), 6);
+    assert_eq!(rig.store.checked_sends("chat-dm:c1").unwrap().len(), 3);
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
 fn a_network_error_mid_stream_and_on_the_final_is_retried_until_the_whole_answer_lands_once() {
     let (rig, turns) = rig_and_turns();
     // An edit mid-stream fails, then the final fails twice before the network comes back.
@@ -993,6 +1043,51 @@ fn an_answer_found_by_a_later_look_is_told_with_what_it_had_read() {
     }
 }
 
+#[test]
+fn a_late_a2a_answer_is_observed_once_without_resending() {
+    use ouro_sense_host::config::{SenseBinding, TransportBinding};
+
+    let runner = FnRunner::new(|_, _| TurnReply::Silent);
+    let rig = rig_with(runner.clone(), |c| {
+        c.senses.push(SenseBinding::new(
+            "a2a",
+            "tok-a2a",
+            vec![TransportBinding {
+                transport: "a2a".into(),
+                trust_ceiling: ouro_core::Trust::Family,
+            }],
+            true,
+        ));
+    });
+    let peer = "did:key:butler";
+    let phone = Arc::new(FoundLater::default());
+    let client = connect_as(&rig, "a2a", phone.clone());
+    let mut question = inbound("a2a", peer, peer, "q1", "When?");
+    question.transport_meta = serde_json::json!({"peer":true});
+    client.send_inbound(&question).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let error = rig
+        .host
+        .send_proactive("a2a", peer, ANSWER, "out:a2a:a2a:q1:1")
+        .unwrap_err();
+    assert!(error.contains("unconfirmed"), "{error}");
+    assert!(runner.arrived.lock().unwrap().is_empty());
+    phone.found.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        let sends = rig.host.check_sends(&format!("a2a:{peer}")).unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].kind, ouro_arc::MomentKind::Sent);
+    }
+    let arrived = runner.arrived.lock().unwrap();
+    assert_eq!(arrived.len(), 1, "{arrived:?}");
+    assert_eq!(arrived[0].0, peer);
+    assert_eq!(arrived[0].1.text, ANSWER);
+    assert_eq!(arrived[0].1.message_id.as_deref(), Some("late-1"));
+    assert_eq!(phone.posts.load(Ordering::SeqCst), 1);
+    client.shutdown();
+    rig.host.shutdown();
+}
+
 fn imessage_rig() -> (Rig, Arc<ouro_core::ManualClock>) {
     let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
     let rig = rig_on(
@@ -1319,7 +1414,7 @@ fn an_imessage_check_leaves_a_late_refusal_for_the_next_budget_and_retires_old_c
         clock.advance(1);
     }
     let client = connect_as(&rig, "imessage", phone.clone());
-    let check = || rig.host.check_imessage_sends("imessage:c1").unwrap();
+    let check = || rig.host.check_sends("imessage:c1").unwrap();
     let checks = || phone.checks.lock().unwrap().clone();
     let first = check();
     assert_eq!(checks(), ["slow"], "only a second remained for the refusal");
@@ -1437,16 +1532,13 @@ fn a_late_word_that_nothing_was_sent_is_kept_and_lets_the_words_go_again() {
         if by_the_same_call {
             assert!(send(key).contains("nothing was sent"));
         }
-        let sends = rig.host.check_imessage_sends("imessage:room").unwrap();
+        let sends = rig.host.check_sends("imessage:room").unwrap();
         assert_eq!(sends.len(), 1);
         assert_eq!(sends[0].kind, ouro_arc::MomentKind::NotSent);
 
         // The sense says it once, then knows of no such send.
         *phone.verdict.lock().unwrap() = RpcError::new(code::UNCONFIRMED, "no pending post");
-        assert_eq!(
-            rig.host.check_imessage_sends("imessage:room").unwrap(),
-            sends
-        );
+        assert_eq!(rig.host.check_sends("imessage:room").unwrap(), sends);
         assert!(send(key).contains("nothing was sent"));
         assert_eq!(*phone.posts.lock().unwrap(), 1);
         assert!(!send("tool:send_message:trip:2:d").contains("identical"));
@@ -1638,7 +1730,7 @@ fn a_definitive_imessage_recovery_refusal_releases_the_words_but_not_the_key() {
         }
         assert_eq!(row.status, SideEffectStatus::Cleared);
         assert_eq!(
-            rig.host.check_imessage_sends("imessage:c1").unwrap()[0].kind,
+            rig.host.check_sends("imessage:c1").unwrap()[0].kind,
             ouro_arc::MomentKind::NotSent
         );
         assert!(rig.store.flag(&format!("refused:{key}")).unwrap());

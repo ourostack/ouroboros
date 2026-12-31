@@ -259,7 +259,7 @@ pub struct A2AHandler {
     shutdown: Arc<ShutdownSignal>,
     telemetry: Arc<dyn TelemetrySink>,
     paused: AtomicBool,
-    receipts: Mutex<HashMap<String, DeliveryReceipt>>,
+    receipts: Mutex<HashMap<(String, String), DeliveryReceipt>>,
     health: Arc<A2AHealth>,
     /// The address peers reach this sense at, once it serves it.
     public_url: std::sync::OnceLock<String>,
@@ -540,7 +540,14 @@ impl A2AHandler {
         }
     }
 
-    fn settle(&self, key: &str, route: &str, text_only: bool, now: u64) -> DeliveryReceipt {
+    fn settle(
+        &self,
+        p: &OutboundParams,
+        route: &str,
+        text_only: bool,
+        now: u64,
+    ) -> DeliveryReceipt {
+        let key = &p.idempotency_key;
         let prefix = if text_only {
             ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX
         } else {
@@ -551,7 +558,7 @@ impl A2AHandler {
             delivered_at: now,
             other_message_ids: vec![],
         };
-        lock(&self.receipts).insert(key.into(), receipt.clone());
+        lock(&self.receipts).insert((p.conversation_id.clone(), key.clone()), receipt.clone());
         receipt
     }
 }
@@ -584,6 +591,13 @@ fn unchecked(host: &str, port: u16, at: &[std::net::IpAddr]) -> Option<String> {
 }
 
 impl SenseHandler for A2AHandler {
+    fn outbound_receipt(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        lock(&self.receipts).get(&(p.conversation_id, p.idempotency_key)).cloned().ok_or_else(|| {
+            RpcError::new(code::UNCONFIRMED,
+                "No saved peer acknowledgment for this send; it may have arrived. Check with the peer before resending.")
+        })
+    }
+
     /// Fetches this sense's own agent card from its public address, the way a peer does, and
     /// checks it names this sense's `did`. Without a working address, checks the relay instead.
     fn probe(&self) -> Result<String, RpcError> {
@@ -643,7 +657,10 @@ impl SenseHandler for A2AHandler {
     }
 
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        if let Some(r) = lock(&self.receipts).get(&p.idempotency_key).cloned() {
+        if let Some(r) = lock(&self.receipts)
+            .get(&(p.conversation_id.clone(), p.idempotency_key.clone()))
+            .cloned()
+        {
             return Ok(r);
         }
         if self.paused.load(Ordering::SeqCst) {
@@ -844,7 +861,7 @@ impl A2AHandler {
                             .attr("rung", "direct")
                             .attr("state", state.as_str()),
                     );
-                    return Ok(self.settle(key, "direct", text_only, now));
+                    return Ok(self.settle(p, "direct", text_only, now));
                 }
                 Direct::Refused {
                     code: peer_code,
@@ -940,7 +957,7 @@ impl A2AHandler {
                 .attr("rung", "relay")
                 .attr("direct_may_have_arrived", may_have_arrived),
         );
-        Ok(self.settle(key, "relay", text_only, now))
+        Ok(self.settle(p, "relay", text_only, now))
     }
 }
 
