@@ -333,6 +333,50 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     expect(fs.existsSync(path.join(base, "api"))).toBe(false)
   })
 
+  it("explains the cost and privacy choice in the engine README", () => {
+    const readme = fs.readFileSync(path.resolve(__dirname, "../../../engine/README.md"), "utf8")
+    expect(readme).toContain("Public runs on standard GitHub-hosted runners are free.")
+    expect(readme).toContain("Private runs use the plan's included compute, then charges go to the account owner.")
+    expect(readme).toContain("Use `--private` only for code that must not be public yet, such as an unpublished security fix")
+  })
+
+  it.each([
+    { privateBuild: false, flags: [] },
+    { privateBuild: false, flags: ["--remote-only", "on-macos"] },
+    { privateBuild: true, flags: ["--private"] },
+    { privateBuild: true, flags: ["--remote-only", "--private", "on-macos"] },
+  ])("explains cost and privacy before pushing without changing the choice: $flags", ({ privateBuild, flags }) => {
+    const { bare, builds, repo, cargo, request, calls, api } = setUp({ privateBuild, code: 101 })
+    const publicUrl = "https://github.com/ourostack/ouroboros.git"
+    git(repo, "remote", "set-url", "origin", publicUrl)
+    git(repo, "config", "--add", `url.${bare}.insteadOf`, publicUrl)
+    fs.writeFileSync(path.join(repo, ".git/hooks/pre-push"), "#!/bin/bash\necho pushing >&2\n", { mode: 0o755 })
+
+    const run = cargo([...flags, "test", "-p", "a crate"])
+    expect(run.status, run.stderr).toBe(101)
+    const [notice, pushed] = run.stderr.split("pushing")
+    expect(pushed).toBeDefined()
+    expect(notice).toContain("Public runs on standard GitHub-hosted runners are free.")
+    expect(notice).toContain("Private runs use the plan's included compute, then charges go to the account owner.")
+    expect(notice).toContain("Use --private only for code that must not be public yet, such as an unpublished security fix.")
+    expect(notice).toContain(`${privateBuild ? "private" : "public"} repository ourostack/ouroboros`)
+    if (privateBuild) {
+      expect(notice).not.toContain("For a private run next time:")
+    } else {
+      expect(notice).toContain(`For a private run next time: cargo --private ${flags.length ? "--remote-only on-macos " : ""}test -p a\\ crate`)
+    }
+    expect(calls()).toEqual(["dispatch"])
+    expect(api()[0]).toContain(`repos/${privateBuild ? privateRepo : "ourostack/ouroboros"}`)
+    expect(request().inputs).toMatchObject({
+      args: '["test","-p","a crate"]',
+      os: flags.includes("on-macos") ? "macos-latest" : "ubuntu-latest",
+      dir: "engine/",
+    })
+    expect(run.stdout).toBe(`error at ${repo}/engine/src/lib.rs\n`)
+    expect(git(privateBuild ? builds : bare, "for-each-ref", "refs/run")).toBe("")
+    if (privateBuild) expect(fs.existsSync(path.join(bare, "received"))).toBe(false)
+  })
+
   it("warns before pushing that anyone can still read a public commit after cleanup", () => {
     const { bare, repo, cargo } = setUp()
     const publicUrl = "https://github.com/ourostack/ouroboros.git"
