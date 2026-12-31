@@ -12,7 +12,7 @@
 //! The other side is guarded too: a login reads only through the doors of logins it said yes to
 //! ([`accept`]), since any login on the Mac can put up a door.
 
-use super::{READ_TIMEOUT, folder, ignore_gone, listen, socket};
+use super::{HUNG, READ_TIMEOUT, folder, ignore_gone, listen, socket};
 use crate::heart::launchd::{Runner, Service};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -185,7 +185,7 @@ fn read_only(line: &[u8]) -> Result<Value, String> {
 fn ask_imsg(home: &Path, request: &Value) -> Result<UnixStream, String> {
     let ask = || {
         let mut imsg = UnixStream::connect(socket(home))?;
-        imsg.set_read_timeout(Some(READ_TIMEOUT))?;
+        imsg.set_read_timeout(Some(HUNG))?;
         writeln!(imsg, "{request}")?;
         ignore_gone(imsg.shutdown(std::net::Shutdown::Write))?;
         Ok(imsg)

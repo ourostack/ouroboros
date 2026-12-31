@@ -864,6 +864,7 @@ impl BackgroundScheduler {
         lanes: LaneExecutorRegistry,
         config: SchedulerConfig,
     ) -> Self {
+        daemon.wakes.store(true, Ordering::SeqCst);
         Self {
             daemon,
             lanes,

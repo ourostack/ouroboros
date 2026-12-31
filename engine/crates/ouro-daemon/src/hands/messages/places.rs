@@ -3,18 +3,20 @@
 //! answer is named with its reason, and the next is asked.
 
 use super::{
-    ABSENT, CHOOSE, Chats, Kvm, MessagesTools, READ_TIMEOUT, check, is_set_up, needs_access, phone,
-    same_address, socket, text, was_installed,
+    ABSENT, CHOOSE, Chats, HUNG, Kvm, MessagesTools, READ_TIMEOUT, check, is_set_up, needs_access,
+    phone, same_address, socket, text, was_installed,
 };
 use crate::hands::tools::others;
-use crate::heart::copies::{Copies, For};
-use ouro_core::{Alive, CancelToken, ToolCall, ToolContext};
+use crate::heart::copies::Copies;
+use ouro_core::{CancelToken, ToolCall, ToolContext};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 /// A program that reads one login's Messages on this Mac.
+#[derive(Clone)]
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(super) struct Reader {
     pub(super) socket: PathBuf,
@@ -200,7 +202,7 @@ fn is_open(_: &Reader) -> Result<(), String> {
 }
 
 /// Why a reader gave no messages.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Why {
     /// Several chats fit, which only the caller can choose between.
     Choose(String),
@@ -215,12 +217,14 @@ impl From<String> for Why {
 }
 
 /// What a reader answered.
+#[derive(Serialize, Deserialize)]
 pub(super) struct Page {
     pub(super) said: String,
     pub(super) short: Option<Short>,
 }
 
 /// What another login's copy ran out before giving, which another place may have.
+#[derive(Serialize, Deserialize)]
 pub(super) struct Short {
     /// What the chat is called, if anything.
     pub(super) title: Option<String>,
@@ -269,11 +273,18 @@ impl MessagesTools {
         }
     }
 
+    /// Who reads here. The one who asked goes on meanwhile, so each gets [`HUNG`] to answer.
     pub(super) fn readers(&self) -> Vec<Reader> {
         let others = let_in_by(&self.home);
         let own = is_set_up(&self.home) || was_installed(&self.home) || others.is_empty();
         let own = own.then(|| Reader::own(&self.home));
-        own.into_iter().chain(others).collect()
+        own.into_iter()
+            .chain(others)
+            .map(|reader| Reader {
+                wait: HUNG,
+                ..reader
+            })
+            .collect()
     }
 
     pub(super) fn read(
@@ -355,13 +366,10 @@ impl MessagesTools {
         };
         let there = match copies.filter(|_| !cancel.is_cancelled()) {
             None => String::new(),
-            Some(copies) => {
-                let session = &ctx.session_id;
-                match copies.ask_elsewhere(For::ReadChat, session, ctx.trust, input, cancel) {
-                    Ok((on, said)) => return Ok(self.said_on(&on, &said, input, cancel)),
-                    Err(there) => there,
-                }
-            }
+            Some(copies) => match self.ask_macs(copies, input, ctx, cancel) {
+                Ok((on, said)) => return Ok(self.said_on(&on, &said, input, cancel)),
+                Err(there) => there,
+            },
         };
         let numbers = match there.contains(CHOOSE) {
             true => "\nWith a chat's number from there, give that machine's name as `from`.",
@@ -380,9 +388,7 @@ impl MessagesTools {
 
     /// What `reader` has, saying whose it is and on which Mac.
     fn read_one(&self, reader: &Reader, input: &Value, cancel: &CancelToken) -> Result<Page, Why> {
-        // It lists the chats and then reads one.
-        let _within = cancel.within(reader.wait * 2, Alive::Command);
-        let mut page = self.read_from(reader, input)?;
+        let mut page = self.read_shared(reader, input, cancel)?;
         let whose = reader.login.clone().or_else(|| login_of(&self.home));
         let whose = match whose {
             Some(login) => format!("Messages of the login `{login}` on {}.", self.mac()),
@@ -450,8 +456,7 @@ impl MessagesTools {
             why.push((self.place(reader), cannot));
         }
         if let Some(copies) = copies.filter(|_| found.is_none() && !cancel.is_cancelled()) {
-            let session = &ctx.session_id;
-            match copies.ask_elsewhere(For::ReadChat, session, ctx.trust, &input, cancel) {
+            match self.ask_macs(copies, &input, ctx, cancel) {
                 Ok((on, there)) => match usable(&there) {
                     Ok(()) => found = Some(self.said_on(&on, &there, &input, cancel)),
                     Err(cannot) => why.push((on, cannot.into())),
