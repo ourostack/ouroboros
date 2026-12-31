@@ -150,6 +150,16 @@ pub(super) fn report_with(
         data["ok"] = json!(false);
     }
     crate::doctor_fix::add_findings(&mut data, &unoffered);
+    // The daemon says which it uses. With none running, this look says which one would.
+    let instead = match &status {
+        Some(live) => serde_json::from_value(live["vault_instead"].clone()).unwrap_or_default(),
+        None => daemon.credentials().vault_instead(),
+    };
+    let instead: Vec<_> = instead
+        .iter()
+        .map(|v| vault_instead_finding(daemon.bundle().root(), v))
+        .collect();
+    crate::doctor_fix::add_findings(&mut data, &instead);
     let lane = |l: &ouro_mind::Lane| json!({"provider": l.provider, "model": l.model, "complete": l.is_complete()});
     let agent_cfg = &daemon.bundle().agent;
     let real = agent_cfg.outward.provider.as_deref() != Some(crate::SYNTHETIC_PROVIDER);
@@ -401,6 +411,35 @@ pub(crate) fn database_lock(root: &std::path::Path) -> Option<(u32, bool)> {
     let (daemon, _) = crate::live_client_for(root)?;
     let shm = ouro_arc::not_live_db(&shm).ok()?;
     Some((daemon.pid, ouro_daemon::holds_lock(shm, daemon.pid, 128)?))
+}
+
+/// The agent works on the vault's credential, so this turns nothing red.
+const VAULT_INSTEAD: &str = "credential_from_vault_instead";
+
+fn vault_instead_finding(root: &Path, v: &ouro_daemon::VaultInstead) -> Diagnostic {
+    Diagnostic::new(
+        if v.only_maybe {
+            Severity::Info
+        } else {
+            Severity::Warning
+        },
+        VAULT_INSTEAD,
+        format!(
+            "the agent uses the `{}` credential from its vault, because this machine's own couldn't be read ({}); one kept here may be newer",
+            v.provider, v.why
+        ),
+        RepairActor::HumanChoice,
+        vault_instead_repair(root, &v.provider),
+    )
+}
+
+/// How to settle which of the two credentials is used.
+pub(crate) fn vault_instead_repair(root: &Path, provider: &str) -> String {
+    let bundle = shell_word(&root.display().to_string());
+    format!(
+        "to keep using the vault's, run `{TOOL_NAME} auth --provider {} --from-vault --replace --bundle {bundle}`; to use this machine's, make it readable (unlock its keyring), then run `{TOOL_NAME} restart --bundle {bundle}`",
+        crate::named(provider)
+    )
 }
 
 /// A credential nothing stores is only a finding when a running daemon lacks it too: a daemon
@@ -2712,6 +2751,13 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         ));
     }
 
+    for d in diagnostics.iter().filter(|d| d["code"] == VAULT_INSTEAD) {
+        out.push(Line::green(
+            "credentials",
+            format!("{}. {}", text(&d["message"]), text(&d["repair"])),
+        ));
+    }
+
     if data["sync"].is_object() {
         out.push(sync_line(&data["sync"]));
     }
@@ -2811,6 +2857,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             && !RUNTIME_CODES.contains(&code.as_str())
             && code != "outbound_send_unresolved"
             && code != STATE_PERMISSIONS_LOOSE
+            && code != VAULT_INSTEAD
             && !lane_red.iter().any(|l| l["code"] == d["code"])
             && !behind_builds(d)
             && !cannot_run(d)
@@ -3286,6 +3333,31 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_vault_credential_used_instead_of_an_unread_one_is_said_and_turns_nothing_red() {
+        for (only_maybe, severity) in [(true, "info"), (false, "warning")] {
+            let mut data = data();
+            let before = lines(&data);
+            let v = ouro_daemon::VaultInstead {
+                provider: "anthropic".into(),
+                why: "the keyring is locked and holds one".into(),
+                only_maybe,
+            };
+            let found = vault_instead_finding(Path::new("/b/ada.ouro"), &v);
+            crate::doctor_fix::add_findings(&mut data, &[found]);
+            let last = data["diagnostics"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["severity"], severity);
+            let after = lines(&data);
+            assert_eq!(after.len(), before.len() + 1);
+            let red = |all: &[Line]| all.iter().filter(|l| !l.ok).count();
+            assert_eq!(red(&after), red(&before));
+            let said = after.iter().find(|l| l.area == "credentials").unwrap();
+            for part in ["`anthropic`", "locked", "--from-vault --replace", "restart"] {
+                assert!(said.says.contains(part), "{part}: {}", said.says);
+            }
+        }
     }
 
     fn data() -> Value {

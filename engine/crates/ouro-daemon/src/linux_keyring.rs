@@ -4,6 +4,7 @@
 //! A sealed copy exists only while the keyring has refused the newest write, so it is read first:
 //! an older credential left in a keyring that comes back can't win over it.
 
+use crate::credentials::Unseen;
 use ouro_core::macos_keychain::SAVE_WAIT;
 use ouro_core::ouro_cli::{output_by, output_fed_until};
 use ouro_vault::{LocalStore, Slot, StoreKind};
@@ -24,6 +25,7 @@ pub(crate) struct LinuxKeyring {
 enum Held {
     No,
     Yes,
+    Slow,
     Unknown(String),
 }
 
@@ -122,16 +124,28 @@ impl LinuxKeyring {
         !self.is_sealed(service, account) && self.held(service, account) == Held::No
     }
 
-    pub(crate) fn out_of_reach(&self, service: &str, account: &str) -> bool {
-        !self.is_sealed(service, account) && matches!(self.held(service, account), Held::Unknown(_))
+    pub(crate) fn unseen(&self, service: &str, account: &str, deadline: Instant) -> Option<Unseen> {
+        if self.is_sealed(service, account) {
+            return None;
+        }
+        match self.held_before(service, account, deadline) {
+            Held::No => None,
+            Held::Yes => Some(Unseen::Locked),
+            Held::Slow => Some(Unseen::Slow),
+            Held::Unknown(why) => Some(Unseen::NoAnswer(why)),
+        }
     }
 
     /// `lookup` and `clear` say nothing about a locked item, just as for one that isn't there.
     /// `search` lists it, without asking anyone to unlock it.
     fn held(&self, service: &str, account: &str) -> Held {
+        self.held_before(service, account, Instant::now() + SAVE_WAIT)
+    }
+
+    fn held_before(&self, service: &str, account: &str, deadline: Instant) -> Held {
         let mut search = Command::new(&self.tool);
         search.args(["search", "--all", "service", service, "account", account]);
-        match output_by(&mut search, Some(Instant::now() + SAVE_WAIT)) {
+        match output_by(&mut search, Some(deadline)) {
             Ok(out) => {
                 // An unlocked item is listed with its secret.
                 let listed = Zeroizing::new(out.stdout);
@@ -144,6 +158,7 @@ impl LinuxKeyring {
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => Held::No,
+            Err(e) if e.kind() == ErrorKind::TimedOut => Held::Slow,
             Err(e) => Held::Unknown(e.to_string()),
         }
     }
@@ -218,6 +233,10 @@ impl LinuxKeyring {
                 "no copy is left in a file, but the Linux keyring still holds one, probably because it is locked. Unlock the keyring, then delete the credential again"
                     .into(),
             ),
+            Held::Slow => Err(
+                "no copy is left in a file, but the Linux keyring didn't answer in time and may still hold one. Delete the credential again once it answers"
+                    .into(),
+            ),
             Held::Unknown(why) => Err(format!(
                 "no copy is left in a file, but the Linux keyring couldn't be asked to remove one it may hold from before ({why}). If this machine never had a working keyring, nothing is left"
             )),
@@ -259,8 +278,8 @@ mod tests {
             self.surely_holds_none(service, account)
         }
 
-        fn out_of_reach(&self, service: &str, account: &str) -> bool {
-            self.out_of_reach(service, account)
+        fn unseen(&self, service: &str, account: &str, deadline: Instant) -> Option<Unseen> {
+            self.unseen(service, account, deadline)
         }
 
         fn is_sealed(&self, service: &str, account: &str) -> bool {
@@ -459,7 +478,8 @@ esac
                 // A host whose keyring never works must still be able to refresh from its vault.
                 let source = take(false).unwrap();
                 assert_eq!(source, crate::credentials::CredentialSource::Vault);
-                assert!(manager.may_keep_one_unseen("anthropic"));
+                let said = manager.vault_instead().remove(0);
+                assert!(said.only_maybe && said.why.contains("D-Bus"), "{said:?}");
             }
             assert!(sealed_files(dir.path()).is_empty());
             std::fs::remove_file(&away).unwrap();
@@ -472,6 +492,95 @@ esac
             let found = kept.get(SERVICE, ACCOUNT, None).unwrap();
             assert_eq!(found.as_deref(), Some("sk-vault"), "{}", away.display());
         }
+    }
+
+    /// `keyring` as an agent uses it, with `sk-vault` in the agent's vault.
+    fn agent(keyring: LinuxKeyring) -> crate::credentials::CredentialManager {
+        let redactor = std::sync::Arc::new(ouro_core::redact::SecretRedactor::new());
+        crate::credentials::CredentialManager::new("ada", redactor)
+            .with_keychain(std::sync::Arc::new(keyring))
+            .with_provider_vault(std::sync::Arc::new(|_: &str| {
+                Ok(Some("sk-vault".to_string().into()))
+            }))
+    }
+
+    #[test]
+    fn a_key_used_from_the_vault_in_place_of_an_unread_one_is_said_until_it_is_replaced() {
+        for away in ["refuse", "locked"] {
+            let dir = tempfile::tempdir().unwrap();
+            let kept = keyring(dir.path());
+            kept.set(SERVICE, ACCOUNT, "sk-newer").unwrap();
+            let away = dir.path().join(away);
+            std::fs::write(&away, "").unwrap();
+            let agent = agent(kept);
+            let used = || {
+                let found = agent.resolve("anthropic", &Default::default()).unwrap();
+                found.secret.to_string()
+            };
+            // It still starts.
+            assert_eq!(used(), "sk-vault");
+            let said = agent.status("anthropic", false).vault_instead.unwrap();
+            assert_eq!(said.only_maybe, away.ends_with("refuse"), "{said:?}");
+            assert!(
+                !said.why.is_empty() && !said.why.contains("sk-"),
+                "{said:?}"
+            );
+
+            // The one in memory stays in use once the keyring answers, so it is still said.
+            std::fs::remove_file(&away).unwrap();
+            assert_eq!(used(), "sk-vault");
+            assert_eq!(agent.vault_instead(), [said]);
+            agent.forget("anthropic");
+            assert_eq!(used(), "sk-newer");
+            assert_eq!(agent.vault_instead(), []);
+        }
+
+        let bare = tempfile::tempdir().unwrap();
+        let agent = agent(none(bare.path()));
+        agent.resolve("anthropic", &Default::default()).unwrap();
+        assert_eq!(agent.vault_instead(), [], "nothing here could hold one");
+    }
+
+    #[test]
+    fn a_waiting_turn_leaves_the_vault_alone_while_a_locked_keyring_holds_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = keyring(dir.path());
+        kept.set(SERVICE, ACCOUNT, "sk-newer").unwrap();
+        let agent = agent(kept);
+        let look = || agent.read_kept("anthropic", crate::providers::LOOK_AGAIN);
+
+        let away = dir.path().join("locked");
+        std::fs::write(&away, "").unwrap();
+        let why = look().unwrap_err().to_string();
+        assert!(why.contains("locked"), "{why}");
+        std::fs::remove_file(&away).unwrap();
+        assert_eq!(look().unwrap().unwrap().secret.as_str(), "sk-newer");
+
+        // A host whose keyring can't be asked has only its vault.
+        std::fs::write(dir.path().join("refuse"), "").unwrap();
+        assert!(look().unwrap().is_none());
+        std::fs::remove_file(dir.path().join("refuse")).unwrap();
+        std::fs::remove_file(dir.path().join("held")).unwrap();
+        std::fs::write(&away, "").unwrap();
+        assert!(look().unwrap().is_none(), "a locked keyring without one");
+    }
+
+    #[test]
+    fn a_key_that_can_be_kept_nowhere_here_is_used_from_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("home"), "not a folder").unwrap();
+        let kept = keyring(dir.path());
+        std::fs::write(dir.path().join("refuse"), "").unwrap();
+        let agent = agent(kept);
+        let source = agent.store_from_provider_vault("anthropic", true).unwrap();
+        assert_eq!(source, crate::credentials::CredentialSource::Vault);
+        assert_eq!(agent.vault_instead().len(), 1);
+
+        // One the keyring is known to hold would win once it is unlocked.
+        std::fs::write(dir.path().join("held"), "sk-old").unwrap();
+        std::fs::write(dir.path().join("locked"), "").unwrap();
+        std::fs::remove_file(dir.path().join("refuse")).unwrap();
+        assert!(agent.store_from_provider_vault("anthropic", true).is_err());
     }
 
     #[test]

@@ -63,6 +63,7 @@ use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
 use ouro_daemon::control_api::{Startup, TurnStream};
 use ouro_daemon::credentials::{
     CredentialError, CredentialLookup, CredentialManager, CredentialSource, SECOND_COPILOT,
+    VaultInstead,
 };
 use ouro_daemon::heart::launchd;
 use ouro_daemon::nerves::surface_usage::{
@@ -3771,8 +3772,12 @@ fn auth_from_vault(
         }
     };
     let told = ToldDaemon::tell(root, provider);
+    let unasked = creds.vault_instead().iter().any(|v| v.provider == provider);
     let took = match source {
-        CredentialSource::Vault if creds.may_keep_one_unseen(provider) => {
+        CredentialSource::Vault if unasked && replace => {
+            "is read from the agent's vault here, because the keyring couldn't be asked and the credential couldn't be kept in a sealed file either; if the keyring holds an older one, the agent uses that once it can be asked".to_string()
+        }
+        CredentialSource::Vault if unasked => {
             "is read from the agent's vault here, because the keyring couldn't be asked; if the keyring holds one, a running agent may use that instead, and `--replace` makes it use the vault's".to_string()
         }
         CredentialSource::Vault => "is read from the agent's vault on this machine".to_string(),
@@ -4126,11 +4131,33 @@ fn run_auth(
 
     // Default or --check: inspect status without revealing any secret value.
     let status = creds.status(provider, allow_env);
+    // The agent keeps the vault's in use after this machine's can be read again.
+    let agents = if status.configured && status.vault_instead.is_none() {
+        live_status_for(root).and_then(|live| {
+            let all = serde_json::from_value::<Vec<VaultInstead>>(live["vault_instead"].clone());
+            all.ok()?.into_iter().find(|v| v.provider == provider)
+        })
+    } else {
+        None
+    };
+    let instead = match (&status.vault_instead, &agents) {
+        (Some(v), _) => format!(
+            " This machine's own couldn't be read ({}), and may be newer: {}.",
+            v.why,
+            doctor_report::vault_instead_repair(root, provider)
+        ),
+        (None, Some(v)) => format!(
+            " The running agent uses the vault's, because this machine's own couldn't be read when it looked ({}), and may be newer: {}.",
+            v.why,
+            doctor_report::vault_instead_repair(root, provider)
+        ),
+        (None, None) => String::new(),
+    };
     let mut out = OutcomeBuilder::done(
         "auth",
         if status.configured {
             format!(
-                "Credential for `{provider}` is configured (source: {}).",
+                "Credential for `{provider}` is configured (source: {}).{instead}",
                 status.source.map_or("unknown", CredentialSource::as_str)
             )
         } else if let Some(why) = &status.problem {
@@ -4145,6 +4172,9 @@ fn run_auth(
         name: None,
     });
     out.data = Some(serde_json::to_value(&status).unwrap_or_else(|_| json!({})));
+    if let (Some(data), Some(agents)) = (&mut out.data, agents) {
+        data["agent_vault_instead"] = json!(agents);
+    }
     out.next = vec![next_step(
         format!("{TOOL_NAME} auth --provider {named} --credential-stdin --json"),
         "store a credential for this provider",
@@ -4154,7 +4184,9 @@ fn run_auth(
             "auth {provider}: {}",
             match &status.problem {
                 Some(why) => format!("can't be read: {why}"),
-                None if status.configured => "configured".into(),
+                None if status.configured => format!("configured.{instead}")
+                    .trim_end_matches('.')
+                    .to_string(),
                 None => "missing".into(),
             }
         ),
@@ -7771,6 +7803,45 @@ pub(crate) mod tests {
         assert_eq!(retained.secret.as_str(), "dummy-local");
         let alone = auth(&creds, dir.path(), &["anthropic", "--replace"], "");
         assert!(alone["text"].as_str().unwrap().contains("--from-vault"));
+    }
+
+    #[test]
+    fn a_check_says_when_the_vaults_is_used_because_this_machines_cant_be_read() {
+        struct Shut;
+        impl ouro_daemon::KeychainBackend for Shut {
+            fn get(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+                Err("fixture is shut".into())
+            }
+            fn set(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+                Err("fixture is shut".into())
+            }
+            fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+                Err("fixture is shut".into())
+            }
+            fn backend_name(&self) -> &'static str {
+                "shut"
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let from_vault = |_: &str| Ok(Some(zeroize::Zeroizing::new("dummy-vault".to_string())));
+        let check = |creds: CredentialManager| {
+            let creds = creds.with_provider_vault(Arc::new(from_vault));
+            auth(&creds, dir.path(), &["anthropic", "--check"], "")
+        };
+        let said = check(keychain_only().with_keychain(Arc::new(Shut)));
+        assert_eq!(said["exit"], EXIT_DONE);
+        assert_eq!(said["data"]["configured"], true);
+        assert_eq!(said["data"]["source"], "vault");
+        assert_eq!(said["data"]["vault_instead"]["why"], "fixture is shut");
+        let text = said["text"].as_str().unwrap();
+        for part in ["fixture is shut", "may be newer", "--from-vault --replace"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!said.to_string().contains("dummy-vault"));
+
+        let quiet = check(keychain_only());
+        assert_eq!(quiet["data"]["source"], "vault");
+        assert!(quiet["data"].get("vault_instead").is_none(), "{quiet}");
     }
 
     #[test]

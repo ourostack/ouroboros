@@ -116,7 +116,7 @@ pub use control_api::{
 pub use conversations::{ConversationPage, ConversationSummary};
 pub use credentials::{
     CredentialError, CredentialSource, CredentialStatus, KeychainBackend, MemoryKeychain,
-    MemoryVaultBackend, OsKeychain, ResolvedCredential, VaultSecretBackend,
+    MemoryVaultBackend, OsKeychain, ResolvedCredential, VaultInstead, VaultSecretBackend,
 };
 pub use friend_context::build_friend_context;
 pub use hands::mcp_client::{McpClientTools, McpServerEntry, load_bundle_mcp_entries};
@@ -3633,6 +3633,7 @@ impl Daemon {
                 "inner": self.bundle().agent.inner.is_complete(),
             },
             "credentials_held": self.credentials.held_providers(),
+            "vault_instead": self.credentials.vault_instead(),
             "sign_ins": self.credentials.sign_ins(self.clock.now_ms()),
             "credential_waits": self.credentials.credential_waits(self.clock.now_ms()),
             "skills_count": self.extensions().skill_names().len(),

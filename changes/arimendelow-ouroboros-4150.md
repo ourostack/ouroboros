@@ -4,3 +4,4 @@
 - On Linux, a vault unlock already kept in a sealed file is now read before the one in the keyring. If the vault stops opening after this update, run `ouro vault unlock --agent <agent>` once.
 - `ouro-v2 auth --delete` now fails, and says why, when a key's sealed file can't be removed or when the Linux keyring still holds one because it is locked, or can't be asked.
 - `npx ouro.bot` now installs on a machine with no compiler, such as a new Ubuntu in WSL2. It used to stop with a `node-gyp rebuild` error.
+- `ouro-v2 auth --check` and `ouro-v2 doctor` now say when an agent uses its vault's API key because this machine's own couldn't be read, such as from a locked keyring, and what to run. The key on the machine may be newer.
