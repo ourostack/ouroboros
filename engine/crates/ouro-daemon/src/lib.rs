@@ -545,6 +545,8 @@ impl TurnReport {
 pub struct Delivered {
     pub sense: String,
     pub conversation_id: String,
+    /// The thread this answered, including when the receipt reports a main-chat fallback.
+    pub thread_session: Option<String>,
     pub message_id: Option<String>,
     /// The words that went, without its files.
     pub text: String,
@@ -565,9 +567,26 @@ impl Delivered {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
+        let sense = field("sense")?;
+        // The requested DID stays on the receipt for retries, but a reply to a retired
+        // address counts as the turn's answer in the session that actually received it.
+        let conversation_id = if sense == "a2a"
+            && let Some(chat) = receipt["session"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("a2a:"))
+        {
+            chat.to_string()
+        } else {
+            ouro_arc::with_thread(
+                &sense,
+                field("conversation_id")?,
+                receipt["thread_id"].as_str(),
+            )
+        };
         Some(Self {
-            sense: field("sense")?,
-            conversation_id: field("conversation_id")?,
+            sense,
+            conversation_id,
+            thread_session: ouro_core::session::answered_thread(input, receipt),
             message_id: (receipt["message_id"].as_str())
                 .filter(|id| !id.trim().is_empty())
                 .map(str::to_string),
@@ -590,7 +609,44 @@ impl Delivered {
 
     /// Whether this delivery went to `sense`'s conversation `conversation_id`.
     pub fn is_to(&self, sense: &str, conversation_id: &str) -> bool {
-        self.sense == sense.trim() && self.conversation_id == conversation_id.trim()
+        let conversation_id = if ouro_arc::split_thread(&self.sense, conversation_id)
+            .1
+            .is_some()
+        {
+            conversation_id
+        } else {
+            conversation_id.trim()
+        };
+        self.sense == sense.trim() && self.conversation_id == conversation_id
+    }
+
+    /// An explicit fallback settles the request without putting the send in the thread's history.
+    fn answers(&self, sense: &str, target: &str) -> bool {
+        let (chat, thread) = ouro_core::session::send_target(sense, target);
+        if thread.is_none() {
+            return self.thread_session.is_none() && self.is_to(sense, chat);
+        }
+        self.thread_session
+            .as_deref()
+            .and_then(|session| session.split_once(':'))
+            .is_some_and(|(transport, room)| {
+                (self.sense == sense || transport == sense)
+                    && ouro_arc::split_thread(transport, room) == (chat, thread)
+            })
+    }
+
+    fn in_room(&self, room: &ReplyTo) -> bool {
+        let in_thread = self
+            .thread_session
+            .as_deref()
+            .and_then(|s| s.split_once(':'))
+            .is_some_and(|(_, chat)| chat == self.conversation_id);
+        let (_, thread) = ouro_core::session::send_target(&room.sense, &room.conversation_id);
+        if in_thread {
+            thread.is_some() && self.answers(&room.sense, &room.conversation_id)
+        } else {
+            thread.is_none() && self.is_to(&room.sense, room.chat())
+        }
     }
 
     fn to_json(&self) -> Value {
@@ -605,7 +661,7 @@ impl Delivered {
 /// Has a turn that goes on know it already wrote to the chat it answers, if `sent` says so.
 fn wrote_already(cfg: &mut TurnConfig, sent: &[Delivered]) {
     if let Some(w) = &mut cfg.waiting {
-        w.wrote = (sent.iter()).any(|d| d.is_to(&w.sense, &w.conversation_id));
+        w.wrote = (sent.iter()).any(|d| d.answers(&w.sense, &w.conversation_id));
     }
 }
 
@@ -642,8 +698,7 @@ fn sent_to(turn: &[Message], room: &ReplyTo) -> Vec<String> {
         .filter_map(|(input, content, _)| {
             let receipt = serde_json::from_str(content).ok()?;
             let sent = Delivered::from_receipt(input, &receipt)?;
-            sent.is_to(&room.sense, &room.conversation_id)
-                .then(|| said_in(input, &receipt))
+            sent.in_room(room).then(|| said_in(input, &receipt))
         })
         .collect()
 }
@@ -6405,7 +6460,7 @@ impl Daemon {
         let last_word = (!friends_living::takes_late(running.as_ref())).then(|| {
             // Asked once, so of all it ever sent there: a message told later may be older.
             self.last_words.in_room(&room, || {
-                let chat = &req.reply_to.as_ref()?.conversation_id;
+                let chat = req.reply_to.as_ref()?.chat();
                 self.arc_store().ok()?.last_sent(chat, 0).ok()?
             })
         });
@@ -6596,14 +6651,25 @@ impl Daemon {
         }
         cfg.rest_enabled = true;
         cfg.expects_result = req.expects_result;
-        cfg.chat = req.reply_to.as_ref().map(|to| json!({
-            "sense": to.sense, "conversation_id": to.conversation_id, "message_id": to.message_id,
-        })).or_else(|| {
-            let (sense, chat) = req.session.split_once(':')?;
-            let (id, thread) = chat.split_once('#').map_or((chat, None), |(id, t)| (id, Some(t)));
-            (req.transport.as_deref() == Some(sense) || matches!(sense, "imessage" | "telegram" | "teams"))
+        cfg.chat = req
+            .reply_to
+            .as_ref()
+            .map(|to| {
+                let (id, thread) = ouro_core::session::send_target(&to.sense, &to.conversation_id);
+                let mut chat =
+                    json!({"sense": to.sense, "conversation_id": id, "message_id": to.message_id});
+                if let Some(thread) = thread {
+                    chat["thread_id"] = json!(thread);
+                }
+                chat
+            })
+            .or_else(|| {
+                let (sense, chat) = req.session.split_once(':')?;
+                let (id, thread) = ouro_arc::split_thread(sense, chat);
+                (req.transport.as_deref() == Some(sense)
+                    || matches!(sense, "imessage" | "telegram" | "teams"))
                 .then(|| json!({"sense":sense,"conversation_id":id,"thread_id":thread}))
-        });
+            });
         let now = self.clock.now_ms();
         for (section, bytes) in self.prompt_sections(req.trust) {
             self.sink.emit(
@@ -7386,11 +7452,12 @@ impl Daemon {
             cut_off.as_ref().map(|(start, _)| *start),
             &mut evidence,
         ));
+        let answers = recent_exchange::room_of(req);
         let chat_history = Arc::new(chat_history::ChatHistory::new(
             history.clone(),
             Arc::clone(&self.redactor),
             history_trust,
-            req.reply_to.as_ref(),
+            answers.as_ref(),
         ));
         // A clean turn runs on nothing stored and is saved after it.
         let kept = if req.clean_context {
@@ -7436,13 +7503,19 @@ impl Daemon {
                 ])),
             )
         };
-        if cut_off.is_some() {
-            resume::restore_imessage_calls(&history, key, &cfg);
-            wrote_already(&mut cfg, &resume::delivered(&history, key));
+        let on_delta = if cut_off.is_some() {
+            resume::restore_send_calls(&history, key, &cfg, self.sense_host().as_ref());
+            let sent = resume::delivered(&history, key);
+            wrote_already(&mut cfg, &sent);
             if let (Some(w), Some(wait)) = (&mut cfg.waiting, resume::waited(&history, key)) {
                 w.wait = wait;
             }
-        }
+            // A fallback has no waiting address. The retry prompt now follows its
+            // receipt, so the turn loop cannot see it in the last tool batch.
+            on_delta.filter(|_| !sense_bridge::wrote_to(&sent, req))
+        } else {
+            on_delta
+        };
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
             model,
@@ -7561,7 +7634,6 @@ impl Daemon {
             cfg.goes_on = self.goes_on(&history, key, None, mine);
         }
         let turn_start = history.len();
-        let answers = recent_exchange::room_of(req);
         let mut looped = TrimmingExecutor::new(
             &model,
             budget,
@@ -10432,7 +10504,8 @@ mod waiting_tests {
     fn a_recovered_caption_only_receipt_keeps_the_warning_and_counts_no_files_in_chat() {
         let input = json!({"sense":"a2a","conversation_id":"chat-1","text":"Hi","attachments":["private.png"]});
         let receipt = json!({"external_message_id":"a2a-text-only:relay:key","delivered_at":42});
-        let answer = crate::hands::tools::said_receipt(&input, &receipt);
+        let to = crate::hands::tools::destination(&input).unwrap();
+        let answer = crate::hands::tools::said_receipt(to, &receipt, None);
         let replay: Value = serde_json::from_str(&answer).unwrap();
         assert_eq!(replay["attachments"], json!([]));
         assert!(
@@ -10446,6 +10519,51 @@ mod waiting_tests {
             Message::user(vec![ContentBlock::tool_result("id", answer, false)]),
         ];
         assert_eq!(sent_to(&turn, &dm("a2a").reply_to.unwrap()), ["Hi"]);
+    }
+
+    #[test]
+    fn a_fallback_answers_only_the_requested_thread_and_records_main_as_the_destination() {
+        let input = json!({"sense":"teams","conversation_id":"teams:club#fares ","text":"Hi"});
+        let receipt = json!({"external_message_id":"m1","delivered_at":42});
+        let payload = json!({"transport":"teams","conversation_id":"club"});
+        let to = crate::hands::tools::destination(&input).unwrap();
+        let answer = crate::hands::tools::said_receipt(to, &receipt, Some(&payload));
+        let replay: Value = serde_json::from_str(&answer).unwrap();
+        let sent = Delivered::from_receipt(&input, &replay).unwrap();
+        assert!(sent.is_to("teams", "club"));
+        assert!(!sent.is_to("teams", "club#fares "));
+        let mut room = dm("teams").reply_to.unwrap();
+        room.conversation_id = "club".into();
+        assert!(sent.in_room(&room));
+        room.conversation_id = "teams:club#fares ".into();
+        assert!(!sent.in_room(&room));
+        assert!(sent.answers("teams", "teams:club#fares "));
+        assert!(!sent.answers("teams", "teams:club#fares"));
+        assert!(!sent.answers("teams", "teams:another#fares "));
+        assert!(!sent.answers("telegram", "telegram:club#fares "));
+        let main = json!({"sense":"teams","conversation_id":"club","text":"Hi"});
+        let sent = Delivered::from_receipt(&main, &replay).unwrap();
+        assert!(!sent.answers("teams", "teams:club#fares "));
+        let bare = json!({"sense":"teams","conversation_id":"club#fares","text":"Hi"});
+        let native = json!({"delivered":true,"sense":"teams","conversation_id":"club#fares",
+            "session":"teams:club#fares"});
+        let sent = Delivered::from_receipt(&bare, &native).unwrap();
+        assert!(sent.answers("teams", "club#fares"));
+        assert!(!sent.answers("teams", "teams:club#fares"));
+    }
+
+    #[test]
+    fn a_recovered_caption_keeps_its_thread_and_the_missing_file_warning() {
+        let input = json!({"sense":"a2a","conversation_id":"a2a:did:key:p#boat","text":"Hi","attachments":["private.png"]});
+        let receipt = json!({"external_message_id":"a2a-text-only:relay:key","delivered_at":42});
+        let payload = json!({"transport":"a2a","conversation_id":"did:key:p","thread_id":"boat"});
+        let to = crate::hands::tools::destination(&input).unwrap();
+        let answer = crate::hands::tools::said_receipt(to, &receipt, Some(&payload));
+        let replay: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(replay["session"], "a2a:did:key:p#boat");
+        assert_eq!(replay["thread_id"], "boat");
+        assert_eq!(replay["attachments"], json!([]));
+        assert!(replay["attachment_error"].is_string());
     }
 
     #[test]

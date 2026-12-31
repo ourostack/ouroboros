@@ -76,6 +76,49 @@ fn unshown_flag(turn_key: &str, inbound_key: &str) -> String {
     format!("unshown:{inbound_key}\n{turn_key}")
 }
 
+fn answer_read_prefix(key: &str) -> String {
+    // A failed final stream edit can be delivered as a whole message instead.
+    let answer = key.strip_suffix(":whole").unwrap_or(key);
+    format!("owed-read:{answer}")
+}
+
+/// An approval may already have an answer. Only its new recovery answer can cover
+/// questions that arrived since. Keep that link with the attempt until its receipt.
+pub(crate) fn bind_answer(
+    tx: &Tx<'_>,
+    answer: &str,
+    turn: &str,
+    owed: &[OwedMessage],
+    shown_ms: u64,
+) -> Result<()> {
+    let prefix = answer_read_prefix(answer);
+    for message in owed {
+        let flag = unshown_flag(turn, &message.inbound_key);
+        set_flag(tx, &format!("{prefix}\n{flag}"), true, shown_ms)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn confirm_answer(tx: &Tx<'_>, key: &str, now_ms: u64) -> Result<()> {
+    if !key.starts_with("out:") {
+        return Ok(());
+    }
+    let prefix = answer_read_prefix(key);
+    let changed = tx.conn().execute(
+        "UPDATE control_flags SET value = 0, changed_at_ms = ?2 WHERE name IN (
+           SELECT substr(name, length(?1) + 2) FROM control_flags
+           WHERE name > ?1 || char(10) AND name < ?1 || char(11))",
+        params![prefix, to_i64(now_ms, "now_ms")?],
+    )?;
+    if changed > 0 {
+        tx.conn().execute(
+            "DELETE FROM control_flags WHERE name > ?1 || char(10) AND name < ?1 || char(11)",
+            [prefix],
+        )?;
+    }
+    Ok(())
+}
+
 /// Records which messages the turn `turn_key` hasn't read as it reads `inbound_key`, which came
 /// after them: its answer to that one is none to those.
 pub(crate) fn pass_over(tx: &Tx<'_>, turn_key: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
@@ -146,8 +189,8 @@ impl OwedChat {
 pub const SIDE_TURN_PREFIX: &str = "side:";
 
 /// The messages since `?3` in the chat of message `?1`, and whether turn `?2`, which answers it,
-/// had each. A side turn (`?4`) had only what it was given: older ones may still wait for the
-/// chat's own turn.
+/// had each. A side turn (`?4`) had only what it was given. On a confirmed delivery, `?5`
+/// identifies that answer's read set even if SQLite couldn't save its receipt yet.
 const READ_BY_SQL: &str = "\
 SELECT trim(json_extract(i.payload, '$.params.transport_meta.message_id')) AS id,
        i.seq = m.seq OR (i.seq < m.seq AND NOT ?4 AND NOT EXISTS (
@@ -156,7 +199,8 @@ SELECT trim(json_extract(i.payload, '$.params.transport_meta.message_id')) AS id
        OR EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name IN ('joined:' || i.idempotency_key || char(10) || ?2,
                                    'waited:' || i.idempotency_key || char(10) || ?2,
-                                   'beside:' || i.idempotency_key || char(10) || ?2)) AS had
+                                   'beside:' || i.idempotency_key || char(10) || ?2,
+                                   ?5 || char(10) || 'unshown:' || i.idempotency_key || char(10) || ?2)) AS had
 FROM inbound_journal m JOIN inbound_journal i ON i.transport = m.transport
   AND json_extract(i.payload, '$.params.conversation_id')
       = json_extract(m.payload, '$.params.conversation_id')
@@ -332,7 +376,7 @@ impl ArcStore {
     pub fn owed_anywhere(&self, since_ms: u64) -> Result<Vec<OwedChat>> {
         let since = to_i64(since_ms, "since_ms")?;
         let elsewhere = self.elsewhere();
-        self.read_transaction(|tx| {
+        let (mut chats, pending) = self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(OWED_SQL)?;
             let rows = stmt
                 .query_map(params![since, REPLY_UNCONFIRMED], |r| {
@@ -377,8 +421,48 @@ impl ArcStore {
                     }),
                 }
             }
-            Ok(chats)
-        })
+            let pending = if chats.is_empty() {
+                Vec::new()
+            } else {
+                tx.conn()
+                    .prepare(
+                        "SELECT substr(name, length('owed-read:') + 1) FROM control_flags
+                     WHERE name > 'owed-read:' AND name < 'owed-read;' AND changed_at_ms >= ?1",
+                    )?
+                    .query_map([since], |r| r.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            Ok((chats, pending))
+        })?;
+        // The sweep may see a successful delivery before SQLite can save its receipt.
+        // Check the bound evidence outside the read transaction, in receipt-lock order.
+        for binding in pending {
+            let Some((answer, rest)) = binding.split_once("\nunshown:") else {
+                continue;
+            };
+            let Some((question, _)) = rest.split_once('\n') else {
+                continue;
+            };
+            if !chats
+                .iter()
+                .flat_map(|c| &c.messages)
+                .any(|m| m.inbound_key == question)
+            {
+                continue;
+            }
+            for key in [answer.to_string(), format!("{answer}:whole")] {
+                if let Some(row) = self.get_side_effect(&key)?
+                    && self.returned_receipt(&row)?.is_some()
+                {
+                    for chat in &mut chats {
+                        chat.messages.retain(|m| m.inbound_key != question);
+                    }
+                    break;
+                }
+            }
+        }
+        chats.retain(|chat| !chat.messages.is_empty());
+        Ok(chats)
     }
 
     /// The owed messages of one chat since `since_ms`, oldest first, whichever machine took them
@@ -481,13 +565,27 @@ impl ArcStore {
         inbound_key: &str,
         since_ms: u64,
     ) -> Result<Option<Vec<String>>> {
+        self.read_by_delivery(turn_key, inbound_key, since_ms, None)
+    }
+
+    /// A transport confirmation can precede the receipt commit. Use only the read set
+    /// journaled with that exact outbound, without consuming pending delivery evidence.
+    pub fn read_by_delivery(
+        &self,
+        turn_key: &str,
+        inbound_key: &str,
+        since_ms: u64,
+        confirmed: Option<&str>,
+    ) -> Result<Option<Vec<String>>> {
         let since = to_i64(since_ms, "since_ms")?;
+        let read = confirmed.map(answer_read_prefix);
         let found: Vec<(String, bool)> = self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(READ_BY_SQL)?;
             let beside = turn_key.starts_with(SIDE_TURN_PREFIX);
-            let rows = stmt.query_map(params![inbound_key, turn_key, since, beside], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
+            let rows = stmt
+                .query_map(params![inbound_key, turn_key, since, beside, read], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })?;
         let mut read: Vec<String> = Vec::new();
@@ -720,6 +818,7 @@ impl ArcStore {
                  (name > 'joined:' AND name < 'joined;') \
                  OR (name > 'beside:' AND name < 'beside;') \
                  OR (name > 'unshown:' AND name < 'unshown;') \
+                 OR (name > 'owed-read:' AND name < 'owed-read;') \
                  OR (name > 'owed-settled:' AND name < 'owed-settled;') \
                  OR (name > 'owed-outage:' AND name < 'owed-outage;') \
                  OR (name > 'owed-failed-on:' AND name < 'owed-failed-on;') \

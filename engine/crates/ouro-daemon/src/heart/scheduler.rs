@@ -28,7 +28,7 @@ use crate::heart::copies::turn_of;
 use crate::heart::hand_off::{self, InTurn, Went};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
-use crate::recent_exchange::recent_exchange_elsewhere;
+use crate::recent_exchange::exchange_elsewhere;
 use crate::{
     Daemon, DaemonError, Result, SYNTHETIC_PROVIDER, SessionMediaExecutor, SyntheticModel,
     TurnReport, TurnRequest, append_volatile_block, format_trust, format_utc_iso8601,
@@ -42,6 +42,7 @@ use ouro_arc::{
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
 use ouro_core::redact::SecretRedactor;
+use ouro_core::session::session_chat;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
     TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, run_turn_observed,
@@ -654,7 +655,7 @@ impl Daemon {
             (name, id) => id.or(name)?,
         };
         let chat = match &req.reply_to {
-            Some(to) => format!("{}:{}", to.sense, to.conversation_id),
+            Some(to) => to.session(),
             None => req.session.clone(),
         };
         Some(ouro_arc::HabitOrigin::Requested {
@@ -800,16 +801,19 @@ pub(crate) fn reminder_target(task: &ScheduledTask) -> Option<(&str, &str)> {
         return None;
     }
     let sense = task.target_sense.as_deref().map(str::trim)?;
-    let conversation = task.target_conversation_id.as_deref().map(str::trim)?;
+    let id = task.target_conversation_id.as_deref()?;
+    let conversation = session_chat(sense, id).unwrap_or_else(|| id.trim());
     (!sense.is_empty() && !conversation.is_empty()).then_some((sense, conversation))
 }
 
-/// The session a task's target chat runs its turns in, `{sense}:{conversation_id}`.
-fn task_target_session(task: &ScheduledTask) -> Option<String> {
-    match (&task.target_sense, &task.target_conversation_id) {
-        (Some(sense), Some(conv)) => Some(format!("{sense}:{conv}")),
-        _ => None,
-    }
+/// Keep the original address: a native id and a thread can have the same display name.
+fn task_target(task: &ScheduledTask) -> Option<ouro_sense_host::runner::ReplyTo> {
+    Some(ouro_sense_host::runner::ReplyTo {
+        sense: task.target_sense.clone()?,
+        conversation_id: task.target_conversation_id.clone()?,
+        message_id: None,
+        in_reply_to: None,
+    })
 }
 
 /// How long a task that runs once waits when nothing on its lane could answer. An outage lasts as
@@ -1701,13 +1705,41 @@ impl BackgroundScheduler {
         now_ms: u64,
         report: &mut TickReport,
     ) -> bool {
+        let host = self.daemon.sense_host();
+        let transport = claimed
+            .task
+            .target_sense
+            .as_deref()
+            .and_then(|sense| host.as_ref().map(|h| h.unprompted_transport(sense.trim())));
+        // The task may have been addressed with the transport name copied from the board.
+        if let (Some(sense), Some(transport), Some(conv)) = (
+            claimed.task.target_sense.as_deref().map(str::trim),
+            transport.as_deref(),
+            &mut claimed.task.target_conversation_id,
+        ) && transport != sense
+            && let Some(chat) = session_chat(transport, conv)
+        {
+            *conv = format!("{sense}:{chat}");
+        }
         // A peer that changed its key since the task was made is reached at its DID now.
         let root = self.daemon.bundle().root();
-        let address = |conv: &str| BundleFriends::new(root).current_did(conv);
+        let address = |conv: &str| {
+            let (peer, thread) = ouro_arc::split_thread("a2a", conv);
+            BundleFriends::new(root)
+                .current_did(peer)
+                .map(|did| ouro_arc::with_thread("a2a", did, thread))
+        };
         if let Some(conv) = &mut claimed.task.target_conversation_id
-            && let Some(now) = address(conv.trim())
+            && claimed.task.target_sense.as_deref().map(str::trim) == Some("a2a")
         {
-            *conv = now;
+            let chat = session_chat("a2a", conv);
+            if let Some(now) = address(chat.unwrap_or_else(|| conv.trim())) {
+                *conv = if chat.is_some() {
+                    format!("a2a:{now}")
+                } else {
+                    now
+                };
+            }
         }
         let run_session = format!("scheduled:{}", claimed.task.id);
         let occurrence_ms = claimed.task.next_run_ms.unwrap_or(now_ms);
@@ -1731,19 +1763,28 @@ impl BackgroundScheduler {
             1
         };
         // A guest's task reads only the chat it was made in.
-        let shown = task_target_session(&claimed.task).filter(|chat| {
-            !resolve_task_trust(&claimed.task).is_guest()
-                || claimed.task.created_by_session.as_ref() == Some(chat)
-        });
-        let recent = shown.map(|chat| {
-            let mut recent = recent_exchange_elsewhere(
+        let shown = task_target(&claimed.task)
+            .map(|room| {
+                let chat = format!(
+                    "{}:{}",
+                    transport.as_deref().unwrap_or(&room.sense),
+                    room.chat()
+                );
+                (room, chat)
+            })
+            .filter(|(_, chat)| {
+                !resolve_task_trust(&claimed.task).is_guest()
+                    || claimed.task.created_by_session.as_ref() == Some(chat)
+            });
+        let recent = shown.map(|(room, chat)| {
+            let mut recent = exchange_elsewhere(
                 &self.daemon,
                 &chat,
+                Some(&room),
                 resolve_task_trust(&claimed.task),
                 now_ms,
             );
             let sense = claimed.task.target_sense.as_deref().unwrap_or_default();
-            let host = self.daemon.sense_host();
             let copies = self.daemon.copies();
             if copies.is_some_and(|c| c.is_elsewhere(host.as_ref(), sense)) {
                 recent.push_str(
@@ -1872,11 +1913,21 @@ impl BackgroundScheduler {
             false
         };
         let verdict = target.as_ref().map(|(sense, conv)| {
+            let requested = claimed
+                .task
+                .target_conversation_id
+                .as_deref()
+                .unwrap_or(conv);
             // The turn may still name it by the DID its notes hold.
             let there = |d: &Delivered| {
-                d.is_to(sense, conv)
-                    || address(&d.conversation_id)
-                        .is_some_and(|now| d.sense == *sense && now == *conv)
+                d.answers(sense, requested)
+                    || (sense == "a2a"
+                        && d.sense == *sense
+                        && d.thread_session.is_some()
+                            == ouro_core::session::send_target(sense, requested)
+                                .1
+                                .is_some()
+                        && address(&d.conversation_id).is_some_and(|now| now == *conv))
             };
             if !handed && delivered.iter().any(there) {
                 return ReminderVerdict::Delivered;

@@ -936,8 +936,13 @@ fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
         &client,
         &in_group("e1", "juno-ext", "Are we on for Thursday?"),
     );
+    // The next question is in another thread. Recovery still covers both.
+    d.clock.advance(1_000);
+    let mut next = in_group("e2", "juno-ext", "Which book?");
+    next.thread_id = Some("reading".into());
+    send(&d, &client, &next);
     // The agent answered by hand, outside any turn.
-    d.clock.advance(HOUR);
+    d.clock.advance(HOUR - 1_000);
     d.rig
         .host
         .send_proactive("chat", GROUP, "Yes, Thursday is on.", "hand-1")
@@ -951,6 +956,10 @@ fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
     assert!(d.rig.host.wait_idle(T));
     let brief = owed_turns(&seen).remove(0);
     assert!(
+        brief.contains("Which book?") && brief.contains("Are we on for Thursday?"),
+        "{brief}"
+    );
+    assert!(
         brief.contains(
             "Since the oldest of them, you sent this chat (newest first); if that already \
              answered them, reply NO_REPLY:\n- 60 min ago: Yes, Thursday is on."
@@ -960,7 +969,7 @@ fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
     assert!(sent_to(&rec, GROUP).is_empty());
     assert_eq!(
         owed(&d),
-        vec![(GROUP.into(), 1)],
+        vec![(GROUP.into(), 2)],
         "a proactive send alone does not confirm which question was answered"
     );
     stop(d, client);
@@ -1588,6 +1597,11 @@ fn a_refusal_of_a_later_message_leaves_the_owed_one_owed() {
 /// A try answers with `send_message` and then crashes. What it was shown has its answer.
 #[test]
 fn a_message_answered_by_a_try_that_then_crashed_is_not_tried_again() {
+    check_answer_before_crash(None);
+    check_answer_before_crash(Some("books"));
+}
+
+fn check_answer_before_crash(thread: Option<&str>) {
     let (runner, seen) = model(|req| match req.text.contains("[harness: owed]") {
         true => panic!("it crashes"),
         false => stood_still(),
@@ -1595,7 +1609,15 @@ fn a_message_answered_by_a_try_that_then_crashed_is_not_tried_again() {
     let wrote = runner.clone();
     let d = start(None, "v1", runner, T15);
     let (client, _) = connected(&d);
-    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    let mut ask = in_group("e1", "juno-ext", "Thursday?");
+    if let Some(id) = thread {
+        ask.thread_id = Some(id.into());
+        *wrote.wrote_in.lock().unwrap() = Some((
+            format!("chat-dm:{GROUP}#{id}"),
+            format!("chat:{GROUP}#{id}"),
+        ));
+    }
+    send(&d, &client, &ask);
     *wrote.wrote_as.lock().unwrap() = Some("owed:v1:chat:chat-dm:e1".into());
     wrote.wrote.store(true, std::sync::atomic::Ordering::SeqCst);
     over(&d, 5 * HOUR);

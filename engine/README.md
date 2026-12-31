@@ -407,6 +407,8 @@ A task switched off (`enabled: false`) on one copy is off on that copy only. Can
 
 #### Sending through another machine
 
+For `send_message`, copy the session id from the board or `peek_session` into `conversation_id`, including any `#thread`. For example, `a2a:did:key:<id>#default` addresses the peer's `default` thread. The receipt names the actual `session`. If the connected sense doesn't support threads, `thread_fallback` says the message went to the main chat.
+
 `send_message` and the Control API's send work on every copy, wherever the sense is connected. When it isn't connected here, this copy leaves the message for a machine that has it, sealed on the bundle's git remote under `refs/ouro/calls/`, and waits for the receipt, which comes back under `refs/ouro/answers/` with `via` naming that machine. It usually takes 10 to 20 seconds, because each machine looks for messages every 10 seconds. `sense_status` shows where each sense is connected. Files go up first, sealed too, under `refs/ouro/files/`, and may take 3 minutes more. Every ref is removed once the message has its receipt.
 
 The answer says "Nothing was sent" only when that is certain. If the other machine hasn't answered after 3 and a half minutes, the message is taken back and the answer says it may have gone out. The same message from the same session within 20 hours, with the same files if it had any, asks about that one again, and brings its receipt or sends it once; anything else is a new message. A machine refuses a message left more than 3 minutes ago, so one that wakes up hours later sends nothing old. This needs the machines' clocks to agree to within a minute or so.

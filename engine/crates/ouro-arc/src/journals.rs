@@ -1480,6 +1480,19 @@ impl ArcStore {
         approval: Option<(&str, &str)>,
         now_ms: u64,
     ) -> Result<SideEffectWithPayloadOutcome> {
+        self.begin_with_recovery_read(a, payload, approval, now_ms, None)
+    }
+
+    /// Bind the messages shown to an approval recovery to its new outbound attempt.
+    /// Existing attempts retain their own read set, including across a restart.
+    pub fn begin_with_recovery_read(
+        &self,
+        a: &SideEffectAttempt<'_>,
+        payload: &Value,
+        approval: Option<(&str, &str)>,
+        now_ms: u64,
+        read: Option<(&str, &[crate::OwedMessage], u64)>,
+    ) -> Result<SideEffectWithPayloadOutcome> {
         validate_approval_identity(approval)?;
         let mut guard = self
             .receipt_gate
@@ -1489,7 +1502,7 @@ impl ArcStore {
         let outcome = self.transaction(|tx| {
             let existing_payload = load_side_effect_payload_with_approval(tx, a.idempotency_key)?;
             let existing_record = load_side_effect(tx, a.idempotency_key)?;
-            match existing_payload {
+            let outcome = match existing_payload {
                 Some(stored) => {
                     if !payload_kind_matches(&stored.kind, approval) {
                         return Ok(SideEffectWithPayloadOutcome::PayloadConflict {
@@ -1630,7 +1643,13 @@ impl ArcStore {
                         })
                     }
                 },
+            }?;
+            if let Some((turn, owed, shown_ms)) = read
+                && matches!(outcome, SideEffectWithPayloadOutcome::Started { .. })
+            {
+                crate::owed::bind_answer(tx, a.idempotency_key, turn, owed, shown_ms)?;
             }
+            Ok(outcome)
         })?;
         let attempt = match &outcome {
             SideEffectWithPayloadOutcome::Started { attempt, .. } => Some(*attempt),
@@ -2043,6 +2062,7 @@ impl ArcStore {
                 SideEffectStatus::Receipt => Ok(()),
                 SideEffectStatus::Attempted | SideEffectStatus::Unknown => {
                     set_side_effect(tx, key, SideEffectStatus::Receipt, Some(receipt), now_ms)?;
+                    crate::owed::confirm_answer(tx, key, now_ms)?;
                     flight(
                         tx,
                         now_ms,
