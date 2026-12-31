@@ -1162,7 +1162,8 @@ fn a_habit_run_that_fills_the_window_itself_saves_only_what_it_kept() {
         by_hand.trust = Trust::Family;
         openings.push(model.requests(Call::Loop).len());
         let report = d.run_turn(&by_hand, &SyntheticModel).unwrap();
-        assert!(report.text.contains("All of them agree."), "{report:?}");
+        let completed = r#""outcome":"completed""#;
+        assert!(report.text.contains(completed), "{report:?}");
         clock.advance(60_000);
     }
     let requests = model.requests(Call::Loop);
