@@ -14,8 +14,8 @@ use ouro_core::{
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
-    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
-    report_at, turn_of,
+    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health,
+    left_lock, report, report_at, turn_of,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
@@ -596,8 +596,12 @@ mod left_lock {
         a.remind("bins", T0 + 10 * MINUTE);
         w.pass(2 * MINUTE, &[&a, &b]);
         let lock = leave(&w, "mini", Duration::from_secs(60 * 60));
+        // What doctor names until the daemon reads the notes again.
+        let named = "state/copies.git/refs/ouro/copies/mini.lock";
+        assert_eq!(left_lock(&w.root("mini")).as_deref(), Some(named));
         w.pass(9 * MINUTE, &[&a, &b]);
         assert!(!lock.exists());
+        assert_eq!(left_lock(&w.root("mini")), None);
         assert!(a.copies.observing(), "the notes are read again");
         assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 0));
     }
@@ -612,6 +616,7 @@ mod left_lock {
         let lock = leave(&w, "mini", Duration::ZERO);
         w.pass(9 * MINUTE, &[&a, &b]);
         assert!(lock.exists());
+        assert_eq!(left_lock(&w.root("mini")), None);
         assert!(!a.copies.observing(), "every read of the notes fails");
         assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 0));
     }

@@ -2226,6 +2226,20 @@ pub fn end_left_to_another(
         .then_some(peers::HELD)
 }
 
+/// A lock that is in the way of the notes of the agent in `bundle`, as a path there: one on a ref,
+/// old enough that the daemon would remove it.
+pub fn left_lock(bundle: &Path) -> Option<String> {
+    let repo = Place::of(bundle)?.repo();
+    let locks = locks_older_than(&repo, GIT_LIMIT * LEFT_LOCK_AGE).into_iter();
+    let mut in_the_way = locks.filter(|lock| {
+        let name = lock.strip_prefix(&repo).unwrap_or(lock);
+        name.starts_with("refs") || name == Path::new("packed-refs.lock")
+    });
+    let lock = in_the_way.next()?;
+    let lock = lock.strip_prefix(bundle).unwrap_or(&lock);
+    Some(lock.display().to_string().replace('\\', "/"))
+}
+
 /// The machines the agent in `bundle` is known to run on, by id and name, this one first.
 pub fn machines(bundle: &Path) -> Vec<(String, String)> {
     let Some(here) = ouro_core::turn::read_local_machine_id() else {
