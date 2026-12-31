@@ -848,7 +848,7 @@ impl TurnRunner for DaemonTurnRunner {
             severity: "high".into(),
             symptom: note.symptom.clone(),
             fingerprint: Some(note.fingerprint.clone()),
-            evidence: Some(note.evidence.clone()),
+            evidence: Some(self.daemon.redactor().redact(&note.evidence)),
             suggested_fix: None,
             board: None,
         };

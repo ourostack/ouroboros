@@ -2001,6 +2001,20 @@ impl ArcStore {
         })
     }
 
+    /// The same for the attempt `attempt` alone. False if that one is over already: a newer one
+    /// must get its own chance to settle.
+    pub fn clear_attempt(&self, key: &str, attempt: u32, now_ms: u64) -> Result<bool> {
+        self.transaction(|tx| {
+            let rec = require_side_effect(tx, key)?;
+            if rec.attempts != attempt || rec.status != SideEffectStatus::Attempted {
+                return Ok(false);
+            }
+            set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
+            flight(tx, now_ms, "side_effect.cleared", &rec)?;
+            Ok(true)
+        })
+    }
+
     /// Journals the receipt after the write. Idempotent once a receipt exists.
     pub fn record_receipt(&self, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
         self.store_receipt(key, receipt, now_ms, None)

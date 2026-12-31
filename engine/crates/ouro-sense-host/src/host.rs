@@ -2201,17 +2201,21 @@ impl Host {
             let Err(error) = sent else {
                 return true;
             };
-            if matches!(store.get_side_effect(handed.key), Ok(None)) {
+            let nothing_went = match store.get_side_effect(handed.key) {
+                Ok(None) => true,
+                Ok(Some(sent)) => sent.status == SideEffectStatus::Cleared,
+                Err(_) => false,
+            };
+            if nothing_went {
                 // It certainly didn't go out, so it can go later. A pause or a sense that left ends
                 // when it ends, however often the sense comes back meanwhile, so it isn't a try.
                 let held = self.check_unprompted(&job.sense_id).is_err();
-                let _ = if held || !self.is_connected(&job.sense_id) {
-                    store.defer_waiting_turn(&job.key, ctx.attempt)
+                if held || !self.is_connected(&job.sense_id) {
+                    let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
+                    self.book_replay(job, ctx.attempt);
                 } else {
-                    let max = self.inner.config.max_turn_attempts;
-                    store.fail_turn(&job.key, &error, max).map(|_| ())
-                };
-                self.book_replay(job, ctx.attempt);
+                    self.fail_handed(job, ctx.attempt, &error);
+                }
                 return false;
             }
             unsure = true;
@@ -2295,11 +2299,59 @@ impl Host {
         }
     }
 
+    /// Has the handed message `job` tried again later, or puts on record that it was the last try.
+    fn fail_handed(&self, job: &Job, attempt: u32, error: &str) {
+        let (key, max) = (&job.key, self.inner.config.max_turn_attempts);
+        if let Ok(TurnStatus::Abandoned) = self.inner.store.fail_turn(key, error, max) {
+            self.report_given_up(key, error);
+        }
+        self.book_replay(job, attempt);
+    }
+
+    /// Puts on record that nothing sends the handed message journaled as `row` any more, when it is
+    /// one that never arrived: its writer was told it goes out. It never says of one that may have
+    /// arrived that it didn't, or the agent would send it twice.
+    fn report_given_up(&self, row: &str, why: &str) {
+        let Some(params) = self.handed_params(row).ok().flatten() else {
+            return;
+        };
+        let Some(handed) = Handed::of(&params) else {
+            return;
+        };
+        let store = &self.inner.store;
+        let symptom = match store.get_side_effect(handed.key) {
+            Ok(Some(sent)) if sent.receipt.is_some() => return,
+            Ok(None) => "A message that waited for a busy chat was never sent on its own",
+            Ok(Some(sent)) if sent.status == SideEffectStatus::Cleared => {
+                "A message that waited for a busy chat never went out"
+            }
+            _ => "A message that waited for a busy chat may not have arrived",
+        };
+        self.inner.runner.report_friction(&FrictionNote {
+            session_id: handed.from.into(),
+            component: "sense_host".into(),
+            symptom: symptom.into(),
+            fingerprint: format!("handed-given-up-{}", handed.id()),
+            evidence: format!(
+                "For `{}`, from session `{}`: {why}\n\n{}",
+                params.conversation_id, handed.from, handed.text
+            ),
+        });
+    }
+
+    /// What was journaled as `row`, when anything was.
+    fn handed_params(&self, row: &str) -> Result<Option<InboundParams>, String> {
+        let journaled = "SELECT json_extract(payload, '$.params') FROM inbound_journal \
+                         WHERE idempotency_key = ?1";
+        let found = self.inner.store.find_payload(journaled, &[row]);
+        (found.map_err(|e| e.to_string())?)
+            .map(|p| serde_json::from_value(p).map_err(|e| e.to_string()))
+            .transpose()
+    }
+
     fn record_left_out(&self, job: &Job, attempt: u32, told: &Result<(), String>) {
         if let Err(error) = told {
-            let max = self.inner.config.max_turn_attempts;
-            let _ = self.inner.store.fail_turn(&job.key, error, max);
-            self.book_replay(job, attempt);
+            self.fail_handed(job, attempt, error);
         }
         self.emit(
             "relay_left_out",
@@ -6635,6 +6687,21 @@ impl Host {
                         true,
                     );
                 }
+                // A handed one stays free to go, as in [`Self::send_unprompted`]: its hand-off is
+                // still open here, and tries it again.
+                let handed = relay::turn_key(&link.sense_id, &params.transport, key);
+                let turn = self.inner.store.turn_attempt(&handed).ok().flatten();
+                if turn
+                    .is_some_and(|t| matches!(t.status, TurnStatus::Pending | TurnStatus::Running))
+                    && matches!(
+                        self.inner.store.clear_attempt(key, attempt, self.now()),
+                        Ok(true)
+                    )
+                {
+                    let refused = [("key", json!(key)), ("error", json!(error.to_string()))];
+                    self.emit("outbound_refused", Level::Warn, &refused);
+                    return true;
+                }
                 if let Err(error) =
                     self.inner
                         .store
@@ -7401,7 +7468,7 @@ impl Host {
             )
             .map_err(|e| format!("failed to journal outbound side effect: {e}"))?;
         drop(booking);
-        match outcome {
+        let attempt = match outcome {
             SideEffectWithPayloadOutcome::Existing { record, .. } => {
                 if let Some(receipt) = record.receipt {
                     return Ok((receipt_message_id(&receipt, idempotency_key), true));
@@ -7445,8 +7512,8 @@ impl Host {
                     "outbound `{idempotency_key}` conflicts with an existing stored payload; refusing duplicate send"
                 ));
             }
-            SideEffectWithPayloadOutcome::Started { .. } => {}
-        }
+            SideEffectWithPayloadOutcome::Started { attempt, .. } => attempt,
+        };
         self.recheck_unprompted(sense_id, idempotency_key)?;
         self.emit(
             "outbound_attempted",
@@ -7495,6 +7562,24 @@ impl Host {
             Err(e) => {
                 if self.settle_ended_call(link, idempotency_key, None, &e, false) {
                     return Err(format!("sense `{sense_id}` failed to deliver: {e}"));
+                }
+                // One made directly on iMessage is refused for good below, and its caller told. A
+                // handed one stays free to go: the host is still trying it.
+                let handed = relay::turn_key(sense_id, &params.transport, idempotency_key);
+                if matches!(&e, LinkError::Rejected(why) if why.is_nothing_sent())
+                    && (!imessage || matches!(store.turn_attempt(&handed), Ok(Some(_))))
+                    && matches!(
+                        store.clear_attempt(idempotency_key, attempt, self.now()),
+                        Ok(true)
+                    )
+                {
+                    let refused = [
+                        ("sense_id", json!(sense_id)),
+                        ("key", json!(idempotency_key)),
+                        ("error", json!(e.to_string())),
+                    ];
+                    self.emit("outbound_refused", Level::Warn, &refused);
+                    return Err(format!("nothing was sent through sense `{sense_id}`: {e}"));
                 }
                 // The agent hears of the failure and decides what to do next, so recovery must
                 // never send this later on its own. It may have partly gone out: unknown.
@@ -8140,6 +8225,7 @@ impl Host {
         }) {
             for key in turns.abandoned {
                 self.alert("turn_abandoned", &key, "too many failed attempts");
+                self.report_given_up(&key, "too many failed attempts");
             }
             let stale_before = self
                 .now()
@@ -8460,6 +8546,7 @@ impl Host {
             if let Some(booking) = claimed.get(&key) {
                 self.look_for_owed(&booking.sense_id, now);
             }
+            self.report_given_up(&key, "too many failed attempts");
         }
         for t in turns.replay {
             let Some(booking) = claimed.get(&t.inbound_key) else {
