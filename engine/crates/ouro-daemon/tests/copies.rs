@@ -7335,8 +7335,9 @@ mod only_one_has {
         assert!(why.contains("no longer lets this one read"), "{why}");
         assert!(!why.contains("at six"), "{why}");
 
-        // Let in again, it is read afresh.
+        // Let in again, it is read afresh once mini has said that it can.
         mode(0o755);
+        w.pass(MINUTE, &up);
         let said = until_read((&w, &up), &studio, &input, ask()).unwrap();
         assert!(said.as_str().unwrap().ends_with("Lee: at six"), "{said}");
     }
@@ -7368,7 +7369,8 @@ mod only_one_has {
         let up = [&mini, &studio];
         w.pass(MINUTE, &up);
         let read = |input: Value| {
-            let said = until_sent(&w, &up, asks(&studio, "read_chat", input));
+            let asked = asks(&studio, "read_chat", input.clone());
+            let said = until_read((&w, &up), &studio, &input, asked);
             said.map(|said| said.as_str().unwrap().to_string())
         };
 
