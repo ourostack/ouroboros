@@ -1610,7 +1610,7 @@ impl ToolExecutor for ScheduleTools {
         vec![
             ToolDescriptor::new(
                 "schedule_task",
-                "Wake with a model turn later, on repeat or on an event. Use when every wake needs judgement; to check, filter or route, run a `shell` wake_on: line script, which costs a turn only when it prints. Needs title, prompt and one of run_at, in_minutes, every_minutes, cron (UTC unless time_zone says) or on_event. Needs Friend, Own or Family trust; on_event needs Own or Family trust. An on_event watch hears only events sent to you; read its `warning` or `note`. target_sense and target_conversation_id say where to report. Runs day or night. Hold a message only when asked: a one-shot at the time given.",
+                "Wake with a model turn later, on repeat or on an event. Use when every wake needs judgement; to check, filter or route, run a `shell` wake_on: line script (a flight: `ouro-v2 flight XY123 2027-03-04`), which costs a turn only when it prints. Needs title, prompt and one of run_at, in_minutes, every_minutes, cron (UTC unless time_zone says) or on_event. Needs Friend, Own or Family trust; on_event needs Own or Family trust. An on_event watch hears only events sent to you; read its `warning` or `note`. Runs day or night. Hold a message only when asked: a one-shot at the time given.",
                 json!({
                     "type": "object",
                     "required": ["title", "prompt"],
@@ -1635,20 +1635,20 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "hand_off",
-                "Move a job out of this chat so you can keep answering here. It runs on its own with your tools and this turn's trust, and survives a restart. You are woken once each when it ends, asks something or goes quiet, with the person's words and where to answer, so never wait for it. For a part you need before you reply, use a sub-agent instead if you have one. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on; `ask` is for inside a job that can't go on without an answer. `cancel_scheduled_task` stops one.",
+                "Move a job of more than a few minutes out of this chat, tell them you're on it and keep answering here. It has your tools and this turn's trust. You are woken when it ends, asks something or goes quiet, so never wait for it; for a part you need before you reply, use a sub-agent. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on; `cancel_scheduled_task` stops one.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat: what to do, and the files, links and facts it needs. Write a limit as what mustn't happen, such as new spending, or a step the person kept for themselves. Don't tell it to stop and ask them just because a site may want a code or a sign-in: it tries the ways it's allowed first, and asks only for what's really missing."},
-                        "done_when": {"type": "string", "description": "With job: what is true when it is done, so the result can be checked."},
-                        "words": {"type": "string", "description": "With job: what the person wrote, copied letter for letter. Needed with answer_to."},
-                        "part_of": {"type": "string", "description": "With job: the plan this belongs to, so it's done as part of that and not beside it. Always give it. Look before you hand off: an open card, or a bigger ask of theirs, that this helps finish or would change. Give its `track/slug` and which part, once you've opened it. If nothing covers it, say where you looked."},
-                        "answer_to": {"type": "object", "description": "With job: your turn context's `reply_to`, copied as it is, so the answer reaches the chat and thread they asked in. Leave it out only when there is none.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
-                        "by": {"type": "string", "description": "With job: when they want it, if they said."},
-                        "tries": {"type": "integer", "minimum": 1, "description": "With job: how many copies do the same job side by side, each its own way. You are woken once, with all the results together. Default 1."},
-                        "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on, and `wrote` is what you were shown of its words with a link's key hidden, whole."},
-                        "say": {"type": "string", "description": "With id: what to tell the job. Pass on a person's answer in their words."},
-                        "ask": {"type": "string", "description": "From inside a job: the one question it needs answered, with the choices if there are any. End your turn after it."}
+                        "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat, with the files, links and facts it needs. Write a limit as what mustn't happen, such as new spending, never as a stop to ask because a site may want a sign-in."},
+                        "done_when": {"type": "string", "description": "What is true when it is done."},
+                        "words": {"type": "string", "description": "What the person wrote, letter for letter."},
+                        "part_of": {"type": "string", "description": "Always give it with job: the open card or bigger ask of theirs this helps finish, as `track/slug` and which part, or else where you looked."},
+                        "answer_to": {"type": "object", "description": "Your turn context's `reply_to` as it is, if it has one.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
+                        "by": {"type": "string", "description": "When they want it, if they said."},
+                        "tries": {"type": "integer", "minimum": 1, "description": "Copies doing the same job side by side, each its own way."},
+                        "id": {"type": "string", "description": "The job. `list_scheduled_tasks` shows what it asks."},
+                        "say": {"type": "string", "description": "Pass on a person's answer in their words."},
+                        "ask": {"type": "string", "description": "Inside a job: the one question it can't go on without. End your turn after it."}
                     }
                 }),
             )

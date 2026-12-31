@@ -116,7 +116,7 @@ fn the_list_groups_names_by_server_and_each_one_is_found() {
     let list = &tools.last().unwrap().description;
     assert!(
         list.ends_with(
-            "\ndesk, desk-work: task_focus, task_update\neast, west: reserve\nother: task_update"
+            "\ndesk, desk-work: task_focus task_update\neast, west: reserve\nother: task_update"
         ),
         "{list}"
     );

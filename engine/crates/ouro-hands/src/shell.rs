@@ -448,14 +448,12 @@ impl ToolExecutor for ShellTools {
             " in sh"
         };
         let confinement = if cfg!(windows) {
-            "otherwise run foreground commands at the bundle root without bundle files or network. Use file tools for permitted files. background and wake_on require Family trust on Windows."
+            "it runs at the bundle root, in the foreground only, with no bundle files (use the file tools) and no network."
         } else {
-            "else a sandbox keeps it to the workspace (read-only in editor sessions) and $TMPDIR, with no network. For guests it reads only `skills`, open folders and their chat's files and, on a Mac, only everyday commands (no Python or Git)."
+            "it reaches only the workspace (read-only in editor sessions) and $TMPDIR, with no network. For guests it reads only `skills`, open folders and their chat's files and, on a Mac, only everyday commands (no Python or Git)."
         };
-        let shell_description = format!(
-            "Run a shell command{in_shell}. Unsandboxed in a Family turn (owner and family); {confinement} `sandbox` in the result says which. Output past {} per stream is in `full_output`'s file, except for guests. background true returns a job_id valid after a daemon restart. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
-            size(self.spec.limits.max_capture_bytes)
-        );
+        let shell_description =
+            format!("Run a shell command{in_shell}. Below Family trust {confinement}");
         vec![
             ToolDescriptor::new(
                 "shell",
@@ -464,20 +462,20 @@ impl ToolExecutor for ShellTools {
                     "type": "object",
                     "required": ["command"],
                     "properties": {
-                        "command": {"type": "string", "description": "Shell command line to run. Before a change that could cut you off (a setting, a restart, the network), `ouro-v2 undo-later \"<command that puts it back>\" --what \"<the change>\"` has it undone in 5 minutes unless you confirm it with the `keep` command it prints."},
-                        "cwd": {"type": "string", "description": "Optional working directory: workspace-relative, `~/...` or absolute. The workspace when left out."},
-                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_SHELL_TIMEOUT_MS, "description": "Optional execution timeout in milliseconds (clamped up to 600000)."},
-                        "background": {"type": "boolean", "description": "Set true to launch a persistent background job tracked by `ouro-arc` (default false)."},
-                        "repeatable": {"type": "boolean", "description": "Set true when running it twice does no harm: it only reads, or a key or name makes a repeat a no-op. If a message arrives before it starts, it still runs and you read the message after. Leave it out for anything a \"wait, don't\" should stop."},
-                        "wake_on": {"type": "string", "enum": ["exit", "line"], "description": "Run it in the background and wake you when it exits (`exit`) or a line of its output matches `match` (`line`): inside this turn if it is still running, otherwise (or for a target chat) with a new turn. Waiting costs no turn. To wait for one thing, block until it happens: `until ping -c1 -t2 host; do sleep 60; done`, `gh run watch 123 --interval 120`, `tail -f app.log | grep --line-buffered ERROR`. To keep watch, run a script that does the mechanical work itself, remembers in a file what it last saw, and prints a line only when something changed and needs your decision; one that prints its status on every pass costs a turn every pass. The command can be started again from the top: when its process is lost, as in a reboot, or when you restart the watch or pause and resume it. So keep what it last saw in a file, never only in a shell variable, and make it safe to run twice. Lines it prints again wake you again, marked as maybe old news. To follow a flight, run `ouro-v2 flight XY123 2027-03-04`: it gives the call that watches it. It stops the job after the first wake unless `max_wakes` says more, and wakes you once more if the job expires, crashes or, with `line`, exits without a match, even with code 0."},
+                        "command": {"type": "string", "description": "Before a change that could cut you off (a restart, the network), `ouro-v2 undo-later \"<command that undoes it>\" --what \"<the change>\"` runs that in 5 minutes unless you run the `keep` it prints."},
+                        "cwd": {"type": "string"},
+                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_SHELL_TIMEOUT_MS},
+                        "background": {"type": "boolean", "description": "Returns a job_id at once; outlives a daemon restart."},
+                        "repeatable": {"type": "boolean", "description": "Running it twice does no harm, so a new message won't stop it. Not for what a \"wait, don't\" should stop."},
+                        "wake_on": {"type": "string", "enum": ["exit", "line"], "description": "Run it in the background and wake you when it exits (`exit`) or prints a line matching `match` (`line`), expires or crashes. Waiting costs no turn: block until one thing happens (`until ping -c1 host; do sleep 60; done`), or watch with a script that prints only what needs your decision and keeps what it last saw in a file, since a reboot starts it again from the top."},
                         "portable": {"type": "boolean", "description": "With wake_on, set true only if the command only reads a durable condition or history, can find changes since this watch was set when restarted from the top, and needs no files, directory or sign-in belonging to this machine. Give each event a stable, distinct matching line so replayed history is not new news. Another answer-capable, unpaused copy can then restart it after this copy has been silent for three minutes. Otherwise no command runs elsewhere: you wake once to decide. repeatable alone does not make a watch portable."},
-                        "match": {"type": "string", "description": "With `wake_on: line`, the regex a line of output must match."},
-                        "prompt": {"type": "string", "description": "What to do when it wakes you, including when a `line` job ends without a match. The wake also carries the exit code, the matched lines and the end of the output. This text stays as you write it now, so name a card (`track/slug`) instead of copying its state or asks."},
-                        "max_wakes": {"type": "integer", "minimum": 1, "description": "How many times it may wake you (default 1), not counting a wake that has nothing but maybe old news. After the last wake the job is stopped."},
-                        "debounce_seconds": {"type": "integer", "minimum": 0, "description": "With `line`: wait this long after a match to gather the burst into one wake (default 0)."},
-                        "expires_in_minutes": {"type": "integer", "minimum": 1, "description": "Stop the job and tell you it expired after this long (default 1440, one day)."},
-                        "target_sense": {"type": "string", "description": "Optional sense to report the wake in, paired with `target_conversation_id`."},
-                        "target_conversation_id": {"type": "string", "description": "Optional conversation to report the wake in, paired with `target_sense`."}
+                        "match": {"type": "string", "description": "The regex, for `line`."},
+                        "prompt": {"type": "string", "description": "What to do when woken. Name a card (`track/slug`) instead of copying its state, which goes stale."},
+                        "max_wakes": {"type": "integer", "minimum": 1, "description": "Default 1; then the job is stopped."},
+                        "debounce_seconds": {"type": "integer", "minimum": 0, "description": "Gather a burst into one wake."},
+                        "expires_in_minutes": {"type": "integer", "minimum": 1, "description": "Default 1440."},
+                        "target_sense": {"type": "string", "description": "Wake another chat."},
+                        "target_conversation_id": {"type": "string"}
                     }
                 }),
             )

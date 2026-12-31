@@ -5913,6 +5913,61 @@ impl Daemon {
         }
     }
 
+    /// Keeps what `cfg`'s turn carried before the person's message, for doctor. `context` is the
+    /// now board's bytes and the rest of the turn's own.
+    fn save_opening(
+        &self,
+        cfg: &TurnConfig,
+        tools: &[ouro_core::ToolDescriptor],
+        context: (usize, usize),
+        measure: Measure,
+    ) {
+        use nerves::opening::{Kind, Opening, prose_tokens, tool_tokens};
+        let mut engine = 0;
+        let mut parts = Vec::new();
+        for (name, bytes) in self.prompt_sections(cfg.trust) {
+            match name.as_str() {
+                "instructions" | "turn-context" => engine += bytes,
+                "skills" => parts.push((Kind::Skills, name, prose_tokens(bytes))),
+                _ => parts.push((Kind::Own, name, prose_tokens(bytes))),
+            }
+        }
+        parts.push((Kind::Engine, "engine text".into(), prose_tokens(engine)));
+        parts.push((Kind::Board, "now board".into(), prose_tokens(context.0)));
+        parts.push((Kind::Turn, "turn context".into(), prose_tokens(context.1)));
+        let loaded: Vec<_> = tools.iter().filter(|t| !t.defer_loading).collect();
+        let sent: f64 = loaded.iter().map(|t| tool_tokens(t)).sum();
+        parts.extend(
+            loaded
+                .iter()
+                .map(|t| (Kind::Tools, t.name.clone(), tool_tokens(t))),
+        );
+        let tools_bytes = serde_json::to_string(&loaded).map_or(0, |s| s.len());
+        let text = (measure.estimated_tokens * 4).saturating_sub(tools_bytes);
+        let own: f64 = parts.iter().map(|p| p.2).sum();
+        let opening = Opening::new(
+            self.clock.now_ms(),
+            &cfg.model,
+            self.bundle().agent.front_tools.is_some(),
+            parts,
+            measure.prompt_tokens,
+            (sent + prose_tokens(text) - own).max(0.0),
+            Opening::read(self.bundle().root()),
+        );
+        if let Err(e) = opening.save(self.bundle().root()) {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "opening_unsaved",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", cfg.session_id.as_str())
+                .attr("error", e),
+            );
+        }
+    }
+
     fn load_history_with_generation(&self, session: &str) -> Result<LoadedHistory> {
         let path = self.history_path(session);
         if self.state.get().is_some() || ouro_arc::bundle_db_path(self.bundle().root()).exists() {
@@ -7766,10 +7821,13 @@ impl Daemon {
         let (cancel, mut listing) = self.open_mailbox(req, Some(key), &req.message, mailbox);
         let inner_model =
             (!private_notice && req.inner_habit() && !req.trust.is_guest()).then_some(model);
+        let mut board_bytes = 0;
         if !private_notice && inner_model.is_none() {
             let board = view.board(now_ms, desk.as_ref());
             if let Some(text) = board.render() {
-                push_line(&mut evidence, &self.redactor.redact_elsewhere(&text));
+                let text = self.redactor.redact_elsewhere(&text);
+                board_bytes = text.len();
+                push_line(&mut evidence, &text);
             }
         }
         cancel.beat();
@@ -8232,6 +8290,16 @@ impl Daemon {
         if !req.clean_context {
             // A clean turn's prompt left the stored history out, so it measures none of it.
             self.save_measure(&req.session, looped.measure());
+            let chat = req.reply_to.is_some() || turn_sense(req) == "cli";
+            if let Some(measure) = looped.measure()
+                && chat
+                && !private_notice
+                && inner_model.is_none()
+                && req.trust == Trust::Family
+            {
+                let context = (board_bytes, base_evidence.len().saturating_sub(board_bytes));
+                self.save_opening(&cfg, &offered, context, measure);
+            }
         }
         self.drain_outbound_records(&req.session);
         // The loop's own history keeps every message of the turn, trimmed or not.

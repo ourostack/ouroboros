@@ -288,6 +288,14 @@ pub(super) fn report_with(
         }
         data["sync"] = sync;
     }
+    if let Some(opening) =
+        crate::doctor_opening::report(daemon.bundle().root(), daemon.clock().now_ms())
+    {
+        if crate::doctor_opening::line(&opening).is_some_and(|line| !line.ok) {
+            data["ok"] = json!(false);
+        }
+        data["opening"] = opening;
+    }
     if let Some(memory) = crate::memory::read() {
         note_memory(&mut data, &memory);
         data["memory"] = memory;
@@ -3028,6 +3036,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     if data["sync"].is_object() {
         out.push(sync_line(&data["sync"]));
     }
+    out.extend(crate::doctor_opening::line(&data["opening"]));
     let detached = data["detached_turns"].as_array().unwrap_or(&empty);
     out.extend(detached.iter().map(detached_line));
     let waits = data["credential_waits"].as_array().unwrap_or(&empty);

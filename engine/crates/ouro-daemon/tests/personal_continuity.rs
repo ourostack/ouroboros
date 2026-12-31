@@ -1919,6 +1919,13 @@ fn a_model_that_says_none_matters_is_quoted_with_the_order_it_leaves() {
     assert_eq!(found["hits"][1]["found_as"], "warning", "{found}");
     assert_eq!(found["hits"][2]["found_as"], "warning", "{found}");
     assert_eq!(found["hits"][3]["found_as"], "close", "{found}");
+    let marks = &found["marks"];
+    let warning = marks["warning"].as_str().unwrap();
+    assert!(warning.contains("read it whatever"), "{found}");
+    assert!(marks["close"].is_string(), "{found}");
+    let every_word = h.ok("look_up", json!({"query": "allergic latex"}));
+    assert!(every_word["marks"]["warning"].is_string(), "{every_word}");
+    assert_eq!(every_word["marks"]["close"], Value::Null, "{every_word}");
 }
 
 #[test]
