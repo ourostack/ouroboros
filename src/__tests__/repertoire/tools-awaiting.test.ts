@@ -878,6 +878,27 @@ describe("tools-awaiting", () => {
       expect(mockDeliverAwaitAlert).not.toHaveBeenCalled()
     })
 
+    it("serializes a plain peer's final archive with competing cancellation and refiling", async () => {
+      await fileAwaitDef.handler({ name, condition: "ready", cadence: "5m" }, chat())
+      const write = fs.writeFileSync
+      let canceling: string | Promise<string> | undefined
+      const duringArchive = vi.spyOn(fs, "writeFileSync").mockImplementation((target, data, options) => {
+        write(target, data, options)
+        if (target === path.join(agentRoot, "awaiting", ".done", `${name}.md`) && String(data).includes("status: resolved")) {
+          canceling = cancelAwaitDef.handler({ name }, chat())
+        }
+      })
+      try {
+        expect((await correct(chat(), { ...correction, verdict: "yes" })).verdict).toBe("yes")
+        expect(parse(await canceling as string).code).toBe("await-not-found")
+        await file("another")
+        expect(readAwaitDefinition(agentRoot, name)?.filed_for_friend_id).toBe("another")
+        expect(awaitFiles.readAwaitDoneDefinition(agentRoot, name)?.status).toBe("resolved")
+      } finally {
+        duringArchive.mockRestore()
+      }
+    })
+
     it("checks for a correction while preparing an owner question, then lets a fresh decision go through", async () => {
       await file("self")
       const notices: string[] = []
