@@ -6551,6 +6551,49 @@ impl Daemon {
         .for_trust(cfg.trust)
     }
 
+    /// The saved steps of the work turn `key` goes on with: every attempt of it, and of each turn
+    /// that asked for an approval it answers or that answered one of theirs. When the call `key`
+    /// answers was asked from the opening at `asked_at`, and that is another turn's that came in
+    /// between, the steps from there on count too, since only they hold what the work did next.
+    fn earlier_steps<'a>(
+        &self,
+        history: &'a [Message],
+        key: &str,
+        asked_at: Option<usize>,
+    ) -> Vec<&'a [Message]> {
+        let host = self.sense_host();
+        let answered = |key: &str| host.as_ref().and_then(|host| host.answered_for(key));
+        let mut keys = vec![key.to_string()];
+        while let Some(asked) = keys.last().and_then(|key| answered(key))
+            && !keys.contains(&asked)
+        {
+            keys.push(asked);
+        }
+        for turn in history.iter().filter_map(resume::turn_key) {
+            if !keys.iter().any(|key| key == turn)
+                && answered(turn).is_some_and(|asked| keys.contains(&asked))
+            {
+                keys.push(turn.into());
+            }
+        }
+        let mut steps: Vec<_> = (keys.iter())
+            .flat_map(|key| resume::steps_of(history, key))
+            .collect();
+        if let Some(asked_at) = asked_at {
+            let asked = history.get(asked_at).and_then(resume::turn_key);
+            if !asked.is_some_and(|asked| keys.iter().any(|key| key == asked)) {
+                steps.extend(
+                    asked
+                        .map(|asked| resume::steps_of(history, asked))
+                        .into_iter()
+                        .flatten(),
+                );
+                steps.push(&history[asked_at..]);
+            }
+        }
+        steps
+    }
+
     /// The work a turn goes on with when it answers an approval: the turn that `asked`, or else the
     /// one `key` answers for, with every other turn that answered for it.
     fn goes_on(
@@ -7426,7 +7469,7 @@ impl Daemon {
         };
         if cut_off.is_some() {
             resume::restore_imessage_calls(&history, key, &cfg);
-            wrote_already(&mut cfg, &resume::steps_of(&history, key));
+            wrote_already(&mut cfg, &self.earlier_steps(&history, key, None));
             if let (Some(w), Some(wait)) = (&mut cfg.waiting, resume::waited(&history, key)) {
                 w.wait = wait;
             }
@@ -8211,7 +8254,6 @@ impl Daemon {
         if let Some(w) = &mut cfg.waiting {
             w.thread = None;
         }
-        wrote_already(&mut cfg, &[&history[opened..]]);
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
             model,
@@ -8380,6 +8422,12 @@ impl Daemon {
         let answering = self
             .sense_host()
             .and_then(|host| host.mailbox_turn(&cancel).map(|key| (host, key)));
+        let by = answering.as_ref().map(|(_, key)| key.as_str());
+        let earlier = match by.or(original_key.as_deref()) {
+            Some(key) => self.earlier_steps(&history, key, Some(opened)),
+            None => vec![&history[opened..]],
+        };
+        wrote_already(&mut cfg, &earlier);
         let wrote = Cell::new(0);
         if let Some((_, key)) = &answering {
             let steps = match &checkpoint {

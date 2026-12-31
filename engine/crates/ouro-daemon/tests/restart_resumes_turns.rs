@@ -2980,16 +2980,31 @@ enum Act {
 }
 
 /// Answers its requests in turn, and any more with the last.
-struct Scene(Vec<Act>, Mutex<Vec<String>>, Mutex<Vec<Option<Effort>>>);
+struct Scene(
+    Vec<Act>,
+    Mutex<Vec<String>>,
+    Mutex<Vec<Option<Effort>>>,
+    Mutex<Vec<String>>,
+);
 
 impl Scene {
     fn new(acts: Vec<Act>) -> Arc<Self> {
-        Arc::new(Self(acts, Mutex::default(), Mutex::default()))
+        Arc::new(Self(
+            acts,
+            Mutex::default(),
+            Mutex::default(),
+            Mutex::default(),
+        ))
     }
 
     /// How hard each request asked to think.
     fn efforts(&self) -> Vec<Option<Effort>> {
         self.2.lock().unwrap().clone()
+    }
+
+    /// What the tool for ending without a reply said in each request.
+    fn quiet_doors(&self) -> Vec<String> {
+        self.3.lock().unwrap().clone()
     }
 
     fn asked(&self) -> Vec<String> {
@@ -3003,6 +3018,9 @@ impl ModelExecutor for Scene {
             let mut asked = self.1.lock().unwrap();
             asked.push(serde_json::to_string(&req.messages).unwrap());
             self.2.lock().unwrap().push(req.effort);
+            let quiet = (req.tools.iter()).find(|t| t.name == ouro_core::turn::QUIET_MODEL_TOOL);
+            let says = quiet.map(|t| t.description.clone()).unwrap_or_default();
+            self.3.lock().unwrap().push(says);
             asked.len() - 1
         };
         let act = self.0.get(nth).or(self.0.last()).unwrap().clone();
@@ -3265,6 +3283,53 @@ fn a_turn_that_dies_after_an_approval_goes_on_without_asking_again() {
     );
     sense.shutdown();
     host.shutdown();
+}
+
+/// An answer sent before a restart may have arrived, so nothing asks for it again as final text
+/// after the restart, after an approval that follows it, or after a restart that follows that.
+#[test]
+fn restarts_and_approvals_keep_what_a_turn_sent_before_them() {
+    let send = |text: &str| {
+        let input = json!({"sense": "imessage", "conversation_id": "sam", "text": text});
+        Act::Call("send_message", input)
+    };
+    let (none, sent) = (
+        "No send_message has reported success",
+        "send_message reported success for this chat",
+    );
+    for (first, says, offers) in [
+        (send(LOST), none, false),
+        (send("At six."), sent, false),
+        (Act::Call("note", json!({})), none, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = chat_bundle(dir.path());
+        let model = Scene::new(vec![
+            first,
+            Act::Halfway("It is"),
+            Act::Call("sign", json!({})),
+            Act::Halfway("It is"),
+            Act::Say(REPLY),
+        ]);
+        let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+        let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let (_daemon, host, sense, _outbox, _) =
+            connected_with(&root, hands, brain, NOON, Some(STALL));
+        say(&sense, "m1", "When is dinner?", NOON);
+        until("the call to sign", &root, || model.asked().len() == 3);
+        assert!(host.wait_idle(PATIENCE));
+        say(&sense, "m2", "approve", NOON);
+        until("the last request", &root, || model.asked().len() >= 5);
+        assert!(host.wait_idle(PATIENCE));
+        let doors = model.quiet_doors();
+        for (nth, door) in doors.iter().enumerate().skip(1) {
+            assert!(door.starts_with(says), "request {nth}: {door}");
+            let offered = door.contains("write the answer as your final text");
+            assert_eq!(offered, offers, "request {nth}: {door}");
+        }
+        sense.shutdown();
+        host.shutdown();
+    }
 }
 
 /// The step it thinks harder for is still to do when the turn is picked up.
