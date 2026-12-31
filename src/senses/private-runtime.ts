@@ -1,6 +1,7 @@
 import type OpenAI from "openai"
 import * as fs from "fs"
 import * as path from "path"
+import { isDeepStrictEqual } from "node:util"
 import { sessionPath } from "../heart/config"
 import { runAgent, type ChannelCallbacks, type CompletionMetadata, type RunAgentOutcome } from "../heart/core"
 import { getAgentName, getAgentRoot, type AgentProvider } from "../heart/identity"
@@ -1353,8 +1354,9 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
       let awaitFound = false
       try {
         const awaitContent = fs.readFileSync(awaitFilePath, "utf-8")
-        const parsed = applyAwaitRuntimeState(agentRoot, parseAwaitFile(awaitContent, awaitFilePath)) as ReturnType<typeof parseAwaitFile> & Partial<AwaitRuntimeState>
-        parsedAwait = parsed
+        const definition = parseAwaitFile(awaitContent, awaitFilePath)
+        const parsed = applyAwaitRuntimeState(agentRoot, definition) as AwaitFile & Partial<AwaitRuntimeState>
+        parsedAwait = definition
         awaitFound = true
         awaitBody = parsed.body || undefined
         condition = parsed.condition
@@ -1417,6 +1419,11 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
   const relationshipAwait = relationshipAwaitCoordinatesValue
       ? await (async () => {
         const agentRoot = getAgentRoot(agentName)
+        const assertSameWatch = () => {
+          if (!isDeepStrictEqual(parsedAwait, readAwaitDefinition(agentRoot, parsedAwait!.name))) {
+            throw new Error("Relationship await authority binding is missing, stale, or ambiguous: the watch changed during this check")
+          }
+        }
         const assertLiveBinding = () => {
           const binding = relationshipAwaitCoordinatesValue.channel === "external-event"
             ? parsedAwait!.wake_at && hasActiveExternalEventAwait(agentName, { recordPath: relationshipAwaitCoordinatesValue.key, awaitName: parsedAwait!.name, wakeAt: parsedAwait!.wake_at })
@@ -1433,6 +1440,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
               now: now().getTime(),
             })
           if (!binding.active) {
+            assertSameWatch()
             if (isBrokenBindingReason(binding.reason)) failBrokenAwait(agentRoot, agentName, parsedAwait!.name, binding.reason)
             else cancelStaleAwait(agentRoot, agentName, parsedAwait!.name, binding.reason)
             throw new Error(`Relationship await authority binding is missing, stale, or ambiguous: ${binding.reason}`)
@@ -1456,7 +1464,10 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
           try {
             return await resolve()
           } catch (error) {
-            if (error instanceof StaleRelationshipAwaitError) failBrokenAwait(agentRoot, agentName, parsedAwait!.name, error.reason)
+            if (error instanceof StaleRelationshipAwaitError) {
+              assertSameWatch()
+              failBrokenAwait(agentRoot, agentName, parsedAwait!.name, error.reason)
+            }
             throw error
           }
         }
@@ -1481,6 +1492,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
             authorizeTool: async (name: string, args: Record<string, string>) => {
               assertLiveBinding()
               const decision = (await resolveOrCancel()).authorization.authorizeTool(name, args)
+              assertSameWatch()
               return relationshipAwaitCoordinatesValue.channel !== "external-event" || name === "resolve_await"
                 ? decision
                 : { ...decision, allowed: false as const, reason: "external event await wake is resolve-only" }
