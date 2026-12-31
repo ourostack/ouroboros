@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""What a release Mac takes, against a real git history and a made-up GitHub."""
+
+import os
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+import release_mac as r
+
+HERE, OTHER = 900, 901
+
+
+def job(name, status="completed", conclusion="success"):
+    return {"name": name, "status": status, "conclusion": conclusion if status == "completed" else None}
+
+
+PASSED = [job("resolve release version"), job("build (x86_64-unknown-linux-gnu)"), job("container (amd64)")]
+
+
+class Take(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        origin, clone = os.path.join(self.dir.name, "origin"), os.path.join(self.dir.name, "clone")
+        self.git = lambda *a: subprocess.run(["git", "-C", origin, "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "init", "-q", "-b", "main", origin], check=True)
+        self.commits = [self.commit() for _ in range(4)]
+        self.git("tag", r.COUNTS_FROM, self.commits[0])
+        subprocess.run(["git", "clone", "-q", origin, clone], check=True, capture_output=True)
+        before = os.getcwd()
+        self.addCleanup(os.chdir, before)
+        os.chdir(clone)
+        sha = mock.patch.dict(os.environ, GITHUB_SHA=self.commits[1])
+        sha.start()
+        self.addCleanup(sha.stop)
+        self.jobs = {}  # run: its jobs
+        self.takes = {}  # commit: the runs whose Mac took it
+
+    def commit(self):
+        self.git("commit", "-q", "--allow-empty", "-m", "a change")
+        return self.git("rev-parse", "HEAD")
+
+    def take(self, pushes=None):
+        """pushes: commits by index, oldest first. Each push's run is its place."""
+        runs = [{"id": i, "head_sha": self.commits[i], "created_at": f"2026-12-30T10:0{i}:00Z"} for i in pushes or range(1, len(self.commits))]
+
+        def api(path):
+            if path.startswith("actions/workflows/"):
+                return {"workflow_runs": runs}
+            if path.startswith("actions/artifacts"):
+                commit = path.split("mac-takes-")[1].split("&")[0]
+                return {"artifacts": [{"workflow_run": {"id": i}} for i in self.takes.get(commit, [])]}
+            return {"jobs": self.jobs.get(int(path.split("/")[2]), PASSED)}
+        with mock.patch.object(r, "api", api):
+            found = r.take(HERE)
+        return found and self.commits.index(found[0])
+
+    def test_the_newest_push_goes_whichever_push_asked(self):
+        self.assertEqual(self.take(), 3)
+
+    def test_nothing_is_built_once_the_newest_is_out(self):
+        self.git("tag", "v2-2.0.69", self.commits[3])
+        self.assertIsNone(self.take())
+
+    def test_a_release_of_an_older_one_leaves_the_newer(self):
+        self.git("tag", "v2-2.0.68", self.commits[2])
+        self.assertEqual(self.take(), 3)
+
+    def test_one_that_landed_after_this_job_was_checked_out_is_known(self):
+        self.commits.append(self.commit())
+        self.assertEqual(self.take(), 4)
+
+    def test_what_another_mac_has_is_left_to_it(self):
+        self.takes[self.commits[3]] = [OTHER]
+        for mac in job(r.MAC, "in_progress"), job(r.MAC):
+            with self.subTest(mac["status"]):
+                self.jobs[OTHER] = [mac]
+                self.assertIsNone(self.take())  # and nothing older, which would come out after it
+
+    def test_a_mac_that_stopped_halfway_leaves_it_free(self):
+        self.takes[self.commits[3]] = [OTHER]
+        self.jobs[OTHER] = [job(r.MAC, conclusion="cancelled")]
+        self.assertEqual(self.take(), 3)
+
+    def test_one_whose_publishing_failed_is_free_again(self):
+        self.takes[self.commits[3]] = [OTHER]
+        self.jobs[OTHER] = [job(r.MAC), job(r.RELEASE, "in_progress")]
+        self.assertIsNone(self.take())
+        self.jobs[OTHER] = [job(r.MAC), job(r.RELEASE, conclusion="failure")]
+        self.assertEqual(self.take(), 3)
+
+    def test_one_that_changes_how_releases_are_made_waits_for_its_own_mac(self):
+        os.makedirs(os.path.join(self.dir.name, "origin/.github/workflows"))
+        with open(os.path.join(self.dir.name, "origin/.github/workflows", r.WORKFLOW), "w") as f:
+            f.write("a new gate")
+        self.git("add", "-A")
+        self.commits.append(self.commit())
+        self.assertEqual(self.take(), 3)
+        with mock.patch.dict(os.environ, GITHUB_SHA=self.commits[4]):
+            self.assertEqual(self.take(), 4)
+
+    def test_this_runs_own_earlier_try_doesnt_count(self):
+        self.takes[self.commits[3]] = [HERE]
+        self.jobs[HERE] = [job(r.MAC, conclusion="failure")]
+        self.assertEqual(self.take(), 3)
+
+    def test_one_that_fails_lets_the_one_before_it_out(self):
+        self.takes[self.commits[3]] = [OTHER]
+        self.jobs[OTHER] = [job(r.MAC, conclusion="failure")]
+        self.assertEqual(self.take(), 2)
+        self.takes = {}
+        for end in "failure", "cancelled", "skipped":
+            with self.subTest(end):
+                self.jobs = {3: [job("build (x86_64-unknown-linux-gnu)", conclusion=end)]}
+                self.assertEqual(self.take(), 2)
+
+    def test_one_whose_other_builds_are_still_going_can_be_taken(self):
+        self.jobs[3] = [job("build (x86_64-unknown-linux-gnu)", "queued"), job(r.MAC, "in_progress")]
+        self.assertEqual(self.take(), 3)
+
+    def test_versions_only_go_up_and_dont_depend_on_what_came_out_meanwhile(self):
+        first = [r.version(c) for c in self.commits[1:]]
+        self.assertEqual(first, ["v2-2.0.67", "v2-2.0.68", "v2-2.0.69"])
+        self.git("tag", "v2-2.0.68", self.commits[2])
+        r.run("git", "fetch", "-q", "--tags")
+        self.assertEqual([r.version(c) for c in self.commits[1:]], first)
+
+    def test_the_release_waits_for_the_other_systems_and_stops_when_one_fails(self):
+        going = [job("build (x86_64-unknown-linux-gnu)", "in_progress")]
+        failed = [job("container (arm64)", conclusion="failure"), *going]
+        with mock.patch.object(r, "jobs", side_effect=[[], going, [*PASSED, job(r.MAC, "in_progress")]]) as asked, mock.patch.object(r.time, "sleep"):
+            r.wait(3, 45)
+        self.assertEqual(asked.call_count, 3)
+        with mock.patch.object(r, "jobs", return_value=failed), self.assertRaisesRegex(SystemExit, "arm64"):
+            r.wait(3, 45)
+        with mock.patch.object(r, "jobs", return_value=going), mock.patch.object(r.time, "sleep"), self.assertRaisesRegex(SystemExit, "Still waiting"):
+            r.wait(3, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
