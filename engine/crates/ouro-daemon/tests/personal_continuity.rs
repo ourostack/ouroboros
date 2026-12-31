@@ -146,6 +146,63 @@ impl Harness {
     }
 }
 
+#[test]
+fn a_note_made_in_a_chat_belongs_to_that_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let tools =
+        ouro_daemon::DaemonTools::new(h.root.clone(), h.clock.clone()).with_store(h.store.clone());
+    h.store.set_machine("mini").unwrap();
+    let write = |tool: &str, text: &str, session: &str, subagent_depth: u32| {
+        let result = tools.execute(
+            &ToolCall {
+                id: "write".into(),
+                name: tool.into(),
+                input: json!({"friend": "sam-lee", "text": text}),
+            },
+            &ToolContext {
+                session_id: session.into(),
+                subagent_depth,
+                ..ouro_mind::testing::tool_context()
+            },
+        );
+        assert!(!result.is_error, "{}", result.content);
+        assert!(!result.content.contains("room"), "{}", result.content);
+    };
+    let from = |line: &str| {
+        let desk = ouro_mind::DeskRecord::new(&h.root);
+        let kinds = [ouro_mind::DeskKind::Diary, ouro_mind::DeskKind::Notes];
+        let files = kinds.map(|kind| desk.entries(kind).unwrap()).concat();
+        let lines = files.iter().flat_map(|f| f.content.lines());
+        h.store.line_source(line, lines).unwrap()
+    };
+    let room = ouro_arc::Place::Chat("teams:room".into());
+    write("friend_note_write", "likes maps", "teams:room/sub-1", 1);
+    write("desk_record_write", "One.\n\n  Two.", "teams:room", 0);
+    let notes = std::fs::read_to_string(h.root.join("desk/_record/notes/friend-sam-lee.md"));
+    let notes = notes.unwrap();
+    assert_eq!(notes.lines().count(), 1, "{notes}");
+    for line in [notes.lines().next().unwrap(), "One.", "Two."] {
+        let source = from(line);
+        assert_eq!(
+            (source.place, source.at_ms),
+            (room.clone(), Some(NOW)),
+            "{line}"
+        );
+        assert_eq!(source.said_by, None, "whom a note is about didn't say it");
+    }
+    // Words there twice may be from either time.
+    write("desk_record_write", "One.", "teams:room", 0);
+    assert_eq!(from("One."), ouro_arc::Source::default());
+    // So may words from before places were kept, or that somebody typed in.
+    let old = h.root.join("desk/_record/diary/2026-01-01.md");
+    std::fs::write(&old, "From before.\n").unwrap();
+    assert_eq!(from("From before."), ouro_arc::Source::default());
+    write("desk_record_write", "From before.", "teams:room", 0);
+    assert_eq!(from("From before."), ouro_arc::Source::default());
+    assert_eq!(tools.search("teams:room")["matches"], json!([]));
+}
+
 fn hit_cites(result: &Value) -> Vec<String> {
     result["hits"]
         .as_array()

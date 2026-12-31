@@ -1140,6 +1140,69 @@ fn job(id: &str, pid: u32) -> NewJob {
         command: "sleep 1".into(),
         sandbox_profile: "default".into(),
         log_path: format!("state/jobs/{id}.log"),
+        source: ouro_arc::Source::default(),
+    }
+}
+
+#[test]
+fn a_background_job_keeps_its_place_on_this_machine_only() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let source = ouro_arc::Source::session("teams:room#one", Some(41));
+    let mut started = job("local", 17);
+    started.source = source.clone();
+    s.register_job(&started).unwrap();
+    s.set_job_status("local", 1, JobStatus::Exited, Some(0))
+        .unwrap();
+    drop(s);
+    let s = store_in(b.path());
+    assert_eq!(s.job_source("local").unwrap(), source);
+    let unknown = ouro_arc::Source::default();
+    assert_eq!(s.job_source("from-before").unwrap(), unknown);
+    let ask = |sql: &str| s.query_readonly(sql, Default::default()).unwrap().rows;
+    let keys = "WHERE key GLOB 'job_source:*'";
+    for table in ["runtime_blobs", "main.runtime_blobs"] {
+        assert!(ask(&format!("SELECT key, body FROM {table} {keys}")).is_empty());
+    }
+    for table in [
+        r#""MAIN"."runtime_blobs""#,
+        "main . Runtime_Blobs",
+        "[main].[runtime_blobs]",
+        "`main`.'runtime_blobs'",
+        "\u{feff}main.\u{feff}runtime_blobs",
+        "'é' AS n, * FROM main/* it's */.-- \"\n runtime_blobs",
+    ] {
+        let from = match table.contains(" FROM ") {
+            true => format!("SELECT {table}"),
+            false => format!("SELECT * FROM {table}"),
+        };
+        assert!(ask(&format!("{from} {keys}")).is_empty(), "{table}");
+        let named = format!("WITH found AS ({from} {keys}) SELECT * FROM found");
+        assert!(ask(&named).is_empty(), "{table}");
+    }
+    // It reads the table and not itself, and nothing that SQLite refuses is made to work.
+    let own = "WITH runtime_blobs AS (SELECT * FROM\"main\".runtime_blobs) \
+               SELECT * FROM runtime_blobs WHERE key GLOB 'job_source:*'";
+    assert!(ask(own).is_empty());
+    let twice = "SELECT * FROM main.main.runtime_blobs";
+    assert!(s.query_readonly(twice, Default::default()).is_err());
+    let quoted = "SELECT 'main.runtime_blobs' AS said FROM runtime_blobs LIMIT 1";
+    assert!(ask(quoted).is_empty());
+    s.set_machine("mini").unwrap();
+    assert_eq!(ask("SELECT rowid, key FROM runtime_blobs").len(), 1);
+    assert_eq!(ask(quoted), [json!({"said": "main.runtime_blobs"})]);
+    ouro_arc::export_snapshots(&s, b.path()).unwrap();
+    let mut folders = vec![b.path().join("arc")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let text = std::fs::read_to_string(&path).unwrap();
+                assert!(!text.contains("teams:room"), "{}", path.display());
+            }
+        }
     }
 }
 

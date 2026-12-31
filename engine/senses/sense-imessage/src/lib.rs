@@ -67,6 +67,7 @@ pub fn capabilities() -> Capabilities {
             "channel.edit".into(),
             "person.locate".into(),
             "person.vouch".into(),
+            "place.people".into(),
         ],
     }
 }

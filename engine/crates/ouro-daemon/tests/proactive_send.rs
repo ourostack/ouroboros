@@ -15,8 +15,9 @@ use ouro_mind::LaneName;
 use ouro_sense_host::host::Host;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams, NullSink,
-    OutboundParams, ReactionParams, RpcError, SenseClient, SenseHandler, code,
+    ActionName, ActionRequest, ActionResult, Capabilities, ClientConfig, ContentBlock,
+    DeliveryReceipt, InboundParams, NullSink, OutboundParams, ReactionParams, RpcError,
+    SenseClient, SenseHandler, code,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -114,6 +115,8 @@ fn bundle(dir: &Path) -> PathBuf {
 struct Outbox {
     sent: Mutex<Vec<(String, String)>>,
     reactions: Mutex<Vec<ReactionParams>>,
+    /// Who the phone says is in every chat; it can't say while this is `None`.
+    people: Mutex<Option<Value>>,
     arrived: Condvar,
 }
 
@@ -137,6 +140,14 @@ impl Outbox {
 }
 
 impl SenseHandler for Outbox {
+    fn execute_action(&self, req: &ActionRequest) -> ActionResult {
+        assert_eq!(req.action, ActionName::PlacePeople);
+        match self.people.lock().unwrap().clone() {
+            Some(people) => ActionResult::ok(&req.request_id, json!({"people": people})),
+            None => ActionResult::error(&req.request_id, RpcError::new(code::TERMINAL, "no list")),
+        }
+    }
+
     fn reaction(&self, params: ReactionParams) -> Result<DeliveryReceipt, RpcError> {
         self.reactions.lock().unwrap().push(params);
         Ok(DeliveryReceipt {
@@ -322,6 +333,7 @@ fn connect(host: &Host, sense: &str, token: &str, outbox: Arc<impl SenseHandler>
             Capabilities {
                 reactions: true,
                 media_upload: sense == "a2a",
+                actions: vec![ActionName::PlacePeople.as_str().into()],
                 ..Default::default()
             },
         ),
@@ -1452,6 +1464,64 @@ fn a_reply_to_a_send_message_arrives_in_a_conversation_that_holds_the_sent_messa
     );
     assert_eq!(world.records("imessage:chat-1"), vec![record]);
     assert!(world.records("cli:owner").is_empty());
+}
+
+/// A text to the wrong chat is seen at once, and a turn below Family isn't told who is in it.
+#[test]
+fn a_send_names_who_is_in_the_chat_it_went_to() {
+    let world = World::new();
+    let shared = "+15550100009";
+    for (id, admission, account) in [
+        ("robin", "active", "+15550100003"),
+        ("lee", "unverified", "+15550100004"),
+        ("one", "active", shared),
+        ("two", "active", shared),
+    ] {
+        let friend = json!({
+            "id": id, "name": id, "trustLevel": "friend", "admissionState": admission,
+            "externalIds": [{"provider": "imessage", "externalId": account}],
+        });
+        write_file(
+            &world.root,
+            &format!("friends/{id}.json"),
+            &friend.to_string(),
+        );
+    }
+    let accounts = ["+15550100003", "+15550100004", "+15550100005", shared];
+    let there = accounts.map(|account| json!({"account": account}));
+    *world.outbox.people.lock().unwrap() = Some(json!(there));
+    let named = json!([
+        "robin (friend_id: robin)",
+        "+15550100004",
+        "+15550100005",
+        shared
+    ]);
+    let receipt = world.send_message("cli:owner", "trip", "Tickets are booked.");
+    assert_eq!(receipt["people"], named, "{receipt}");
+
+    world.deliver_from(FAMILY_PHONE, "trip", &format!("Wait {HOLD}"));
+    world.model.wait_until_held();
+    let handed = world.send_message_text("cli:owner", "trip", "The train is at noon.");
+    assert!(handed.contains(r#""handed":true"#), "{handed}");
+    assert!(handed.contains(&format!(r#""people":{named}"#)), "{handed}");
+    world.model.release();
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+
+    let call = json!({"sense": "imessage", "conversation_id": "other", "text": "Hello."});
+    let mut req = TurnRequest::new("cli:friend", &format!("/tool send_message {call}"));
+    req.trust = Trust::Friend;
+    let executor: Arc<dyn ModelExecutor> = world.model.clone();
+    let text = world.daemon.run_turn_arc(&req, executor).unwrap().text;
+    assert!(text.contains(r#""delivered":true"#), "{text}");
+    assert!(
+        !text.contains("people") && !text.contains("+1555"),
+        "{text}"
+    );
+
+    *world.outbox.people.lock().unwrap() = None;
+    let receipt = world.send_message("cli:owner", "trip", "See you there.");
+    assert_eq!(receipt["delivered"], true);
+    assert!(receipt.get("people").is_none(), "{receipt}");
 }
 
 /// An agent that knows the chat only by its session id (from peek_session or a friend's handle)

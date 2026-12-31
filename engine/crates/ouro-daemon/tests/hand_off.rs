@@ -6,7 +6,7 @@ use crate::lanes_reminders_checkpoints::{
 };
 use crate::mcp_pays_once::shop_server;
 use crate::quiet_looks::QuietLooks;
-use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
+use ouro_arc::{ArcStore, KIND_HAND_OFFS, KIND_OBLIGATIONS, KIND_SCHEDULED_TASKS, TASK_WATCHING};
 use ouro_core::{
     Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, Role, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
@@ -697,6 +697,24 @@ fn a_reaction_with_the_requests_id_does_not_move_its_answer() {
             let to = w.saved_address(sense, chat, target);
             assert_eq!(to["in_reply_to"].as_str(), parent.map(|_| target), "{to}");
         }
+    }
+}
+
+#[test]
+fn a_job_handed_off_keeps_its_place() {
+    let w = world(model(|_, _| Ok(say("Tram A."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let arc = w.arc();
+    let chat = arc.source_for_session("cli", None).unwrap().place;
+    assert_ne!(chat, ouro_arc::Source::default().place);
+    let wake = format!("wake-{id}-1");
+    for (kind, id) in [
+        (KIND_SCHEDULED_TASKS, &id),
+        (KIND_HAND_OFFS, &id),
+        (KIND_SCHEDULED_TASKS, &wake),
+    ] {
+        assert_eq!(arc.record_source(kind, id).unwrap().place, chat, "{kind}");
     }
 }
 

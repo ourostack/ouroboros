@@ -24,9 +24,10 @@
 //! takes it over as it starts and goes on with it under the same id.
 
 use super::{SUBAGENT_ARC_KIND, child_calls};
-use ouro_arc::{ArcStore, Record, Tx};
+use ouro_arc::{ArcStore, Record, Source, Tx};
 use ouro_core::{
-    CancelToken, OsRng, SubagentResult, SubagentState, SubagentStatus, Usage, random_hex,
+    CancelToken, OsRng, SubagentResult, SubagentState, SubagentStatus, ToolContext, Usage,
+    random_hex,
 };
 use ouro_sandbox::{ProcInfo, inspect_process};
 use serde_json::{Value, json};
@@ -173,18 +174,21 @@ struct Child {
     idle: Option<IdleMeter>,
     /// Its record as saved when it started.
     record: Value,
+    /// Where it was started from, kept beside its record and never in it.
+    source: Source,
     result: Option<SubagentResult>,
     /// Whether `result` is saved too, so the entry can go and the store answer for it.
     saved: bool,
 }
 
 impl Child {
-    fn new(session: &str, cancel: CancelToken, record: Value) -> Self {
+    fn new(session: &str, cancel: CancelToken, record: Value, source: Source) -> Self {
         Self {
             session: session.into(),
             cancel,
             idle: None,
             record,
+            source,
             result: None,
             saved: false,
         }
@@ -274,9 +278,21 @@ impl ChildRegistry {
         self.children.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Where a child that `parent` starts now is from.
+    pub(crate) fn source(&self, parent: &ToolContext, now_ms: u64) -> Source {
+        self.store.tool_source(parent, now_ms)
+    }
+
     /// Holds a new child of `session` as running, then saves its record, before its thread
     /// starts. `record` says what the child is; this adds whose it is and where it stands.
-    pub(crate) fn start(&self, id: &str, session: &str, cancel: CancelToken, mut record: Value) {
+    pub(crate) fn start(
+        &self,
+        id: &str,
+        session: &str,
+        cancel: CancelToken,
+        mut record: Value,
+        source: Source,
+    ) {
         if let Some(fields) = record.as_object_mut() {
             fields.insert("parent_session".into(), json!(session));
             fields.insert("state".into(), json!("running"));
@@ -287,10 +303,11 @@ impl ChildRegistry {
             let mut children = self.lock();
             // A child whose result is saved is answered from the store from now on.
             children.retain(|_, child| !(child.saved && child.result.is_some()));
-            children.insert(id.into(), Child::new(session, cancel, record.clone()));
+            let child = Child::new(session, cancel, record.clone(), source.clone());
+            children.insert(id.into(), child);
         }
         // Saved only once it is held, so no lookup finds it running here and not held.
-        self.save(id, &record);
+        self.save(id, &record, &source);
     }
 
     /// Saves how far child `id` got, for the next daemon ([`Self::take_over`]), with all that
@@ -436,7 +453,9 @@ impl ChildRegistry {
             });
             match taken {
                 Ok(Ok((steps, kept))) => {
-                    let child = Child::new(session, cancel.clone(), body);
+                    let source = self.store.record_source(SUBAGENT_ARC_KIND, &id);
+                    let source = source.unwrap_or_default();
+                    let child = Child::new(session, cancel.clone(), body, source);
                     children.insert(id.clone(), child);
                     let session = session.to_string();
                     left.push(Left {
@@ -503,13 +522,14 @@ impl ChildRegistry {
     /// Records a child's result: saves it, then wakes everyone waiting. The first result is
     /// final; a later one is ignored.
     pub(crate) fn finish(&self, id: &str, result: SubagentResult, finished_at_ms: u64) {
-        let record = match self.lock().get(id) {
-            Some(child) if child.result.is_none() => {
-                finished(&child.record, &result, finished_at_ms)
-            }
+        let (record, source) = match self.lock().get(id) {
+            Some(child) if child.result.is_none() => (
+                finished(&child.record, &result, finished_at_ms),
+                child.source.clone(),
+            ),
             _ => return,
         };
-        let saved = self.save(id, &record);
+        let saved = self.save(id, &record, &source);
         if let Some(child) = self.lock().get_mut(id)
             && child.result.is_none()
         {
@@ -709,10 +729,13 @@ impl ChildRegistry {
     }
 
     /// Writes `body` as child `id`'s record, over whatever it held. True when it is saved.
-    fn save(&self, id: &str, body: &Value) -> bool {
+    fn save(&self, id: &str, body: &Value, source: &Source) -> bool {
         self.store
             .transaction(|tx| {
-                put(tx, SUBAGENT_ARC_KIND, id, body)?;
+                match tx.get_record(SUBAGENT_ARC_KIND, id)? {
+                    Some(saved) => tx.cas_update(SUBAGENT_ARC_KIND, id, saved.generation, body),
+                    None => tx.put_record_from(SUBAGENT_ARC_KIND, id, body, source),
+                }?;
                 if body["state"] != "running" {
                     forget(tx, id)?;
                 }
@@ -789,7 +812,8 @@ mod tests {
             reported: Condvar::new(),
         };
         let first = daemon();
-        first.start("sub-1", "s", CancelToken::new(), json!({}));
+        let room = Source::session("teams:room", Some(41));
+        first.start("sub-1", "s", CancelToken::new(), json!({}), room.clone());
         assert!(first.save_steps("sub-1", json!({"at": 1}), false));
         assert!(first.keep_result("sub-1", json!("of step 1")));
         orphan(&store, "sub-1");
@@ -801,6 +825,8 @@ mod tests {
         let second = daemon();
         let left = second.take_over(3, 7, |_, _| {});
         assert_eq!((left.len(), &left[0].kept), (1, &vec![json!("of step 1")]));
+        let held = second.lock()["sub-1"].source.clone();
+        assert_eq!(held, room, "a restart doesn't lose whose it is");
         // The next step's calls may have the same ids.
         assert!(second.save_steps("sub-1", json!({"at": 2}), false));
         orphan(&store, "sub-1");
@@ -846,8 +872,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let registry = ChildRegistry::for_store(&store(dir.path()));
         let (stuck, busy) = (CancelToken::new(), CancelToken::new());
-        registry.start("sub-stuck", "s", stuck.clone(), json!({"id": "sub-stuck"}));
-        registry.start("sub-busy", "s", busy.clone(), json!({"id": "sub-busy"}));
+        registry.start(
+            "sub-stuck",
+            "s",
+            stuck.clone(),
+            json!({"id": "sub-stuck"}),
+            Source::default(),
+        );
+        registry.start(
+            "sub-busy",
+            "s",
+            busy.clone(),
+            json!({"id": "sub-busy"}),
+            Source::default(),
+        );
         assert!(registry.stop_idle(15, 0).is_empty());
         // A night asleep is one look, not a night of standing still.
         busy.beat();
@@ -868,7 +906,13 @@ mod tests {
 
         // A call that may say nothing for an hour has its hour.
         let slow = CancelToken::new();
-        registry.start("sub-slow", "s", slow.clone(), json!({"id": "sub-slow"}));
+        registry.start(
+            "sub-slow",
+            "s",
+            slow.clone(),
+            json!({"id": "sub-slow"}),
+            Source::default(),
+        );
         let _hour = slow.within(Duration::from_secs(3600), ouro_core::Alive::Command);
         let stopped = |minute| {
             registry
@@ -892,7 +936,13 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let registry = ChildRegistry::for_store(&store(dir.path()));
             let child = CancelToken::new();
-            registry.start("sub-1", "s", child.clone(), json!({"id": "sub-1"}));
+            registry.start(
+                "sub-1",
+                "s",
+                child.clone(),
+                json!({"id": "sub-1"}),
+                Source::default(),
+            );
             for minute in first..first + 15 {
                 for _ in 0..looks {
                     assert!(registry.stop_idle(15, minute * MINUTE).is_empty());
@@ -982,6 +1032,7 @@ mod tests {
                 cancel: CancelToken::new(),
                 idle: None,
                 record: json!({"id": "sub-mem"}),
+                source: Source::default(),
                 result: None,
                 saved: false,
             },
@@ -1012,7 +1063,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let registry = ChildRegistry::for_store(&store);
-        registry.start("sub-a", "s", CancelToken::new(), json!({"id": "sub-a"}));
+        registry.start(
+            "sub-a",
+            "s",
+            CancelToken::new(),
+            json!({"id": "sub-a"}),
+            Source::default(),
+        );
         registry.finish("sub-a", ended(SubagentStatus::Completed, "first"), 5);
         registry.finish("sub-a", ended(SubagentStatus::Interrupted, "second"), 6);
         let SubagentState::Finished(result) = registry.state("sub-a", "s") else {
@@ -1020,7 +1077,13 @@ mod tests {
         };
         assert_eq!(result.summary, "first");
 
-        registry.start("sub-b", "s", CancelToken::new(), json!({"id": "sub-b"}));
+        registry.start(
+            "sub-b",
+            "s",
+            CancelToken::new(),
+            json!({"id": "sub-b"}),
+            Source::default(),
+        );
         assert!(!registry.lock().contains_key("sub-a"));
         let SubagentState::Finished(result) = registry.state("sub-a", "s") else {
             panic!("the store answers for a pruned child");
@@ -1106,7 +1169,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let registry = ChildRegistry::for_store(&store);
-        registry.start("sub-own", "s", CancelToken::new(), json!({"id": "sub-own"}));
+        registry.start(
+            "sub-own",
+            "s",
+            CancelToken::new(),
+            json!({"id": "sub-own"}),
+            Source::default(),
+        );
         let saved = store
             .get_record(SUBAGENT_ARC_KIND, "sub-own")
             .unwrap()

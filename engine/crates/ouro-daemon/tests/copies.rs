@@ -6371,6 +6371,7 @@ mod machine_loss {
                     .join("gone/twin.ouro/state/jobs/job/out.log")
                     .display()
                     .to_string(),
+                source: ouro_arc::Source::default(),
             })
             .unwrap();
         cut_off_in(&old.store, "scheduled:build", "scheduled:build:1", T0);

@@ -275,7 +275,12 @@ fn a_background_job_is_recorded_with_the_access_it_had() {
     };
     let elsewhere = tempfile::tempdir().unwrap();
     for (trust, owner) in [(Trust::Family, true), (Trust::Friend, false)] {
-        let ctx = ToolContext { trust, ..ctx() };
+        let ctx = ToolContext {
+            trust,
+            session_id: "teams:room/sub-1".into(),
+            subagent_depth: 1,
+            ..ctx()
+        };
         let file = elsewhere.path().canonicalize().unwrap().join("made");
         let command = format!("echo started; echo made > '{}'", file.display());
         let started = body(&shell.execute(
@@ -299,6 +304,10 @@ fn a_background_job_is_recorded_with_the_access_it_had() {
         assert_eq!(file.exists(), owner, "{shown}");
         assert_eq!(shown["sandbox"], started["sandbox"], "{shown}");
         let says = shown["sandbox"].as_str().unwrap();
+        // Its place is the chat its helper works for, kept where nobody is shown it.
+        let source = shell.jobs().store().job_source(id).unwrap();
+        assert_eq!(source.place, ouro_arc::Place::Chat("teams:room".into()));
+        assert!(!shown.to_string().contains("teams:room"), "{shown}");
         let record = shell.jobs().status(id).unwrap().sandbox_profile;
         if owner {
             assert_eq!(record, "none:owner");

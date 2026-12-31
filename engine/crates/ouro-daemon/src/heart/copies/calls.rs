@@ -416,7 +416,7 @@ pub(crate) fn abroad(session: &str) -> String {
 }
 
 /// Whether a call in `session` was made here for another machine.
-pub(super) fn is_abroad(session: &str) -> bool {
+pub(crate) fn is_abroad(session: &str) -> bool {
     session.ends_with(ABROAD)
 }
 
@@ -1589,6 +1589,10 @@ impl Copies {
             let mut kept = receipt.clone();
             // As a sense's own receipt names it.
             kept["external_message_id"] = receipt["message_id"].clone();
+            // Who was in the chat then is not who is there when this is read again.
+            if let Some(kept) = kept.as_object_mut() {
+                kept.remove("people");
+            }
             self.store.record_sent_elsewhere(key, &kept, now).is_ok()
                 || matches!(self.store.get_side_effect(key), Ok(Some(row)) if row.receipt.is_some())
         };
@@ -2919,6 +2923,20 @@ mod tests {
     }
 
     #[test]
+    fn who_was_in_the_chat_is_told_once_and_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let call = message();
+        let receipt = json!({"message_id": "m1", "people": ["Pat"]}).to_string();
+        let told = copy.keep_receipt(&call, "key", &receipt).unwrap();
+        assert!(told.contains("Pat"), "{told}");
+        let kept = copy.store.get_side_effect("key").unwrap().unwrap();
+        let kept = kept.receipt.unwrap();
+        assert_eq!(kept["message_id"], "m1");
+        assert!(kept.get("people").is_none(), "{kept}");
+    }
+
+    #[test]
     fn a_lost_reply_does_not_authorize_another_copy_to_send_even_once_cleared() {
         let dir = tempfile::tempdir().unwrap();
         let copy = copy(dir.path());
@@ -3627,5 +3645,18 @@ mod tests {
         stopped.cancel();
         let said = here.left_by_another("teams:test", "new", &call.input, true, &stopped);
         assert!(said.unwrap_err().contains("can't be reached"));
+    }
+
+    /// Its wake would otherwise be kept as from a chat that exists on no machine.
+    #[test]
+    fn what_another_machine_asked_for_is_from_no_chat_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let from = |session: &str| crate::heart::wake_source(&copy.store, session, 20).place;
+        assert_eq!(
+            from("cli:test"),
+            ouro_arc::Place::Chat("cli:test".to_owned())
+        );
+        assert_eq!(from(&message().session), ouro_arc::Place::Unknown);
     }
 }

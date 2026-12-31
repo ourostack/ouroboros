@@ -31,6 +31,7 @@ mod looks;
 pub mod media;
 pub mod notice;
 pub mod outage_replay;
+pub mod people;
 pub mod preview;
 pub mod relay;
 pub mod runner;

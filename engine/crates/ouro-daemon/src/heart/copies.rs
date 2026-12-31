@@ -58,7 +58,7 @@ mod sends;
 
 mod calls;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
-pub(crate) use calls::{FOR_ANOTHER, abroad};
+pub(crate) use calls::{FOR_ANOTHER, abroad, is_abroad};
 pub(crate) mod cancels;
 mod cards;
 mod conversation;
@@ -2541,14 +2541,16 @@ impl Copies {
             theirs
         };
         for (task, source) in theirs {
-            let learn = |task: &ScheduledTask| match &source {
-                Some(source) => self.store.learn_task_source(task, source),
-                None => Ok(()),
+            // One that fails must not keep the other tasks out; the next pass tries again.
+            let learn = |task: &ScheduledTask| {
+                if let Some(source) = &source {
+                    let _ = self.store.learn_task_source(task, source);
+                }
             };
             match self.store.get_scheduled_task(&task.id)? {
                 Some(known) => {
                     // It may have come first from a copy whose build drops the source.
-                    learn(&task)?;
+                    learn(&task);
                     let ended = |t: &ScheduledTask| !t.enabled || t.status != "active";
                     let further = how_far(&task) > how_far(&known.body)
                         && (!paused_here(&known.body) || ended(&task));
@@ -2569,7 +2571,7 @@ impl Copies {
                 }
                 None => {
                     self.store.create_scheduled_task(&task)?;
-                    learn(&task)?;
+                    learn(&task);
                 }
             }
         }

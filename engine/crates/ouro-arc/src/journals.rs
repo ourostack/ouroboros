@@ -1248,10 +1248,19 @@ impl ArcStore {
                     mark(format!("refusal-member:{original}"))?;
                 }
                 if let Some(task) = notice {
-                    tx.put_record(
+                    let payload: String = tx.conn().query_row(
+                        "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1",
+                        [key],
+                        |r| r.get(0),
+                    )?;
+                    let payload = serde_json::from_str(&payload).unwrap_or_default();
+                    let mut source = crate::Source::inbound(&payload, now_ms);
+                    source.machine = remembered(tx).ok().flatten();
+                    tx.put_record_from(
                         crate::KIND_SCHEDULED_TASKS,
                         &task.id,
                         &serde_json::to_value(task)?,
+                        &source,
                     )?;
                 }
             }

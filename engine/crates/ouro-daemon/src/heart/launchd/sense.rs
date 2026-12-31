@@ -237,7 +237,7 @@ impl Recovery<'_> {
             shell_word(id)
         );
         let title = format!("sense-{id} doesn't stay connected");
-        if let Err(e) = self.daemon.wake_agent(title, prompt) {
+        if let Err(e) = self.daemon.wake_agent("", title, prompt) {
             let now_ms = self.daemon.clock().now_ms();
             let event = TelemetryEvent::new("daemon", "sense_restart_untold", Level::Warn, now_ms);
             self.daemon.sink.emit(

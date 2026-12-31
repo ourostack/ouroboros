@@ -49,9 +49,11 @@ Most crates belong to one organ of the agent (senses in, mind between, hands out
 
 ### Where a record came from
 
-The [continuity store](crates/ouro-arc/src/places.rs) keeps the original place beside scheduled tasks and watches. Arc snapshots carry these records under `record_sources/`. A scheduled task also carries its source in the private note exchanged between copies, separately from where it should send a reply.
+The [continuity store](crates/ouro-arc/src/places.rs) keeps the original place beside scheduled tasks, watches, helpers, background jobs and the lines written with the diary and friend note tools. A line is known by a hash of the machine and its words, so it keeps its place when it moves to another file. A place is only given for words that are there once, and only on the machine that wrote them. Arc snapshots carry these records under `record_sources/`, in plain text: whoever can read the bundle's repository can read which chat a line came from, even after the line is deleted. A background job's place is only in the database of the machine that runs it. A scheduled task also carries its source in the private note exchanged between copies, separately from where it should send a reply.
 
-`Unknown` means nobody noted where it came from, as for every record from before this and what a habit saves; a record's body is never searched for a guess. Sources are evidence only. They do not set access or change search results, and `arc_query` leaves them out.
+`Unknown` means nobody noted where it came from, as for every record from before this and what a habit saves; a record's body is never searched for a guess. Sources are evidence only. They do not set access or change search results, and an ordinary `arc_query` leaves them out.
+
+Who is in a place is asked of the place itself when it is needed ([`people.rs`](crates/ouro-sense-host/src/people.rs)), and an answer counts for a minute. iMessage is the only sense that can say so far, as the agent's own Mac has the chat, so a Mac that is offline can miss somebody who just joined; every other chat is `Unknown`. On a turn with Family trust, a `send_message` receipt names them under `people`, so a text to the wrong chat is seen at once; it leaves `people` out when the chat can't name everybody. When another of the agent's machines sends the message, the names come back in the sealed answer, and what is kept of the receipt leaves them out. Nothing else uses it yet.
 
 ### Isolated First-Party Sense Plugins (`senses/`, 7 crates)
 

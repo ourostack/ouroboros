@@ -2206,6 +2206,10 @@ impl Host {
             .map(|c| ouro_core::exec::effective_trust(Trust::Family, c))
     }
 
+    pub(crate) fn friend_records(&self) -> Vec<crate::friends::FriendRecord> {
+        self.inner.friends.records()
+    }
+
     /// Whether the connected sense declared `action` at its handshake.
     pub fn offers(&self, sense_id: &str, action: ActionName) -> bool {
         lock(&self.inner.links).get(sense_id).is_some_and(|l| {
@@ -11591,6 +11595,11 @@ impl Host {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
+    }
+
+    /// Drops what an action answered; an answer that comes later is ignored.
+    pub(crate) fn forget_action(&self, request_id: &str) {
+        lock(&self.inner.actions).remove(request_id);
     }
 
     fn on_action_result(&self, sense_id: &str, result: ActionResult) {

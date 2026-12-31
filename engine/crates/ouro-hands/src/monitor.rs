@@ -319,7 +319,7 @@ impl Request {
             done: false,
         };
         let monitor_body = serde_json::to_value(&monitor).map_err(|e| e.to_string())?;
-        let source = store.tool_source(ctx, now_ms).map_err(|e| e.to_string())?;
+        let source = store.tool_source(ctx, now_ms);
         store
             .transaction(|tx| {
                 tx.put_local_task(&task, Some(&source))?;

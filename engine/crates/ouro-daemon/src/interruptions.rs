@@ -514,6 +514,7 @@ impl Daemon {
             // finds the same private one-shot, even if the scheduler already ran it.
             self.wake_agent_as(
                 id,
+                "",
                 Trust::Family,
                 "Daemon interruption".into(),
                 interruption.summary(),

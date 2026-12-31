@@ -4897,7 +4897,13 @@ mod tests {
         let (model, clock, daemon, server, _client) = stalled(dir.path());
         let children = ChildRegistry::for_store(&daemon.arc_store().unwrap());
         let child = CancelToken::new();
-        children.start("sub-1", "desk", child.clone(), json!({"id": "sub-1"}));
+        children.start(
+            "sub-1",
+            "desk",
+            child.clone(),
+            json!({"id": "sub-1"}),
+            ouro_arc::Source::default(),
+        );
         // Its count starts at the first look, and the server's own may come before the next minute.
         turns::sweep(&server.state);
         pass_minutes(&clock, &server, 14);

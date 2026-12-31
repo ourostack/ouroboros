@@ -430,6 +430,7 @@ impl JobManager {
             command: command.to_string(),
             sandbox_profile: format!("{}:{}", detached.backend.name(), spec.profile),
             log_path: log.to_string_lossy().into_owned(),
+            source: self.store.tool_source(ctx, SystemClock.now_ms()),
         });
         if let Err(e) = registered {
             kill_tree(detached.pid, detached.container.as_ref());
@@ -794,6 +795,7 @@ mod tests {
                     command: "test".into(),
                     sandbox_profile: "test".into(),
                     log_path: "out.log".into(),
+                    source: ouro_arc::Source::default(),
                 })
                 .unwrap();
         }
@@ -841,6 +843,7 @@ mod tests {
                     command: "test".into(),
                     sandbox_profile: "test".into(),
                     log_path: "out.log".into(),
+                    source: ouro_arc::Source::default(),
                 })
                 .unwrap();
         };
@@ -937,6 +940,7 @@ mod tests {
                     command: "test".into(),
                     sandbox_profile: "test".into(),
                     log_path: "out.log".into(),
+                    source: ouro_arc::Source::default(),
                 })
                 .unwrap();
         };
@@ -999,6 +1003,7 @@ mod tests {
                     command: "test".into(),
                     sandbox_profile: "test".into(),
                     log_path: "out.log".into(),
+                    source: ouro_arc::Source::default(),
                 })
                 .unwrap();
             assert_eq!(jobs.status(id).unwrap().status, status);
@@ -1125,6 +1130,7 @@ mod tests {
                 command: "test".into(),
                 sandbox_profile: "test".into(),
                 log_path: log.to_string_lossy().into_owned(),
+                source: ouro_arc::Source::default(),
             })
             .unwrap();
         let job = store.get_job("job-1").unwrap().unwrap();

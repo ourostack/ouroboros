@@ -380,7 +380,7 @@ impl ApiTurn<'_> {
         }
         if let Some(note) = note {
             let title = format!("The turn in {} was stopped", self.run.session);
-            let _ = daemon.wake_agent(title, note.clone());
+            let _ = daemon.wake_agent(&self.run.session, title, note.clone());
         }
         gone
     }

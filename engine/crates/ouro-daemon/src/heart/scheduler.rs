@@ -3903,7 +3903,7 @@ mod tests {
                 .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
         );
         for title in ["one", "two"] {
-            daemon.wake_agent(title.into(), "Look.".into()).unwrap();
+            daemon.wake_agent("", title.into(), "Look.".into()).unwrap();
         }
         let scheduler = BackgroundScheduler::new(
             Arc::clone(&daemon),

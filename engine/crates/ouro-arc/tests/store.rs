@@ -204,6 +204,29 @@ fn what_a_later_build_wrote_is_unknown_here_and_handed_on_whole() {
 }
 
 #[test]
+fn a_place_that_cannot_be_read_holds_up_no_other_task() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let source = json!({"place": {"chat": "cli:test"}});
+    let tasks = ["broken", "whole"].map(|id| {
+        let task = store.wake_task(id.into(), "task".into(), "pack".into(), "friend", 1);
+        store.create_scheduled_task(&task).unwrap();
+        store.learn_task_source(&task, &source).unwrap();
+        task
+    });
+    let raw = Connection::open(bundle_db_path(b.path())).unwrap();
+    raw.execute_batch("PRAGMA ignore_check_constraints = ON")
+        .unwrap();
+    let broken = raw.execute(
+        "UPDATE arc_records SET body = '{' WHERE kind = 'record_sources' AND id LIKE '%broken'",
+        [],
+    );
+    assert_eq!(broken.unwrap(), 1);
+    let read = store.task_sources(&tasks).unwrap();
+    assert_eq!(read, [("whole".to_owned(), source)].into());
+}
+
+#[test]
 fn open_sets_wal_and_schema_version_and_reopen_is_idempotent() {
     let b = bundle();
     let store = store_in(b.path());
@@ -947,4 +970,41 @@ fn connections_do_not_share_one_page_cache_or_memory_count() {
     assert!(options.iter().any(|o| o.starts_with("THREADSAFE")));
     assert!(!options.contains(&"ENABLE_MEMORY_MANAGEMENT".to_string()));
     assert!(options.contains(&"DEFAULT_MEMSTATUS=0".to_string()));
+}
+
+#[test]
+fn two_machines_that_write_the_same_line_never_write_the_same_file() {
+    let (a, b) = (bundle(), bundle());
+    let (mini, studio) = (store_in(a.path()), store_in(b.path()));
+    let room = ouro_arc::Source::session("teams:room", Some(1));
+    let other = ouro_arc::Source::session("teams:other", Some(2));
+    let from = |s: &ArcStore, lines: &str| s.line_source(" Done. ", lines.lines()).unwrap();
+    // A machine that isn't named yet might be either, so it keeps nothing.
+    mini.keep_line_sources("Done.", &room).unwrap();
+    assert_eq!(from(&mini, "Done."), ouro_arc::Source::default());
+    mini.set_machine("mini").unwrap();
+    studio.set_machine("studio").unwrap();
+    mini.keep_line_sources("Done.\n\n  Done.\n", &room).unwrap();
+    studio.keep_line_sources("Done.", &other).unwrap();
+    let files = |s: &ArcStore, dir: &std::path::Path| {
+        ouro_arc::export_snapshots(s, dir).unwrap();
+        let lines = std::fs::read_dir(dir.join("arc/record_sources/lines")).unwrap();
+        lines
+            .map(|f| f.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let (ours, theirs) = (files(&mini, a.path()), files(&studio, b.path()));
+    assert_eq!((ours.len(), theirs.len()), (1, 1));
+    assert!(ours.is_disjoint(&theirs));
+
+    assert_eq!(from(&mini, "Hello.\n  Done."), room);
+    assert_eq!(from(&studio, "Done."), other);
+    // With both diaries merged, neither line can be told from the other.
+    assert_eq!(from(&mini, "Done.\nDone."), ouro_arc::Source::default());
+    assert_eq!(from(&mini, "gone"), ouro_arc::Source::default());
+    // From two chats on one machine it is from neither, even with one of them deleted since.
+    mini.keep_line_sources("Done.", &other).unwrap();
+    assert_eq!(from(&mini, "Done."), ouro_arc::Source::default());
+    mini.keep_line_sources("Done.", &room).unwrap();
+    assert_eq!(from(&mini, "Done."), ouro_arc::Source::default());
 }

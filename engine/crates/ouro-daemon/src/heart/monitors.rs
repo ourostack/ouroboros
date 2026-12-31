@@ -1781,7 +1781,7 @@ pub(crate) fn watch_look(
     };
     carry_on::wakes(job, format!("scheduled:{id}"));
     let keep = || {
-        let source = arc.tool_source(ctx, now_ms)?;
+        let source = arc.tool_source(ctx, now_ms);
         let (task, monitor) = (
             serde_json::to_value(&task)?,
             serde_json::to_value(&monitor)?,

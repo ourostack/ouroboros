@@ -201,11 +201,14 @@ impl OmissionBatcher for DaemonTurnRunner {
         let title = format!("Something for {conversation_id} may not have been said");
         let now = self.daemon.clock.now_ms();
         let mut task = store.wake_task(String::new(), title, String::new(), trust.as_str(), now);
+        let from = |o: &Omission<'_>| crate::heart::wake_source(&store, o.line.from, now);
+        let sources: Vec<_> = lines.iter().map(from).collect();
         // Save the wake and every key together. Recovery may replay only the last few lines.
         let made = store
             .transaction(|tx| {
                 let mut fresh = Vec::new();
-                for omission in lines {
+                let mut places = Vec::new();
+                for (omission, source) in lines.iter().zip(&sources) {
                     let id = wake_id("left-out-", omission.line.key);
                     if tx
                         .get_record(ouro_arc::KIND_SCHEDULED_TASKS, &id)?
@@ -220,16 +223,24 @@ impl OmissionBatcher for DaemonTurnRunner {
                         tx.put_record(RELAY_WAKES, &id, &json!({"wake": task.id}))?;
                     }
                     fresh.push(omission);
+                    places.push(source);
                 }
                 if fresh.is_empty() {
                     return Ok(false);
                 }
                 let prompt = omission_prompt(sense, conversation_id, &fresh, trust);
                 task.prompt = self.daemon.redactor().redact(&prompt);
-                tx.put_record(
+                // Lines from different places have no one place to name.
+                let source = if places.iter().all(|p| *p == places[0]) {
+                    places[0].clone()
+                } else {
+                    ouro_arc::Source::default()
+                };
+                tx.put_record_from(
                     ouro_arc::KIND_SCHEDULED_TASKS,
                     &task.id,
                     &serde_json::to_value(&task)?,
+                    &source,
                 )?;
                 Ok(true)
             })
@@ -971,7 +982,7 @@ impl TurnRunner for DaemonTurnRunner {
         {
             return Ok(());
         }
-        let woken = (self.daemon).wake_agent_as(id, trust, title, prompt);
+        let woken = (self.daemon).wake_agent_as(id, handed.from, trust, title, prompt);
         woken.map_err(|error| error.to_string())
     }
 
@@ -984,7 +995,9 @@ impl TurnRunner for DaemonTurnRunner {
             &format!("{}:{}:{day}", who.sense, who.address),
         );
         let title = format!("Who is {} on {}?", who.address, who.sense);
-        let woken = self.daemon.wake_agent_as(id, Trust::Family, title, prompt);
+        let woken = self
+            .daemon
+            .wake_agent_as(id, "", Trust::Family, title, prompt);
         woken.map_err(|e| e.to_string())
     }
 

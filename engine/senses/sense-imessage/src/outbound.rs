@@ -1147,6 +1147,27 @@ impl SenseHandler for IMessageHandler {
                     Err(e) => ActionResult::error(&req.request_id, e),
                 }
             }
+            ActionName::PlacePeople => {
+                let chat = req.args["conversation_id"].as_str().unwrap_or_default();
+                // Never the list kept for labels, which may be from before somebody joined.
+                match self.api.fetch_chat_info(chat) {
+                    Ok(_) if self.api.signed_out_user().is_some() => ActionResult::error(
+                        &req.request_id,
+                        RpcError::new(code::TERMINAL, "Messages is signed out, so its list is old"),
+                    ),
+                    Ok(info) if info.names_everyone => {
+                        let own = self.api.own_handles();
+                        let others = info.participants.iter().filter(|p| !own.contains(p));
+                        let people: Vec<_> = others.map(|p| json!({"account": p})).collect();
+                        ActionResult::ok(&req.request_id, json!({"people": people}))
+                    }
+                    Ok(_) => ActionResult::error(
+                        &req.request_id,
+                        RpcError::new(code::TERMINAL, "BlueBubbles didn't list everyone"),
+                    ),
+                    Err(e) => ActionResult::error(&req.request_id, e),
+                }
+            }
             ActionName::PersonLocate => {
                 let handles: Vec<String> =
                     serde_json::from_value(req.args["handles"].clone()).unwrap_or_default();

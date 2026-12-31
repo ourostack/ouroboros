@@ -1530,6 +1530,8 @@ fn omitted_lines(chats: &[&str]) -> SenseWorld {
         let wake = wakes.iter().find(|t| t.title.contains(*chat)).unwrap();
         assert_eq!(wake.prompt.matches("There's a table at 8.").count(), 1);
         assert_eq!(wake.prompt.matches("News for ").count(), 6);
+        let source = store.record_source(ouro_arc::KIND_SCHEDULED_TASKS, &wake.id);
+        assert_eq!(source.unwrap(), ouro_arc::Source::default(), "six writers");
         for n in 1..=6 {
             let line = format!("News for {chat}, item {n}.");
             assert_eq!(wake.prompt.matches(line.as_str()).count(), 1);
@@ -1686,6 +1688,8 @@ fn a_shared_wake_distinguishes_replies_sent_before_a_later_line() {
     let [wake] = &wakes[..] else {
         panic!("expected one wake")
     };
+    let source = store.record_source(ouro_arc::KIND_SCHEDULED_TASKS, &wake.id);
+    assert_eq!(source.unwrap().place, ouro_arc::Place::Chat("cli".into()));
     for reply in &replies {
         assert_eq!(wake.prompt.matches(reply.as_str()).count(), 1);
     }
@@ -1913,10 +1917,13 @@ fn the_agent_is_woken_once_to_ask_who_someone_is() {
 #[test]
 fn a_left_out_line_comes_back_with_its_writers_trust() {
     let table = "There's a table at 8.";
-    for (trust, shown) in [(Trust::Family, true), (Trust::Friend, false)] {
+    for (trust, shown, from) in [
+        (Trust::Family, true, "imessage:chat-iris#side/sub-1"),
+        (Trust::Friend, false, "imessage:chat-iris"),
+    ] {
         let chat = Conversation::new(&[]);
         let handed = Handed {
-            from: "imessage:chat-iris",
+            from,
             text: TRAIN,
             in_reply_to: None,
             key: "train",
@@ -1933,6 +1940,10 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
         };
         assert_eq!(woken.trust.as_deref(), Some(trust.as_str()));
         assert!(woken.id.starts_with("left-out-"), "{woken:?}");
+        let store = chat.daemon.arc_store().unwrap();
+        let source = store.record_source(ouro_arc::KIND_SCHEDULED_TASKS, &woken.id);
+        let from = ouro_arc::Place::Chat("imessage:chat-iris".into());
+        assert_eq!(source.unwrap().place, from);
         assert!(woken.prompt.contains(TRAIN), "{woken:?}");
         assert_eq!(woken.prompt.contains(table), shown, "{woken:?}");
         // It is told that it can't check, and which way to lean.
