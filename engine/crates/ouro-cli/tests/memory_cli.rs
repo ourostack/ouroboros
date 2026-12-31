@@ -848,7 +848,7 @@ fn obligations_show_gives_one_promise_whole() {
     assert!(fix.contains("--show obl-coffee --bundle "), "{fix}");
     let (_, v) = show("nothing-like-it");
     let valid = v["error"]["valid"].as_array().unwrap();
-    assert_eq!(valid.len(), 8, "{valid:?}");
+    assert_eq!(valid.len(), 7, "{valid:?}");
     let (_, v) = show("[episode:ep-coffee 2026-12-01]");
     let problem = v["error"]["problem"].as_str().unwrap();
     assert!(problem.contains("record, not a promise"), "{problem}");
