@@ -3413,6 +3413,8 @@ fn watch_with_an_unsaved_start() -> (World, String, [String; 2]) {
         .unwrap();
     w.wait_output(&id, "READY run 1");
     assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
+    w.scheduler.tick();
+    assert!(w.record(&id).wake.is_none());
     lose_job(&w, &id);
     let before = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
     let first = w.record(&id).job_id;
@@ -3454,9 +3456,16 @@ fn cancelling_an_unsaved_start_gives_its_unread_lines_and_keeps_repeats_apart() 
 #[cfg(unix)]
 #[test]
 fn restarting_or_pausing_after_an_unsaved_start_loses_no_runs_lines() {
-    for paused in [false, true] {
+    for (paused, killed) in [(false, false), (true, false), (true, true)] {
         let (w, id, [first, _]) = watch_with_an_unsaved_start();
-        let log = w.arc().get_job(&first).unwrap().unwrap().log_path;
+        let job = w.arc().get_job(&first).unwrap().unwrap();
+        if killed {
+            // Its shell outlived the command and wrote down how it ended.
+            w.arc()
+                .set_job_status(&first, job.generation, JobStatus::Exited, Some(137))
+                .unwrap();
+        }
+        let log = job.log_path;
         let mut said = std::fs::read_to_string(&log).unwrap();
         said.push_str("READY last of run 1\n");
         std::fs::write(&log, said).unwrap();
@@ -3479,7 +3488,7 @@ fn restarting_or_pausing_after_an_unsaved_start_loses_no_runs_lines() {
             "{heard:?}"
         );
         let all = ["READY last of run 1", "READY run 2", "READY run 3"];
-        assert_eq!(heard, all, "paused: {paused}");
+        assert_eq!(heard, all, "paused: {paused}, killed: {killed}");
         w.call("cancel_scheduled_task", json!({"id": id}));
         w.scheduler.tick();
     }

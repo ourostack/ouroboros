@@ -393,6 +393,11 @@ pub(super) fn pause(
         && !watch.wake.as_ref().is_some_and(|w| w.last)
         && !watch.resume_job
     {
+        let unsaved = jobs
+            .store()
+            .get_job(&id_after(&task.id, &watch.job_id))
+            .map_err(|e| e.to_string())?
+            .is_some();
         match jobs.status(&watch.job_id) {
             Ok(job) if job.status == JobStatus::Killed => {
                 return Err(format!(
@@ -400,10 +405,12 @@ pub(super) fn pause(
                     task.id
                 ));
             }
-            // One waiting to be started again hasn't finished: it still is after the pause.
+            // One waiting to be started again, or started again unsaved, hasn't finished: it still
+            // is after the pause.
             Ok(job)
                 if job.status == JobStatus::Exited
                     && watch.next_start_ms.is_none()
+                    && !unsaved
                     && !jobs.ended_by_restart(&job) =>
             {
                 watch.ended = Some(MonitorEnd {
