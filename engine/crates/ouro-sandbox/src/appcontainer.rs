@@ -530,7 +530,7 @@ fn windows_shell_revoking_either_prerequisite_stops_an_existing_sandbox() {
     let run = || {
         sandbox.run(
             &SandboxSpec::locked_down("workspace"),
-            &CommandSpec::new("cmd", &["/C", "echo ran"], &root),
+            &CommandSpec::windows_shell("echo ran", &root),
             &CancelToken::new(),
             None,
         )

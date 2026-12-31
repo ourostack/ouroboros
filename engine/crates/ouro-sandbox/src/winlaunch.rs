@@ -8,7 +8,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::path::Path;
-use std::process::{Command, ExitStatus};
+use std::process::ExitStatus;
 use std::ptr::{null, null_mut};
 use windows_spawn::Job;
 use windows_sys::Win32::Foundation::*;
@@ -243,10 +243,11 @@ fn system_directory() -> io::Result<String> {
 }
 
 pub(super) fn create(
-    command: &Command,
+    launch: &crate::Launch,
     job: &Job,
     observation: Option<&Job>,
 ) -> io::Result<Suspended> {
+    let command = &launch.command;
     let cwd = command
         .get_current_dir()
         .ok_or_else(|| io::Error::other("missing bundle"))?;
@@ -258,11 +259,10 @@ pub(super) fn create(
         .and_then(Path::to_str)
         .ok_or_else(|| io::Error::other("missing Windows directory"))?;
     let shell = format!(r"{system}\cmd.exe");
-    let text = command
-        .get_args()
-        .next()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| io::Error::other("expected cmd command text"))?;
+    let text = launch
+        .windows_shell_source
+        .as_deref()
+        .ok_or_else(|| io::Error::other("missing Windows shell source"))?;
     // LPAC can run a system utility but may deny cmd permission to spawn it. For a
     // simple invocation, start that utility itself with the same verified token and jobs.
     // Leave quoting, expansion, redirection and compound commands to cmd.
