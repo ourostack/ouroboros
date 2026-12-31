@@ -193,6 +193,7 @@ fn a_peer_whose_machine_cannot_be_asked_may_be_fine_so_this_side_comes_first() {
             at("Start on your own side"),
             at("Only if your side is right, turn to aris-mac-mini"),
             at(state),
+            at("for the machine's owner to decide"),
             at("`housesitter status aris-mac-mini`"),
             at("once you have seen that aris-mac-mini or its agent is down"),
             at("`gh pr list --author @me --state open`"),
@@ -210,6 +211,7 @@ fn a_peer_whose_machine_cannot_be_asked_may_be_fine_so_this_side_comes_first() {
     let proxy = recovery(&on("127.0.0.1"), Fault::Unknown, None, &no_kvm);
     assert!(proxy.starts_with("Whether the fault is on your side or the peer's isn't known"));
     assert!(proxy.contains("Start on your own side: check that its `url`"));
+    assert!(proxy.contains("for the machine's owner to decide"));
 }
 
 #[test]
@@ -523,6 +525,7 @@ fn a_running_peer_whose_sense_lost_its_daemon_is_mended_there() {
         "Your link to it works",
         "So look on aris-mac-mini",
         "mend the a2a sense",
+        "for the machine's owner to decide",
     ] {
         assert!(text.contains(want), "missing {want:?} in {text}");
     }
@@ -875,33 +878,42 @@ fn a_peer_whose_program_is_gone_is_left_to_its_machines_owner() {
     let dir = tempfile::tempdir().unwrap();
     let list = json!([{"name": "Slugger", "did": "did:key:a", "url": "http://127.0.0.1:9"}]);
     let daemon = a2a_daemon(dir.path(), list);
+    let down = Cell::new(None);
+    let there = |_: &str, _: &str| down.get();
     let says = |more: Value| {
         let mut ouro = json!({"machine": "slugger-mac", "daemonAnswers": false});
         ouro.as_object_mut()
             .unwrap()
             .extend(more.as_object().unwrap().clone());
-        let url = serve_once(json!({"did": "did:key:a", "metadata": {"ouro": ouro}}));
+        let url = serve_once(
+            json!({"did": "did:key:a", "name": "slugger", "metadata": {"ouro": ouro}}),
+        );
         let probe = |peer: &Peer| {
             probe_card(&Peer {
                 card_url: url.clone(),
                 ..peer.clone()
             })
         };
-        check(&daemon, &probe, &unasked, &idle, &no_kvm, &no_doctor).unwrap()
+        check(&daemon, &probe, &there, &idle, &no_kvm, &no_doctor).unwrap()
     };
+    // Its card names the machine and agent that ssh asks.
+    says(json!({"daemonAnswers": true}));
     // Told first as a sense that lost its daemon, it is told again once the file is found gone.
     let first: Vec<String> = (0..DARK_AFTER).flat_map(|_| says(json!({}))).collect();
     assert!(first[0].starts_with("a2a Slugger dark"), "{first:?}");
     let gone = json!({"daemonProgramGone": true, "daemonKilledBy": "wdavdaemon"});
     let news = says(gone.clone());
     assert!(news[0].starts_with("a2a Slugger program-gone"), "{news:?}");
-    assert!(says(gone).is_empty(), "said once");
+    assert!(says(gone.clone()).is_empty(), "said once");
 
-    let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
-    let active: Vec<_> = tasks.iter().filter(|t| t.body.status == "active").collect();
-    assert_eq!(active.len(), 1, "the advice to restart is withdrawn");
-    assert!(active[0].title.contains("`ouro-v2` program is gone"));
-    let text = &active[0].prompt;
+    let wake = || {
+        let mut tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+        tasks.retain(|t| t.status == "active");
+        assert_eq!(tasks.len(), 1, "what no longer holds is withdrawn");
+        tasks.remove(0)
+    };
+    assert!(wake().title.contains("`ouro-v2` program is gone"));
+    let text = &wake().prompt;
     for want in [
         "`wdavdaemon` (Microsoft Defender) killed the daemon",
         "don't put it back",
@@ -910,6 +922,14 @@ fn a_peer_whose_program_is_gone_is_left_to_its_machines_owner() {
         assert!(text.contains(want), "missing {want:?} in {text}");
     }
     assert!(!text.contains("restart the"), "{text}");
+
+    // The owner put it back and the daemon stays down: starting it can work again.
+    down.set(Some(false));
+    let back: Vec<String> = (0..2 * DARK_AFTER).flat_map(|_| says(json!({}))).collect();
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert!(back[0].starts_with("a2a Slugger program-back"), "{back:?}");
+    assert!(wake().prompt.contains("restart the agent's daemon"));
+    assert_eq!(says(gone).len(), 1, "a second loss is news");
 }
 
 #[test]

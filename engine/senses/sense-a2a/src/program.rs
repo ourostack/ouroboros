@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 const LAUNCHD_LOGS: &str = "/var/log/com.apple.xpc.launchd";
-/// How long a log that didn't name the killer is left alone, since anyone can ask for the card and
+/// How long the logs are left alone once read, since anyone can ask for the card and
 /// a scan reads some 20 MB. The agent fixing ourostack/ouroboros#5831 chose it on 2026-12-31 to
 /// match how often peers ask; a guess, not measured.
 const LOOK_AGAIN_MS: u64 = 60_000;
@@ -31,7 +31,7 @@ pub struct DaemonProgram {
     logs: Vec<PathBuf>,
     /// The daemon's launchd label.
     label: String,
-    /// What the logs last said, and when. A name stays, since the logs rotate within hours.
+    /// What the logs last said, and when. A name outlasts them, since they rotate within hours.
     looked: Mutex<Option<(u64, Option<String>)>>,
 }
 
@@ -61,17 +61,21 @@ impl DaemonProgram {
             return None;
         }
         let now = now_ms();
-        let known = looked
-            .take()
-            .filter(|(at, killer)| killer.is_some() || now.saturating_sub(*at) < LOOK_AGAIN_MS);
-        let (_, killed_by) = looked.insert(known.unwrap_or_else(|| (now, self.killer())));
-        Some(Gone {
-            killed_by: killed_by.clone(),
-        })
+        let (at, killed_by) = match looked.take() {
+            Some((at, killer)) if now.saturating_sub(at) < LOOK_AGAIN_MS => (at, killer),
+            last => (now, self.killer(last.and_then(|(_, killer)| killer))),
+        };
+        *looked = Some((at, killed_by.clone()));
+        Some(Gone { killed_by })
     }
 
-    fn killer(&self) -> Option<String> {
-        let mut killer = None;
+    /// The daemon answers, so what killed it before says nothing about a later loss.
+    pub fn answers(&self) {
+        *self.looked.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Who killed the daemon by the logs, or `killer` when they no longer say.
+    fn killer(&self, mut killer: Option<String>) -> Option<String> {
         for log in &self.logs {
             let Ok(file) = std::fs::File::open(log) else {
                 continue;
@@ -187,6 +191,14 @@ mod tests {
         assert!(gone.as_ref().is_some_and(|g| g.killed_by.is_some()));
         std::fs::remove_file(log).unwrap();
         assert_eq!(program.gone(), gone);
+        assert_eq!(
+            program.killer(gone.unwrap().killed_by).as_deref(),
+            Some("wdavdaemon")
+        );
+        let restarted = dir.path().join("launchd.log");
+        std::fs::write(&restarted, RAN).unwrap();
+        assert_eq!(program.killer(Some("wdavdaemon".into())), None);
+        std::fs::remove_file(restarted).unwrap();
         let ouro = dir
             .path()
             .join(format!("ouro-v2{}", std::env::consts::EXE_SUFFIX));

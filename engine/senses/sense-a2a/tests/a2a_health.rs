@@ -17,6 +17,7 @@ use sense_a2a::{A2AConfig, A2AHealthReport, A2AIdentity, A2ASense, DaemonProgram
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -486,18 +487,22 @@ fn the_card_says_when_the_daemons_program_is_gone() {
         dir.path(),
         "assistant",
     ));
-    // The daemon's end of the link is held, and never answers.
-    let (link, _daemon) = duplex();
+    // The daemon's first link is held and never answers. The next waits until it is back.
+    let (link, daemon) = duplex();
     let link = Mutex::new(Some(link));
+    let (host, connector) = MockHost::new(SENSE_TOKEN, Limits::default(), true);
+    let up = Arc::new(AtomicBool::new(false));
+    let answers = Arc::clone(&up);
     let sense = A2ASense::start(
         cfg,
         SENSE_TOKEN,
         A2AIdentity::generate().unwrap(),
         Arc::new(MemorySeenLedger::default()),
         None,
-        Arc::new(move || {
-            let link = link.lock().unwrap().take();
-            link.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+        Arc::new(move || match link.lock().unwrap().take() {
+            Some(link) => Ok(link),
+            None if answers.load(Ordering::SeqCst) => connector.connect(),
+            None => Err(std::io::ErrorKind::ConnectionRefused.into()),
         }),
         Arc::new(NullSink),
     )
@@ -515,6 +520,29 @@ fn the_card_says_when_the_daemons_program_is_gone() {
     let back = ouro();
     assert_eq!(back["daemonAnswers"], false);
     assert!(back.get("daemonProgramGone").is_none() && back.get("daemonKilledBy").is_none());
+
+    // A later loss isn't blamed on who caused an earlier one, however quickly that was mended.
+    std::fs::remove_file(exe("ouro-v2")).unwrap();
+    assert_eq!(ouro()["daemonKilledBy"], "wdavdaemon");
+    std::fs::write(exe("ouro-v2"), "").unwrap();
+    up.store(true, Ordering::SeqCst);
+    drop(daemon);
+    assert!(sense.client().wait_connected(Duration::from_secs(10)));
+    assert_eq!(ouro()["daemonAnswers"], true);
+    std::fs::write(dir.path().join("launchd.log"), "").unwrap();
+    std::fs::remove_file(exe("ouro-v2")).unwrap();
+    up.store(false, Ordering::SeqCst);
+    host.drop_connection();
+    let until = Instant::now() + Duration::from_secs(10);
+    let later = loop {
+        let card = ouro();
+        if card["daemonAnswers"] == false || Instant::now() > until {
+            break card;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(later["daemonProgramGone"], true);
+    assert!(later.get("daemonKilledBy").is_none(), "{later}");
     sense.stop();
 }
 

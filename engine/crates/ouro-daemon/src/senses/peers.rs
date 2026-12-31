@@ -15,7 +15,8 @@
 //! A peer whose card says that its `ouro-v2` program is gone ([`Fault::Program`]) can't be restarted
 //! or asked anything there. The agent is told that instead, also when it is found after the peer
 //! went dark (`a2a <peer> program-gone <machine>`), and that putting back what security software
-//! removed is for the machine's owner to decide.
+//! removed is for the machine's owner to decide. Once the file is back and the peer still isn't, it is
+//! told that too (`a2a <peer> program-back <machine>`).
 //!
 //! The machine is asked at every check until the card answers, so either verdict is corrected: a
 //! peer that goes down behind a broken link is dark within minutes, and a dark one whose daemon
@@ -161,6 +162,9 @@ pub struct Seen {
     /// It is dark, and the agent was told that.
     #[serde(default)]
     pub program_told: bool,
+    /// Checks in a row that found the program there again since.
+    #[serde(default)]
+    pub program_back: u32,
     /// How many checks it may miss for the planned work last seen on its machine.
     #[serde(default)]
     pub planned: u32,
@@ -575,7 +579,7 @@ pub fn observe(
         (seen.down, seen.flips) = (0, 0);
         (seen.planned, seen.worked) = (0, 0);
         (seen.dark, seen.link_broken, seen.daemon_down) = (false, false, false);
-        (seen.sense_told, seen.program_told) = (false, false);
+        (seen.sense_told, seen.program_told, seen.program_back) = (false, false, 0);
         return told.then(|| line("back")).flatten();
     }
     seen.misses = seen.misses.saturating_add(1);
@@ -630,17 +634,30 @@ pub fn observe(
         // Told already where to look, which the daemon's answer doesn't change.
         let known = seen.sense_told && seen.fault() == Fault::Sense;
         seen.flips += u32::from(seen.dark);
-        (seen.sense_told, seen.program_told) = (false, false);
+        (seen.sense_told, seen.program_told, seen.program_back) = (false, false, 0);
         (seen.dark, seen.link_broken, seen.daemon_down) = (false, true, false);
         return if known { None } else { line("link-broken") };
     }
     let down = seen.down >= SETTLED;
     if seen.dark {
         seen.daemon_down |= down;
-        // What the agent was told to do, such as a restart, can't work.
-        let news = seen.program_gone && !seen.program_told;
-        seen.program_told |= news;
-        return news.then(|| line("program-gone")).flatten();
+        if seen.program_gone {
+            // What the agent was told to do, such as a restart, can't work.
+            let news = !seen.program_told;
+            (seen.program_told, seen.program_back) = (true, 0);
+            return news.then(|| line("program-gone")).flatten();
+        }
+        // Its sense no longer says so, or `ouro-v2` itself answered ssh. The daemon gets time to
+        // start before the agent hears that starting it can work again.
+        if seen.program_told && (seen.sense_alone || runs == Some(false)) {
+            seen.program_back = seen.program_back.saturating_add(1);
+            if seen.program_back >= DARK_AFTER {
+                (seen.program_told, seen.program_back) = (false, 0);
+                seen.sense_told = seen.fault() == Fault::Sense;
+                return line("program-back");
+            }
+        }
+        return None;
     }
     // A daemon that keeps crashing is caught running now and then, so how often it was down counts
     // too, and a peer nothing was said of yet isn't left in doubt for long.
@@ -766,7 +783,7 @@ pub fn recovery(
             return format!(
                 "Whether the fault is on your side or the peer's isn't known, and neither is its \
                  machine: {url} goes through this one. Start on your own side: {own_side}. Only if \
-                 your side is right, turn to the agent itself."
+                 your side is right, turn to the agent itself. {lost}"
             );
         }
         Fault::Unknown => {}
@@ -775,8 +792,7 @@ pub fn recovery(
         Some(true) => format!(
             "{host} is still on the tailnet, so the machine is up: ssh in and run `ouro-v2 status`. \
              If an upgrade or restart of the agent is running there, let it finish and check \
-             again; restart the agent's daemon only if it isn't running, or runs and stays silent. \
-             {lost}"
+             again; restart the agent's daemon only if it isn't running, or runs and stays silent."
         ),
         Some(false) => format!(
             "{host} is off the tailnet too, so the machine is down or frozen, unless \
@@ -795,7 +811,7 @@ pub fn recovery(
     format!(
         "Whether the fault is on your side or on {host} isn't known: this machine couldn't find out \
          whether the agent's daemon runs there. Start on your own side: {own_side}. Only if your \
-         side is right, turn to {host}: {state} If ssh doesn't answer, {next} If {host} and its \
+         side is right, turn to {host}: {state} {lost} If ssh doesn't answer, {next} If {host} and its \
          agent are both up and {url} won't reach them again, and both agents use a relay, take the \
          `url` out and restart this agent: messages then go straight to the relay, and nothing \
          watches whether that peer is up."

@@ -468,7 +468,9 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
                     "daemonAnswers": daemon_answers,
                 }}
             });
-            if !daemon_answers && let Some(gone) = ctx.daemon_program.gone() {
+            if daemon_answers {
+                ctx.daemon_program.answers();
+            } else if let Some(gone) = ctx.daemon_program.gone() {
                 card["metadata"]["ouro"]["daemonProgramGone"] = json!(true);
                 if let Some(by) = gone.killed_by {
                     card["metadata"]["ouro"]["daemonKilledBy"] = json!(by);
