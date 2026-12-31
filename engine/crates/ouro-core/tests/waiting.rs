@@ -236,6 +236,10 @@ fn rest_knows_reported_sends_before_the_first_choice_and_after_tools() {
             .all(|door| door.starts_with("No send_message has reported success"))
     );
     assert!(doors[3].starts_with("send_message reported success"));
+    // A final text reaches them only until something was sent there, so only then is it named.
+    let names_final_text = |door: &&str| door.contains("your final text is sent to this chat");
+    assert!(doors[..3].iter().all(names_final_text), "{doors:?}");
+    assert!(!names_final_text(&doors[3]), "{}", doors[3]);
 }
 
 #[test]
