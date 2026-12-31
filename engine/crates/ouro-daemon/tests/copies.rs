@@ -7933,6 +7933,7 @@ mod only_one_has {
     use super::*;
     use ouro_sense_sdk::{ActionName, ActionRequest, ActionResult};
     use std::io::BufRead;
+    use std::sync::atomic::AtomicUsize;
 
     /// A Find My: what it was asked, and what it answers.
     #[derive(Clone)]
@@ -8315,6 +8316,131 @@ mod only_one_has {
         timed("text-3", &both[1..]);
     }
 
+    /// The end of the read `asked` began on `from`, asked for again while it goes on.
+    fn until_read(
+        (w, up): (&World, &[&Copy]),
+        from: &Copy,
+        input: &Value,
+        mut asked: JoinHandle<Result<Value, String>>,
+    ) -> Result<Value, String> {
+        loop {
+            let said = until_sent(w, up, asked);
+            let goes_on = |v: &Value| v.as_str().is_some_and(|s| s.starts_with("Still reading"));
+            if !said.as_ref().is_ok_and(goes_on) {
+                return said;
+            }
+            asked = asks(from, "read_chat", input.clone());
+        }
+    }
+
+    #[test]
+    fn a_slow_read_on_another_machine_goes_on_there_and_its_answer_arrives() {
+        let w = World::new();
+        let folder = w.home("mini").join(".ouro-cli/imsg");
+        std::fs::create_dir_all(&folder).unwrap();
+        let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
+        let (held, methods) = (Arc::new(Mutex::new(())), Arc::new(Mutex::new(Vec::new())));
+        let (hold, log) = (Arc::clone(&held), Arc::clone(&methods));
+        std::thread::spawn(move || {
+            for stream in imsg.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                log.lock().unwrap().push(request["method"].clone());
+                drop(hold.lock().unwrap());
+                let chat = json!({"id": 7, "display_name": "Ski trip", "participants": ["Pat"]});
+                let sent = json!({"created_at": "T1", "sender": "Pat", "text": "at six"});
+                let answer = json!({"result": {"chats": [chat], "messages": [sent]}});
+                writeln!(stream, "{answer}").unwrap();
+            }
+        });
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let up = [&first, &second];
+        w.pass(MINUTE, &up);
+        let input = json!({"chat": "ski trip"});
+        let holding = held.lock().unwrap();
+        let said = until_sent(&w, &up, asks(&second, "read_chat", input.clone())).unwrap();
+        assert!(
+            said.as_str().unwrap().starts_with("Still reading"),
+            "{said}"
+        );
+        // Far past the two minutes a read used to have, and what one call to another Mac has.
+        for _ in 0..40 {
+            w.pass(15 * SECOND, &up);
+            first.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // It is out of reach for a while, and the read ends meanwhile.
+        w.pass(6 * MINUTE, &[&second]);
+        drop(holding);
+        w.pass(MINUTE, &up);
+        let asked = asks(&second, "read_chat", input.clone());
+        let said = until_read((&w, &up), &second, &input, asked).unwrap();
+        let said = said.as_str().unwrap();
+        assert!(
+            said.starts_with("Read on mini") && said.ends_with("Pat: at six"),
+            "{said}"
+        );
+        assert_eq!(*methods.lock().unwrap(), ["chats.list", "messages.history"]);
+        assert_eq!(left_of_calls(&w), "");
+    }
+
+    #[test]
+    fn a_machine_without_the_chat_reads_once_while_another_still_reads() {
+        let w = World::new();
+        w.bundle("attic");
+        let (held, attic_read) = (Arc::new(Mutex::new(())), Arc::new(AtomicUsize::new(0)));
+        for (machine, name) in [("attic", "Book club"), ("mini", "Ski trip")] {
+            let folder = w.home(machine).join(".ouro-cli/imsg");
+            std::fs::create_dir_all(&folder).unwrap();
+            let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
+            let (hold, reads) = (Arc::clone(&held), Arc::clone(&attic_read));
+            std::thread::spawn(move || {
+                for stream in imsg.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).unwrap();
+                    if machine == "attic" {
+                        reads.fetch_add(1, SeqCst);
+                    } else {
+                        drop(hold.lock().unwrap());
+                    }
+                    let chat = json!({"id": 7, "display_name": name, "participants": ["Pat"]});
+                    let sent = json!({"created_at": "T1", "sender": "Pat", "text": "at six"});
+                    let answer = json!({"result": {"chats": [chat], "messages": [sent]}});
+                    writeln!(stream, "{answer}").unwrap();
+                }
+            });
+        }
+        let (attic, mini, studio) = (w.start("attic"), w.start("mini"), w.start("studio"));
+        let up = [&attic, &mini, &studio];
+        w.pass(MINUTE, &up);
+        let input = json!({"chat": "ski trip"});
+        let holding = held.lock().unwrap();
+        let said = until_sent(&w, &up, asks(&studio, "read_chat", input.clone())).unwrap();
+        assert!(
+            said.as_str().unwrap().starts_with("Still reading"),
+            "{said}"
+        );
+        // Long enough for several rounds of asking.
+        for _ in 0..40 {
+            w.pass(15 * SECOND, &up);
+            attic.copies.make_calls();
+            mini.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(holding);
+        let asked = asks(&studio, "read_chat", input.clone());
+        let said = until_read((&w, &up), &studio, &input, asked).unwrap();
+        let said = said.as_str().unwrap();
+        assert!(
+            said.starts_with("Read on mini") && said.ends_with("Pat: at six"),
+            "{said}"
+        );
+        assert_eq!(attic_read.load(SeqCst), 1);
+    }
+
     #[test]
     fn a_friend_texting_from_a_new_number_is_known_by_a_card_on_the_other_machine() {
         let w = World::new();
@@ -8399,7 +8525,13 @@ mod only_one_has {
         let up = [&first, &second];
         w.pass(MINUTE, &up);
 
-        let out = until_sent(&w, &up, asks(&second, "read_chat", json!({}))).unwrap();
+        let out = until_read(
+            (&w, &up),
+            &second,
+            &json!({}),
+            asks(&second, "read_chat", json!({})),
+        );
+        let out = out.unwrap();
         let out = out.as_str().unwrap();
         assert!(
             out.starts_with("Read on mini") && out.contains("chat 7: \"Ski trip\""),
@@ -8408,8 +8540,9 @@ mod only_one_has {
         let here = tool_on(&first, "read_chat", json!({})).unwrap();
         assert!(!here.as_str().unwrap().contains("Read on"), "{here}");
         // A chat's files come along, and nothing of them stays on the way.
-        let asked = asks(&second, "read_chat", json!({"chat": 7, "files": "all"}));
-        let out = until_sent(&w, &up, asked).unwrap();
+        let files_of = json!({"chat": 7, "files": "all"});
+        let asked = asks(&second, "read_chat", files_of.clone());
+        let out = until_read((&w, &up), &second, &files_of, asked).unwrap();
         let (list, brought) = out.as_str().unwrap().rsplit_once(": ").unwrap();
         assert!(
             list.contains("gone.heic: gone from this Mac's Messages\n"),
@@ -8442,7 +8575,7 @@ mod only_one_has {
         };
         // What an answer cut short by a restart left is replaced, never taken for this one's.
         put(files);
-        let out = until_sent(&w, &up, asked).unwrap();
+        let out = until_read((&w, &up), &second, &files_of, asked).unwrap();
         let brought = out.as_str().unwrap().rsplit_once(": ").unwrap().1;
         assert_eq!(std::fs::read_to_string(brought).unwrap(), "two skis");
         std::fs::remove_dir_all(Path::new(brought).parent().unwrap()).unwrap();
@@ -8453,8 +8586,9 @@ mod only_one_has {
         first.copies.make_calls();
         assert_eq!(left_of_calls(&w), "");
         // What the reader says of a chat it doesn't have is about that machine.
-        let asked = asks(&second, "read_chat", json!({"chat": "book club"}));
-        let why = until_sent(&w, &up, asked).unwrap_err();
+        let club = json!({"chat": "book club"});
+        let asked = asks(&second, "read_chat", club.clone());
+        let why = until_read((&w, &up), &second, &club, asked).unwrap_err();
         assert!(
             why.starts_with("mini said: no chat on this Mac is called"),
             "{why}"
@@ -8472,24 +8606,117 @@ mod only_one_has {
 
     /// Answers `imsg`'s reads in the home folder `home` with what `has` holds by then.
     fn imsg_in(home: &Path, has: &Arc<Mutex<Value>>) {
+        slow_imsg_in(home, has, &Arc::default());
+    }
+
+    /// The same, which answers nothing while `held` is locked.
+    fn slow_imsg_in(home: &Path, has: &Arc<Mutex<Value>>, held: &Arc<Mutex<()>>) {
         let folder = home.join(".ouro-cli/imsg");
         std::fs::create_dir_all(&folder).unwrap();
         let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
-        let has = Arc::clone(has);
+        let (has, held) = (Arc::clone(has), Arc::clone(held));
         std::thread::spawn(move || {
             for mut stream in imsg.incoming().flatten() {
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
+                drop(held.lock().unwrap());
                 let answer = json!({"result": *has.lock().unwrap()});
                 let _ = writeln!(stream, "{answer}");
             }
         });
     }
 
-    #[test]
-    fn a_person_with_a_login_here_is_read_here_first_and_on_the_other_mac_for_the_rest() {
+    /// Lets the login whose home is `agent` read the Messages of the one whose home is `person`,
+    /// by a door in the folder this gives.
+    fn open_door(agent: &Path, person: PathBuf) -> PathBuf {
         use ouro_daemon::hands::messages::door;
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let me = agent.metadata().unwrap().uid();
+        let theirs = agent
+            .with_file_name("Shared")
+            .join(format!("ouro-messages-{me}-for-{me}"));
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // And the agent said yes to reading from that login.
+        let id = std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        let login = String::from_utf8(id.stdout).unwrap();
+        let reads = agent.join(".ouro-cli/imsg");
+        std::fs::create_dir_all(&reads).unwrap();
+        let folder = theirs.clone();
+        std::fs::write(reads.join("reads-from"), format!("{me} {login}")).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(theirs.join("sock")).unwrap();
+        std::thread::spawn(move || {
+            let id = |_: &str, _: &[&str]| Ok(me.to_string());
+            let named = door::Named {
+                login: "agent".into(),
+                uid: me,
+            };
+            for stream in listener.incoming().flatten() {
+                let _ = door::serve(&id, &person, &named, &stream);
+            }
+        });
+        folder
+    }
+
+    #[test]
+    fn a_kept_answer_of_another_mac_is_not_given_once_a_login_there_shut_its_door() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = World::new();
+        let agent = w.home("mini");
+        std::fs::create_dir_all(&agent).unwrap();
+        let person = agent.with_file_name("pat");
+        let has = Arc::new(Mutex::new(json!({
+            "chats": [{"id": 7, "display_name": "Ski trip", "participants": ["Lee"]}],
+            "messages": [{"created_at": "T1", "sender": "Lee", "text": "at six"}],
+        })));
+        let held = Arc::default();
+        slow_imsg_in(&person, &has, &held);
+        let door = open_door(&agent, person);
+        let mode = |mode| {
+            std::fs::set_permissions(&door, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let (mini, studio) = (w.start("mini"), w.start("studio"));
+        let up = [&mini, &studio];
+        w.pass(MINUTE, &up);
+        let input = json!({"chat": "ski trip"});
+        let ask = || asks(&studio, "read_chat", input.clone());
+        let holding = held.lock().unwrap();
+        let said = until_sent(&w, &up, ask()).unwrap();
+        assert!(
+            said.as_str().unwrap().starts_with("Still reading"),
+            "{said}"
+        );
+        drop(holding);
+        // Its answer reaches studio while nobody asks.
+        for _ in 0..40 {
+            w.pass(15 * SECOND, &up);
+            mini.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Out of reach, mini can't say that it may still be given, so it stays kept.
+        let why = until_sent(&w, &[&studio], ask()).unwrap_err();
+        assert!(why.starts_with("The read has finished, but mini"), "{why}");
+        assert!(!why.contains("at six"), "{why}");
+
+        w.pass(MINUTE, &up);
+        mode(0o777);
+        let why = until_sent(&w, &up, ask()).unwrap_err();
+        assert!(why.contains("no longer lets this one read"), "{why}");
+        assert!(!why.contains("at six"), "{why}");
+
+        // Let in again, it is read afresh once mini has said that it can.
+        mode(0o755);
+        w.pass(MINUTE, &up);
+        let said = until_read((&w, &up), &studio, &input, ask()).unwrap();
+        assert!(said.as_str().unwrap().ends_with("Lee: at six"), "{said}");
+    }
+
+    #[test]
+    fn a_person_with_a_login_here_is_read_here_first_and_on_the_other_mac_for_the_rest() {
         let w = World::new();
         let chat = |id: u64, name: &str, at: &str| json!({"id": id, "display_name": name, "participants": ["+15550142", "lee@example.com"], "last_message_at": at});
         let message =
@@ -8509,38 +8736,14 @@ mod only_one_has {
             "messages": [message("2026-12-22T09:00:00Z", "newer words")],
         })));
         imsg_in(&person, &near);
-        let me = agent.metadata().unwrap().uid();
-        let theirs = agent
-            .with_file_name("Shared")
-            .join(format!("ouro-messages-{me}-for-{me}"));
-        std::fs::create_dir_all(&theirs).unwrap();
-        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // And the agent said yes to reading from that login.
-        let id = std::process::Command::new("/usr/bin/id")
-            .arg("-un")
-            .output()
-            .unwrap();
-        let login = String::from_utf8(id.stdout).unwrap();
-        let reads = agent.join(".ouro-cli/imsg");
-        std::fs::create_dir_all(&reads).unwrap();
-        std::fs::write(reads.join("reads-from"), format!("{me} {login}")).unwrap();
-        let listener = std::os::unix::net::UnixListener::bind(theirs.join("sock")).unwrap();
-        std::thread::spawn(move || {
-            let id = |_: &str, _: &[&str]| Ok(me.to_string());
-            let named = door::Named {
-                login: "agent".into(),
-                uid: me,
-            };
-            for stream in listener.incoming().flatten() {
-                let _ = door::serve(&id, &person, &named, &stream);
-            }
-        });
+        let theirs = open_door(&agent, person);
 
         let (mini, studio) = (w.start("mini"), w.start("studio"));
         let up = [&mini, &studio];
         w.pass(MINUTE, &up);
         let read = |input: Value| {
-            let said = until_sent(&w, &up, asks(&studio, "read_chat", input));
+            let asked = asks(&studio, "read_chat", input.clone());
+            let said = until_read((&w, &up), &studio, &input, asked);
             said.map(|said| said.as_str().unwrap().to_string())
         };
 

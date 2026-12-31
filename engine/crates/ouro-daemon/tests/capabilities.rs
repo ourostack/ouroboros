@@ -916,6 +916,7 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
             session_locks: Default::default(),
             steering: None,
             copies: Arc::default(),
+            wakes: Arc::default(),
             extra: Vec::new(),
         });
 
