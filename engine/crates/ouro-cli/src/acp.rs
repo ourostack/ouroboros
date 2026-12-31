@@ -753,7 +753,10 @@ mod tests {
             let cancel = cancel.clone();
             let wait = std::iter::once_with(move || {
                 let deadline = Instant::now() + STUCK * 2;
-                while !cancel.is_cancelled() && Instant::now() < deadline {
+                while !cancel.is_cancelled() {
+                    if Instant::now() >= deadline {
+                        return Err(ModelError::Invalid("the cancel never came".into()));
+                    }
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(ModelError::Cancelled)
@@ -801,9 +804,12 @@ mod tests {
             self.stream.write_all(line.as_bytes()).unwrap();
         }
 
+        #[track_caller]
         fn recv(&mut self) -> Value {
             let mut line = String::new();
-            self.lines.read_line(&mut line).unwrap();
+            self.lines
+                .read_line(&mut line)
+                .expect("the driver's next line");
             serde_json::from_str(&line).unwrap()
         }
 
@@ -815,6 +821,7 @@ mod tests {
         }
 
         /// Reads until the reply to `id`; returns it and the updates sent before it.
+        #[track_caller]
         fn until(&mut self, id: u64) -> (Value, Vec<Value>) {
             let mut updates = Vec::new();
             loop {
@@ -835,6 +842,7 @@ mod tests {
         }
 
         /// Reads until the permission request, answers it, and returns the updates before it.
+        #[track_caller]
         fn answer_permission(&mut self, option: &str) -> (Value, Vec<Value>) {
             let mut updates = Vec::new();
             loop {
@@ -982,7 +990,7 @@ mod tests {
             let session = editor.session.clone();
             editor.send(json!({"jsonrpc": "2.0", "method": "session/cancel",
                 "params": {"sessionId": session}}));
-            // A model that isn't stopped outlasts the editor's wait, so this read fails.
+            // A model that isn't stopped outlasts the editor's wait, or says no cancel came.
             let (done, after) = editor.until(id);
             assert_eq!(done["result"]["stopReason"], "cancelled", "{done}");
             assert!(
