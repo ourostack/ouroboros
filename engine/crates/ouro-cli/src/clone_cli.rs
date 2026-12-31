@@ -370,6 +370,7 @@ impl Coming {
         let (agents, aside): (Vec<_>, Vec<_>) =
             all_here().into_iter().partition(|(_, named)| *named);
         // Its daemon outlives the new name, and this computer's copies don't hear of each other.
+        // It also saves to its old path, so a folder of that name can be back.
         let runs = |(folder, _): &(PathBuf, bool)| {
             same(folder) && !matches!(Reached::look(folder, SOON), Reached::Gone)
         };
@@ -382,7 +383,7 @@ impl Coming {
                     folder.display()
                 ),
                 format!(
-                    "give that folder its old name back, which ends in `.ouro`, run `{TOOL_NAME} down --agent` with that name, and rename it again; then {}",
+                    "if a folder with its old name, which ends in `.ouro`, is there again, move that one somewhere else first (the running agent makes it). Give this folder its old name back, run `{TOOL_NAME} down --agent` with that name without `.ouro`, and rename it again; then {}",
                     self.once_more()
                 ),
             );
@@ -459,7 +460,7 @@ impl Coming {
                 self.name, self.shown
             ),
             format!(
-                "on the computer that runs it, set `sync.enabled` to true in its agent.json and restart it, and a few minutes later {}. If its folder there has no git remote called `origin`, as when only its first backup was made, its sync can't reach {}, so stop it there for good, with the agent's name there (its folder's name without `.ouro`) for NAME: run `{TOOL_NAME} down --agent NAME` and then, or it starts again at the next login, on a Mac `rm -f ~/Library/LaunchAgents/{job}.plist ~/Library/LaunchAgents/{job}.minder.plist`, or on Linux `systemctl --user disable ouro-v2-daemon-NAME.service ouro-v2-minder-NAME.timer`. It then goes on here from what {} holds. Once no other computer runs it, {}",
+                "on the computer that runs it, set `sync.enabled` to true in its agent.json and restart it, and a few minutes later {}. If its folder there has no git remote called `origin`, as when only its first backup was made, its sync can't reach {}, so stop it there for good, with the agent's name there (its folder's name without `.ouro`) for NAME: run `{TOOL_NAME} down --agent NAME` and then, or it starts again at the next login, on a Mac `rm -f ~/Library/LaunchAgents/\"{job}.plist\" ~/Library/LaunchAgents/\"{job}.minder.plist\"`, or on Linux `systemctl --user disable ouro-v2-daemon-NAME.service` and `systemctl --user disable ouro-v2-minder-NAME.timer` (it's fine if that one isn't there). It then goes on here from what {} holds. Once no other computer runs it, {}",
                 self.once_more(),
                 self.shown,
                 self.shown,

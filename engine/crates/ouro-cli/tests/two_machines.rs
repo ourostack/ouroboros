@@ -744,6 +744,8 @@ fn a_clone_never_makes_two_that_answer_and_takes_a_new_sign_in() {
     let (_, said) = clone_to(&home, &[remote, "--stopped-there"]);
     assert_eq!(code(&said), "already_here", "{said}");
     assert!(said.to_string().contains("still runs from"), "{said}");
+    let fix = said["error"]["fix"].as_str().unwrap();
+    assert!(fix.contains("move that one somewhere else first"), "{fix}");
     assert!(!kept.join("ada.ouro").exists());
     drop(daemon);
     std::fs::remove_file(state.join("daemon.json")).unwrap();
