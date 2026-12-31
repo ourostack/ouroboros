@@ -1114,6 +1114,15 @@ impl<'a> InTurn<'a> {
         }
     }
 
+    /// [`Self::heeds_its_chat`] for a job that goes on from `history` after a yes. What it was told
+    /// while it waited is read before the calls that came with the one the yes allowed.
+    pub(crate) fn heeds_its_chat_again(&self, history: &[Message], cancel: &CancelToken) {
+        if self.key.1.starts_with("scheduled:") && !self.news(history).is_empty() {
+            self.read.store(u64::MAX, Ordering::SeqCst);
+        }
+        self.heeds_its_chat(cancel);
+    }
+
     /// The news held for this turn that `history` doesn't show yet, to call at each step.
     pub(crate) fn news(&self, history: &[Message]) -> Vec<String> {
         // First, so that words which come meanwhile count as unread.

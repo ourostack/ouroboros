@@ -382,32 +382,32 @@ fn a_job_that_deliberately_rests_is_not_asked_for_another_result() {
     }
 }
 
+/// A step that needs a yes.
+struct Step(Arc<AtomicUsize>);
+
+impl ToolExecutor for Step {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new(
+                "synthetic_step",
+                "Record a fictional approved step",
+                json!({"type": "object"}),
+            )
+            .with_effect(Effect::Consequential, true),
+        ]
+    }
+
+    fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        assert!(ctx.approved);
+        self.0.fetch_add(1, Ordering::SeqCst);
+        ToolOutcome::ok("The fictional step was recorded.")
+    }
+}
+
 #[test]
 fn an_approved_job_still_owes_a_result_without_repeating_the_approved_effect() {
     use ouro_core::policy::ApprovalAnswer;
-    use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
     use ouro_mind::LaneName;
-
-    struct Step(Arc<AtomicUsize>);
-
-    impl ToolExecutor for Step {
-        fn descriptors(&self) -> Vec<ToolDescriptor> {
-            vec![
-                ToolDescriptor::new(
-                    "synthetic_step",
-                    "Record a fictional approved step",
-                    json!({"type": "object"}),
-                )
-                .with_effect(Effect::Consequential, true),
-            ]
-        }
-
-        fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
-            assert!(ctx.approved);
-            self.0.fetch_add(1, Ordering::SeqCst);
-            ToolOutcome::ok("The fictional step was recorded.")
-        }
-    }
 
     for ending in ["blank", "answer", "rest"] {
         let effects = Arc::new(AtomicUsize::new(0));
@@ -1579,6 +1579,73 @@ fn a_job_changes_nothing_while_its_chat_has_an_unread_message() {
         assert!(told, "{heard:#?}");
         assert_eq!(w.sent().len(), 1);
     }
+}
+
+#[test]
+fn a_job_that_goes_on_after_a_yes_reads_its_chat_first_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let w = world_with_tool(
+        model(|_, request| {
+            let of_the_job = |m: &Message| m.text().contains("This job was handed to you");
+            Ok(if request.messages.iter().any(of_the_job) {
+                call("step", "synthetic_step", json!({}))
+            } else if has_result(request) {
+                say("On it.")
+            } else {
+                call("off", "hand_off", comparison())
+            })
+        }),
+        Some(Arc::new(Step(Arc::default()))),
+    );
+    let req = text_from_nora("teams", Trust::Family, "compare the trams");
+    let chat = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    w.daemon.run_turn_arc(&req, chat).unwrap();
+    w.settle();
+    let jobs = w.arc().list_scheduled_tasks().unwrap();
+    let id = jobs.iter().find(|t| t.id.starts_with("handoff-")).unwrap();
+    let id = id.id.clone();
+    let approvals = w.daemon.approvals_snapshot().unwrap();
+    let approval = &approvals["approvals"][0];
+    let answer = ouro_core::policy::ApprovalAnswer {
+        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+        digest: approval["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let (daemon, file) = (Arc::clone(&w.daemon), ran.clone());
+    let turn = Arc::new(std::sync::Mutex::new(None));
+    let open = Arc::clone(&turn);
+    let resumed = ScriptedModel::new(move |n, _| {
+        if n > 0 {
+            return Ok(say("I left the file alone."));
+        }
+        let (started, starts) = std::sync::mpsc::channel();
+        let (daemon, seen, id) = (Arc::clone(&daemon), file.clone(), id.clone());
+        *open.lock().unwrap() = Some(std::thread::spawn(move || {
+            let model = ScriptedModel::new(move |_, request| {
+                let _ = started.send(());
+                if has_result(request) {
+                    return Ok(say("I told it."));
+                }
+                std::thread::sleep(Duration::from_millis(1_500));
+                assert!(!seen.exists(), "it changed something before Nora was read");
+                let words = json!({"id": id, "say": "Don't touch the file."});
+                Ok(call("tell", "hand_off", words))
+            });
+            let req = text_from_nora("teams", Trust::Family, "one more thing");
+            daemon.run_turn_arc(&req, model).unwrap();
+        }));
+        starts.recv_timeout(Duration::from_secs(30)).unwrap();
+        let command = format!("touch '{}'", file.display());
+        Ok(call("own", "shell", json!({"command": command})))
+    });
+    let model = Arc::clone(&resumed) as Arc<dyn ModelExecutor>;
+    let lane = ouro_mind::LaneName::Outward;
+    let result = w.daemon.decide_approval_arc(&answer, None, lane, model);
+    assert_eq!(result.unwrap().text, "I left the file alone.");
+    turn.lock().unwrap().take().unwrap().join().unwrap();
+    assert!(!ran.exists(), "it did what Nora had just stopped");
 }
 
 #[test]
