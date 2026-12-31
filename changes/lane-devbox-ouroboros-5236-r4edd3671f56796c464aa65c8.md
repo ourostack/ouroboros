@@ -1,0 +1,1 @@
+Agents working on Ouroboros now read the no-manual-queue-jump rule beside the merge queue guidance: mark urgent fixes with the appropriate label and leave queue ordering to automation, without restarting builds by jumping ahead.
