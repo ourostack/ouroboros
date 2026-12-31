@@ -429,6 +429,19 @@ fn a_guest_is_not_told_which_private_files_exist() {
 #[test]
 fn a_friend_who_asks_for_something_private_gets_a_way_to_it_that_works() {
     let w = world();
+    // It may see from the tools' descriptions that it can't look, and never try one.
+    let offered = Offered::default();
+    let mut hello = TurnRequest::new(SAM, "hello");
+    hello.trust = Trust::Friend;
+    w.daemon.run_turn(&hello, &offered).unwrap();
+    let tools = offered.0.into_inner().unwrap();
+    let tool = tools.iter().find(|t| t.name == "family_request").unwrap();
+    assert!(
+        tool.description
+            .contains("asks for something this chat can't open"),
+        "{}",
+        tool.description
+    );
     let look_ups = [
         ("recall_memory", json!({"query": "marmalade"})),
         ("read_file", json!({"path": "quince/robin.md"})),
@@ -538,6 +551,14 @@ fn a_review_is_told_where_to_answer_by_the_records_and_not_by_the_request() {
     assert!(asked_in("habit:night", Trust::Own).is_null());
 }
 
+/// In the receipt of a request just left, for whoever is about to answer the person who asked.
+const HOW_TO_ANSWER: &str = "in one short line";
+
+fn says_how_to_answer(receipt: &Value) -> bool {
+    let note = receipt["note"].as_str();
+    note.is_some_and(|n| n.contains(HOW_TO_ANSWER))
+}
+
 #[test]
 fn a_repeated_request_says_whether_an_answer_is_still_coming() {
     let ask = |w: &World| {
@@ -569,6 +590,10 @@ fn a_repeated_request_says_whether_an_answer_is_still_coming() {
         assert_eq!(again["id"], first["id"]);
         let coming = end == "still due";
         assert_eq!(again["answer_coming"], coming, "{end}: {again}");
+        assert_eq!(says_how_to_answer(&again), coming, "{end}: {again}");
+        let checked = json!({"id": first["id"]});
+        let (checked, _) = w.call(SAM, Trust::Friend, "family_request", checked);
+        assert!(!checked.contains(HOW_TO_ANSWER), "{end}: {checked}");
         let warned = again["note"]
             .as_str()
             .is_some_and(|n| n.contains("nothing more starts"));
@@ -600,10 +625,20 @@ fn nobody_is_promised_an_answer_in_a_session_no_sense_writes_in() {
         assert!(!failed, "{left}");
         let left: Value = serde_json::from_str(&left).unwrap();
         assert_eq!(left["status"], "pending", "{left}");
+        let coming = left["answer_coming"] == true;
+        assert_eq!(says_how_to_answer(&left), coming, "{left}");
+        let warned = left["note"].as_str().unwrap().contains("don't promise");
+        assert_eq!(warned, !coming, "{left}");
         let seen = family_requests(&w, json!({"id": left["id"]}));
-        (left["answer_coming"] == true, !seen["asked_in"].is_null())
+        (coming, !seen["asked_in"].is_null())
     };
-    for session in ["acp:editor-1", "cli:sam", "mcp:tool", "glasses:sam"] {
+    for session in [
+        "acp:editor-1",
+        "cli:sam",
+        "mcp:tool",
+        "glasses:sam",
+        "habit:night",
+    ] {
         // Its own turns are in the journal too, without a sense.
         for _ in 0..2 {
             assert_eq!(leave(session), (false, false), "{session}");
@@ -1163,6 +1198,12 @@ fn a_family_request_needs_a_private_review_and_the_first_decision_stands() {
     ] {
         assert!(w.call(SAM, trust, "family_request", input).1);
     }
+    let extra = json!({"id":id, "status":"done", "reason":"Sent it"});
+    let (text, failed) = w.call("cli", Trust::Family, "family_request", extra);
+    assert!(
+        failed && text.contains("only `id` and `status` for `done`"),
+        "{text}"
+    );
     let (text, failed) = w.call("cli", Trust::Family, "family_request", done);
     assert!(!failed, "{text}");
     assert_eq!(
