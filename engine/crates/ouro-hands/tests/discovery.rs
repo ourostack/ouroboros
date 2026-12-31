@@ -130,3 +130,66 @@ fn a_bad_query_says_how_to_try_again() {
         assert!(out.is_error && out.content.contains("find_tools") && out.media.is_empty());
     }
 }
+
+#[test]
+fn a_child_only_hears_about_skills_it_can_load() {
+    use ouro_core::subagent::NarrowedTools;
+    use ouro_hands::{CompositeTools, SkillTools, skills::SkillRegistry};
+
+    let skills = Arc::new(SkillTools::new(Arc::new(
+        SkillRegistry::builder().with_builtin().build().unwrap(),
+    )));
+    struct Read;
+    impl ToolExecutor for Read {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![ToolDescriptor::new("read_file", "Read a file", json!({}))]
+        }
+        fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+            panic!("search must not read a file")
+        }
+    }
+    let base = Arc::new(CompositeTools::new(vec![Arc::new(Read), skills.clone()]));
+    let ctx = ToolContext {
+        bundle_id: "synthetic".into(),
+        session_id: "child".into(),
+        trust: Trust::Own,
+        subagent_depth: 1,
+        approved: false,
+        action_key: None,
+    };
+    for allowed in [false, true] {
+        let mut names = vec!["read_file".into()];
+        if allowed {
+            names.push("load_skill".into());
+        }
+        let child = Hidden::new(Arc::new(NarrowedTools::new(base.clone(), names)), Some(&[]))
+            .with_skills(skills.clone());
+        let tools = offered_tools(&child, ctx.trust);
+        let search = tools.iter().find(|t| t.name == "find_tools").unwrap();
+        assert!(search.description.contains("read_file"));
+        assert_eq!(search.description.contains("load_skill"), allowed);
+        let call = |name: &str, input| {
+            child.execute(
+                &ToolCall {
+                    id: "query".into(),
+                    name: name.into(),
+                    input,
+                },
+                &ctx,
+            )
+        };
+        let out = call("find_tools", json!({"names":["skill-management"]}));
+        assert_eq!(out.is_error, !allowed, "{out:?}");
+        assert_eq!(out.content.contains("load_skill"), allowed);
+        assert_eq!(
+            out.media.iter().any(
+                |b| matches!(b,ContentBlock::ToolReference{tool_name} if tool_name=="load_skill")
+            ),
+            allowed
+        );
+        if allowed {
+            let result = call("load_skill", json!({"name":"skill-management"}));
+            assert!(!result.is_error && result.content.contains("# Skill: skill-management"));
+        }
+    }
+}

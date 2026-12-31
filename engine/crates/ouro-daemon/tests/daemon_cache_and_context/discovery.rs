@@ -724,6 +724,127 @@ fn a_short_inactive_reference_stays_when_a_later_listing_makes_room() {
 }
 
 #[test]
+fn existing_find_and_use_tools_keep_their_names_beside_a_compact_catalog() {
+    use ouro_providers::{
+        FakeResponse, FakeTransport, OpenAiCompatConfig, OpenAiCompatibleProvider,
+        OpenAiResponsesProvider, ResponsesConfig,
+    };
+    for (responses, visible) in [(false, true), (true, true), (false, false), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["find_tools", "find_tools_2", "use_tool", "use_tool_2"];
+        let front = if visible { &names[..] } else { &[] };
+        let root = bundle(dir.path(), json!({"desk":false, "frontTools":front}));
+        let mut catalog = Fictional::catalog();
+        catalog.0.extend(
+            names.map(|name| ToolDescriptor::new(name, "Original tool", json!({"type":"object"}))),
+        );
+        let d = daemon(&root).0.with_extra_tools(Arc::new(catalog));
+        let transport = Arc::new(FakeTransport::new());
+        let invoke = |name: &'static str| {
+            let input = json!({"record":"sample"});
+            if front.contains(&name) {
+                (name, input)
+            } else {
+                ("use_tool_3", json!({"name":name,"input":input}))
+            }
+        };
+        let calls = [
+            (
+                "find_tools_3",
+                json!({"names":["library_queue","find_tools","use_tool"]}),
+            ),
+            invoke("find_tools"),
+            invoke("use_tool"),
+            invoke("library_queue"),
+        ];
+        for (index, (name, args)) in calls.into_iter().enumerate() {
+            let id = format!("c{index}");
+            let arguments = args.to_string();
+            let (event, end) = if responses {
+                (
+                    json!({"type":"response.output_item.done","item":{
+                    "type":"function_call","call_id":id,"name":name,"arguments":arguments}}),
+                    json!({"type":"response.completed","response":{}}),
+                )
+            } else {
+                (
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,
+                    "function":{"name":name,"arguments":arguments}}]}}]}),
+                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+                )
+            };
+            transport.push(FakeResponse::sse(&format!(
+                "data: {event}\n\ndata: {end}\n\n"
+            )));
+        }
+        let model: Box<dyn ModelExecutor> = if responses {
+            transport.push(FakeResponse::sse("data: {\"type\":\"response.output_text.delta\",\"delta\":\"Finished.\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n"));
+            Box::new(OpenAiResponsesProvider::new(
+                ResponsesConfig::openai("test-key"),
+                transport.clone(),
+            ))
+        } else {
+            transport.push(FakeResponse::sse("data: {\"choices\":[{\"delta\":{\"content\":\"Finished.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+            Box::new(OpenAiCompatibleProvider::new(
+                OpenAiCompatConfig::generic("compat", "https://compat.test/v1", "test-key"),
+                transport.clone(),
+            ))
+        };
+        assert_completed(
+            &d.run_turn(
+                &turn("collisions", "Check progress", "first"),
+                model.as_ref(),
+            )
+            .unwrap(),
+        );
+        let requests = transport.requests();
+        let opening = requests[0].body_json().unwrap();
+        assert!(opening.to_string().len().div_ceil(4) < 30_000);
+        let tools = opening["tools"].as_array().unwrap();
+        let functions: Vec<_> = tools
+            .iter()
+            .map(|t| if responses { t } else { &t["function"] })
+            .collect();
+        for name in names {
+            assert_eq!(
+                functions
+                    .iter()
+                    .any(|f| f["name"] == name && f["description"] == "Original tool"),
+                visible
+            );
+        }
+        assert!(functions.iter().any(|f| f["name"] == "find_tools_3"
+            && f["description"].as_str().unwrap().contains("library_queue")));
+        assert!(functions.iter().any(|f| f["name"] == "use_tool_3"
+            && f["description"].as_str().unwrap().contains("find_tools_3")));
+        let last = requests.last().unwrap().body_json().unwrap();
+        let history = last[if responses { "input" } else { "messages" }].to_string();
+        assert!(history.contains("use_tool_3 name=library_queue, input schema:"));
+        for name in ["find_tools", "use_tool", "library_queue"] {
+            assert!(
+                history.contains(&format!("processed {name} for sample")),
+                "{name}"
+            );
+        }
+        let report = ouro_daemon::nerves::surface_usage::usage_report(
+            &d.arc_store().unwrap(),
+            NEW_YEAR_MS,
+            1,
+            &[],
+        )
+        .unwrap();
+        let usage = |name: &str| report.iter().find(|u| u.name == name).unwrap();
+        assert_eq!(usage("library_queue").after_search, 1);
+        assert_eq!(usage("find_tools").calls, 1);
+        assert_eq!(usage("find_tools_3").calls, 1);
+        assert_eq!(usage("find_tools").after_search, u64::from(!visible));
+        assert_eq!(usage("use_tool").after_search, u64::from(!visible));
+        assert_eq!(usage("find_tools").searches, 0);
+        assert_eq!(usage("find_tools_3").searches, 1);
+    }
+}
+
+#[test]
 fn a_missing_portable_tool_returns_a_result_beside_a_successful_call() {
     use ouro_providers::{
         FakeResponse, FakeTransport, OpenAiCompatConfig, OpenAiCompatibleProvider,

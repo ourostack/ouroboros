@@ -874,6 +874,9 @@ pub enum FamilyRequirement {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDescriptor {
     pub name: String,
+    /// The catalog search, even if an installed tool already owns `find_tools`.
+    #[serde(skip)]
+    pub is_tool_search: bool,
     /// Unshortened server and local name for comparing MCP tools before wire encoding.
     #[serde(skip)]
     pub mcp_origin: Option<(String, String)>,
@@ -900,6 +903,17 @@ pub struct ToolDescriptor {
     /// It changes something and is still quick enough for the turn that talks with a person.
     #[serde(default)]
     pub in_chat: bool,
+}
+
+/// Keep installed tools at their original names, including on portable wires.
+pub fn available_tool_name(base: &str, tools: &[ToolDescriptor]) -> String {
+    let mut name = base.to_owned();
+    let mut suffix = 2;
+    while tools.iter().any(|tool| tool.name == name) {
+        name = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    name
 }
 
 /// The argument a call sets when running it twice does no harm.
@@ -955,6 +969,7 @@ impl ToolDescriptor {
     pub fn new(name: impl Into<String>, description: impl Into<String>, schema: Value) -> Self {
         Self {
             name: name.into(),
+            is_tool_search: false,
             mcp_origin: None,
             family_requirement: FamilyRequirement::None,
             description: description.into(),

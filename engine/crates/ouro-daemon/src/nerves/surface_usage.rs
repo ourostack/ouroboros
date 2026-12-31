@@ -65,7 +65,7 @@ impl UsageLedger {
         ok: bool,
         bytes: Option<u64>,
     ) {
-        self.record_use(ts_ms, surface, session, ok, bytes, false);
+        self.record_use(ts_ms, surface, session, ok, bytes, None);
     }
 
     fn record_use(
@@ -75,7 +75,7 @@ impl UsageLedger {
         session: &str,
         ok: bool,
         bytes: Option<u64>,
-        after_search: bool,
+        discovery_metric: Option<&str>,
     ) {
         let day = day_from_ms(ts_ms);
         self.prune_before(&day, ts_ms);
@@ -88,8 +88,8 @@ impl UsageLedger {
             let _ = self.store.incr_counter(&format!("{base}:{metric}"), by);
         };
         add("calls", 1);
-        if after_search {
-            add("after_search", 1);
+        if let Some(metric) = discovery_metric {
+            add(metric, 1);
         }
         if let Some(bytes) = bytes {
             add("bytes", bytes);
@@ -162,6 +162,8 @@ pub struct SurfaceUsage {
     pub kind: String,
     pub name: String,
     pub calls: u64,
+    #[serde(skip)]
+    pub searches: u64,
     pub after_search: u64,
     pub errors: u64,
     pub retries: u64,
@@ -242,6 +244,7 @@ pub fn usage_from_counters(
                 kind: surface.kind,
                 name: surface.name,
                 calls: get("calls"),
+                searches: get("searches"),
                 after_search: get("after_search"),
                 errors: get("errors"),
                 retries: get("retries"),
@@ -408,10 +411,18 @@ impl TelemetrySink for LedgerSink {
         };
         if let Some((surface, session, ok)) = surface_use(&event) {
             let bytes = event.attrs.get("bytes").and_then(Value::as_u64);
-            let after_search = event.name == "tool_call"
-                && ok
-                && event.attrs.get("after_search").and_then(Value::as_bool) == Some(true);
-            ledger.record_use(event.ts_ms, &surface, &session, ok, bytes, after_search);
+            let marked = |key: &str| {
+                event.name == "tool_call"
+                    && event.attrs.get(key).and_then(Value::as_bool) == Some(true)
+            };
+            let metric = if marked("tool_search") {
+                Some("searches")
+            } else if ok && marked("after_search") {
+                Some("after_search")
+            } else {
+                None
+            };
+            ledger.record_use(event.ts_ms, &surface, &session, ok, bytes, metric);
         }
     }
 }

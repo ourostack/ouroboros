@@ -5584,9 +5584,9 @@ fn execute_for_bundle(
                         valid: vec!["7".into(), "30".into(), "90".into()],
                     })?,
             };
-            let mut declared: Vec<Surface> = daemon
-                .tool_descriptors()
-                .unwrap_or_default()
+            let tools = daemon.tool_descriptors().unwrap_or_default();
+            let search = ouro_core::available_tool_name("find_tools", &tools);
+            let mut declared: Vec<Surface> = tools
                 .into_iter()
                 .map(|d| Surface {
                     kind: "tool".into(),
@@ -5595,7 +5595,7 @@ fn execute_for_bundle(
                 .collect();
             declared.push(Surface {
                 kind: "tool".into(),
-                name: "find_tools".into(),
+                name: search,
             });
             declared.extend(COMMANDS.iter().map(|c| Surface {
                 kind: "cli".into(),
@@ -5647,10 +5647,7 @@ fn execute_for_bundle(
                 Ok((surfaces, since)) => {
                     let unused = surfaces.iter().filter(|u| u.calls == 0).count();
                     let failing = surfaces.iter().filter(|u| u.errors > 0).count();
-                    let searches = surfaces
-                        .iter()
-                        .find(|u| u.kind == "tool" && u.name == "find_tools")
-                        .map_or(0, |u| u.calls);
+                    let searches: u64 = surfaces.iter().map(|u| u.searches).sum();
                     let uses: u64 = surfaces.iter().map(|u| u.after_search).sum();
                     let text = format!(
                         "ax usage {agent}: {} surface(s) over {days} day(s), counted since {}; {unused} unused, {failing} with errors; searches: {searches}, tools used after search: {uses}",

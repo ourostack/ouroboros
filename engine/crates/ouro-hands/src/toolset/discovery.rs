@@ -4,7 +4,7 @@
 use crate::SkillTools;
 use ouro_core::{
     CancelToken, ContentBlock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
-    Trust, offered_tools,
+    available_tool_name, offered_tools,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -81,11 +81,11 @@ impl Hidden {
         }
     }
 
-    fn find(&self, input: &Value, trust: Trust) -> ToolOutcome {
+    fn find(&self, input: &Value, search: &str, tools: &[ToolDescriptor]) -> ToolOutcome {
         let Ok(query) = serde_json::from_value::<Query>(input.clone()) else {
-            return ToolOutcome::error(
-                "Call find_tools with need (a few words) or names (a list of exact names).",
-            );
+            return ToolOutcome::error(format!(
+                "Call {search} with need (a few words) or names (a list of exact names)."
+            ));
         };
         let need = query.need.trim();
         let wanted: Vec<_> = query
@@ -95,7 +95,9 @@ impl Hidden {
             .filter(|s| !s.is_empty())
             .collect();
         if need.is_empty() && wanted.is_empty() {
-            return ToolOutcome::error("Give find_tools a job in need or exact names in names.");
+            return ToolOutcome::error(format!(
+                "Give {search} a job in need or exact names in names."
+            ));
         }
         let terms = words(need);
         let rank = |name: &str, text: &str| {
@@ -108,11 +110,9 @@ impl Hidden {
             }
             score(&terms, name, text)
         };
-        let mut tools = offered_tools(self, trust);
-        tools.retain(|d| d.name != "find_tools");
         let mut hits = Vec::new();
         let mut servers = BTreeSet::new();
-        for d in &tools {
+        for d in tools {
             if let Some((server, _)) = mcp_name(d) {
                 servers.insert(server);
             }
@@ -251,9 +251,9 @@ impl Hidden {
             }
         }
         if matches.is_empty() {
-            return ToolOutcome::error(
-                "Nothing matched. Try find_tools with other words in need or copy exact names from its description.",
-            );
+            return ToolOutcome::error(format!(
+                "Nothing matched. Try {search} with other words in need or copy exact names from its description."
+            ));
         }
         ToolOutcome::ok_with_media(json!({"matches":matches}).to_string(), references)
     }
@@ -263,10 +263,10 @@ impl ToolExecutor for Hidden {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let mut tools = self.inner.descriptors();
         let mut seen = HashSet::new();
-        tools.retain(|d| d.name != "find_tools" && seen.insert(d.name.clone()));
-        tools.push(ToolDescriptor::new(
-            "find_tools",
-            "Search tools, skills, how-tos and connectors before saying you can't do a job. Give need or names. Call a matching tool next, or load_skill by name.",
+        tools.retain(|d| seen.insert(d.name.clone()));
+        let mut search = ToolDescriptor::new(
+            available_tool_name("find_tools", &tools),
+            "Search tools and connectors before saying you can't do a job. Give need or names. Call a matching tool next.",
             json!({
                 "type":"object",
                 "properties":{
@@ -275,13 +275,19 @@ impl ToolExecutor for Hidden {
                 },
                 "additionalProperties":false
             }),
-        ));
+        );
+        search.is_tool_search = true;
+        tools.push(search);
         tools
     }
 
     fn describe_offered(&self, tools: &mut [ToolDescriptor]) {
         if let Some((find, catalog)) = tools.split_last_mut() {
             self.defer(catalog);
+            if self.skills.is_some() && catalog.iter().any(|t| t.name == "load_skill") {
+                find.description
+                    .push_str(" For skills and how-tos, call load_skill by name.");
+            }
             let mut names: Vec<_> = catalog
                 .iter()
                 .filter(|t| t.defer_loading)
@@ -309,11 +315,15 @@ impl ToolExecutor for Hidden {
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> ToolOutcome {
-        if call.name == "find_tools" {
-            self.find(&call.input, ctx.trust)
-        } else {
-            self.inner.execute_cancellable(call, ctx, cancel)
+        if call.name.starts_with("find_tools") {
+            let tools = offered_tools(self, ctx.trust);
+            if let Some((search, catalog)) = tools.split_last()
+                && call.name == search.name
+            {
+                return self.find(&call.input, &search.name, catalog);
+            }
         }
+        self.inner.execute_cancellable(call, ctx, cancel)
     }
 }
 

@@ -1611,11 +1611,8 @@ pub fn resume_turn_durable_with_liveness(
                         .or(checkpoint.assistant_message_id.as_deref());
                     let batch = CallBatch {
                         calls: &calls,
-                        found: untried_matches(
-                            history,
-                            current_turn_start(history),
-                            &checkpoint.completed,
-                        ),
+                        history,
+                        turn_start: current_turn_start(history),
                         start: checkpoint.call_index,
                         results: checkpoint.completed.clone(),
                         forced: Some((checkpoint.tool_call.clone(), answer.approved)),
@@ -6327,7 +6324,8 @@ fn drive(
         let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
         let batch = CallBatch {
             calls: &calls,
-            found: untried_matches(history, dctx.turn_start, &[]),
+            history,
+            turn_start: dctx.turn_start,
             start: 0,
             results: Vec::new(),
             forced: None,
@@ -6811,6 +6809,7 @@ fn untried_matches(
     history: &[Message],
     mut start: usize,
     completed: &[ContentBlock],
+    search: &str,
 ) -> HashSet<String> {
     // Approval recovery starts at the last user-role message. A harness
     // continuation is still part of the same turn, never a new request.
@@ -6849,7 +6848,7 @@ fn untried_matches(
         let results = history.get(index + 1).map_or(completed, |m| &m.content[..]);
         let calls = paired_results(message, results);
         if index + 1 < history.len()
-            && let Some((_, result)) = calls.iter().rev().find(|(name, _)| *name == "find_tools")
+            && let Some((_, result)) = calls.iter().rev().find(|(name, _)| *name == search)
         {
             let Some(ContentBlock::ToolResult {
                 media,
@@ -6886,6 +6885,11 @@ fn untried_matches(
     HashSet::new()
 }
 
+struct SearchMatches<'a> {
+    search: Option<&'a str>,
+    untried: HashSet<String>,
+}
+
 /// Redacts a finished call's output, runs the post-tool hook, records telemetry and appends
 /// the result, with any context the call's hooks added after it.
 fn settle(
@@ -6895,7 +6899,7 @@ fn settle(
     out: ToolOutcome,
     pre_context: &[String],
     results: &mut Vec<ContentBlock>,
-    found: &mut HashSet<String>,
+    found: &mut SearchMatches<'_>,
 ) {
     let ToolOutcome {
         content,
@@ -6922,7 +6926,9 @@ fn settle(
     let mut usage = event(deps, cfg, "tool_call", Level::Debug)
         .attr("tool", call.name.as_str())
         .attr("is_error", is_error);
-    if !is_error && found.remove(&call.name) {
+    if found.search == Some(call.name.as_str()) {
+        usage = usage.attr("tool_search", true);
+    } else if !is_error && found.untried.remove(&call.name) {
         usage = usage.attr("after_search", true);
     }
     deps.telemetry.emit(usage);
@@ -6963,7 +6969,8 @@ fn note_repeat(
 
 struct CallBatch<'a> {
     calls: &'a [ToolCall],
-    found: HashSet<String>,
+    history: &'a [Message],
+    turn_start: usize,
     start: usize,
     results: Vec<ContentBlock>,
     forced: Option<(ToolCall, bool)>,
@@ -6998,7 +7005,8 @@ fn process_calls(
 ) -> CallStep {
     let CallBatch {
         calls,
-        mut found,
+        history,
+        turn_start,
         start,
         mut results,
         mut forced,
@@ -7010,6 +7018,16 @@ fn process_calls(
         ownership_fence,
     } = batch;
     let descriptors = deps.tools.descriptors();
+    let search = descriptors
+        .iter()
+        .find(|d| d.is_tool_search)
+        .map(|d| d.name.as_str());
+    let mut found = SearchMatches {
+        search,
+        untried: search.map_or_else(HashSet::new, |name| {
+            untried_matches(history, turn_start, &results, name)
+        }),
+    };
     // Unknown tools group with reads: policy refuses them before anything runs.
     let is_read = |name: &str| {
         descriptors
