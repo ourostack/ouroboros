@@ -35,7 +35,7 @@ use crate::{
     load_session_history_authoritative, persist_session_history_cas, sanitize,
 };
 use ouro_arc::{
-    ArcStore, ClaimedScheduledTask, DebouncedSnapshotExporter, HabitInput, HabitReceipt,
+    ArcStore, ClaimedScheduledTask, DebouncedSnapshotExporter, HabitDue, HabitInput, HabitReceipt,
     KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_SCHEDULED_TASKS, Record, ReminderRelay, ScheduleExpr,
     ScheduledTask, bundle_db_path, extract_habit_status, format_iso8601_utc,
 };
@@ -752,18 +752,40 @@ pub(crate) fn writing_for(
     ]))
 }
 
+/// What a run is told when the runs before it were too long for `rhythm`.
+fn slower_than_set(arc: &ArcStore, session: &str, rhythm: &str, now_ms: u64) -> String {
+    match arc.held_up_by_its_runs(session, rhythm, now_ms) {
+        Ok(Some(why)) => format!(
+            "Slower than set: it's set to {rhythm}, but {why}. One runs at a time. If somebody \
+             asked for this rhythm and doesn't know, tell them. Long work passed to a job of its \
+             own would keep it on time.\n"
+        ),
+        _ => String::new(),
+    }
+}
+
 fn build_habit_prompt(
+    arc: &ArcStore,
     rec: &Record,
-    cadence: Option<&str>,
+    due: &HabitDue,
     now_ms: u64,
     trust: Trust,
 ) -> TurnRequest {
     let habit_id = &rec.id;
     let title = rec.body["title"].as_str().unwrap_or(habit_id);
     let body = rec.body["body"].as_str().unwrap_or("");
-    let cadence_line = cadence
+    let mut cadence_line = due
+        .rhythm()
         .map(|c| format!("Rhythm: {c} (yours to change with tune_habit)\n"))
         .unwrap_or_default();
+    if let (Some(cadence), None) = (&due.cadence, due.after_activity_ms) {
+        cadence_line.push_str(&slower_than_set(
+            arc,
+            &format!("habit:{habit_id}"),
+            cadence,
+            now_ms,
+        ));
+    }
     let prompt = format!(
         "[Habit: {title} (id: {habit_id})]\n\
          {cadence_line}\
@@ -932,8 +954,8 @@ pub fn run_habit_now_on_daemon(
     let trust = manual_habit_trust(&rec).map_err(DaemonError::InvalidActionInput)?;
 
     let now_ms = daemon.clock().now_ms();
-    let cadence = arc.habit_due(&rec, now_ms).rhythm();
-    let mut req = build_habit_prompt(&rec, cadence.as_deref(), now_ms, trust);
+    let due = arc.habit_due(&rec, now_ms);
+    let mut req = build_habit_prompt(&arc, &rec, &due, now_ms, trust);
     req.lane = scheduler_lane(daemon);
     req.inbound_key = Some(format!(
         "habit-manual:{habit_id}:{now_ms}-{}",
@@ -1838,7 +1860,7 @@ impl BackgroundScheduler {
                 Some(said)
             })
             .or_else(|| job.as_ref().map(|job| job.answers(&claimed.task.id)))
-            .unwrap_or_default();
+            .unwrap_or_else(|| slower_than_set(arc, &run_session, &claimed.task.schedule, now_ms));
         let prompt = build_scheduled_task_prompt(
             &claimed.task,
             now_ms,
@@ -2370,7 +2392,7 @@ impl BackgroundScheduler {
                 });
             }
 
-            let mut req = build_habit_prompt(&rec, due.rhythm().as_deref(), now_ms, trust);
+            let mut req = build_habit_prompt(arc, &rec, &due, now_ms, trust);
             let mut inbound_key = occurrence_key(arc, &run_session, due_ms);
             if given_up.contains(&inbound_key) {
                 // With no receipt of it, the habit is still due when that run was: this is the
@@ -2822,8 +2844,8 @@ impl HabitRunner for LiveHabitRunner {
         };
 
         let now_ms = self.clock.now_ms();
-        let cadence = self.store.habit_due(&rec, now_ms).rhythm();
-        let mut req = build_habit_prompt(&rec, cadence.as_deref(), now_ms, trust);
+        let due = self.store.habit_due(&rec, now_ms);
+        let mut req = build_habit_prompt(&self.store, &rec, &due, now_ms, trust);
         let prompt = std::mem::take(&mut req.message);
 
         let mut cfg = TurnConfig::new(&bundle.agent.name, &session, lane.as_str(), &model_name);
