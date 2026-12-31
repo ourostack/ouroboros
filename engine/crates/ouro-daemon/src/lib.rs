@@ -5244,6 +5244,72 @@ impl Daemon {
         self.delegate_scoped(parent_session, task, lane, trust, model, None)
     }
 
+    /// Starts stopped owners' checkpointed children even when their original parent turn ended.
+    pub fn resume_subagents(&self) -> Result<()> {
+        let shared = self.ensure_state()?;
+        let records =
+            DaemonSubagentSpawner::resumable(&shared.arc).map_err(DaemonError::ControlApi)?;
+        let lanes = self
+            .lanes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                DaemonError::ControlApi("child recovery needs the daemon's lane executors".into())
+            })?;
+        let hooks = Arc::new(self.hooks()?);
+        let mut seen = std::collections::HashSet::new();
+        for record in records {
+            let parent = record.body["parent_session"].as_str().ok_or_else(|| {
+                DaemonError::ControlApi("a resumable child has no parent conversation".into())
+            })?;
+            let lane = if record.body["checkpoint"]["config"]["lane"] == "inner" {
+                LaneName::Inner
+            } else {
+                LaneName::Outward
+            };
+            if !seen.insert((parent.to_string(), lane.as_str())) {
+                continue;
+            }
+            let mut req = TurnRequest::new(parent, "");
+            req.lane = lane;
+            req.trust = Trust::Family;
+            let selected = self
+                .bundle()
+                .agent
+                .lane(lane)
+                .model
+                .clone()
+                .ok_or_else(|| {
+                    DaemonError::ControlApi("child recovery needs a configured lane model".into())
+                })?;
+            let cfg = self.subagent_turn_config(&req, &selected, "");
+            let tools = self.tools_with_subagents(None, shared, &hooks, cfg.clone(), None);
+            let _spawner =
+                self.subagent_spawner(shared, Arc::clone(&hooks), cfg, lanes.executor(lane), tools);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_subagents_in_doubt(&self) -> bool {
+        self.ensure_state()
+            .and_then(|shared| {
+                DaemonSubagentSpawner::in_doubt(&shared.arc).map_err(DaemonError::ControlApi)
+            })
+            .unwrap_or_else(|error| {
+                self.sink.emit(
+                    TelemetryEvent::new(
+                        "subagents",
+                        "subagent_recovery_error",
+                        Level::Error,
+                        self.clock.now_ms(),
+                    )
+                    .attr("error", error.to_string()),
+                );
+                true
+            })
+    }
+
     fn delegate_scoped(
         &self,
         parent_session: &str,
@@ -5276,22 +5342,7 @@ impl Daemon {
             })
             .map(|d| d.name)
             .collect();
-        let spawner = DaemonSubagentSpawner::new(DaemonSubagentRuntime {
-            #[cfg(windows)]
-            foreground: self.foreground_scope(parent_session),
-            model,
-            tools: self.live_tools(shared),
-            policy: self.policy.clone(),
-            hooks,
-            redactor: Arc::clone(&self.redactor),
-            clock: Arc::clone(&self.clock),
-            rng: Arc::new(OsRng),
-            telemetry: self.telemetry_sink(),
-            store: Arc::clone(&shared.arc),
-            bundle_root: self.bundle().root().to_path_buf(),
-            base: cfg,
-            max_depth: 2,
-        });
+        let spawner = self.subagent_spawner(shared, hooks, cfg, model, self.live_tools(shared));
         let parent_ctx = ToolContext {
             bundle_id: self.bundle().agent.name.clone(),
             session_id: parent_session.into(),
@@ -5309,7 +5360,7 @@ impl Daemon {
             timeout_ms: None,
             sandbox_profile: "inherit".into(),
         };
-        let handle = ouro_core::SubagentSpawner::spawn(&spawner, spec, &parent_ctx)
+        let handle = ouro_core::SubagentSpawner::spawn(spawner.as_ref(), spec, &parent_ctx)
             .map_err(|e| DaemonError::ControlApi(e.to_string()))?;
         let result = spawner.wait(&handle);
         Ok(json!({
@@ -8013,23 +8064,41 @@ impl Daemon {
         let Some(model) = child_model else {
             return base;
         };
-        let spawner = Arc::new(DaemonSubagentSpawner::new(DaemonSubagentRuntime {
-            #[cfg(windows)]
-            foreground: self.foreground_scope(&cfg_preview.session_id),
+        let spawner = self.subagent_spawner(
+            shared,
+            Arc::clone(hooks),
+            cfg_preview,
             model,
-            tools: Arc::clone(&base),
+            Arc::clone(&base),
+        );
+        with_subagents(base, spawner)
+    }
+
+    fn subagent_spawner(
+        &self,
+        shared: &SharedState,
+        hooks: Arc<Hooks>,
+        cfg: TurnConfig,
+        model: Arc<dyn ModelExecutor>,
+        tools: Arc<dyn ToolExecutor>,
+    ) -> Arc<DaemonSubagentSpawner> {
+        Arc::new(DaemonSubagentSpawner::new(DaemonSubagentRuntime {
+            #[cfg(windows)]
+            foreground: self.foreground_scope(&cfg.session_id),
+            model,
+            tools,
             policy: self.policy.clone(),
-            hooks: Arc::clone(hooks),
+            hooks,
             redactor: Arc::clone(&self.redactor),
             clock: Arc::clone(&self.clock),
             rng: Arc::new(OsRng),
             telemetry: self.telemetry_sink(),
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
-            base: cfg_preview,
+            context_budget: self.budget(&cfg),
+            base: cfg,
             max_depth: 2,
-        }));
-        with_subagents(base, spawner)
+        }))
     }
 
     /// The daemon's tools, answering `list_skills` and `load_skill` from the newest bundle

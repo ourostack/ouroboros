@@ -9,6 +9,8 @@
 //! in-process sub-agent spawning (`DaemonSubagentSpawner`), whose children every turn of the
 //! bundle shares through one registry (`child_registry`).
 
+#[path = "child_checkpoint.rs"]
+mod child_checkpoint;
 #[path = "child_registry.rs"]
 pub(crate) mod child_registry;
 #[path = "family_request.rs"]
@@ -36,6 +38,7 @@ use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
 use crate::sense_bridge::voice_note_transcriber;
 use crate::signed_in::SignedIn;
+use child_checkpoint::{Checkpoint, CountingModel};
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
     ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_EPISODES,
@@ -49,7 +52,9 @@ use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::{NarrowedTools, stopped_short};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
-use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
+use ouro_core::turn::{
+    HistoryCommitError, TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_durable,
+};
 use ouro_core::{
     AS_SAID, Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelExecutor,
     OsRng, Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec,
@@ -63,7 +68,7 @@ use ouro_hands::{
     JobManager, PatchTools, Place, SearchHit, SearchKeyProvider, ShellTools, VisionTools,
     WebSearchTools, WebTools,
 };
-use ouro_mind::{DeskKind, DeskRecord};
+use ouro_mind::{ContextBudget, DeskKind, DeskRecord};
 use ouro_providers::{
     BuildContext, CopilotProvider, ProviderSettings, TransportConfig, UreqTransport,
 };
@@ -3463,8 +3468,9 @@ pub fn build_base_tools_with_credentials(
 /// a spawner from its own runtime, and every spawner of a bundle shares the bundle's children:
 /// - restart-safe unique IDs (`sub-<ts>-<hex>`),
 /// - fail-closed `sandbox_profile` validation,
-/// - each child's record saved to `ouro-arc` when it starts and when it reports, with no polling,
-/// - children a stopped daemon left `running` marked `interrupted` when the next daemon starts.
+/// - each child's contract, steps and result saved to `ouro-arc`,
+/// - checkpointed children resumed under the same id after their owner stops,
+/// - older children without checkpoints marked `interrupted`.
 pub struct DaemonSubagentRuntime {
     #[cfg(windows)]
     pub foreground: Option<ouro_core::ForegroundScope>,
@@ -3478,6 +3484,7 @@ pub struct DaemonSubagentRuntime {
     pub telemetry: Arc<dyn TelemetrySink>,
     pub store: Arc<ArcStore>,
     pub bundle_root: PathBuf,
+    pub context_budget: ContextBudget,
     pub base: TurnConfig,
     pub max_depth: u32,
 }
@@ -3493,13 +3500,132 @@ pub struct DaemonSubagentSpawner {
 impl DaemonSubagentSpawner {
     pub fn new(rt: DaemonSubagentRuntime) -> Self {
         let children = ChildRegistry::for_store(&rt.store);
-        Self {
+        let spawner = Self {
             rt: Arc::new(rt),
             children,
+        };
+        if let Err(error) = spawner.recover() {
+            spawner.rt.telemetry.emit(
+                TelemetryEvent::new(
+                    "subagents",
+                    "subagent_recovery_error",
+                    Level::Error,
+                    spawner.rt.clock.now_ms(),
+                )
+                .attr("session_id", spawner.conversation())
+                .attr("error", error),
+            );
+        }
+        spawner
+    }
+
+    fn recover(&self) -> Result<(), String> {
+        for record in self.children.recoverable(Some(self.conversation()))? {
+            if record.body["checkpoint"]["config"]["lane"]
+                .as_str()
+                .is_some_and(|lane| {
+                    matches!(lane, "inner" | "outward") && lane != self.rt.base.lane
+                })
+            {
+                continue;
+            }
+            let cancel = self.cancel_token();
+            if !self.children.claim(&record, cancel.clone())? {
+                continue;
+            }
+            let checkpoint =
+                serde_json::from_value::<Checkpoint>(record.body["checkpoint"].clone());
+            let restored = checkpoint
+                .map_err(|e| e.to_string())
+                .and_then(|checkpoint| {
+                    let cfg = checkpoint.restore(&self.rt.base)?;
+                    if cfg.session_id != format!("{}/{}", self.conversation(), record.id)
+                        || cfg.subagent_depth == 0
+                        || cfg.subagent_depth > self.rt.max_depth
+                        || !ALLOWED_SANDBOX_PROFILES
+                            .contains(&checkpoint.spec.sandbox_profile.as_str())
+                    {
+                        return Err(
+                            "the child's saved conversation, depth or sandbox profile is invalid"
+                                .into(),
+                        );
+                    }
+                    Ok((checkpoint, cfg))
+                });
+            match restored {
+                Ok((checkpoint, cfg)) => self.start_thread(record.id, checkpoint, cfg, cancel),
+                Err(error) => self.children.finish(&record.id, ended(
+                    SubagentStatus::Failed,
+                    format!("the sub-agent could not resume: {error}. Check its saved contract before calling subagent_spawn again."),
+                ), self.rt.clock.now_ms()),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resumable(store: &ArcStore) -> Result<Vec<ouro_arc::Record>, String> {
+        ChildRegistry::for_store(store).recoverable(None)
+    }
+
+    pub(crate) fn in_doubt(store: &ArcStore) -> Result<bool, String> {
+        ChildRegistry::for_store(store).in_doubt()
+    }
+
+    fn cancel_token(&self) -> CancelToken {
+        let cancel = CancelToken::new();
+        #[cfg(windows)]
+        let cancel = match self.rt.foreground.clone() {
+            Some(scope) => cancel.with_foreground_scope(scope),
+            None => cancel,
+        };
+        cancel
+    }
+
+    fn start_thread(
+        &self,
+        id: String,
+        checkpoint: Checkpoint,
+        cfg: TurnConfig,
+        cancel: CancelToken,
+    ) {
+        let rt = Arc::clone(&self.rt);
+        let now = rt.clock.now_ms();
+        let children = Arc::clone(&self.children);
+        let child_id = id.clone();
+        let started = std::thread::Builder::new()
+            .name(format!("ouro-{id}"))
+            .spawn(move || {
+                let ran = ouro_core::panics::catch(|| {
+                    run_child(&rt, checkpoint, cfg, &cancel, &children, &child_id)
+                });
+                let result = ran.unwrap_or_else(|said| {
+                    ended(
+                        SubagentStatus::Interrupted,
+                        format!("the sub-agent hit a bug and stopped: {said}"),
+                    )
+                });
+                let finished_at = rt.clock.now_ms();
+                rt.telemetry.emit(
+                    TelemetryEvent::new("subagents", "subagent_finished", Level::Info, finished_at)
+                        .attr("subagent_id", child_id.as_str())
+                        .attr("status", status_label(&result.status))
+                        .attr("elapsed_ms", finished_at.saturating_sub(now)),
+                );
+                children.finish(&child_id, result, finished_at);
+            });
+        if let Err(error) = started {
+            self.children.finish(
+                &id,
+                ended(
+                    SubagentStatus::Failed,
+                    format!("the sub-agent could not start: {error}"),
+                ),
+                self.rt.clock.now_ms(),
+            );
         }
     }
 
-    /// Marks `interrupted` every sub-agent a stopped daemon process left `running`, and leaves
+    /// Marks `interrupted` legacy sub-agents a stopped daemon process left `running`, and leaves
     /// alone the ones this process still runs. Returns the ids it marked.
     pub fn reconcile_interrupted(store: &ArcStore) -> Vec<String> {
         ChildRegistry::for_store(store).reconcile()
@@ -3545,18 +3671,74 @@ fn successful_tool_ids(history: &[Message]) -> Vec<String> {
 
 fn run_child(
     rt: &DaemonSubagentRuntime,
-    spec: &SubagentSpec,
+    mut checkpoint: Checkpoint,
     cfg: TurnConfig,
     cancel: &CancelToken,
+    children: &ChildRegistry,
+    id: &str,
 ) -> SubagentResult {
+    let spec = &checkpoint.spec;
+    let mut history = std::mem::take(&mut checkpoint.history);
+    let req = crate::TurnRequest::new(&cfg.session_id, &spec.task);
+    let opening = match crate::resume::find(&rt.store, &req, id, &mut history) {
+        Ok(crate::resume::Found::Nothing) => Message::user_text(spec.task.clone()),
+        Ok(crate::resume::Found::Steps { ask, .. }) => Message::user_text(ask),
+        Ok(crate::resume::Found::Reply(text)) => {
+            return SubagentResult {
+                usage: checkpoint.progress.usage,
+                evidence_refs: successful_tool_ids(&history),
+                ..ended(SubagentStatus::Completed, text)
+            };
+        }
+        Ok(crate::resume::Found::Approval(_)) => {
+            return ended(
+                SubagentStatus::BlockedOnApproval,
+                "blocked: the interrupted child needs an approval a sub-agent cannot give",
+            );
+        }
+        Err(error) => {
+            return ended(
+                SubagentStatus::Failed,
+                format!("the child's saved step could not be read: {error}"),
+            );
+        }
+    };
+    let opening = crate::resume::mark(opening, id);
+    let prior = checkpoint.progress.usage;
+    let progress = Arc::new(Mutex::new(checkpoint.progress.clone()));
     let approvals = MemoryApprovalStore::default();
     let child_tools = NarrowedTools::new(Arc::clone(&rt.tools), spec.allowed_tools.clone());
-    let model = SessionMediaExecutor::new(
+    let media = SessionMediaExecutor::new(
         rt.model.as_ref(),
         &rt.bundle_root,
         rt.telemetry.as_ref(),
         rt.clock.as_ref(),
     );
+    let mut trimmed = crate::TrimmingExecutor::new(
+        &media,
+        rt.context_budget.clone(),
+        &cfg.session_id,
+        rt.telemetry.as_ref(),
+        rt.clock.as_ref(),
+        crate::TurnGuard {
+            start: history.len(),
+            attempts: Vec::new(),
+            evidence_first: false,
+        },
+        (
+            cfg.trust,
+            None,
+            crate::outbound_record::TakenSends::of(&history),
+        ),
+    );
+    trimmed.keep_from = history
+        .iter()
+        .position(|m| crate::resume::turn_key(m) == Some(id))
+        .unwrap_or(history.len());
+    let model = CountingModel {
+        inner: &trimmed,
+        progress: Arc::clone(&progress),
+    };
     let deps = TurnDeps {
         model: &model,
         tools: &child_tools,
@@ -3569,23 +3751,35 @@ fn run_child(
         rng: rt.rng.as_ref(),
         cancel,
     };
-    let mut history: Vec<Message> = spec.context_slice.clone();
     let own_jobs = OwnJobs::of_turn(&rt.store, &rt.redactor, &cfg.session_id, rt.clock.now_ms());
-    let result = run_turn_observed(
+    let mut commit = |history: &[Message], _: Option<&ouro_core::turn::HistoryOwnershipFence>| {
+        checkpoint.history = trimmed.saved(history).into_owned();
+        checkpoint.progress = progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let saved =
+            serde_json::to_value(&checkpoint).map_err(|e| HistoryCommitError::Io(e.to_string()))?;
+        children
+            .checkpoint(id, &saved)
+            .map_err(HistoryCommitError::Io)
+    };
+    let result = run_turn_durable(
         &deps,
         &cfg,
         &mut history,
-        Message::user_text(spec.task.clone()),
+        opening,
         TurnObserver {
             news: Some(&mut |history| Ok(own_jobs.news(history))),
             ..TurnObserver::default()
         },
+        Some(&mut commit),
     );
     // A sub-agent can't wait for an approval: only a finished one has dealt with its jobs.
     let finished = matches!(result, Ok(TurnOutcome::Completed { .. }));
     own_jobs.end(&history, finished);
     let evidence_refs = successful_tool_ids(&history);
-    let (status, summary, usage) = match result {
+    let (status, summary, mut usage) = match result {
         Ok(TurnOutcome::Completed { text, usage, .. }) => (SubagentStatus::Completed, text, usage),
         Ok(TurnOutcome::AwaitingApproval(cp)) => (
             SubagentStatus::BlockedOnApproval,
@@ -3623,6 +3817,7 @@ fn run_child(
         ),
         Err(e) => (SubagentStatus::Failed, e.to_string(), Usage::default()),
     };
+    usage.add(&prior);
     SubagentResult {
         status,
         summary,
@@ -3659,26 +3854,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         }
         let now = self.rt.clock.now_ms();
         let id = format!("sub-{now}-{}", random_hex(self.rt.rng.as_ref(), 4));
-        let cancel = CancelToken::new();
-        #[cfg(windows)]
-        let cancel = match self.rt.foreground.clone() {
-            Some(scope) => cancel.with_foreground_scope(scope),
-            None => cancel,
-        };
-        // Held under the id every lookup of this spawner uses, so it reaches what it starts.
-        self.children.start(
-            &id,
-            self.conversation(),
-            cancel.clone(),
-            json!({
-                "id": id,
-                "task": spec.task,
-                "tools": spec.allowed_tools,
-                "sandbox_profile": spec.sandbox_profile,
-                "started_at_ms": now,
-            }),
-        );
-
+        let cancel = self.cancel_token();
         let mut cfg = self.rt.base.clone();
         cfg.bundle_id = parent.bundle_id.clone();
         cfg.session_id = format!("{}/{id}", parent.session_id);
@@ -3687,37 +3863,24 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         cfg.step_budget = spec.max_steps;
         cfg.token_budget = spec.max_tokens;
         cfg.deadline_ms = spec.timeout_ms.map(|ms| now.saturating_add(ms));
-
-        let rt = Arc::clone(&self.rt);
-        let children = Arc::clone(&self.children);
-        let child_id = id.clone();
-        let started = std::thread::Builder::new()
-            .name(format!("ouro-{id}"))
-            .spawn(move || {
-                let ran = ouro_core::panics::catch(|| run_child(&rt, &spec, cfg, &cancel));
-                let result = ran.unwrap_or_else(|said| {
-                    let why = format!("the sub-agent hit a bug and stopped: {said}");
-                    ended(SubagentStatus::Interrupted, why)
-                });
-                let finished_at = rt.clock.now_ms();
-                rt.telemetry.emit(
-                    TelemetryEvent::new("subagents", "subagent_finished", Level::Info, finished_at)
-                        .attr("subagent_id", child_id.as_str())
-                        .attr("status", status_label(&result.status))
-                        .attr("elapsed_ms", finished_at.saturating_sub(now)),
-                );
-                children.finish(&child_id, result, finished_at);
-            });
-        if let Err(e) = started {
-            self.children.finish(
+        cfg.expects_result = true;
+        cfg.waiting = None;
+        cfg.chat = None;
+        cfg.cause = None;
+        let checkpoint = Checkpoint::new(spec, &cfg);
+        self.children
+            .start_checked(
                 &id,
-                ended(
-                    SubagentStatus::Failed,
-                    format!("the sub-agent could not start: {e}"),
-                ),
-                now,
-            );
-        }
+                self.conversation(),
+                cancel.clone(),
+                json!({
+                    "id": id, "task": checkpoint.spec.task, "tools": checkpoint.spec.allowed_tools,
+                    "sandbox_profile": checkpoint.spec.sandbox_profile, "started_at_ms": now,
+                    "checkpoint": checkpoint,
+                }),
+            )
+            .map_err(SpawnError::Persistence)?;
+        self.start_thread(id.clone(), checkpoint, cfg, cancel);
         Ok(SubagentHandle { id })
     }
 
