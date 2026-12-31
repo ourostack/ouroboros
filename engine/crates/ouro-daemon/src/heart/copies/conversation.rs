@@ -16,7 +16,7 @@ use std::sync::TryLockError;
 const SNAPSHOT_BYTES: usize = 64 * 1024;
 
 /// How long a slow remote may hold up someone's answer. The next beat has the usual limit.
-// 5 s: slugger-mini-ouroboros-holds 2026-12-27, #3899, above a usual fetch; guess, not measured
+// 5 s: agent 2026-12-27, #3899, above a usual fetch; guess, not measured
 const CHAT_READ_LIMIT: Duration = Duration::from_secs(5);
 
 /// What a copy's note carries of its chats.
