@@ -119,6 +119,7 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
         if let Some(call_id) = &attached {
             st.handler.open_when_due(&st.client, call_id);
             st.handler.talk_when_due(call_id);
+            st.handler.ask_when_due(&st.client, call_id);
         }
         if !drain(&mut ws, &outbox) {
             break;
@@ -233,6 +234,7 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
     }
     if let Some(call_id) = attached {
         st.handler.wait_written(&call_id);
+        st.handler.tell_the_end(&st.client, &call_id);
         st.handler.detach_media(&call_id);
     }
     let _ = ws.close(None);

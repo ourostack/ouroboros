@@ -648,7 +648,8 @@ fn a_call_the_voice_holds_brings_its_questions_and_then_all_that_was_said() {
         .lock()
         .unwrap()
         .extend([Ok(json!({"news": "over", "said": said,
-        "seconds": 42, "ended_by": "you", "key": key}))]);
+        "seconds": 42, "ended_by": "you", "key": key,
+        "unheard": "what came of \"What name is it for?\""}))]);
     let (error, text) = w.call(
         Trust::Family,
         json!({"call_id": "CA1", "answer": " Rivers "}),
@@ -664,6 +665,8 @@ fn a_call_the_voice_holds_brings_its_questions_and_then_all_that_was_said() {
         ),
         (&json!("over"), &said, &json!(42), &json!("you"))
     );
+    let note = over["note"].as_str().unwrap();
+    assert!(note.contains("may not have heard what came of"), "{note}");
     let follows = w.phone.follows.lock().unwrap().clone();
     assert!(follows[0].get("answer").is_none(), "{follows:?}");
     let given = &follows.last().unwrap()["answer"];

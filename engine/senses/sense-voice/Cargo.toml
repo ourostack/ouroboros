@@ -32,6 +32,10 @@ ureq = { workspace = true }
 url = "2"
 webpki-roots = "0.26"
 
+[target.'cfg(unix)'.dependencies]
+# Signals, as safe code: only ouro-sandbox may use `unsafe`, and a sense can't depend on it.
+signal-hook = { version = "0.3", default-features = false }
+
 [dev-dependencies]
 tempfile.workspace = true
 
