@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { spawn } from "node:child_process"
+import { spawn, type ChildProcess } from "node:child_process"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -1470,7 +1470,23 @@ function semanticStoreDeps(overrides: SemanticStoreDepsForTest = {}): SemanticSt
   }
 }
 
-function runSemanticStoreChild(env: Record<string, string>): Promise<void> {
+interface SemanticChildExit {
+  code: number | null
+  signal: NodeJS.Signals | null
+  error?: Error
+  stdout: string
+  stderr: string
+}
+
+interface SemanticStoreChild {
+  process: ChildProcess
+  closed: Promise<SemanticChildExit>
+  outcome?: SemanticChildExit
+}
+
+const semanticChildren: SemanticStoreChild[] = []
+
+function runSemanticStoreChild(env: Record<string, string>, args?: string[]): SemanticStoreChild {
   const repoRoot = process.cwd()
   const vitestBin = path.join(repoRoot, "node_modules", "vitest", "vitest.mjs")
   const helperPath = path.join(
@@ -1481,45 +1497,87 @@ function runSemanticStoreChild(env: Record<string, string>): Promise<void> {
     "bluebubbles",
     "semantic-receipts-child-process.test.ts",
   )
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [
-      vitestBin,
-      "run",
-      helperPath,
-      "--config",
-      path.join(repoRoot, "vitest.config.ts"),
-      "--pool",
-      "forks",
-    ], {
-      cwd: repoRoot,
-      env: { ...process.env, ...env },
-      stdio: ["ignore", "pipe", "pipe"],
-    })
-    let stdout = ""
-    let stderr = ""
-    child.stdout.on("data", (chunk) => {
-      stdout += String(chunk)
-    })
-    child.stderr.on("data", (chunk) => {
-      stderr += String(chunk)
-    })
-    child.on("error", reject)
-    child.on("close", (code) => {
-      if (code === 0) {
-        resolve()
-        return
-      }
-      reject(new Error(`semantic child Vitest exited ${code}\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`))
-    })
+  const child = spawn(process.execPath, args ?? [
+    vitestBin,
+    "run",
+    helperPath,
+    "--config",
+    path.join(repoRoot, "vitest.config.ts"),
+    "--pool",
+    // Each launcher is still an independent process. Threads keep its workers
+    // inside that process so killing a failed fixture cannot orphan a fork.
+    "threads",
+    "--testTimeout",
+    "0",
+  ], {
+    cwd: repoRoot,
+    env: { ...process.env, ...env },
+    stdio: ["ignore", "pipe", "pipe"],
   })
+  let stdout = ""
+  let stderr = ""
+  let spawnError: Error | undefined
+  child.stdout.on("data", (chunk) => {
+    stdout += String(chunk)
+  })
+  child.stderr.on("data", (chunk) => {
+    stderr += String(chunk)
+  })
+  const running: SemanticStoreChild = {
+    process: child,
+    closed: new Promise((resolve) => {
+      child.on("error", (error) => { spawnError = error })
+      child.on("close", (code, signal) => {
+        const outcome = { code, signal, error: spawnError, stdout, stderr }
+        running.outcome = outcome
+        resolve(outcome)
+      })
+    }),
+  }
+  semanticChildren.push(running)
+  return running
 }
 
-async function waitForSemanticChildFiles(filePaths: string[], timeoutMs = 5_000): Promise<void> {
-  const startedAt = Date.now()
-  while (!filePaths.every((filePath) => fs.existsSync(filePath))) {
-    if (Date.now() - startedAt >= timeoutMs) {
-      throw new Error(`semantic child barrier timed out: ${filePaths.join(", ")}`)
+function semanticChildError(child: SemanticStoreChild, outcome: SemanticChildExit): Error {
+  return new Error(
+    `semantic child ${child.process.pid ?? "not spawned"} exited ${outcome.code}`
+    + ` (signal ${outcome.signal})${outcome.error ? `: ${outcome.error.message}` : ""}`
+    + `\nSTDOUT:\n${outcome.stdout}\nSTDERR:\n${outcome.stderr}`,
+  )
+}
+
+async function expectSemanticChildSuccess(child: SemanticStoreChild): Promise<void> {
+  const outcome = await child.closed
+  if (outcome.code !== 0 || outcome.error) throw semanticChildError(child, outcome)
+}
+
+async function stopSemanticStoreChildren(children: SemanticStoreChild[]): Promise<void> {
+  await Promise.all(children.map(async (child) => {
+    if (!child.outcome && child.process.pid !== undefined) {
+      const killed = child.process.kill("SIGKILL")
+      if (!killed && child.process.exitCode === null && child.process.signalCode === null) {
+        throw new Error(`could not stop semantic child ${child.process.pid}`)
+      }
     }
+    await child.closed
+  }))
+}
+
+async function waitForSemanticChildFiles(
+  filePaths: string[],
+  children: SemanticStoreChild[],
+): Promise<void> {
+  for (;;) {
+    const ready = filePaths.every((filePath) => fs.existsSync(filePath))
+    for (const child of children) {
+      if (child.outcome && (!ready || child.outcome.code !== 0 || child.outcome.error)) {
+        throw new Error(
+          `semantic child exited while waiting for: ${filePaths.join(", ")}\n`
+          + semanticChildError(child, child.outcome).message,
+        )
+      }
+    }
+    if (ready) return
     await new Promise((resolve) => setTimeout(resolve, 10))
   }
 }
@@ -1533,13 +1591,15 @@ describe("BlueBubbles durable semantic store", () => {
     process.env.HOME = tmpRoot
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    await stopSemanticStoreChildren(semanticChildren)
+    semanticChildren.length = 0
     process.env.HOME = originalHome
     vi.restoreAllMocks()
     vi.doUnmock("node:fs")
     vi.resetModules()
     fs.rmSync(tmpRoot, { recursive: true, force: true })
-  })
+  }, 0)
 
   it("publishes captures and handled receipts at the exact semantic paths with immutable no-clobber ordering", async () => {
     const store = await loadSemanticStore()
@@ -2160,7 +2220,57 @@ describe("BlueBubbles durable semantic store", () => {
     expect(fs.readdirSync(path.join(paths.quarantine, "coordinate"))).toHaveLength(1)
   })
 
-  it("serializes same and opposite coordinate races across independent child processes", async () => {
+  it.each([0, 23])("reports an early child exit %i with both output streams and reaps its slow peer", async (code) => {
+    const readyPath = path.join(tmpRoot, "early-exit.ready")
+    const peer = runSemanticStoreChild({
+      HOME: tmpRoot,
+      BB_SEMANTIC_CHILD_MODE: "coordinate",
+      BB_SEMANTIC_CHILD_AGENT: "synthetic-agent",
+      BB_SEMANTIC_CHILD_READY: path.join(tmpRoot, "slow-peer.ready"),
+      BB_SEMANTIC_CHILD_START: path.join(tmpRoot, "slow-peer.start"),
+      BB_SEMANTIC_CHILD_READY_DELAY_MS: "10200",
+    })
+    const child = runSemanticStoreChild({}, ["-e", `
+      process.stdout.write("synthetic startup output\\n")
+      process.stderr.write("synthetic startup diagnostic\\n")
+      process.exitCode = ${code}
+    `])
+    const message = new RegExp(
+      `early-exit\\.ready[\\s\\S]*exited ${code}[\\s\\S]*STDOUT:\\nsynthetic startup output`
+      + "[\\s\\S]*STDERR:\\nsynthetic startup diagnostic",
+    )
+    await expect(waitForSemanticChildFiles([readyPath], [child, peer]))
+      .rejects.toThrow(message)
+    await child.closed
+    vi.useFakeTimers()
+    try {
+      await expect(waitForSemanticChildFiles([readyPath], [child, peer]))
+        .rejects.toThrow(message)
+    } finally {
+      vi.useRealTimers()
+    }
+    await stopSemanticStoreChildren([peer])
+    expect(peer.outcome?.signal).not.toBeNull()
+    expect(peer.process.exitCode !== null || peer.process.signalCode !== null).toBe(true)
+  }, 30_000)
+
+  it("reaps a child waiting for the start signal before removing its temporary store", async () => {
+    const readyPath = path.join(tmpRoot, "cancel.ready")
+    const child = runSemanticStoreChild({
+      HOME: tmpRoot,
+      BB_SEMANTIC_CHILD_MODE: "coordinate",
+      BB_SEMANTIC_CHILD_AGENT: "synthetic-agent",
+      BB_SEMANTIC_CHILD_READY: readyPath,
+      BB_SEMANTIC_CHILD_START: path.join(tmpRoot, "cancel.start"),
+    })
+    await waitForSemanticChildFiles([readyPath], [child])
+    await stopSemanticStoreChildren([child])
+    expect(child.outcome?.signal).not.toBeNull()
+    expect(child.process.exitCode !== null || child.process.signalCode !== null).toBe(true)
+    expect(fs.existsSync(readyPath)).toBe(true)
+  }, 30_000)
+
+  it.each([0, 5_100])("serializes same and opposite coordinate races across independent child processes with %i ms startup and start-signal holds", async (delayMs) => {
     fs.mkdirSync(path.join(tmpRoot, "AgentBundles", "synthetic-agent.ouro"), { recursive: true })
     const sameKey = JSON.stringify(["coordinate", "cross-process-same"])
     const sameHash = sha256(sameKey)
@@ -2180,10 +2290,12 @@ describe("BlueBubbles durable semantic store", () => {
       BB_SEMANTIC_CHILD_START: sameStart,
       BB_SEMANTIC_CHILD_PRECOMMIT: samePrecommit[index]!,
       BB_SEMANTIC_CHILD_PEER_PRECOMMIT: samePrecommit[index === 0 ? 1 : 0]!,
+      BB_SEMANTIC_CHILD_READY_DELAY_MS: String(delayMs),
     }))
-    await waitForSemanticChildFiles(sameReady)
+    await waitForSemanticChildFiles(sameReady, sameChildren)
+    await new Promise((resolve) => setTimeout(resolve, delayMs))
     fs.writeFileSync(sameStart, "go", "utf8")
-    await Promise.all(sameChildren)
+    await Promise.all(sameChildren.map(expectSemanticChildSuccess))
     const sameRecords = sameResults.map((resultPath) => JSON.parse(fs.readFileSync(resultPath, "utf8")))
     expect(sameRecords.map((record) => record.generation))
       .toEqual([0, 0])
@@ -2228,10 +2340,12 @@ describe("BlueBubbles durable semantic store", () => {
       BB_SEMANTIC_CHILD_START: oppositeStart,
       BB_SEMANTIC_CHILD_PRECOMMIT: oppositePrecommit[index]!,
       BB_SEMANTIC_CHILD_PEER_PRECOMMIT: oppositePrecommit[index === 0 ? 1 : 0]!,
+      BB_SEMANTIC_CHILD_READY_DELAY_MS: String(delayMs),
     }))
-    await waitForSemanticChildFiles(oppositeReady)
+    await waitForSemanticChildFiles(oppositeReady, oppositeChildren)
+    await new Promise((resolve) => setTimeout(resolve, delayMs))
     fs.writeFileSync(oppositeStart, "go", "utf8")
-    await Promise.all(oppositeChildren)
+    await Promise.all(oppositeChildren.map(expectSemanticChildSuccess))
     const raced = opposite.map(({ resultPath }) => JSON.parse(fs.readFileSync(resultPath, "utf8")))
     expect(raced.map((record) => record.generation).sort()).toEqual([0, 1])
     const finalRecord = JSON.parse(fs.readFileSync(
@@ -2244,7 +2358,9 @@ describe("BlueBubbles durable semantic store", () => {
       getBlueBubblesSemanticPaths("synthetic-agent").coordinates,
       `${oppositeHash}.owner.lock`,
     ))).toBe(false)
-  }, 30_000)
+    // #5750, 2026-12-31: the delayed proof injects 20.4 s across both races,
+    // in addition to the original 30 s run budget. This is only the test watchdog.
+  }, 60_000)
 
   it("refuses a live coordinate owner under the same 50 ms and 5,000 ms liveness contract", async () => {
     const store = await loadSemanticStore()
@@ -2366,9 +2482,9 @@ describe("BlueBubbles durable semantic store", () => {
         BB_SEMANTIC_CHILD_RESULT: resultPaths[index]!,
         BB_SEMANTIC_CHILD_HOLD_MS: "250",
       }))
-      await waitForSemanticChildFiles(readyPaths)
+      await waitForSemanticChildFiles(readyPaths, children)
       fs.writeFileSync(startPath, "go", "utf8")
-      await Promise.all(children)
+      await Promise.all(children.map(expectSemanticChildSuccess))
       return resultPaths.map((resultPath) => JSON.parse(fs.readFileSync(resultPath, "utf8")))
     }
 
@@ -2768,13 +2884,13 @@ describe("BlueBubbles durable semantic store", () => {
       BB_SEMANTIC_CHILD_READY: readyPath,
       BB_SEMANTIC_CHILD_HOLD_MS: "125",
     })
-    await waitForSemanticChildFiles([readyPath])
+    await waitForSemanticChildFiles([readyPath], [child])
 
     expect(store.releaseBlueBubblesSemanticClaim(
       "synthetic-agent",
       lease as SemanticClaimLeaseForTest,
     )).toBe(true)
-    await child
+    await expectSemanticChildSuccess(child)
   }, 30_000)
 
   it.each([
@@ -2878,9 +2994,9 @@ describe("BlueBubbles durable semantic store", () => {
       BB_SEMANTIC_CHILD_START: startPath,
       BB_SEMANTIC_CHILD_RESULT: resultPath,
     })
-    await waitForSemanticChildFiles([readyPath])
+    await waitForSemanticChildFiles([readyPath], [child])
     fs.writeFileSync(startPath, "go", "utf8")
-    await child
+    await expectSemanticChildSuccess(child)
 
     const abandoned = JSON.parse(fs.readFileSync(resultPath, "utf8"))
     expect(abandoned.pid).toEqual(expect.any(Number))

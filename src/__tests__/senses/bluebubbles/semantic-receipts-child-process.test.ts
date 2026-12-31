@@ -17,10 +17,12 @@ const childMode = process.env.BB_SEMANTIC_CHILD_MODE
 async function enterStartBarrier(): Promise<void> {
   const readyPath = process.env.BB_SEMANTIC_CHILD_READY!
   const startPath = process.env.BB_SEMANTIC_CHILD_START!
+  await new Promise((resolve) => setTimeout(
+    resolve,
+    Number(process.env.BB_SEMANTIC_CHILD_READY_DELAY_MS ?? "0"),
+  ))
   fs.writeFileSync(readyPath, "ready", "utf8")
-  const startedAt = Date.now()
   while (!fs.existsSync(startPath)) {
-    if (Date.now() - startedAt >= 5_000) throw new Error("semantic child start barrier timed out")
     await new Promise((resolve) => setTimeout(resolve, 10))
   }
 }
