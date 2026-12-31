@@ -11919,6 +11919,74 @@ fn executed_and_executing_recovery_never_mistake_proactive_outbound_for_complete
     );
 }
 
+/// Another message was answered after the approved call ran. An answer the approved turn had saved
+/// is still its answer, without asking again; without one it goes on, and never takes the other's.
+#[test]
+fn an_approved_turn_never_takes_another_turns_reply_for_its_own() {
+    let executing = ApprovalStage::executing_unowned(true);
+    let ran = ContentBlock::tool_result("call-pay", "sent 42", false);
+    let executed = ApprovalStage::executed_unowned(
+        true,
+        vec![ran.clone()],
+        false,
+        Some(ApprovalDisposition::Executed),
+    );
+    for stage in [executed, executing] {
+        for saved in [true, false] {
+            let rig = Rig::new(vec![
+                call("call-pay", "send_money", json!({"amount": 42})),
+                say("Paid."),
+            ]);
+            let mut history = Vec::new();
+            let asks = Message::user_text("pay 42");
+            let asked = run_turn(&rig.deps(), &cfg(), &mut history, asks).unwrap();
+            let TurnOutcome::AwaitingApproval(cp) = asked else {
+                panic!("expected awaiting approval");
+            };
+            let answer = ApprovalAnswer {
+                checkpoint_id: cp.id.clone(),
+                digest: cp.digest.clone(),
+                approved: true,
+                actor_trust: Trust::Family,
+            };
+            let mut waiting = (*cp).clone();
+            waiting.stage = stage.clone();
+            rig.approvals.put(&waiting).unwrap();
+            history.push(Message::user(vec![ran.clone()]));
+            if saved {
+                history.push(Message::assistant_text("Paid.").with_id("step_own"));
+            }
+            let mut cfg = cfg();
+            cfg.own_end = Some(history.len());
+            history.push(Message::user_text("Who is coming?"));
+            history.push(Message::assistant_text("Jo is.").with_id("step_other"));
+            let before = history.len();
+            let report = resume_turn_durable_with_liveness(
+                &rig.deps(),
+                &cfg,
+                &mut history,
+                &answer,
+                TurnObserver::default(),
+                None,
+                &|_| false,
+            );
+            assert!(
+                matches!(&report.result, Ok(TurnOutcome::Completed { text, .. }) if text == "Paid."),
+                "saved: {saved}, {report:?}"
+            );
+            assert!(report.checkpoint_retired);
+            assert_eq!(history.len() == before, saved, "asked only without one");
+            if !saved {
+                assert_eq!(
+                    history[before].role,
+                    Role::User,
+                    "a model answers a message"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn executed_and_executing_recovery_fail_closed_on_untagged_legacy_proactive_and_unidd_assistant() {
     let legacy_proactive_send: Message = serde_json::from_str(

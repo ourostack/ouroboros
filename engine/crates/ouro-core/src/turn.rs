@@ -50,6 +50,10 @@ pub const CUT_CALL_PROMPT: &str = "[harness: cut off] Your last call was cut off
 /// Opens the message that has a turn go on after the daemon restarted or the model failed.
 pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them, until they have the reply you owe.]";
 
+/// Added to it when another message was answered since.
+const ANSWERED_SINCE: &str =
+    "Since then you answered another message. This is about the call that was approved before it.";
+
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
 const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with it";
 
@@ -86,6 +90,9 @@ pub struct TurnConfig {
     pub approver: Option<Trust>,
     /// The turn whose approval this one answers, when it goes on with that turn's work.
     pub goes_on: Option<crate::effort::GoesOn>,
+    /// Where the approved turn's own steps end in the history it resumes, if known. What comes
+    /// after is another turn's work, so it can't be its reply.
+    pub own_end: Option<usize>,
     pub approval_ttl_ms: u64,
     /// Renewable lease duration for an in-flight [`ApprovalStage::Executing`] claim.
     pub execution_lease_ms: u64,
@@ -159,6 +166,7 @@ impl TurnConfig {
             trust: Trust::Friend,
             approver: None,
             goes_on: None,
+            own_end: None,
             approval_ttl_ms: 15 * 60 * 1000,
             execution_lease_ms: DEFAULT_EXECUTION_LEASE_MS,
             subagent_depth: 0,
@@ -2016,16 +2024,18 @@ pub fn resume_turn_durable_with_liveness(
                 disposition =
                     disposition_from_batch(approved, false, batch, &checkpoint.tool_call.id)
                         .unwrap_or(ApprovalDisposition::InterruptedUnknown);
-                if has_completed_assistant_reply_for(history, &checkpoint) {
+                if has_completed_assistant_reply_for(own_steps(cfg, history), &checkpoint) {
                     match deps.approvals.retire_if_generation_with_disposition(
                         &checkpoint.id,
                         generation,
                         disposition,
                     ) {
                         Ok(true) => {
-                            if let Some(outcome) =
-                                completed_assistant_reply_for(history, &checkpoint, &mut observer)
-                            {
+                            if let Some(outcome) = completed_assistant_reply_for(
+                                own_steps(cfg, history),
+                                &checkpoint,
+                                &mut observer,
+                            ) {
                                 return ResumeReport::ok(Some(disposition), true, outcome);
                             }
                         }
@@ -2053,6 +2063,7 @@ pub fn resume_turn_durable_with_liveness(
                         ),
                     );
                 }
+                go_on_after_another(cfg, history);
                 if history.last().is_some_and(|m| m.role == Role::Assistant) {
                     return ResumeReport::failed(
                         Some(disposition),
@@ -2257,7 +2268,7 @@ pub fn resume_turn_durable_with_liveness(
                 }
             }
             if current_turn_has_tool_result_for(history, &checkpoint) {
-                if has_completed_assistant_reply_for(history, &checkpoint) {
+                if has_completed_assistant_reply_for(own_steps(cfg, history), &checkpoint) {
                     match deps.approvals.retire_if_generation_with_disposition(
                         &checkpoint.id,
                         generation,
@@ -2269,9 +2280,11 @@ pub fn resume_turn_durable_with_liveness(
                                     .attr("approved", approved)
                                     .attr("tool", checkpoint.tool_call.name.as_str()),
                             );
-                            if let Some(outcome) =
-                                completed_assistant_reply_for(history, &checkpoint, &mut observer)
-                            {
+                            if let Some(outcome) = completed_assistant_reply_for(
+                                own_steps(cfg, history),
+                                &checkpoint,
+                                &mut observer,
+                            ) {
                                 return ResumeReport::ok(Some(disposition), true, outcome);
                             }
                         }
@@ -2299,6 +2312,7 @@ pub fn resume_turn_durable_with_liveness(
                         ),
                     );
                 }
+                go_on_after_another(cfg, history);
                 if history.last().is_some_and(|m| m.role == Role::Assistant) {
                     return ResumeReport::failed(
                         Some(disposition),
@@ -2370,7 +2384,7 @@ pub fn resume_turn_durable_with_liveness(
                     results,
                     interrupted_recovered_approved: None,
                 });
-            } else if has_completed_assistant_reply_for(history, &checkpoint) {
+            } else if has_completed_assistant_reply_for(own_steps(cfg, history), &checkpoint) {
                 match deps.approvals.retire_if_generation_with_disposition(
                     &checkpoint.id,
                     generation,
@@ -2382,9 +2396,11 @@ pub fn resume_turn_durable_with_liveness(
                                 .attr("approved", approved)
                                 .attr("tool", checkpoint.tool_call.name.as_str()),
                         );
-                        if let Some(outcome) =
-                            completed_assistant_reply_for(history, &checkpoint, &mut observer)
-                        {
+                        if let Some(outcome) = completed_assistant_reply_for(
+                            own_steps(cfg, history),
+                            &checkpoint,
+                            &mut observer,
+                        ) {
                             return ResumeReport::ok(Some(disposition), true, outcome);
                         }
                     }
@@ -5651,6 +5667,22 @@ fn is_completed_assistant_reply_for(msg: &Message, checkpoint: &ApprovalCheckpoi
             .is_some_and(|id| !id.is_empty() && id != origin_id);
     }
     true
+}
+
+/// The part of `history` that can hold the approved turn's own reply.
+fn own_steps<'h>(cfg: &TurnConfig, history: &'h [Message]) -> &'h [Message] {
+    let end = cfg.own_end.unwrap_or(history.len());
+    &history[..end.min(history.len())]
+}
+
+/// Has the approved turn go on when `history` ends in what another turn said: a model answers a
+/// message, not a reply.
+fn go_on_after_another(cfg: &TurnConfig, history: &mut Vec<Message>) {
+    let ends_in_reply =
+        (history.last()).is_some_and(|m| m.role == Role::Assistant && !m.has_tool_use());
+    if ends_in_reply && own_steps(cfg, history).len() < history.len() {
+        history.push(Message::user_text(format!("{GO_ON} {ANSWERED_SINCE}")));
+    }
 }
 
 fn has_completed_assistant_reply_for(history: &[Message], checkpoint: &ApprovalCheckpoint) -> bool {

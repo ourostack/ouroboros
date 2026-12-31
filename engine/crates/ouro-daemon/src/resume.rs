@@ -181,6 +181,12 @@ pub(crate) fn steps_of(history: &[Message], keys: &[impl AsRef<str>]) -> Vec<Mes
         .collect()
 }
 
+/// Where the steps of the turns `keys` end in `history`, if it holds any.
+pub(crate) fn end_of(history: &[Message], keys: &[String]) -> Option<usize> {
+    let own = |owner: &Option<&str>| owner.is_some_and(|owner| keys.iter().any(|k| k == owner));
+    owners(history).iter().rposition(own).map(|at| at + 1)
+}
+
 /// The turn each message in `history` is the work of. A step that went on after an approval says so
 /// itself, and a result goes with its call; the rest go with the opening before them.
 pub(crate) fn owners(history: &[Message]) -> Vec<Option<&str>> {
