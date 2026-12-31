@@ -2496,7 +2496,7 @@ describe("Telegram sense", () => {
     await f.app.run(new AbortController().signal)
     expect(history(1)).toEqual(["For sibling"])
     expect(f.api.request.mock.calls.filter(([method, body]: any[]) => method === "sendMessage" && body.text.startsWith("For "))).toHaveLength(2)
-  }, 30_000)
+  })
 
   it("still says a message was sent when its chat's history can't take it (#3793)", async () => {
     const f = fixture({ authorizeEffect: vi.fn(async () => ({ allowed: true, receiptId: "request-return", expiresAt: new Date(Date.now() + 60_000).toISOString(), transport: { chatId: "888" } })) })

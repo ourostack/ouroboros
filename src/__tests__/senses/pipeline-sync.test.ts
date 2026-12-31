@@ -408,5 +408,5 @@ describe("post-turn push against real git", () => {
     expect(`${git(remote, ["--git-dir", remote, "show", "main:notes.md"])}\n`).toBe(edited)
     expect(git(agent, ["status", "--porcelain"])).toBe("")
     expect(fs.existsSync(path.join(agent, ".git", "ouro-sync.lock"))).toBe(false)
-  }, 30_000)
+  })
 })

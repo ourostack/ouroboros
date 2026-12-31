@@ -673,7 +673,7 @@ describe("A2A accepted inbound outcomes", () => {
     }
     expect(turns).toEqual([])
     expect(pendingIds(setup.peerBundle.agentRoot)).toEqual([])
-  }, 30_000)
+  })
 
   it("replays an accepted chat at the next start as the verified sender, and seals the reply to it", async () => {
     const setup = await acceptingPeer("a2a-outcome-chat-replay")
@@ -694,7 +694,7 @@ describe("A2A accepted inbound outcomes", () => {
     expect(task?.status.message?.parts.filter((part) => part.text !== undefined)).toEqual([])
     const opened = await openChatMessage({ sodium, self: setup.sender, message: task!.status.message!, senderDid: setup.peer.did, senderEd25519Pub: setup.peer.ed25519Pub })
     expect(opened).toMatchObject({ ok: true, text: "yes" })
-  }, 30_000)
+  })
 
   it("does not mistake base64 that spells the reply for plaintext in a sealed reply", () => {
     // The nonce from main run 46914362692, which contains "yes" by chance.
@@ -715,7 +715,7 @@ describe("A2A accepted inbound outcomes", () => {
     await next.replayed
     expect(turns).toEqual([])
     expect(readInboundOutcome(setup.peerBundle.agentRoot, "a2a", inboundId)).toMatchObject({ outcome: "failed", detail: expect.stringContaining("friend record") })
-  }, 30_000)
+  })
 
   it("records a pending accepted chat as failed when the agent comes back without its A2A identity", async () => {
     const setup = await acceptingPeer("a2a-outcome-chat-no-identity")
@@ -724,7 +724,7 @@ describe("A2A accepted inbound outcomes", () => {
     const next = await start({ agentName: setup.peerBundle.agentName, agentRoot: setup.peerBundle.agentRoot, port: 0, turnRunner: async () => ({ response: "unused" }) })
     await next.replayed
     expect(readInboundOutcome(setup.peerBundle.agentRoot, "a2a", inboundId)).toMatchObject({ outcome: "failed", detail: expect.stringContaining("A2A identity") })
-  }, 30_000)
+  })
 
   it("replays an accepted message whose process died mid-turn at the next start, counting the attempt", async () => {
     const setup = await acceptingPeer("a2a-outcome-crash-accepted")
@@ -741,7 +741,7 @@ describe("A2A accepted inbound outcomes", () => {
     await next.replayed
     expect(turns.map((turn) => turn.message)).toEqual([`[a2a] received coordination (seeded) from ${setup.sender.did}`])
     expect(readInboundOutcome(setup.peerBundle.agentRoot, "a2a", inboundId!)).toMatchObject({ outcome: "answered", attempts: 2 })
-  }, 30_000)
+  })
 
   it("keeps an accepted message pending, without using up its attempts, when shutdown stops its turn", async () => {
     const setup = await acceptingPeer("a2a-outcome-accepted-shutdowns")
@@ -761,7 +761,7 @@ describe("A2A accepted inbound outcomes", () => {
     closers.push(() => last.close())
     await last.replayed
     expect(readInboundOutcome(setup.peerBundle.agentRoot, "a2a", inboundId!)).toMatchObject({ outcome: "answered", attempts: 1 })
-  }, 30_000)
+  })
 
   it("records an accepted message as failed once processes have died in its turn three times", async () => {
     const setup = await acceptingPeer("a2a-outcome-accepted-attempts")
@@ -781,7 +781,7 @@ describe("A2A accepted inbound outcomes", () => {
     await last.replayed
     expect(turns).toEqual([])
     expect(readInboundOutcome(setup.peerBundle.agentRoot, "a2a", inboundId!)).toMatchObject({ outcome: "failed", attempts: 3, detail: expect.stringContaining("3 attempts") })
-  }, 30_000)
+  })
 
   it("does not replay an accepted message whose crashed turn already messaged someone, and records what went out", async () => {
     const setup = await acceptingPeer("a2a-outcome-accepted-spoke-crash")
@@ -808,7 +808,7 @@ describe("A2A accepted inbound outcomes", () => {
       attempts: 1,
       detail: expect.stringContaining("tool:send_message at 2026-11-22T10:00:00.000Z"),
     })
-  }, 30_000)
+  })
 
   it("records an accepted message as failed, not pending, when shutdown stops a turn that already messaged someone", async () => {
     const setup = await acceptingPeer("a2a-outcome-accepted-spoke-shutdown")
@@ -824,7 +824,7 @@ describe("A2A accepted inbound outcomes", () => {
     await server.close()
     expect(pendingIds(setup.peerBundle.agentRoot)).toEqual([])
     expect(readInboundOutcome(setup.peerBundle.agentRoot, "a2a", inboundId!)).toMatchObject({ outcome: "failed", detail: expect.stringContaining("tool:surface") })
-  }, 30_000)
+  })
 
   it("leaves an accepted message pending, untried, when it arrives while the server is shutting down", async () => {
     const setup = await acceptingPeer("a2a-outcome-accepted-closing")
@@ -854,5 +854,5 @@ describe("A2A accepted inbound outcomes", () => {
     await next.replayed
     expect(answered).toHaveLength(2)
     expect(pendingIds(setup.peerBundle.agentRoot)).toEqual([])
-  }, 30_000)
+  })
 })

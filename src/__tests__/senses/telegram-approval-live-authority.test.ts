@@ -117,7 +117,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
 })
 
-describe("configured-owner Telegram approval authority", { timeout: 20_000 }, () => {
+describe("configured-owner Telegram approval authority", () => {
   it.each(["unchanged", "revoked", "trust", "profile", "tool", "bot", "missing-profile", "missing-friend", "expired-revoked", "wrong-session", "missing-ingress", "producer-profile", "late-missing-friend", "missing-resolver"] as const)(
     "uses the real current Friend/profile producer at decision and continuation: %s",
     async (change) => {

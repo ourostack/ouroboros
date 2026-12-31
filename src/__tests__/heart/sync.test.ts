@@ -924,8 +924,7 @@ describe("fix round 1", () => {
     await pull
   })
 
-  // #3660 (2026-12-25): allow twice the 7.45 s CI run for this two-pull case alone.
-  it("a global merge.autoStash=true has no effect", { timeout: 15_000 }, async ({ onTestFailed, signal }) => {
+  it("a global merge.autoStash=true has no effect", async ({ onTestFailed, signal }) => {
     const started = Date.now()
     onTestFailed(() => {
       const timeline = events.filter(({ event }) => event.startsWith("heart.sync_"))

@@ -42,7 +42,7 @@ describe("frontend session service", () => {
       state: "completed",
       events: [{ sequence: 1000, type: "assistant_delivery", data: { text: "first-page answer" } }, { sequence: 1001, type: "turn_completed" }],
     })
-  }, 20000)
+  })
 
   it("reports incomplete history and refuses degraded recovery rather than calling either complete", async () => {
     const { FrontendJournalStore } = await import("../../heart/frontend-journal")
