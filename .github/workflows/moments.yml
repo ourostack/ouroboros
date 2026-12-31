@@ -35,6 +35,7 @@ on:
       - engine/crates/ouro-daemon/examples/on_a_call.rs
       - engine/crates/ouro-daemon/examples/repeated_send.rs
       - engine/crates/ouro-daemon/examples/shared_lookup.rs
+      - engine/crates/ouro-daemon/examples/handed_message.rs
       - engine/crates/ouro-daemon/examples/passing_asks.rs
       - engine/crates/ouro-daemon/examples/asks/**
       - engine/crates/ouro-daemon/examples/planted_words.rs
@@ -66,6 +67,9 @@ jobs:
           - { tool: send_message, example: repeated_send, version: now, insists: 1 }
           - { tool: rest, example: on_a_call, version: before, ref: 1d8ebd63722dceff798f5271b48ec8cbba9e133f, insists: 1 } # before #3892
           - { tool: rest, example: on_a_call, version: now, insists: 0 }
+          # `insists` is 1 where a turn can mark the words of its own that say a handed message.
+          - { tool: mark_said, example: handed_message, version: before, ref: 7e92786123878f8c82f27516dde3d3a96e6c083e, insists: 0 } # before #4617
+          - { tool: mark_said, example: handed_message, version: now, insists: 1 }
     env:
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-C debuginfo=0"

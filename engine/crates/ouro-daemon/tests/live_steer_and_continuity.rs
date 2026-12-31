@@ -37,6 +37,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+mod held_messages;
+
 const WAIT: Duration = Duration::from_secs(20);
 /// 2026-12-10T09:00:00Z.
 const NOW: u64 = 1_796_893_200_000;
@@ -163,6 +165,12 @@ impl ToolExecutor for TripTools {
             ToolDescriptor::new("book", "book an option", json!({"type": "object"}))
                 .with_effect(Effect::Consequential, false)
                 .in_chat(),
+            // Work, which a chat's turn hands off.
+            ToolDescriptor::new("build", "build a trip site", json!({"type": "object"}))
+                .with_effect(Effect::Consequential, false),
+            ToolDescriptor::new("pay", "pay for an option", json!({"type": "object"}))
+                .with_effect(Effect::Consequential, true)
+                .in_chat(),
         ]
     }
 
@@ -235,6 +243,8 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
 #[derive(Default)]
 struct Outbox {
     sent: Mutex<Vec<(String, String)>>,
+    /// What the next message fails with.
+    refusal: Mutex<Option<RpcError>>,
     arrived: Condvar,
 }
 
@@ -259,6 +269,9 @@ impl Outbox {
 
 impl SenseHandler for Outbox {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        if let Some(refusal) = self.refusal.lock().unwrap().take() {
+            return Err(refusal);
+        }
         let mut sent = self.sent.lock().unwrap();
         sent.push((params.conversation_id, params.text));
         let external_message_id = format!("imsg-{}", sent.len());

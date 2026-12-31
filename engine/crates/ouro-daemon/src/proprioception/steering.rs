@@ -4,6 +4,7 @@
 //! so one session can tap another's running turn on the shoulder.
 
 use crate::OwnTurn;
+use crate::hands::held::HeldMessages;
 use crate::nerves::surface_usage::LedgerSink;
 use ouro_arc::Moment;
 use ouro_core::exec::Progress;
@@ -23,6 +24,8 @@ pub struct Steering {
     read: Mutex<HashMap<(String, bool), Read>>,
     /// The tools each session's latest turn ran up to its last finished step.
     ran: Mutex<HashMap<String, Vec<String>>>,
+    /// The messages that came back unsent to turns running now.
+    pub(crate) held: HeldMessages,
 }
 
 /// Journal keys, and when each happened.
@@ -44,6 +47,7 @@ impl Steering {
             sink,
             read: Mutex::new(HashMap::new()),
             ran: Mutex::new(HashMap::new()),
+            held: HeldMessages::default(),
         }
     }
 

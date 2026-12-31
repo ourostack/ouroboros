@@ -12,6 +12,16 @@
 //! share a wake, but keep their own journal entries. A message that may not have arrived wakes it
 //! once: see [`IN_DOUBT`].
 //!
+//! A message can wait minutes, and by then the chat may have moved on. So when someone has written
+//! there since it was handed over, it isn't sent as written: it goes back to the session that
+//! wrote it ([`crate::runner::TurnRunner::moved_on`]), which sends it, changes it or drops it. It
+//! comes back once: what that turn sends ([`BACK_ONCE`]) goes out even if they write again. The
+//! chat's own turn can drop one it has read ([`crate::host::Host::drop_handed`]).
+//!
+//! Matching words can't tell a rewording from an omission, but the turn that read the message can.
+//! So it may name the words of its own that say it ([`crate::host::Host::say_handed`]). They count
+//! only once they have gone out there: a turn that names words it never sent has the agent woken.
+//!
 //! With no turn in the chat, relay declines with [`Relayed::NoRunningTurn`] and journals nothing,
 //! and the caller sends the message itself.
 //!
@@ -22,6 +32,7 @@
 use ouro_core::exec::Trust;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 /// The `transport_meta` key marking a relayed item, holding the session it came from.
 pub const RELAY_META: &str = "relay";
@@ -36,6 +47,32 @@ pub const HEAD: &str = "[from your session ";
 /// held by a reply that may not have arrived, or left out after that. What its session hands to
 /// a chat wakes nobody when it ends in doubt again, or every lost reply could bring another copy.
 pub const IN_DOUBT: &str = "in-doubt-";
+
+/// What the key of a send holds that a returned message's turn makes for it, before that message's
+/// [`Handed::id`].
+pub const BACK_ONCE: &str = "back-once-";
+
+/// How the id of the task starts whose turn has a message back, before its [`Handed::id`].
+pub const MOVED_ON: &str = "moved-on-";
+
+/// What is kept of a handed message, by its [`Handed::id`]: the machine its writer is on when that
+/// isn't this one, that it went back to its writer unsent, and how that ended.
+pub const HELD_WRITER: &str = "writer";
+pub const HELD_BACK: &str = "back";
+pub const HELD_END: &str = "end";
+/// That its writer knows it was dropped.
+pub const HELD_TOLD: &str = "told";
+/// The words its turn named as saying it, once they had gone out: how it was settled.
+pub const HELD_SAID: &str = "said";
+/// What starts the name each claim of such words is kept under, before its number from 1.
+pub(crate) const HELD_NAMED: &str = "named-";
+
+/// [`IN_DOUBT`], for words that had come back once already ([`LEFT_OUT_AGAIN`]).
+pub const IN_DOUBT_AGAIN: &str = "in-doubt-again-";
+
+/// How the id of a task starts that wakes the agent about words left out of a chat that had come
+/// back once already. What its session sends there comes back no more either.
+pub const LEFT_OUT_AGAIN: &str = "left-out-again-";
 
 /// What a turn tried again reads when its saved steps hold a handed message ([`holds_handed`])
 /// that the host didn't leave with it, since the turn wrote nothing after reading it: saying it too
@@ -92,6 +129,22 @@ impl<'a> Handed<'a> {
         journal_key(self.key)
     }
 
+    /// Its short name: what its turn calls it by, and what is kept of it goes under. The same
+    /// after a restart.
+    pub fn id(&self) -> String {
+        let hash = Sha256::digest(self.key);
+        hash[..8].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Whether it comes from a turn that had it back once: it goes out now, whoever wrote since.
+    pub fn came_back(&self) -> bool {
+        let task = self.from.strip_prefix("scheduled:");
+        self.key.contains(BACK_ONCE) || {
+            let again = [LEFT_OUT_AGAIN, IN_DOUBT_AGAIN];
+            task.is_some_and(|id| again.iter().any(|of| id.starts_with(of)))
+        }
+    }
+
     pub fn meta(&self, trust: Trust) -> Value {
         json!({"from": self.from, "in_reply_to": self.in_reply_to, "trust": trust.as_str()})
     }
@@ -111,19 +164,29 @@ impl<'a> Handed<'a> {
 
     /// The words the chat's turn reads: one line saying what this is, then the message.
     pub fn framed(&self) -> String {
-        if self.in_doubt() {
-            return self.headed(
-                "the person here didn't write it and may already have it, from a message that \
-                 may not have arrived. If they do, leave it out of your next message, and it \
-                 comes back to you later. If not, say it there, in these words where you can. If \
-                 you send none, it goes out as written.",
-            );
-        }
-        self.headed(
+        self.framed_for(Trust::Friend)
+    }
+
+    /// The same for a turn of `trust`: only one of Friend or above has `drop_message`.
+    pub fn framed_for(&self, trust: Trust) -> String {
+        let mut so = String::from(if self.in_doubt() {
+            "the person here didn't write it and may already have it, from a message that may not \
+             have arrived. If they do, leave it out of your next message, and it comes back to \
+             you later. If not, say it there, in these words where you can. If you send none, it \
+             goes out as written."
+        } else {
             "the person here didn't write it and hasn't seen it. Say it in your next message, in \
              these words where you can; if you send none, it goes out as written, and if you \
-             leave it out, it comes back to you later.",
-        )
+             leave it out, it comes back to you later."
+        });
+        if trust >= Trust::Friend {
+            so.push_str(
+                " If you use other words, first copy the whole sentences that say it into \
+                 `mark_said`, or it comes back to you though you said it. If it's wrong or \
+                 pointless now, end it with `drop_message`.",
+            );
+        }
+        self.headed(&so)
     }
 
     /// The words it reads instead once the message has gone out some other way.
@@ -140,18 +203,9 @@ impl<'a> Handed<'a> {
     /// 2026-12-26, reviewing ouroboros#3830: a wrong "not said" costs one turn, a wrong "said"
     /// loses the message).
     pub(crate) fn is_said_in(&self, text: &str) -> bool {
-        let (own, text) = (words(self.own()), words(text));
-        let says = |said: &[Word]| {
-            let same = |(own, said): (&Word, &Word)| own.is(said) && own.ends == said.ends;
-            own.len() == said.len() && own.iter().zip(said).all(same)
-        };
-        let opens = |at: usize| at == 0 || text[at - 1].ends.is_some();
-        let joins = |at: usize| {
-            let joint = &text[at - 1];
-            matches!(&*joint.word, "and" | "also") && (at == 1 || (joint.capital && opens(at - 1)))
-        };
-        let sentences = |(at, said): (usize, &[Word])| says(said) && (opens(at) || joins(at));
-        says(&text) || (own.len() > 2 && text.windows(own.len()).enumerate().any(sentences))
+        // One or two words turn up in other answers ("Yes.").
+        let own = self.own();
+        is_whole(own, text) || (words(own).len() > 2 && is_said(own, text))
     }
 
     /// Whether `text` has its words in a row, even inside a sentence that says something else.
@@ -172,10 +226,39 @@ impl<'a> Handed<'a> {
             .map(|id| format!(", answering message {id}"))
             .unwrap_or_default();
         format!(
-            "{HEAD}{}, for this chat{answers}; {so}]\n{}",
-            self.from, self.text
+            "{HEAD}{}, for this chat{answers}, id {}; {so}]\n{}",
+            self.from,
+            self.id(),
+            self.text
         )
     }
+}
+
+/// Whether `said` is `own`, word for word, with its sentences ending where they did.
+fn same(own: &[Word], said: &[Word]) -> bool {
+    let same = |(own, said): (&Word, &Word)| own.is(said) && own.ends == said.ends;
+    own.len() == said.len() && own.iter().zip(said).all(same)
+}
+
+fn is_whole(own: &str, text: &str) -> bool {
+    same(&words(own), &words(text))
+}
+
+/// Whether `text` has `own` in it as whole sentences.
+pub(crate) fn is_said(own: &str, text: &str) -> bool {
+    let (own, text) = (words(own), words(text));
+    let opens = |at: usize| at == 0 || text[at - 1].ends.is_some();
+    let joins = |at: usize| {
+        let joint = &text[at - 1];
+        matches!(&*joint.word, "and" | "also") && (at == 1 || (joint.capital && opens(at - 1)))
+    };
+    let sentences = |(at, said): (usize, &[Word])| same(&own, said) && (opens(at) || joins(at));
+    !own.is_empty() && text.windows(own.len()).enumerate().any(sentences)
+}
+
+/// Whether `text` has a word in it at all.
+pub(crate) fn has_a_word(text: &str) -> bool {
+    !words(text).is_empty()
 }
 
 /// What the agent wrote of `text`, without the tools its harness says it ran.
@@ -221,13 +304,19 @@ fn words(text: &str) -> Vec<Word> {
         '*', '_', '`', '"', '\'', '(', ')', '[', ']', '\u{201c}', '\u{201d}',
     ];
     const LEADS_ON: &[char] = &[',', ';', ':'];
-    const ENDS: &[char] = &['.', '!', '?', '\u{2026}'];
+    const ENDS: &[char] = &[
+        '.', '!', '?', '\u{2026}', '\u{3002}', '\u{ff01}', '\u{ff1f}',
+    ];
+    // Chinese and Japanese put no space after these.
+    const WIDE_ENDS: &[char] = &['\u{3002}', '\u{ff01}', '\u{ff1f}'];
     let trails = |c: char| [AROUND, LEADS_ON, ENDS].iter().any(|set| set.contains(&c));
     let text = text.replace(['\u{2018}', '\u{2019}'], "'");
     let mut all = Vec::new();
     let mut leads_on = false;
     for line in text.lines() {
-        for raw in line.split_whitespace() {
+        let before = all.len();
+        let raws = line.split_whitespace();
+        for raw in raws.flat_map(|raw| raw.split_inclusive(WIDE_ENDS)) {
             let raw = raw.trim_start_matches(AROUND);
             let whole = raw.trim_end_matches(trails);
             let (label, to) = linked(whole).map_or((whole, None), |(label, to)| (label, Some(to)));
@@ -235,14 +324,18 @@ fn words(text: &str) -> Vec<Word> {
             // What follows the word: its label's own marks, then those after the link.
             let after = [&label[word.len()..], &raw[whole.len()..]].concat();
             leads_on = after.contains(LEADS_ON) || (leads_on && word.is_empty());
+            let asks = after.contains(['?', '\u{ff1f}']);
             let ends = after.contains(ENDS).then_some('.');
             if !word.is_empty() {
                 all.push(Word {
                     word: word.to_lowercase(),
                     capital: word.starts_with(char::is_uppercase),
                     to: to.map(str::to_string),
-                    ends: after.contains('?').then_some('?').or(ends),
+                    ends: asks.then_some('?').or(ends),
                 });
+            } else if let Some(last) = all[before..].last_mut().filter(|_| asks) {
+                // A mark on its own belongs to the word before it: "C9 ?".
+                last.ends = Some('?');
             }
         }
         if let Some(last) = all.last_mut().filter(|_| !leads_on) {

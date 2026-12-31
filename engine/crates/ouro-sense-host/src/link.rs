@@ -32,7 +32,7 @@ pub enum LinkError {
 impl LinkError {
     pub(crate) fn imessage_refused(&self) -> bool {
         // `not_sent` on older senses describes just the last post, not the batch.
-        matches!(self, Self::Rejected(r) if r.data.as_ref().is_some_and(|d| d["nothing_sent"] == true))
+        matches!(self, Self::Rejected(r) if r.is_nothing_sent())
     }
 
     pub(crate) fn partial(&self) -> Option<&str> {
