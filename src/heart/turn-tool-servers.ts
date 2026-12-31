@@ -22,6 +22,7 @@ function joinedTools(entry: McpServerView, offered: OfferedTools): string {
 export class TurnToolServers {
   private joined: McpServerView[] = []
   private readonly everJoined = new Set<string>()
+  private readonly firstCallTaken = new Set<string | undefined>()
 
   /**
    * `admits` says whether the turn may be offered a tool whose name fits. A server none of whose tools it may use is
@@ -66,6 +67,13 @@ export class TurnToolServers {
     return server !== undefined && this.everJoined.has(server)
   }
 
+  /** True the first time only: once a server's first call has run, or has been given steps to run in, it has no more claim on the budget. */
+  takeFirstCall(server: string | undefined): boolean {
+    const first = !this.firstCallTaken.has(server)
+    this.firstCallTaken.add(server)
+    return first
+  }
+
   /** The missing server that a tool of this name would come from, when the turn may use that tool. */
   serverFor(toolName: string): McpServerView | undefined {
     if (!this.admits((name) => name === toolName)) return undefined
@@ -95,16 +103,19 @@ export class TurnToolServers {
     this.joined = []
   }
 
-  /** What the agent needs to know about this turn's tool servers now, or null when nothing is missing or new. `offered` is every tool the turn has. */
-  note(offered: OfferedTools): string | null {
-    const lines = [
+  /** What the agent needs to know about this turn's tool servers now, or null when nothing is missing or new. `offered` is every tool the turn has. In the last report nothing but the report runs, so no server's tools are promised then. */
+  note(offered: OfferedTools, lastReport = false): string | null {
+    const lines = lastReport ? [
+      ...this.joined.map((entry) => `The tool server "${entry.server}" came up too late: its tools (${toolNamePrefix(entry)}...) can't be called in what is left of this turn.`),
+      ...this.missing().map((entry) => `The tool server "${entry.server}" isn't up, so its tools (${toolNamePrefix(entry)}...) can't be called in what is left of this turn: ${entry.missing!.reason}.`),
+    ] : [
       ...this.joined.map((entry) => `The tool server "${entry.server}" is up now, and ${joinedTools(entry, offered)}.`),
       ...this.missing().map((entry) => entry.missing!.state === "starting"
         ? `The tool server "${entry.server}" isn't up yet, so its tools (${toolNamePrefix(entry)}...) aren't in your list: ${entry.missing!.reason}. It's being started again, and its tools join this turn once it's up. Do what you can without them first. A call to one of them by name waits for that start.`
         : `The tool server "${entry.server}" didn't start, so its tools (${toolNamePrefix(entry)}...) won't be in this turn: ${entry.missing!.reason}.`),
     ]
     if (lines.length === 0) return null
-    if (this.missing().length > 0) lines.push("If this request needs a missing tool, say plainly what you couldn't do, and never report it as done. If it doesn't, don't mention this.")
+    if (lastReport || this.missing().length > 0) lines.push("If this request needs a missing tool, say plainly what you couldn't do, and never report it as done. If it doesn't, don't mention this.")
     return `[runtime] ${lines.join("\n")}`
   }
 }
