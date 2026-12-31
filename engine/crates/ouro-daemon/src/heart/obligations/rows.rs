@@ -513,6 +513,78 @@ impl Cards {
         }
     }
 
+    /// What to correct on the cards after a decision, when their notice says a person asked for a part
+    /// that has no go now, or has one again. Whoever works from the card doesn't see the decision.
+    /// `before` says which parts could be worked on until now, and `going` has the rows that another
+    /// open ask has a go for.
+    pub(crate) fn changed(
+        &mut self,
+        root: &Path,
+        body: &Value,
+        before: &dyn Fn(&str) -> bool,
+        going: &HashSet<String>,
+    ) -> Vec<String> {
+        let agreed = agreed(body);
+        let steps = self.steps(root, body);
+        let mut seen = HashSet::new();
+        let mut notes = Vec::new();
+        // Several parts can share a row, so each row gets one answer for all of them.
+        for row in steps.iter().filter_map(|step| step.row.as_ref()) {
+            if !seen.insert(&row.id) {
+                continue;
+            }
+            let parts = steps
+                .iter()
+                .filter(|step| step.row.as_ref().is_some_and(|r| r.id == row.id));
+            let (go, held): (Vec<_>, Vec<_>) = parts.partition(|step| agreed(&step.text));
+            let changed = go.iter().any(|step| !before(&step.text))
+                || held.iter().any(|step| {
+                    before(&step.text) || !body["steps"][step.number - 1]["keptBy"].is_null()
+                });
+            let Some((card, id)) = row.id.split_once('#').filter(|_| changed) else {
+                continue;
+            };
+            let line = notice(id);
+            let noticed = self
+                .page(root, card)
+                .is_some_and(|p| p.open() && p.text.lines().any(|s| s.trim() == line));
+            if !noticed || matches!(&row.state, RowState::Recorded(state) if finished(state)) {
+                continue;
+            }
+            let numbers = |steps: &[&Step]| {
+                let numbers: Vec<_> = steps.iter().map(|step| step.number.to_string()).collect();
+                numbers.join(", ")
+            };
+            notes.push(if held.is_empty() {
+                format!(
+                    "{} has a go. If its card says otherwise, correct that through Desk",
+                    row.id
+                )
+            } else if !go.is_empty() {
+                format!(
+                    "{} has a go for step_number {}, and none for step_number {}. Say on its card, \
+                     through Desk, which part of it to leave for now",
+                    row.id,
+                    numbers(&go),
+                    numbers(&held)
+                )
+            } else if going.contains(&row.id) {
+                format!(
+                    "This ask has no go for {} now, but another open ask has a go for that \
+                     row. Say on its card, through Desk, which of them it is for",
+                    row.id
+                )
+            } else {
+                format!(
+                    "The card still says a person asked for {}, and there is no go for it now. Say \
+                     on the card, through Desk, that it is on hold, so nobody working from it goes on",
+                    row.id
+                )
+            });
+        }
+        notes
+    }
+
     /// Suggest only the missing parts, and only agreed ones: a row and its notice say a person asked
     /// for that work. Never overwrite a row's evidence, or copy what the person
     /// said: a new row's name comes from the agent's own words for that part.
