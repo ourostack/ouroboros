@@ -221,8 +221,12 @@ impl JobManager {
     ) -> Option<bool> {
         match self.client(job, look) {
             Some(true) => Some(true),
-            // A host runtime's death does not establish that its container ended.
-            client => container_of(job).map_or(client, |container| ask(&container)),
+            // A host runtime's death does not establish that its container ended, and one that may
+            // still live can be about to start a container that isn't there yet.
+            client => container_of(job).map_or(client, |container| match ask(&container) {
+                Some(false) => client,
+                running => running,
+            }),
         }
     }
 
@@ -903,6 +907,44 @@ mod tests {
         assert!(jobs.reconcile_with(|_| Ok(None)).unwrap().is_empty());
         assert_eq!(ASKED.get(), 1);
         assert_eq!(store.running_job_count().unwrap(), 3);
+    }
+
+    /// While `docker run` still fetches its image, there is no container to be found.
+    #[test]
+    fn a_container_job_ends_only_when_its_client_and_its_container_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        store
+            .register_job(&NewJob {
+                job_id: "job-fetching".into(),
+                pid: 2_000_000_000,
+                pgid: None,
+                start_time_ns: 0,
+                start_unix_us: None,
+                command: "synthetic".into(),
+                sandbox_profile: "container-docker:test".into(),
+                log_path: "out.log".into(),
+            })
+            .unwrap();
+        let mut jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
+        jobs.container_running = |_| Some(false);
+        let failed = |_| Err(std::io::ErrorKind::WouldBlock.into());
+        // Its start was never kept, so nothing says whether this is the client.
+        let unproven = |_| {
+            Ok(Some(ProcInfo {
+                start_token: 43,
+                zombie: false,
+                start_unix_us: Some(43),
+            }))
+        };
+        assert!(jobs.reconcile_with(failed).unwrap().is_empty());
+        assert!(jobs.reconcile_with(unproven).unwrap().is_empty());
+        for look in [&failed as &dyn Fn(u32) -> Look, &unproven] {
+            let job = jobs.status_with("job-fetching", look).unwrap();
+            assert_eq!(job.status, JobStatus::Running);
+        }
+        let dead = jobs.reconcile_with(|_| Ok(None)).unwrap();
+        assert_eq!(dead, ["job-fetching"]);
     }
 
     /// A Mac out of process slots couldn't start `ps`, and every running job was called dead.

@@ -218,7 +218,8 @@ impl Startup {
     }
 
     pub fn in_progress(root: &Path) -> bool {
-        let Ok(bytes) = std::fs::read(root.join(Self::OWNER)) else {
+        let owner = root.join(Self::OWNER);
+        let Ok(bytes) = std::fs::read(&owner) else {
             return false;
         };
         let Ok((pid, started)) = serde_json::from_slice::<(u32, u64)>(&bytes) else {
@@ -226,8 +227,24 @@ impl Startup {
         };
         // The lock alone answers when the process can't be looked at.
         ouro_sandbox::inspect_process(pid).map_or(true, |found| {
-            found.is_some_and(|p| !p.zombie && p.start_token == started)
+            found.is_some_and(|p| {
+                !p.zombie
+                    && (p.start_token == started
+                        || Self::from_an_earlier_version(started)
+                            && Self::written_us(&owner).is_none_or(|at| !p.started_after(at)))
+            })
         }) && Self::held(root)
+    }
+
+    /// On a Mac an earlier version wrote a hash of a date instead of the microseconds since 1970,
+    /// which stay below 2^53 for two centuries. It says nothing about which process this is.
+    fn from_an_earlier_version(started: u64) -> bool {
+        cfg!(target_os = "macos") && started >= 1 << 53
+    }
+
+    fn written_us(owner: &Path) -> Option<u64> {
+        let at = std::fs::metadata(owner).ok()?.modified().ok()?;
+        u64::try_from(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_micros()).ok()
     }
 
     /// Whether any program holds the lock.
@@ -3514,6 +3531,29 @@ mod tests {
         let _copied = starting.lock.try_clone().unwrap();
         drop(starting);
         assert!(Startup::begin(dir.path()).is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_earlier_versions_start_is_seen_while_it_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = dir.path().join(Startup::OWNER);
+        let starting = Startup::begin(dir.path()).unwrap();
+        let stamp = |started: u64| {
+            fs::write(&owner, json!([std::process::id(), started]).to_string()).unwrap();
+        };
+        stamp(1);
+        assert!(!Startup::in_progress(dir.path()), "another's start");
+        stamp(0xcbf2_9ce4_8422_2325);
+        assert!(Startup::in_progress(dir.path()));
+        // This process started long after that was written, so it only has the same number.
+        let old = std::time::SystemTime::now() - Duration::from_secs(7 * 24 * 3600);
+        let file = fs::File::options().write(true).open(&owner).unwrap();
+        file.set_modified(old).unwrap();
+        assert!(!Startup::in_progress(dir.path()));
+        drop(starting);
+        stamp(0xcbf2_9ce4_8422_2325);
+        assert!(!Startup::in_progress(dir.path()), "nothing holds the lock");
     }
 
     #[test]
