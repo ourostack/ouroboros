@@ -523,6 +523,18 @@ fn signal_group_by(
     Ok(itself? || group)
 }
 
+/// Whether the process group made for `pid` still has anyone in it.
+#[cfg(unix)]
+pub(crate) fn group_left(pid: u32) -> bool {
+    let Ok(pid @ 2..) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `kill` takes plain integers, and signal 0 only asks.
+    #[allow(unsafe_code)]
+    let there = unsafe { libc::kill(-pid, 0) } == 0;
+    there || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
 /// Signals the process `to`, or the group `-to` when it is negative.
 #[cfg(unix)]
 pub(crate) fn send(to: i32, signal: i32) -> std::io::Result<bool> {

@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Child;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(unix)]
@@ -54,6 +56,27 @@ static NOTED: Mutex<Option<(PathBuf, Value)>> = Mutex::new(None);
 
 /// The signal that told this process to stop, or 0.
 static TOLD: AtomicI32 = AtomicI32::new(0);
+
+/// How long the commands a stopping process ends may take to clean up, all together.
+// 1 s: slugger-mini-ouroboros-4080 2026-12-30, #4791, for git to take its locks away on a busy Mac and leave most of launchd's 5 s to save the last changes; guess
+#[cfg(unix)]
+const ASKED: Duration = Duration::from_secs(1);
+
+/// While [`stop_foreground`] ends every command, having asked each one already.
+#[cfg(unix)]
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// Asks each of these groups to end, and waits until they have or [`ASKED`] is over.
+#[cfg(unix)]
+fn ask_to_end(pids: &[u32]) {
+    for pid in pids {
+        let _ = procinfo::signal_group(*pid, libc::SIGTERM);
+    }
+    let asked = Instant::now();
+    while asked.elapsed() < ASKED && pids.iter().any(|pid| procinfo::group_left(*pid)) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 
 fn running() -> MutexGuard<'static, Vec<Arc<Running>>> {
     RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
@@ -184,6 +207,10 @@ pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> usize {
                 continue;
             };
             if found.is_some_and(|p| p.start_token != 0 && command["start"] == p.start_token) {
+                #[cfg(unix)]
+                if command["container"].is_null() {
+                    ask_to_end(&[pid]);
+                }
                 procinfo::kill_group(pid);
                 stopped += 1;
             }
@@ -295,12 +322,16 @@ impl Foreground {
         #[cfg(unix)]
         if self.0.container.is_none() {
             if interrupted || output_open() {
+                // Asking twice would cut short what it does before it ends.
+                let asked = STOPPING.load(Ordering::SeqCst);
                 // A refusal counts only if the kill below is refused too: Linux also refuses to
                 // signal a root command that has just ended and whose output is still being read.
-                let _ = procinfo::signal_group(self.0.pid, libc::SIGTERM);
+                if !asked {
+                    let _ = procinfo::signal_group(self.0.pid, libc::SIGTERM);
+                }
                 // Tests give a busy runner longer.
                 let grace = if cfg!(test) { GRACE * 8 } else { GRACE };
-                let deadline = Instant::now() + grace;
+                let deadline = Instant::now() + if asked { ASKED } else { grace };
                 while (interrupted || output_open()) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -393,15 +424,31 @@ fn windows_cancel_or_deadline_at_the_launch_lock_never_runs_the_command() {
     }
 }
 
-/// Kills every foreground command and all it started. Until the answer is dropped, none starts
-/// and none that was killed reports back, so hold it until the process ends.
+/// Foreground commands are being stopped until this is dropped.
+struct Stopping(#[allow(dead_code)] MutexGuard<'static, Vec<Arc<Running>>>);
+
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        STOPPING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Ends every foreground command and all it started, asking them first. Until the answer is
+/// dropped, none starts and none that was ended reports back, so hold it until the process ends.
 #[must_use]
 pub fn stop_foreground() -> impl Sized {
     let running = running();
+    #[cfg(unix)]
+    {
+        STOPPING.store(true, Ordering::SeqCst);
+        let plain = running.iter().filter(|c| c.container.is_none());
+        ask_to_end(&plain.map(|c| c.pid).collect::<Vec<_>>());
+    }
     for command in running.iter() {
         command.stop();
     }
-    running
+    Stopping(running)
 }
 
 /// Has SIGTERM and SIGINT wait for [`stop_if_told`], which a loop must then call. One sent again
