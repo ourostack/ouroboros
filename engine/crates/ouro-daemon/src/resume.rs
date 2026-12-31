@@ -13,6 +13,7 @@ use ouro_core::policy::ApprovalCheckpoint;
 use ouro_core::turn::GO_ON;
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_sense_host::relay;
+use std::collections::HashMap;
 
 /// The result of a call that was running when its turn was cut off, with no receipt to say how
 /// it ended.
@@ -192,6 +193,31 @@ pub(crate) fn steps_of<'a>(mut history: &'a [Message], key: &str) -> Vec<&'a [Me
         history = &this[end..];
     }
     steps
+}
+
+/// The turn each message in `history` is the work of. A step that went on after an approval says so
+/// itself, and a result goes with its call; the rest go with the opening before them.
+pub(crate) fn owners(history: &[Message]) -> Vec<Option<&str>> {
+    let (mut opened, mut last) = (None, None);
+    let mut calls = HashMap::new();
+    let mut owners = Vec::with_capacity(history.len());
+    for message in history {
+        let results = message.content.iter().filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        });
+        if let Some(key) = turn_key(message) {
+            opened = Some(key);
+            last = opened;
+        } else if message.role == Role::Assistant {
+            last = message.turn.as_deref().or(opened);
+        } else if let Some(owner) = results.filter_map(|id| calls.get(id).copied()).next() {
+            last = owner;
+        }
+        calls.extend(message.tool_uses().iter().map(|call| (call.0, last)));
+        owners.push(last);
+    }
+    owners
 }
 
 /// `history` with what the step `waiting` stopped had finished by then, which only the checkpoint

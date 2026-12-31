@@ -486,6 +486,7 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                     group_all_family: None,
                     pending_trim: None,
                     wait: None,
+                    turn: None,
                     proactive_outbound: m.proactive_outbound,
                     removed: None,
                 },
@@ -635,6 +636,10 @@ pub struct Message {
     /// How long the person this turn answers had waited as of this step, never sent to a provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<crate::waiting::Wait>,
+    /// The turn whose work this step is, when it went on after an approval: it is saved after the
+    /// opening of whichever turn came last. Never sent to a provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
     /// Internal non-wire provenance flag marking assistant messages injected out-of-band by
     /// proactive outbound delivery recording (`outbound_record`). Never sent on provider wires,
     /// and never treated by approval recovery as a completed turn assistant reply.
@@ -657,6 +662,7 @@ impl Message {
             group_all_family: None,
             pending_trim: None,
             wait: None,
+            turn: None,
             proactive_outbound: false,
             removed: None,
         }
@@ -671,6 +677,7 @@ impl Message {
             group_all_family: None,
             pending_trim: None,
             wait: None,
+            turn: None,
             proactive_outbound: false,
             removed: None,
         }
@@ -685,6 +692,7 @@ impl Message {
             group_all_family: None,
             pending_trim: None,
             wait: None,
+            turn: None,
             proactive_outbound: false,
             removed: None,
         }
@@ -699,6 +707,7 @@ impl Message {
             group_all_family: None,
             pending_trim: None,
             wait: None,
+            turn: None,
             proactive_outbound: false,
             removed: None,
         }
