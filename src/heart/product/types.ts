@@ -377,6 +377,21 @@ export interface ProductTools {
    * throws, the tool's whole output is held back, so return an empty list when nothing is saved yet.
    */
   hiddenValues?(input: { agentName: string; agentRoot: string }): readonly ProductHiddenValue[]
+  /**
+   * What the agent should know about the call it just made, or undefined when there is nothing to say. Core puts it after the
+   * tool's own result, as a paragraph of its own, for core's tools too: for example, that the file it edited comes with your
+   * release, which will put its own copy back. Asked after every call that worked, so answer fast. The call has already
+   * happened, so a throw is only logged and the agent gets the result without a note.
+   */
+  resultNote?(input: ProductToolCall): string | undefined
+}
+
+export interface ProductToolCall {
+  agentName: string
+  agentRoot: string
+  /** The tool's name, such as `edit_file`. */
+  name: string
+  args: Readonly<Record<string, string>>
 }
 
 export interface ProductHiddenValue {

@@ -6,7 +6,7 @@ import type { ToolDefinition } from "../../repertoire/tools-base"
 import type {
   ProductStandingPolicy,
   OuroProduct, ProductAcceptanceMarker, ProductTelegramAcceptance, ProductEventSource, ProductPrivilegedEventKind, ProductNotice, ProductIntroduction, ProductOwnerReply, ProductOwnerSession, ProductHabit, ProductSense, ProductSenseReadiness, ProductSenseReadinessInput, ProductSenses, ProductStatusInput, ProductTelegramGateway, ProductTelegramGatewayInput,
-  ProductHiddenValue, ProductRelationshipRole, ProductToolSelectionInput, ProductTools, ProductTurnContracts, ProductTurnContractsInput, ProductTurnContext, ProductTurnContextInput,
+  ProductHiddenValue, ProductRelationshipRole, ProductToolCall, ProductToolSelectionInput, ProductTools, ProductTurnContracts, ProductTurnContractsInput, ProductTurnContext, ProductTurnContextInput,
 } from "./types"
 
 const RELATIONSHIP_ROLES: readonly ProductRelationshipRole[] = ["owner", "household", "event", "agentPeer"]
@@ -250,6 +250,18 @@ export function productHiddenValues(agentName: string, homeOf: () => string): re
     // Only the kind of error is logged: a parse error quotes the file, which holds the very values to hide.
     hookFailed(product, "tools.hiddenValues", agentName, error instanceof Error ? error.name : "not an Error", "the product's saved values couldn't be read, so a tool's output is held back")
     throw error
+  }
+}
+
+/** What the product adds to the result of a call this agent made, or undefined. The call is done, so a throw costs only the note. */
+export function productResultNote(agentName: string, homeOf: () => string, call: Pick<ProductToolCall, "name" | "args">): string | undefined {
+  const product = productFor(agentName)
+  if (!product?.tools?.resultNote) return undefined
+  try {
+    return product.tools.resultNote({ agentName, agentRoot: homeOf(), name: call.name, args: { ...call.args } })
+  } catch (error) {
+    hookFailed(product, "tools.resultNote", agentName, error, "the product's note on a tool's result failed, so the result goes without it")
+    return undefined
   }
 }
 

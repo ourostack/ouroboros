@@ -16,8 +16,8 @@ import type { ProviderCapability } from "../heart/core";
 import { guardInvocation } from "./guardrails";
 import { hiddenError, valueHider } from "./hidden-values";
 import { guestCallRefusal, guestMayUse, guestToolRefusal, isGuest, isOwnTurn } from "./guest-tools";
-import { getAgentRoot } from "../heart/identity";
-import { productToolDefinitions, productTools, productToolSelection, isRelationshipProfile } from "../heart/product/active"
+import { getAgentName, getAgentRoot } from "../heart/identity";
+import { productResultNote, productToolDefinitions, productTools, productToolSelection, isRelationshipProfile } from "../heart/product/active"
 import type { ProductToolSelectionContext } from "../heart/product/types"
 import { releaseReservedCommerceAuthority, reserveCommerceAuthority } from "../commerce/store";
 import { surfaceToolDefinition } from "./tools-surface";
@@ -593,6 +593,16 @@ export async function preflightToolCall(name: string, args: Record<string, strin
   }
 }
 
+function resultNote(name: string, args: Record<string, string>, ctx: ToolContext | undefined): string | undefined {
+  let agentName: string
+  try {
+    agentName = ctx?.agentName ?? getAgentName()
+  } catch {
+    return undefined // A caller without an agent has no product.
+  }
+  return productResultNote(agentName, () => ctx?.agentRoot ?? getAgentRoot(agentName), { name, args })
+}
+
 export async function executeTool(
   name: string,
   args: Record<string, string>,
@@ -652,7 +662,8 @@ export async function executeTool(
       message: "tool execution finished",
       meta: { name, success: true },
     });
-    return { kind: "handler_succeeded", text: hider.reread().hide(result) };
+    const note = resultNote(name, args, toolContext)
+    return { kind: "handler_succeeded", text: hider.reread().hide(note ? `${result}\n\n${note}` : result) };
   } catch (thrown) {
     const error = hiddenError(thrown, hider.reread())
     const text = error instanceof Error ? error.message : String(error)
