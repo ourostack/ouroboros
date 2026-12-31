@@ -3,7 +3,7 @@
 pub(crate) mod fix;
 
 use crate::heart::notes::{self, Past};
-use crate::heart::obligations::{ASKED, PROMISE_KINDS, due_ms, unkept};
+use crate::heart::obligations::{ASKED, PROMISE_KINDS, ask, due_ms, unkept};
 use crate::proprioception::now_board::View;
 use crate::proprioception::related::Desk;
 use crate::senses::peers;
@@ -171,7 +171,7 @@ impl Changes {
                 return format!("body: steady — {}", self.obligations.join("; "));
             }
             return if heartbeat {
-                "body: steady — call rest with reason “nothing changed” unless this habit or Now has work for you.".into()
+                "body: steady — choose no reply with reason “nothing changed” unless this habit or Now has work for you.".into()
             } else {
                 "body: steady — follow this habit.".into()
             };
@@ -238,6 +238,7 @@ fn read_body(
     for kind in PROMISE_KINDS.into_iter().filter(|_| mine) {
         for r in arc.list(kind)? {
             if lifecycle_open(kind, &r.body) == Some(true)
+                && ask::has_work(&r.body)
                 && let Some(at) = due_ms(
                     record_due_ms(&r.body),
                     record_time_ms(&r.body).filter(|_| r.body["status"] != ASKED),
@@ -610,7 +611,7 @@ mod tests {
                 now,
             )
         };
-        assert!(read(0, 10, None).contains("call rest"));
+        assert!(read(0, 10, None).contains("choose no reply"));
         let low = read(1, 8, Some(60_001));
         assert!(
             low.starts_with("body: stretched")
@@ -618,13 +619,13 @@ mod tests {
                 && low.contains("disk 8% free"),
             "{low}"
         );
-        assert!(read(2, 8, Some(60_001)).contains("call rest"));
+        assert!(read(2, 8, Some(60_001)).contains("choose no reply"));
         let worse = read(60_001, 5, Some(60_001));
         assert!(
             worse.contains("expired") && worse.contains("disk 5% free"),
             "{worse}"
         );
-        assert!(read(60_002, 40, Some(HOUR_MS)).contains("call rest"));
+        assert!(read(60_002, 40, Some(HOUR_MS)).contains("choose no reply"));
         assert!(read(60_003, 8, None).contains("disk 8% free"));
         let arc = ArcStore::open(&root.join("body.db")).unwrap();
         assert_eq!(arc.counter("inner.noticed.disk").unwrap(), 3);
@@ -786,7 +787,7 @@ mod tests {
         };
         for now in [merge - 2, merge - 1] {
             let body = beat(now);
-            assert!(body.starts_with("body: steady — call rest"), "{body}");
+            assert!(body.starts_with("body: steady — choose no reply"), "{body}");
         }
         let body = beat(merge);
         assert!(body.contains("1 note(s) to settle"), "{body}");
@@ -825,7 +826,7 @@ mod tests {
                 now,
             )
         };
-        assert!(read(Some(peers::HELD), 1).contains("call rest"));
+        assert!(read(Some(peers::HELD), 1).contains("choose no reply"));
         let first = read(None, 2);
         assert!(
             first.contains("coming due: the `github-copilot` sign-in ends on 1970-01-01T20:00:00")
@@ -841,7 +842,7 @@ mod tests {
                 && again.contains("this machine keeps the old sign-in"),
             "{again}"
         );
-        assert!(read(None, 20 * HOUR_MS).contains("call rest"));
+        assert!(read(None, 20 * HOUR_MS).contains("choose no reply"));
     }
 
     #[test]
