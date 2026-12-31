@@ -49,7 +49,7 @@ SCRATCH = "/tmp/queued-build/"
 STAYS = 240  # minutes a Mac goes on taking pieces
 LOOK = 60  # seconds between looks at whether the build being tested is still queued
 WAIT = 30  # seconds between looks at whether the queue changed, for a Mac with nothing to test
-LOOK_ANYWAY = 300  # and between full looks, which cost more of what a workflow may ask GitHub in an hour
+LOOK_ANYWAY = 90  # and between full looks, which cost more of what a workflow may ask GitHub in an hour
 # Minutes for one piece. The whole took about 38 on 30 December 2026, so a piece that's still going hangs.
 LONGEST = 40
 # What the Mac tests are made of. Two builds with the same of these have passed together.
@@ -177,7 +177,8 @@ def picks(builds, most):
 
 def at_fault(builds):
     """The place of a build whose own change fails a piece: see `blamed`."""
-    return min((i for k in range(PIECES) if (i := blamed(view(builds, k))) is not None), default=None)
+    found = [(i, k) for k in range(PIECES) if (i := blamed(view(builds, k))) is not None]
+    return min((i for i, k in found if not any(o["tested"] == builds[i]["tested"] and o["pieces"][k]["mac_passed_at"] for o in builds)), default=None)
 
 
 def run(*command, **more):
@@ -239,10 +240,19 @@ def tested(commit):
     return run("git", "ls-tree", commit, "--", *TESTED)
 
 
+# The name of a run that tests this many pieces (`run-name` in rust-v2-macos.yml). Macs that came before it changed aren't counted.
+TITLE = f"a Mac for the merge queue, {PIECES} pieces"
+
+
 def macs(status, branch=None):
     """The runs that have a Mac now, or wait for one."""
     branch = branch or os.environ.get("ASK_FROM") or os.environ["GITHUB_REF_NAME"]
-    return api(f"{REPO()}/actions/workflows/rust-v2-macos.yml/runs?status={status}&event=workflow_dispatch&branch={branch}&per_page=100")["workflow_runs"]
+    runs = api(f"{REPO()}/actions/workflows/rust-v2-macos.yml/runs?status={status}&event=workflow_dispatch&branch={branch}&per_page=100")["workflow_runs"]
+    return [r for r in runs if r["display_title"] == TITLE]
+
+
+def run_of(check):
+    return (check["externalId"] or "").split(":")[0]
 
 
 def of_piece(checks, piece):
@@ -271,6 +281,10 @@ def read():
     builds, lately = commits(), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 30 * 60))
     fetch(*(b["commit"] for b in builds))
     ahead, here = None, {str(r["id"]) for r in macs("in_progress")}
+    # A Mac does one thing at a time, so only its newest check can be going. An older one that never ended was written twice.
+    newest = {}
+    for c in (c for b in builds for c in b["mac"]):
+        newest[run_of(c)] = max(newest.get(run_of(c), 0), c["databaseId"])
     for b in builds:
         b["tested"] = tested(b["commit"])
         b["same"], ahead = b["tested"] == ahead, b["tested"]
@@ -283,7 +297,7 @@ def read():
             b["pieces"].append({"mac_passed_at": max((c["completedAt"] for c in own if c["conclusion"] in PASS), default=""), "failed": len(failures), "failed_at": min((c["completedAt"] for c in failures), default=""),
                                 # From its start: one that began before the build ahead passed says nothing about what that pass shows.
                                 "failed_last": max((c["startedAt"] for c in failures), default=""), "failed_lately": last > lately,
-                                "going": any(c["status"] != "COMPLETED" and c["externalId"].split(":")[0] in here for c in own)})
+                                "going": any(c["status"] != "COMPLETED" and run_of(c) in here and c["databaseId"] == newest[run_of(c)] for c in own)})
         b["out"] = any(c["conclusion"] not in (None, "SUCCESS") for c in b["others"][-1:]) or cant_land(b)
     return whole(builds)
 
@@ -302,6 +316,8 @@ def post(commit, name, status, conclusion=None, title="", summary="", job=None, 
         print(f"On main this would say {name} {conclusion} for {commit[:9]}: {title}", file=sys.stderr)
         return None
     fields = [*(["-X", "PATCH"] if check else ["-f", f"head_sha={commit}"]), "-f", f"name={name}", "-f", f"status={status}", "-f", f"output[title]={title}", "-f", f"output[summary]={summary or title}"]
+    if not check:
+        fields += ["-f", f"started_at={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}"]
     if conclusion:
         fields += ["-f", f"conclusion={conclusion}"]
     if job:
@@ -362,7 +378,6 @@ def clean(commit):
 
 def test(commit, command, log, piece):
     """Whether the tests passed, or None when the build left the queue meanwhile."""
-    clean(commit)
     # What's tested isn't merged yet, so it doesn't get the token that can say what passed.
     alone = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")} | {"TMPDIR": SCRATCH, "PIECE": piece}
     end = time.monotonic() + LONGEST * 60
@@ -401,66 +416,86 @@ def test(commit, command, log, piece):
     return going.returncode == 0
 
 
-def turn(builds):
-    """This Mac's place among those with nothing to test, longest here first, and how many there are. Each takes the piece at its own
-    place, so Macs that look at the same moment don't take the same one."""
-    busy = {c["externalId"].split(":")[0] for b in builds for c in b["mac"] if c["status"] != "COMPLETED"}
-    idle = sorted(r["id"] for r in macs("in_progress") if str(r["id"]) not in busy)
-    me = int(os.environ["GITHUB_RUN_ID"])
-    return (idle.index(me) if me in idle else len(idle)), len(idle)
+def share(builds, awake):
+    """What this Mac tests next, or None, and whether it's worth staying. The Macs with nothing to test each take the first piece left,
+    longest here first, so those that look at the same moment don't take the same one. One that has just finished (`awake`) also takes
+    a piece meant for one that may be asleep. No Mac tries again what it failed itself, so two failures are never one bad Mac's."""
+    me = os.environ["GITHUB_RUN_ID"]
+    going = {run_of(c) for b in builds for c in b["mac"] if c["status"] != "COMPLETED"}
+    idle = sorted({str(r["id"]) for r in macs("in_progress")} - going | {me}, key=int)
+    left = picks(builds, IN_LINE)
+    can = lambda mac, one: not any(c["conclusion"] == "NEUTRAL" and c["externalId"] == f"{mac}:{one[1] + 1}/{PIECES}" for c in builds[one[0]]["mac"])
+    first = next((one for one in left if can(me, one)), None)
+    for mac in idle:
+        found = next((one for one in left if can(mac, one)), None)
+        if mac == me:
+            # One build's worth of Macs waits for the next. Those that came last have the most time left.
+            return found or (first if awake else None), len(idle) - idle.index(me) <= PIECES
+        if found:
+            left.remove(found)
+
+
+def insist(what, *args, **more):
+    """Does it however long GitHub doesn't answer: a Mac took most of an hour to come, and its answer took minutes."""
+    while True:
+        try:
+            return what(*args, **more)
+        except Exception as error:
+            print(f"{what.__name__}: {error}; again in {LOOK_ANYWAY} s", file=sys.stderr)
+            time.sleep(LOOK_ANYWAY)
+
+
+def wait(builds):
+    """Until the queue changes, or it's time for a full look."""
+    places, until = [b["commit"] for b in builds], time.monotonic() + LOOK_ANYWAY
+    while time.monotonic() < until:
+        time.sleep(WAIT)
+        try:
+            if [b["commit"] for b in commits(just_places=True)] != places:
+                return
+        except Exception as error:
+            print(f"couldn't look at the queue: {error}", file=sys.stderr)
 
 
 def work(minutes, command):
     end = time.monotonic() + minutes * 60
     log = os.path.join(os.environ["RUNNER_TEMP"], "tests.log")
+    awake = False
     while True:
+        builds = insist(read)
+        insist(reconcile, builds)
         if time.monotonic() > end:
             print("This Mac's time is up. Another takes the rest.")
             return
-        try:
-            builds = read()
-            reconcile(builds)
-            place, idle = turn(builds)
-        except Exception as error:  # a Mac took most of an hour to come, so it outlasts GitHub not answering
-            print(f"couldn't look at the queue: {error}; again in {LOOK_ANYWAY} s", file=sys.stderr)
-            time.sleep(LOOK_ANYWAY)
-            continue
-        found = picks(builds, place + 1)[place:]
+        found, stay = insist(share, builds, awake)
+        awake = False
         if not found:
-            # One build's worth of Macs waits for the next. Those that came last have the most time left.
-            if idle - place > PIECES:
+            if not stay:
                 print("Nothing needs this Mac now.")
                 return
-            places, until = [b["commit"] for b in builds], time.monotonic() + LOOK_ANYWAY
-            while time.monotonic() < until:
-                time.sleep(WAIT)
-                try:
-                    if [b["commit"] for b in commits(just_places=True)] != places:
-                        break
-                except Exception as error:
-                    print(f"couldn't look at the queue: {error}", file=sys.stderr)
+            wait(builds)
             continue
         show(builds)
-        b, part = builds[found[0][0]], f"{found[0][1] + 1}/{PIECES}"
-        # What's wrong with one Mac's own files mustn't fail a build twice.
-        again = any(c["conclusion"] == "NEUTRAL" and c["externalId"] == f"{os.environ['GITHUB_RUN_ID']}:{part}" for c in b["mac"])
-        if again or shutil.disk_usage(".").free < 10 * 2**30:
+        if shutil.disk_usage(".").free < 10 * 2**30:
             shutil.rmtree("engine/target", ignore_errors=True)
+        b, part = builds[found[0]], f"{found[1] + 1}/{PIECES}"
         name = f"#{b['number']}" if b["number"] else "main"
-        job = this_job()
-        check = post(b["commit"], MAC, "in_progress", title=f"Piece {part} is on a Mac now", job=job, piece=f":{part}")
+        job = insist(this_job)
+        check = insist(post, b["commit"], MAC, "in_progress", title=f"Piece {part} is on a Mac now", job=job, piece=f":{part}")
         print(f"::group::{name}, {b['commit']}, piece {part}", flush=True)
+        insist(clean, b["commit"])
         passed = test(b["commit"], command, log, part)
+        awake = True
         print(f"::endgroup::\n{name}, {b['commit'][:9]}, piece {part}: {'left the queue' if passed is None else 'passed' if passed else 'failed'}", flush=True)
         if passed is None:
-            post(b["commit"], MAC, "completed", "cancelled", f"Piece {part}: the build left the queue", check=check)
+            insist(post, b["commit"], MAC, "completed", "cancelled", f"Piece {part}: the build left the queue", check=check)
         elif passed:
-            post(b["commit"], MAC, "completed", "success", f"Piece {part} passed", check=check, job=job, piece=f":{part}")
+            insist(post, b["commit"], MAC, "completed", "success", f"Piece {part} passed", check=check, job=job, piece=f":{part}")
         else:
             # Neutral, because it can be another build's fault, or chance. `reconcile` names the one that's to blame.
             with open(log, errors="replace") as said:
                 what = "\n".join(f"- `{t}`" for t in failed_tests(said.read()))
-            post(b["commit"], MAC, "completed", "neutral", f"Piece {part} failed, cause not known yet", what, check=check, job=job, piece=f":{part}")
+            insist(post, b["commit"], MAC, "completed", "neutral", f"Piece {part} failed, cause not known yet", what, check=check, job=job, piece=f":{part}")
 
 
 def minutes_here(run):

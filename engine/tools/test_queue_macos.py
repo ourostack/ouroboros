@@ -223,14 +223,56 @@ class Pieces(unittest.TestCase):
 
     def test_macs_that_look_together_take_different_pieces(self):
         builds, env = self.queue(*["." * 8] * 5), {"GITHUB_RUN_ID": "12"}
-        builds[5]["mac"], builds[5]["pieces"][0]["going"] = [{"externalId": "11:1/8", "status": "IN_PROGRESS"}], True
+        builds[5]["mac"], builds[5]["pieces"][0]["going"] = [{"externalId": "11:1/8", "status": "IN_PROGRESS", "conclusion": None}], True
         for b in builds[:5]:
             b["mac"] = []
         with mock.patch.object(q, "macs", lambda *_: [{"id": i} for i in (14, 12, 13, 11)]), mock.patch.dict(os.environ, env):
-            self.assertEqual(q.turn(builds), (0, 3))
+            self.assertEqual(q.share(builds, False), ((5, 1), True))
             os.environ["GITHUB_RUN_ID"] = "14"
-            self.assertEqual(q.turn(builds), (2, 3))
-        self.assertEqual(q.picks(builds, 3), [(5, 1), (5, 2), (5, 3)])
+            self.assertEqual(q.share(builds, False), ((5, 3), True))
+
+    def test_a_mac_never_tries_again_what_it_failed_itself(self):
+        """One bad Mac would otherwise blame a good change by itself, and nobody else would get the retry while it slept."""
+        builds = self.queue("fPPPPPPP")
+        for b in builds:
+            b["mac"] = []
+        builds[1]["mac"] = [{"externalId": f"11:1/{q.PIECES}", "status": "COMPLETED", "conclusion": "NEUTRAL"}]
+        with mock.patch.object(q, "macs", lambda *_: [{"id": 11}, {"id": 12}, {"id": 13}]):
+            for run, awake, takes in ("11", True, None), ("12", False, (1, 0)), ("13", False, None), ("13", True, (1, 0)):
+                with self.subTest(run=run, awake=awake), mock.patch.dict(os.environ, GITHUB_RUN_ID=run):
+                    self.assertEqual(q.share(builds, awake)[0], takes)
+
+    def test_more_macs_than_one_build_needs_dont_all_wait(self):
+        nothing = self.queue("PPPPPPPP")
+        for b in nothing:
+            b["mac"] = []
+        with mock.patch.object(q, "macs", lambda *_: [{"id": i} for i in range(1, q.PIECES + 3)]):
+            stay = {}
+            for run in range(1, q.PIECES + 3):
+                with mock.patch.dict(os.environ, GITHUB_RUN_ID=str(run)):
+                    stay[run] = q.share(nothing, False)[1]
+        self.assertEqual([run for run, stays in stay.items() if not stays], [1, 2])
+
+    def test_a_check_written_twice_doesnt_keep_its_piece(self):
+        """GitHub made the first and didn't say so, so a second was made, and only that one ended."""
+        check = lambda i, status, conclusion: {"databaseId": i, "externalId": f"7:1/{q.PIECES}", "status": status, "conclusion": conclusion, "startedAt": "2", "completedAt": "3" if conclusion else None, "title": ""}
+        queue = [{"number": i, "state": "", "commit": f"c{i}", "mac": [], "others": [], "whole": []} for i in range(2)]
+        queue[1]["mac"] = [check(1, "IN_PROGRESS", None), check(2, "COMPLETED", "NEUTRAL")]
+        with mock.patch.multiple(q, macs=lambda *_: [{"id": 7}], commits=lambda: queue, fetch=lambda *_: None, tested=lambda commit: commit):
+            self.assertFalse(q.read()[1]["pieces"][0]["going"])
+
+    def test_only_macs_that_run_this_tool_count(self):
+        with open(os.path.join(os.path.dirname(__file__), "../../.github/workflows/rust-v2-macos.yml")) as f:
+            self.assertIn(f"\nrun-name: {q.TITLE}\n", f.read())
+        runs = [{"id": 1, "display_title": q.TITLE}, {"id": 2, "display_title": "rust-v2-macos"}]
+        with mock.patch.object(q, "api", lambda _: {"workflow_runs": runs}), mock.patch.dict(os.environ, GITHUB_REPOSITORY="o/r", ASK_FROM="main"):
+            self.assertEqual([r["id"] for r in q.macs("queued")], [1])
+
+    def test_a_pass_on_the_same_engine_clears_a_build(self):
+        builds = self.queue("PPPPPPPP", "BPPPPPPP", "=")
+        self.assertEqual(q.at_fault(builds), 2)
+        builds[3]["pieces"][0]["mac_passed_at"] = "5"
+        self.assertIsNone(q.at_fault(builds))
 
     def asked(self, builds, here=(), in_line=0):
         """How many Macs all of a queue's builds ask for, when they ask at the same moment."""
@@ -430,7 +472,7 @@ class Say(unittest.TestCase):
         said = {}
         for passed in True, False, None:
             posted, places = [], iter([(1, 0), None])
-            with mock.patch.multiple(q, read=lambda: [build(0, "e0", "P"), build(1, "e1")], show=lambda *_: None, reconcile=lambda *_: None, picks=lambda *_: [one] if (one := next(places)) else [], turn=lambda _: (0, q.PIECES + 1), this_job=lambda: 7,
+            with mock.patch.multiple(q, read=lambda: [build(0, "e0", "P"), build(1, "e1")], show=lambda *_: None, reconcile=lambda *_: None, clean=lambda _: None, share=lambda *_: (next(places), False), this_job=lambda: 7,
                                      test=lambda *_: passed, post=lambda commit, name, status, conclusion=None, *more, **also: posted.append((commit, name, conclusion))), \
                     mock.patch("shutil.disk_usage", lambda *_: mock.Mock(free=2**40)), tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, RUNNER_TEMP=temp, GITHUB_RUN_ID="7"):
                 open(os.path.join(temp, "tests.log"), "w").close()
