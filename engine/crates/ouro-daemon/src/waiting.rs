@@ -416,7 +416,8 @@ impl Daemon {
     }
 
     /// Settles what the turn `run` of the claimed task `id` told the agent of, then the task: it is
-    /// over once nothing is left to tell. A run that failed or was `stopped` told nothing. One that
+    /// over once nothing is left to tell. A run that failed told nothing, nor did one that was
+    /// `stopped`, or that a hook kept from the model. One that
     /// was refused isn't asked again about the same messages.
     pub(crate) fn unanswered_told(
         &self,
