@@ -178,7 +178,19 @@ pub(super) fn sweep(state: &ServerState) {
         .scheduler
         .detached_turn_idle_minutes;
     if let Ok(arc) = state.daemon.arc_store() {
-        for id in ChildRegistry::for_store(&arc).stop_idle(limit, now_ms) {
+        for (id, saved) in ChildRegistry::for_store(&arc).stop_idle_checked(limit, now_ms) {
+            if let Err(error) = saved {
+                state.daemon.telemetry_sink().emit(
+                    TelemetryEvent::new(
+                        "subagents",
+                        "subagent_result_save_error",
+                        Level::Error,
+                        now_ms,
+                    )
+                    .attr("subagent_id", id.as_str())
+                    .attr("error", error),
+                );
+            }
             state.daemon.telemetry_sink().emit(
                 TelemetryEvent::new("subagents", "subagent_stood_still", Level::Warn, now_ms)
                     .attr("subagent_id", id),
