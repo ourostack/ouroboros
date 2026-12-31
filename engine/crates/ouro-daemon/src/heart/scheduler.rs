@@ -2454,8 +2454,7 @@ impl BackgroundScheduler {
     /// [`SchedulerHandle`] that stops and joins the thread cleanly on [`SchedulerHandle::stop`]
     /// or [`Drop`].
     pub fn spawn(self) -> SchedulerHandle {
-        if !self.daemon.is_paused()
-            && bundle_db_path(self.daemon.bundle().root()).exists()
+        if bundle_db_path(self.daemon.bundle().root()).exists()
             && let Ok(arc) = self.daemon.arc_store()
         {
             self.reconcile_interrupted_tasks(
@@ -3036,6 +3035,7 @@ mod tests {
 
         clock.advance(60 * 60_000);
         let restarted_at = clock.now_ms();
+        daemon.set_paused(true).unwrap();
         let startup = BackgroundScheduler::new(
             daemon.clone(),
             Arc::new(SyntheticModel),
@@ -3049,6 +3049,7 @@ mod tests {
         assert_eq!(recovered.status, "active");
         assert_eq!(recovered.claimed_at_ms, None);
         startup.stop();
+        daemon.set_paused(false).unwrap();
 
         let current = arc.get_scheduled_task("job").unwrap().unwrap();
         let mut stale = current.body;
