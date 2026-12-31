@@ -250,7 +250,7 @@ fn on_this<T>(
         turns: &|| turns_running(bundle),
         started: &|| answering_since(bundle),
         restart: &|ready| match ready.by_launchd {
-            true => restart_cli::submit(agent, bundle),
+            true => restart_cli::submit(agent, bundle, false),
             false => restart_cli::start_again(bundle, ready.busy),
         },
         copies: &|| copies::report(bundle, daemon.clock().now_ms()),

@@ -174,7 +174,7 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
         old: last_started(bundle),
         started: &|| answering_since(bundle),
         turns: &|| turns_running(bundle),
-        submit: &|| submit(agent, bundle),
+        submit: &|| submit(agent, bundle, false),
         prepare: &|| crate::prepare_desk(daemon, COMES_BACK),
         stop_leftover: &|| stop_leftover(&launchd::system, bundle, STOPS, Duration::from_secs(1)),
         up: &|more| up(bundle, more),
@@ -235,13 +235,13 @@ fn one_sense(agent: &str, id: &str, check: String, result: Result<(), String>) -
 /// Starts a restart of `agent`'s daemon and senses and returns once launchd has it, without
 /// waiting for the new daemon. The running daemon submits it, since a sandboxed caller can't;
 /// with none running, or one too old to know how, this process does. On an error nothing was
-/// stopped.
-pub(crate) fn submit(agent: &str, bundle: &Path) -> Result<(), String> {
+/// stopped. One `for_update` never counts against the turns it cuts off.
+pub(crate) fn submit(agent: &str, bundle: &Path, for_update: bool) -> Result<(), String> {
     submit_with(
         bundle,
         |desc| {
             ControlClient::from_descriptor(desc)
-                .action("restart", &json!({}))
+                .action("restart", &json!({"update": for_update}))
                 .map(drop)
         },
         |old| launchd::submit_restart(&launchd::system, &launchd::agents_dir(), agent, bundle, old),
@@ -1182,7 +1182,7 @@ mod tests {
         let nowhere = Path::new("/no/such/bundle");
         assert_eq!((answering_since(nowhere), last_started(nowhere)), (0, 0));
         assert_eq!(turns_running(nowhere), Some(0));
-        let e = submit("nobody", nowhere).unwrap_err();
+        let e = submit("nobody", nowhere, true).unwrap_err();
         assert!(e.starts_with("no LaunchAgent in"), "{e}");
         assert!(!e.contains("Family trust"), "{e}");
     }
@@ -1296,7 +1296,7 @@ mod tests {
             (0, 7)
         );
         assert_eq!(turns_running(dir.path()), None);
-        let e = submit("nobody", dir.path()).unwrap_err();
+        let e = submit("nobody", dir.path(), true).unwrap_err();
         assert!(e.contains("Family trust"), "{e}");
     }
 
@@ -1376,11 +1376,11 @@ mod tests {
                 request.respond(reply).unwrap();
             }
         });
-        assert_eq!(submit("nobody", dir.path()), Ok(()));
-        let e = submit("nobody", dir.path()).unwrap_err();
+        assert_eq!(submit("nobody", dir.path(), true), Ok(()));
+        let e = submit("nobody", dir.path(), true).unwrap_err();
         assert!(e.contains("it said no") && !e.contains("HTTP"), "{e}");
         for _ in [404, 401] {
-            let e = submit("nobody", dir.path()).unwrap_err();
+            let e = submit("nobody", dir.path(), true).unwrap_err();
             assert!(e.starts_with("no LaunchAgent in"), "{e}");
         }
         answers.join().unwrap();

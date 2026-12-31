@@ -1717,6 +1717,23 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                 return HttpResp::json(200, "OK", &json!({"action": action, "tested": tested}));
             }
             if action == "restart" {
+                if body["update"] == true
+                    && let Err(error) = state
+                        .daemon
+                        .arc_store()
+                        .and_then(|arc| Ok(arc.note_update_cuts_turns()?))
+                {
+                    // Then this restart counts against its turns like any other.
+                    state.daemon.telemetry_sink().emit(
+                        TelemetryEvent::new(
+                            "control_api",
+                            "update_not_noted_on_turns",
+                            Level::Warn,
+                            state.daemon.clock().now_ms(),
+                        )
+                        .attr("error", error.to_string()),
+                    );
+                }
                 let bundle = state.daemon.bundle();
                 return restart_reply(launchd::submit_restart(
                     &launchd::system,
@@ -3813,6 +3830,27 @@ mod tests {
         let e = api.action("restart", &json!({})).unwrap_err();
         assert!(e.starts_with("HTTP 409: no LaunchAgent in"), "{e}");
         assert!(api.health().is_ok());
+    }
+
+    #[test]
+    fn a_restart_for_an_update_never_counts_against_the_turns_it_cuts_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, _clock, daemon, server) = serve(dir.path());
+        let store = daemon.arc_store().unwrap();
+        let event = ouro_arc::InboundEvent {
+            transport: "cli",
+            idempotency_key: "long",
+            payload: &json!({}),
+        };
+        store.record_inbound(&event, 1).unwrap();
+        store.begin_turn("long", 3, 1).unwrap();
+        for (update, counts) in [(false, 1), (true, 0)] {
+            let _ = server
+                .client()
+                .action("restart", &json!({"update": update}));
+            let turn = store.turn_attempt("long").unwrap().unwrap();
+            assert_eq!(turn.fruitless, counts, "{update}");
+        }
     }
 
     #[test]
