@@ -2,7 +2,7 @@
 //! its own session with the answer, or with none once its time is up.
 
 use super::scheduler::scheduler_lane;
-use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnRequest};
+use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnReport, TurnRequest};
 use ouro_arc::{ArcStore, ScheduledTask, SideEffectStatus};
 use ouro_core::policy::{ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError};
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -311,6 +311,7 @@ fn step(
     if tries.map_err(|e| e.to_string())? > TRIES && !pending {
         return give_up(daemon, arc, &host, &cp.id);
     }
+    let job = job_of(arc, &cp.session_id);
     let lane = scheduler_lane(daemon);
     let answer = ApprovalAnswer {
         checkpoint_id: cp.id.clone(),
@@ -326,6 +327,7 @@ fn step(
         }
         Err(e) => return Err(Again::Slower(daemon.redactor().redact(&e.to_string()))),
     };
+    blocked(daemon, arc, &cp.session_id, job.as_ref(), &report)?;
     daemon.telemetry_sink().emit(
         TelemetryEvent::new(
             "scheduler",
@@ -339,6 +341,55 @@ fn step(
         .attr("status", report.status),
     );
     settled(arc, &cp.id)
+}
+
+fn job_of(arc: &ArcStore, session: &str) -> Option<super::hand_off::HandOff> {
+    super::hand_off::of(arc, session.strip_prefix(JOB)?)
+}
+
+/// Tells whoever waits for the job in `session` when the provider blocked it as it went on.
+fn blocked(
+    daemon: &Daemon,
+    arc: &ArcStore,
+    session: &str,
+    // As it was before the turn, so what was said to it meanwhile isn't taken for read.
+    job: Option<&super::hand_off::HandOff>,
+    report: &TurnReport,
+) -> Result<(), Again> {
+    let soon = |e: ouro_arc::ArcError| Again::Soon(e.to_string());
+    let Some(id) = session
+        .strip_prefix(JOB)
+        .filter(|_| report.status == "refused")
+    else {
+        return Ok(());
+    };
+    let key = report.inbound_key.as_str();
+    let category = crate::left_out::category_of(arc, key);
+    let who = (category.as_str(), &report.models_tried[..]);
+    if let Some(job) = job {
+        let went = super::hand_off::Went {
+            key,
+            text: None,
+            stopped: None,
+            blocked: Some(who),
+            by: None,
+            again: false,
+        };
+        return super::hand_off::went(arc, id, job, went).map_err(Again::Soon);
+    }
+    let Some(mut task) = arc.get_scheduled_task(id).map_err(soon)?.map(|t| t.body) else {
+        return Ok(());
+    };
+    if super::scheduler::reminder_target(&task).is_none() {
+        // The chat that was asked, and said yes.
+        (task.target_sense, task.target_conversation_id) = chat_of(arc, &task).unzip();
+    }
+    let to = (task.target_sense.as_deref()).zip(task.target_conversation_id.as_deref());
+    let heard = |(sense, chat)| report.delivered.iter().any(|d| d.is_to(sense, chat));
+    if id.starts_with("refusal-") || to.is_none_or(heard) {
+        return Ok(());
+    }
+    crate::left_out::tell_chat(daemon, arc, &task, key, who, true).map_err(soon)
 }
 
 /// Goes on with the job behind `checkpoint_id`, whose approval is used up, in a new turn of its
@@ -355,6 +406,26 @@ fn go_on(
     };
     if cancelled(arc, &ask.session) {
         return settled(arc, checkpoint_id);
+    }
+    let job = job_of(arc, &ask.session);
+    // Only the turn that used the approval, or went on from it: with none used, another turn of the
+    // session may be the last.
+    if !never_ran(arc, checkpoint_id)?
+        && let Some(key) = (daemon.load_history(&ask.session).ok()).and_then(|history| {
+            crate::resume::turn_key(history.get(crate::resume::opened(&history))?)
+                .map(str::to_string)
+        })
+    {
+        let mut old = TurnRequest::new(&ask.session, "");
+        old.inbound_key = Some(key.clone());
+        if let Some(report) = daemon
+            .turn_end(&old)
+            .map_err(|e| Again::Soon(e.to_string()))?
+            .filter(|r| r.status == "refused")
+        {
+            blocked(daemon, arc, &ask.session, job.as_ref(), &report)?;
+            return settled(arc, checkpoint_id);
+        }
     }
     let what = format!("request {} ({})", ask.number, ask.summary);
     let message = match host.ask_answer(checkpoint_id)? {
@@ -393,6 +464,7 @@ fn go_on(
             .map_err(|e| Again::Slower(daemon.redactor().redact(&e.to_string())))?
             .ok_or("its session is busy")?;
         if ran.status != "abandoned" {
+            blocked(daemon, arc, &ask.session, job.as_ref(), &ran)?;
             return settled(arc, checkpoint_id);
         }
     }

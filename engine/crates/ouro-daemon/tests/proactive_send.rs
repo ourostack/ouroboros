@@ -2526,6 +2526,38 @@ impl ModelExecutor for Booker {
                 .text()
                 .contains("didn't run");
         let left = |n: usize| n.checked_sub(1);
+        let prompt = request.messages[0].text();
+        if came_of_it && prompt.contains("Book blocked") {
+            return Err(ModelError::Refused("cyber".into()));
+        }
+        if let Some((_, news)) = prompt.split_once("[Scheduled Task: A job you handed off") {
+            let to = json!({"sense": "imessage", "conversation_id": "ari", "text": news});
+            let event = match results {
+                0 => ModelEvent::Block(Block::tool_use("news-1", "send_message", to)),
+                _ => ModelEvent::Block(Block::text("Told them.")),
+            };
+            let stop = [StopReason::ToolUse, StopReason::EndTurn][results.min(1)].clone();
+            return Ok(Box::new(
+                [event, ModelEvent::Stop(stop)].into_iter().map(Ok),
+            ));
+        }
+        if prompt.contains("[Scheduled Task: Tell them") {
+            let told = json!({"sense": "imessage", "conversation_id": "ari",
+                "text": "The booking got blocked."});
+            assert!(
+                prompt.contains("had stopped to ask for approval"),
+                "{prompt}"
+            );
+            assert!(!prompt.contains("said yes"), "nobody may have: {prompt}");
+            let event = match results {
+                0 => ModelEvent::Block(Block::tool_use("tell-1", "send_message", told)),
+                _ => ModelEvent::Block(Block::text("Told them.")),
+            };
+            let stop = [StopReason::ToolUse, StopReason::EndTurn][results.min(1)].clone();
+            return Ok(Box::new(
+                [event, ModelEvent::Stop(stop)].into_iter().map(Ok),
+            ));
+        }
         if came_of_it
             && self
                 .0
@@ -2654,6 +2686,58 @@ fn an_approved_call_runs_in_its_job_while_the_chat_answers() {
     assert_eq!(world.waiting(), 0);
     assert!(world.job_said("dinner").contains("Done with the table."));
     assert!(!world.job_said("dinner").contains("denied"));
+}
+
+/// The provider blocks the job once it has its answer: whoever gave it hears so, once.
+#[test]
+fn a_job_blocked_after_a_yes_or_a_no_tells_the_chat_that_was_asked() {
+    for answer in ["approve", "deny"] {
+        blocked_after(answer);
+    }
+}
+
+fn blocked_after(answer: &str) {
+    let (world, _, scheduler) = waiting_jobs(&["blocked"]);
+    world.ari_says(answer);
+    for _ in 0..3 {
+        scheduler.tick();
+    }
+    let told = |text: &str| text == "The booking got blocked.";
+    let sent = world.outbox.sent();
+    let times = sent.iter().filter(|(to, text)| to == "ari" && told(text));
+    assert_eq!(times.count(), 1, "{sent:?}");
+}
+
+/// The same for a job handed off from the chat, which was already told that it waits for a yes.
+#[test]
+fn a_handed_off_job_blocked_after_a_yes_tells_its_chat() {
+    let (world, clock) = World::at_send_time();
+    let scheduler = jobs_made_in("imessage:ari", &[], &world, &clock, Arc::default());
+    let job = json!({"job": "Book blocked", "done_when": "It is booked.",
+        "words": "can you get us a table",
+        "answer_to": {"sense": "imessage", "conversation_id": "ari"}});
+    let mut ask = ouro_daemon::TurnRequest::new("imessage:ari", &format!("/tool hand_off {job}"));
+    ask.trust = Trust::Family;
+    let synthetic = Arc::new(ouro_daemon::SyntheticModel);
+    let handed = world.daemon.run_turn_arc(&ask, synthetic).unwrap();
+    assert!(handed.text.contains("handoff-"), "{}", handed.text);
+    let look = || {
+        for _ in 0..4 {
+            clock.advance(1_000);
+            scheduler.tick();
+        }
+    };
+    look();
+    let blocked = |world: &World| {
+        let sent = world.outbox.sent();
+        (sent.iter())
+            .filter(|(_, text)| text.contains("safety check blocked its turn"))
+            .count()
+    };
+    assert_eq!(blocked(&world), 0);
+    world.ari_says("approve 101");
+    look();
+    assert_eq!(blocked(&world), 1, "{:?}", world.outbox.sent());
 }
 
 #[test]

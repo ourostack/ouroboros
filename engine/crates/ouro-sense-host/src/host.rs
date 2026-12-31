@@ -814,6 +814,8 @@ struct Inner {
     action_seq: AtomicU64,
     alerts: Mutex<Vec<Alert>>,
     receipt_save_failed: AtomicBool,
+    /// Somebody waits to hear from the agent that their message was blocked.
+    tells: AtomicBool,
     /// Turns the model could not answer, waiting to be replayed.
     replays: Replays,
 }
@@ -1126,6 +1128,7 @@ impl Host {
                 action_seq: AtomicU64::new(1),
                 alerts: Mutex::new(Vec::new()),
                 receipt_save_failed: AtomicBool::new(false),
+                tells: AtomicBool::new(false),
                 replays: Replays::new(),
             }),
         };
@@ -1517,6 +1520,12 @@ impl Host {
             ))
         });
         turns
+    }
+
+    /// Whether somebody has begun to wait, since this was last asked, for the agent to tell them
+    /// that their message was blocked. Its task is due at once.
+    pub fn take_tells(&self) -> bool {
+        self.inner.tells.swap(false, Ordering::SeqCst)
     }
 
     /// Whether someone's turn is still getting ready to ask its model, `within_ms` of when the host
@@ -3216,6 +3225,7 @@ impl Host {
             sent: 0,
             notices: 0,
             asked: String::new(),
+            tried: Vec::new(),
             check_imessage: false,
             recovering: false,
             recovery_failed: false,
@@ -3635,6 +3645,7 @@ impl Host {
         );
         let died = ran.as_ref().err().copied();
         ctx.stalled = died.is_some();
+        ctx.tried = cancel.models_tried();
         let reply = ran.unwrap_or_else(stood_still);
         self.close_mailbox(ck, &reply, &cancel, None);
         let barged_in = cancel.is_cancelled();
@@ -3726,6 +3737,23 @@ impl Host {
     ) {
         if delta == ouro_core::turn::STEP_END {
             self.end_step(ctx, stream, group_typing);
+            return;
+        }
+        if delta == ouro_core::turn::SET_ASIDE {
+            let shows = &ctx.link.capabilities;
+            let shown = std::mem::take(&mut stream.buffer);
+            // Ends its display without keeping it as something the agent said. Where the turn
+            // stays one reply, what follows takes its place.
+            if shows.typing
+                && let Some(id) = stream.id.take()
+            {
+                let _ = self.send_outbound_unjournaled(
+                    ctx,
+                    OutboundKind::StreamFinal,
+                    Some(id),
+                    &shown,
+                );
+            }
             return;
         }
         // A new message starts with its words, not the break before them.
@@ -3872,19 +3900,6 @@ impl Host {
                 let receipt = ctx.job.sense_id == "a2a"
                     && ctx.job.params.attachments.is_empty()
                     && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if crate::runner::is_refusal_reply(text));
-                let notice = (!receipt)
-                    .then(|| {
-                        crate::runner::refusal_notice(
-                            store,
-                            &key,
-                            &ctx.sender.transport,
-                            ctx.origin.friend_id.as_deref().map(|id| (id, id)),
-                            ctx.origin.trust.min(ctx.sender.effective),
-                            &self.inner.config.redactor,
-                            now,
-                        )
-                    })
-                    .transpose();
                 let reason = ouro_core::ModelError::refusal_category(&reason).unwrap_or("refusal");
                 let (mut joined, asked, notes): (Vec<String>, Vec<InboundParams>, _) =
                     lock(&self.inner.convs)
@@ -3899,13 +3914,6 @@ impl Host {
                 if ctx.job.key != key {
                     joined.push(ctx.job.key.clone());
                 }
-                if let Err(e) = notice.and_then(|task| {
-                    store.refuse_turn(&key, reason, task.as_ref(), &joined, &notes, now)
-                }) {
-                    self.alert("refusal_not_recorded", &key, &e.to_string());
-                    return false;
-                }
-                ctx.refusal_settled = true;
                 // It goes out also when part of an answer already has: they would go on waiting for
                 // the rest. In a group nobody waits for one that wasn't theirs to get.
                 let p = &ctx.job.params;
@@ -3918,10 +3926,65 @@ impl Host {
                     && !wrote
                     && !self.is_for_me(p)
                     && !asked.iter().any(|p| self.is_for_me(p));
-                if receipt
+                let quiet = receipt
                     || overheard
-                    || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true)
-                {
+                    || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true);
+                // Another agent gets the fixed notice alone, or two could go on telling each other.
+                // While sends are paused the agent couldn't tell anyone.
+                let told = !quiet
+                    && !matches!(ctx.job.sense_id.as_str(), "a2a" | "voice")
+                    && self.check_unprompted(&ctx.job.sense_id).is_ok();
+                let to = (told.then(|| self.reply_to(ctx.job, &ctx.session_id))).flatten();
+                // Those that joined it while it ran, and those it was already waiting with.
+                let mut with_it: Vec<_> = store.joined_to(&key).unwrap_or_default();
+                with_it.extend(joined.iter().filter(|k| **k != ctx.job.key).cloned());
+                with_it.sort_unstable();
+                with_it.dedup();
+                let with_it = with_it.len();
+                let notice = (!receipt)
+                    .then(|| {
+                        crate::runner::refusal_notice(
+                            store,
+                            &key,
+                            &ctx.sender.transport,
+                            ctx.origin.friend_id.as_deref().map(|id| (id, id)),
+                            ctx.origin.trust.min(ctx.sender.effective),
+                            to.as_ref().map(|to| crate::runner::Waits {
+                                to,
+                                session: &ctx.session_id,
+                                joined: with_it,
+                                group: identity::is_group(&p.transport, &p.transport_meta),
+                                reason,
+                                tried: &ctx.tried,
+                            }),
+                            &self.inner.config.redactor,
+                            now,
+                        )
+                    })
+                    .transpose();
+                // The agent tells them itself. The fixed notice is for whoever it can't write to.
+                let tells = (notice.as_ref().ok().and_then(Option::as_ref))
+                    .is_some_and(|task| task.target_conversation_id.is_some());
+                if let Err(e) = notice.and_then(|task| {
+                    store.refuse_turn(&key, reason, task.as_ref(), &joined, &notes, now)
+                }) {
+                    self.alert("refusal_not_recorded", &key, &e.to_string());
+                    return false;
+                }
+                ctx.refusal_settled = true;
+                if tells {
+                    self.inner.tells.store(true, Ordering::SeqCst);
+                    if let (Some(id), Some(shown)) = (stream_id, stream) {
+                        // Ends the display of what they saw it begin, which is no answer and isn't
+                        // kept. What follows is a message of its own.
+                        let _ = self.send_outbound_unjournaled(
+                            ctx,
+                            OutboundKind::StreamFinal,
+                            Some(id),
+                            &shown.buffer,
+                        );
+                    }
+                } else if quiet {
                     if let Some(id) = stream_id {
                         self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
                     }
@@ -4922,6 +4985,7 @@ impl Host {
         );
         let died = ran.as_ref().err().copied();
         ctx.stalled = died.is_some();
+        ctx.tried = cancel.models_tried();
         // Whether the answer was used up is read from the store below.
         let resumed = ran.unwrap_or_else(|still| ResumeReply {
             reply: stood_still(still),
@@ -8258,6 +8322,8 @@ struct Ctx<'a> {
     notices: u32,
     /// What the turn asked the model, quoted to a recovery turn if it fails.
     asked: String,
+    /// Who was asked, when its provider blocked it.
+    tried: Vec<ouro_core::TriedModel>,
     /// Keep the warning if a fresh read during clean recovery loses the owed row.
     check_imessage: bool,
     /// Whether this is the recovery turn after a failure, which is never itself recovered.

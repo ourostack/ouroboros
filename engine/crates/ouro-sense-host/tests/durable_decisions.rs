@@ -1803,8 +1803,13 @@ fn a_refusal_survives_retirement_before_the_host_records_resume() {
         "retired refusal reached the model again"
     );
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
-    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
-    assert_eq!(second.store.list_scheduled_tasks().unwrap().len(), 1);
+    assert!(rec.texts().is_empty());
+    let tasks = second.store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert!(
+        tasks[0].target_conversation_id.is_some(),
+        "the agent tells them itself"
+    );
     assert!(second.store.turn_refused(&turn_key("m1")).unwrap());
     assert!(second.store.turn_refused(&turn_key("m2")).unwrap());
     assert_eq!(

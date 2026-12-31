@@ -287,7 +287,7 @@ fn a_refusal_after_a_completed_hand_off_neither_reopens_nor_resends_it() {
     );
     assert_eq!(relay(&chat.rig, LINK, "sent"), Relayed::Handed);
     let rig = chat.rig.clone();
-    assert_eq!(chat.end(), [LINK, ouro_sense_host::runner::REFUSAL_REPLY]);
+    assert_eq!(chat.end(), [LINK]);
     assert!(rig.store.turn_refused("chat:chat-dm:k2").unwrap());
     let handed = rig
         .store

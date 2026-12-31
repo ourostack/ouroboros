@@ -2515,6 +2515,38 @@ fn group_rest_sends_no_typing_even_across_renewals() {
     client.shutdown();
 }
 
+/// Words a blocked model had begun are shown, and are no part of what the agent said.
+#[test]
+fn a_blocked_models_first_words_are_not_kept_as_the_agents() {
+    let runner = FnRunner::new(|_, on_delta| {
+        on_delta("I'll begin");
+        on_delta(ouro_core::turn::SET_ASIDE);
+        on_delta("\n\nLooking it up.");
+        on_delta(ouro_core::turn::STEP_END);
+        TurnReply::Refused {
+            reason: "cyber".into(),
+            already_sent: false,
+        }
+    });
+    let rig = rig_with(runner, |_| {});
+    let caps = Capabilities {
+        typing: true,
+        streaming_edits: true,
+        ..text_caps()
+    };
+    let (client, rec) = connected(&rig, caps);
+    client.send_inbound(&dm("k1", "hello")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let said = rig.store.answers_sent("chat:chat-dm:k1").unwrap();
+    assert_eq!(said, ["Looking it up."]);
+    assert!(
+        rec.texts().iter().any(|t| t == "I'll begin"),
+        "{:?}",
+        rec.texts()
+    );
+    client.shutdown();
+}
+
 #[test]
 fn private_progress_before_rest_does_not_show_typing_in_a_final_only_group() {
     let rig = rig_with(
