@@ -2736,6 +2736,7 @@ impl BackgroundScheduler {
     ) -> usize {
         if self.daemon.is_paused()
             || self.daemon.stopping.is_cancelled()
+            || self.daemon.leaving.is_cancelled()
             || !self.habit_unchanged_since_listed(arc, rec)
             || arc
                 .habit_due(rec, self.daemon.clock().now_ms())
@@ -2986,14 +2987,16 @@ pub struct SchedulerHandle {
 }
 
 impl SchedulerHandle {
+    /// Has the scheduler start nothing more, without waiting for the turns it started.
+    pub fn ask_to_stop(&self) {
+        let (lock, cvar) = &*self.stop_pair;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cvar.notify_all();
+    }
+
     /// Signals the background scheduler thread to stop immediately and joins it.
     pub fn stop(&self) {
-        let (lock, cvar) = &*self.stop_pair;
-        {
-            let mut stopped = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            *stopped = true;
-            cvar.notify_all();
-        }
+        self.ask_to_stop();
         let handle = self
             .thread
             .lock()

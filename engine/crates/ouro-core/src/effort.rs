@@ -3,7 +3,7 @@
 use crate::exec::Effort;
 use crate::message::{ContentBlock, Message, Role};
 use crate::turn::{
-    CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT, WROTE_CALL_PROMPT,
+    CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, LET_GO, THOUGHT_ONLY_PROMPT, WROTE_CALL_PROMPT,
 };
 use crate::waiting::after_unsent;
 
@@ -34,6 +34,7 @@ fn same_step(message: &Message) -> bool {
         CUT_CALL_PROMPT,
         WROTE_CALL_PROMPT,
         GO_ON,
+        LET_GO,
     ];
     has_any(message, &prompts)
 }
