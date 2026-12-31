@@ -569,23 +569,28 @@ fn mcp_serve_on_a_copy_does_not_contact_the_original_daemon() {
                 }
             }
         });
-        mcp_session(
-            &["mcp-serve", "--bundle", copy.to_str().unwrap()],
-            &[("status", json!({})), ("ouro_status", json!({}))],
-        );
-        call(
-            &[
-                "restart",
-                "--sense",
-                "cli",
-                "--bundle",
-                copy.to_str().unwrap(),
-                "--json",
-            ],
-            "",
-        );
+        let result = std::panic::catch_unwind(|| {
+            mcp_session(
+                &["mcp-serve", "--bundle", copy.to_str().unwrap()],
+                &[("status", json!({})), ("ouro_status", json!({}))],
+            );
+            call(
+                &[
+                    "restart",
+                    "--sense",
+                    "cli",
+                    "--bundle",
+                    copy.to_str().unwrap(),
+                    "--json",
+                ],
+                "",
+            );
+        });
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         worker.join().unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     });
     assert!(requests.lock().unwrap().is_empty(), "{requests:?}");
     drop(server);
