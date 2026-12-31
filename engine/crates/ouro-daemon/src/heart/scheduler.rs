@@ -1424,7 +1424,7 @@ impl BackgroundScheduler {
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
     /// in `state/` ([`crate::heart::upkeep`]), so nothing the bundle leaves behind grows forever. It also moves
-    /// what older versions kept elsewhere to where it is read now.
+    /// what older versions kept elsewhere to where it is read now, old asks onto cards among it.
     fn sweep_state(&self) {
         const EVERY_MS: u64 = 60 * 60 * 1000;
         let now_ms = self.daemon.clock().now_ms();
@@ -1453,11 +1453,21 @@ impl BackgroundScheduler {
         let swept = crate::heart::upkeep::sweep(root, now);
         let (mut folded, mut cares_moved) = (0, 0);
         let (mut fold_error, mut cares_error) = (None, None);
+        let mut on_cards = Ok(None);
         if bundle_db_path(root).exists() {
             match self.daemon.arc_store() {
                 Ok(arc) => {
                     match arc.fold_old_promises() {
-                        Ok(n) => folded = n,
+                        Ok(n) => {
+                            folded = n;
+                            on_cards = super::asks_to_cards::run(
+                                &arc,
+                                root,
+                                &self.daemon.bundle().agent.name,
+                                &self.daemon.redactor(),
+                                now_ms,
+                            );
+                        }
                         Err(e) => fold_error = Some(e.to_string()),
                     }
                     (cares_moved, cares_error) =
@@ -1477,6 +1487,17 @@ impl BackgroundScheduler {
                 TelemetryEvent::new("scheduler", "old_cares_not_moved", Level::Warn, now_ms)
                     .attr("error", error),
             );
+        }
+        match on_cards {
+            Ok(None) => {}
+            Ok(Some(asks)) => self.emit(
+                TelemetryEvent::new("scheduler", "old_asks_on_cards", Level::Info, now_ms)
+                    .attr("asks", asks as u64),
+            ),
+            Err(error) => self.emit(
+                TelemetryEvent::new("scheduler", "old_asks_not_on_cards", Level::Warn, now_ms)
+                    .attr("error", error),
+            ),
         }
         let moved = folded + cares_moved > 0;
         if moved {
