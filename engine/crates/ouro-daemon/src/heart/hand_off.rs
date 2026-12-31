@@ -778,6 +778,8 @@ struct Row {
     kept: HandOff,
     job: HandOff,
     task: Option<Record<ScheduledTask>>,
+    /// It waits for a person to answer, which may take until the time for that is up.
+    awaits_yes: bool,
 }
 
 impl Row {
@@ -834,6 +836,7 @@ pub(crate) fn scan(
             kept: job.clone(),
             job,
             task,
+            awaits_yes: false,
         });
     }
     for row in &mut rows {
@@ -860,10 +863,18 @@ pub(crate) fn scan(
             }
             None => vec![at],
         };
-        if !tries.iter().all(|i| rows[*i].is_over()) {
+        // One that waits for a yes holds up no other, and is told of by itself once it is over.
+        if !tries
+            .iter()
+            .all(|i| rows[*i].is_over() || rows[*i].awaits_yes)
+        {
             continue;
         }
+        let over = tries.iter().filter(|i| rows[**i].is_over()).count();
         let ended = |row: &Row| {
+            if !row.is_over() {
+                return "It waits for a yes. You are woken with how it ends.".to_string();
+            }
             row.job
                 .ended
                 .as_ref()
@@ -877,20 +888,23 @@ pub(crate) fn scan(
                     format!("Try {} (`{}`): {}", row.job.nth, row.id, ended(row))
                 });
                 let each: Vec<String> = each.collect();
-                format!(
-                    "All {} tries are over.\n\n{}",
-                    tries.len(),
-                    each.join("\n\n")
-                )
+                let how_many = match tries.len() {
+                    all if all == over => format!("All {all} tries are over."),
+                    all => format!("{over} of {all} tries are over."),
+                };
+                format!("{how_many}\n\n{}", each.join("\n\n"))
             }
         };
         rows[at].job.tell(Kind::Ended, text);
         for i in tries {
+            rows[i].job.group = None;
+            if !rows[i].is_over() {
+                continue;
+            }
             let ended = rows[i].job.ended.clone();
             if let Some(ended) = ended.filter(|e| e.stopped.is_some()) {
                 rows[i].job.keep_hidden(&ended.text);
             }
-            rows[i].job.group = None;
             if i != at {
                 rows[i].job.done = true;
                 rows[i].job.ended = None;
@@ -972,12 +986,15 @@ fn step(
     let ended = !matches!(task.status.as_str(), "active" | "running") && job.began_ms > 0;
     // A turn of its own for what it was told would leave the call it asks about behind, and the yes
     // would have nothing to run. The turn that goes on after the answer reads it.
-    let asks = ended
-        // One that goes on after an answer says itself how it ends.
-        && (goes_on(arc, &session)
-            // With no word yet of how it ended, it may have gone on after one question to the next.
-            || (!job.said.is_empty() || job.ended.is_none())
-                && asks::waits_for(arc, &row.id, now_ms)?.is_some());
+    let waits_for = match ended && (!job.said.is_empty() || job.ended.is_none()) {
+        // With no word yet of how it ended, it may have gone on after one question to the next.
+        true => asks::waits_for(arc, &row.id, now_ms)?,
+        false => None,
+    };
+    // One that goes on after an answer says itself how it ends.
+    let goes_on = ended && goes_on(arc, &session);
+    let asks = goes_on || waits_for.is_some();
+    row.awaits_yes = !goes_on && waits_for >= Some(WaitsFor::Question);
     match task.status.as_str() {
         "active" | "running" => {
             let seen = arc.session_history_generation(&session)?;
@@ -1048,7 +1065,7 @@ fn step(
             let after_last = task.last_run_ms.map_or(0, |at| at + 1);
             task.next_run_ms = Some(now_ms.max(after_last));
             (job.began_ms, job.moved_ms) = (now_ms.max(1), now_ms);
-            (job.quiet, job.stuck, job.ended) = (false, None, None);
+            (job.quiet, job.stuck, job.ended, job.asked) = (false, None, None, None);
         }
         TASK_WATCHING => {}
         _ if job.question.is_some() => {
@@ -1063,7 +1080,7 @@ fn step(
             let why = match status {
                 "failed" => Some("its turn failed"),
                 AWAITING if ouro_core::turn::finished_reply(turn).is_some() => None,
-                AWAITING if asks::ran_out(arc, &row.id, job.asked.as_deref())? => {
+                AWAITING if asks::ran_out(arc, &row.id, job.began_ms, job.asked.as_deref())? => {
                     Some("nobody approved what it asked for in time, so that didn't run")
                 }
                 AWAITING => Some("it went on after they had answered, and that turn failed"),
