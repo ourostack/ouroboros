@@ -415,8 +415,10 @@ pub(super) fn resume(
     }
     // The job can finish by itself after the pause was saved and before the pause stopped it. That
     // end is told whatever the time, so the board counts on it as it does on one noted at the
-    // pause. Before the expiry, the scan decides whether a killed command starts again.
+    // pause. Before the expiry, the scan decides whether a killed command starts again. One told
+    // to start again does so, whatever became of the old command.
     if watch.resume_job
+        && !(watch.start_again && now_ms < watch.expires_at_ms)
         && watch.ended.is_none()
         && !watch.wake.as_ref().is_some_and(|w| w.last)
         && let Ok(job) = jobs.status(&watch.job_id)
@@ -662,6 +664,7 @@ fn follow_job(
             let expired = now_ms >= monitor.expires_at_ms;
             if !expired && monitor.next_start_ms.is_some_and(|at| now_ms < at) {
                 monitor.resume_job = resume;
+                monitor.start_again = start_again;
                 return caught_up;
             }
             let started = if !expired && (resume || monitor.relaunches < MAX_RELAUNCHES) {
@@ -702,6 +705,7 @@ fn follow_job(
                 }
                 Err(NotStarted::Now(why)) if monitor.failed_starts < MAX_FAILED_STARTS => {
                     monitor.resume_job = resume;
+                    monitor.start_again = start_again;
                     monitor.next_start_ms = Some(now_ms + START_AGAIN_MS);
                     daemon.telemetry_sink().emit(
                         TelemetryEvent::new(
