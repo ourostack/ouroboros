@@ -505,6 +505,28 @@ impl TwilioPeer {
         assert_eq!(inbound_text(host), "[DTMF 1]");
     }
 
+    /// Waits until the sense has read all it was sent, or hung up: it answers a ping in turn.
+    fn is_read(&mut self) {
+        if self.ws.send(Message::Ping(Default::default())).is_err() {
+            return;
+        }
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            match self.ws.read() {
+                Ok(Message::Pong(_) | Message::Close(_)) => return,
+                Ok(Message::Text(t)) => self.heard.push(serde_json::from_str(t.as_str()).unwrap()),
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return,
+            }
+        }
+        panic!("the sense never read it");
+    }
+
     /// Reads until `done` holds for what the caller has heard so far. `false` if the socket
     /// closes first or time runs out.
     fn hear_until(&mut self, done: impl FnMut(&[Value]) -> bool) -> bool {
@@ -2701,6 +2723,7 @@ fn hears_us(peer: &mut TwilioPeer, within: Duration) -> Option<Duration> {
 fn hears_it_out(peer: &mut TwilioPeer, mark: &str) {
     assert!(peer.hear_until(|h| heard_mark(h, mark)));
     peer.send(&json!({"event": "mark", "streamSid": "MZ1", "mark": {"name": mark}}));
+    peer.is_read();
 }
 
 fn no_inbound(host: &MockHost, within: Duration) {
@@ -3879,9 +3902,12 @@ fn a_stranger_hears_the_hosts_last_words_and_never_the_model() {
     let sorry = "Sorry, I can't take this call.";
     // They talk over it, so the line stays open. The host hears what they say, and tries again.
     let kept = the_agent_hangs_up(&host, &mut caller, sorry, |_, _| {
-        cloud.they_say("wait", "Wait, it's only me.");
+        cloud.starts_talking("wait");
+        cloud.stops_talking("wait");
     });
     assert_eq!(kept["status"], "error", "{kept}");
+    // Only now: waiting for that result passes over any other message.
+    cloud.writes_down("wait", "Wait, it's only me.");
     assert!(!hung_up_on(&cloud, RANG));
     let (_, said) = texts(&host);
     assert_eq!(said.last().unwrap(), "Wait, it's only me.");
