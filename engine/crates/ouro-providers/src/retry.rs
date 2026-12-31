@@ -254,6 +254,7 @@ impl ModelExecutor for RetryingExecutor {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
+        cancel.skip_model_call();
         if request.silent_chat.is_some() {
             return crate::silent_chat::start(self, request, cancel).and_then(prime_stream);
         }
@@ -370,9 +371,8 @@ impl RetryingStream {
             let now = self.executor.clock.now_ms();
             self.tries.asked(now, self.cancel.times_heard());
             match self
-                .executor
-                .inner
-                .complete(request, &self.cancel)
+                .cancel
+                .call_model(self.executor.inner.as_ref(), request, None)
                 .and_then(prime_stream)
             {
                 Ok(stream) => {

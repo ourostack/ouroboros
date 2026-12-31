@@ -80,7 +80,8 @@ fn a_cancelled_stream_keeps_usage_already_received_without_double_counting_compl
     for cancelled in [true, false] {
         let t = Arc::new(FakeTransport::new());
         t.push(FakeResponse::sse(prefix));
-        let cancel = CancelToken::new();
+        let attempts = Arc::new(Attempts::default());
+        let cancel = CancelToken::new().with_model_calls(attempts.clone());
         let mut stream = provider(&t).complete(&req("m"), &cancel).unwrap();
         assert_eq!(
             stream.next(),
@@ -96,6 +97,9 @@ fn a_cancelled_stream_keeps_usage_already_received_without_double_counting_compl
         });
         assert_eq!(cancel.model_work(), [broke_off(expected)]);
         assert_eq!(stream.next(), None);
+        let calls = attempts.0.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].usage, Some(expected));
     }
     let t = Arc::new(FakeTransport::new());
     t.push(FakeResponse::sse(&format!(

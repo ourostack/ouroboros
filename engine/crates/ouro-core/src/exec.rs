@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+mod calls;
+pub use calls::{CallReport, ModelCall, ModelCallLog, Recording};
+
 /// The longest one foreground shell command may run. A turn may make no progress for that long and
 /// still be working, so `scheduler.detachedTurnIdleMinutes` starts above it.
 pub const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
@@ -420,6 +423,10 @@ impl Default for BeatAt {
 }
 
 impl TurnSignals {
+    fn is_abandoned(&self) -> bool {
+        self.root().abandoned.load(Ordering::SeqCst)
+    }
+
     /// Counts its stillness from now.
     fn touch(&self) {
         *self
@@ -475,6 +482,7 @@ impl TurnSignals {
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken(
     Arc<TurnSignals>,
+    CallReport,
     #[cfg(windows)] Option<Arc<ForegroundScope>>,
 );
 
@@ -513,6 +521,7 @@ impl CancelToken {
                 approval_stop: Some(ApprovalStop(Box::new(stop))),
                 ..TurnSignals::default()
             }),
+            CallReport::default(),
             #[cfg(windows)]
             None,
         )
@@ -539,20 +548,21 @@ impl CancelToken {
                 parent: Some(Arc::clone(&self.0)),
                 ..TurnSignals::default()
             }),
-            #[cfg(windows)]
             self.1.clone(),
+            #[cfg(windows)]
+            self.2.clone(),
         )
     }
 
     #[cfg(windows)]
     pub fn with_foreground_scope(mut self, scope: ForegroundScope) -> Self {
-        self.1 = Some(Arc::new(scope));
+        self.2 = Some(Arc::new(scope));
         self
     }
 
     #[cfg(windows)]
     pub fn foreground_scope(&self) -> Option<&ForegroundScope> {
-        self.1.as_deref()
+        self.2.as_deref()
     }
 
     pub fn cancel(&self) {
@@ -574,7 +584,7 @@ impl CancelToken {
     }
 
     pub fn is_abandoned(&self) -> bool {
-        self.0.root().abandoned.load(Ordering::SeqCst)
+        self.0.is_abandoned()
     }
 
     /// Marks progress, and says whether the turn is now ready to ask its model or call a tool. It

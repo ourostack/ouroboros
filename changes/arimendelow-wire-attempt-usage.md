@@ -1,0 +1,1 @@
+Engine callers can attach a `ModelCallLog` to a turn to see which model each provider tried, which one answered and how many tokens it reported. Retries and concurrent requests have separate call IDs. Signing in, listing models and rejecting a route before dispatch do not count as calls.
