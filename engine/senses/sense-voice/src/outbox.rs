@@ -9,6 +9,7 @@ use ouro_sense_sdk::{
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 /// A message, and who waits to hear whether the host accepts it.
 type Waiting = (InboundParams, Option<Sender<bool>>);
@@ -66,6 +67,13 @@ impl Outbox {
             .settled
             .wait_while(lock(&self.waiting), |waiting| !waiting.is_empty())
             .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// As [`Self::wait_settled`], for `at_most` this long.
+    pub(crate) fn wait_settled_for(&self, at_most: Duration) {
+        let _ = self
+            .settled
+            .wait_timeout_while(lock(&self.waiting), at_most, |waiting| !waiting.is_empty());
     }
 
     fn drain(&self, client: &Weak<SenseClient>, call_id: &str) {

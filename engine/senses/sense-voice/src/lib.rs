@@ -76,6 +76,9 @@ pub fn capabilities(media_live: bool) -> Capabilities {
 pub(crate) fn capabilities_of(control: &dyn CallControlSink) -> Capabilities {
     let mut can = capabilities(control.media_actuator().is_some());
     if control.talks() {
+        // No call shows a card. The host only sends one, rather than words like any other, to a
+        // sense that takes them, and then it can hear that nobody on this call could answer it.
+        can.composed_ui = true;
         can.actions.push(ActionName::VoiceFollow.as_str().into());
     }
     can
@@ -213,6 +216,8 @@ impl VoiceSense {
         if let Some(s) = self.server.take() {
             s.stop();
         }
+        // While the host can still be told.
+        self.handler.tell_every_end(&self.client);
         self.shutdown.trigger();
         if let Some(t) = self.health_upkeep.take() {
             let _ = t.join();

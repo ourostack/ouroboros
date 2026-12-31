@@ -119,6 +119,14 @@ impl Opening {
         }
     }
 
+    /// The message held says that the call connected, and the host has had it already. What is told
+    /// later goes as `key`: under the same one again, the host would drop it.
+    pub fn told_already(&mut self, key: String) {
+        if let Some(connected) = &mut self.connected {
+            connected.idempotency_key = key;
+        }
+    }
+
     /// They started talking. True while the opening plays: it is heard out, and what they say
     /// meanwhile is their answer.
     pub fn talks(&mut self, item: &str) -> bool {

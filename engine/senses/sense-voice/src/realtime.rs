@@ -42,6 +42,18 @@ pub fn session_update(voice: &str, transcription_model: &str) -> Value {
     })
 }
 
+/// Has a session whose model held the call by itself only listen again, and read out what it is
+/// given. Its voice and formats stay: they can't change once it has spoken.
+pub(crate) fn read_out_only() -> Value {
+    let mut session = session_update("", "")["session"].take();
+    json!({"type": "session.update", "session": {
+        "type": "realtime",
+        "instructions": session["instructions"].take(),
+        "tools": [],
+        "audio": {"input": {"turn_detection": session["audio"]["input"]["turn_detection"].take()}},
+    }})
+}
+
 /// Puts what a call's own conversation needs into its [`session_update`], object by object.
 pub(crate) fn add_to_session(into: &mut Value, from: Value) {
     match (into, from) {

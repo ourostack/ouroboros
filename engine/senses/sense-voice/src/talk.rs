@@ -260,8 +260,8 @@ pub(crate) struct Talk {
     they_last_spoke: Instant,
     nudges: usize,
     leaving: Option<Leaving>,
-    /// The agent's own last words, while they are being said. The model says nothing over them.
-    last_words: Option<String>,
+    /// The agent is saying its own last words and hanging up. The model says nothing till then.
+    last_words: bool,
     /// The model has heard that it was leaving without a word.
     wordless: bool,
     /// Who ended the call, and how long it had lasted.
@@ -303,7 +303,7 @@ impl Talk {
             they_last_spoke: now,
             nudges: 0,
             leaving: None,
-            last_words: None,
+            last_words: false,
             wordless: false,
             over: None,
         }
@@ -618,11 +618,11 @@ impl Talk {
         let mut open = self.questions.iter_mut().filter(|q| !q.answered);
         let question = match to {
             AnswerTo::Question(id) => match open.find(|q| q.id == *id) {
-                None => return false,
+                // What else a turn writes after its answer is for a caller's model to know.
+                None if self.caller.is_none() => return false,
                 found => found,
             },
-            // A caller's session can't be answering what it hasn't had.
-            AnswerTo::Open => open.rfind(|q| q.sent || self.caller.is_none()),
+            AnswerTo::Open => open.next_back(),
             AnswerTo::Nothing => None,
         };
         let Some(question) = question else {
@@ -657,16 +657,29 @@ impl Talk {
     }
 
     /// What a turn of the caller's session wrote, as its message `once`: the answer to the question
-    /// it has, or a note. `None` if this isn't a call to the agent, `false` if it is over.
-    pub fn reply(&mut self, once: &str, text: &str, now: Instant) -> Option<bool> {
+    /// `asked`, which that turn was given, or else a note. `None` if this isn't a call to the
+    /// agent, `false` if it is over.
+    pub fn reply(
+        &mut self,
+        asked: Option<&str>,
+        once: &str,
+        text: &str,
+        now: Instant,
+    ) -> Option<bool> {
         self.caller.as_ref()?;
         if self.over.is_some() {
             return Some(false);
         }
         let (once, text) = (Some(once.into()), text.into());
-        let to = AnswerTo::Open;
+        let to = asked.map_or(AnswerTo::Nothing, |id| AnswerTo::Question(id.into()));
         self.answer(&VoiceAnswer { to, once, text }, now);
         Some(true)
+    }
+
+    /// Whether this is a call to the agent, still going on: what they say on it goes to the model,
+    /// so an approval card there is one nobody can answer.
+    pub fn takes_no_card(&self) -> bool {
+        self.caller.is_some() && self.over.is_none()
     }
 
     /// The question the caller's session is to get now, once: its id, what was asked, and what was
@@ -682,26 +695,38 @@ impl Talk {
         Some((question.id.clone(), question.text.clone(), said))
     }
 
-    /// The agent's own last words are being said as `id`, before it hangs up.
+    /// The agent is about to say its own last words and hang up.
+    pub fn agent_leaves(&mut self) {
+        self.last_words = true;
+        self.asked_for = None;
+    }
+
+    /// Those are being said, as `id`.
     pub fn last_words(&mut self, id: &str, text: &str) {
         let line = Line::new(Who::Us, id, Some(text));
         self.tell.push_back(message(&line));
         self.lines.push(line);
-        self.last_words = Some(id.into());
     }
 
-    /// They didn't hear all of the last words `id`, so the call goes on.
+    /// They didn't hear all of the last words `id`.
     pub fn last_words_cut(&mut self, id: &str) {
-        self.last_words = None;
         self.line(Who::Us, id).cut = true;
         self.tell.push_back(system("They didn't hear all of that."));
     }
 
+    /// The agent didn't get to hang up, so the call is the model's again.
+    pub fn agent_stays(&mut self, now: Instant) {
+        self.last_words = false;
+        self.quiet_since = now;
+        self.tell.push_back(system(
+            "The person you work for wanted to end the call just now, but the line is still open. If they say something, answer them. If not, say goodbye and call hang_up.",
+        ));
+        // Whatever the model was going to say was called off. While they talk, it answers them.
+        self.wanted = Some(now + AGAIN);
+    }
+
     /// Twilio has played the reply `id` to its end, or as far as it went.
     pub fn heard(&mut self, id: &str, whole: bool, now: Instant) {
-        if self.last_words.take_if(|last| last == id).is_some() {
-            self.quiet_since = now;
-        }
         let Some(last) = self.playing.iter().rposition(|sound| sound.reply == id) else {
             return;
         };
@@ -761,9 +786,12 @@ impl Talk {
             .is_some_and(|(_, lasted)| now > self.began + lasted + KEPT)
     }
 
-    /// What they said that is written down, by its item, for a caller the model won't be answering.
+    /// What they said that is written down and hasn't gone out with a question, by its item, for a
+    /// caller the model won't be answering.
     pub fn theirs(&self) -> Vec<(String, String)> {
-        let theirs = self.lines.iter().filter(|line| line.who == Who::Them);
+        let theirs = self.lines[self.given..]
+            .iter()
+            .filter(|line| line.who == Who::Them);
         theirs
             .filter_map(|line| Some((line.item.clone(), line.text.clone()?)))
             .collect()
@@ -859,7 +887,7 @@ impl Talk {
         }
         let idle = self.running.is_none()
             && self.asked_for.is_none()
-            && self.last_words.is_none()
+            && !self.last_words
             && !self.they_talk(now);
         if !idle || !self.talks {
             return None;
@@ -876,7 +904,7 @@ impl Talk {
     }
 
     fn look_at_the_time(&mut self, now: Instant) {
-        if !self.talks || self.last_words.is_some() {
+        if !self.talks || self.last_words {
             return;
         }
         if let Some(question) = self.open_question() {
@@ -940,6 +968,11 @@ pub(crate) fn trial_session() -> Value {
 /// The reply id of the model's own response `response`.
 pub(crate) fn own_id(response: &str) -> String {
     format!("{OWN}{response}")
+}
+
+/// Whether the reply `id` is one the model made by itself.
+pub(crate) fn is_own(id: &str) -> bool {
+    id.starts_with(OWN)
 }
 
 /// How the model hears that they've stopped, and whether it then answers and stops for them.
@@ -1460,7 +1493,7 @@ mod tests {
         calls(&mut talk, "ask", r#"{"question": "When?"}"#, now);
         // Their words aren't written down yet, so it hasn't gone out.
         assert_eq!(talk.question(now), None);
-        assert_eq!(talk.reply("a", "This is Sam.", now), Some(true));
+        assert_eq!(talk.reply(None, "a", "This is Sam.", now), Some(true));
         talk.written("when", Some("When is it?"));
         let said = vec!["You: Hi!".to_string(), "They: When is it?".to_string()];
         assert_eq!(
@@ -1468,13 +1501,15 @@ mod tests {
             Some(("q1".into(), "When?".into(), said))
         );
         assert_eq!(talk.question(now), None, "it goes out once");
-        assert_eq!(talk.reply("b", "At eight.", now), Some(true));
+        // The turn it began with is still writing.
+        assert_eq!(talk.reply(None, "a2", "They're a friend.", now), Some(true));
+        assert_eq!(talk.reply(Some("q1"), "b", "At eight.", now), Some(true));
         assert!(all_told(&mut talk, now).contains("\"output\": String(\"At eight.\")"));
         // A new session knows both.
         let told = anew(&mut talk, now);
         assert!(told.contains("This is Sam.") && told.contains("At eight."));
         talk.ended(THEM, now);
-        assert_eq!(talk.reply("c", "Hello?", now), Some(false));
+        assert_eq!(talk.reply(None, "c", "Hello?", now), Some(false));
     }
 
     #[test]
@@ -1496,12 +1531,43 @@ mod tests {
     #[test]
     fn the_model_says_nothing_over_the_agents_last_words() {
         let (mut talk, now) = rang();
+        talk.agent_leaves();
         talk.last_words("last", "Goodbye, and thanks for ringing.");
         assert!(all_told(&mut talk, now).contains("Goodbye"));
         talk.note("Something", now);
         assert!(!told(&mut talk, now + 9 * SECOND).1);
-        // The hang-up failed, so the call goes on.
+        // They've heard it, and the line is about to drop.
         talk.heard("last", true, now + 9 * SECOND);
-        assert!(told(&mut talk, now + 9 * SECOND).1);
+        assert!(!told(&mut talk, now + 20 * SECOND).1);
+        // The hang-up failed, so the call goes on.
+        talk.agent_stays(now + 20 * SECOND);
+        let (said, _) = told(&mut talk, now + 20 * SECOND);
+        assert!(said.contains("wanted to end the call"), "{said}");
+        assert!(told(&mut talk, now + 21 * SECOND).1);
+    }
+
+    /// An answer can come after the model went on without it, and after the next question.
+    #[test]
+    fn a_late_answer_to_a_caller_is_not_taken_for_the_next_one() {
+        let (mut talk, start) = rang();
+        calls(&mut talk, "ask", r#"{"question": "When?"}"#, start);
+        assert!(talk.question(start).is_some());
+        let mut now = start + 11 * SECOND;
+        let _ = all(&mut talk, now);
+        replies(&mut talk, "r1", now);
+        now = start + 31 * SECOND;
+        assert!(told(&mut talk, now).0.contains("No answer came"));
+        replies(&mut talk, "r2", now);
+        calls(&mut talk, "ask", r#"{"question": "Who?"}"#, now);
+        now += 2 * SECOND;
+        assert!(talk.question(now).is_some());
+        assert_eq!(talk.reply(Some("q1"), "a", "At eight.", now), Some(true));
+        let (said, answers) = told(&mut talk, now);
+        assert!(said.contains("\"When?\"") && said.contains("At eight.") && answers);
+        assert!(talk.open_question().is_some_and(|q| q.text == "Who?"));
+        // More of it is a note.
+        assert_eq!(talk.reply(Some("q1"), "b", "Pasta.", now), Some(true));
+        assert!(told(&mut talk, now).0.contains("Pasta."));
+        assert!(talk.open_question().is_some_and(|q| q.text == "Who?"));
     }
 }

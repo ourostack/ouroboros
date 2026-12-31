@@ -14,7 +14,9 @@ use crate::dial::{PlacedCall, RING_SECONDS};
 use crate::echo::EchoGuard;
 use crate::handler::{CallControlSink, CallLeg, ModelEvents, lock};
 use crate::media_stream::{POLL, would_block};
-use crate::realtime::{Readback, add_to_session, append_audio_frame, session_update, speak_frame};
+use crate::realtime::{
+    Readback, add_to_session, append_audio_frame, read_out_only, session_update, speak_frame,
+};
 use crate::speech::{ToPhone, has_voice, sentences};
 use crate::talk::{own_id, trial_session};
 use crate::twilio::{CUT_SHORT, escape_xml};
@@ -385,6 +387,8 @@ struct Leg {
     closed: AtomicBool,
     /// The model holds this call by itself.
     talks: bool,
+    /// It may not say anything by itself now.
+    hushed: AtomicBool,
 }
 
 impl Leg {
@@ -449,6 +453,22 @@ impl Leg {
             .get(&reading.id)
             .is_some_and(|now| Arc::ptr_eq(now, reading));
         current.then_some(aloud)
+    }
+
+    /// Calls off what the model is making by itself: `all` of it, or only what nobody has heard any
+    /// of yet. No more of its sound goes out.
+    fn call_off(&self, all: bool) {
+        let mut off = vec![];
+        lock(&self.replies).own.retain(|id, played| {
+            let stays = *played && !all;
+            if !stays {
+                off.push(id.clone());
+            }
+            stays
+        });
+        for id in off {
+            let _ = self.send_model(json!({"type": "response.cancel", "response_id": id}));
+        }
     }
 
     fn mark(&self, name: &str) {
@@ -534,6 +554,7 @@ impl CallControlSink for TwilioRealtimeBridge {
             echo: Mutex::new(EchoGuard::default()),
             closed: AtomicBool::new(false),
             talks,
+            hushed: AtomicBool::new(false),
         });
         lock(&self.inner.legs).insert(call.call_id, Arc::clone(&leg));
         let inner = Arc::clone(&self.inner);
@@ -561,6 +582,26 @@ impl CallControlSink for TwilioRealtimeBridge {
             let _ = leg.send_caller(clear.clone());
         }
         unplayed
+    }
+
+    fn hush(&self, call_id: &str, hushed: bool) {
+        if let Ok(leg) = self.leg(call_id) {
+            // First: one that begins meanwhile is called off as it does.
+            leg.hushed.store(hushed, Ordering::SeqCst);
+            if hushed {
+                leg.call_off(false);
+            }
+        }
+    }
+
+    fn take_from_model(&self, call_id: &str, clear_frame: Option<&Value>) {
+        let Ok(leg) = self.leg(call_id) else { return };
+        leg.hushed.store(true, Ordering::SeqCst);
+        leg.call_off(true);
+        if clear_frame.is_some() {
+            self.talked_over(call_id, clear_frame);
+        }
+        let _ = leg.send_model(read_out_only());
     }
 
     fn detach(&self, call_id: &str) {
@@ -1300,8 +1341,12 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
         "response.created" => {
             let response = event.get("response");
             if leg.talks && event["response"]["metadata"]["ouro_response_id"].is_null() {
-                if let Some(id) = event["response"]["id"].as_str() {
-                    lock(&leg.replies).own.insert(id.into(), false);
+                let id = event["response"]["id"].as_str().unwrap_or_default();
+                lock(&leg.replies).own.insert(id.into(), false);
+                // Looked at after it is known, so a hush now finds it, or it finds the hush.
+                if leg.hushed.load(Ordering::SeqCst) {
+                    leg.call_off(false);
+                    return;
                 }
                 events.on_model_event(&leg.call_id, event);
                 return;
@@ -1342,15 +1387,18 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
             ) else {
                 return;
             };
-            if leg.talks && lock(&leg.replies).own.contains_key(model_id) {
+            // From here it has begun: whoever waits for it to be heard waits for its mark.
+            let own = lock(&leg.replies).own.get_mut(model_id).map(|played| {
+                *played = true;
+            });
+            if leg.talks && own.is_some() {
                 // First: once it plays, its mark can come back.
                 let mut heard = event.clone();
                 heard["type"] = json!("response.output_audio.delta");
                 heard["bytes"] = json!(delta.len());
                 events.on_model_event(&leg.call_id, &heard);
-                let mut replies = lock(&leg.replies);
-                if let Some(played) = replies.own.get_mut(model_id) {
-                    *played = true;
+                let replies = lock(&leg.replies);
+                if replies.own.contains_key(model_id) {
                     let _ = leg.play(&delta);
                 }
                 return;
