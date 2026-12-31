@@ -154,6 +154,9 @@ pub(super) fn report_with(
     let agent_cfg = &daemon.bundle().agent;
     let real = agent_cfg.outward.provider.as_deref() != Some(crate::SYNTHETIC_PROVIDER);
     data["lanes"] = json!({"outward": lane(&agent_cfg.outward), "inner": lane(&agent_cfg.inner)});
+    for shared in ouro_daemon::providers::backups_on_the_same_sign_in(agent_cfg) {
+        data["lanes"][shared.lane]["backups_share_sign_in"] = json!(shared.says());
+    }
     let (custody, readable) = if probe {
         let (mut found, readable, sign_ins) = crate::doctor_custody::probe(daemon);
         data["tool_sign_ins"] = sign_ins;
@@ -2621,6 +2624,11 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         .into_iter()
         .filter(|l| data["lanes"][l]["complete"] == json!(false))
         .collect::<Vec<_>>();
+    // Something to know, not a fault, and most worth knowing while a lane is red.
+    out.extend(["outward", "inner"].into_iter().filter_map(|l| {
+        let says = data["lanes"][l]["backups_share_sign_in"].as_str()?;
+        Some(Line::green("lanes", says))
+    }));
     if lane_red.is_empty() && incomplete.is_empty() && data["lanes"].is_object() {
         let probed = data["probe"]["lanes"].as_array().map_or(0, |p| {
             p.iter()
@@ -4508,6 +4516,23 @@ for line in sys.stdin:
             "the incomplete lane is said once: {printed:?}"
         );
         assert!(printed[1].starts_with("  lanes   red    inner lane is missing"));
+    }
+
+    #[test]
+    fn backups_on_one_sign_in_are_said_whether_the_lanes_are_green_or_red() {
+        let mut d = data();
+        d["senses"] = json!([]);
+        d["lanes"]["outward"]["backups_share_sign_in"] = json!("They all share one");
+        let said = |d: &Value| {
+            let lines = lines(d);
+            let lanes: Vec<_> = lines.into_iter().filter(|l| l.area == "lanes").collect();
+            assert!(lanes.iter().any(|l| l.ok && l.says == "They all share one"));
+            lanes.iter().all(|l| l.ok)
+        };
+        assert!(said(&d));
+        d["diagnostics"] = json!([{"severity": "error", "code": "lane_model_unanswered",
+            "message": "x/y didn't answer", "repair": "r", "actor": "agent-runnable"}]);
+        assert!(!said(&d));
     }
 
     #[test]

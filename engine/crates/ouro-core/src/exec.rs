@@ -4,6 +4,7 @@
 use crate::message::{ContentBlock, Effect, Message, SILENT_REPLY, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -1259,6 +1260,13 @@ pub struct ModelRequest {
     /// nothing it can do without, since the first may be stuck on just that.
     #[serde(skip)]
     pub beside_another: bool,
+    /// Who words what a backup model is told. Never sent or saved.
+    #[serde(skip)]
+    pub on_backup: Option<BackupTeller>,
+    /// Set when this asks again after an answer the caller was already reading broke off. Nothing
+    /// waits for a sign-in from then on. Never sent or saved.
+    #[serde(skip)]
+    pub partway: bool,
 }
 
 /// What would end a turn with less than an answer: it won't ask again after one of these.
@@ -1307,6 +1315,61 @@ fn model_name(id: &str) -> String {
         after_number = number;
     }
     name
+}
+
+/// A lane's backup model that is about to be asked, because those before it didn't answer.
+pub struct StandIn<'a> {
+    /// Each as `provider/model`.
+    pub backup: &'a str,
+    /// The models asked before it, the lane's own first, each with why it didn't answer.
+    pub out: &'a [(String, ModelError)],
+}
+
+/// What a turn wants to say and hear when its lane has backup models.
+pub trait OnBackup: Send + Sync {
+    /// A line for the backup's copy of the request.
+    fn standing_in(&self, stand_in: &StandIn) -> Option<String>;
+    /// The lane whose own model is `main` (`provider/model`) got a whole answer to a step from it,
+    /// not a blank one, or a backup wrote something or used a tool other than `rest`.
+    fn answered(&self, main: &str, by: AnsweredBy);
+    /// The answer to a step has ended, along with the tools it called. One cut off by the token
+    /// limit ends with the steps that finish it. Called as soon as something it wrote got to
+    /// whoever the turn answers, because the turn may still fail.
+    fn answer_ended(&self, reached: Reached);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnsweredBy {
+    Main,
+    /// A backup wrote something itself. The step may start with what the main model wrote.
+    BackupText,
+    /// A backup only used a tool.
+    BackupTool,
+}
+
+/// What got to whoever the turn answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reached {
+    Nothing,
+    /// The answer's own text.
+    Text,
+    /// A `send_message` it called.
+    Message,
+}
+
+#[derive(Clone)]
+pub struct BackupTeller(pub Arc<dyn OnBackup>);
+
+impl fmt::Debug for BackupTeller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BackupTeller")
+    }
+}
+
+impl PartialEq for BackupTeller {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl ModelRequest {
@@ -1358,6 +1421,8 @@ impl ModelRequest {
             silent_chat: None,
             ends_turn: EndsTurn::default(),
             beside_another: false,
+            on_backup: None,
+            partway: false,
         }
     }
 
@@ -1383,6 +1448,8 @@ impl ModelRequest {
             silent_chat: self.silent_chat.clone(),
             ends_turn: self.ends_turn,
             beside_another: self.beside_another,
+            on_backup: self.on_backup.clone(),
+            partway: self.partway,
         }
     }
 

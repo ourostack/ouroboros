@@ -448,6 +448,7 @@ impl Iterator for RetryingStream {
                     if self.released_tool {
                         return Some(Err(error));
                     }
+                    self.request.partway = true;
                     // The next try can be silent as long before its first words as the first one was.
                     let _open = self.cancel.alive_while(Alive::ModelOpen);
                     if let Err(error) = self.wait(error).and_then(|()| self.open()) {

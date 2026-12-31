@@ -829,3 +829,21 @@ fn binary_up_status_senses_run_turn_and_down_lifecycle_over_loopback_api() {
     assert_eq!(down_json["data"]["was_running"], true);
     assert!(!root.join("state/daemon.json").exists());
 }
+
+#[test]
+fn status_says_in_plain_text_when_every_backup_shares_the_lanes_sign_in() {
+    let says = "Every backup model of the outward lane signs in to github-copilot";
+    for (backup, shared) in [("github-copilot", 1), ("anthropic", 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = synthetic_bundle(dir.path());
+        let agent = json!({
+            "name": "ax-agent",
+            "outward": {"provider": "github-copilot", "model": "first"},
+            "inner": {"provider": "synthetic", "model": "synthetic-1"},
+            "providerFallback": {"outward": [{"provider": backup, "model": "second"}]},
+        });
+        write(&root, "agent.json", &agent.to_string());
+        let out = call(&["status", "--bundle", root.to_str().unwrap()]);
+        assert_eq!(out.stdout.matches(says).count(), shared, "{}", out.stdout);
+    }
+}

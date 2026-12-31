@@ -152,6 +152,8 @@ impl AssembledPrompt {
             silent_chat: None,
             ends_turn: Default::default(),
             beside_another: false,
+            on_backup: None,
+            partway: false,
         }
     }
 }

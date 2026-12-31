@@ -112,6 +112,8 @@ pub struct TurnConfig {
     pub expects_result: bool,
     /// What the turn answers, which its calls' [`ToolContext::action_key`]s come from.
     pub cause: Option<Arc<Cause>>,
+    /// Who words what a backup model is told when it answers a step of this turn.
+    pub on_backup: Option<crate::BackupTeller>,
 }
 
 /// The message or occurrence a turn answers, and how often it has made each call.
@@ -174,6 +176,7 @@ impl TurnConfig {
             rest_enabled: false,
             expects_result: false,
             cause: None,
+            on_backup: None,
         }
     }
 }
@@ -5913,6 +5916,14 @@ fn drive(
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
     let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
+    // A turn left behind reaches nobody, so it settles nothing for the one in its place.
+    let answer_ended = |reached: crate::Reached| {
+        if let Some(teller) = &cfg.on_backup
+            && !deps.cancel.is_abandoned()
+        {
+            teller.0.answer_ended(reached);
+        }
+    };
     // An earlier attempt's word that its steps don't time.
     if let Some(wait) = wait.as_mut().filter(|_| wrote) {
         wait.replied |= wait.last_word_ms.is_none();
@@ -5995,6 +6006,7 @@ fn drive(
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
         request.fallback = fallback.as_ref().map(|(to, _)| to.clone());
+        request.on_backup = cfg.on_backup.clone();
         request.silent_chat = cfg.hedge_silent_model.then(|| cfg.session_id.clone());
         let answers_a_chat = cfg.rest_enabled && cfg.chat.is_some();
         let asks_again =
@@ -6186,6 +6198,14 @@ fn drive(
         if let Some((to, _)) = &fallback {
             label_sends(&mut message, &history[dctx.turn_start..], &to.label());
         }
+        // They have already read it, whatever the turn does next.
+        if dctx.observer.on_delta.is_some()
+            && (cfg.waiting.as_ref()).is_none_or(|w| w.streams)
+            && !silent
+            && !text.trim().is_empty()
+        {
+            answer_ended(crate::Reached::Text);
+        }
         let calls = message_tool_calls(&message).unwrap_or_default();
         if calls.is_empty() {
             // Explicit refusals have already ended the turn in the stream collector.
@@ -6246,6 +6266,7 @@ fn drive(
             let handed_back = answered.is_some_and(|m| m.text() == NOT_SENT);
             if wrote && !handed_back && steps_left && !crate::is_silent_reply(&text) {
                 history.extend([message, Message::user_text(NOT_SENT)]);
+                answer_ended(crate::Reached::Nothing);
                 deps.telemetry
                     .emit(event(deps, cfg, "final_text_handed_back", Level::Info));
                 commit_step(
@@ -6281,8 +6302,14 @@ fn drive(
                 dctx.commit_history,
                 dctx.ownership_fence,
             )?;
+            let text = so_far.unwrap_or_default() + &text;
+            answer_ended(if wrote || crate::is_silent_reply(&text) {
+                crate::Reached::Nothing
+            } else {
+                crate::Reached::Text
+            });
             return Ok(TurnOutcome::Completed {
-                text: so_far.unwrap_or_default() + &text,
+                text,
                 steps: breaker.steps(),
                 usage: *usage,
             });
@@ -6322,7 +6349,23 @@ fn drive(
             predecessor_disposition: dctx.predecessor_disposition,
             ownership_fence: dctx.ownership_fence,
         };
-        match process_calls(deps, cfg, batch, &mut breaker).step {
+        let step = process_calls(deps, cfg, batch, &mut breaker).step;
+        let ran: &[ContentBlock] = match &step {
+            Step::Done(results)
+            | Step::Rested(results)
+            | Step::Steered(results)
+            | Step::Broken(_, results)
+            | Step::Cancelled(results) => results,
+            Step::Suspended(cp, _) => &cp.completed,
+            Step::OwnershipLost(_) => &[],
+        };
+        let sent = (cfg.waiting.as_ref()).is_some_and(|w| spoke_to(w, &calls, ran));
+        answer_ended(if sent {
+            crate::Reached::Message
+        } else {
+            crate::Reached::Nothing
+        });
+        match step {
             Step::Rested(results) => {
                 history.push(Message::user(results));
                 commit_step(

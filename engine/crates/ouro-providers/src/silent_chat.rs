@@ -9,9 +9,10 @@
 use crate::retry::{RetryingExecutor, Tries};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
-    CancelToken, ContentBlock, ModelError, ModelEvent, ModelRequest, ModelStream, StopReason, Usage,
+    AnsweredBy, BackupTeller, CancelToken, ContentBlock, ModelError, ModelEvent, ModelRequest,
+    ModelStream, OnBackup, Reached, StandIn, StopReason, Usage,
 };
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{Builder, Scope, ScopedJoinHandle};
 use std::time::Duration;
 
@@ -33,8 +34,46 @@ struct Ended {
     complete: bool,
 }
 
+/// One request's [`OnBackup`]. Which model answered it is told only once it is picked: a dropped
+/// request can end with a whole answer too, and nobody gets that one.
+struct Credit {
+    turn: BackupTeller,
+    cancel: CancelToken,
+    /// What to tell when it is picked. `None` from then on.
+    held: Mutex<Option<Vec<(String, AnsweredBy)>>>,
+}
+
+impl Credit {
+    fn picked(&self) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        for (main, by) in held.take().into_iter().flatten() {
+            self.turn.0.answered(&main, by);
+        }
+    }
+}
+
+impl OnBackup for Credit {
+    fn standing_in(&self, stand_in: &StandIn) -> Option<String> {
+        self.turn.0.standing_in(stand_in)
+    }
+
+    fn answered(&self, main: &str, by: AnsweredBy) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        match held.as_mut() {
+            Some(held) => held.push((main.into(), by)),
+            None if self.cancel.is_cancelled() => {}
+            None => self.turn.0.answered(main, by),
+        }
+    }
+
+    fn answer_ended(&self, reached: Reached) {
+        self.turn.0.answer_ended(reached);
+    }
+}
+
 struct Asked<'scope> {
     cancel: CancelToken,
+    credit: Option<Arc<Credit>>,
     tries: Arc<Tries>,
     worker: ScopedJoinHandle<'scope, Ended>,
     /// What came before any of the answer did, such as thinking.
@@ -114,6 +153,9 @@ impl Race {
                         request.cancel.cancel();
                     }
                 }
+                if let Some(credit) = &asked[winner].credit {
+                    credit.picked();
+                }
                 self.relay(winner, &mut asked[winner], &incoming, &out);
             }
             // The turn goes on at once; only this thread waits for a dropped request to end.
@@ -164,6 +206,14 @@ impl Race {
         let tries = Arc::new(Tries::default());
         let mut request = self.request.clone();
         request.beside_another = id > 0;
+        let credit = request.on_backup.take().map(|turn| {
+            Arc::new(Credit {
+                turn,
+                cancel: cancel.clone(),
+                held: Mutex::new(Some(Vec::new())),
+            })
+        });
+        request.on_backup = credit.clone().map(|credit| BackupTeller(credit));
         let worker = {
             let (cancel, tries, replies) = (cancel.clone(), Arc::clone(&tries), replies.clone());
             let work = move || {
@@ -208,6 +258,7 @@ impl Race {
         };
         Ok(Asked {
             cancel,
+            credit,
             tries,
             worker,
             held: Vec::new(),

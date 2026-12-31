@@ -1,12 +1,14 @@
 //! Opt-in, lane-guarded failover across providers. It never runs unless explicitly constructed from
 //! configuration.
 
+use crate::copilot::is_sign_in_turned_away;
 use crate::retry::is_retryable;
 use crate::wire::{prime_stream, retry_after_hint_ms};
 use ouro_core::exec::{
-    Alive, CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+    Alive, AnsweredBy, CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StandIn,
 };
-use ouro_core::message::{ContentBlock, Message};
+use ouro_core::message::{ContentBlock, Message, Role};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use std::sync::{Arc, Mutex};
 
@@ -30,6 +32,57 @@ impl FailoverEntry {
             model: model.into(),
             executor,
         }
+    }
+
+    fn name(&self) -> String {
+        format!("{}/{}", self.provider, self.model)
+    }
+
+    /// `error`, saying whose sign-in it is when that was refused.
+    fn failed_with(&self, mut error: ModelError) -> ModelError {
+        if let ModelError::SignInRefused { provider, .. } = &mut error {
+            provider.get_or_insert_with(|| self.provider.clone());
+        }
+        error
+    }
+}
+
+/// Whether to ask the next entry. An account that may not use Copilot any more says so with a 403,
+/// which isn't a refused sign-in to the caller.
+fn next_may_answer(why: &ModelError) -> bool {
+    why.fails_over() || is_sign_in_turned_away(why)
+}
+
+/// Of the failures in one chain, the one the caller should act on, the newest of equals. A turn
+/// waits for a sign-in as long as it takes, asking the others meanwhile. Else the model that can be
+/// tried again soonest decides whether waiting helps. That one comes first `partway` through an
+/// answer too: nothing waits for a sign-in there, but a model that had begun can be asked again.
+/// With none to try again, the lane's own model losing its sign-in is what someone has to mend.
+fn decisive(out: &[(String, ModelError)], partway: bool) -> Option<ModelError> {
+    let refused = |e: &ModelError| !partway && matches!(e, ModelError::SignInRefused { .. });
+    let lost = |at: usize, e: &ModelError| at == 0 && !partway && is_sign_in_turned_away(e);
+    let newest_first = out.iter().map(|(_, error)| error).enumerate().rev();
+    newest_first
+        .min_by_key(|(at, e)| {
+            let hint = retry_after_hint_ms(e);
+            (!refused(e), !is_retryable(e), !lost(*at, e), hint)
+        })
+        .map(|(_, error)| error.clone())
+}
+
+/// Adds what the turn wants its backup model told to the end of the message it answers.
+fn tell_backup(req: &mut ModelRequest, entry: &FailoverEntry, out: &[(String, ModelError)]) {
+    let stand_in = StandIn {
+        backup: &entry.name(),
+        out,
+    };
+    let teller = req.on_backup.as_ref();
+    let Some(line) = teller.and_then(|t| t.0.standing_in(&stand_in)) else {
+        return;
+    };
+    match req.messages.last_mut() {
+        Some(last) if last.role == Role::User => last.content.push(ContentBlock::text(line)),
+        _ => req.messages.push(Message::user_text(line)),
     }
 }
 
@@ -178,9 +231,15 @@ struct FailoverStream {
     index: usize,
     current: ModelStream,
     original_request: ModelRequest,
+    /// The entries that didn't answer this request, or stopped partway, each with why.
+    out: Vec<(String, ModelError)>,
     cancel: CancelToken,
     emitted_text: String,
+    /// Where in `emitted_text` the entry answering now began.
+    wrote_from: usize,
     emitted_tool_use: bool,
+    /// Used a tool other than `rest`, which only ends the turn.
+    did_something: bool,
     done: bool,
 }
 
@@ -198,10 +257,39 @@ pub(crate) fn continuation_request(original: &ModelRequest, emitted_text: &str) 
 }
 
 impl FailoverStream {
+    /// Tells the turn which model this step's answer came from. A blank one tells nothing: the turn
+    /// asks again after it. What a backup wrote counts even if it broke off; the lane's own model is
+    /// back only once it has `finished`.
+    fn credit(&self, finished: bool) {
+        // An older model answers for a blocked one, which says nothing of the lane's own.
+        if self.original_request.fallback.is_some() {
+            return;
+        }
+        let by_backup = !self.out.is_empty();
+        let used_tool = if by_backup {
+            self.did_something
+        } else {
+            self.emitted_tool_use
+        };
+        let wrote = !self.emitted_text[self.wrote_from..].trim().is_empty();
+        if let Some(teller) = &self.original_request.on_backup
+            && (finished || by_backup)
+            && (wrote || used_tool)
+        {
+            let by = match (by_backup, wrote) {
+                (false, _) => AnsweredBy::Main,
+                (true, true) => AnsweredBy::BackupText,
+                (true, false) => AnsweredBy::BackupTool,
+            };
+            (teller.0).answered(&self.state.entries[0].name(), by);
+        }
+    }
+
     fn switch_after_outage(&mut self, initial_err: ModelError) -> Result<(), ModelError> {
         // The next model can think as long before its first words as the first one did.
         let _open = self.cancel.alive_while(Alive::ModelOpen);
         let failed_entry = &self.state.entries[self.index];
+        let initial_err = failed_entry.failed_with(initial_err);
         self.state.record(
             failed_entry,
             self.state.after(self.index, &self.original_request),
@@ -209,14 +297,17 @@ impl FailoverStream {
             true,
             None,
         );
-        let mut last = initial_err;
+        self.credit(false);
+        self.out.push((failed_entry.name(), initial_err.clone()));
         for next_idx in (self.index + 1)..self.state.entries.len() {
             let entry = &self.state.entries[next_idx];
-            let mut req = continuation_request(&self.original_request, &self.emitted_text);
-            req.model.clone_from(&entry.model);
-            if req.may_ask(&entry.model).is_err() {
+            let mut told = self.original_request.clone();
+            told.model.clone_from(&entry.model);
+            if told.may_ask(&entry.model).is_err() {
                 continue;
             }
+            tell_backup(&mut told, entry, &self.out);
+            let req = continuation_request(&told, &self.emitted_text);
             self.cancel.asks_model(req.asked_model());
             let asked = Some(self.state.clock.now_ms());
             // How long the turn has stood still counts from here.
@@ -228,20 +319,22 @@ impl FailoverStream {
             {
                 Ok(stream) => {
                     self.index = next_idx;
+                    self.wrote_from = self.emitted_text.len();
                     self.current = stream;
                     return Ok(());
                 }
                 // Nobody waits for a cancelled request, so its end is no failure to tell of.
                 Err(e) if self.cancel.is_cancelled() => return Err(e),
-                Err(e) if e.fails_over() => {
+                Err(e) if next_may_answer(&e) => {
+                    let e = entry.failed_with(e);
                     self.state
                         .record(entry, self.state.after(next_idx, &req), &e, true, asked);
-                    last = e;
+                    self.out.push((entry.name(), e));
                 }
                 Err(other) => return Err(other),
             }
         }
-        Err(last)
+        Err(decisive(&self.out, true).unwrap_or(initial_err))
     }
 }
 
@@ -261,16 +354,20 @@ impl Iterator for FailoverStream {
                 Some(Ok(event)) => {
                     match &event {
                         ModelEvent::TextDelta(t) => self.emitted_text.push_str(t),
-                        ModelEvent::Block(ContentBlock::ToolUse { .. }) => {
+                        ModelEvent::Block(ContentBlock::ToolUse { name, .. }) => {
                             self.emitted_tool_use = true;
+                            self.did_something |= name != "rest";
                         }
-                        ModelEvent::Stop(_) => self.done = true,
+                        ModelEvent::Stop(_) => {
+                            self.done = true;
+                            self.credit(true);
+                        }
                         _ => {}
                     }
                     return Some(Ok(event));
                 }
                 Some(Err(e))
-                    if e.fails_over()
+                    if next_may_answer(&e)
                         && !self.cancel.is_cancelled()
                         && !self.emitted_tool_use
                         && self.index + 1 < self.state.entries.len() =>
@@ -282,7 +379,14 @@ impl Iterator for FailoverStream {
                 }
                 Some(Err(e)) => {
                     self.done = true;
-                    return Some(Err(e));
+                    if !next_may_answer(&e) {
+                        return Some(Err(e));
+                    }
+                    let entry = &self.state.entries[self.index];
+                    let e = entry.failed_with(e);
+                    self.credit(false);
+                    self.out.push((entry.name(), e.clone()));
+                    return Some(Err(decisive(&self.out, true).unwrap_or(e)));
                 }
             }
         }
@@ -309,7 +413,7 @@ impl ModelExecutor for FailoverChain {
                 request.lane, self.state.lane
             )));
         }
-        let mut last: Option<ModelError> = None;
+        let mut out: Vec<(String, ModelError)> = Vec::new();
         // Told only when nobody could be asked: it says nothing about the ones that were.
         let mut skipped: Option<ModelError> = None;
         for (i, entry) in self.state.entries.iter().enumerate() {
@@ -318,6 +422,9 @@ impl ModelExecutor for FailoverChain {
             if let Err(why) = req.may_ask(&entry.model) {
                 skipped.get_or_insert(why);
                 continue;
+            }
+            if !out.is_empty() {
+                tell_backup(&mut req, entry, &out);
             }
             cancel.asks_model(req.asked_model());
             let asked = Some(self.state.clock.now_ms());
@@ -332,33 +439,27 @@ impl ModelExecutor for FailoverChain {
                         index: i,
                         current: stream,
                         original_request: request.clone(),
+                        out,
                         cancel: cancel.clone(),
                         emitted_text: String::new(),
+                        wrote_from: 0,
                         emitted_tool_use: false,
+                        did_something: false,
                         done: false,
                     }));
                 }
                 // Nobody waits for a cancelled request, so its end is no failure to tell of.
                 Err(e) if cancel.is_cancelled() => return Err(e),
-                Err(mut e) if e.fails_over() => {
-                    if let ModelError::SignInRefused { provider, .. } = &mut e {
-                        provider.get_or_insert_with(|| entry.provider.clone());
-                    }
+                Err(e) if next_may_answer(&e) => {
+                    let e = entry.failed_with(e);
                     self.state
                         .record(entry, self.state.after(i, &req), &e, false, asked);
-                    // A turn waits for a sign-in as long as it takes, asking the others meanwhile.
-                    // Else the model that can be tried again soonest decides whether waiting helps.
-                    let refused = |e: &ModelError| matches!(e, ModelError::SignInRefused { .. });
-                    let rank =
-                        |e: &ModelError| (!refused(e), !is_retryable(e), retry_after_hint_ms(e));
-                    if last.as_ref().is_none_or(|held| rank(&e) <= rank(held)) {
-                        last = Some(e);
-                    }
+                    out.push((entry.name(), e));
                 }
                 Err(other) => return Err(other),
             }
         }
-        Err(last
+        Err(decisive(&out, request.partway)
             .or(skipped)
             .unwrap_or_else(|| ModelError::Invalid("failover chain has no entries".into())))
     }
