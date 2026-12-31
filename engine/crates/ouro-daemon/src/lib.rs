@@ -169,6 +169,7 @@ pub use synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 
 pub const ENGINE_NAME: &str = "ouroboros-v2";
 pub const ENGINE_VERSION: &str = ouro_core::build::VERSION;
+pub const PLUGIN_CHECK: &str = "plugins_and_skills_valid";
 
 /// Why a pause or resume wasn't made.
 fn superseded(action: &str) -> DaemonError {
@@ -3094,7 +3095,7 @@ impl Daemon {
         let workspace_root = bundle.root().to_path_buf();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let redactor = Arc::new(SecretRedactor::new());
-        let extensions = Arc::new(BundleExtensions::load(bundle.root(), Vec::new()));
+        let extensions = Arc::new(BundleExtensions::load(bundle.root(), Vec::new(), None));
         let credentials = CredentialManager::new(bundle.agent.name.clone(), Arc::clone(&redactor));
         let credentials = match ouro_vault::AgentVault::of(bundle.root()) {
             Some(vault) => credentials.with_agent_vault(vault),
@@ -3347,15 +3348,21 @@ impl Daemon {
             .into_iter()
             .collect();
         let mut absent = Vec::new();
+        let mut broken = Vec::new();
         for (home, name) in self.named_plugins(bundle) {
             if hands::desk::missing(home, name).is_some() {
                 absent.push((home.to_path_buf(), name.clone()));
             } else {
-                plugins.push(hands::desk::load_named(home, name));
+                let (home, name) = (home.to_path_buf(), name.clone());
+                let load = move || hands::desk::load_named(&home, &name);
+                plugins.push(BundleExtensions::load_or_watch(&mut broken, load));
             }
         }
-        let mut extensions = BundleExtensions::load(bundle.root(), plugins);
+        let latest = self.versions.latest();
+        let mut extensions =
+            BundleExtensions::load(bundle.root(), plugins, Some(&latest.extensions));
         extensions.absent = absent;
+        extensions.broken.append(&mut broken);
         Arc::new(extensions)
     }
 
@@ -4367,7 +4374,7 @@ impl Daemon {
             json!({"check": "outward_lane_complete", "ok": self.bundle().agent.outward.is_complete()}),
             json!({"check": "inner_lane_complete", "ok": self.bundle().agent.inner.is_complete()}),
             json!({"check": "no_blocking_diagnostics", "ok": !self.bundle().has_errors()}),
-            json!({"check": "plugins_and_skills_valid", "ok": plugin_problems.is_empty()}),
+            json!({"check": PLUGIN_CHECK, "ok": plugin_problems.is_empty()}),
         ];
         // What turns will run: a broken `hooks.json` stops every turn.
         let hooks = match self.load_hooks() {
@@ -6722,18 +6729,22 @@ impl Daemon {
     /// it, and edited habits reach the scheduler's store, where a habit whose file was removed is
     /// retired. Costs a directory listing and a `stat` per watched file when nothing changed. An
     /// edit that does not load leaves the bundle as it was, with a `bundle_reload_rejected`
-    /// warning in its diagnostics, and the agent keeps running.
+    /// warning in its diagnostics, and the agent keeps running. A changed `plugins.lock.json`, and
+    /// a repair to a plugin that didn't load, take effect here too: it reads the lockfile, and
+    /// tries each plugin that didn't load again, which hashes all of a pinned one.
     pub(crate) fn refresh_bundle(&self) {
         let mut watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
         let latest = self.versions.latest();
         let now = self.clock.now_ms();
         let reload = watcher.check();
         self.fetch_missing_plugins(watcher.bundle());
-        // Desk or a named plugin was missing when these were loaded, and is here now.
+        // Desk or a named plugin was missing when these were loaded, and is here now, or a broken
+        // plugin was repaired.
         let absent = &latest.extensions.absent;
-        let came = absent
-            .iter()
-            .any(|(home, name)| hands::desk::missing(home, name).is_none())
+        let came = latest.extensions.outdated(watcher.bundle().root())
+            || absent
+                .iter()
+                .any(|(home, name)| hands::desk::missing(home, name).is_none())
             || latest.extensions.plugins.iter().all(|p| p.name != "desk")
                 && self.desk().is_some_and(|desk| desk.is_ok());
         let extensions = match reload {
@@ -6770,7 +6781,11 @@ impl Daemon {
                     TelemetryEvent::new("daemon", "bundle_reload_rejected", Level::Warn, now)
                         .attr("message", diagnostic.message.as_str()),
                 );
-                Arc::clone(&latest.extensions)
+                if came {
+                    self.load_extensions(watcher.bundle())
+                } else {
+                    Arc::clone(&latest.extensions)
+                }
             }
         };
         let version =

@@ -731,8 +731,12 @@ impl Default for Lockfile {
 
 impl Lockfile {
     pub fn load(path: &Path) -> Result<Lockfile, PluginError> {
-        let bytes = read_limited(path, MAX_MANIFEST_BYTES)?;
-        let lock: Lockfile = serde_json::from_slice(&bytes).map_err(|e| PluginError::Lockfile {
+        Self::parse(&read_limited(path, MAX_MANIFEST_BYTES)?)
+    }
+
+    /// [`Lockfile::load`] for a file already read.
+    pub fn parse(bytes: &[u8]) -> Result<Lockfile, PluginError> {
+        let lock: Lockfile = serde_json::from_slice(bytes).map_err(|e| PluginError::Lockfile {
             reason: e.to_string(),
         })?;
         if lock.version != 1 {

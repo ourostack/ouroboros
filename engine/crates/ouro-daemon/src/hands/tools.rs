@@ -89,6 +89,7 @@ use ouro_sense_sdk::{ActionName, ActionResult, ActionStatus, code};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -3279,6 +3280,13 @@ impl ToolExecutor for DaemonTools {
     }
 }
 
+/// The bundle's pinned plugins.
+const LOCKFILE: &str = "plugins.lock.json";
+
+fn read_lockfile(bundle_root: &Path) -> Result<Vec<u8>, ErrorKind> {
+    std::fs::read(bundle_root.join(LOCKFILE)).map_err(|e| e.kind())
+}
+
 /// Loaded Agent Plugins 1.0 + merged SkillRegistry (including embedded `skill-management` and
 /// both Agent Plugins 1.0 and legacy v1 plain-markdown bundle skills).
 pub struct BundleExtensions {
@@ -3291,9 +3299,43 @@ pub struct BundleExtensions {
     /// The plugins `agent.json` names that weren't on this machine when these were loaded, and
     /// the home folder they come to.
     pub(crate) absent: Vec<(PathBuf, String)>,
+    /// `plugins.lock.json` as it was when these were loaded.
+    lockfile: Result<Vec<u8>, ErrorKind>,
+    /// The pins these were loaded by: the lockfile's, or the last good ones while it can't be read.
+    pub(crate) pins: Lockfile,
+    pub(crate) broken: Vec<Broken>,
+}
+
+/// A plugin that didn't load: how to try it again, and why it failed.
+pub(crate) struct Broken {
+    load: Box<dyn Fn() -> Result<Plugin, String> + Send + Sync>,
+    why: String,
 }
 
 impl BundleExtensions {
+    /// Loads a plugin. One that doesn't load is kept in `broken`, so that [`Self::outdated`]
+    /// notices its repair.
+    pub(crate) fn load_or_watch(
+        broken: &mut Vec<Broken>,
+        load: impl Fn() -> Result<Plugin, String> + Send + Sync + 'static,
+    ) -> Result<Plugin, String> {
+        load().inspect_err(|why| {
+            broken.push(Broken {
+                why: why.clone(),
+                load: Box::new(load),
+            });
+        })
+    }
+
+    /// Whether to load these again: the lockfile changed, a plugin that didn't load now does or
+    /// fails another way, or the folder of one that did is gone. Desk's own copy is left out,
+    /// because its server gets that again.
+    pub(crate) fn outdated(&self, bundle_root: &Path) -> bool {
+        self.lockfile != read_lockfile(bundle_root)
+            || (self.plugins.iter()).any(|p| p.name != "desk" && !p.root.is_dir())
+            || (self.broken.iter()).any(|b| (b.load)().err().as_ref() != Some(&b.why))
+    }
+
     /// What is wrong with the plugins now: those that didn't load, and those still missing.
     pub fn plugin_problems(&self) -> Vec<String> {
         self.plugin_problems_beside(&[])
@@ -3335,25 +3377,46 @@ impl BundleExtensions {
     }
 
     /// The bundle's plugins and skills, with the built-in Desk when the agent has it and the
-    /// plugins `agent.json` names, or why one of those is missing.
-    pub fn load(bundle_root: &Path, from_desk: Vec<Result<Plugin, String>>) -> Self {
+    /// plugins `agent.json` names, or why one of those is missing. A lockfile that can't be read,
+    /// perhaps because it is half saved, leaves the pinned plugins of `last` in use, even one whose
+    /// folder has changed since, so a plugin that guards the agent with a hook isn't switched off.
+    pub fn load(
+        bundle_root: &Path,
+        from_desk: Vec<Result<Plugin, String>>,
+        last: Option<&Self>,
+    ) -> Self {
         let mut plugins = Vec::new();
+        let mut broken = Vec::new();
         let mut plugin_diagnostics = Vec::new();
         let mut skill_notes = Vec::new();
-        let lockfile = bundle_root.join("plugins.lock.json");
+        let lockfile = read_lockfile(bundle_root);
         let plugins_dir = bundle_root.join("plugins");
-        if lockfile.is_file() {
-            match Lockfile::load(&lockfile) {
-                Ok(lock) => {
-                    let store = PluginStore::new(&plugins_dir);
-                    for name in lock.plugins.keys() {
-                        match load_pinned(&store, &lock, name) {
-                            Ok(plugin) => plugins.push(plugin),
-                            Err(e) => plugin_diagnostics.push(format!("plugin `{name}`: {e}")),
-                        }
-                    }
-                }
-                Err(e) => plugin_diagnostics.push(format!("plugins.lock.json: {e}")),
+        let pins = match &lockfile {
+            Ok(bytes) => Lockfile::parse(bytes).map_err(|e| e.to_string()),
+            Err(ErrorKind::NotFound) => Ok(Lockfile::default()),
+            Err(e) => Err(format!("it can't be read: {e}")),
+        };
+        let (pins, kept) = pins.map(|pins| (pins, None)).unwrap_or_else(|why| {
+            plugin_diagnostics.push(format!("{LOCKFILE}: {why}"));
+            (last.map(|l| l.pins.clone()).unwrap_or_default(), last)
+        });
+        for name in pins.plugins.keys() {
+            // The root tells a pinned plugin from one of Desk's with the same name.
+            let root = plugins_dir.join(name).canonicalize().ok();
+            let loaded = kept.and_then(|last| {
+                (last.plugins.iter()).find(|p| p.name == *name && Some(&p.root) == root.as_ref())
+            });
+            if let Some(plugin) = loaded {
+                plugins.push(plugin.clone());
+                continue;
+            }
+            let (store, pins, name) = (PluginStore::new(&plugins_dir), pins.clone(), name.clone());
+            let load = move || {
+                load_pinned(&store, &pins, &name).map_err(|e| format!("plugin `{name}`: {e}"))
+            };
+            match Self::load_or_watch(&mut broken, load) {
+                Ok(plugin) => plugins.push(plugin),
+                Err(why) => plugin_diagnostics.push(why),
             }
         }
         let mut builder = SkillRegistry::builder().with_builtin();
@@ -3396,6 +3459,9 @@ impl BundleExtensions {
             plugin_diagnostics,
             skill_notes,
             absent: Vec::new(),
+            lockfile,
+            pins,
+            broken,
         }
     }
 

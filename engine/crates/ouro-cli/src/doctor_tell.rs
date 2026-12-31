@@ -36,6 +36,7 @@ use crate::doctor_report::{HABITS, LOGIN_AT_BOOT, Line, PEER_DARK, TURN_FAILED_A
 use crate::{ControlClient, Reached};
 use ouro_core::{OsRng, random_hex};
 use ouro_daemon::heart::copies;
+use ouro_daemon::nerves::plugin_health;
 use ouro_daemon::senses::peers;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -177,6 +178,61 @@ fn settling(results: &Read) -> Vec<(&Member, Vec<String>)> {
     each.filter(|(_, areas)| !areas.is_empty()).collect()
 }
 
+/// An unnamed check hasn't recovered just because a later report can name its plugins.
+fn supersedes<'a>(key: &'a str, l: &Line) -> Option<&'a str> {
+    if !l.plugin_fault() || l.problem.as_deref() == Some(ouro_daemon::PLUGIN_CHECK) {
+        return None;
+    }
+    let end = key.find(ouro_daemon::PLUGIN_CHECK)? + ouro_daemon::PLUGIN_CHECK.len();
+    Some(&key[..end])
+}
+
+/// Previous versions keyed loader errors by their prose, often losing the name's digits.
+/// Recover it only from the original line. Never replay an unidentifiable error as a clear.
+fn previous(key: &str, says: &str) -> Vec<(String, String)> {
+    let unchanged = || vec![(key.into(), says.into())];
+    let Some((agent, problem)) = key.split_once(" bundle: ") else {
+        return unchanged();
+    };
+    if peers::plugin_fault("bundle", Some(problem)) {
+        return unchanged();
+    }
+    let prefix = format!("{agent} bundle: ");
+    let message = says.strip_prefix(&prefix).unwrap_or(says);
+    let other = plugin_health::other_checks(message);
+    if other.is_none() && !plugin_health::legacy(message) {
+        return unchanged();
+    }
+    if problem != peers::steady(message) {
+        return Vec::new();
+    }
+    let mut notices = Vec::new();
+    for finding in plugin_health::findings(&Value::Null, true, [message]) {
+        if finding.problem != ouro_daemon::PLUGIN_CHECK || other.is_some() {
+            notices.push((
+                format!("{prefix}{}", finding.problem),
+                format!("{prefix}{}", finding.says),
+            ));
+        }
+    }
+    if let Some(other) = other.filter(|s| !s.is_empty()) {
+        let says = format!("failing check(s): {other}");
+        notices.push((
+            format!("{prefix}{}", peers::steady(&says)),
+            format!("{prefix}{says}"),
+        ));
+    }
+    notices
+}
+
+fn confirmation(line: &Line) -> &str {
+    if line.plugin_fault() {
+        line.problem.as_deref().unwrap_or_default()
+    } else {
+        &line.area
+    }
+}
+
 /// Whether this run could not read the line told as `key`: it didn't look at that agent, the
 /// agent's doctor gave no report, or that area says part of it went unread. Nor has one cleared
 /// that is [`left_alone`], nor an infra
@@ -207,7 +263,7 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
                     Some(p) if l.ok && !l.settles => {
                         line == peers::problem(&l.area, Some(p), "")
                     }
-                    _ => line.starts_with(&format!("{}:", l.area)),
+                    _ => line.starts_with(&peers::unread_prefix(&l.area, l.problem.as_deref())),
                 })
             || lines.iter().filter(|l| left_alone(l)).any(|l| {
                 line == peers::problem(&l.area, l.problem.as_deref(), &l.says)
@@ -274,7 +330,9 @@ pub(crate) fn news<'a>(
     // Two machines or lanes can share a key. Tell it once, with the fix the agent can make.
     let mut fresh: Vec<(String, &Member, &Line)> = Vec::new();
     for line in &red {
-        if told.contains_key(&line.0) {
+        if told.contains_key(&line.0)
+            || peers::plugins_already_named(&line.0, line.2.problem.as_deref(), told.keys())
+        {
             continue;
         }
         if let Some(previous) = fresh.iter_mut().find(|(k, _, _)| *k == line.0) {
@@ -300,7 +358,9 @@ pub(crate) fn news<'a>(
                                 .any(|line| line.area == "events" && line.ok && !line.unread)
                     })
                 }))
-                && !red.iter().any(|(r, _, _)| r == *k)
+                && !red
+                    .iter()
+                    .any(|(r, _, l)| r == *k || supersedes(r, l) == Some(k.as_str()))
                 && !unread(k, results)
         })
         .cloned()
@@ -315,7 +375,10 @@ fn to_say<'a>(
     now: u64,
 ) -> Vec<(String, &'a Member, &'a Line)> {
     let (mut red, _) = news(results, &BTreeMap::new());
-    red.retain(|(k, _, l)| at.get(k).is_none_or(|&at| reminder_due(l, at, now)));
+    red.retain(|(k, _, l)| {
+        !peers::plugins_already_named(k, l.problem.as_deref(), at.keys())
+            && at.get(k).is_none_or(|&at| reminder_due(l, at, now))
+    });
     red
 }
 
@@ -579,17 +642,24 @@ pub(crate) fn tell(
     let first = told_from(results);
     // Only a run that probes clears what one told. Older versions kept only what it said, so that
     // may be one of those.
-    let mut probed: BTreeMap<String, bool> = kept
-        .iter()
-        .map(|(k, v)| (k.clone(), v["probe"] != false))
-        .collect();
-    // Older versions kept only what it said.
-    let told_ms = |v: &Value| v["at_ms"].as_u64().or(last_run.map(ms)).unwrap_or(now);
-    let mut at: BTreeMap<String, u64> = kept.iter().map(|(k, v)| (k.clone(), told_ms(v))).collect();
-    let mut told: BTreeMap<String, String> = kept
-        .iter()
-        .filter_map(|(k, v)| Some((k.clone(), v["says"].as_str().or(v.as_str())?.to_string())))
-        .collect();
+    let mut probed = BTreeMap::new();
+    let mut at = BTreeMap::new();
+    let mut told = BTreeMap::new();
+    let mut turns = BTreeMap::new();
+    for (key, record) in &kept {
+        let Some(says) = record["says"].as_str().or(record.as_str()) else {
+            continue;
+        };
+        let when = record["at_ms"].as_u64().or(last_run.map(ms)).unwrap_or(now);
+        for (k, safe) in previous(key, says) {
+            *probed.entry(k.clone()).or_insert(false) |= record["probe"] != false;
+            if at.get(&k).is_none_or(|&prior| when >= prior) {
+                at.insert(k.clone(), when);
+                turns.insert(k.clone(), record.get("peer_turn").cloned());
+                told.insert(k, safe);
+            }
+        }
+    }
     // Adopt a pre-gap-identity receipt without announcing the same historical loss again.
     for (m, lines) in &first {
         for line in lines
@@ -620,7 +690,10 @@ pub(crate) fn tell(
                     retries.insert(key.clone(), receipt);
                 }
                 if let Some(receipt) = unresolved.remove(&legacy) {
-                    unresolved.insert(key, receipt);
+                    unresolved.insert(key.clone(), receipt);
+                }
+                if let Some(turn) = turns.remove(&legacy) {
+                    turns.insert(key, turn);
                 }
             }
         }
@@ -719,7 +792,7 @@ pub(crate) fn tell(
     }
     let mut was_red: Vec<(Member, String)> = to_say(&first, &say_at, now)
         .into_iter()
-        .map(|(_, m, l)| (m.clone(), l.area.clone()))
+        .map(|(_, m, l)| (m.clone(), confirmation(l).to_owned()))
         .collect();
     let mut doubted: Vec<Member> = was_red.iter().map(|(m, _)| m.clone()).collect();
     doubted.dedup();
@@ -825,7 +898,7 @@ pub(crate) fn tell(
     // (`doctor`) can't say which of these it would have seen.
     fresh.retain(|(_, m, l)| {
         let mut seen = was_red.iter().filter(|(was, _)| was == *m);
-        seen.any(|(_, area)| *area == l.area || no_report(m, area))
+        seen.any(|(_, problem)| problem == confirmation(l) || no_report(m, problem))
     });
     // Only a peer's doctor is common to the copies. A local fault can need the same
     // repair on each machine, and a failed ssh check says something about this machine.
@@ -849,6 +922,11 @@ pub(crate) fn tell(
     fresh.retain(|(k, m, l)| {
         if !peer(m, l) {
             return true;
+        }
+        if l.problem.as_deref() == Some(ouro_daemon::PLUGIN_CHECK)
+            && reads.named_elsewhere(&m.agent, k, &heard, now)
+        {
+            return false;
         }
         let id = warning(m, l);
         let clear = if l.problem.as_deref().is_some_and(at_login) {
@@ -914,7 +992,7 @@ pub(crate) fn tell(
                     entry["quiet"] = json!(quiet);
                 }
                 if entry.get("peer_turn").is_none()
-                    && let Some(previous) = kept.get(k).and_then(|v| v.get("peer_turn"))
+                    && let Some(Some(previous)) = turns.get(k)
                 {
                     entry["peer_turn"] = previous.clone();
                 }
@@ -958,7 +1036,7 @@ pub(crate) fn tell(
                 let missing = lines
                     .iter()
                     .filter(|l| l.unread && (!l.ok || left_alone(l) || l.problem.is_none()))
-                    .map(|l| l.area.clone());
+                    .map(|l| peers::unread_scope(&l.area, l.problem.as_deref(), l.ok));
                 reads.observe(&m.agent, run.read_ms, red, missing, |k| unread(k, results));
             }
         }
@@ -1194,6 +1272,9 @@ pub(crate) fn tell(
         }
         let mut pending = BTreeMap::new();
         for (key, member, line) in &batch {
+            if let Some(check) = supersedes(key, line) {
+                candidate.remove(check);
+            }
             let says = retries
                 .get(key)
                 .and_then(|receipt| receipt["says"].as_str())
@@ -2503,6 +2584,280 @@ mod tests {
             vec![line("lanes", true, "ok"), line("mail", false, "down")],
         )];
         assert_eq!(runs.run(None, &red, &red)["sent"], false);
+    }
+
+    #[test]
+    fn old_plugin_notices_keep_their_time_and_probe_and_an_unnamed_one_is_dropped() {
+        let runs = runs();
+        let path = said(runs.home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let at = now_ms();
+        let old = "plugin `fake-1`: invalid skill /a\nsecond line";
+        let unknown = "plugin `../UNNAMED`: bad";
+        let prior = json!({
+            format!("slugger bundle: {}",peers::steady(old)): {
+                "says":format!("slugger bundle: {old}"), "at_ms":at, "probe":true,
+                "peer_turn":"doctor:1"
+            },
+            format!("slugger bundle: {}",peers::steady(unknown)):format!("slugger bundle: {unknown}"),
+            "slugger bundle: no launchd job":{"says":"slugger bundle: no launchd job","at_ms":at,"probe":false}
+        });
+        std::fs::write(&path, prior.to_string()).unwrap();
+        let lines = crate::doctor_report::lines(&json!({
+            "lanes":{}, "checks":[{"check":"plugins_and_skills_valid","ok":false}],
+            "plugin_diagnostics":["plugin `fake-1`: different wording"],
+            "diagnostics":[{"severity":"error","code":"launchd_job_missing","message":"no launchd job"}]
+        }));
+        let current = vec![(member("slugger"), lines)];
+        assert_eq!(runs.run(None, &current, &current)["sent"], false);
+        let state = std::fs::read_to_string(&path).unwrap();
+        assert!(!state.contains("UNNAMED"));
+        let state: Value = serde_json::from_str(&state).unwrap();
+        let plugin = &state["slugger bundle: plugins_and_skills_valid:fake-1"];
+        assert_eq!(plugin["at_ms"], at);
+        assert_eq!(plugin["probe"], true);
+        assert_eq!(plugin["peer_turn"], "doctor:1");
+        let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
+        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        runs.probe.set(true);
+        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        let sent = runs.sent.borrow();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].contains("no launchd job") && !sent[0].contains("fake-1"));
+        assert!(sent[1].contains("plugin `fake-1` has an invalid skill: /a second line"));
+    }
+
+    #[test]
+    fn a_check_without_names_adds_nothing_to_a_plugin_another_copy_told_of() {
+        let runs = runs();
+        let events = member("slugger")
+            .local_root(Some(runs.home.path()))
+            .join("state/events");
+        std::fs::create_dir_all(&events).unwrap();
+        let now = now_ms();
+        let heard = json!({"read_ms":now, "warnings":{
+            (peers::warning_id("other", "bundle: plugins_and_skills_valid:fake-1")):now
+        }});
+        std::fs::write(events.join("peer-doctor-heard.json"), heard.to_string()).unwrap();
+        let read = |why: &[&str]| {
+            let mut found = plugins_failed(why);
+            found[0].0 = Member {
+                ssh: Some("box".into()),
+                ..member("other")
+            };
+            found[0].1.push(line("lanes", true, "ok"));
+            found
+        };
+        let named = read(&["plugin `fake-1`: missing"]);
+        let unnamed = read(&[]);
+        assert_eq!(runs.run(None, &named, &named)["new_red"], 0);
+        assert_eq!(runs.run(None, &unnamed, &unnamed)["new_red"], 0);
+        let another = read(&["plugin `fake-2`: missing"]);
+        assert_eq!(runs.run(None, &another, &another)["new_red"], 1);
+    }
+
+    #[test]
+    fn a_different_plugin_on_the_second_look_is_not_a_confirmed_failure() {
+        let runs = runs();
+        let read = |why| plugins_failed(&[why]);
+        let a = read("plugin `fake-1`: missing");
+        let b = read("plugin `fake-2`: missing");
+        assert_eq!(runs.run(None, &a, &b)["sent"], false);
+        assert_eq!(
+            runs.run(None, &b, &read("plugin `fake-2`: invalid skill /b"))["new_red"],
+            1
+        );
+        assert!(runs.sent.borrow()[0].contains("plugin `fake-2` has an invalid skill: /b"));
+    }
+
+    #[test]
+    fn the_wake_keeps_each_plugin_and_its_repair_until_that_plugin_recovers() {
+        use std::fs;
+        let runs = runs();
+        let home = runs.home.path();
+        let root = member("slugger").local_root(Some(home));
+        fs::create_dir_all(root.join("psyche")).unwrap();
+        fs::write(root.join("psyche/SOUL.md"), "test").unwrap();
+        let lock: Value =
+            serde_json::from_str(include_str!("../../ouro-daemon/desk.lock.json")).unwrap();
+        let cache = home
+            .join(".cache/ouroboros/desk-v2")
+            .join(lock["commit"].as_str().unwrap());
+        fs::create_dir_all(&cache).unwrap();
+        let read = |names: &[&str]| {
+            let lane = json!({"provider":"synthetic","model":"m"});
+            let agent = json!({"name":"slugger", "desk":false, "plugins":names,
+                "outward":lane, "inner":lane, "senses":{"cli":{"enabled":true}}});
+            fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+            let mut data = ouro_daemon::Daemon::open(&root)
+                .unwrap()
+                .with_desk(Some(home.to_path_buf()))
+                .doctor();
+            data["lanes"] = json!({});
+            vec![(member("slugger"), crate::doctor_report::lines(&data))]
+        };
+        let run = |found: &Read| runs.run(None, found, found);
+        let first = read(&["fake-1"]);
+        assert_eq!(run(&first)["new_red"], 1);
+        let both = read(&["fake-1", "fake-2"]);
+        assert_eq!(run(&both)["new_red"], 1);
+        let saved = || fs::read_to_string(said(home)).unwrap();
+        let before = saved();
+        for name in ["fake-1", "fake-2"] {
+            assert!(before.contains(&format!("slugger bundle: plugins_and_skills_valid:{name}")));
+        }
+        fs::write(
+            cache.join(".fake-1.missing"),
+            "git: `git fetch` failed: no route\nto host",
+        )
+        .unwrap();
+        fs::write(
+            cache.join(".fake-2.missing"),
+            format!("ourostack/desk has no plugin `fake-2` at Desk {}: correct the name in `plugins` in agent.json, or take it out", lock["version"].as_str().unwrap()),
+        )
+        .unwrap();
+        let changed = read(&["fake-2", "fake-1"]);
+        assert_eq!(run(&changed)["sent"], false);
+        assert_eq!(before, saved());
+        let mut due: Value = serde_json::from_str(&before).unwrap();
+        for record in due.as_object_mut().unwrap().values_mut() {
+            record["at_ms"] = json!(0);
+        }
+        fs::write(said(home), due.to_string()).unwrap();
+        assert_eq!(run(&changed)["new_red"], 2);
+        assert_eq!(run(&read(&["fake-2"]))["cleared"], 1);
+        assert_eq!(run(&read(&[]))["cleared"], 1);
+        assert_eq!(saved(), "{}");
+        assert_eq!(run(&changed)["new_red"], 2);
+        let sent = runs.sent.borrow();
+        assert_eq!(sent.len(), 6);
+        for (wake, name) in sent[..2].iter().zip(["fake-1", "fake-2"]) {
+            assert_eq!(
+                wake.lines().nth(1).unwrap(),
+                format!(
+                    "- slugger bundle: plugin `{name}` is missing and its download hasn't begun. Fix (agent-runnable): the agent's next turn starts it, so run `ouro-v2 doctor` again after that; if it says the same, check that ~/.cache/ouroboros/desk-v2 can be written"
+                )
+            );
+        }
+        assert_eq!(
+            sent[2].lines().skip(1).take(2).collect::<Vec<_>>(),
+            [
+                "- slugger bundle: still red, plugin `fake-1` couldn't download: `git fetch` failed: no route to host. Fix (agent-runnable): check Git access to ourostack/desk; the running agent retries automatically",
+                "- slugger bundle: still red, ourostack/desk has no plugin `fake-2` at this release. Fix (agent-runnable): correct the name in `plugins` in agent.json or remove it",
+            ]
+        );
+        assert!(sent[3].contains("fake-1") && !sent[3].contains("fake-2"));
+        assert!(!sent[4].contains("fake-1") && sent[4].contains("fake-2"));
+        assert_eq!(sent[5], sent[2].replace("still red, ", ""));
+        assert!(!sent.join("\n").contains("restart"), "{sent:?}");
+    }
+
+    /// The report of an agent whose plugin check failed for these reasons.
+    fn plugins_failed(why: &[&str]) -> Read {
+        let lines = crate::doctor_report::lines(&json!({
+            "lanes":{}, "checks":[{"check":"plugins_and_skills_valid","ok":false}],
+            "plugin_diagnostics":why
+        }));
+        vec![(member("slugger"), lines)]
+    }
+
+    #[test]
+    fn a_download_on_its_way_wakes_nobody_and_hides_neither_its_failure_nor_a_told_one() {
+        let runs = runs();
+        let coming = plugins_failed(&[
+            "plugin `fake-1` isn't on this machine yet: it is downloading. The running agent gets it by itself, and its skills work from the first turn after that",
+        ]);
+        let failed = plugins_failed(&[
+            "ourostack/desk has no plugin `fake-1` at Desk 1: correct the name in `plugins` in agent.json, or take it out",
+        ]);
+        assert_eq!(runs.run(None, &coming, &coming)["sent"], false);
+        assert_eq!(runs.run(None, &failed, &failed)["new_red"], 1);
+        assert_eq!(runs.run(None, &coming, &coming)["sent"], false);
+        let none = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
+        assert_eq!(runs.run(None, &none, &none)["cleared"], 1);
+    }
+
+    #[test]
+    fn a_conflict_found_first_does_not_clear_one_behind_it() {
+        let runs = runs();
+        let clash = |a: &str, b: &str| {
+            plugins_failed(&[&format!(
+                "plugin skills conflict: skill `shared` is provided by both Plugin(\"{a}\") and Plugin(\"{b}\")"
+            )])
+        };
+        let (old, new) = (clash("two", "three"), clash("one", "two"));
+        assert_eq!(runs.run(None, &old, &old)["new_red"], 2);
+        let did = runs.run(None, &new, &new);
+        assert_eq!((&did["new_red"], &did["cleared"]), (&json!(1), &json!(0)));
+    }
+
+    #[test]
+    fn an_unnamed_plugin_conflict_does_not_clear_either_plugin() {
+        let runs = runs();
+        let run = |message: &str| {
+            let found = plugins_failed(&[message]);
+            runs.run(None, &found, &found)
+        };
+        let both = r#"plugin skills conflict: skill `shared` is provided by both Plugin("one") and Plugin("two")"#;
+        assert_eq!(run(both)["new_red"], 2);
+        let before = std::fs::read(said(runs.home.path())).unwrap();
+        let unclear = run("plugin skills conflict: duplicate skill name `shared`");
+        assert_eq!(unclear["cleared"], 0);
+        assert_eq!(unclear["sent"], false);
+        assert_eq!(std::fs::read(said(runs.home.path())).unwrap(), before);
+        assert_eq!(run(both)["sent"], false);
+        let one = run("plugin `one`: invalid skill /a");
+        assert_eq!(one["cleared"], 1);
+        assert_eq!(one["new_red"], 0);
+        assert!(runs.sent.borrow().last().unwrap().contains("plugin `two`"));
+    }
+
+    #[test]
+    fn incomplete_plugin_details_neither_clear_nor_repeat_a_known_fault() {
+        let runs = runs();
+        let mut peer = peers::Doctor::default();
+        let mut run = |details: Value, hooks: bool, notices: usize| {
+            let data = json!({"lanes": {}, "senses": [], "plugin_diagnostics":details,
+                "checks":[{"check":"plugins_and_skills_valid","ok":false},
+                          {"check":"hooks_load","ok":hooks}]});
+            let m = member("slugger");
+            let lines = crate::doctor_fleet::lines_of_outcome(&m, &json!({"data":data}));
+            let json: Vec<_> = lines.iter().map(Line::to_json).collect();
+            assert_eq!(peers::turned_red(&mut peer, &json, 1).len(), notices);
+            let found = vec![(m, lines)];
+            let did = runs.run(None, &found, &found);
+            assert_eq!(did["new_red"], notices, "{did}");
+            did["cleared"].clone()
+        };
+        let one = "plugin `fake-1` is not on this machine: check that ourostack/desk has it at Desk 1, then run `ouro-v2 restart`";
+        let two = "plugin `fake-2`: invalid skill /b";
+        assert_eq!(run(Value::Null, true, 1), 0);
+        assert_eq!(run(json!([one]), false, 2), 0);
+        assert_eq!(run(Value::Null, true, 0), 1, "only the hooks cleared");
+        assert_eq!(run(json!([one]), true, 0), 0);
+        assert_eq!(
+            run(json!(["plugin `fake-1`: different wording"]), true, 0),
+            0
+        );
+        assert_eq!(run(json!([two, null]), true, 1), 0);
+        assert_eq!(run(json!([two, one]), true, 0), 0);
+        let invalid = "plugins.lock.json: unpinned plugin `fake-1`: invalid commit";
+        assert_eq!(
+            run(json!([invalid]), true, 0),
+            0,
+            "neither tree was checked"
+        );
+        assert_eq!(run(json!([two, one]), true, 0), 0);
+        assert_eq!(run(json!([one]), true, 0), 1);
+        assert_eq!(run(json!([two]), true, 1), 1);
+        let sent = runs.sent.borrow();
+        assert!(sent[0].contains("plugins_and_skills_valid") && sent[0].contains("agent.json"));
+        assert!(sent[2].contains("hooks_load") && !sent[2].contains("fake-1"));
+        let last = sent.last().unwrap();
+        assert!(
+            last.contains("fake-2")
+                && last.contains("cleared, now green:\n- slugger bundle: plugin `fake-1`")
+        );
     }
 
     #[test]

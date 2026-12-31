@@ -1269,6 +1269,44 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_named_plugin_works_from_the_turn_after_its_repair() {
+        let home = home_with_desk();
+        let at = root(home.path()).with_file_name("people-skills");
+        skill(&at.join("skills"), "listen", "from the plugin");
+        let file = at.join("skills/listen/SKILL.md");
+        let good = fs::read(&file).unwrap();
+        fs::write(&file, "no frontmatter").unwrap();
+        let bundle = agent(json!({"name": "a", "plugins": ["people-skills"]}));
+        let daemon = Daemon::open(bundle.path()).unwrap();
+        let mut daemon = daemon.with_desk(Some(home.path().into()));
+        // Nothing is downloaded here: the test puts the copy back itself.
+        daemon.plugin_fetcher = Arc::new(|_: &Path, _: &[String]| Ok(()));
+        let has = || daemon.extensions().skills.get("listen").is_some();
+        daemon.refresh_bundle();
+        assert!(!has());
+        assert_eq!(daemon.extensions().plugin_problems().len(), 1);
+
+        // What doctor advises: with its folder gone it counts as missing, which downloads it.
+        fs::remove_dir_all(&at).unwrap();
+        daemon.refresh_bundle();
+        let problems = daemon.extensions().plugin_problems();
+        assert!(
+            problems[0].contains("isn't on this machine yet"),
+            "{problems:?}"
+        );
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, good).unwrap();
+        daemon.refresh_bundle();
+        assert!(has() && daemon.extensions().plugin_problems().is_empty());
+
+        // One that loaded and then lost its folder is missing too, so it is downloaded again.
+        fs::remove_dir_all(&at).unwrap();
+        daemon.refresh_bundle();
+        assert_eq!(daemon.extensions().absent.len(), 1);
+        assert!(daemon.extensions().skills.get("start-task").is_some());
+    }
+
+    #[test]
     fn a_name_the_repository_lacks_is_told_plainly_and_not_fetched_again() {
         let home = tempfile::tempdir().unwrap();
         let kept = cache(home.path()).join(lock().commit);
