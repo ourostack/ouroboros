@@ -151,7 +151,7 @@ pub trait SenseHandler: Send + Sync + 'static {
     /// A live round trip to the plugin's service that messages no person (`doctor --probe`),
     /// answering in plain words what it proved. Senses without one keep this default.
     fn probe(&self) -> Result<String, RpcError> {
-        Err(RpcError::new(code::UNSUPPORTED, "no round trip to try"))
+        Err(RpcError::new(code::UNSUPPORTED, crate::protocol::NO_PROBE))
     }
 
     /// Puts right the plugin's own wiring to its service (`doctor --fix`) and says what it

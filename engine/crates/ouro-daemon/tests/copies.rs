@@ -2987,6 +2987,309 @@ fn a_copy_stopped_while_it_reads_the_notes_still_says_that_it_stopped() {
     assert_eq!(studio["stopped"], true, "{studio}");
 }
 
+use ouro_daemon::heart::copies::{Kind, had_elsewhere_at};
+
+/// A daemon that stops has closed its senses, and the machine an agent left may be gone for good.
+#[test]
+fn a_machine_gone_for_weeks_still_says_what_last_worked_there() {
+    const DAYS: u64 = 24 * 60 * MINUTE;
+    let w = World::new();
+    let b = w.start("studio");
+    b.copies.beat();
+    // It comes up again with nothing connected, and says so.
+    let again = Copies::new(
+        w.place("studio", "studio", "host-studio"),
+        b.store.clone(),
+        w.clock.clone(),
+        Box::new(Here::default),
+        b.daemon.telemetry_sink(),
+    );
+    w.clock.advance(2 * DAYS);
+    again.beat();
+    // It is up, which is no word that it still does what it did two days ago.
+    let a = w.start("mini");
+    a.copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    let texts = found.find(Kind::Sense, "imessage").unwrap();
+    assert!(texts.ago_ms >= 2 * DAYS && !texts.alive, "{texts:?}");
+    w.clock.advance(30 * DAYS);
+
+    a.copies.beat();
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert_eq!(found.machines, ["studio"]);
+    let texts = found.had.iter().find(|h| h.name == "imessage").unwrap();
+    assert_eq!((texts.kind, texts.on.as_str()), (Kind::Sense, "studio"));
+    assert!(texts.ago_ms >= 32 * DAYS && !texts.alive, "{texts:?}");
+    // Every machine lists its own tasks, so a move can't lose that.
+    let tasks = For::ListScheduledTasks.tool();
+    assert!(found.had.iter().all(|h| h.name != tasks), "{found:?}");
+}
+
+/// The network may come up between the first look at the notes and this copy's own.
+#[test]
+fn a_first_note_waits_until_the_last_one_was_read() {
+    let w = World::new();
+    let b = w.start("studio");
+    b.copies.beat();
+    std::fs::remove_dir_all(w.root("studio").join("state/copies.git")).unwrap();
+    let reads = |by: &str| {
+        let config = ["config", "remote.origin.uploadpack", by];
+        git(&w.root("studio"), &config);
+    };
+    reads("false");
+    let again = Copies::new(
+        w.place("studio", "studio", "host-studio"),
+        b.store.clone(),
+        w.clock.clone(),
+        Box::new(Here::default),
+        b.daemon.telemetry_sink(),
+    );
+    w.clock.advance(MINUTE);
+    again.beat();
+    reads("git-upload-pack");
+    again.beat();
+
+    w.start("mini").copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert!(found.find(Kind::Sense, "imessage").is_some(), "{found:?}");
+}
+
+/// The notes may be fetched, and git then fail to list them.
+#[test]
+fn a_first_note_waits_until_the_last_one_could_be_listed() {
+    let w = World::new();
+    let b = w.start("studio");
+    b.copies.beat();
+    // What isn't a note has no date, and stops the listing.
+    let remote = w.dir.path().join("remote.git");
+    let file = w.dir.path().join("not-a-note");
+    std::fs::write(&file, "not a note").unwrap();
+    let blob = Command::new("git")
+        .arg("-C")
+        .arg(&remote)
+        .args(["hash-object", "-w"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(blob.status.success(), "{blob:?}");
+    let blob = String::from_utf8(blob.stdout).unwrap();
+    let odd = "refs/ouro/copies/odd";
+    git(&remote, &["update-ref", odd, blob.trim()]);
+    let again = Copies::new(
+        w.place("studio", "studio", "host-studio"),
+        b.store.clone(),
+        w.clock.clone(),
+        Box::new(Here::default),
+        b.daemon.telemetry_sink(),
+    );
+    w.clock.advance(MINUTE);
+    again.beat();
+    git(&remote, &["update-ref", "-d", odd]);
+    again.beat();
+
+    w.start("mini").copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert!(found.find(Kind::Sense, "imessage").is_some(), "{found:?}");
+}
+
+/// A copy on its own seldom writes a note, and its machine may stop without a last one.
+#[test]
+fn a_copy_on_its_own_says_at_once_what_newly_works() {
+    let w = World::new();
+    let b = w.start("studio");
+    let servers = Arc::new(Mutex::new(vec![("notes".to_string(), Some(false))]));
+    let up = Arc::clone(&servers);
+    let copies = Copies::new(
+        w.place("studio", "studio", "host-studio"),
+        b.store.clone(),
+        w.clock.clone(),
+        Box::new(move || Here {
+            servers: Some(up.lock().unwrap().clone()),
+            ..Here::default()
+        }),
+        b.daemon.telemetry_sink(),
+    );
+    copies.beat();
+    w.clock.advance(5 * MINUTE);
+    copies.beat();
+    assert!(copies.alone());
+    copies.beat();
+    servers.lock().unwrap()[0].1 = Some(true);
+    w.clock.advance(MINUTE);
+    copies.beat();
+
+    w.start("mini").copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert!(found.find(Kind::Server, "notes").is_some(), "{found:?}");
+}
+
+/// Has `machine`'s note on the remote read as a build before notes said what worked wrote it.
+fn as_an_older_build_wrote_it(w: &World, machine: &str, senses: Value, answers: Value) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use chacha20poly1305::aead::Aead;
+    use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
+    let remote = w.dir.path().join("remote.git");
+    let name = format!("refs/ouro/copies/{machine}");
+    let said = |args: &[&str]| {
+        let mut run = Command::new("git");
+        run.args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-C"]);
+        let out = run.arg(&remote).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let key = std::fs::read_to_string(w.root(machine).join("state/copies.key")).unwrap();
+    let key = XChaCha20Poly1305::new_from_slice(&BASE64.decode(key.trim()).unwrap()).unwrap();
+    let line = said(&["log", "-1", "--format=%s", &name]);
+    let sealed = BASE64.decode(line).unwrap();
+    let (nonce, text) = sealed.split_at(24);
+    let nonce = XNonce::from_slice(nonce);
+    let mut note: Value = serde_json::from_slice(&key.decrypt(nonce, text).unwrap()).unwrap();
+    for new in ["worked", "before", "older", "lost"] {
+        assert!(note.as_object_mut().unwrap().remove(new).is_some(), "{new}");
+    }
+    note["senses"] = senses;
+    note["answers"] = answers;
+    let text = key.encrypt(nonce, note.to_string().as_bytes()).unwrap();
+    let line = BASE64.encode([nonce.as_slice(), &text].concat());
+    let tree = said(&["rev-parse", &format!("{name}^{{tree}}")]);
+    let made = said(&["commit-tree", &tree, "-m", &line]);
+    said(&["update-ref", &name, &made]);
+}
+
+/// The Ouro on the old machine is updated on its last day, and nothing connects after that.
+#[test]
+fn a_new_build_keeps_what_the_old_builds_note_said() {
+    let w = World::new();
+    let b = w.start("studio");
+    b.copies.beat();
+    let whereabouts = For::Whereabouts.tool();
+    as_an_older_build_wrote_it(&w, "studio", json!(["imessage"]), json!([whereabouts]));
+    let servers = Arc::new(Mutex::new(vec![
+        ("notes".to_string(), None),
+        ("bank".to_string(), None),
+    ]));
+    let up = Arc::clone(&servers);
+    let again = Copies::new(
+        w.place("studio", "studio", "host-studio"),
+        b.store.clone(),
+        w.clock.clone(),
+        Box::new(move || Here {
+            servers: Some(up.lock().unwrap().clone()),
+            ..Here::default()
+        }),
+        b.daemon.telemetry_sink(),
+    );
+    w.clock.advance(MINUTE);
+    again.beat();
+
+    let a = w.start("mini");
+    a.copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    let texts = found.find(Kind::Sense, "imessage").unwrap();
+    assert!(texts.ago_ms >= MINUTE && !texts.alive, "{texts:?}");
+    assert!(found.find(Kind::Reader, whereabouts).is_some(), "{found:?}");
+    assert_eq!(found.older, ["studio"]);
+
+    // Once each tool server was started, it has said which work, also when one can't be.
+    servers.lock().unwrap()[0].1 = Some(true);
+    w.clock.advance(MINUTE);
+    again.beat();
+    a.copies.beat();
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert_eq!(found.older, ["studio"], "one wasn't tried");
+    servers.lock().unwrap()[1].1 = Some(false);
+    w.clock.advance(MINUTE);
+    again.beat();
+    a.copies.beat();
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert!(found.find(Kind::Server, "notes").is_some(), "{found:?}");
+    assert!(found.older.is_empty(), "{found:?}");
+}
+
+#[test]
+fn a_machine_that_was_off_when_the_key_was_replaced_says_that_it_lost_its_record() {
+    let w = World::new();
+    let b = w.start("studio");
+    b.copies.beat();
+    for machine in ["studio", "mini"] {
+        let new = format!("{}A=", "B".repeat(42));
+        std::fs::write(w.root(machine).join("state/copies.key"), new).unwrap();
+    }
+    let start = || {
+        Copies::new(
+            w.place("studio", "studio", "host-studio"),
+            b.store.clone(),
+            w.clock.clone(),
+            Box::new(Here::default),
+            b.daemon.telemetry_sink(),
+        )
+    };
+    w.clock.advance(MINUTE);
+    start().beat();
+    // It still says so after another start.
+    w.clock.advance(MINUTE);
+    start().beat();
+
+    w.start("mini").copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert_eq!(
+        (found.unreadable, &found.lost[..]),
+        (0, &["studio".to_string()][..])
+    );
+}
+
+/// As above, and the machine that was off is then replaced by one its home folder was copied to.
+#[test]
+fn a_machine_copied_from_one_whose_note_cannot_be_read_says_so() {
+    let w = World::new();
+    w.start_as("studio", "studio", "host-studio").copies.beat();
+    w.bundle("laptop");
+    for machine in ["studio", "mini", "laptop"] {
+        let new = format!("{}A=", "B".repeat(42));
+        std::fs::write(w.root(machine).join("state/copies.key"), new).unwrap();
+    }
+    w.start("laptop").copies.beat();
+    let place = w.place("mini", "studio", "host-mini");
+    let lost = || {
+        let found = had_elsewhere_at(&place, w.clock.now_ms());
+        assert_eq!(found.machines, ["laptop"], "{found:?}");
+        assert!(found.lost.is_empty(), "{found:?}");
+        found.lost_here
+    };
+    let new = w.start_as("mini", "studio", "host-mini");
+    for _ in 0..3 {
+        w.clock.advance(MINUTE);
+        new.copies.beat();
+        assert!(lost());
+    }
+}
+
+/// Migration Assistant copies the home folder, so both Macs have the same machine id.
+#[test]
+fn a_machine_copied_from_another_says_what_worked_on_that_one() {
+    let w = World::new();
+    let old = w.start_as("studio", "studio", "host-studio");
+    old.copies.beat();
+    let new = w.start_as("mini", "studio", "host-mini");
+    let place = w.place("mini", "studio", "host-mini");
+    // Its own notes replace the old one's, and keep what that one said.
+    for _ in 0..3 {
+        new.copies.beat();
+        w.clock.advance(MINUTE);
+        let found = had_elsewhere_at(&place, w.clock.now_ms());
+        let texts = found.find(Kind::Sense, "imessage").unwrap();
+        assert!(texts.on.contains("copied from"), "{found:?}");
+        assert!(!texts.alive, "{found:?}");
+    }
+}
+
 /// Copies on one machine go down together, and two that share a machine id share one note, so
 /// neither pair is the two machines doctor wants.
 #[test]
@@ -3272,6 +3575,34 @@ mod machine_loss {
             .unwrap()
             .body
             .status
+    }
+
+    /// As when a restarted daemon hasn't read the notes yet.
+    #[test]
+    fn a_loss_declared_before_the_first_beat_keeps_what_last_worked_here() {
+        let w = World::new();
+        let mut b = w.start("studio");
+        b.copies.beat();
+        // The backup has a watch the other machine kept.
+        b.machine = "mini";
+        watch(&b, "build", T0);
+        b.machine = "studio";
+        b.copies = Arc::new(Copies::new(
+            w.place("studio", "studio", "host-studio"),
+            b.store.clone(),
+            w.clock.clone(),
+            Box::new(Here::default),
+            b.daemon.telemetry_sink(),
+        ));
+        w.clock.advance(MINUTE);
+        let said = declare(&b, "mini", Trust::Family).unwrap();
+        assert!(!said.to_string().contains("have not been told"), "{said}");
+        b.copies.beat();
+
+        w.start("mini").copies.beat();
+        let place = w.place("mini", "mini", "host-mini");
+        let found = had_elsewhere_at(&place, w.clock.now_ms());
+        assert!(found.find(Kind::Sense, "imessage").is_some(), "{found:?}");
     }
 
     #[test]

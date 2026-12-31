@@ -4006,7 +4006,7 @@ impl Daemon {
                 checks.push(json!({"check":"machine_work", "ok":false}));
                 diagnostics.push(Diagnostic::new(
                     Severity::Error,
-                    heart::copies::loss::WAITING,
+                    heart::copies::loss::UNCHECKED,
                     format!("Could not check work left on other machines: {error}"),
                     RepairActor::AgentRunnable,
                     "Check the bundle database and run doctor again",

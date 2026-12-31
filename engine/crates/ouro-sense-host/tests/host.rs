@@ -1167,6 +1167,8 @@ fn a_probe_reaches_a_connected_sense_and_its_unsupported_answer_is_no_answer() {
         Ok(None),
         "not connected"
     );
+    let probe = || rig.host.ask_if_it_can("voice", method::PROBE);
+    assert_eq!(probe(), Ok((None, false)), "not connected");
     let (client, rec) = connect(&rig.host, "voice", "tok-voice", text_caps());
     assert!(client.wait_connected(T));
     wait_for("link", || rig.host.is_connected("voice"));
@@ -1175,6 +1177,7 @@ fn a_probe_reaches_a_connected_sense_and_its_unsupported_answer_is_no_answer() {
         Ok(None),
         "no round trip to try"
     );
+    assert_eq!(probe(), Ok((None, true)), "it says it has none");
     assert_eq!(
         rig.host.ask("voice", method::REPAIR),
         Ok(None),
@@ -1200,6 +1203,9 @@ fn a_probe_reaches_a_connected_sense_and_its_unsupported_answer_is_no_answer() {
         Ok(None),
         "a sense older than sense.probe"
     );
+    assert_eq!(probe(), Ok((None, false)), "an older sense may have one");
+    *rec.probe.lock().unwrap() = Some(Err("not serving yet".into()));
+    assert_eq!(probe(), Ok((None, false)), "it has one for later");
     client.shutdown();
 }
 
