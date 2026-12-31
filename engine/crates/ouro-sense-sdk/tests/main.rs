@@ -8,3 +8,5 @@ mod media;
 mod paused_process;
 #[cfg(target_os = "linux")]
 mod polled;
+#[cfg(unix)]
+mod two_daemons;

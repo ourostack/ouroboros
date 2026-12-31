@@ -209,12 +209,15 @@ struct Shared {
     stop: AtomicBool,
     state: Mutex<State>,
     changed: Condvar,
+    /// One line for what every daemon asks, so two never have a send in the handler at once.
+    asked: Mutex<()>,
     counters: Mutex<BTreeMap<String, u64>>,
 }
 
 struct State {
     conn: Option<Arc<Conn>>,
-    active_closer: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Every open connection's: a daemon that handed over keeps its own until it is done.
+    closers: Vec<Arc<dyn Fn() + Send + Sync>>,
     health: HealthStatus,
     detail: Option<String>,
     /// The health the plugin last set itself, which a reconnect keeps rather than resetting
@@ -280,7 +283,7 @@ impl SenseClient {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 conn: None,
-                active_closer: None,
+                closers: Vec::new(),
                 health: HealthStatus::NeedsConfig,
                 detail: Some("connecting".into()),
                 reported: None,
@@ -291,6 +294,7 @@ impl SenseClient {
                 handshake: None,
             }),
             changed: Condvar::new(),
+            asked: Mutex::new(()),
             counters: Mutex::new(BTreeMap::new()),
             stop: AtomicBool::new(false),
             config,
@@ -417,12 +421,12 @@ impl SenseClient {
     }
 
     fn stop_now(&self) {
-        let closer = {
+        let closers = {
             let mut st = lock(&self.shared.state);
             self.shared.stop.store(true, Ordering::SeqCst);
-            st.active_closer.take()
+            std::mem::take(&mut st.closers)
         };
-        if let Some(close) = closer {
+        for close in closers {
             close();
         }
         self.shared.changed.notify_all();
@@ -478,10 +482,23 @@ fn supervise(shared: &Arc<Shared>, connector: &dyn Connector) {
             &[("attempt", Value::from(attempt))],
         );
         match connector.connect() {
-            Ok(connection) => match run_connection(shared, connection) {
-                ConnectionEnd::Established => attempt = 0,
-                ConnectionEnd::Failed => attempt = attempt.saturating_add(1),
-            },
+            Ok(connection) => {
+                // It goes on by itself after a hand-over, while this connects to the next daemon.
+                let (tell, told) = mpsc::channel();
+                let own = Arc::clone(shared);
+                std::thread::spawn(move || {
+                    let end = run_connection(&own, connection, &tell);
+                    let _ = tell.send(end);
+                });
+                match told.recv().unwrap_or(ConnectionEnd::Failed) {
+                    ConnectionEnd::HandedOver => {
+                        attempt = 0;
+                        continue;
+                    }
+                    ConnectionEnd::Established => attempt = 0,
+                    ConnectionEnd::Failed => attempt = attempt.saturating_add(1),
+                }
+            }
             Err(e) => {
                 shared.emit(
                     "connect_failed",
@@ -510,12 +527,18 @@ fn supervise(shared: &Arc<Shared>, connector: &dyn Connector) {
 }
 
 enum ConnectionEnd {
+    /// It is still open: its daemon said another takes new messages now.
+    HandedOver,
     /// The handshake succeeded before the connection ended.
     Established,
     Failed,
 }
 
-fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd {
+fn run_connection(
+    shared: &Arc<Shared>,
+    connection: Connection,
+    tell: &Sender<ConnectionEnd>,
+) -> ConnectionEnd {
     let Connection {
         reader,
         writer,
@@ -530,15 +553,17 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
             closer();
             return ConnectionEnd::Failed;
         }
-        st.active_closer = Some(Arc::clone(&closer));
+        st.closers.push(Arc::clone(&closer));
     }
-    struct ActiveCloserGuard<'a>(&'a Shared);
-    impl Drop for ActiveCloserGuard<'_> {
+    struct CloserGuard<'a>(&'a Shared, Arc<dyn Fn() + Send + Sync>);
+    impl Drop for CloserGuard<'_> {
         fn drop(&mut self) {
-            lock(&self.0.state).active_closer = None;
+            lock(&self.0.state)
+                .closers
+                .retain(|c| !Arc::ptr_eq(c, &self.1));
         }
     }
-    let _closer_guard = ActiveCloserGuard(shared);
+    let _closer_guard = CloserGuard(shared, Arc::clone(&closer));
     let mut frames = FrameReader::new(reader, 4 * 1024 * 1024);
     let conn = Arc::new(Conn {
         writer: Mutex::new(FrameWriter::new(writer)),
@@ -589,7 +614,7 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
     let heartbeat = result.limits.heartbeat_interval_ms;
     let agent_id = result.agent_id.clone();
     let paused = result.paused;
-    let guard = Mutex::new(ReplayGuard::new(&result.session_nonce));
+    let guard = Arc::new(Mutex::new(ReplayGuard::new(&result.session_nonce)));
     let was_paused;
     {
         let mut st = lock(&shared.state);
@@ -630,15 +655,16 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
         let shared = Arc::clone(shared);
         let conn = Arc::clone(&conn);
         let beat_stop = Arc::clone(&beat_stop);
+        let (guard, tell) = (Arc::clone(&guard), tell.clone());
         // Never joined: a transport whose closer does nothing can leave it waiting in a read.
         std::thread::spawn(move || {
-            read_loop(&shared, &conn, &mut frames, &hand_over);
+            read_loop(&shared, &conn, &mut frames, &hand_over, &guard, &tell);
             connection_ended(&shared, &conn, &beat_stop);
         });
     }
     // A resume can come while the link is down, so the handler hears that too.
     let tell_pause = (paused || was_paused).then_some(paused);
-    handle_loop(shared, &conn, &to_handle, &guard, tell_pause);
+    handle_loop(shared, &conn, &to_handle, tell_pause);
     connection_ended(shared, &conn, &beat_stop);
     let _ = beat.join();
     ConnectionEnd::Established
@@ -720,9 +746,19 @@ fn parse<T: DeserializeOwned>(params: &Value) -> Result<T, RpcError> {
         .map_err(|e| RpcError::new(code::INVALID_PARAMS, e.to_string()))
 }
 
+/// What the host asked or told, and whether it passed the replay check.
+type Asked = (Frame, Result<(), RpcError>);
+
 /// Reads until the connection ends. Answers go straight to whoever waits for them; what the host
 /// asks or tells the sense goes to [`handle_loop`].
-fn read_loop(shared: &Shared, conn: &Conn, frames: &mut FrameReader, hand_over: &Sender<Frame>) {
+fn read_loop(
+    shared: &Shared,
+    conn: &Conn,
+    frames: &mut FrameReader,
+    hand_over: &Sender<Asked>,
+    guard: &Mutex<ReplayGuard>,
+    tell: &Sender<ConnectionEnd>,
+) {
     while !shared.stop.load(Ordering::SeqCst) {
         let frame = match frames.next_frame() {
             Ok(Some(f)) => f,
@@ -756,7 +792,21 @@ fn read_loop(shared: &Shared, conn: &Conn, frames: &mut FrameReader, hand_over: 
             // Hearing it was all it is for, and a busy handler would let them pile up.
             _ if beat => {}
             asked => {
-                if hand_over.send(asked).is_err() {
+                // In the order they came: a hand-over goes past what waits for the handler.
+                let fresh = match &asked {
+                    Frame::Request { params, .. } | Frame::Notification { params, .. } => {
+                        guarded(shared, guard, params)
+                    }
+                    Frame::Response { .. } => Ok(()),
+                };
+                if matches!(&asked, Frame::Notification { method, .. } if method == method::HANDED_OVER)
+                {
+                    if fresh.is_ok() {
+                        let _ = tell.send(ConnectionEnd::HandedOver);
+                    }
+                    continue;
+                }
+                if hand_over.send((asked, fresh)).is_err() {
                     return;
                 }
             }
@@ -769,8 +819,7 @@ fn read_loop(shared: &Shared, conn: &Conn, frames: &mut FrameReader, hand_over: 
 fn handle_loop(
     shared: &Arc<Shared>,
     conn: &Arc<Conn>,
-    to_handle: &Receiver<Frame>,
-    guard: &Mutex<ReplayGuard>,
+    to_handle: &Receiver<Asked>,
     tell_pause: Option<bool>,
 ) {
     /// Closes the connection when handling stops, even by a panic, so the host never keeps
@@ -786,14 +835,13 @@ fn handle_loop(
         shared.handler.pause(paused);
     }
     let gate = Mutex::new(ActionGate::default());
-    for frame in to_handle {
+    for (frame, fresh) in to_handle {
         if shared.stop.load(Ordering::SeqCst) {
             return;
         }
         match frame {
             Frame::Response { .. } => {}
             Frame::Request { id, method, params } => {
-                let fresh = guarded(shared, guard, &params);
                 let has_files = || {
                     params["attachments"]
                         .as_array()
@@ -814,7 +862,10 @@ fn handle_loop(
                     });
                     continue;
                 }
-                let outcome = fresh.and_then(|()| handle_request(shared, &method, &params));
+                let outcome = fresh.and_then(|()| {
+                    let _line = lock(&shared.asked);
+                    handle_request(shared, &method, &params)
+                });
                 let reply = match outcome {
                     Ok(v) => Frame::Response { id, outcome: Ok(v) },
                     Err(e) => Frame::err(id, e),
@@ -824,9 +875,10 @@ fn handle_loop(
                 }
             }
             Frame::Notification { method, params } => {
-                if guarded(shared, guard, &params).is_err() {
+                if fresh.is_err() {
                     continue;
                 }
+                let _line = lock(&shared.asked);
                 handle_notification(shared, conn, &gate, &method, &params);
             }
         }

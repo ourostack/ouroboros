@@ -26,6 +26,9 @@ pub mod method {
     pub const MEDIA_UPLOAD: &str = "sense.media.upload";
     pub const MEDIA_DOWNLOAD: &str = "sense.media.download";
     pub const PAUSE: &str = "sense.pause";
+    /// Another daemon takes new messages now. The plugin connects to it, and keeps this
+    /// connection for what this daemon still sends. An older plugin ignores it.
+    pub const HANDED_OVER: &str = "sense.handed_over";
     pub const ACTION_REQUEST: &str = "sense.action.request";
     pub const ACTION_RESULT: &str = "sense.action.result";
     pub const ACTION_CANCEL: &str = "sense.action.cancel";
