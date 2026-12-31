@@ -10,6 +10,13 @@ const agentName = "synthetic-3795-engine"
 const root = path.join(os.homedir(), "AgentBundles", `${agentName}.ouro`)
 setAgentName(agentName)
 
+function syntheticIdentity(sodium, byte) {
+  const seed = new Uint8Array(32).fill(byte)
+  const keys = sodium.crypto_sign_seed_keypair(seed)
+  const { didKeyIdentityFromEd25519 } = require("@ouro.bot/friends/a2a-client")
+  return { ...didKeyIdentityFromEd25519({ sodium, ed25519Pub: keys.publicKey, ed25519Priv: keys.privateKey }), seed: Buffer.from(seed).toString("base64url") }
+}
+
 async function child() {
   const { createProviderCredentialRecord, cacheProviderCredentialRecords } = require("../../dist/heart/provider-credentials")
   cacheProviderCredentialRecords(agentName, [createProviderCredentialRecord({
@@ -17,8 +24,10 @@ async function child() {
     config: { endpoint: process.argv[3], deployment: "stand-in", apiVersion: "2025-04-01-preview" },
     provenance: { source: "manual" },
   })])
+  const { ready } = require("@ouro.bot/friends/a2a-client")
+  const sodium = await ready()
   const { startA2AServer } = require("../../dist/a2a/server")
-  const server = await startA2AServer({ agentName, agentRoot: root, port: 0 })
+  const server = await startA2AServer({ agentName, agentRoot: root, port: 0, identity: syntheticIdentity(sodium, 2) })
   await server.replayed
   process.send({ endpoint: server.endpointUrl })
   process.once("message", async () => { await server.close(); process.disconnect() })
@@ -37,6 +46,17 @@ async function parent() {
     agentFacing: { provider: "azure", model: "stand-in" },
     vault: { email: "synthetic@example.invalid", serverUrl: "http://127.0.0.1:1" },
   }))
+  const { ready } = require("@ouro.bot/friends/a2a-client")
+  const sodium = await ready()
+  const sender = syntheticIdentity(sodium, 1)
+  const peer = syntheticIdentity(sodium, 2)
+  const { FileFriendStore, upsertAgentPeer } = require("@ouro.bot/friends")
+  const friends = new FileFriendStore(path.join(root, "friends"))
+  await upsertAgentPeer(friends, { name: "Synthetic sender", agentId: sender.did, trustLevel: "family",
+    a2a: { did: sender.did, agentId: sender.did, endpointUrl: "http://127.0.0.1:1" } })
+  const friend = await friends.findByExternalId("a2a-agent", sender.did)
+  assert(friend)
+  await friends.put(friend.id, { ...friend, admissionState: "active" })
   let calls = 0
   const model = http.createServer((req, res) => {
     let body = ""
@@ -90,13 +110,19 @@ async function parent() {
   }
   try {
     const url = await start()
+    const { sealChatMessage, openChatMessage } = require("../../dist/a2a/sealed-chat")
+    const message = sealChatMessage({ sodium, from: sender, recipientDid: peer.did, recipientEd25519Pub: peer.ed25519Pub,
+      text: "This is a made-up request. Answer it with one short sentence.", conversationId: "engine-finished" })
     const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: "engine", method: "SendMessage",
         params: { message: { role: "ROLE_USER", messageId: "engine-answer", contextId: "engine-finished",
-          parts: [{ text: "This is a made-up request. Answer it with one short sentence." }] } } }) })
+          parts: message.parts } } }) })
     const result = await response.json()
     fs.writeFileSync(path.join(out, "engine-reply.json"), JSON.stringify(result, null, 2))
     assert.equal(result.result.status.state, "TASK_STATE_COMPLETED")
+    const opened = await openChatMessage({ sodium, self: sender, message: result.result.status.message, senderDid: peer.did, senderEd25519Pub: peer.ed25519Pub })
+    assert(opened.ok)
+    assert.equal(opened.text, "The synthetic request is answered.")
     assert(calls > 0, "the production engine must call the stand-in provider")
     await stop()
     const { sessionToolDefinitions } = require("../../dist/repertoire/tools-session")
