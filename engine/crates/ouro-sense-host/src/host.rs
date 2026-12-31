@@ -5632,7 +5632,7 @@ impl Host {
     }
 
     /// The payload a one-row lookup in the journals finds.
-    fn recall_payload(&self, sql: &str, bind: &[&str]) -> Option<Value> {
+    pub(crate) fn recall_payload(&self, sql: &str, bind: &[&str]) -> Option<Value> {
         (self.inner.store.find_payload(sql, bind)).unwrap_or_else(|e| {
             self.emit(
                 "reply_context_unavailable",
