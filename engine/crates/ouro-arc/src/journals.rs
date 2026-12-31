@@ -1274,6 +1274,9 @@ impl ArcStore {
     /// Settles a turn: `running` once its attempt is done, or `pending` when recovery finds
     /// the turn already answered and it must not run again. Terminal turns stay as they are.
     /// Failed messages it read are settled in the same transaction, unless retried meanwhile.
+    ///
+    /// One that was shown only the start of its own message ([`Self::note_cut`]) is recorded as
+    /// failed: starting it again cleared why it had, and its answer would pass for one to all of it.
     pub fn complete_turn(&self, inbound_key: &str) -> Result<()> {
         self.transaction(|tx| {
             let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
@@ -1289,13 +1292,15 @@ impl ArcStore {
                     ),
                 });
             }
+            let cut = turn.last_error.is_none()
+                && flag_in(tx, &crate::owed::unshown_flag(inbound_key, inbound_key))?;
             set_turn(
                 tx,
                 inbound_key,
                 TurnStatus::Completed,
                 turn.attempts,
                 None,
-                None,
+                cut.then_some("it was shown only the start of its message"),
             )?;
             let failed = tx
                 .conn()

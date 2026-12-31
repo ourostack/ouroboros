@@ -13,14 +13,17 @@
 //! at 17:00, and the owed messages answered by the new build without any new message from the group.
 
 use crate::common::*;
-use ouro_arc::{ArcStore, InboundEvent};
-use ouro_core::exec::{CancelToken, Clock, ManualClock, Trust};
+use ouro_arc::{ArcStore, InboundEvent, SideEffectAttempt};
+use ouro_core::exec::{CancelToken, Clock, ManualClock, SeqRng, ToolCall, Trust};
+use ouro_core::policy::{ApprovalCheckpoint, ApprovalStore};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{HostConfig, TransportBinding};
 use ouro_sense_host::contacts::{Card, Contacts};
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Host, HostParts, OWED_WINDOW_MS, owed_orientation};
-use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner, Wrote};
+use ouro_sense_host::runner::{
+    ApprovalDecision, ApprovalPrompt, TurnReply, TurnRequest, TurnRunner, Wrote,
+};
 use ouro_sense_sdk::*;
 use serde_json::json;
 use std::sync::{Arc, Mutex, mpsc};
@@ -491,6 +494,1122 @@ fn a_later_turn_in_the_chat_is_shown_its_owed_messages_and_answers_them() {
         "{key:?}"
     );
     assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
+fn recovery_does_not_settle_a_follow_up_whose_question_was_cut_off() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
+    let continue_rx = Arc::new(Mutex::new(continue_rx));
+    let (runner, seen) = model(move |req| {
+        if req.clean_context {
+            return TurnReply::Text("I answered the paste.".into());
+        }
+        if req.text.contains("[harness: owed]") {
+            return TurnReply::Text("Here is the answer.".into());
+        }
+        started_tx.send(()).unwrap();
+        continue_rx.lock().unwrap().recv_timeout(T).unwrap();
+        req.cancel.take_steering();
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    client
+        .send_inbound(&in_group("paste", "juno-ext", "A long paste"))
+        .unwrap();
+    started_rx.recv_timeout(T).unwrap();
+
+    let question = format!("{} What was the answer?", "paste ".repeat(500));
+    client
+        .send_inbound(&in_group("question", "juno-ext", &question))
+        .unwrap();
+    client
+        .send_inbound(&in_group("short-question", "juno-ext", "Which day works?"))
+        .unwrap();
+    continue_tx.send(()).unwrap();
+    assert!(d.rig.host.wait_idle(T));
+
+    let brief = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|request| request.clean_context)
+        .unwrap()
+        .text
+        .clone();
+    assert!(brief.contains("That turn had also read this"));
+    assert!(brief.contains("Which day works?"));
+    assert!(!brief.contains("What was the answer?"));
+    assert_eq!(
+        d.rig
+            .store
+            .owed_in_chat("chat-dm", GROUP, 0)
+            .unwrap()
+            .iter()
+            .map(|message| message.inbound_key.as_str())
+            .collect::<Vec<_>>(),
+        ["chat:chat-dm:question"],
+        "a recovery answer to the visible prefix must not settle the cut-off question"
+    );
+    assert_eq!(sent_to(&rec, GROUP), ["I answered the paste."]);
+    let joined = |id: &str| {
+        let key = format!("chat:chat-dm:{id}");
+        d.rig.store.joined_turn(&key).unwrap().is_some()
+    };
+    assert!(joined("short-question") && !joined("question"));
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    assert!(
+        owed_turns(&seen)
+            .last()
+            .unwrap()
+            .contains("What was the answer?"),
+        "the retry must see the question, not only the paste"
+    );
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
+fn a_message_read_while_the_recovery_runs_is_settled_by_its_answer() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
+    let continue_rx = Arc::new(Mutex::new(continue_rx));
+    let (runner, seen) = model(move |req| {
+        if req.clean_context {
+            started_tx.send(()).unwrap();
+            continue_rx.lock().unwrap().recv_timeout(T).unwrap();
+            assert_eq!(req.cancel.take_steering().len(), 1);
+            return TurnReply::Text("Yes to both.".into());
+        }
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    client
+        .send_inbound(&in_group("first", "juno-ext", "Is it on?"))
+        .unwrap();
+    started_rx.recv_timeout(T).unwrap();
+    client
+        .send_inbound(&in_group("during", "juno-ext", "Can I come?"))
+        .unwrap();
+    continue_tx.send(()).unwrap();
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(sent_to(&rec, GROUP), ["Yes to both."]);
+    assert!(owed(&d).is_empty());
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    assert!(owed_turns(&seen).is_empty());
+    stop(d, client);
+}
+
+#[test]
+fn a_silent_recovery_does_not_mark_a_cut_follow_up_unanswered() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
+    let continue_rx = Arc::new(Mutex::new(continue_rx));
+    let (runner, _) = model(move |req| {
+        if req.clean_context {
+            return TurnReply::Silent;
+        }
+        started_tx.send(()).unwrap();
+        continue_rx.lock().unwrap().recv_timeout(T).unwrap();
+        req.cancel.take_steering();
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    client
+        .send_inbound(&in_group("silent-paste", "juno-ext", "A paste"))
+        .unwrap();
+    started_rx.recv_timeout(T).unwrap();
+    client
+        .send_inbound(&in_group(
+            "silent-question",
+            "juno-ext",
+            &"paste ".repeat(500),
+        ))
+        .unwrap();
+    continue_tx.send(()).unwrap();
+    assert!(d.rig.host.wait_idle(T));
+    let key = "chat:chat-dm:silent-question";
+    assert!(
+        d.rig
+            .store
+            .owed_in_chat("chat-dm", GROUP, 0)
+            .unwrap()
+            .iter()
+            .any(|message| message.inbound_key == key)
+    );
+    assert!(!d.rig.store.flag(&format!("unanswered:{key}")).unwrap());
+    assert!(!d.rig.store.left_unanswered("v1", key).unwrap());
+    stop(d, client);
+}
+
+#[test]
+fn an_older_long_owed_message_waits_until_its_own_complete_retry() {
+    let (runner, seen) = model(|_| TurnReply::Text("Here are the answers.".into()));
+    let d = start(None, "v1", runner, T15);
+    for (n, text) in [
+        format!("{} Hidden question?", "paste ".repeat(500)),
+        "A short question?".into(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("chat:chat-dm:long-{n}");
+        let params = in_group(&format!("long-{n}"), "juno-ext", &text);
+        let payload = json!({"sense_id": "chat", "key": key, "params": params});
+        let event = InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        d.rig.store.record_inbound(&event, T15 + n as u64).unwrap();
+        d.rig.store.begin_turn(&key, 1, T15 + n as u64).unwrap();
+        d.rig.store.fail_turn(&key, "failed", 1).unwrap();
+    }
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    let turns = owed_turns(&seen);
+    assert_eq!(turns.len(), 1);
+    assert!(!turns[0].contains("Hidden question?"));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    let turns = owed_turns(&seen);
+    assert_eq!(turns.len(), 2);
+    assert!(turns[1].contains("Hidden question?"));
+    assert!(owed(&d).is_empty());
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(owed_turns(&seen).len(), 2);
+    stop(d, client);
+}
+
+#[test]
+fn a_long_opening_question_is_retried_whole_after_recovery() {
+    let (runner, seen) = model(|req| {
+        if req.clean_context {
+            TurnReply::Text("I saw the paste.".into())
+        } else if req.text.contains("[harness: owed]") {
+            TurnReply::Text("Here is the answer.".into())
+        } else {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    let text = format!("{} Opening question?", "paste ".repeat(500));
+    send(&d, &client, &in_group("opening", "juno-ext", &text));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    assert!(
+        owed_turns(&seen)
+            .last()
+            .unwrap()
+            .contains("Opening question?")
+    );
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// The turn had read the whole of it and said it was on it. That promise doesn't let its recovery,
+/// which is shown only the start, answer for the rest.
+#[test]
+fn a_long_question_the_turn_only_promised_to_answer_is_retried_whole() {
+    let (runner, seen) = model(|req| {
+        if req.clean_context {
+            TurnReply::Text("I saw the paste.".into())
+        } else if req.text.contains("[harness: owed]") {
+            TurnReply::Text("Here is the answer.".into())
+        } else {
+            refused_outright()
+        }
+    });
+    runner.words.lock().unwrap().text = "On it, one moment.".into();
+    runner
+        .wrote
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    let text = format!("{} Opening question?", "paste ".repeat(500));
+    send(&d, &client, &in_group("opening", "juno-ext", &text));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    over(&d, HOUR);
+    let tries = owed_turns(&seen);
+    assert_eq!(tries.len(), 1);
+    assert!(tries[0].contains("Opening question?"));
+    assert!(tries[0].contains("On it, one moment."));
+    assert_eq!(
+        sent_to(&rec, GROUP),
+        ["I saw the paste.", "Here is the answer."]
+    );
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
+fn a_quick_burst_quotes_the_question_apart_from_the_paste() {
+    let (runner, seen) = model(|req| {
+        if req.clean_context {
+            TurnReply::Text("I answered the question.".into())
+        } else if req.text.contains("[harness: owed]") {
+            TurnReply::Text("I read the paste.".into())
+        } else {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        }
+    });
+    let d = start_with(None, "v1", runner, T15, |cfg| cfg.settle_ms = 3_000);
+    let caps = Capabilities {
+        typing: true,
+        ..text_caps()
+    };
+    let (client, _) = connect(&d.rig.host, "chat", "tok-chat", caps);
+    assert!(client.wait_connected(T));
+    client
+        .send_inbound(&in_group("burst-paste", "juno-ext", &"paste ".repeat(500)))
+        .unwrap();
+    client
+        .send_inbound(&in_group("burst-question", "juno-ext", "Burst question?"))
+        .unwrap();
+    assert!(d.rig.host.wait_idle(T));
+    let recovery = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.clean_context)
+        .unwrap()
+        .text
+        .clone();
+    assert!(recovery.contains("Burst question?"));
+    assert!(!recovery.contains("while it worked"));
+    assert_eq!(
+        d.rig
+            .store
+            .owed_in_chat("chat-dm", GROUP, 0)
+            .unwrap()
+            .iter()
+            .map(|m| m.inbound_key.as_str())
+            .collect::<Vec<_>>(),
+        ["chat:chat-dm:burst-paste"]
+    );
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+fn recovery_of(seen: &Seen) -> String {
+    let seen = seen.lock().unwrap();
+    seen.iter().find(|r| r.clean_context).unwrap().text.clone()
+}
+
+/// Puts `texts` in the journal as messages that `asked`, whose turn had begun, had read before the
+/// host stopped.
+fn stopped_while_reading(d: &Daemon, texts: &[(&str, InboundParams)]) {
+    let store = &d.rig.store;
+    for (n, (id, params)) in (0..).zip(texts) {
+        let key = format!("chat:chat-dm:{id}");
+        let payload = json!({"sense_id": "chat", "key": key, "params": params});
+        let event = InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        store.record_inbound(&event, T15 + n).unwrap();
+        if *id == "asked" {
+            store.begin_turn(&key, 3, T15).unwrap();
+        } else {
+            store.join_turn("chat:chat-dm:asked", &key, T15).unwrap();
+        }
+    }
+}
+
+/// A burst tried again after a restart fails for good. Its recovery is given each message in its
+/// own words, a captioned photo's too, and only the paste, which was cut, stays owed.
+#[test]
+fn a_burst_tried_again_quotes_each_message_in_its_own_words() {
+    let (runner, seen) = model(|req| match req.clean_context {
+        true => TurnReply::Text("At six.".into()),
+        false => refused_outright(),
+    });
+    let d = start(None, "v1", runner, T15);
+    let mut menu = in_group("menu", "juno-ext", "Is this the menu?");
+    menu.transport_meta["attachment_errors"] = json!([{"name": "menu.png", "reason": "too big"}]);
+    let paste = in_group("paste", "juno-ext", &"paste ".repeat(500));
+    let mut asked = in_group("asked", "juno-ext", "When do we eat?");
+    asked.transport_meta["attachment_errors"] = json!([{"name": "door.png", "reason": "too big"}]);
+    stopped_while_reading(&d, &[("asked", asked), ("menu", menu), ("paste", paste)]);
+    let (client, rec) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    let brief = recovery_of(&seen);
+    for words in [
+        "> When do we eat?",
+        "door.png",
+        "> Is this the menu?",
+        "menu.png",
+    ] {
+        assert_eq!(brief.matches(words).count(), 1, "{words}: {brief}");
+    }
+    assert_eq!(sent_to(&rec, GROUP), ["At six."]);
+    let left = d.rig.store.owed_in_chat("chat-dm", GROUP, 0).unwrap();
+    let left: Vec<_> = left.iter().map(|m| m.inbound_key.as_str()).collect();
+    assert_eq!(left, ["chat:chat-dm:paste"]);
+    stop(d, client);
+}
+
+/// The host stops while a recovery that was shown only the start of a follow-up is still at work.
+/// A turn that starts over has both, so the follow-up gets no turn of its own. One that goes on
+/// from saved steps may have only what the recovery was shown, so there it does.
+#[test]
+fn a_restart_before_a_recovery_answered_answers_a_cut_follow_up_whole() {
+    for goes_on in [false, true] {
+        let (runner, seen) = model(|_| TurnReply::Text("Friday.".into()));
+        let saved = &runner.goes_on;
+        saved.store(goes_on, std::sync::atomic::Ordering::SeqCst);
+        let d = start(None, "v1", runner, T15);
+        let long = format!("{} Which day?", "paste ".repeat(500));
+        let asked = in_group("asked", "juno-ext", "Is it on?");
+        let long = in_group("long", "juno-ext", &long);
+        stopped_while_reading(&d, &[("asked", asked), ("long", long)]);
+        let (turn, cut) = ("chat:chat-dm:asked", ["chat:chat-dm:long".to_string()]);
+        d.rig.store.note_turn_error(turn, POISONED).unwrap();
+        d.rig.store.note_cut(turn, &cut, T15).unwrap();
+        let (client, rec) = connected(&d);
+        assert!(d.rig.host.wait_idle(T));
+        let turns = seen.lock().unwrap().clone();
+        assert_eq!(turns.len(), 1 + usize::from(goes_on), "{turns:?}");
+        assert!(turns[0].text.contains("Is it on?"));
+        assert_eq!(turns[0].text.contains("Which day?"), !goes_on);
+        assert!(turns.last().unwrap().text.contains("Which day?"));
+        assert_eq!(sent_to(&rec, GROUP).len(), turns.len());
+        assert!(owed(&d).is_empty());
+        stop(d, client);
+    }
+}
+
+/// The same, when the message cut was the one the turn answers: a turn that goes on from what the
+/// recovery saved answers only its start, so all of it is asked about again.
+#[test]
+fn a_restart_before_a_recovery_answered_leaves_its_own_cut_message_owed() {
+    let (runner, seen) = model(|_| TurnReply::Text("Friday.".into()));
+    let saved = &runner.goes_on;
+    saved.store(true, std::sync::atomic::Ordering::SeqCst);
+    let d = start(None, "v1", runner, T15);
+    let long = format!("{} Which day?", "paste ".repeat(500));
+    stopped_while_reading(&d, &[("asked", in_group("asked", "juno-ext", &long))]);
+    let turn = "chat:chat-dm:asked";
+    d.rig.store.note_turn_error(turn, POISONED).unwrap();
+    d.rig.store.note_cut(turn, &[turn.into()], T15).unwrap();
+    let (client, rec) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    let again = owed_turns(&seen);
+    assert_eq!(again.len(), 1);
+    assert!(again[0].contains("Which day?"));
+    assert_eq!(sent_to(&rec, GROUP).len(), 2);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// The same, when the host stops again once that turn's answer is out and before it is settled.
+#[test]
+fn a_restart_after_a_cut_message_was_answered_asks_about_all_of_it() {
+    let (runner, seen) = model(|_| TurnReply::Text("Friday.".into()));
+    let d = start(None, "v1", runner, T15);
+    let long = format!("{} Which day?", "paste ".repeat(500));
+    stopped_while_reading(&d, &[("asked", in_group("asked", "juno-ext", &long))]);
+    let turn = "chat:chat-dm:asked";
+    let store = &d.rig.store;
+    store.note_cut(turn, &[turn.into()], T15).unwrap();
+    let answer = "out:chat:chat-dm:asked:1";
+    let attempt = SideEffectAttempt {
+        idempotency_key: answer,
+        action: "sense.outbound",
+        digest: "d",
+        supports_idempotency: true,
+        can_reconcile: false,
+    };
+    store.begin_side_effect(&attempt, T15).unwrap();
+    store
+        .record_receipt(answer, &json!({"message_id": "m1"}), T15)
+        .unwrap();
+    let (client, rec) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    let turns = seen.lock().unwrap().clone();
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    assert!(turns[0].text.contains("Which day?"));
+    assert_eq!(sent_to(&rec, GROUP), ["Friday."]);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// The same, when the host stays up and only a later replay settles the turn.
+#[test]
+fn a_cut_message_settled_by_a_later_replay_is_asked_about_without_a_reconnect() {
+    let (runner, seen) = model(|req| match req.text.contains("[harness: owed]") {
+        true => TurnReply::Text("Friday.".into()),
+        false => TurnReply::Failed {
+            retryable: true,
+            outage: false,
+            detail: "busy".into(),
+        },
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    let long = format!("{} Which day?", "paste ".repeat(500));
+    send(&d, &client, &in_group("asked", "juno-ext", &long));
+    let turn = "chat:chat-dm:asked";
+    let store = &d.rig.store;
+    store.note_cut(turn, &[turn.into()], T15).unwrap();
+    let answer = "out:chat:chat-dm:asked:1";
+    let attempt = SideEffectAttempt {
+        idempotency_key: answer,
+        action: "sense.outbound",
+        digest: "d",
+        supports_idempotency: true,
+        can_reconcile: false,
+    };
+    store.begin_side_effect(&attempt, T15).unwrap();
+    store
+        .record_receipt(answer, &json!({"message_id": "m1"}), T15)
+        .unwrap();
+    d.clock.advance(HOUR);
+    assert_eq!(d.rig.host.poll_outage_replays(), 0, "it has its answer");
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    d.clock.advance(HOUR);
+    assert_eq!(d.rig.host.poll_outage_replays(), 1);
+    assert!(d.rig.host.wait_idle(T));
+    let again = owed_turns(&seen);
+    assert_eq!(again.len(), 1);
+    assert!(again[0].contains("Which day?"));
+    assert_eq!(sent_to(&rec, GROUP), ["Friday."]);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
+fn recovery_of_a_failed_full_retry_does_not_repeat_the_answer() {
+    let (runner, seen) = model(|req| {
+        if req.clean_context {
+            TurnReply::Text("Answer from recovery.".into())
+        } else {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let key = "chat:chat-dm:retry-long";
+    let text = format!("{} Retry question?", "paste ".repeat(500));
+    let params = in_group("retry-long", "juno-ext", &text);
+    let payload = json!({"sense_id": "chat", "key": key, "params": params});
+    let event = InboundEvent {
+        transport: "chat-dm",
+        idempotency_key: key,
+        payload: &payload,
+    };
+    d.rig.store.record_inbound(&event, T15).unwrap();
+    d.rig.store.begin_turn(key, 1, T15).unwrap();
+    d.rig.store.fail_turn(key, "failed", 1).unwrap();
+    let (client, rec) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert!(owed_turns(&seen)[0].contains("Retry question?"));
+    // It answers for the message, so it is shown the end of it too.
+    let brief = recovery_of(&seen);
+    assert!(brief.contains("Retry question?"), "{brief}");
+    assert!(brief.contains("> [the middle is left out here]"), "{brief}");
+    assert!(brief.matches("paste").count() < 400, "{brief}");
+    assert_eq!(sent_to(&rec, GROUP), ["Answer from recovery."]);
+    assert!(owed(&d).is_empty());
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(sent_to(&rec, GROUP).len(), 1);
+    stop(d, client);
+}
+
+/// The recovery writes with `send_message`, knowing only how a follow-up starts, and then fails too.
+#[test]
+fn a_recovery_that_writes_and_fails_leaves_a_cut_follow_up_owed() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
+    let continue_rx = Arc::new(Mutex::new(continue_rx));
+    let host: Arc<Mutex<Option<Host>>> = Arc::default();
+    let recovering = host.clone();
+    let wrote = Arc::new(Mutex::new(None::<Arc<FnRunner>>));
+    let writes = wrote.clone();
+    let (runner, _) = model(move |req| {
+        if req.clean_context {
+            let host = recovering.lock().unwrap().clone().unwrap();
+            host.turn_wrote(&format!("chat-dm:{GROUP}"));
+            let runner = writes.lock().unwrap().clone().unwrap();
+            runner
+                .wrote
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            started_tx.send(()).unwrap();
+            continue_rx.lock().unwrap().recv_timeout(T).unwrap();
+            req.cancel.take_steering();
+        }
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    *wrote.lock().unwrap() = Some(runner.clone());
+    let d = start(None, "v1", runner, T15);
+    *host.lock().unwrap() = Some(d.rig.host.clone());
+    let (client, _) = connected(&d);
+    client
+        .send_inbound(&in_group("short", "juno-ext", "Is it on?"))
+        .unwrap();
+    started_rx.recv_timeout(T).unwrap();
+    let text = format!("{} Which day?", "paste ".repeat(500));
+    client
+        .send_inbound(&in_group("long", "juno-ext", &text))
+        .unwrap();
+    continue_tx.send(()).unwrap();
+    assert!(d.rig.host.wait_idle(T));
+    let left = d.rig.store.owed_in_chat("chat-dm", GROUP, 0).unwrap();
+    let left: Vec<_> = left.iter().map(|m| m.inbound_key.as_str()).collect();
+    assert_eq!(left, ["chat:chat-dm:short", "chat:chat-dm:long"]);
+    // Nor does a restart take the turn's answer for one to it.
+    let joined = d.rig.store.joined_turn("chat:chat-dm:long").unwrap();
+    assert_eq!(joined, None);
+    host.lock().unwrap().take();
+    wrote.lock().unwrap().take();
+    stop(d, client);
+}
+
+/// The model refuses the recovery, which knows only how a follow-up starts.
+#[test]
+fn a_refused_recovery_leaves_a_cut_follow_up_owed() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
+    let continue_rx = Arc::new(Mutex::new(continue_rx));
+    let (runner, seen) = model(move |req| {
+        if req.clean_context {
+            return TurnReply::Refused {
+                reason: "safety".into(),
+                already_sent: false,
+            };
+        }
+        if req.text.contains("[harness: owed]") {
+            return TurnReply::Text("Friday.".into());
+        }
+        started_tx.send(()).unwrap();
+        continue_rx.lock().unwrap().recv_timeout(T).unwrap();
+        req.cancel.take_steering();
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    client
+        .send_inbound(&in_group("asked", "juno-ext", "Is it on?"))
+        .unwrap();
+    started_rx.recv_timeout(T).unwrap();
+    let long = format!("{} Which day?", "paste ".repeat(500));
+    for (id, text) in [("short", "And where?"), ("long", &long)] {
+        client
+            .send_inbound(&in_group(id, "juno-ext", text))
+            .unwrap();
+    }
+    continue_tx.send(()).unwrap();
+    assert!(d.rig.host.wait_idle(T));
+    let left = d.rig.store.owed_in_chat("chat-dm", GROUP, 0).unwrap();
+    let left: Vec<_> = left.iter().map(|m| m.inbound_key.as_str()).collect();
+    assert_eq!(left, ["chat:chat-dm:long"]);
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    assert!(owed_turns(&seen).last().unwrap().contains("Which day?"));
+    assert_eq!(sent_to(&rec, GROUP).last().unwrap(), "Friday.");
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// The refused recovery had read news too, so each message gets a turn that reads it alone and
+/// whole. That turn has the answer to a cut one, so it isn't asked about again.
+#[test]
+fn a_cut_follow_up_read_again_alone_is_answered_once() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
+    let continue_rx = Arc::new(Mutex::new(continue_rx));
+    let (runner, seen) = model(move |req| {
+        if req.clean_context {
+            return TurnReply::Refused {
+                reason: "safety".into(),
+                already_sent: false,
+            };
+        }
+        if req.text.contains("Which day?") {
+            return TurnReply::Text("Friday.".into());
+        }
+        if !req.text.contains("Is it on?") || started_tx.send(()).is_err() {
+            return TurnReply::Text("Noted.".into());
+        }
+        let Ok(()) = continue_rx.lock().unwrap().recv_timeout(T) else {
+            return TurnReply::Text("Yes.".into());
+        };
+        req.cancel.take_steering();
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    client
+        .send_inbound(&in_group("asked", "juno-ext", "Is it on?"))
+        .unwrap();
+    started_rx.recv_timeout(T).unwrap();
+    let long = format!("{} Which day?", "paste ".repeat(500));
+    client
+        .send_inbound(&in_group("long", "juno-ext", &long))
+        .unwrap();
+    let (asked, trust) = (in_group("", "juno-ext", ""), Trust::Friend);
+    (d.rig.host)
+        .put_in_chat("chat", &asked, "scheduled:job-1", trust, "job:1:1", "news")
+        .unwrap();
+    continue_tx.send(()).unwrap();
+    drop(continue_tx);
+    assert!(d.rig.host.wait_idle(T));
+    assert!(owed(&d).is_empty());
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    assert!(owed_turns(&seen).is_empty());
+    let sent = sent_to(&rec, GROUP);
+    assert_eq!(
+        sent.iter().filter(|s| *s == "Friday.").count(),
+        1,
+        "{sent:?}"
+    );
+    stop(d, client);
+}
+
+/// The host wrote down that a given-up message is to be read again alone, and stopped before it
+/// wrote down the refusal. Nothing replays the given-up one, so only the copy may be owed.
+#[test]
+fn a_message_to_be_read_again_alone_is_owed_only_there() {
+    let (runner, _) = model(|_| refused_outright());
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+    let key = "chat:chat-dm:e1";
+    let payload = d.rig.store.find_payload(sql, &[key]).unwrap().unwrap();
+    let event = InboundEvent {
+        transport: "chat-dm",
+        idempotency_key: &format!("{key}#alone"),
+        payload: &payload,
+    };
+    d.rig
+        .store
+        .record_inbound(&event, d.clock.now_ms())
+        .unwrap();
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// The recovery, which knows only how the message starts, asks for approval. While its card can
+/// still be answered, that turn may answer the message, so no try does.
+#[test]
+fn a_cut_message_waits_while_the_card_its_recovery_left_can_be_answered() {
+    let expires_at_ms = T15 + 5 * HOUR;
+    let (runner, seen) = model(move |req| {
+        if req.clean_context {
+            TurnReply::NeedsApproval(ApprovalPrompt {
+                checkpoint_id: "cp1".into(),
+                digest: "dig1".into(),
+                summary: "Run `book_room`".into(),
+                min_trust: Trust::Friend,
+                expires_at_ms,
+            })
+        } else if req.text.contains("[harness: owed]") {
+            TurnReply::Text("Friday.".into())
+        } else {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    let long = format!("{} Which day?", "paste ".repeat(500));
+    send(&d, &client, &in_group("long", "juno-ext", &long));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    over(&d, 4 * HOUR);
+    assert!(owed_turns(&seen).is_empty(), "the card is still open");
+    over(&d, 3 * HOUR);
+    assert!(owed_turns(&seen).last().unwrap().contains("Which day?"));
+    assert_eq!(sent_to(&rec, GROUP).last().unwrap(), "Friday.");
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// The chat refused part of what that card asks to run, so no yes to it counts. The next turn
+/// there is told of the message, which would otherwise wait for a card that nobody can approve.
+#[test]
+fn a_card_that_was_not_shown_whole_holds_no_message_back() {
+    let steps: String = (0..900).map(|n| format!("step{n} ")).collect();
+    let call = ToolCall {
+        id: "call-1".into(),
+        name: "book_room".into(),
+        input: json!({"steps": steps}),
+    };
+    let chat = format!("chat-dm:{GROUP}");
+    let rng = SeqRng::default();
+    let cp = ApprovalCheckpoint::new(&rng, "testagent", &chat, &call, T15, 5 * HOUR, 0, vec![]);
+    let prompt = ApprovalPrompt {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        summary: "Run `book_room`".into(),
+        min_trust: Trust::Friend,
+        expires_at_ms: cp.expires_at_ms,
+    };
+    let (runner, seen) = model(move |req| {
+        if req.clean_context {
+            TurnReply::NeedsApproval(prompt.clone())
+        } else if req.text.contains("Which hall?") {
+            TurnReply::Text("Friday, in the east hall.".into())
+        } else {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    d.rig.store.put(&cp).unwrap();
+    let (client, rec) = connected(&d);
+    let sense = Arc::downgrade(&rec);
+    *rec.during.lock().unwrap() = Some(Box::new(move || {
+        let rec = sense.upgrade().unwrap();
+        let error = RpcError::new(code::TERMINAL, "that text can't be sent here");
+        *rec.refusal.lock().unwrap() = Some(error);
+        let then = sense.clone();
+        *rec.during.lock().unwrap() = Some(Box::new(move || {
+            *then.upgrade().unwrap().refusal.lock().unwrap() = None;
+        }));
+    }));
+    let long = format!("{} Which day?", "paste ".repeat(500));
+    send(&d, &client, &in_group("long", "juno-ext", &long));
+    let card = sent_to(&rec, GROUP).pop().unwrap();
+    assert!(card.contains("Reply 1 to Approve"), "{card}");
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    send(&d, &client, &in_group("newer", "alice-ext", "Which hall?"));
+    let told = seen.lock().unwrap().last().unwrap().text.clone();
+    assert!(
+        told.contains("Which hall?") && told.contains("paste paste"),
+        "{told}"
+    );
+    stop(d, client);
+}
+
+/// A newer message fails and is tried again while that card is open. None of its turns is told of
+/// the held message, so none answers it, and it is still owed once the newer one is answered.
+#[test]
+fn a_newer_message_is_answered_without_the_one_a_card_holds() {
+    let expires_at_ms = T15 + 5 * HOUR;
+    let (runner, seen) = model(move |req| {
+        let newer = req.text.contains("Which hall?");
+        if req.clean_context && !newer {
+            TurnReply::NeedsApproval(ApprovalPrompt {
+                checkpoint_id: "cp1".into(),
+                digest: "dig1".into(),
+                summary: "Run `book_room`".into(),
+                min_trust: Trust::Friend,
+                expires_at_ms,
+            })
+        } else if !req.clean_context && req.text.contains("[harness: owed]") {
+            TurnReply::Text(if newer { "The east hall." } else { "Friday." }.into())
+        } else {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    let long = format!("{} Which day?", "paste ".repeat(500));
+    send(&d, &client, &in_group("long", "juno-ext", &long));
+    let before = seen.lock().unwrap().len();
+    send(&d, &client, &in_group("newer", "alice-ext", "Which hall?"));
+    over(&d, HOUR);
+    assert_eq!(sent_to(&rec, GROUP).last().unwrap(), "The east hall.");
+    let told = seen.lock().unwrap()[before..].to_vec();
+    assert!(told.len() >= 3, "its own turn, the recovery and a retry");
+    assert!(told.iter().all(|t| !t.text.contains("paste paste")));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    over(&d, 6 * HOUR);
+    assert_eq!(sent_to(&rec, GROUP).last().unwrap(), "Friday.");
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// The host stops once a recovery's answer has landed, before it settles what the failed turn read.
+/// That turn had saved its steps, so both messages had joined it.
+#[test]
+fn a_restart_after_a_recovery_answered_still_asks_about_a_cut_follow_up() {
+    let (runner, seen) = model(|_| TurnReply::Text("Friday.".into()));
+    let d = start(None, "v1", runner, T15);
+    let store = &d.rig.store;
+    let long = format!("{} Which day?", "paste ".repeat(500));
+    let texts = [
+        ("asked", "Is it on?"),
+        ("short", "And where?"),
+        ("long", &long),
+    ];
+    for (n, (id, text)) in (0..).zip(texts) {
+        let key = format!("chat:chat-dm:{id}");
+        let params = in_group(id, "juno-ext", text);
+        let payload = json!({"sense_id": "chat", "key": key, "params": params});
+        let event = InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        store.record_inbound(&event, T15 + n).unwrap();
+        if id == "asked" {
+            store.begin_turn(&key, 3, T15).unwrap();
+            store.note_turn_error(&key, POISONED).unwrap();
+        } else {
+            store.join_turn("chat:chat-dm:asked", &key, T15).unwrap();
+        }
+    }
+    let cut = ["chat:chat-dm:long".to_string()];
+    store.note_cut("chat:chat-dm:asked", &cut, T15).unwrap();
+    let answer = "out:chat:chat-dm:asked:1";
+    let attempt = SideEffectAttempt {
+        idempotency_key: answer,
+        action: "sense.outbound",
+        digest: "d",
+        supports_idempotency: true,
+        can_reconcile: false,
+    };
+    store.begin_side_effect(&attempt, T15).unwrap();
+    store
+        .record_receipt(answer, &json!({"message_id": "m1"}), T15)
+        .unwrap();
+
+    let (client, rec) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    let turns = seen.lock().unwrap().clone();
+    assert_eq!(turns.len(), 1, "only the cut one is asked about");
+    assert!(turns[0].text.contains("Which day?"));
+    assert_eq!(sent_to(&rec, GROUP), ["Friday."]);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// The turn read all of it and wrote before it failed. Its silent recovery saw only the start, so
+/// whether that was the answer is for a turn that sees all of it to say.
+#[test]
+fn whether_a_long_message_has_its_answer_is_judged_by_a_turn_shown_all_of_it() {
+    for retry_fails in [false, true] {
+        let (runner, seen) = model(move |req| {
+            let retries = req.text.contains("[harness: owed]") && !retry_fails;
+            match req.clean_context || retries {
+                true => TurnReply::Silent,
+                false => refused_outright(),
+            }
+        });
+        runner
+            .wrote
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let d = start(None, "v1", runner, T15);
+        let (client, _) = connected(&d);
+        let text = format!("{} Which day?", "paste ".repeat(500));
+        send(&d, &client, &in_group("answered", "juno-ext", &text));
+        assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+        over(&d, HOUR);
+        let tries = owed_turns(&seen);
+        assert!(tries[0].contains("Which day?"));
+        // A retry that fails too leaves a recovery that saw only the start.
+        assert_eq!(owed(&d).len(), usize::from(retry_fails));
+        stop(d, client);
+    }
+}
+
+/// The chat's notes come before the message in a recovery's quote, so they can make a short one's
+/// too long to show whole.
+#[test]
+fn silence_never_settles_a_question_whose_quote_the_chats_notes_made_too_long() {
+    for (note, left) in [("note ".repeat(500), 1), ("[a note]".into(), 0)] {
+        let (runner, seen) = model(|req| match req.clean_context {
+            true => TurnReply::Silent,
+            false => refused_outright(),
+        });
+        runner
+            .wrote
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let d = start(None, "v1", runner, T15);
+        let (key, store) = ("chat:chat-dm:asked", &d.rig.store);
+        let params = in_group("asked", "juno-ext", "Which day?");
+        let payload = json!({"sense_id": "chat", "key": key, "params": params});
+        let event = InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        store.record_inbound(&event, T15).unwrap();
+        store.begin_turn(key, 1, T15).unwrap();
+        store.fail_turn(key, "failed", 1).unwrap();
+        let chat = format!("chat-dm:{GROUP}");
+        store
+            .leave_chat_note(&chat, "out:earlier:1", &note)
+            .unwrap();
+        let (client, _) = connected(&d);
+        assert!(d.rig.host.wait_idle(T));
+        let turns = seen.lock().unwrap().clone();
+        let recovery = turns.iter().find(|t| t.clean_context).unwrap();
+        assert!(recovery.text.contains("Which day?"));
+        assert_eq!(recovery.text.contains("the middle is left out"), left == 1);
+        assert_eq!(owed(&d).len(), left);
+        stop(d, client);
+    }
+}
+
+#[test]
+fn a_failed_retry_its_recovery_leaves_does_not_hold_back_an_older_long_message() {
+    let (runner, seen) = model(|req| {
+        if req.clean_context {
+            TurnReply::Silent
+        } else if req.text.contains("Newer question?") {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        } else {
+            TurnReply::Text("Here is the answer.".into())
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    for (n, question) in ["Older question?", "Newer question?"].iter().enumerate() {
+        let key = format!("chat:chat-dm:held-{n}");
+        let text = format!("{} {question}", "paste ".repeat(500));
+        let params = in_group(&format!("held-{n}"), "juno-ext", &text);
+        let payload = json!({"sense_id": "chat", "key": key, "params": params});
+        let event = InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        d.rig.store.record_inbound(&event, T15 + n as u64).unwrap();
+        d.rig.store.begin_turn(&key, 1, T15 + n as u64).unwrap();
+        d.rig.store.fail_turn(&key, "failed", 1).unwrap();
+    }
+    let (client, rec) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    let turns = owed_turns(&seen);
+    let of = |question: &str| turns.iter().filter(|t| t.contains(question)).count();
+    assert_eq!((of("Newer question?"), of("Older question?")), (1, 1));
+    assert_eq!(sent_to(&rec, GROUP), ["Here is the answer."]);
+    stop(d, client);
+}
+
+#[test]
+fn answering_the_newest_ten_does_not_settle_an_older_unshown_message() {
+    let (runner, seen) = model(|_| TurnReply::Text("Here are the answers.".into()));
+    let d = start(None, "v1", runner, T15);
+    for n in 0..11 {
+        let key = format!("chat:chat-dm:omitted-{n}");
+        let params = in_group(
+            &format!("omitted-{n}"),
+            "juno-ext",
+            &format!("Question {n}?"),
+        );
+        let payload = json!({"sense_id": "chat", "key": key, "params": params});
+        let event = InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        d.rig.store.record_inbound(&event, T15 + n).unwrap();
+        d.rig.store.begin_turn(&key, 1, T15 + n).unwrap();
+        d.rig.store.fail_turn(&key, "failed", 1).unwrap();
+    }
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    let turns = owed_turns(&seen);
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0].contains("1 older ones not shown"));
+    assert!(!turns[0].contains("Question 0?"));
+    for n in 1..11 {
+        assert!(turns[0].contains(&format!("Question {n}?")));
+    }
+    let keys: Vec<_> = d
+        .rig
+        .store
+        .owed_in_chat("chat-dm", GROUP, 0)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.inbound_key)
+        .collect();
+    assert_eq!(keys, ["chat:chat-dm:omitted-0"]);
+    send(
+        &d,
+        &client,
+        &in_group("later", "juno-ext", "One more question?"),
+    );
+    assert!(owed_turns(&seen).last().unwrap().contains("Question 0?"));
+    assert!(
+        owed(&d).is_empty(),
+        "the later answer settles the shown question"
+    );
     stop(d, client);
 }
 
