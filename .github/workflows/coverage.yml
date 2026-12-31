@@ -245,7 +245,7 @@ jobs:
     # no machine. Anything else runs it, so it reports a failure.
     if: >-
       !cancelled() && github.event_name != 'schedule' &&
-      !(needs.changes.outputs.typescript == 'false' && needs.prepass.result == 'success' && needs.static-checks.result == 'success')
+      !(needs.changes.result == 'success' && needs.changes.outputs.typescript == 'false' && needs.prepass.result == 'success' && needs.static-checks.result == 'success')
     runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
@@ -375,7 +375,8 @@ jobs:
       - integration-hermetic
       - integration-eval-sandbox
     if: >-
-      !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.typescript != 'false' &&
+      !cancelled() && github.event_name != 'schedule' &&
+      !(needs.changes.result == 'success' && needs.changes.outputs.typescript == 'false') &&
       !(needs.integration-hermetic.result == 'success' && needs.integration-eval-sandbox.result == 'success')
     runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 5
@@ -424,7 +425,8 @@ jobs:
       - package-e2e-npm
       - changes
     if: >-
-      !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.typescript != 'false' &&
+      !cancelled() && github.event_name != 'schedule' &&
+      !(needs.changes.result == 'success' && needs.changes.outputs.typescript == 'false') &&
       needs.package-e2e-npm.result != 'success'
     runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 5
@@ -434,7 +436,7 @@ jobs:
           test "${{ needs.package-e2e-npm.result }}" = success
 
   # Publishes the moment a commit lands on main. It does not wait for this run's own
-  # test jobs: the pull request ran every one of them, and the run's test jobs stay as
+  # test jobs: the pull request ran every one that its change could affect, and the run's test jobs stay as
   # the tripwire for anything that slips past that.
   # Pull requests never carry the version: this job works it out from main's history
   # (scripts/release-version.cjs) and writes it, with the changelog from the change

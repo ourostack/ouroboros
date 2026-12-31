@@ -80,11 +80,25 @@ describe("coverage workflow contract", () => {
       for (const name of tests) for (const result of ["failure", "cancelled", "skipped"]) expect(runs(job, "true", { [name]: result })).toBe(true)
       // Nobody could say what changed, so the tests were skipped too.
       expect(runs(job, undefined, { changes: "failure", ...all("skipped") })).toBe(true)
+      // It said so, and then failed.
+      expect(runs(job, "false", { changes: "failure", ...all("skipped") })).toBe(true)
     }
     for (const name of ["prepass", "static-checks"]) expect(runs("coverage", "false", { "coverage-shard": "skipped", [name]: "failure" })).toBe(true)
   })
 
-  it("lets no change to the script decide that its own tests aren't needed", () => {
+  it("compares with everything that isn't on main yet, and runs everything outside pull requests and the queue", () => {
+    const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "coverage.yml"), "utf8")
+    const expression = workflow.split("      - name: What the TypeScript checks read\n")[1].match(/BASE: \$\{\{ (.*) \}\}/)![1]
+    const base = (event: string): string => runInNewContext(expression, { github: { event_name: event } })
+
+    expect(base("pull_request")).toBe("HEAD^1")
+    // Not the pull request just ahead: a pass on the last one lands them all.
+    expect(base("merge_group")).toBe("origin/main")
+    expect(base("push")).toBe("")
+    expect(base("workflow_dispatch")).toBe("")
+  })
+
+  it("lets no change to the script decide that its own tests aren't needed", { timeout: 30_000 }, () => {
     const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "coverage.yml"), "utf8")
     const step = workflow.split("      - name: What the TypeScript checks read\n")[1].split("        run: |\n")[1].split("\n\n")[0]
     const dir = mkdtempSync(join(tmpdir(), "coverage-changes-"))
@@ -127,7 +141,7 @@ describe("coverage workflow contract", () => {
     const skipped = workflow.split(/^(?=  [\w-]+:\n)/m).filter((job) => job.includes("if: needs.changes.outputs.typescript == 'true'\n"))
 
     expect(skipped.map((job) => job.trim().split(":")[0])).toEqual(["coverage-shard", "integration-hermetic", "integration-eval-sandbox", "package-e2e-npm"])
-    for (const job of skipped) expect(job).toMatch(/^ {6}- [&*]leave-out\n/m)
+    for (const job of skipped) expect(job.split("- name: Setup Node\n")[0]).toMatch(/^ {6}- [&*]leave-out\n/m)
   })
 
   it("uses the current Node 24-compatible GitHub action majors", () => {

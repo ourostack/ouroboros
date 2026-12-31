@@ -5,7 +5,8 @@
 //   leave-out                   deletes from this checkout everything `changed` calls unread
 //
 // The jobs that skip on `false` run `leave-out` first. So a test that starts to read such a file fails in its own pull request
-// instead of passing on a file that a later change may break unseen: add the file to READ below. The gates that read all of
+// instead of passing on a file that a later change may break unseen: add the file to READ below. That can't catch a test which
+// skips files it doesn't find, or asks Git for one (`git show HEAD:engine/...`): add those by hand. The gates that read all of
 // engine/ or changes/ (limits, changelog) run every time, in `static-checks`.
 const { execFileSync } = require("node:child_process")
 const { rmSync } = require("node:fs")
