@@ -556,6 +556,9 @@ pub enum ActionName {
     VoiceEndCall,
     #[serde(rename = "voice_place_call")]
     VoicePlaceCall,
+    /// Waits for news of a call the voice holds by itself: a question for the agent, or its end.
+    #[serde(rename = "voice_follow")]
+    VoiceFollow,
     #[serde(rename = "response.cancel")]
     ResponseCancel,
     #[serde(rename = "channel.react")]
@@ -583,6 +586,7 @@ impl ActionName {
             ActionName::VoiceSendDtmf => "voice_send_dtmf",
             ActionName::VoiceEndCall => "voice_end_call",
             ActionName::VoicePlaceCall => "voice_place_call",
+            ActionName::VoiceFollow => "voice_follow",
             ActionName::ResponseCancel => "response.cancel",
             ActionName::ChannelReact => "channel.react",
             ActionName::ChannelEdit => "channel.edit",

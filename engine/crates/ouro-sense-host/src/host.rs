@@ -58,7 +58,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 // The host's own store of approvals and the decisions turns made on them.
@@ -938,6 +938,8 @@ struct PendingApproval {
 
 struct ActionEntry {
     sense_id: String,
+    /// The connection it went out on.
+    link: Weak<SenseLink>,
     request: ActionRequest,
     result: Option<ActionResult>,
 }
@@ -8481,6 +8483,7 @@ impl Host {
             request_id.clone(),
             ActionEntry {
                 sense_id: sense_id.into(),
+                link: Arc::downgrade(&link),
                 request: request.clone(),
                 result: None,
             },
@@ -8577,6 +8580,14 @@ impl Host {
                 },
             )
             .map_err(|e| ActionError::Send(request_id.into(), e.to_string()))
+    }
+
+    /// Whether the connection `request_id` went out on is still there. Once it is gone the sense
+    /// may have had it and even done it, but its result is lost, although the sense may be back.
+    pub fn may_answer(&self, request_id: &str) -> bool {
+        let actions = lock(&self.inner.actions);
+        let link = actions.get(request_id).and_then(|e| e.link.upgrade());
+        link.is_some_and(|link| link.is_open())
     }
 
     pub fn wait_action_result(&self, request_id: &str, timeout: Duration) -> Option<ActionResult> {

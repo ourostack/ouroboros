@@ -6592,6 +6592,10 @@ mod phone {
     }
 
     fn phone_on(w: &World, copy: &Copy) -> Phoning {
+        phone_that(w, copy, &[ActionName::VoicePlaceCall])
+    }
+
+    fn phone_that(w: &World, copy: &Copy, can: &[ActionName]) -> Phoning {
         let answered = json!({"call_id": "CA1", "to": "+15550142", "outcome": "answered"});
         let (rung, ends) = (Arc::default(), Arc::new(Mutex::new(Ok(answered))));
         let rings = Arc::new(AtomicBool::new(false));
@@ -6602,7 +6606,7 @@ mod phone {
         };
         let capabilities = Capabilities {
             voice_realtime: true,
-            actions: vec![ActionName::VoicePlaceCall.as_str().into()],
+            actions: can.iter().map(|a| a.as_str().into()).collect(),
             ..Capabilities::default()
         };
         let sense = w.connect_as("voice", copy, capabilities, Arc::new(line));
@@ -6642,6 +6646,22 @@ mod phone {
         assert_eq!(rung[0]["purpose"], "to say it's ready");
         assert_eq!(rung[0]["opening"], "Hi!");
         assert_eq!(calls_left(&w), "");
+    }
+
+    /// The turn that asked for it is on the other machine, so nobody could answer the voice there.
+    #[test]
+    fn a_phone_call_for_another_copy_is_not_the_voices_to_hold() {
+        let w = World::new();
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let can = [ActionName::VoicePlaceCall, ActionName::VoiceFollow];
+        let phone = phone_that(&w, &first, &can);
+        let up = [&first, &second];
+        w.pass(MINUTE, &up);
+        let receipt = until_sent(&w, &up, phoning(&second)).unwrap();
+        assert_eq!(receipt["outcome"], "answered");
+        let rung = phone.rung.lock().unwrap().clone();
+        assert_eq!(rung.len(), 1, "{rung:?}");
+        assert_eq!(rung[0].get("follow"), None);
     }
 
     #[test]

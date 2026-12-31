@@ -8,9 +8,7 @@ use ouro_voice_sense::media::{AudioArtifactClaims, mint_audio_token};
 use ouro_voice_sense::reconnect::LinkState;
 use sense_voice::realtime::{RealtimeEventOutcome, handle_realtime_event};
 use sense_voice::twilio::{MediaFrameOutcome, compute_twilio_signature, handle_media_stream_frame};
-use sense_voice::{
-    CallControlSink, PromptDelivery, TranscriptionRecovery, VoiceConfig, VoiceSense,
-};
+use sense_voice::{CallControlSink, VoiceConfig, VoiceSense};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -292,23 +290,22 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
     ));
     let _ = sense.handler().on_realtime_reconnected("CA777");
 
-    // Transcription failure recovers cleanly: the floor is free, so the prompt is spoken.
+    // The agent hears why there are no words. Nothing promises a transfer or speaks for it.
     let tx_fail = json!({"type": "conversation.item.input_audio_transcription.failed"});
-    let RealtimeEventOutcome::TranscriptionRecovery(TranscriptionRecovery {
-        delivery: PromptDelivery::Spoken { response_id },
-        ..
-    }) = handle_realtime_event(
+    let outcome = handle_realtime_event(
         "CA777",
         &tx_fail,
         sense.handler(),
         Some(sense.client()),
         now_ms(),
-    )
-    else {
-        panic!("the prompt must be spoken");
+    );
+    let RealtimeEventOutcome::TranscriptForwarded(text) = outcome else {
+        panic!("the agent should hear that it failed");
     };
+    assert!(text.contains("couldn't be written down"));
+    assert!(!text.contains("transfer") && !text.contains("repeat"));
 
-    // Authorized voice_end_call hangs up once the caller has heard the prompt that is playing.
+    // Authorized voice_end_call hangs up.
     let end_req = ActionRequest {
         meta: host.meta(),
         request_id: "act-end".into(),
@@ -329,9 +326,7 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
         },
         None,
     ));
-    sense
-        .handler()
-        .on_assistant_speech_done("CA777", &response_id);
+    sense.handler().on_assistant_speech_done("CA777", "nothing");
     let end_res = host
         .recv_method(method::ACTION_RESULT, Duration::from_secs(2))
         .unwrap();

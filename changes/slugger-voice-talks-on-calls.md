@@ -1,0 +1,4 @@
+- On a phone call the agent makes, the voice can now hold the conversation by itself. It answers in a second or two from what the agent told it in `purpose`, asks the agent only for what it lacks, and hangs up after the goodbyes. `voice_call` comes back with its question, or with everything both sides said. To turn it on, start `sense-voice` with `--talks` and a model that can hold a conversation, such as `gpt-realtime-2.1`. Without it, calls work as before.
+- `sense-voice` can use Azure's Voice Live: give `--azure-endpoint` an address that ends in `.services.ai.azure.com`.
+- When what somebody says on a call can't be written down, the agent is told so and decides what to say. The voice no longer asks them to repeat it, or offers a transfer nobody arranged, in words of its own.
+- A phone call whose network goes away without closing the connection now ends after about a minute. It used to stay on until the voice sense restarted.
