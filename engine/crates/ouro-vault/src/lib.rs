@@ -1,7 +1,7 @@
 //! An agent's vault as v2 uses it. The daemon, the senses and the CLI open it here with the unlock
 //! a person saved on this machine; `ouro` reads and writes the same items.
 //!
-//! What v2 keeps there: the Copilot credential, the key the agent's copies encrypt their notes
+//! What v2 keeps there: provider credentials, the key the agent's copies encrypt their notes
 //! with, the agent's A2A key, copies of its tools' sign-ins, and the account its people share logins
 //! with.
 
@@ -17,7 +17,7 @@ pub mod stand_in;
 mod unlock;
 
 pub use error::{VaultError, VaultErrorKind};
-pub use items::{ItemText, copies_key_is_valid};
+pub use items::{ItemText, copies_key_is_valid, takes_api_key};
 pub use local::{StoreKind, WindowsCredentials};
 pub use sign_ins::{KeptSignIns, Looked, SignIn, Standing};
 pub use unlock::{Address, Unlocks};
@@ -146,10 +146,22 @@ impl AgentVault {
         notes: &str,
         replaces: &dyn Fn(&str) -> bool,
     ) -> Result<(), VaultError> {
+        let text = |_: &Items| Ok(text.to_owned().into());
+        self.write_with(name, username, text, notes, replaces)
+    }
+
+    fn write_with(
+        &self,
+        name: &str,
+        username: &str,
+        password: impl FnOnce(&Items) -> Result<local::Secret, VaultError>,
+        notes: &str,
+        replaces: &dyn Fn(&str) -> bool,
+    ) -> Result<(), VaultError> {
         let opened = unlock::open(&self.unlocks, &self.at)?;
         let wanted = || self.wanted();
         let mut client = client::lock(&opened.client);
-        opened.settle(client.save(name, username, text, notes, replaces, &wanted))
+        opened.settle(client.save(name, username, password, notes, replaces, &wanted))
     }
 
     /// An error once nobody waits for this job any more.

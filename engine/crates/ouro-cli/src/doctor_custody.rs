@@ -212,7 +212,8 @@ fn check_with_readable(
                         ABSENT,
                         format!("the `{p}` credential has no copy in the vault v2 reads"),
                         RepairActor::HumanRequired,
-                        if p == SECOND_COPILOT {
+                        if !ouro_daemon::providers::OURO_PROVIDERS.contains(&p.as_str())
+                            && ouro_daemon::credentials::vault_provider(&p).is_some() {
                             let agent = known.as_deref().unwrap_or(&agent.name);
                             let agent = ouro_core::ouro_cli::shell_word(agent);
                             format!(
