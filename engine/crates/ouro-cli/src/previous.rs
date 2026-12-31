@@ -7,6 +7,7 @@
 //! install starts the folder afresh.
 
 use crate::ax::{AxRef, OutcomeBuilder, Postcondition};
+use crate::bad_release::{self, BadRelease};
 use crate::{ExecResult, TOOL_NAME, failure, updater};
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::installation::Record;
@@ -28,6 +29,9 @@ pub(crate) struct Hold {
     /// The build that was replaced.
     pub from: String,
     pub until_ms: u64,
+    /// The release marked bad that someone installed by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named: Option<String>,
 }
 
 impl Hold {
@@ -41,6 +45,12 @@ impl Hold {
 
     /// The same, with the reason first.
     pub fn why(&self) -> String {
+        if let Some(tag) = &self.named {
+            return format!(
+                "{tag} is marked bad and was installed by name, so {}",
+                self.says()
+            );
+        }
         format!(
             "{} was replaced by an earlier build by hand, so {}",
             self.from,
@@ -82,7 +92,10 @@ pub(crate) fn hold(install_dir: &Path, now_ms: u64) -> Option<Hold> {
 
 fn waits_for_a_hold(install_dir: &Path) -> bool {
     // Without the black box the compiler may leave the marker out of the binary.
-    let marker = std::hint::black_box(WAITS);
+    installed_has(install_dir, std::hint::black_box(WAITS))
+}
+
+fn installed_has(install_dir: &Path, marker: &[u8]) -> bool {
     std::fs::read(install_dir.join(main_binary()))
         .is_ok_and(|bytes| bytes.windows(marker.len()).any(|at| at == marker))
 }
@@ -105,6 +118,33 @@ pub(crate) fn hold_if_older(
     write_hold(install_dir, from, to, now_ms).map(Some)
 }
 
+/// The same after an update to release `to`, which someone `named` or which is the newest good one.
+/// The hourly job would replace a release in `marked`, so one installed by name holds too. Going
+/// back from a marked one holds only where the older build can't read marks: it would install the
+/// marked one again.
+pub(crate) fn hold_after(
+    install_dir: &Path,
+    from: Option<&str>,
+    to: &str,
+    named: bool,
+    marked: &[BadRelease],
+    now_ms: u64,
+) -> Result<Option<Hold>, String> {
+    if !named && installed_has(install_dir, bad_release::marker()) {
+        return Ok(None);
+    }
+    if !named || marked.is_empty() {
+        return hold_if_older(install_dir, from, Some(to), now_ms);
+    }
+    // A first install has replaced nothing, so there is no folder yet.
+    let kept = folder(install_dir);
+    std::fs::create_dir_all(&kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+    let mut hold = write_hold(install_dir, from.unwrap_or("nothing"), to, now_ms)?;
+    hold.named = Some(to.to_owned());
+    save(install_dir, &hold)?;
+    Ok(Some(hold))
+}
+
 fn write_hold(install_dir: &Path, from: &str, to: &str, now_ms: u64) -> Result<Hold, String> {
     if !waits_for_a_hold(install_dir) {
         return Err(format!("{to} is from before updates could wait"));
@@ -112,11 +152,16 @@ fn write_hold(install_dir: &Path, from: &str, to: &str, now_ms: u64) -> Result<H
     let hold = Hold {
         from: from.to_owned(),
         until_ms: now_ms + HOLD_MS,
+        named: None,
     };
-    let path = folder(install_dir).join(HOLD_FILE);
-    let text = serde_json::to_vec_pretty(&hold).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    save(install_dir, &hold)?;
     Ok(hold)
+}
+
+pub(crate) fn save(install_dir: &Path, hold: &Hold) -> Result<(), String> {
+    let path = folder(install_dir).join(HOLD_FILE);
+    let text = serde_json::to_vec_pretty(hold).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Puts the kept build back. The build it replaces is kept in its place when `swap`, so the same
@@ -302,7 +347,7 @@ pub(crate) mod fixture {
     pub(crate) fn build(tag: &str) -> Vec<u8> {
         let sha = commit(tag);
         let record = format!("\x1eouro-v2-build:{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e");
-        [record.as_bytes(), WAITS].concat()
+        [record.as_bytes(), WAITS, bad_release::marker()].concat()
     }
 
     /// Installs a build as an update does: the engine and one sense.
@@ -415,7 +460,11 @@ mod tests {
         let dir = dir.path();
         install(dir, "v2-alpha.47");
         let old = build("v2-alpha.47");
-        std::fs::write(dir.join(main_binary()), &old[..old.len() - WAITS.len()]).unwrap();
+        std::fs::write(
+            dir.join(main_binary()),
+            &old[..old.len() - WAITS.len() - bad_release::marker().len()],
+        )
+        .unwrap();
         install(dir, "v2-alpha.48");
         let (out, text) = go_back(dir, NOW, None);
         assert!(out.error.is_none(), "{text}");

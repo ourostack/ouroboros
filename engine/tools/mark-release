@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Marks an ouro-v2 release bad, so no machine installs it and those already on it go back.
+
+  engine/tools/mark-release v2-2.0.7 --works-on v2-2.0.6 --case "a message sent during a restart is lost"
+  engine/tools/mark-release v2-2.0.7 v2-2.0.8 --works-on v2-2.0.6 --case "..."
+  engine/tools/mark-release v2-2.0.7 --clear
+
+First try the same case on the release before. Going back only helps if it works there; if it
+fails there too, ship a fix instead. When a newer release is out, machines go to the newest one, so
+try the case there too: if it works, add --fixed-in with its tag; if it fails, mark both in one
+command, as above. The mark is the first line of the release's notes on GitHub, and
+engine/crates/ouro-cli/src/bad_release.rs reads it.
+"""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+STARTS = "> **Bad release.**"
+
+
+def version(tag):
+    found = re.fullmatch(r"v2-(\d+)\.(\d+)\.(\d+)", tag)
+    if not found:
+        raise argparse.ArgumentTypeError(f"{tag} isn't a release tag such as v2-2.0.6")
+    return tag
+
+
+def order(tag):
+    return [int(part) for part in tag.removeprefix("v2-").split(".")]
+
+
+def gh(*args):
+    done = subprocess.run(["gh", "release", *args], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"nothing was changed: `gh release {args[0]} {args[1]}` failed: {done.stderr.strip()}")
+    return done.stdout
+
+
+def unmarked(repo):
+    """The published releases without a mark, oldest first: those machines may install."""
+    done = subprocess.run(
+        ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"],
+        capture_output=True,
+        text=True,
+    )
+    if done.returncode:
+        sys.exit(f"nothing was changed: `gh api` could not list the releases: {done.stderr.strip()}")
+    found = [
+        one["tag_name"]
+        for page in json.loads(done.stdout)
+        for one in page
+        if not one["draft"]
+        and re.fullmatch(r"v2-\d+\.\d+\.\d+", one["tag_name"])
+        and not (one["body"] or "").lstrip().startswith(STARTS)
+    ]
+    return sorted(found, key=order)
+
+
+def notes(tag, repo):
+    return gh("view", tag, "--repo", repo, "--json", "body", "--jq", ".body").strip()
+
+
+def write(tag, after, repo):
+    with tempfile.TemporaryDirectory() as directory:
+        file = Path(directory) / "notes.md"
+        file.write_text(after + "\n", encoding="utf-8")
+        gh("edit", tag, "--repo", repo, "--notes-file", str(file))
+    try:
+        verified = notes(tag, repo)
+    except SystemExit as why:
+        sys.exit(f"GitHub accepted the edit to {tag}, but its notes could not be read back; check them before retrying: {why}".replace("nothing was changed: ", ""))
+    if verified.splitlines() != after.strip().splitlines():
+        sys.exit(f"GitHub took the edit, but {tag}'s notes don't read back the same; look at them")
+
+
+def check(parser, args, tags):
+    """Leaves unless machines on `tags` would go to a release where the case works."""
+    first, last = tags[0], tags[-1]
+    if order(args.works_on) >= order(first):
+        parser.error(f"--works-on must be earlier than {first}, not {args.works_on}")
+    gh("view", args.works_on, "--repo", args.repo, "--json", "tagName")
+    good = [tag for tag in unmarked(args.repo) if tag not in tags]
+    if args.works_on not in good:
+        sys.exit(f"nothing was changed: {args.works_on} is marked bad or isn't published, so no machine would go back to it")
+    newer = [tag for tag in good if order(tag) > order(last)]
+    if args.fixed_in != (newer[-1] if newer else None):
+        sys.exit(
+            f"nothing was changed: machines on {last} would go to the newest release without a mark, {newer[-1]}. "
+            f"Try the case there: if it works, add --fixed-in {newer[-1]}; if it fails, mark it in this command too: "
+            f"`mark-release {' '.join([*tags, newer[-1]])} ...`"
+            if newer
+            else f"nothing was changed: no release after {last} is without a mark, so leave out --fixed-in"
+        )
+    between = [tag for tag in good if order(args.works_on) < order(tag) < order(last)]
+    if between:
+        sys.exit(
+            f"nothing was changed: {', '.join(between)} would have no mark, and machines go to the newest release "
+            f"without one. If the case works on {between[-1]}, give that as --works-on, for the releases after it; if "
+            f"it fails there, mark it in this command too"
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("tags", type=version, nargs="+", metavar="tag", help="the bad release, or several with the same fault")
+    parser.add_argument("--works-on", type=version, metavar="TAG", help="the earlier release where the same case works")
+    parser.add_argument("--fixed-in", type=version, metavar="TAG", help="the newest release, when it is newer than the bad one and the case works there")
+    parser.add_argument("--case", help="what goes wrong, in one public line")
+    parser.add_argument("--clear", action="store_true", help="take the mark off")
+    parser.add_argument("--repo", default="ourostack/ouroboros")
+    args = parser.parse_args()
+    if args.clear == bool(args.works_on or args.case):
+        parser.error("give --works-on and --case to mark it, or --clear alone to take the mark off")
+
+    case = " ".join((args.case or "").split())
+    tags = sorted(set(args.tags), key=order)
+    if not args.clear:
+        if not args.works_on or not case:
+            parser.error("a mark needs both --works-on and --case")
+        check(parser, args, tags)
+
+    edits = []
+    for tag in tags:
+        before = notes(tag, args.repo)
+        first, _, rest = before.partition("\n")
+        marked = "**bad release" in first.lower()
+        kept = rest.strip() if marked else before
+        if not args.clear:
+            edits.append((tag, f"{STARTS} Works on {args.works_on}. Case: {case}\n\n{kept}"))
+        elif marked:
+            edits.append((tag, kept))
+        else:
+            print(f"{tag} has no mark; nothing was changed")
+
+    done = []
+    for tag, after in edits:
+        try:
+            write(tag, after, args.repo)
+        except SystemExit as why:
+            if done:
+                sys.exit(f"{', '.join(done)} changed; {tag} could not be verified, so check its notes before retrying: {why}".replace("nothing was changed: ", ""))
+            raise
+        done.append(tag)
+        if args.clear:
+            print(f"{tag} is no longer marked bad: machines install it again at their next check")
+        else:
+            print(f"{tag} is marked bad: Macs that update by themselves skip it, or go back from it, at their next hourly check")
+
+
+if __name__ == "__main__":
+    main()
