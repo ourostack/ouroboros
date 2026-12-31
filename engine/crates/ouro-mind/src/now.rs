@@ -189,7 +189,7 @@ impl Step {
             }
             None if self.lost => {
                 format!(
-                    "#{} {text} (can't read its card's Steps table)",
+                    "#{} {text} (can't check its card's Steps table)",
                     self.number
                 )
             }

@@ -246,6 +246,7 @@ fn a_step_whose_card_is_gone_or_unreadable_stays_in_full_though_a_task_names_it(
     let asks = [
         ("words-fine", "fine", Value::Null, false),
         ("words-torn", "torn", Value::Null, true),
+        ("words-off", "off", Value::Null, true),
         ("row-fine", "fine", json!("home/fine#tell-pat"), false),
         ("row-torn", "fine", json!("home/torn#tell-pat"), true),
         ("row-off", "fine", json!("home/off#tell-pat"), true),
@@ -265,8 +266,8 @@ fn a_step_whose_card_is_gone_or_unreadable_stays_in_full_though_a_task_names_it(
             .unwrap();
     }
     let (board, _) = turn(&d, CHAT, Trust::Family, "hi");
-    let why = "#1 tell Pat how it went (can't read its card's Steps table)";
-    assert_eq!(board.matches(why).count(), 1, "{board}");
+    let why = "#1 tell Pat how it went (can't check its card's Steps table)";
+    assert_eq!(board.matches(why).count(), 2, "{board}");
     for (id, _, _, full) in &asks {
         assert_eq!(
             board.contains(&format!("\"ask {id}\"")),
