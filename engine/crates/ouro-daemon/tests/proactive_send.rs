@@ -2543,8 +2543,12 @@ impl ModelExecutor for Booker {
         }
         if prompt.contains("[Scheduled Task: Tell them") {
             let told = json!({"sense": "imessage", "conversation_id": "ari",
-                "text": "The booking you said yes to got blocked after it ran."});
-            assert!(prompt.contains("it had run: book (finished)"), "{prompt}");
+                "text": "The booking got blocked."});
+            assert!(
+                prompt.contains("had stopped to ask for approval"),
+                "{prompt}"
+            );
+            assert!(!prompt.contains("said yes"), "nobody may have: {prompt}");
             let event = match results {
                 0 => ModelEvent::Block(Block::tool_use("tell-1", "send_message", told)),
                 _ => ModelEvent::Block(Block::text("Told them.")),
@@ -2684,15 +2688,21 @@ fn an_approved_call_runs_in_its_job_while_the_chat_answers() {
     assert!(!world.job_said("dinner").contains("denied"));
 }
 
-/// The provider blocks the job once the approved call has run: whoever said yes hears so, once.
+/// The provider blocks the job once it has its answer: whoever gave it hears so, once.
 #[test]
-fn a_job_blocked_after_a_yes_tells_the_chat_that_was_asked() {
+fn a_job_blocked_after_a_yes_or_a_no_tells_the_chat_that_was_asked() {
+    for answer in ["approve", "deny"] {
+        blocked_after(answer);
+    }
+}
+
+fn blocked_after(answer: &str) {
     let (world, _, scheduler) = waiting_jobs(&["blocked"]);
-    world.ari_says("approve");
+    world.ari_says(answer);
     for _ in 0..3 {
         scheduler.tick();
     }
-    let told = |text: &str| text == "The booking you said yes to got blocked after it ran.";
+    let told = |text: &str| text == "The booking got blocked.";
     let sent = world.outbox.sent();
     let times = sent.iter().filter(|(to, text)| to == "ari" && told(text));
     assert_eq!(times.count(), 1, "{sent:?}");

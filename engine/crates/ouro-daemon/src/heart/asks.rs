@@ -311,6 +311,7 @@ fn step(
     if tries.map_err(|e| e.to_string())? > TRIES && !pending {
         return give_up(daemon, arc, &host, &cp.id);
     }
+    let job = job_of(arc, &cp.session_id);
     let lane = scheduler_lane(daemon);
     let answer = ApprovalAnswer {
         checkpoint_id: cp.id.clone(),
@@ -326,7 +327,7 @@ fn step(
         }
         Err(e) => return Err(Again::Slower(daemon.redactor().redact(&e.to_string()))),
     };
-    blocked(daemon, arc, &cp.session_id, &report)?;
+    blocked(daemon, arc, &cp.session_id, job.as_ref(), &report)?;
     daemon.telemetry_sink().emit(
         TelemetryEvent::new(
             "scheduler",
@@ -342,11 +343,17 @@ fn step(
     settled(arc, &cp.id)
 }
 
+fn job_of(arc: &ArcStore, session: &str) -> Option<super::hand_off::HandOff> {
+    super::hand_off::of(arc, session.strip_prefix(JOB)?)
+}
+
 /// Tells whoever waits for the job in `session` when the provider blocked it as it went on.
 fn blocked(
     daemon: &Daemon,
     arc: &ArcStore,
     session: &str,
+    // As it was before the turn, so what was said to it meanwhile isn't taken for read.
+    job: Option<&super::hand_off::HandOff>,
     report: &TurnReport,
 ) -> Result<(), Again> {
     let soon = |e: ouro_arc::ArcError| Again::Soon(e.to_string());
@@ -359,7 +366,7 @@ fn blocked(
     let key = report.inbound_key.as_str();
     let category = crate::left_out::category_of(arc, key);
     let who = (category.as_str(), &report.models_tried[..]);
-    if let Some(job) = super::hand_off::of(arc, id) {
+    if let Some(job) = job {
         let went = super::hand_off::Went {
             key,
             text: None,
@@ -368,7 +375,7 @@ fn blocked(
             by: None,
             again: false,
         };
-        return super::hand_off::went(arc, id, &job, went).map_err(Again::Soon);
+        return super::hand_off::went(arc, id, job, went).map_err(Again::Soon);
     }
     let Some(mut task) = arc.get_scheduled_task(id).map_err(soon)?.map(|t| t.body) else {
         return Ok(());
@@ -400,9 +407,15 @@ fn go_on(
     if cancelled(arc, &ask.session) {
         return settled(arc, checkpoint_id);
     }
-    if let Some(key) = (daemon.load_history(&ask.session).ok()).and_then(|history| {
-        crate::resume::turn_key(history.get(crate::resume::opened(&history))?).map(str::to_string)
-    }) {
+    let job = job_of(arc, &ask.session);
+    // Only the turn that used the approval, or went on from it: with none used, another turn of the
+    // session may be the last.
+    if !never_ran(arc, checkpoint_id)?
+        && let Some(key) = (daemon.load_history(&ask.session).ok()).and_then(|history| {
+            crate::resume::turn_key(history.get(crate::resume::opened(&history))?)
+                .map(str::to_string)
+        })
+    {
         let mut old = TurnRequest::new(&ask.session, "");
         old.inbound_key = Some(key.clone());
         if let Some(report) = daemon
@@ -410,7 +423,7 @@ fn go_on(
             .map_err(|e| Again::Soon(e.to_string()))?
             .filter(|r| r.status == "refused")
         {
-            blocked(daemon, arc, &ask.session, &report)?;
+            blocked(daemon, arc, &ask.session, job.as_ref(), &report)?;
             return settled(arc, checkpoint_id);
         }
     }
@@ -451,7 +464,7 @@ fn go_on(
             .map_err(|e| Again::Slower(daemon.redactor().redact(&e.to_string())))?
             .ok_or("its session is busy")?;
         if ran.status != "abandoned" {
-            blocked(daemon, arc, &ask.session, &ran)?;
+            blocked(daemon, arc, &ask.session, job.as_ref(), &ran)?;
             return settled(arc, checkpoint_id);
         }
     }

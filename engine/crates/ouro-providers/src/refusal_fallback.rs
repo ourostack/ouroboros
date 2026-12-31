@@ -5,7 +5,8 @@
 //! <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback>. Those come first,
 //! then the strongest model of each other maker that the same sign-in offers. Each is asked once and
 //! decides for itself. The request is never reworded or cut to get past one, and a category that the
-//! docs keep back ends it, whoever gives it.
+//! docs keep back ends it, whoever gives it. What the usual model's provider said decides whether
+//! other makers are asked at all, so one of those that gives no category doesn't end it.
 
 use ouro_core::exec::{
     CancelToken, ModelError, ModelFallback, ModelRequest, ModelStream, TriedModel,
@@ -28,6 +29,11 @@ fn may_go_on(category: &str) -> bool {
         category,
         "cyber" | "bio" | "frontier_llm" | "cryptanalysis" | ModelError::NO_CATEGORY
     )
+}
+
+/// Whether `outcome` is only the code a refusal arrived with. OpenAI's have nothing else to give.
+fn names_no_category(outcome: &str) -> bool {
+    ModelError::refusal(outcome).is_some()
 }
 
 /// The maker's own models for a refusal of `model` with `category`, best first and with `-` for `.`.
@@ -106,12 +112,14 @@ pub(crate) fn naming_fallback(
         // What the usual model's provider said decides who is asked, and stands when nobody answers.
         let category = first.unwrap_or_else(|| outcome.clone());
         let asked = before.as_ref().map_or(&from, |f| &f.to).clone();
+        let others_turn =
+            before.is_some() && !permitted(&plain(&from), &category).contains(&&*plain(&asked));
         tried.push(TriedModel {
             model: asked,
             outcome: outcome.clone(),
         });
         cancel.set_models_tried(tried.clone());
-        if refused && !may_go_on(&outcome) {
+        if refused && !may_go_on(&outcome) && !(others_turn && names_no_category(&outcome)) {
             return ModelError::Refused(outcome);
         }
         let is_new = |id: &str| !tried.iter().any(|t| plain(&t.model) == plain(id));
@@ -236,6 +244,26 @@ mod tests {
         assert_eq!((order.len(), end), (5, cyber()));
     }
 
+    /// OpenAI's refusals come with no category, which says nothing about what xAI would do.
+    #[test]
+    fn another_maker_that_gives_no_category_does_not_end_it() {
+        for code in ["refusal", "content_filter", "content_policy_violation"] {
+            let none = ModelError::Refused(code.into());
+            let errors = [cyber(), cyber(), cyber(), none];
+            let (order, end) = asked("claude-opus-5.6", &errors, Some(all()));
+            assert_eq!(order[3..], ["gpt-6.3-astra", "grok-4.7"], "{code}");
+            assert_eq!(end, cyber(), "what the usual model's provider said stands");
+        }
+        for kept in ["general_harms", "reasoning_extraction", "unlisted_category"] {
+            let kept = ModelError::Refused(kept.into());
+            let errors = [cyber(), cyber(), cyber(), kept.clone()];
+            let (order, end) = asked("claude-opus-5.6", &errors, Some(all()));
+            assert_eq!((order.len(), end), (4, kept), "a kept back one still does");
+        }
+    }
+
+    /// The last two are only a code. From the usual model's own maker that may hide one of the
+    /// others.
     #[test]
     fn a_category_kept_back_ends_it_whoever_gives_it() {
         for kept in [
@@ -243,6 +271,7 @@ mod tests {
             "reasoning_extraction",
             "unlisted_category",
             "refusal",
+            "content_filter",
         ] {
             let kept = ModelError::Refused(kept.into());
             assert_eq!(
