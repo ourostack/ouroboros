@@ -630,12 +630,11 @@ fn a_repair_is_said_before_the_bundle_is_read_again() {
     write(&root.join("agent.json"), &agent.to_string());
     let args = ["--bundle", root.to_str().unwrap(), "--progress", "--fix"];
     let text = doctor(home.path(), &args).1;
-    let lines = text
+    let mut lines = text
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok());
     let last = lines
-        .filter(|v| v["checking"] == "what else it can repair")
-        .last()
+        .rfind(|v| v["checking"] == "what else it can repair")
         .unwrap();
     let said = last["repaired"].as_array().unwrap();
     let made = |r: &Value| r.as_str().unwrap().starts_with("created state/media");
