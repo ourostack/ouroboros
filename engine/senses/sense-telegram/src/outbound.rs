@@ -130,8 +130,8 @@ struct Stream {
     session: StreamSession,
     on_screen: String,
     latest: String,
-    /// The parts sent after the first.
-    extra: Vec<String>,
+    /// The parts sent after the first: each one's message and the words it shows.
+    extra: Vec<(String, String)>,
     /// Why nobody knows whether the part after those is there.
     unanswered: Option<String>,
     /// The final text landed.
@@ -375,7 +375,10 @@ impl TelegramHandler {
             .collect();
         let missing = files.iter().filter(|(_, e)| *e != FileEnd::Arrived).count();
         let (event, count) = if files.is_empty() {
-            ("text_not_delivered", parts.len() - words.arrived)
+            (
+                "text_not_delivered",
+                parts.len().saturating_sub(words.arrived),
+            )
         } else {
             ("attachments_not_delivered", missing)
         };
@@ -551,7 +554,7 @@ impl TelegramHandler {
         s.touched_ms = now;
         s.latest = p.text.clone();
         let _ = s.session.finalize(&p.text);
-        let edited = self.show_first(&mut s);
+        let edited = (self.show_first(&mut s)).and_then(|()| self.show_extra(&mut s));
         self.report_flush(&edited, now);
         // The host has it now: it retries, or sends the text whole as a new message, so no later
         // flush (at shutdown) may edit this stream to the full text as well.
@@ -562,7 +565,7 @@ impl TelegramHandler {
         let mut at = self.sent.get(&p.idempotency_key);
         if at.words.is_empty() {
             at.words.push(s.message_id.clone());
-            at.words.extend(s.extra.iter().cloned());
+            at.words.extend(s.extra.iter().map(|(id, _)| id.clone()));
             at.unanswered = s.unanswered.clone();
             self.sent.save(&p.idempotency_key, &at);
         }
@@ -574,7 +577,9 @@ impl TelegramHandler {
 
     /// One attempt to make everything a stream has so far land.
     fn flush(&self, s: &mut Stream, now: u64) {
-        let result = self.show_first(s).and_then(|()| self.post_rest(s));
+        let result = (self.show_first(s))
+            .and_then(|()| self.show_extra(s))
+            .and_then(|()| self.post_rest(s));
         s.settled = result.is_ok();
         self.report_flush(&result, now);
     }
@@ -593,15 +598,42 @@ impl TelegramHandler {
     fn show_first(&self, s: &mut Stream) -> Result<(), RpcError> {
         let first = self.render(&s.latest).swap_remove(0);
         if !first.trim().is_empty() && first != s.on_screen {
-            match (self.api).edit_message_text(&s.chat_id, &s.message_id, &first) {
-                Ok(()) => {}
-                // An earlier edit landed even though its answer was lost.
-                Err(e) if e.code == code::TERMINAL && e.message.contains(NOT_MODIFIED) => {}
-                Err(e) => return Err(e),
-            }
+            self.edit(&s.chat_id, &s.message_id, &first)?;
             s.on_screen = first;
         }
         Ok(())
+    }
+
+    /// Edits the parts posted while the text was still growing to what they say now.
+    fn show_extra(&self, s: &mut Stream) -> Result<(), RpcError> {
+        let parts = self.render(&s.latest);
+        for (i, part) in parts.into_iter().enumerate().skip(1) {
+            let Some((id, shown)) = s.extra.get_mut(i - 1) else {
+                break;
+            };
+            if part != *shown {
+                self.edit(&s.chat_id, id, &part).map_err(|mut e| {
+                    e.message = format!(
+                        "Part {} of the text shows only its first words: {}",
+                        i + 1,
+                        e.message
+                    );
+                    // The parts before it are there, so the whole text must not go out again.
+                    e.data = Some(json!({"partial": true}));
+                    e
+                })?;
+                *shown = part;
+            }
+        }
+        Ok(())
+    }
+
+    fn edit(&self, chat_id: &str, message_id: &str, text: &str) -> Result<(), RpcError> {
+        match self.api.edit_message_text(chat_id, message_id, text) {
+            // An earlier edit landed even though its answer was lost.
+            Err(e) if e.code == code::TERMINAL && e.message.contains(NOT_MODIFIED) => Ok(()),
+            done => done,
+        }
     }
 
     /// Posts the parts of a stream's text after the first, up to one nobody knows the end of.
@@ -615,7 +647,7 @@ impl TelegramHandler {
             };
             let part = &parts[s.extra.len() + 1];
             match (self.api).send_text(place, part, None, self.cfg.times.words / 2) {
-                Ok(id) => s.extra.push(id),
+                Ok(id) => s.extra.push((id, part.clone())),
                 Err(e) => {
                     if e.code == code::UNCONFIRMED {
                         s.unanswered = Some(e.message.clone());
@@ -1821,6 +1853,24 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code, code::UNCONFIRMED);
         assert_eq!(api.count("sendMessage"), 2);
+    }
+
+    #[test]
+    fn a_part_a_flush_posted_short_is_finished_by_the_final() {
+        let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+        let h = restarted(&api.url, &dir);
+        h.outbound(params(OutboundKind::StreamStart, "s-0", "s", "word"))
+            .unwrap();
+        let so_far = "word ".repeat(10);
+        h.outbound(params(OutboundKind::StreamUpdate, "s-1", "s", &so_far))
+            .unwrap();
+        h.tick(now_ms() + 60_000);
+        assert_eq!(api.count("sendMessage"), 2);
+        let before = api.count("editMessageText");
+        h.outbound(long_text(OutboundKind::StreamFinal, "s-f"))
+            .unwrap();
+        assert_eq!(api.count("sendMessage"), 2);
+        assert_eq!(api.count("editMessageText"), before + 1);
     }
 
     #[test]

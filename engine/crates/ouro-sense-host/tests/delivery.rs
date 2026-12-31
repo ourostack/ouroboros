@@ -112,7 +112,17 @@ fn connect_as(rig: &Rig, sense: &str, handler: Arc<dyn SenseHandler>) -> SenseCl
         Arc::new(ouro_core::telemetry::MemorySink::default()),
     );
     assert!(client.wait_connected(T));
+    wait_for("the host to have the sense", || {
+        rig.host.is_connected(sense)
+    });
     client
+}
+
+/// An error from a sense that says one thing more about the send.
+fn refusal(code: i64, says: &str, also: &str) -> RpcError {
+    let mut e = RpcError::new(code, says);
+    e.data = Some(serde_json::json!({also: true}));
+    e
 }
 
 fn dm(key: &str, text: &str) -> InboundParams {
@@ -257,13 +267,85 @@ fn a_streamed_answer_partly_there_is_not_sent_whole_and_the_agent_hears_how_much
     client.shutdown();
 }
 
+/// The last retry can be one that never began, which says nothing of the part that is there.
+#[test]
+fn a_streamed_answer_partly_there_is_not_sent_whole_when_a_later_try_never_began() {
+    let (rig, turns) = rig_and_turns();
+    let tries = std::sync::atomic::AtomicUsize::new(0);
+    let sense = Scripted::new(move |p, _| {
+        if p.kind != OutboundKind::StreamFinal || !p.idempotency_key.contains(":t1:") {
+            return Ok(());
+        }
+        Err(if tries.fetch_add(1, Ordering::SeqCst) == 0 {
+            let says = "Only the first 1 of 2 parts arrived.";
+            refusal(code::RETRYABLE, says, "partial")
+        } else {
+            refusal(code::RETRYABLE, "It waited too long.", "nothing_sent")
+        })
+    });
+    let client = connect_scripted(&rig, sense.clone());
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("t1", "tell me")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(sense.whole(OutboundKind::Message), 0, "{:?}", sense.kinds());
+    client.send_inbound(&dm("t2", "thanks")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let turns = turns.lock().unwrap();
+    assert!(
+        turns[1..].iter().any(|t| t.contains("Only the first 1 of")),
+        "{turns:#?}"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn the_agent_hears_that_its_words_before_a_tool_call_only_partly_arrived() {
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let kept = turns.clone();
+    let runner = FnRunner::new(move |req, on_delta| {
+        kept.lock().unwrap().push(req.text.clone());
+        on_delta("I'll check ");
+        on_delta("the calendar.");
+        on_delta(ouro_core::turn::STEP_END);
+        on_delta("You're free at noon.");
+        TurnReply::Text("You're free at noon.".into())
+    });
+    let rig = rig_with(runner, |c| c.outbound_retry_ms = vec![0]);
+    let sense = Scripted::new(|p, n| match p.kind {
+        OutboundKind::StreamFinal if n == 1 => {
+            let says = "Only the first 1 of 2 parts arrived.";
+            Err(refusal(code::TERMINAL, says, "partial"))
+        }
+        _ => Ok(()),
+    });
+    let client = connect_scripted(&rig, sense.clone());
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("t1", "am I free?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("t2", "thanks")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let turns = turns.lock().unwrap();
+    assert!(
+        turns[1..]
+            .iter()
+            .any(|t| t.contains("Only the first 1 of") && t.contains("It began: \"I'll check the")),
+        "{turns:#?}"
+    );
+    client.shutdown();
+}
+
 /// A sense that restarted while sending cannot tell whether the answer landed.
 #[test]
 fn an_answer_that_may_already_be_there_is_not_sent_again_and_the_agent_hears_so() {
     let (rig, turns) = rig_and_turns();
     let sense = Scripted::new(|p, _| match p.kind {
         OutboundKind::StreamFinal if p.idempotency_key.contains(":t1:") => {
-            Err(RpcError::new(code::UNCONFIRMED, "stopped while sending"))
+            // As Telegram says it: part or all of it may be there.
+            Err(refusal(
+                code::UNCONFIRMED,
+                "stopped while sending",
+                "partial",
+            ))
         }
         _ => Ok(()),
     });

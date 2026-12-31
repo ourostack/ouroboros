@@ -6005,6 +6005,8 @@ impl Host {
             self.inner.config.outbound_retry_ms.as_slice()
         };
         let mut waits = waits.iter();
+        // What the last try that got only part of it there said.
+        let mut stopped_partway: Option<RpcError> = None;
         loop {
             let error = match self.send_journaled(link, key, params, approval.clone(), retry) {
                 Ok(()) => return true,
@@ -6027,6 +6029,9 @@ impl Host {
             };
             let retryable =
                 refused.is_some_and(|e| matches!(e.code, code::RETRYABLE | code::BACKPRESSURE));
+            if let Some(e) = refused.filter(|_| error.partial().is_some()) {
+                stopped_partway = Some(e.clone());
+            }
             // A recovery lookup can carry a retryable transport code and still say
             // definitively that nothing went. Once its waits are spent, don't hide it as unknown.
             let recovering_message = retry.filter(|_| {
@@ -6119,6 +6124,9 @@ impl Host {
                             error.partial().is_some(),
                         );
                     }
+                    // A later try may never have begun, which says nothing of what is there.
+                    let known = stopped_partway.as_ref();
+                    let e = known.filter(|_| e.code != code::UNCONFIRMED).unwrap_or(e);
                     self.give_up(link, params, e)
                 }
                 _ => {
@@ -6317,7 +6325,9 @@ impl Host {
             return self.deliver_params(link, &whole, None, false);
         }
         if says_something {
-            self.tell_how_far(params, &refusal.message, partial);
+            // A part whose answer was lost may be there, so nothing is called missing.
+            let known = partial && refusal.code != code::UNCONFIRMED;
+            self.tell_how_far(params, &refusal.message, known);
         }
         true
     }
@@ -6325,8 +6335,9 @@ impl Host {
     /// Leaves the agent a note, read at the top of its next turn in the conversation, that an
     /// answer of its there may not have arrived. When nothing else reached that chat either, the
     /// store owes its message again (`ouro_arc::REPLY_UNCONFIRMED`), which wakes the agent and
-    /// replaces the note ([`Self::take_notes`]). Only answers: the agent already hears of a send
-    /// of its own that failed, and a notice is the host's.
+    /// replaces the note ([`Self::take_notes`]). Only what a turn wrote, its answer or its
+    /// words before a tool call: the agent already hears of a send of its own that failed, and a
+    /// notice is the host's.
     fn tell_agent(&self, params: &OutboundParams, reason: &str) {
         self.tell_how_far(params, reason, false);
     }
@@ -6336,7 +6347,11 @@ impl Host {
     fn tell_how_far(&self, params: &OutboundParams, reason: &str, partial: bool) {
         let key = params.idempotency_key.as_str();
         self.alert("outbound_failed", key, reason);
-        if !key.starts_with("out:") {
+        // The host's own streams close with no words in them.
+        let wrote = key.starts_with("out:")
+            || params.kind == OutboundKind::StreamFinal
+            || key.ends_with(":whole");
+        if !wrote {
             return;
         }
         let words = if params.text.trim().is_empty() {
