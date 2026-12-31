@@ -232,6 +232,7 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
     Some(ouro_core::waiting::Waiting {
         who: waits.then(|| who.into()),
         wait: ouro_core::waiting::Wait::since(since_ms),
+        no_word_yet: None,
         sense: to.sense.clone(),
         conversation_id: to.conversation_id.clone(),
         thread: to.in_reply_to.clone(),
@@ -6588,6 +6589,13 @@ impl Daemon {
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
         if req.reply_to.is_some() {
             cfg.waiting = waiting(req, self.asked_at(req));
+            if let (Some(waiting), Some(chat)) = (&mut cfg.waiting, rest::Chat::of(self, req)) {
+                let redactor = Arc::clone(&self.redactor);
+                waiting.no_word_yet = Some(ouro_core::waiting::NoWordYet::new(move || {
+                    let left = chat.unanswered();
+                    left.iter().map(|m| rest::named(m, &redactor)).collect()
+                }));
+            }
         }
         cfg.rest_enabled = true;
         cfg.expects_result = req.expects_result;

@@ -85,6 +85,10 @@ pub use owed::{
 mod side;
 pub use side::{BRIEF, HANDED_BACK};
 
+#[path = "unanswered.rs"]
+mod unanswered;
+pub use unanswered::Unanswered;
+
 #[path = "watch.rs"]
 mod watch;
 
@@ -523,6 +527,8 @@ struct Turn {
     mailbox: Option<Mailbox>,
     /// Its model loop has ended, so with no mailbox it isn't one that has yet to begin.
     closed: bool,
+    /// Whether a model ran for it.
+    ran: bool,
     /// Steering messages the turn took in. They settle with it: completed when it completes,
     /// otherwise left for replay like it.
     absorbed: Vec<Job>,
@@ -607,6 +613,7 @@ impl Turn {
             started_ms: now_ms,
             mailbox: None,
             closed: false,
+            ran: false,
             absorbed: Vec::new(),
             opened_with: 0,
             written_through: 0,
@@ -824,6 +831,7 @@ impl Conv {
             token.cancel();
             return 0;
         }
+        self.turn.ran = true;
         self.turn.mailbox = Some(Mailbox {
             token,
             steers: Vec::new(),
@@ -965,6 +973,10 @@ struct Inner {
     silent: Mutex<HashMap<String, Sender<()>>>,
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<Conversations>,
+    /// What people wrote that may have had no word yet, by chat. Locked after `convs`.
+    asked: Mutex<HashMap<String, Vec<unanswered::Asked>>>,
+    /// Messages a turn read and then left, as it failed, for a turn of their own.
+    left_read: Mutex<HashSet<String>>,
     active_keys: Mutex<HashSet<String>>,
     /// How many threads read the files of follow-ups, and the messages waiting for one.
     readers: Mutex<(usize, VecDeque<(String, Job)>)>,
@@ -1292,6 +1304,8 @@ impl Host {
                 silent: Mutex::new(HashMap::new()),
                 health: Mutex::new(HashMap::new()),
                 convs: Mutex::default(),
+                asked: Mutex::new(HashMap::new()),
+                left_read: Mutex::default(),
                 active_keys: Mutex::new(HashSet::new()),
                 readers: Mutex::default(),
                 queued: AtomicUsize::new(0),
@@ -3122,6 +3136,9 @@ impl Host {
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let now = self.now();
         let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
+        if self.owes_a_word(&job, &ck) {
+            self.note_asked(&ck, job.clone());
+        }
         let (start, joined, follow_up) = {
             let mut convs = lock(&self.inner.convs);
             let Conversations {
@@ -3232,6 +3249,7 @@ impl Host {
                 self.alert("turn_panic", &key, &why);
                 false
             });
+            self.carry_over(&ck, settled);
             // Settled while the chat still holds its place, so its next turn, whoever runs it,
             // sees what became of them.
             let (absorbed, unseen) = self.close_turn(&ck);
@@ -3271,6 +3289,9 @@ impl Host {
                 Err(left) => std::thread::sleep(left),
             }
         };
+        if !burst.is_empty() {
+            self.opened_with(ck, std::iter::once(&*job).chain(&burst));
+        }
         // Written in one place, they are all answered where the turn's own `reply_to` says.
         let target = reply_target(&job.params);
         let apart = burst
@@ -5849,6 +5870,7 @@ impl Host {
             // a handed message went out all the same.
             let keeps = if failed { &joined[..handed] } else { &joined };
             for key in read.iter().filter(|key| !keeps.contains(key)) {
+                lock(&self.inner.left_read).insert(key.clone());
                 let _ = self.inner.store.leave_turn(&unseen.turn_key, key);
             }
             for key in joined.into_iter().filter(|_| !failed) {
@@ -5968,6 +5990,25 @@ impl Host {
         if (bind.iter()).any(|v| v.chars().count() > MAX_QUOTED_ID_CHARS) {
             return None;
         }
+        if let Some(text) = self
+            .recall_outbound(&bind)
+            .and_then(|out| describe_sent(&out))
+        {
+            return Some(Quote {
+                author: QuoteAuthor::Agent,
+                text,
+            });
+        }
+        let inbound = self.recall_inbound(&bind)?;
+        let text = describe_heard(&inbound)?;
+        Some(Quote {
+            author: QuoteAuthor::Sender(inbound.sender_external_id),
+            text,
+        })
+    }
+
+    /// An earlier send in this transport and conversation, by any id on its receipt.
+    fn recall_outbound(&self, bind: &[&str; 3]) -> Option<OutboundParams> {
         let sent = format!(
             "SELECT p.payload FROM side_effect_journal j \
              JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
@@ -5979,29 +6020,19 @@ impl Host {
              ORDER BY j.rowid DESC LIMIT 1",
             action = sql_text(method::OUTBOUND),
         );
-        let own = self
-            .recall_payload(&sent, &bind)
-            .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok())
-            .and_then(|out| describe_sent(&out));
-        if let Some(text) = own {
-            return Some(Quote {
-                author: QuoteAuthor::Agent,
-                text,
-            });
-        }
+        serde_json::from_value(self.recall_payload(&sent, bind)?).ok()
+    }
+
+    /// An earlier message in this transport and conversation, by its platform id.
+    fn recall_inbound(&self, bind: &[&str; 3]) -> Option<InboundParams> {
         let heard = "SELECT payload FROM inbound_journal WHERE transport = ?1 \
              AND json_extract(payload, '$.params.conversation_id') = ?2 \
              AND (json_extract(payload, '$.params.transport_meta.message_guid') = ?3 \
              OR CAST(json_extract(payload, '$.params.transport_meta.message_id') AS TEXT) = ?3) \
              AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NULL \
              ORDER BY seq DESC LIMIT 1";
-        let payload = self.recall_payload(heard, &bind)?;
-        let inbound: InboundParams = serde_json::from_value(payload.get("params")?.clone()).ok()?;
-        let text = describe_heard(&inbound)?;
-        Some(Quote {
-            author: QuoteAuthor::Sender(inbound.sender_external_id),
-            text,
-        })
+        let payload = self.recall_payload(heard, bind)?;
+        serde_json::from_value(payload.get("params")?.clone()).ok()
     }
 
     /// The newest message sent before `p` in the thread `first` opened, and when. `None` when
@@ -6280,6 +6311,7 @@ impl Host {
         let digest = digest_of(&payload);
         let supports = self.idempotent(link);
         let store = &self.inner.store;
+        let seen = self.note_sending(params, None);
         // Atomically persist the write-once `side_effect_payloads` row AND begin its initial
         // `side_effect_journal` row in ONE SQLite `IMMEDIATE` transaction. Any payload
         // kind/identity conflict against a pre-existing write-once row (whether incoming is
@@ -6299,6 +6331,8 @@ impl Host {
             self.now(),
         ) {
             Ok(SideEffectWithPayloadOutcome::Started { stored, .. }) => {
+                // Again, for a message that came in since.
+                self.note_sending(params, Some(&seen));
                 let compatible = match approval.as_ref() {
                     Some(ident) => stored_payload_matches_approval(
                         &stored,
@@ -7124,9 +7158,11 @@ impl Host {
         }
         self.recheck_unprompted(&to.sense, &key)?;
         match link.request(method::REACTION, &p, SEND_TIMEOUT) {
-            Ok(receipt) => self
-                .record_returned_receipt(&key, &receipt)
-                .map_err(|e| e.to_string()),
+            Ok(receipt) => {
+                self.tapped(&p.transport, &p.conversation_id, target);
+                self.record_returned_receipt(&key, &receipt)
+                    .map_err(|e| e.to_string())
+            }
             Err(e) => {
                 let _ = store.quarantine_side_effect(&key, self.now());
                 Err(format!("delivery unconfirmed: {e}"))
@@ -7239,6 +7275,7 @@ impl Host {
         } else {
             None
         };
+        let seen = self.note_sending(params, None);
         // Two fresh call IDs can race. Keep the check and journal entry together, never
         // the wait for a receipt: the other caller must see the in-flight attempt.
         let booking = imessage.then(|| lock(&self.inner.idle.0));
@@ -7269,6 +7306,10 @@ impl Host {
             )
             .map_err(|e| format!("failed to journal outbound side effect: {e}"))?;
         drop(booking);
+        if matches!(outcome, SideEffectWithPayloadOutcome::Started { .. }) {
+            // Again, for a message that came in since.
+            self.note_sending(params, Some(&seen));
+        }
         match outcome {
             SideEffectWithPayloadOutcome::Existing { record, .. } => {
                 if let Some(receipt) = record.receipt {

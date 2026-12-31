@@ -565,7 +565,7 @@ fn a_lost_answer_wakes_the_agent_once_for_its_message_and_the_one_added_to_it() 
 }
 
 /// Journals an answer as `attempted` at `at_ms`, as a send that timed out leaves it.
-fn stuck_answer(rig: &Rig, key: &str, at_ms: u64) {
+pub fn stuck_answer(rig: &Rig, key: &str, at_ms: u64) {
     stuck_on(rig, "chat-dm", key, at_ms);
 }
 

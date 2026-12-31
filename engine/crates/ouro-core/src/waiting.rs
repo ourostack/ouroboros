@@ -15,9 +15,38 @@ use serde::{Deserialize, Serialize};
 /// `send_message`.
 pub const NOT_SENT: &str = "[Not sent: you already wrote to this chat with send_message this turn, so only send_message reaches it. If that text says anything they don't have yet, send that part, then call rest.]";
 
+/// Comes before the messages that have had no word in the thread, or main chat, they were written
+/// in.
+pub const NO_WORD_YET: &str = "No word yet where they wrote it";
+
 /// What an older version's side turn, which answered beside a chat's busy one, added to the chat's
 /// session for its own.
 pub const BESIDE: &str = "#side";
+
+/// Reads which of their messages have had no word where they wrote them, each as the line shows
+/// it. Asked again each time, since what the turn has read and sent changes as it runs.
+#[derive(Clone)]
+pub struct NoWordYet(std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>);
+
+impl NoWordYet {
+    pub fn new(read: impl Fn() -> Vec<String> + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(read))
+    }
+}
+
+impl std::fmt::Debug for NoWordYet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NoWordYet")
+    }
+}
+
+impl PartialEq for NoWordYet {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for NoWordYet {}
 
 /// The chat a turn answers, where `send_message` reaches it mid-turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +56,8 @@ pub struct Waiting {
     pub who: Option<String>,
     /// Where their wait stands as the turn starts, or goes on after a restart.
     pub wait: Wait,
+    /// Which messages the line names, where the chat's host can tell.
+    pub no_word_yet: Option<NoWordYet>,
     /// The `send_message` arguments that reach them.
     pub sense: String,
     pub conversation_id: String,
@@ -104,7 +135,8 @@ impl Waiting {
 
     /// The line the model sees, e.g. `Ari has waited 47 s for your reply; you last wrote to
     /// them 30 s ago.` Once the turn `wrote` with `send_message`, it says that is its voice. When
-    /// the one message of theirs the turn read is in a thread, it says the answer goes there.
+    /// the one message of theirs the turn read is in a thread, it says the answer goes there. Then
+    /// it names what has had no word where they wrote it.
     pub fn line(&self, now_ms: u64, wait: &Wait, wrote: bool) -> Option<String> {
         let who = self.who.as_ref()?;
         let waited = span(now_ms.saturating_sub(wait.since_ms));
@@ -128,8 +160,13 @@ impl Waiting {
                 " The message that opened this turn is in a thread, so its answer goes there: in_reply_to \"{id}\"."
             )
         });
+        let left = (self.no_word_yet.as_ref()).map_or_else(Vec::new, |read| (read.0)());
+        let left = match left.as_slice() {
+            [] => String::new(),
+            left => format!(" {NO_WORD_YET}: {}.", left.join("; ")),
+        };
         Some(format!(
-            "[{who} has waited {waited} for your reply; {last}{voice}.{thread}]"
+            "[{who} has waited {waited} for your reply; {last}{voice}.{thread}{left}]"
         ))
     }
 }
@@ -157,6 +194,7 @@ mod tests {
         Waiting {
             who: Some("Ari".into()),
             wait: Wait::since(1_000),
+            no_word_yet: None,
             sense: "teams".into(),
             conversation_id: "chat-1".into(),
             thread: None,
@@ -176,6 +214,14 @@ mod tests {
         assert_eq!(
             ari().line(400_000, &wrote, true).unwrap(),
             "[Ari has waited 6 min for your reply; you last wrote to them 3 min ago. Only send_message reaches them now, so send anything more with it, then call rest.]"
+        );
+        let left = Waiting {
+            no_word_yet: Some(NoWordYet::new(|| vec!["\"ask Theo\" (m2)".into()])),
+            ..ari()
+        };
+        assert_eq!(
+            left.line(48_000, &left.wait, false).unwrap(),
+            "[Ari has waited 47 s for your reply; you have not written to them yet this turn. No word yet where they wrote it: \"ask Theo\" (m2).]"
         );
         let group = Waiting { who: None, ..ari() };
         assert_eq!(group.line(48_000, &ari().wait, true), None);

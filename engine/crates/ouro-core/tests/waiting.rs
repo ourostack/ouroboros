@@ -64,6 +64,7 @@ fn ari(streams: bool) -> Waiting {
     Waiting {
         who: Some("Ari".into()),
         wait: Wait::since(0),
+        no_word_yet: None,
         sense: "teams".into(),
         conversation_id: "c1".into(),
         thread: None,
