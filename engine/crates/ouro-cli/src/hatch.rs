@@ -141,6 +141,7 @@ pub(crate) fn run(p: &Parsed) -> ExecResult {
                 args: BTreeMap::new(),
                 flags: BTreeMap::new(),
                 bundle: std::cell::OnceCell::new(),
+                status_daemon: std::cell::OnceCell::new(),
             };
             run_up(&up, daemon, LaneName::Outward, &mut std::io::empty())
         },
