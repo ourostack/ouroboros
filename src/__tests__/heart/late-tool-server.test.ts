@@ -198,6 +198,87 @@ describe("a turn whose tool server starts late", () => {
     expect(saved).toEqual([])
   })
 
+  /** A step that gets nowhere: a search that finds nothing earns no more steps. */
+  const lookAround = () => step(["find_tools", { query: "zzqx" }])
+
+  it.each([
+    ["the call waits for it", 0],
+    ["it came up by itself just before", 5_000],
+  ])("runs the first call to a server that comes up on the turn's last step, when %s", async (_why, passesFirst) => {
+    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    const view = await viewWithoutDesk(0)
+    for (let call = 1; call < MAX_PROVIDER_ITERATIONS; call++) mockCreate.mockImplementationOnce(lookAround)
+    mockCreate
+      .mockImplementationOnce(async () => { await vi.advanceTimersByTimeAsync(passesFirst); return step([TOOL, { title: "Milk" }]) })
+      .mockImplementationOnce(() => settle("saved it"))
+    const result = await whilePassing(run(request(), view))
+    expect(saved).toEqual(["Milk"])
+    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "saved it" } })
+    expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 1)
+  })
+
+  it("still runs that first call when it was held on the last step until the person had been spoken to", async () => {
+    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    const view = await viewWithoutDesk(0)
+    const clock = Date.now
+    const waited = vi.spyOn(Date, "now")
+    for (let call = 1; call < MAX_PROVIDER_ITERATIONS; call++) mockCreate.mockImplementationOnce(lookAround)
+    mockCreate
+      .mockImplementationOnce(() => { waited.mockImplementation(() => clock() + 60_000); return step([TOOL, { title: "Milk" }]) })
+      .mockImplementationOnce(() => step(["speak", { message: "saving your card now" }]))
+      .mockImplementationOnce(() => step([TOOL, { title: "Milk" }]))
+      .mockImplementationOnce(() => settle("saved it"))
+    const result = await whilePassing(runAgent(request(), { ...makeCallbacks(), flushNow: vi.fn() }, "telegram", undefined, { mcpManager: view, toolContext: { signin: async () => undefined, ...OWNER } })).finally(() => waited.mockRestore())
+    expect(sent(MAX_PROVIDER_ITERATIONS)).toContain("held: they've had nothing from you")
+    expect(saved).toEqual(["Milk"])
+    expect(result.outcome).toBe("settled")
+  })
+
+  it("lets messages through again after the steps such a server earned", async () => {
+    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    const view = await viewWithoutDesk(0)
+    const callbacks = { ...makeCallbacks(), flushNow: vi.fn() }
+    const speak = (message: string) => () => step(["speak", { message }])
+    for (let call = 1; call < MAX_PROVIDER_ITERATIONS; call++) mockCreate.mockImplementationOnce(lookAround)
+    for (let word = 1; word <= 4; word++) mockCreate.mockImplementationOnce(speak(`word ${word}`))
+    mockCreate.mockImplementationOnce(() => step([TOOL, {}]))
+    for (let call = 1; call < 4; call++) mockCreate.mockImplementationOnce(lookAround)
+    mockCreate.mockImplementationOnce(speak("last word")).mockImplementationOnce(() => settle("couldn't save it"))
+    const result = await whilePassing(runAgent(request(), callbacks, "cli", undefined, { mcpManager: view, toolContext: { signin: async () => undefined, ...OWNER } }))
+    expect(vi.mocked(callbacks.onTextChunk).mock.calls.flat().join(" ")).toContain("last word")
+    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "couldn't save it" } })
+  })
+
+  it("still ends in the last report when the server called on the last step never comes up", async () => {
+    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    const view = await viewWithoutDesk(TOO_LONG)
+    for (let call = 1; call < MAX_PROVIDER_ITERATIONS; call++) mockCreate.mockImplementationOnce(lookAround)
+    mockCreate.mockImplementationOnce(() => step([TOOL, { title: "Milk" }])).mockImplementationOnce(() => settle("couldn't save it"))
+    const result = await whilePassing(run(request(), view))
+    expect(saved).toEqual([])
+    expect(result.outcome).toBe("settled")
+    expect(offered(MAX_PROVIDER_ITERATIONS)).toEqual(["report_failure", "settle"])
+  })
+
+  it.each([
+    ["is still starting", TOO_LONG, 0, "isn't up, so"],
+    ["has just come up", 20_000, 25_000, "came up too late"],
+  ])("promises none of the server's tools in the last report when it %s", async (_which, laterMs, passes, told) => {
+    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    const view = await viewWithoutDesk(laterMs)
+    for (let call = 1; call < MAX_PROVIDER_ITERATIONS; call++) mockCreate.mockImplementationOnce(lookAround)
+    mockCreate
+      .mockImplementationOnce(async () => { await vi.advanceTimersByTimeAsync(passes); return lookAround() })
+      .mockImplementationOnce(() => settle("couldn't save it"))
+    const result = await whilePassing(run(request(), view))
+    expect(sent(0)).toContain("A call to one of them by name waits for that start")
+    expect(offered(MAX_PROVIDER_ITERATIONS)).toEqual(["report_failure", "settle"])
+    expect(sent(MAX_PROVIDER_ITERATIONS)).toContain(`tool server \\"desk\\" ${told}`)
+    expect(sent(MAX_PROVIDER_ITERATIONS)).toContain("never report it as done")
+    expect(sent(MAX_PROVIDER_ITERATIONS)).not.toMatch(/waits for that start|its tools are here|join this turn/)
+    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "couldn't save it" } })
+  })
+
   it("stops waiting when the turn is aborted", async () => {
     const view = await viewWithoutDesk(TOO_LONG)
     const stop = new AbortController()

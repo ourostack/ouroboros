@@ -1018,7 +1018,156 @@ describe("rest tool in runAgent", () => {
     ] as any[], callbacks, "telegram", undefined, { tools: [restartTool], execTool: vi.fn() })
 
     expect(mockCreate.mock.calls[0]?.[0]?.tools.map((tool: any) => tool.function.name)).toEqual(["house_restart"])
+    expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("Only that tool is available now")
     expect(result).toMatchObject({ outcome: "blocked", completion: { intent: "blocked" } })
+  })
+
+  it("asks for an honest report, not the closed tool, when a failed effect is still owed in the last report", async () => {
+    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    for (let step = 1; step <= MAX_PROVIDER_ITERATIONS; step += 1) {
+      mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: `again_${step}`, function: { name: "house_restart", arguments: JSON.stringify({ container: "flaresolverr" }) } }])]))
+    }
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk("it'll work later.", undefined)]))
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("I can't confirm the restart.")))
+    const result = await runAgent([...earlierFailedRestart] as any[], makeCallbacks({ settleOutputMode: "retractable_buffer" }), "telegram", undefined, {
+      tools: [restartTool], execTool: vi.fn(async () => "error: restart approval authority is invalid"),
+    })
+
+    const last = mockCreate.mock.calls.at(-1)![0]
+    expect(last.tools.map((tool: any) => tool.function.name)).not.toContain("house_restart")
+    expect(JSON.stringify(last.messages)).toContain("Say plainly that it isn't confirmed")
+    expect(JSON.stringify(last.messages)).not.toMatch(/Only that tool is available now|retry the exact failed effect/)
+    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I can't confirm the restart." } })
+  })
+
+  const named = (name: string, properties: string[]) => ({ type: "function" as const, function: { name, description: name, parameters: { type: "object", properties: Object.fromEntries(properties.map((key) => [key, { type: "string" }])) } } })
+  const messageTool = named("send_message", ["friendId", "channel", "content"])
+  const sameStep = (id: string, name: string, args: Record<string, unknown>) => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name, arguments: JSON.stringify(args) } }])])
+  /** Uses up the step budget on the restart, then answers as given. */
+  const afterFailedRestarts = async (...next: any[]) => {
+    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    for (let step = 1; step <= MAX_PROVIDER_ITERATIONS; step += 1) mockCreate.mockReturnValueOnce(sameStep(`again_${step}`, "house_restart", { container: "flaresolverr" }))
+    for (const stream of next) mockCreate.mockReturnValueOnce(stream)
+  }
+  const requestAt = (index: number): string => JSON.stringify(mockCreate.mock.calls.at(index)![0].messages)
+  const ran = (execTool: any, name: string) => execTool.mock.calls.filter(([tool]: [string]) => tool === name).length
+
+  it("in the last report, sends again a failed file that still goes through, and calls only the closed tool's change unconfirmed", async () => {
+    const file = { path: "/tmp/log.txt" }
+    await afterFailedRestarts(
+      makeStream([makeChunk("it'll work later.", undefined)]),
+      sameStep("file_again", "send_file", file),
+      makeStream([makeChunk("it'll work later.", undefined)]),
+      makeStream(settleChunks("I sent the log. I can't confirm the restart.")),
+    )
+    const execTool = vi.fn(async (name: string) => name === "send_file" ? "sent" : "error: restart approval authority is invalid")
+    const result = await runAgent([
+      ...earlierFailedRestart.slice(0, -1),
+      { role: "assistant", tool_calls: [{ id: "file_old", type: "function", function: { name: "send_file", arguments: JSON.stringify(file) } }] },
+      { role: "tool", tool_call_id: "file_old", content: "error: the upload was cut off" },
+      { role: "user", content: restartRequest },
+    ] as any[], makeCallbacks({ settleOutputMode: "retractable_buffer" }), "telegram", undefined, { tools: [restartTool, named("send_file", ["path"])], execTool })
+
+    expect(requestAt(-3)).toContain("failed before through house_restart, and that change is still unconfirmed")
+    expect(requestAt(-3)).toContain("what failed before through send_file can still be sent in this turn")
+    expect(ran(execTool, "send_file")).toBe(1)
+    expect(requestAt(-1)).toContain("failed before through house_restart, and that change is still unconfirmed")
+    expect(requestAt(-1)).not.toContain("what failed before through")
+    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I sent the log. I can't confirm the restart." } })
+  })
+
+  it("in the last report, sends the message it invited though an earlier change is still unconfirmed", async () => {
+    await afterFailedRestarts(
+      makeStream([makeChunk("it'll work later.", undefined)]),
+      sameStep("tell_sam", "send_message", { friendId: "sam", channel: "telegram", content: "the restart isn't confirmed" }),
+      makeStream(settleChunks("I told Sam I can't confirm the restart.")),
+    )
+    const execTool = vi.fn(async (name: string) => name === "send_message" ? "delivered now" : "error: restart approval authority is invalid")
+    const result = await runAgent([...earlierFailedRestart] as any[], makeCallbacks({ settleOutputMode: "retractable_buffer" }), "telegram", undefined, { tools: [restartTool, messageTool], execTool })
+
+    expect(ran(execTool, "send_message")).toBe(1)
+    expect(requestAt(-1)).not.toContain("retry the exact failed effect")
+    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I told Sam I can't confirm the restart." } })
+  })
+
+  it("holds back another change until the failed one is tried again, while steps remain", async () => {
+    const request = "Keep Books off."
+    const chore = (key: string) => ({ action: "set_desired_state", key, value: "intentionally_off", provenance: "stated", source: request })
+    mockCreate.mockReturnValueOnce(sameStep("other", "house_chore", chore("container:sonarr")))
+    mockCreate.mockReturnValueOnce(sameStep("exact", "house_chore", chore("container:calibre")))
+    mockCreate.mockReturnValueOnce(sameStep("other_again", "house_chore", chore("container:sonarr")))
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("Both are off.")))
+    const execTool = vi.fn(async () => JSON.stringify({ ok: true }))
+    const result = await runAgent([
+      { role: "user", content: request },
+      { role: "assistant", tool_calls: [{ id: "old", type: "function", function: { name: "house_chore", arguments: JSON.stringify(chore("container:calibre")) } }] },
+      { role: "tool", tool_call_id: "old", content: "error: the lane is down" },
+      { role: "user", content: request },
+    ] as any[], makeCallbacks(), "telegram", undefined, { tools: [named("house_chore", ["action", "key", "value", "provenance", "source"])], execTool })
+
+    expect(requestAt(1)).toContain("retry the exact failed effect")
+    expect(execTool.mock.calls.map((call: any[]) => call[1].key)).toEqual(["container:calibre", "container:sonarr"])
+    expect(result.outcome).toBe("settled")
+  })
+
+  /** A turn asked for private work that looks at the same thing until only its last step is left, then answers as given. */
+  const outOfSteps = async (next: any[], callbacks: Record<string, any> = {}) => {
+    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    for (let step = 1; step < MAX_PROVIDER_ITERATIONS; step += 1) mockCreate.mockReturnValueOnce(sameStep(`look_${step}`, "probe", { value: "same" }))
+    for (const stream of next) mockCreate.mockReturnValueOnce(stream)
+    // Anything past the script fails at once instead of being tried again.
+    mockCreate.mockImplementation(() => { throw Object.assign(new Error("past the script"), { status: 400 }) })
+    const execTool = vi.fn(async () => "ok")
+    const result = await runAgent([{ role: "user", content: "think about this privately and come back to me" }], makeCallbacks({ settleOutputMode: "retractable_buffer", ...callbacks }), "telegram", undefined, {
+      tools: [named("probe", ["value"]), messageTool], execTool,
+    } as any)
+    return { result, execTool }
+  }
+  const toSelf = () => sameStep("self", "send_message", { friendId: "self", channel: "inner", content: "think about it" })
+  const plain = (text: string) => makeStream([makeChunk(text, undefined)])
+
+  it.each([
+    ["settle", "I scheduled the call with Sam for Tuesday at 3."],
+    ["plain text", "I ran out of steps, and nothing was started. I restarted the server and it's running."],
+  ])("out of steps, sends at once by %s an answer that says nothing of private work: %s", async (how, answer) => {
+    const { result, execTool } = await outOfSteps([toSelf(), how === "settle" ? makeStream(settleChunks(answer)) : plain(answer)])
+
+    expect(ran(execTool, "send_message")).toBe(0)
+    expect(requestAt(-1)).toContain("ponder is closed")
+    expect(requestAt(-1)).not.toMatch(/Create a typed ponder packet|Call ponder/)
+    expect(mockCreate).toHaveBeenCalledTimes((await import("../../heart/core")).MAX_PROVIDER_ITERATIONS + 1)
+    expect(result.outcome).toBe("settled")
+  })
+
+  it.each([
+    ["settle", "The private pass isn't queued."],
+    ["settle", "The private pass from this morning is still queued."],
+    ["plain text", "I couldn't start the private pass at first, but it's on its way now."],
+    ["plain text", "The private pass from this morning is still queued."],
+  ])("out of steps, asks once about private work and then sends by %s what the agent stands by, as it wrote it: %s", async (how, answer) => {
+    const say = () => how === "settle" ? makeStream(settleChunks(answer)) : plain(answer)
+    let heard = ""
+    const { result } = await outOfSteps([toSelf(), say(), say()], { onTextChunk: (text: string) => { heard += text }, onClearText: () => { heard = "" } })
+
+    expect(requestAt(-1)).toContain("your answer wasn't sent, because it speaks of private work")
+    expect(requestAt(-1)).toContain("If private work is still queued from before, you can say so")
+    expect(requestAt(-1)).not.toMatch(/Call ponder|Emit the ponder/)
+    expect(mockCreate).toHaveBeenCalledTimes((await import("../../heart/core")).MAX_PROVIDER_ITERATIONS + 2)
+    expect(result.outcome).toBe("settled")
+    expect(heard).toBe(answer)
+  })
+
+  it("asks about private work on a last report's third try without costing the person the answer", async () => {
+    const answer = "Sam's call is booked for Tuesday at 3, and the private pass from this morning is still queued."
+    const { result } = await outOfSteps([
+      toSelf(),
+      sameStep("closed_1", "probe", { value: "same" }),
+      sameStep("closed_2", "probe", { value: "same" }),
+      makeStream(settleChunks(answer)),
+      makeStream(settleChunks(answer)),
+    ])
+
+    expect(result).toMatchObject({ outcome: "settled", completion: { answer } })
   })
 
   const lapsedApprovals = ["expired", "drifted", "abandoned_before_attempt"] as const
