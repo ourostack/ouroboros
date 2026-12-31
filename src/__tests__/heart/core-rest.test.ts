@@ -109,7 +109,8 @@ vi.mock("../../arc/obligations", () => ({
 import * as fs from "fs"
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks, RunAgentOutcome } from "../../heart/core"
-import { APPROVAL_TERMINAL_TEXT, materializeApprovalTerminal } from "../../heart/session-events"
+import { APPROVAL_TERMINAL_TEXT, materializeApprovalTerminal, STEP_LIMIT_AUTO_CONTINUE_PROMPT } from "../../heart/session-events"
+import { buildToolImagesMessage } from "../../heart/tool-images"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { houseChoreTool, loadSampleProductNow, sampleProduct } from "../test-helpers/sample-product"
 
@@ -1374,6 +1375,111 @@ describe("rest tool in runAgent", () => {
 
     expect(mockCreate).toHaveBeenCalledTimes(1)
     expect(execTool).not.toHaveBeenCalled()
+  })
+
+  describe("when a different request failed between two copies of the same message", () => {
+    const saveCard = "Please save a card on the ready board."
+    const properties = Object.fromEntries(["action", "key", "value", "provenance", "source"].map((name) => [name, { type: "string" }]))
+    const tools = ["house_chore", "trip_ensure_ledger"].map((name) => ({ type: "function", function: { name, description: name, parameters: { type: "object", properties } } })) as any
+    const card = (key: string) => JSON.stringify({ action: "set_desired_state", key, value: "ready", provenance: "stated", source: saveCard })
+    const call = (name: string, raw: string, id: string) => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name, arguments: raw } }])])
+    const offered = (index: number) => mockCreate.mock.calls[index]?.[0]?.tools.map((tool: any) => tool.function.name)
+    const failed = (name: string, raw: string, id: string) => [
+      { role: "assistant", tool_calls: [{ id, type: "function", function: { name, arguments: raw } }] },
+      { role: "tool", tool_call_id: id, content: "error: it is broken" },
+    ]
+
+    it("does what was asked and answers, with every tool on offer and the broken one left alone", async () => {
+      const ran: string[] = []
+      const execTool = vi.fn(async (name: string) => {
+        ran.push(name)
+        return name === "trip_ensure_ledger" ? "error: the bell rope is broken" : JSON.stringify({ version: ran.length })
+      })
+      const messages: any[] = []
+      const say = async (text: string, tool: string, raw: string) => {
+        mockCreate.mockReset()
+        ran.length = 0
+        // The stand-in keeps asking for its tool until it runs, then answers. Twelve calls is the fixture's hard stop.
+        mockCreate.mockImplementation(() => {
+          const step = mockCreate.mock.calls.length
+          if (step > 12) throw new Error("the turn did not end")
+          return ran.length === 0 ? call(tool, raw, `call_${messages.length}_${step}`) : makeStream(settleChunks("that is how it went."))
+        })
+        messages.push({ role: "user", content: text })
+        const result = await runAgent(messages, makeCallbacks(), "telegram", undefined, { tools, execTool })
+        return { ran: [...ran], outcome: result.outcome, offered: offered(0) }
+      }
+      const everyTool = expect.arrayContaining(["house_chore", "trip_ensure_ledger", "settle"])
+
+      expect(await say(saveCard, "house_chore", card("one"))).toEqual({ ran: ["house_chore"], outcome: "settled", offered: everyTool })
+      expect(await say("Please ring the bell.", "trip_ensure_ledger", "{}")).toEqual({ ran: ["trip_ensure_ledger"], outcome: "settled", offered: everyTool })
+      expect(await say(saveCard, "house_chore", card("two"))).toEqual({ ran: ["house_chore"], outcome: "settled", offered: everyTool })
+      expect(await say(`${saveCard} Thanks.`, "house_chore", card("three"))).toEqual({ ran: ["house_chore"], outcome: "settled", offered: everyTool })
+    })
+
+    it("still owes the message's own failed change, and only that one", async () => {
+      mockCreate.mockReturnValueOnce(call("house_chore", card("one"), "retry"))
+      mockCreate.mockReturnValueOnce(makeStream(settleChunks("saved.")))
+      const result = await runAgent([
+        { role: "user", content: saveCard },
+        ...failed("house_chore", card("one"), "card_failed"),
+        { role: "user", content: "Please ring the bell." },
+        ...failed("trip_ensure_ledger", "{}", "bell_failed"),
+        { role: "user", content: saveCard },
+      ] as any[], makeCallbacks(), "telegram", undefined, { tools, execTool: vi.fn(async () => JSON.stringify({ version: 1 })) })
+
+      expect(offered(0)).toEqual(["house_chore"])
+      expect(offered(1)).toContain("settle")
+      expect(result.outcome).toBe("settled")
+    })
+
+    it.each([
+      ["the images a tool returned", buildToolImagesMessage([{ toolName: "look", callId: "look_1", images: [] }])],
+      ["the prompt that carries a turn past its step limit", { role: "user", content: STEP_LIMIT_AUTO_CONTINUE_PROMPT }],
+      ...["switch: anthropic timed out. switched outward lane to openai.", "switch refused: tried to switch outward lane to openai.",
+        "refresh: openai-codex refused the login. refreshed openai-codex credentials.", "refresh failed: tried to refresh openai-codex."]
+        .map((note): [string, object] => [`the note "provider ${note.split(":")[0]}"`, { role: "user", content: `[provider ${note}]` }]),
+    ])("still owes the message's own change when it failed after %s", async (_what, harnessMessage) => {
+      mockCreate.mockReturnValueOnce(call("house_chore", card("one"), "retry"))
+      mockCreate.mockReturnValueOnce(makeStream(settleChunks("saved.")))
+      await runAgent([
+        { role: "user", content: saveCard },
+        harnessMessage,
+        ...failed("house_chore", card("one"), "card_failed"),
+        { role: "user", content: saveCard },
+      ] as any[], makeCallbacks(), "telegram", undefined, { tools, execTool: vi.fn(async () => JSON.stringify({ version: 1 })) })
+
+      expect(offered(0)).toEqual(["house_chore"])
+    })
+
+    it("owes nothing of another request's when both were carried past the step limit", async () => {
+      mockCreate.mockReturnValueOnce(makeStream(settleChunks("saved.")))
+      const carriedOn = { role: "user", content: STEP_LIMIT_AUTO_CONTINUE_PROMPT }
+      await runAgent([
+        { role: "user", content: "Please ring the bell." },
+        carriedOn,
+        ...failed("trip_ensure_ledger", "{}", "bell_failed"),
+        { role: "user", content: saveCard },
+        carriedOn,
+      ] as any[], makeCallbacks(), "telegram", undefined, { tools, execTool: vi.fn() })
+
+      expect(offered(0)).toContain("settle")
+    })
+
+    it("lets another request's later success settle the message's own failed change", async () => {
+      mockCreate.mockReturnValueOnce(makeStream(settleChunks("it is already saved.")))
+      const result = await runAgent([
+        { role: "user", content: saveCard },
+        ...failed("house_chore", card("one"), "card_failed"),
+        { role: "user", content: "Try that card once more." },
+        { role: "assistant", tool_calls: [{ id: "card_saved", type: "function", function: { name: "house_chore", arguments: card("one") } }] },
+        { role: "tool", tool_call_id: "card_saved", content: JSON.stringify({ version: 1 }) },
+        { role: "user", content: saveCard },
+      ] as any[], makeCallbacks(), "telegram", undefined, { tools, execTool: vi.fn() })
+
+      expect(offered(0)).toContain("settle")
+      expect(result.outcome).toBe("settled")
+    })
   })
 
   it("does not retry an exact request when the failed tool later succeeded", async () => {

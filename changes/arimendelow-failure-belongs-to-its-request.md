@@ -1,0 +1,1 @@
+Send your agent the same message twice, and something else that failed in between no longer gets in the way. Before, the second time it was offered only the tool that had failed, so it couldn't do what you asked or even answer.
