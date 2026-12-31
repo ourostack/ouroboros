@@ -1336,4 +1336,22 @@ fn asked_about_itself_the_agent_reads_live_settings_and_a_guest_gets_nothing_pri
     let (_, late) = status(Trust::Friend);
     let problem = late["where_it_goes"]["sync"]["problem"].as_str().unwrap();
     assert!(problem.starts_with("it stopped"), "{problem}");
+
+    // A sync that has been tidying for hours is still at work, until its process is gone.
+    let record = r#"{"at_ms": 1000, "maintenance": true}"#;
+    write(&w.root, "state/bundle-sync.json", record);
+    write(&w.root, "state/bundle-sync.lock", "");
+    let sync = || status(Trust::Friend).1["where_it_goes"]["sync"].take();
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(w.root.join("state/bundle-sync.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let busy = sync();
+    assert!(busy["problem"].is_null(), "{busy}");
+    assert!(busy["now"].as_str().unwrap().starts_with("tidying"));
+    drop(lock);
+    let gone = sync();
+    assert!(gone["problem"].as_str().unwrap().starts_with("it stopped"));
+    assert!(gone["now"].is_null(), "{gone}");
 }
