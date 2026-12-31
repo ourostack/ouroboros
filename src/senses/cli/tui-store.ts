@@ -29,6 +29,7 @@ export class TuiStore {
   }
   private _spinnerStart = 0
   private _hadTool = false
+  private _errorIsPassing = false
   private _turnId = 0
   private _listeners = new Set<Listener>()
   private _headerShown = false
@@ -98,18 +99,12 @@ export class TuiStore {
   toolStart(name: string, args: Record<string, string>): void {
     this._hadTool = true
     // Before showing tool in-progress, commit any buffered streaming text
-    // so it doesn't disappear when the live area switches to tool display
-    if (this._live.streamingText.trim()) {
-      this._completed = [...this._completed, {
-        id: `asst-${this._turnId}-${Date.now()}`,
-        role: "assistant" as const,
-        content: this._live.streamingText.trim(),
-      }]
-    }
+    // so it doesn't disappear when the live area switches to tool display.
+    // A settle's text is the reply itself: it can still be turned down and cleared, so it waits for toolEnd.
+    if (name !== "settle") this.keepStreamedText()
     this._live = {
       ...this._live,
       loading: true,
-      streamingText: "",
       activeTool: { name, args },
       spinnerPhrase: pickPhrase(getPhrases().tool),
       spinnerPhrasePool: getPhrases().tool,
@@ -119,6 +114,8 @@ export class TuiStore {
   }
 
   toolEnd(name: string, argSummary: string, success: boolean): void {
+    // These two say their words to the person, and the next model step clears what isn't kept.
+    if (success && (name === "settle" || name === "speak")) this.keepStreamedText()
     // Move tool result to completed messages (so it renders via Static)
     this._completed = [...this._completed, {
       id: `tool-${this._turnId}-${Date.now()}`,
@@ -134,7 +131,9 @@ export class TuiStore {
     this.notify()
   }
 
-  setError(msg: string): void {
+  /** A passing error, such as a retry notice, goes when the turn ends. Any other is kept in the chat then. */
+  setError(msg: string, passing = false): void {
+    this._errorIsPassing = passing
     this._live = { ...this._live, loading: false, errorMessage: msg }
     this.notify()
   }
@@ -164,8 +163,8 @@ export class TuiStore {
     this.notify()
   }
 
-  /** Commit current streaming text as a completed assistant message */
-  commitAssistantMessage(): void {
+  /** Moves the streaming text to completed messages, clearing it at once so it never shows twice. The caller notifies. */
+  private keepStreamedText(): void {
     if (this._live.streamingText.trim()) {
       this._completed = [...this._completed, {
         id: `asst-${this._turnId}-${Date.now()}`,
@@ -173,11 +172,18 @@ export class TuiStore {
         content: this._live.streamingText.trim(),
       }]
     }
-    // Clear streaming text immediately — prevents double display
+    this._live = { ...this._live, streamingText: "" }
+  }
+
+  /** Ends the turn: its streamed text, and the error it ended with, become completed messages. */
+  commitAssistantMessage(): void {
+    this.keepStreamedText()
+    if (this._live.errorMessage && !this._errorIsPassing) {
+      this._completed = [...this._completed, { id: `error-${this._turnId}-${Date.now()}`, role: "error", content: this._live.errorMessage }]
+    }
     this._live = {
       ...this._live,
       loading: false,
-      streamingText: "",
       activeTool: null,
       errorMessage: null,
       kickMessage: null,
@@ -272,7 +278,8 @@ export function createTuiCallbacks(store: TuiStore): ChannelCallbacks & { flushM
     onToolStart: (name: string, args: Record<string, string>) => { store.toolStart(name, args) },
     onToolEnd: (name: string, argSummary: string, success: boolean) => { store.toolEnd(name, argSummary, success) },
     onError: (error: Error, severity: "transient" | "terminal") => {
-      store.setError(severity === "terminal" ? formatError(error) : error.message)
+      if (severity === "terminal") store.setError(formatError(error))
+      else store.setError(error.message, true)
     },
     onKick: () => { store.setKick() },
     flushMarkdown: () => { store.commitAssistantMessage() },

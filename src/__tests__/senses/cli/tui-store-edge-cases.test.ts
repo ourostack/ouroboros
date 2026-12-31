@@ -76,6 +76,52 @@ describe("TuiStore edge cases", () => {
       expect(completed.filter(m => m.role === "assistant")).toHaveLength(0)
     })
 
+    it("keeps a reply once its settle is accepted, and none of the ones turned down before it", () => {
+      const callbacks = createTuiCallbacks(store)
+      const settle = (text: string, accepted: boolean) => {
+        callbacks.onModelStart()
+        callbacks.onTextChunk(text)
+        callbacks.onToolStart("settle", { answer: text })
+        expect(store.live.streamingText).toBe(text)
+        callbacks.onToolEnd("settle", "", accepted)
+        if (!accepted) callbacks.onClearText!()
+      }
+      settle("Refused draft.", false)
+      settle("Accepted reply.", true)
+      callbacks.flushMarkdown()
+
+      expect(store.completedMessages.filter(m => m.role === "assistant").map(m => m.content)).toEqual(["Accepted reply."])
+      expect(store.live.streamingText).toBe("")
+    })
+
+    it("keeps what speak said when the next model step starts", () => {
+      const callbacks = createTuiCallbacks(store)
+      callbacks.onModelStart()
+      callbacks.onToolStart("speak", { message: "Still looking." })
+      callbacks.onTextChunk("Still looking.")
+      callbacks.onToolEnd("speak", "", true)
+      callbacks.onModelStart()
+
+      expect(store.completedMessages.filter(m => m.role === "assistant").map(m => m.content)).toEqual(["Still looking."])
+    })
+
+    it("keeps the error a turn ended with in the chat when a queued message follows, and drops a retry notice", () => {
+      const callbacks = createTuiCallbacks(store)
+      callbacks.onModelStart()
+      callbacks.onError(new Error("it broke"), "terminal")
+      callbacks.flushMarkdown()
+      store.addUserMessage("try again")
+      callbacks.onModelStart()
+      callbacks.flushMarkdown()
+      expect(store.completedMessages.map(m => [m.role, m.content])).toEqual([["error", "Error: it broke"], ["user", "try again"]])
+
+      callbacks.onError(new Error("retrying in 2s"), "transient")
+      expect(store.live.errorMessage).toBe("retrying in 2s")
+      callbacks.flushMarkdown()
+      expect(store.live.errorMessage).toBeNull()
+      expect(store.completedMessages).toHaveLength(2)
+    })
+
     it("handles rapid tool start/end cycles without losing text", () => {
       store.modelStart()
       store.appendText("Before tools.")

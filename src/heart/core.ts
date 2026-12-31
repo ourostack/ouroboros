@@ -2285,10 +2285,16 @@ async function runCountedTurn(
     closesTurn((assistant.tool_calls ?? []).map((call) => (call as OpenAI.ChatCompletionMessageFunctionToolCall).function))
   let lastReportsTurnedDown = 0
   const ponderClosed = (): boolean => stepReportIteration !== null || budgetExhausted()
+  const endAtLimit = (why: string): Error => new Error(`provider iteration limit exhausted at response ${providerIterations}${why}`)
+  /** Ends the turn on a call that was turned down or never ran. No next step will clear what it streamed, so it is cleared here. */
+  const endTurnedDown = (why: string): Error => {
+    callbacks.onClearText?.()
+    return endAtLimit(why)
+  }
   /** Closes the tools for more work from the next step on. The one that reports stays, and those that tell someone something. */
   const startLastReport = (): void => {
     const tool = budgetNoteToolNames.has("settle") ? "settle" : budgetNoteToolNames.has("rest") ? "rest" : null
-    if (!tool) throw new Error(`provider iteration limit exhausted at response ${providerIterations} with no way to report`)
+    if (!tool) throw endTurnedDown(" with no way to report")
     stepReportIteration = providerIterations + 1
     stepReportTool = tool
     mayMessageInWrapUp = true
@@ -2299,7 +2305,7 @@ async function runCountedTurn(
    * What to tell the agent next when the step it was just refused on was, or now must be, its last report; null when it still
    * has other steps. A closing call skips the budget check, so one that kept being turned down would otherwise go round for ever.
    */
-  const lastReportAfterRefusal = (assistant: OpenAI.ChatCompletionAssistantMessageParam): string | null => {
+  const lastReportAfterRefusal = (assistant: OpenAI.ChatCompletionAssistantMessageParam, delivered = false): string | null => {
     if (stepReportIteration === null) {
       if (!isClosing(assistant) || !budgetExhausted()) return null
       startLastReport()
@@ -2311,7 +2317,9 @@ async function runCountedTurn(
           endWithoutHeldAnswer()
           return null
         }
-        throw new Error(`provider iteration limit exhausted at response ${providerIterations}: the progress report was turned down ${lastReportsTurnedDown} times`)
+        // An answer to a follow-up went out, so it stays on screen though the turn ends without its report.
+        const end = delivered ? endAtLimit : endTurnedDown
+        throw end(`: the progress report was turned down ${lastReportsTurnedDown} times`)
       }
       stepReportIteration = providerIterations + 1
       mayMessageInWrapUp = true
@@ -2953,7 +2961,7 @@ async function runCountedTurn(
             endWithoutHeldAnswer()
             continue
           }
-          throw new Error(`provider iteration limit exhausted at response ${providerIterations} before the progress report settled`)
+          throw endTurnedDown(" before the progress report settled")
         }
       }
       const streamCallbackBuffer = turnCallbackBufferRef.current;
@@ -3092,7 +3100,7 @@ async function runCountedTurn(
       if (usedUp && !deliversPastBudget) {
         const wrapUpTool = candidateToolNames.has("settle") ? "settle" : candidateToolNames.has("rest") ? "rest" : null
         if (!wrapUpTool) {
-          throw new Error(`provider iteration limit exhausted at response ${stepBudget} before tool execution`)
+          throw endTurnedDown(" before tool execution")
         }
         // Do not error into the reply: give the model one settle-only (or rest-only) call to report progress.
         streamCallbackBuffer?.discard()
@@ -3680,7 +3688,7 @@ async function runCountedTurn(
               providerRuntime.appendToolOutput(result.toolCalls[0].id, delivered);
               // The person has this answer, but it doesn't say where their job stands, so the turn still owes its report.
               if (stepReportIteration === null) startLastReport()
-              else lastReportAfterRefusal(msg)
+              else lastReportAfterRefusal(msg, true)
               nextAttemptControls = [{ role: "user", content: lastReportOnly(stepReportTool, messageToolNames.filter(goesThroughInWrapUp)) }]
             } else if (validDirectReply) {
               pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: DIRECT_REPLY_DELIVERED });
