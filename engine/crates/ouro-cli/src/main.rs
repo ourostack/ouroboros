@@ -16,6 +16,11 @@ fn main() {
     if let Some(("messages-door", rest)) = args.split_first().map(|(a, rest)| (a.as_str(), rest)) {
         std::process::exit(ouro_cli::messages_door(rest));
     }
+    if let Err(out) = ouro_cli::prepare_process(&args) {
+        print!("{}", out.stdout);
+        eprint!("{}", out.stderr);
+        std::process::exit(out.exit);
+    }
     let stdout: Box<dyn std::io::Write + Send> = Box::new(std::io::stdout());
     let out = ouro_cli::run_printing(
         &args,

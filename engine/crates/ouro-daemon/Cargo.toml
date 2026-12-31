@@ -48,6 +48,9 @@ control-ureq = { version = "3.6.1", package = "ureq", default-features = false }
 core-foundation = "0.10"
 security-framework = "3"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [target.'cfg(windows)'.dependencies]
 uds_windows.workspace = true
 

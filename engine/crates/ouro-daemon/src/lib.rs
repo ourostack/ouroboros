@@ -18,6 +18,7 @@ pub mod local_time;
 pub mod mcp_bridge;
 pub mod models;
 pub mod nerves;
+pub mod process_files;
 pub mod proprioception;
 pub mod providers;
 pub mod recent_exchange;
