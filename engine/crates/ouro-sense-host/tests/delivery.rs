@@ -3,12 +3,12 @@
 //! it on its next turn, and no journal row stays `attempted`.
 
 use crate::common::*;
-use ouro_arc::{SideEffectAttempt, SideEffectStatus, TurnStatus};
+use ouro_arc::{ArcStore, SideEffectAttempt, SideEffectStatus, TurnStatus};
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const ANSWER: &str = "Here is the whole long answer, every word of it.";
 
@@ -1892,5 +1892,74 @@ fn a_resume_noticed_at_a_heartbeat_lets_a_held_reply_go() {
     wait_for("the reply went out", || {
         *sense.sent.lock().unwrap() == [ANSWER]
     });
+    client.shutdown();
+}
+
+/// One sense is paused by itself while the agent writes. Streamed or not, the reply waits.
+#[test]
+fn a_reply_written_while_its_sense_is_paused_goes_out_once_at_the_resume() {
+    for streams in [true, false] {
+        let slot: Arc<OnceLock<ArcStore>> = Arc::default();
+        let (store, turns) = (slot.clone(), AtomicUsize::new(0));
+        let runner = FnRunner::new(move |_, on_delta| {
+            if turns.fetch_add(1, Ordering::SeqCst) == 0 {
+                let store = store.get().unwrap();
+                store.set_flag("paused:chat", true, 100).unwrap();
+                if streams {
+                    on_delta(ANSWER);
+                }
+            }
+            TurnReply::Text(ANSWER.into())
+        });
+        let rig = rig_with(runner, |c| c.outbound_retry_ms = vec![0]);
+        slot.set(rig.store.clone()).ok().unwrap();
+        let sense = Arc::new(HoldsWhilePaused {
+            paused: AtomicBool::new(false),
+            refusing: Box::new(|_| {}),
+            refused: Mutex::new(0),
+            sent: Mutex::new(Vec::new()),
+        });
+        let client = connect_as(&rig, "chat", sense.clone());
+        client.send_inbound(&dm("t1", "tell me")).unwrap();
+        assert!(rig.host.wait_idle(T));
+        assert!(*sense.refused.lock().unwrap() > 0, "streams: {streams}");
+        assert!(sense.sent.lock().unwrap().is_empty(), "streams: {streams}");
+
+        rig.store.set_flag("paused:chat", false, 200).unwrap();
+        for _ in 0..2 {
+            rig.host.notify_sense_pause("chat", false);
+            wait_for("the reply went out", || {
+                !sense.sent.lock().unwrap().is_empty()
+            });
+            assert!(rig.host.wait_idle(T));
+        }
+        assert_eq!(*sense.sent.lock().unwrap(), [ANSWER], "streams: {streams}");
+        client.shutdown();
+    }
+}
+
+#[test]
+fn a_sense_is_resumed_only_once_neither_its_own_pause_nor_the_agents_holds_it() {
+    let rig = rig_with(FnRunner::new(|_, _| TurnReply::Silent), |_| {});
+    rig.store.set_flag("paused:chat", true, 100).unwrap();
+    let (client, sense) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    assert!(client.is_paused(), "told as it connects");
+    let last_told = |n: usize, paused: bool| {
+        wait_for("told", || {
+            let told = sense.paused.lock().unwrap();
+            told.len() == n && told.last() == Some(&paused)
+        });
+    };
+    last_told(1, true);
+    rig.host.notify_pause(false);
+    last_told(2, true);
+    rig.store.set_flag("paused", true, 200).unwrap();
+    rig.store.set_flag("paused:chat", false, 200).unwrap();
+    rig.host.notify_sense_pause("chat", false);
+    last_told(3, true);
+    rig.store.set_flag("paused", false, 300).unwrap();
+    rig.host.notify_pause(false);
+    last_told(4, false);
     client.shutdown();
 }

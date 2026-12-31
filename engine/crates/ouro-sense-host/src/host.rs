@@ -2409,7 +2409,7 @@ impl Host {
         let mut limits = self.inner.config.limits.clone();
         limits.max_inflight = limits.max_inflight.min(hello.max_inflight.max(1));
         let nonce = self.new_nonce(&hello.sense_id);
-        let paused = self.inner.notices.is_paused().unwrap_or(false);
+        let paused = self.sends_paused(&hello.sense_id).unwrap_or(false);
         let result = HandshakeResult {
             agent_id: self.inner.config.agent_id.clone(),
             session_nonce: nonce.clone(),
@@ -4669,7 +4669,7 @@ impl Host {
         };
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in links {
-            l.tell_pause(paused);
+            l.tell_pause(|| self.sends_paused(&l.sense_id).unwrap_or(paused));
         }
         self.emit("control", Level::Info, &[("paused", json!(paused))]);
         self.deliver(
@@ -6366,20 +6366,33 @@ impl Host {
     /// while the daemon was frozen. A sense that refuses sends while paused must know before it is
     /// handed one. Each heartbeat checks too, so none stays paused after a resume.
     fn catch_up_pause(&self, link: &SenseLink) {
-        link.catch_up_pause(|| self.inner.notices.is_paused().ok());
+        link.catch_up_pause(|| self.sends_paused(&link.sense_id));
     }
 
-    /// Broadcasts a pause/resume notification to all connected senses.
+    /// Broadcasts a pause/resume notification to all connected senses. One that its own pause
+    /// still holds stays paused.
     pub fn notify_pause(&self, paused: bool) {
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in &links {
-            l.tell_pause(paused);
+            l.tell_pause(|| self.sends_paused(&l.sense_id).unwrap_or(paused));
         }
         if !paused {
             // Owed messages held by the pause get their turn now.
             for l in &links {
                 self.replay_owed(&l.sense_id);
             }
+        }
+    }
+
+    /// Tells one sense that it was paused or resumed by itself. The agent's own pause still holds it.
+    pub fn notify_sense_pause(&self, sense_id: &str, paused: bool) {
+        let link = lock(&self.inner.links).get(sense_id).cloned();
+        if let Some(l) = link {
+            l.tell_pause(|| self.sends_paused(sense_id).unwrap_or(paused));
+        }
+        if !paused {
+            // Told first, so the sense doesn't refuse what the pause held.
+            self.replay_owed(sense_id);
         }
     }
 
@@ -6681,15 +6694,18 @@ impl Host {
         })
     }
 
+    /// Whether the agent or this one sense is paused. `None` when that can't be read.
+    fn sends_paused(&self, sense_id: &str) -> Option<bool> {
+        if self.inner.notices.is_paused().ok()? {
+            return Some(true);
+        }
+        self.inner.store.flag(&sense_pause_flag(sense_id)).ok()
+    }
+
     /// Whether replays through `sense_id` wait for a resume. Unreadable counts as paused:
     /// holding a reply is safe, sending one into a pause is not.
     pub(super) fn holds_replays(&self, sense_id: &str) -> bool {
-        self.inner.notices.is_paused().unwrap_or(true)
-            || self
-                .inner
-                .store
-                .flag(&sense_pause_flag(sense_id))
-                .unwrap_or(true)
+        self.sends_paused(sense_id).unwrap_or(true)
     }
 
     /// Whether a pause holds the turn `key`, which nobody just asked for. A held turn waits with
@@ -8263,7 +8279,7 @@ fn notice_key(turn_key: &str, attempt: u32, n: u32) -> String {
     format!("notice:{turn_key}:{attempt}:{n}")
 }
 
-/// The flag that pauses everything the agent sends unprompted through one sense.
+/// The flag that pauses what the agent sends through one sense.
 fn sense_pause_flag(sense_id: &str) -> String {
     format!("paused:{sense_id}")
 }
