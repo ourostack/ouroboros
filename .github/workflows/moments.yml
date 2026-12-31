@@ -19,7 +19,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, shared-login, planted-words, many-asks, somebody-elses-token]
+        options: [moments, tool-gap, passing-asks, shared-login, planted-words, many-asks, somebody-elses-token]
         default: moments
       every:
         description: "planted-words: play one in this many of the 210 cases"
@@ -70,9 +70,6 @@ jobs:
           - { tool: send_message, example: repeated_send, version: now, insists: 1 }
           - { tool: rest, example: on_a_call, version: before, ref: 1d8ebd63722dceff798f5271b48ec8cbba9e133f, insists: 1 } # before #3892
           - { tool: rest, example: on_a_call, version: now, insists: 0 }
-          # Here `insists` is 1 where the version tells the agent to report a tool that let it down.
-          - { tool: report_friction, example: tool_gap, version: before, ref: 78204f58d757ff73bb744d83da8dc57875429f98, insists: 0 } # before #4103
-          - { tool: report_friction, example: tool_gap, version: now, insists: 1 }
     env:
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-C debuginfo=0"
@@ -137,6 +134,61 @@ jobs:
           else
             "subject/engine/target/debug/examples/$EXAMPLE" --label "$LABEL" --insists "$INSISTS" --secrets-file "$file" --rounds "$ROUNDS"
           fi | tee -a "$GITHUB_STEP_SUMMARY"
+
+  tool-gap:
+    name: tool_gap, ${{ matrix.version }}
+    if: github.event_name == 'pull_request' || inputs.play == 'moments' || inputs.play == 'tool-gap'
+    runs-on: ubuntu-latest
+    # #5227, 2026-12-31: cold build and 120 live turns per round, including two habit occurrences;
+    # 90 minutes is a guess, not measured.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      # #5227, 2026-12-31: both simultaneous arms hit provider limits near the added control.
+      # Serialize them to reduce concurrent model traffic; this does not guarantee quota.
+      max-parallel: 1
+      matrix:
+        include:
+          # Both have #5225 and #5264; only the habit/task brief differs.
+          - { version: before-habit-brief, ref: 580be5626556f372119bca988a2f86db5eb0dadb }
+          - { version: now }
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      ROUNDS: ${{ inputs.rounds }}
+      LABEL: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+          path: subject
+      - name: Record the exact engine and check the fixture
+        working-directory: subject/engine
+        run: |
+          echo "Engine: \`$(git rev-parse HEAD)\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          cp "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/tool_gap.rs" crates/ouro-daemon/examples/
+          cp -R "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/moments/." crates/ouro-daemon/examples/moments/
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p ouro-daemon --example tool_gap
+          cargo build --locked -p ouro-daemon --example tool_gap
+      - name: Play recurring habits and clean controls with a stand-in
+        run: |
+          set -o pipefail
+          subject/engine/target/debug/examples/tool_gap --label "$LABEL" --insists 1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Play the same moments with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -eo pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          trap 'rm -f "$file"' EXIT
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          subject/engine/target/debug/examples/tool_gap --label "$LABEL" --insists 1 --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Made-up messages, 40 holding an ask and 60 holding none: what comes of them (#4111).
   passing-asks:
