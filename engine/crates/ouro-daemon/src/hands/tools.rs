@@ -29,6 +29,7 @@ use crate::hands::outbound_record::{
 };
 use crate::hands::self_facts::{self, LanesNow};
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
+use crate::heart::hand_off::sub_agent_heeds;
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
@@ -3439,6 +3440,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
             Some(scope) => cancel.with_foreground_scope(scope),
             None => cancel,
         };
+        sub_agent_heeds(&self.rt.store, &parent.session_id, &cancel);
         // Held under the id every lookup of this spawner uses, so it reaches what it starts.
         self.children.start(
             &id,

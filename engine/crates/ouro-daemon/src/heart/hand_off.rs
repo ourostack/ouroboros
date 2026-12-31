@@ -17,8 +17,8 @@ use ouro_arc::{
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    ContentBlock, Message, OsRng, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome, Trust, deed, random_hex, telling_arg,
+    BeforeChange, CancelToken, ContentBlock, Message, OsRng, Role, ToolCall, ToolContext,
+    ToolDescriptor, ToolExecutor, ToolOutcome, Trust, deed, random_hex, telling_arg,
 };
 use ouro_hands::CompositeTools;
 use ouro_hands::alarms::brief;
@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// A job handed off, kept under the id of the scheduled task that runs it.
@@ -1056,9 +1057,10 @@ fn heard(history: &[Message], id: &str, n: u32) -> Option<bool> {
     answered_since(history, |text| text.contains(&mark))
 }
 
-type Running = HashMap<(PathBuf, String), Trust>;
+type Running = HashMap<(PathBuf, String), (Trust, Option<Arc<AtomicU64>>)>;
 
-/// The trust of the turns running in this process, by their bundle's database and session.
+/// The trust of the turns running in this process, by their bundle's database and session, and what
+/// one that [heeds its chat](InTurn::heeds_its_chat) has read.
 fn running_turns() -> MutexGuard<'static, Running> {
     static RUNNING: OnceLock<Mutex<Running>> = OnceLock::new();
     let running = RUNNING.get_or_init(Mutex::default);
@@ -1067,7 +1069,7 @@ fn running_turns() -> MutexGuard<'static, Running> {
 
 /// Whether a turn runs in `session` that may hear what a job with `trust` says.
 fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust) -> bool {
-    let turn = running_turns().get(&turn_key(arc, session)).copied();
+    let turn = running_turns().get(&turn_key(arc, session)).map(|t| t.0);
     turn.is_some_and(|turn| turn >= trust)
 }
 
@@ -1078,6 +1080,8 @@ pub(crate) struct InTurn<'a> {
     redactor: &'a SecretRedactor,
     key: (PathBuf, String),
     trust: Trust,
+    /// What its own job had been told ([`told`]) when the turn last read the news.
+    read: Arc<AtomicU64>,
 }
 
 impl<'a> InTurn<'a> {
@@ -1088,17 +1092,36 @@ impl<'a> InTurn<'a> {
         trust: Trust,
     ) -> Self {
         let key = turn_key(arc, session);
-        running_turns().insert(key.clone(), trust);
+        running_turns().insert(key.clone(), (trust, None));
         Self {
             arc,
             redactor,
             key,
             trust,
+            read: Arc::default(),
+        }
+    }
+
+    /// Has a job's turn change nothing while its chat has a message the chat's own turn isn't done
+    /// with: what the person just wrote may be about this job. Words the chat then passes on are
+    /// read before the next change.
+    pub(crate) fn heeds_its_chat(&self, cancel: &CancelToken) {
+        if let Some(id) = self.key.1.strip_prefix("scheduled:") {
+            if let Some(turn) = running_turns().get_mut(&self.key) {
+                turn.1 = Some(Arc::clone(&self.read));
+            }
+            heeds(self.arc, id, Arc::clone(&self.read), cancel);
         }
     }
 
     /// The news held for this turn that `history` doesn't show yet, to call at each step.
     pub(crate) fn news(&self, history: &[Message]) -> Vec<String> {
+        // First, so that words which come meanwhile count as unread.
+        if let Some(id) = self.key.1.strip_prefix("scheduled:")
+            && let (Some(job), Ok(Some(task))) = (of(self.arc, id), self.arc.get_scheduled_task(id))
+        {
+            self.read.store(told(&job, &task.body), Ordering::SeqCst);
+        }
         let news = news(self.arc, &self.key.1, self.trust, history);
         news.iter().map(|text| self.redactor.redact(text)).collect()
     }
@@ -1115,6 +1138,100 @@ impl<'a> InTurn<'a> {
 impl Drop for InTurn<'_> {
     fn drop(&mut self) {
         running_turns().remove(&self.key);
+    }
+}
+
+/// Changes when `job` is told something or is cancelled.
+fn told(job: &HandOff, task: &ScheduledTask) -> u64 {
+    u64::from(job.said_n) << 1 | u64::from(task.status == "cancelled")
+}
+
+/// Has a sub-agent started from `session` heed the job's chat as the job's own turn does. It never
+/// sees what the job is told from then on, so after that it changes nothing more.
+pub(crate) fn sub_agent_heeds(arc: &ArcStore, session: &str, cancel: &CancelToken) {
+    let Some(id) = job_in(session) else { return };
+    let key = turn_key(arc, &format!("scheduled:{id}"));
+    let read = running_turns()
+        .get(&key)
+        .and_then(|t| Some(t.1.as_ref()?.load(Ordering::SeqCst)));
+    if let Some(read) = read {
+        heeds(arc, id, Arc::new(AtomicU64::new(read)), cancel);
+    }
+}
+
+fn heeds(arc: &ArcStore, id: &str, read: Arc<AtomicU64>, cancel: &CancelToken) {
+    if !is_job(id) {
+        return;
+    }
+    let (arc, id) = (arc.clone(), id.to_owned());
+    cancel.before_changes(move || {
+        let (Some(job), Ok(Some(task))) = (of(&arc, &id), arc.get_scheduled_task(&id)) else {
+            return BeforeChange::Go;
+        };
+        // Before what it was told, which the chat's turn saves before it is over.
+        let unfinished = arc.unfinished_messages(&job.asker, task.body.created_at_ms.unwrap_or(0));
+        let (Some(job), Ok(Some(task))) = (of(&arc, &id), arc.get_scheduled_task(&id)) else {
+            return BeforeChange::Go;
+        };
+        if told(&job, &task.body) != read.load(Ordering::SeqCst) {
+            return BeforeChange::Reread;
+        }
+        // A journal that can't be read now may hold the word that stops this.
+        let Ok(unfinished) = unfinished else {
+            return BeforeChange::Wait;
+        };
+        let chat = turn_key(&arc, &job.asker);
+        let carrying = carrying();
+        let read_already = |key: &String| {
+            let mut held = carrying.iter();
+            held.any(|c| c.chat == chat && c.messages.contains(key))
+        };
+        if unfinished.iter().all(|(key, _)| read_already(key)) {
+            BeforeChange::Go
+        } else {
+            BeforeChange::Wait
+        }
+    });
+}
+
+struct Carry {
+    n: u64,
+    chat: (PathBuf, String),
+    messages: Vec<String>,
+}
+
+/// The jobs that a chat's own turn carries on now, and the messages that turn has read.
+fn carrying() -> MutexGuard<'static, Vec<Carry>> {
+    static CARRYING: Mutex<Vec<Carry>> = Mutex::new(Vec::new());
+    CARRYING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A yes in a chat has the turn it opened there carry its job on, for as long as that takes. The
+/// yes has been read by then, so until this is dropped it holds up none of the chat's jobs.
+pub(crate) struct Carried(u64);
+
+impl Carried {
+    pub(crate) fn begin(arc: &ArcStore, session: &str) -> Option<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = session.strip_prefix("scheduled:")?;
+        let (job, task) = (of(arc, id)?, arc.get_scheduled_task(id).ok()??);
+        let since = task.body.created_at_ms.unwrap_or(0);
+        let unfinished = arc.unfinished_messages(&job.asker, since).ok()?;
+        // One that hasn't begun came after the yes, and nobody has read it.
+        let begun = unfinished.into_iter().filter(|(_, begun)| *begun);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        carrying().push(Carry {
+            n,
+            chat: turn_key(arc, &job.asker),
+            messages: begun.map(|(key, _)| key).collect(),
+        });
+        Some(Self(n))
+    }
+}
+
+impl Drop for Carried {
+    fn drop(&mut self) {
+        carrying().retain(|c| c.n != self.0);
     }
 }
 
