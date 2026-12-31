@@ -119,6 +119,17 @@ it("compares the advisories of a run by hand with main and with where its branch
   expect(runStep("rust-v2.yml", "Detect engine changes", { EVENT_NAME: "workflow_dispatch", COMMIT_SHA: "abc" })).toBe("engine=true\nbase=main...abc")
 })
 
+it("lets a run by hand start, by granting it all that the engine tests' jobs ask for", () => {
+  const asked = (workflow: string): string[] => {
+    const text = readFileSync(join(process.cwd(), ".github", "workflows", workflow), "utf8")
+    const blocks = [...text.matchAll(/^( *)permissions:\n((?:\1  .+\n)+)/gm)]
+    return blocks.flatMap(([, , block]) => block!.trim().split(/\n */))
+  }
+  const granted = asked("rust-v2-by-hand.yml").flatMap((each) => [each, each.replace("write", "read")])
+  expect(asked("rust-v2.yml")).toContain("checks: write")
+  expect(granted).toEqual(expect.arrayContaining(asked("rust-v2.yml")))
+})
+
 describe("waiting for the engine tests ahead", () => {
   // The queue is main <- engine <- docs <- near <- this entry. Each answer is what GitHub gives to one ask, and the last one
   // repeats. "refused" is a failed call, "hangs" one that never ends and "none" no runs. Only the commits the step names are
