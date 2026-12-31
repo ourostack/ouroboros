@@ -478,7 +478,7 @@ fn held(children: &HashMap<String, Child>, id: &str, session: &str) -> Option<Su
 fn finished(record: &Value, result: &SubagentResult, finished_at_ms: u64) -> Value {
     let mut done = record.clone();
     if let Some(fields) = done.as_object_mut() {
-        // Its own report says what it did.
+        // As it started: only the record of a child cut off by a restart says what it called.
         fields.remove("calls");
         fields.insert("state".into(), json!("finished"));
         fields.insert("finished_at_ms".into(), json!(finished_at_ms));

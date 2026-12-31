@@ -104,8 +104,7 @@ pub(crate) fn told(id: &str, record: &Value) -> String {
     }
     if total == 0 {
         return format!(
-            "{CUT_OFF} By what was saved, it had made no call that changes anything. Spawn it \
-             again if its work is still needed."
+            "{CUT_OFF} No call that changes anything was recorded for it. Spawn it again if its work is still needed."
         );
     }
     let named = &latest[latest.len().saturating_sub(NAMED)..];
@@ -122,17 +121,15 @@ pub(crate) fn told(id: &str, record: &Value) -> String {
         })
         .collect();
     let shown = match total > named.len() as u64 {
-        true => format!(
-            "The last {} of {total} calls it made that may have changed something (`arc_query` \
-             with table arc_records, kind {} and id {id} has more):",
-            named.len(),
-            super::SUBAGENT_ARC_KIND,
-        ),
-        false => "The calls it made that may have changed something:".into(),
+        true => format!("The last {} of {total} calls", named.len()),
+        false => "The calls".into(),
     };
+    let kind = super::SUBAGENT_ARC_KIND;
     format!(
         "{CUT_OFF} It may already have sent or changed something, so the same work started again \
-         could do it twice. {shown}{list}\nCheck what these did first. If work is left, spawn \
-         another one for that part only, and tell it what is already done."
+         could do it twice. {shown} it made that may have changed something:{list}\n\
+         They are saved as `arc_query` table arc_records, kind {kind}, id {id}. Check what they \
+         did first. If work is left, spawn another one for that part only, and tell it what is \
+         already done."
     )
 }

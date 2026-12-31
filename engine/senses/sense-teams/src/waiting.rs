@@ -8,7 +8,6 @@
 use crate::hub::{lock, write_atomic};
 use ouro_sense_sdk::InboundParams;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io;
@@ -20,34 +19,45 @@ use std::time::Duration;
 /// limit its try calls for.
 const FIRST_WAIT_MS: u64 = 250;
 
-/// Most messages kept at once, so a flood can't fill the disk. Past it Teams is asked to try
-/// again. Set by the agent that wrote this on 2026-12-31, a guess at far more than people send
-/// in an outage.
+/// Most messages kept at once, and most from one person in one chat, so nobody takes up all the
+/// room. Past either, Teams is asked to try again. Both set by the agent that wrote this on
+/// 2026-12-31, guesses at far more than people send in an outage.
 const MOST: usize = 2048;
+const MOST_FROM_ONE: usize = 256;
+
+/// Most messages handed to the host at once. It takes more at a time than this, so one that
+/// comes in while a backlog empties still gets through.
+const SENDS: usize = 4;
+
+/// How long a message waits before it is reported, once. An ordinary restart is shorter.
+const TELL_AFTER_MS: u64 = 3 * 60 * 1000;
 
 /// One message, as its file keeps it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Message {
     /// Its idempotency key.
     pub key: String,
-    /// Its conversation.
-    pub chat: String,
+    /// Its chat and who sent it: what one person writes in a chat keeps its order.
+    pub line: String,
     pub received_ms: u64,
-    /// As Teams posted it, while its files are still to be fetched.
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub activity: Value,
+    /// As Teams posted it, for one whose files are to be fetched.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub activity: String,
     /// Ready for the host, its files fetched: Teams' links to them stop working after a while.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<InboundParams>,
+    /// When this process first tried it.
+    #[serde(skip)]
+    pub since_ms: Option<u64>,
 }
 
 struct Waiting {
     message: Message,
     next_ms: u64,
     wait_ms: u64,
-    tries: u32,
     /// A worker has it.
     taken: bool,
+    told: bool,
 }
 
 #[derive(Default)]
@@ -63,40 +73,48 @@ struct State {
 enum Next {
     Try(Box<Message>),
     Wait(u64),
-    /// Nothing waits that another worker doesn't already have.
+    /// Nothing waits that another worker doesn't already have or won't come to.
     Done,
 }
 
 impl State {
-    /// The next message to try. A chat's messages go one at a time, oldest first, so none
-    /// overtakes another.
+    /// The next message to try. Files are fetched side by side. What is ready for the host goes
+    /// one at a time in each line, oldest first, so none overtakes another.
     fn next(&mut self, now_ms: u64) -> Next {
-        let mut chats = HashSet::new();
+        let sending = |w: &&Waiting| w.taken && w.message.ready.is_some();
+        let sends = self.messages.iter().filter(sending).count();
+        let mut lines = HashSet::new();
         let mut soonest: Option<u64> = None;
         for w in &mut self.messages {
-            if !chats.insert(w.message.chat.clone()) || w.taken {
+            let ready = w.message.ready.is_some();
+            if ready && !lines.insert(w.message.line.clone()) || w.taken {
                 continue;
             }
-            if w.next_ms <= now_ms {
+            if w.next_ms > now_ms {
+                let left = w.next_ms - now_ms;
+                soonest = Some(soonest.map_or(left, |s| s.min(left)));
+            } else if !ready || sends < SENDS {
                 w.taken = true;
+                w.message.since_ms.get_or_insert(now_ms);
                 return Next::Try(Box::new(w.message.clone()));
             }
-            let left = w.next_ms - now_ms;
-            soonest = Some(soonest.map_or(left, |s| s.min(left)));
         }
         soonest.map_or(Next::Done, Next::Wait)
     }
 
-    fn put_back(&mut self, key: &str, now_ms: u64, limit_ms: u64) -> u32 {
+    /// Whether it has waited long enough to say so, the first time it has.
+    fn put_back(&mut self, key: &str, now_ms: u64, limit_ms: u64) -> bool {
         let Some(w) = self.messages.iter_mut().find(|w| w.message.key == key) else {
-            return 0;
+            return false;
         };
         w.taken = false;
         w.wait_ms = w.wait_ms.min(limit_ms);
         w.next_ms = now_ms.saturating_add(w.wait_ms);
         w.wait_ms = w.wait_ms.saturating_mul(2);
-        w.tries = w.tries.saturating_add(1);
-        w.tries
+        let since = w.message.since_ms.unwrap_or(now_ms);
+        let tell = !w.told && now_ms.saturating_sub(since) >= TELL_AFTER_MS;
+        w.told |= tell;
+        tell
     }
 
     fn add(&mut self, message: Message) {
@@ -104,8 +122,8 @@ impl State {
             message,
             next_ms: 0,
             wait_ms: FIRST_WAIT_MS,
-            tries: 0,
             taken: false,
+            told: false,
         });
     }
 }
@@ -124,8 +142,12 @@ impl WaitingRoom {
         let mut unread = Vec::new();
         match std::fs::read_dir(&dir) {
             Ok(files) => {
-                let paths = files.flatten().map(|f| f.path());
-                for path in paths.filter(|p| p.extension().is_some_and(|e| e == "json")) {
+                for path in files.flatten().map(|f| f.path()) {
+                    if path.extension().is_none_or(|e| e != "json") {
+                        // Half of a write a stopped process never finished: Teams got no 200.
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
                     let message = std::fs::read(&path)
                         .and_then(|b| serde_json::from_slice::<Message>(&b).map_err(Into::into));
                     match message {
@@ -159,15 +181,15 @@ impl WaitingRoom {
             .collect()
     }
 
-    /// Whether a message of `chat` waits only for the host, so a newer one goes behind it.
-    pub fn holds_up(&self, chat: &str) -> bool {
+    /// Whether a message in `line` waits only for the host, so a newer one goes behind it.
+    pub fn holds_up(&self, line: &str) -> bool {
         let state = lock(&self.state);
         let mut messages = state.messages.iter().map(|w| &w.message);
-        messages.any(|m| m.chat == chat && m.ready.is_some())
+        messages.any(|m| m.line == line && m.ready.is_some())
     }
 
     /// Keeps `message`, on disk once this returns. One already here is left as it is.
-    pub fn keep(&self, message: Message) -> io::Result<()> {
+    pub fn keep(&self, mut message: Message) -> io::Result<()> {
         let mut state = lock(&self.state);
         if state.messages.iter().any(|w| w.message.key == message.key) {
             return Ok(());
@@ -175,19 +197,36 @@ impl WaitingRoom {
         if state.messages.len() >= MOST {
             return Err(io::Error::other(format!("{MOST} messages already wait")));
         }
+        let from_one = state
+            .messages
+            .iter()
+            .filter(|w| w.message.line == message.line);
+        if from_one.count() >= MOST_FROM_ONE {
+            let why =
+                format!("{MOST_FROM_ONE} messages from this person already wait in this chat");
+            return Err(io::Error::other(why));
+        }
+        // The next start sorts by this, so two never share it and a clock set back changes nothing.
+        let newest = state.messages.iter().map(|w| w.message.received_ms).max();
+        let after = newest.map_or(0, |newest| newest.saturating_add(1));
+        message.received_ms = message.received_ms.max(after);
         self.write(&message)?;
         state.add(message);
         self.changed.notify_all();
         Ok(())
     }
 
-    /// Notes that `message`, which the caller took, is ready for the host.
+    /// Puts back `message`, which the caller took and made ready, to go to the host in its turn.
     pub fn ready(&self, message: &Message) -> io::Result<()> {
         let mut state = lock(&self.state);
         let held = state.messages.iter_mut();
         for w in held.filter(|w| w.message.key == message.key) {
             w.message = message.clone();
+            w.taken = false;
+            w.next_ms = 0;
+            w.wait_ms = FIRST_WAIT_MS;
         }
+        self.changed.notify_all();
         self.write(message)
     }
 
@@ -202,11 +241,11 @@ impl WaitingRoom {
         }
     }
 
-    /// Puts `key` back to be tried again within `limit_ms`, and says how often it was tried.
-    pub fn put_back(&self, key: &str, now_ms: u64, limit_ms: u64) -> u32 {
-        let tries = lock(&self.state).put_back(key, now_ms, limit_ms);
+    /// Puts `key` back to be tried again within `limit_ms`. True the one time it is to be reported.
+    pub fn put_back(&self, key: &str, now_ms: u64, limit_ms: u64) -> bool {
+        let tell = lock(&self.state).put_back(key, now_ms, limit_ms);
         self.changed.notify_all();
-        tries
+        tell
     }
 
     /// Counts in a new worker, unless enough of them work already.
@@ -217,6 +256,11 @@ impl WaitingRoom {
             state.workers += 1;
         }
         wanted
+    }
+
+    /// Counts out a worker that could not start.
+    pub fn no_worker(&self) {
+        lock(&self.state).workers -= 1;
     }
 
     /// The next message for a worker, once one is due. `None` ends the worker.
@@ -261,14 +305,20 @@ impl WaitingRoom {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    fn message(key: &str, chat: &str) -> Message {
+    fn message(key: &str, line: &str) -> Message {
+        let ready = json!({
+            "idempotency_key": key, "transport": "teams", "conversation_id": "chat",
+            "sender_external_id": "someone", "sent_at": 0, "content_blocks": [],
+        });
         Message {
             key: key.into(),
-            chat: chat.into(),
+            line: line.into(),
             received_ms: 0,
-            activity: Value::Null,
-            ready: None,
+            activity: String::new(),
+            ready: Some(serde_json::from_value(ready).unwrap()),
+            since_ms: None,
         }
     }
 
@@ -280,13 +330,18 @@ mod tests {
     }
 
     #[test]
-    fn a_day_without_a_host_gives_up_no_message() {
+    fn a_day_without_a_host_gives_up_no_message_and_says_so_once() {
         let mut state = State::default();
-        state.add(message("a", "chat"));
-        let (mut now, mut tries) = (0, 0);
+        state.add(message("a", "line"));
+        let (mut now, mut tries, mut told) = (0, 0, vec![]);
         while now < 24 * 60 * 60 * 1000 {
             match state.next(now) {
-                Next::Try(m) => tries = state.put_back(&m.key, now, 5_000),
+                Next::Try(m) => {
+                    tries += 1;
+                    if state.put_back(&m.key, now, 5_000) {
+                        told.push(now);
+                    }
+                }
                 Next::Wait(ms) => {
                     assert!(ms <= 5_000, "still soon after the host is back");
                     now += ms;
@@ -295,13 +350,15 @@ mod tests {
             }
         }
         assert!(tries > 10_000, "{tries}");
+        assert_eq!(told.len(), 1);
+        assert!((TELL_AFTER_MS..TELL_AFTER_MS + 5_000).contains(&told[0]));
     }
 
     #[test]
-    fn a_chat_keeps_its_order_and_holds_up_no_other() {
+    fn a_line_keeps_its_order_and_holds_up_no_other() {
         let mut state = State::default();
-        for (key, chat) in [("a1", "a"), ("a2", "a"), ("b1", "b")] {
-            state.add(message(key, chat));
+        for (key, line) in [("a1", "a"), ("a2", "a"), ("b1", "b")] {
+            state.add(message(key, line));
         }
         assert_eq!(tried(&mut state, 0).as_deref(), Some("a1"));
         assert_eq!(tried(&mut state, 0).as_deref(), Some("b1"));
@@ -311,6 +368,53 @@ mod tests {
         assert_eq!(tried(&mut state, FIRST_WAIT_MS).as_deref(), Some("a1"));
         state.messages.retain(|w| w.message.key != "a1");
         assert_eq!(tried(&mut state, FIRST_WAIT_MS).as_deref(), Some("a2"));
+    }
+
+    #[test]
+    fn files_are_fetched_side_by_side_and_sends_leave_the_host_room() {
+        let mut state = State::default();
+        for i in 0..SENDS + 2 {
+            state.add(message(&format!("ready{i}"), &format!("line{i}")));
+        }
+        for key in ["file1", "file2"] {
+            state.add(Message {
+                ready: None,
+                ..message(key, "line")
+            });
+        }
+        let taken: Vec<_> = std::iter::from_fn(|| tried(&mut state, 0)).collect();
+        assert_eq!(taken[..SENDS], ["ready0", "ready1", "ready2", "ready3"]);
+        assert_eq!(taken[SENDS..], ["file1", "file2"]);
+    }
+
+    #[test]
+    fn one_person_cannot_take_all_the_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let (room, _) = WaitingRoom::open(dir.path().join("new"));
+        for i in 0..MOST_FROM_ONE {
+            lock(&room.state).add(message(&i.to_string(), "line"));
+        }
+        room.keep(message("one more", "line")).unwrap_err();
+        room.keep(message("someone else", "other")).unwrap();
+    }
+
+    #[test]
+    fn a_restart_keeps_the_order_even_when_the_clock_was_set_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (room, _) = WaitingRoom::open(dir.path().join("new"));
+        for (key, received_ms) in [("first", 9), ("second", 9), ("third", 2)] {
+            room.keep(Message {
+                received_ms,
+                ..message(key, "line")
+            })
+            .unwrap();
+        }
+        let half = dir.path().join("new").join(".half.json.tmp.1");
+        std::fs::write(&half, "{").unwrap();
+        let (room, unread) = WaitingRoom::open(dir.path().join("new"));
+        assert!(unread.is_empty());
+        assert_eq!(room.keys(), ["first", "second", "third"]);
+        assert!(!half.exists());
     }
 
     #[test]

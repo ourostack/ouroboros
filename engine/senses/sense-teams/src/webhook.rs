@@ -6,8 +6,9 @@ use crate::inbound::{Stager, build_inbound, candidates, idempotency_key};
 use crate::jwt::{AuthError, JwtValidator};
 use crate::waiting::{Message, WaitingRoom};
 use ouro_sense_sdk::telemetry::{Level, TelemetrySink};
-use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, code, now_ms};
+use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, RpcError, code, now_ms};
 use serde_json::{Value, json};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,9 +20,12 @@ const MAX_ASYNC_WORKERS: usize = 16;
 /// nothing and people wait for it to come back, and with a host that answered.
 const RETRY_AWAY_MS: u64 = 1_000;
 const RETRY_BUSY_MS: u64 = 5_000;
-/// Tries after which a message still waiting is reported once, about three minutes with a busy
-/// host.
-const TELL_AFTER: u32 = 40;
+/// How long files that can't be fetched for now are asked for again before the message goes
+/// without them. Set by the agent that wrote this on 2026-12-31: a machine that has just started
+/// has its network by then, and the person hears back within about a minute. A guess.
+const FETCH_FOR_MS: u64 = 60_000;
+/// What the envelope around a message may add to it.
+const ENVELOPE_BYTES: usize = 1024;
 
 /// Where verified inbound events go: the Sense Protocol client in production.
 pub trait InboundSink: Send + Sync + 'static {
@@ -138,7 +142,13 @@ impl Webhook {
     fn start_workers(&self) {
         while self.worker.waiting.wants_worker(MAX_ASYNC_WORKERS) {
             let worker = Arc::clone(&self.worker);
-            std::thread::spawn(move || worker.work());
+            let thread = std::thread::Builder::new().spawn(move || worker.work());
+            if let Err(e) = thread {
+                // The next message tries again, and so does the next start.
+                self.worker.waiting.no_worker();
+                let error = [("error", e.to_string().into())];
+                return self.emit("worker_not_started", Level::Error, &error);
+            }
         }
     }
 
@@ -243,24 +253,25 @@ impl Webhook {
         if lock(&self.worker.seen).contains(&key) {
             return invoke_reply;
         }
+        let line = format!("{}\0{}", act.conversation.id, act.sender_id());
         let message = |activity, ready| Message {
             key: key.clone(),
-            chat: act.conversation.id.clone(),
+            line: line.clone(),
             received_ms: now_ms(),
             activity,
             ready,
+            since_ms: None,
         };
         let wants_files = act.kind == "message" && !candidates(&act).is_empty();
         let kept = if wants_files {
-            // It parsed as an activity, so it is JSON.
-            message(serde_json::from_slice(body).unwrap_or_default(), None)
+            message(String::from_utf8_lossy(body).into_owned(), None)
         } else {
             let params = build_inbound(&act, &self.worker.hub, now_ms(), vec![], vec![]);
             let Some(params) = params else {
                 return invoke_reply;
             };
-            if !self.worker.waiting.holds_up(&act.conversation.id) {
-                match self.worker.sink.send_inbound(&params) {
+            if !self.worker.waiting.holds_up(&line) {
+                match self.worker.send(&params) {
                     Ok(_) => {
                         lock(&self.worker.seen).insert(&key, ());
                         return invoke_reply;
@@ -274,7 +285,7 @@ impl Webhook {
                     Err(_) => {}
                 }
             }
-            message(Value::Null, Some(params))
+            message(String::new(), Some(params))
         };
         if let Err(e) = self.worker.waiting.keep(kept) {
             let error = [("error", e.to_string().into())];
@@ -317,57 +328,92 @@ impl Worker {
     }
 
     fn work(&self) {
-        while let Some(mut message) = self.waiting.take(now_ms) {
-            self.hand_over(&mut message);
-        }
-    }
-
-    /// Tries once to give the host `message`, which goes back to wait unless the host has it or
-    /// never will.
-    fn hand_over(&self, message: &mut Message) {
-        let key = [("idempotency_key", message.key.clone().into())];
-        let Some(params) = self.ready(message) else {
-            return self.forget(&message.key);
-        };
-        let limit_ms = match self.sink.send_inbound(&params) {
-            Ok(_) => return self.forget(&message.key),
-            Err(ClientError::Rejected(e)) if is_final(e.code) => {
-                lock(&self.seen).remove(&message.key);
-                self.emit("inbound_undelivered", Level::Error, &key);
-                return self.forget(&message.key);
+        while let Some(message) = self.waiting.take(now_ms) {
+            let key = message.key.clone();
+            let ran = catch_unwind(AssertUnwindSafe(|| self.step(*message)));
+            if ran.is_err() {
+                // The panic is on stderr. One bad message must not end the others' worker.
+                self.put_back(&key, RETRY_BUSY_MS);
             }
-            Err(ClientError::NotConnected | ClientError::Disconnected) => RETRY_AWAY_MS,
-            Err(_) => RETRY_BUSY_MS,
-        };
-        if self.waiting.put_back(&message.key, now_ms(), limit_ms) == TELL_AFTER {
-            self.emit("inbound_still_waiting", Level::Error, &key);
         }
     }
 
-    /// `message` as the host takes it, its files fetched once. `None` when it says nothing.
-    fn ready(&self, message: &mut Message) -> Option<InboundParams> {
+    /// Fetches the message's files, or tries once to hand it to the host. It goes back to wait
+    /// unless the host has it or never will.
+    fn step(&self, message: Message) {
         let is_here = |p: &InboundParams| {
             let mut paths = p.attachments.iter().filter_map(|a| a.path.as_deref());
             paths.all(|path| Path::new(path).is_file())
         };
-        if let Some(params) = &message.ready
-            && (message.activity.is_null() || is_here(params))
-        {
-            return message.ready.clone();
+        let ready = message.ready.as_ref();
+        let Some(params) = ready.filter(|p| message.activity.is_empty() || is_here(p)) else {
+            return self.fetch(message);
+        };
+        let limit_ms = match self.send(params) {
+            Ok(_) => return self.forget(&message.key),
+            Err(ClientError::Rejected(e)) if is_final(e.code) => {
+                return self.give_up(&message.key, &e.message);
+            }
+            Err(ClientError::NotConnected | ClientError::Disconnected) => RETRY_AWAY_MS,
+            Err(_) => RETRY_BUSY_MS,
+        };
+        self.put_back(&message.key, limit_ms);
+    }
+
+    fn fetch(&self, mut message: Message) {
+        let act = match serde_json::from_str::<Activity>(&message.activity) {
+            Ok(act) => act,
+            Err(e) => return self.give_up(&message.key, &e.to_string()),
+        };
+        let staged = self.stager.stage(&act);
+        let since = message.since_ms.unwrap_or(0);
+        if staged.may_pass && now_ms().saturating_sub(since) < FETCH_FOR_MS {
+            return self.put_back(&message.key, RETRY_BUSY_MS);
         }
-        let act = serde_json::from_value::<Activity>(message.activity.clone()).ok()?;
-        let (refs, errors) = self.stager.stage(&act);
-        for e in &errors {
+        for e in &staged.errors {
             self.emit("attachment_skipped", Level::Warn, &[("detail", e.clone())]);
         }
-        let params = build_inbound(&act, &self.hub, message.received_ms, refs, errors)?;
-        message.ready = Some(params.clone());
-        if let Err(e) = self.waiting.ready(message) {
+        let (refs, errors) = (staged.refs, staged.errors);
+        message.ready = build_inbound(&act, &self.hub, message.received_ms, refs, errors);
+        if message.ready.is_none() {
+            // The bot's own message, or one with no sender.
+            return self.forget(&message.key);
+        }
+        if let Err(e) = self.waiting.ready(&message) {
             // It still goes out; only a restart before then would fetch its files again.
             let error = [("error", e.to_string().into())];
             self.emit("waiting_not_updated", Level::Warn, &error);
         }
-        Some(params)
+    }
+
+    /// Gives `params` to the host. One too big for its link is refused here: the host would drop
+    /// the connection, and every chat's with it, each time it came.
+    fn send(&self, params: &InboundParams) -> Result<InboundAck, ClientError> {
+        let most = ouro_sense_sdk::Limits::default().max_frame_bytes as usize;
+        let size = serde_json::to_vec(params).map_or(0, |b| b.len());
+        if size.saturating_add(ENVELOPE_BYTES) > most {
+            let why = format!("{size} bytes are too many for one message to the host");
+            return Err(ClientError::Rejected(RpcError::new(
+                code::INVALID_PARAMS,
+                why,
+            )));
+        }
+        self.sink.send_inbound(params)
+    }
+
+    fn put_back(&self, key: &str, limit_ms: u64) {
+        if self.waiting.put_back(key, now_ms(), limit_ms) {
+            let key = [("idempotency_key", key.into())];
+            self.emit("inbound_still_waiting", Level::Error, &key);
+        }
+    }
+
+    /// Drops a message the host will never take, and says so.
+    fn give_up(&self, key: &str, why: &str) {
+        lock(&self.seen).remove(key);
+        let attrs = [("idempotency_key", key.into()), ("reason", why.into())];
+        self.emit("inbound_undelivered", Level::Error, &attrs);
+        self.forget(key);
     }
 
     fn forget(&self, key: &str) {

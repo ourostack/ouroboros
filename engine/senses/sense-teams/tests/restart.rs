@@ -259,10 +259,11 @@ fn a_message_handed_over_twice_keeps_its_key() {
     drop(first);
 
     std::fs::write(&file, before).unwrap();
-    let _second = webhook(staging.path(), &sink);
-    let taken = sink.exactly(2);
-    assert_eq!(taken[0].idempotency_key, taken[1].idempotency_key);
-    assert_eq!(taken[0].attachments, taken[1].attachments);
+    let again = Arc::new(Sink::default());
+    let _second = webhook(staging.path(), &again);
+    let (once, twice) = (sink.exactly(1), again.exactly(1));
+    assert_eq!(once[0].idempotency_key, twice[0].idempotency_key);
+    assert_eq!(once[0].attachments, twice[0].attachments);
     until(|| kept(staging.path()).is_empty());
 }
 
@@ -279,9 +280,9 @@ fn a_file_already_fetched_outlives_its_link() {
     drop(first);
 
     fake.fail_next_get(404);
-    let _second = webhook(staging.path(), &sink);
-    sink.set_down(false);
-    let taken = sink.exactly(1);
+    let up = Arc::new(Sink::default());
+    let _second = webhook(staging.path(), &up);
+    let taken = up.exactly(1);
     assert_eq!(taken[0].transport_meta.get("attachment_errors"), None);
     let path = taken[0].attachments[0].path.as_deref().unwrap();
     assert_eq!(std::fs::read(path).unwrap(), b"synthetic plan");
@@ -346,4 +347,50 @@ fn only_a_final_refusal_ends_the_wait() {
     std::thread::sleep(QUIET);
     assert_eq!(*sink.tries.lock().unwrap(), tries);
     assert!(sink.taken.lock().unwrap().is_empty());
+}
+
+/// No network for a moment, as just after a machine starts, costs nobody their file.
+#[test]
+fn a_file_that_cannot_be_fetched_for_now_is_asked_for_again() {
+    let staging = tempfile::tempdir().unwrap();
+    let fake = Fake::start();
+    fake.serve_file("/plan.txt", b"synthetic plan");
+    fake.fail_next_get(503);
+    fake.fail_next_get(503);
+    let sink = Arc::new(Sink::default());
+    let hook = webhook(staging.path(), &sink);
+    assert_eq!(post(&hook, &with_file(&fake, "f1", "read this")), 200);
+    let taken = sink.exactly(1);
+    assert_eq!(taken[0].attachments.len(), 1);
+    assert_eq!(taken[0].transport_meta.get("attachment_errors"), None);
+}
+
+/// Half an emoji in a field nobody reads is no reason to lose the message.
+#[test]
+fn a_message_with_odd_json_still_arrives() {
+    let staging = tempfile::tempdir().unwrap();
+    let fake = Fake::start();
+    fake.serve_file("/plan.txt", b"synthetic plan");
+    let sink = Arc::new(Sink::default());
+    let hook = webhook(staging.path(), &sink);
+    let mut act = with_file(&fake, "f1", "read this");
+    act["unread"] = json!("HALF");
+    let body = act.to_string().replace("HALF", "\\ud83d");
+    let reply = hook.handle(Some(&bearer(&fake.url)), body.as_bytes());
+    assert_eq!(reply.status, 200);
+    assert_eq!(sink.exactly(1)[0].attachments.len(), 1);
+}
+
+/// The host would drop the link of every chat each time one came that is too big for it.
+#[test]
+fn a_message_too_big_for_the_link_never_reaches_it() {
+    let staging = tempfile::tempdir().unwrap();
+    let sink = Arc::new(Sink::default());
+    let hook = webhook(staging.path(), &sink);
+    // Within what a POST may hold, but not once the host's own fields are around it.
+    let text = "x".repeat(1024 * 1024 - 1000);
+    let act = message("http://127.0.0.1:9", "t1", &text);
+    assert_eq!(post(&hook, &act), 500);
+    assert_eq!(*sink.tries.lock().unwrap(), 0);
+    assert!(kept(staging.path()).is_empty());
 }
