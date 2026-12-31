@@ -5441,6 +5441,9 @@ fn a_message_that_cannot_be_handed_over_is_tried_until_it_is_too_old_and_then_is
             std::thread::sleep(Duration::from_secs(5));
             until_sent(&w, &up, send).unwrap();
         } else {
+            // Past the wait, and it looks again before the minutes in which it can tell are over.
+            w.pass(3 * MINUTE, &up);
+            std::thread::sleep(Duration::from_secs(5));
             let said = until_sent(&w, &up, send).unwrap_err();
             assert!(said.never_sent, "{said:?}");
         }
@@ -5858,6 +5861,267 @@ fn takeover_after_lost_answer(crashed_before_withdrawal: bool) {
     assert!(routes.status.success() && routes.stdout.is_empty());
 }
 
+/// The session of a chat, whose turns another machine may go on with.
+#[cfg(unix)]
+const THEIR_CHAT: &str = "telegram:42";
+
+#[cfg(unix)]
+fn saying(from: &Copy, turn: &'static str, chat: &str) -> JoinHandle<Result<Value, String>> {
+    saying_in(from, (THEIR_CHAT, turn), chat, "ready")
+}
+
+#[cfg(unix)]
+fn saying_in(
+    from: &Copy,
+    turn: (&'static str, &'static str),
+    chat: &str,
+    text: &str,
+) -> JoinHandle<Result<Value, String>> {
+    let daemon = Arc::clone(&from.daemon);
+    let input = json!({"sense": "teams", "conversation_id": chat, "text": text});
+    std::thread::spawn(move || tool_in(&daemon, turn, "send_message", &input))
+}
+
+/// `first` does what `send` asks of it for `second`, which dies before it hears so. Its call is
+/// still on the remote.
+#[cfg(unix)]
+fn dies_waiting(
+    w: &World,
+    first: &Copy,
+    second: Copy,
+    send: JoinHandle<Result<Value, String>>,
+    done: impl Fn() -> bool,
+) {
+    let hook = refusing(w, "answers");
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let left = loop {
+        let left = calls_left(w);
+        if !left.is_empty() {
+            break left;
+        }
+        if send.is_finished() {
+            panic!("the call was never left: {:?}", send.join().unwrap());
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the call still isn't left"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(std::time::Instant::now() < until, "it was never done");
+        first.copies.make_calls();
+    }
+    let said = until_sent(w, &[&second], send).unwrap_err();
+    assert!(said.contains("may have"), "{said}");
+    drop(second);
+    std::fs::remove_file(&hook).unwrap();
+    // It never got to take its call back.
+    let (commit, at) = left.split_once(' ').unwrap();
+    let put_back = Command::new("git")
+        .args(["update-ref", at, commit])
+        .current_dir(w.dir.path().join("remote.git"))
+        .status();
+    assert!(put_back.unwrap().success());
+}
+
+/// The second machine had the first send "ready" in `turn`, and died before it heard so.
+#[cfg(unix)]
+fn sent_for_a_machine_that_died(turn: (&'static str, &'static str)) -> (World, Copy, Chatting) {
+    let (w, first, second, teams) = teams_on_the_first();
+    let send = saying_in(&second, turn, "chat-ari", "ready");
+    dies_waiting(&w, &first, second, send, || sent_by(&teams) > 0);
+    (w, first, teams)
+}
+
+/// The same, and Teams has moved from the first machine to a third one since.
+#[cfg(unix)]
+fn teams_moved_to_a_third(turn: (&'static str, &'static str)) -> (World, [Copy; 2], [Chatting; 2]) {
+    let (w, first, teams) = sent_for_a_machine_that_died(turn);
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    w.bundle("air");
+    let third = w.start("air");
+    let there = w.teams_on(&third);
+    (w, [first, third], [teams, there])
+}
+
+/// That the first machine sent it, and says so.
+#[cfg(unix)]
+fn assert_the_first_sent_it(said: Result<Value, String>) {
+    let said = said.unwrap();
+    assert_eq!(
+        (&said["delivered"], &said["via"]),
+        (&json!(true), &json!("mini"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_machine_that_has_the_sense_does_not_send_again_what_a_dead_one_had_sent() {
+    let (w, [first, third], [teams, there]) = teams_moved_to_a_third((THEIR_CHAT, "turn-1"));
+    let up = [&first, &third];
+    w.pass(4 * MINUTE, &up);
+    assert_the_first_sent_it(until_sent(&w, &up, saying(&third, "turn-1", "chat-ari")));
+    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 0));
+    assert_eq!(calls_left(&w), "");
+    // Another chat was never told, and the same words said later are new.
+    for (turn, chat, sent) in [("turn-2", "chat-bo", 1), ("turn-3", "chat-ari", 2)] {
+        until_sent(&w, &up, saying(&third, turn, chat)).unwrap();
+        assert_eq!(sent_by(&there), sent, "{chat}");
+    }
+    // The turn that was cut off is over, so what comes after it needs no remote.
+    move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
+    let later = saying_in(&third, (THEIR_CHAT, "turn-4"), "chat-ari", "later");
+    until_sent(&w, &up, later).unwrap();
+    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 3));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_machine_that_cannot_see_what_a_dead_one_left_neither_sends_it_nor_says_nobody_did() {
+    let (w, [first, third], [teams, there]) = teams_moved_to_a_third((THEIR_CHAT, "turn-1"));
+    let up = [&first, &third];
+    w.pass(4 * MINUTE, &up);
+    let (remote, away) = (w.dir.path().join("remote.git"), w.dir.path().join("away"));
+    move_dir(&remote, &away);
+    let said = saying(&third, "turn-1", "chat-ari").join().unwrap();
+    let said = said.unwrap_err();
+    assert!(said.contains("may have gone out"), "{said}");
+    // The turn that heard so is over, and the agent tries again before the remote is back.
+    let said = saying(&third, "turn-2", "chat-ari").join().unwrap();
+    let said = said.unwrap_err();
+    assert!(said.contains("may have gone out"), "{said}");
+    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 0));
+    move_dir(&away, &remote);
+    w.pass(4 * MINUTE, &up);
+    assert_the_first_sent_it(until_sent(&w, &up, saying(&third, "turn-3", "chat-ari")));
+    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 0));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_machine_that_has_just_started_looks_for_what_a_dead_one_had_sent() {
+    let (w, [first, third], [teams, there]) = teams_moved_to_a_third((THEIR_CHAT, "turn-1"));
+    // It has read no note yet.
+    let up = [&first];
+    assert_the_first_sent_it(until_sent(&w, &up, saying(&third, "turn-1", "chat-ari")));
+    until_sent(&w, &up, saying(&third, "turn-2", "chat-bo")).unwrap();
+    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 1));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_later_turn_that_says_the_same_finds_what_a_dead_machine_had_sent() {
+    let (w, first, teams) = sent_for_a_machine_that_died((THEIR_CHAT, "turn-1"));
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    for machine in ["air", "pro"] {
+        w.bundle(machine);
+    }
+    let (third, fourth) = (w.start("air"), w.start("pro"));
+    let there = w.teams_on(&fourth);
+    let up = [&first, &third, &fourth];
+    w.pass(4 * MINUTE, &up);
+    // Another chat first, which must not inherit the receipt.
+    until_sent(&w, &up, saying(&third, "turn-2", "chat-bo")).unwrap();
+    assert_eq!(sent_by(&there), 1);
+    let said = until_sent(&w, &up, saying(&third, "turn-3", "chat-ari"));
+    let of = said.as_ref().unwrap()["receipt_of"].as_str().unwrap();
+    assert!(of.contains("It was done once in all"), "{of}");
+    assert_the_first_sent_it(said);
+    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 1));
+    assert_eq!(calls_left(&w), "");
+    // As it was told, making the same call again sends it.
+    until_sent(&w, &up, saying(&third, "turn-4", "chat-ari")).unwrap();
+    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 2));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_next_run_of_a_habit_or_task_sends_its_own_message() {
+    for [session, before, next] in [
+        ["habit:stretch", "habit:stretch:1", "habit:stretch:2"],
+        ["scheduled:post", "scheduled:post:1", "scheduled:post:2"],
+    ] {
+        let (w, [first, third], [teams, there]) = teams_moved_to_a_third((session, before));
+        let up = [&first, &third];
+        w.pass(4 * MINUTE, &up);
+        let send = saying_in(&third, (session, next), "chat-ari", "ready");
+        let said = until_sent(&w, &up, send).unwrap();
+        assert_eq!(
+            (&said["delivered"], &said["via"]),
+            (&json!(true), &Value::Null)
+        );
+        // The one that was cut off still finds its own.
+        let send = saying_in(&third, (session, before), "chat-ari", "ready");
+        assert_the_first_sent_it(until_sent(&w, &up, send));
+        assert_eq!((sent_by(&teams), sent_by(&there)), (1, 1), "{session}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_machine_sent_for_a_dead_one_is_over_once_it_has_finished_that_turn() {
+    for can_be_removed_at_once in [true, false] {
+        let (w, first, teams) = sent_for_a_machine_that_died((THEIR_CHAT, "turn-1"));
+        w.bundle("air");
+        let third = w.start("air");
+        let there = w.teams_on(&third);
+        let up = [&first, &third];
+        w.pass(4 * MINUTE, &up);
+        let hook = refusing(&w, "calls");
+        if can_be_removed_at_once {
+            std::fs::remove_file(&hook).unwrap();
+        }
+        let said = until_sent(&w, &up, saying(&first, "turn-1", "chat-ari")).unwrap();
+        assert_eq!((&said["delivered"], sent_by(&teams)), (&json!(true), 1));
+        // Past the minutes in which it is asked whether it means to repeat itself.
+        w.pass(11 * MINUTE, &up);
+        until_sent(&w, &up, saying(&first, "turn-2", "chat-ari")).unwrap();
+        assert_eq!(sent_by(&teams), 2);
+        if !can_be_removed_at_once {
+            assert_ne!(calls_left(&w), "");
+            std::fs::remove_file(&hook).unwrap();
+        }
+        first.copies.make_calls();
+        assert_eq!(calls_left(&w), "");
+        // Nor does another machine take it for one that still waits.
+        until_sent(&w, &up, saying(&third, "turn-3", "chat-ari")).unwrap();
+        assert_eq!((sent_by(&teams), sent_by(&there)), (2, 1));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn two_machines_that_say_the_same_from_their_own_command_lines_each_send_it() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let theirs = saying_in(&second, ("cli", "turn-1"), "chat-ari", "ready");
+    until_left(&w);
+    w.bundle("air");
+    let third = w.start("air");
+    let there = w.teams_on(&third);
+    let ours = saying_in(&third, ("cli", "turn-2"), "chat-ari", "ready");
+    ours.join().unwrap().unwrap();
+    assert_eq!((sent_by(&teams), sent_by(&there)), (0, 1));
+    assert_the_first_sent_it(until_sent(&w, &[&first, &second, &third], theirs));
+    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 1));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_message_goes_out_here_though_the_remote_cannot_be_asked() {
+    let (w, first, second, teams) = teams_on_the_first();
+    move_dir(
+        &w.dir.path().join("remote.git"),
+        &w.dir.path().join("away.git"),
+    );
+    let up = [&first, &second];
+    until_sent(&w, &up, saying(&first, "turn-1", "chat-ari")).unwrap();
+    assert_eq!(sent_by(&teams), 1);
+}
+
 /// The text goes out, and word of it can't get back before that machine goes quiet.
 #[test]
 fn a_message_whose_receipt_was_lost_is_not_known_and_asking_again_brings_the_receipt() {
@@ -6063,20 +6327,34 @@ fn a_task_held_back_here_lets_the_next_one_run() {
 /// The result of `tool` called on `daemon` from a Family turn.
 #[cfg(unix)]
 fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
-    tool_in("cli", daemon, tool, input)
+    tool_from("cli", daemon, tool, input)
 }
 
+/// The same from a Family turn of `chat`, each call from a turn of its own.
 #[cfg(unix)]
-fn tool_in(chat: &str, daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
-    let mut req = TurnRequest::new(chat, &format!("/tool {tool} {input}"));
-    req.trust = Trust::Family;
+fn tool_from(chat: &str, daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
     // Named here, for Windows builds none of this.
     use std::sync::atomic::AtomicUsize;
     static CALLS: AtomicUsize = AtomicUsize::new(0);
-    req.inbound_key = Some(format!("call-{}", CALLS.fetch_add(1, SeqCst)));
+    let turn = format!("call-{}", CALLS.fetch_add(1, SeqCst));
+    tool_in(daemon, (chat, &turn), tool, input)
+}
+
+/// The result of `tool` called on `daemon` from the Family turn of a session that answers a message
+/// or run by that key.
+#[cfg(unix)]
+fn tool_in(
+    daemon: &Arc<Daemon>,
+    (session, turn): (&str, &str),
+    tool: &str,
+    input: &Value,
+) -> Result<Value, String> {
+    let mut req = TurnRequest::new(session, &format!("/tool {tool} {input}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some(turn.into());
     daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
     let store = daemon.arc_store().unwrap();
-    let session = daemon.canonical_session(chat);
+    let session = daemon.canonical_session(session);
     let history = store.session_history_blob(&session).unwrap().unwrap();
     let history: Vec<Value> = serde_json::from_str(&history).unwrap();
     let blocks = history.iter().rev().filter_map(|m| m["content"].as_array());
@@ -6270,7 +6548,7 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     // A private link's key goes to the chat that set the watch, and to no other.
     let (daemon, input) = (Arc::clone(&second.daemon), json!({"id": linked}));
     let other =
-        std::thread::spawn(move || tool_in("other", &daemon, "cancel_scheduled_task", &input));
+        std::thread::spawn(move || tool_from("other", &daemon, "cancel_scheduled_task", &input));
     let other = until_sent(&w, &up, other).unwrap();
     let hidden = "READY https://plans.example/s/[REDACTED:link-key]";
     assert_eq!(other["unsent_lines"], json!([hidden]), "{other}");
@@ -6997,6 +7275,37 @@ mod phone {
         let rung = phone.rung.lock().unwrap().clone();
         assert_eq!(rung.len(), 1, "{rung:?}");
         assert_eq!(rung[0].get("follow"), None);
+    }
+
+    #[test]
+    fn a_machine_that_phoned_for_a_dead_one_brings_its_result_to_the_turn_and_rings_once() {
+        for turn in ["turn-1", "turn-2"] {
+            let (w, first, second, phone) = phone_on_the_first();
+            let phoning = |from: &Copy, turn: &'static str| {
+                let daemon = Arc::clone(&from.daemon);
+                let opening = format!("Hi from {turn}!");
+                let input = json!({
+                    "to": "+15550142", "purpose": "to say it's ready", "opening": opening,
+                });
+                std::thread::spawn(move || {
+                    tool_in(&daemon, (THEIR_CHAT, turn), "voice_call", &input)
+                })
+            };
+            let rung = || phone.rung.lock().unwrap().len();
+            let send = phoning(&second, "turn-1");
+            dies_waiting(&w, &first, second, send, || rung() > 0);
+            let up = [&first];
+            w.pass(4 * MINUTE, &up);
+            let said = until_sent(&w, &up, phoning(&first, turn)).unwrap();
+            assert_eq!(
+                (&said["outcome"], rung()),
+                (&json!("answered"), 1),
+                "{turn}"
+            );
+            // Once it has its result, the same call is a new one.
+            until_sent(&w, &up, phoning(&first, "turn-3")).unwrap();
+            assert_eq!(rung(), 2, "{turn}");
+        }
     }
 
     #[test]
