@@ -37,7 +37,7 @@ use crate::{
 use ouro_arc::{
     ArcStore, ClaimedScheduledTask, DebouncedSnapshotExporter, HabitInput, HabitReceipt,
     KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_SCHEDULED_TASKS, Record, ReminderRelay, ScheduleExpr,
-    ScheduledTask, bundle_db_path, extract_habit_status, format_iso8601_utc,
+    ScheduledTask, TurnStatus, bundle_db_path, extract_habit_status, format_iso8601_utc,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
@@ -1405,6 +1405,8 @@ impl BackgroundScheduler {
 
     /// The store to run from, or `None` while paused or with nothing to run from.
     fn ready(&self, now_ms: u64, report: &mut TickReport) -> Option<ArcStore> {
+        // These start nothing, so a pause doesn't hold them up.
+        self.close_again(report);
         // Invariant 1: non-LLM `paused` control flag suppresses all background runs cleanly.
         if self.daemon.is_paused() {
             report.skipped_paused = true;
@@ -1474,7 +1476,6 @@ impl BackgroundScheduler {
         for claimed in &unreleased {
             self.release(arc, claimed, report);
         }
-        self.close_again(arc, report);
 
         let tasks = match arc.list_scheduled_tasks() {
             Ok(tasks) => tasks,
@@ -1775,12 +1776,41 @@ impl BackgroundScheduler {
         None
     }
 
+    /// Closes the failed turn of a run in `session` that couldn't close itself.
+    fn close_failed(
+        &self,
+        arc: &ArcStore,
+        session: &str,
+        key: &str,
+        error: &str,
+        report: &mut TickReport,
+    ) {
+        let (key, error) = (key.to_string(), error.to_string());
+        self.close(arc, session, report, move |arc| {
+            let turn = arc.turn_attempt(&key)?;
+            if turn.is_some_and(|turn| turn.status == TurnStatus::Running) {
+                arc.fail_turn(&key, &error, 0)?;
+            }
+            Ok(())
+        });
+    }
+
     /// Does the closing writes that found the store locked, until it's locked again.
-    fn close_again(&self, arc: &ArcStore, report: &mut TickReport) {
+    fn close_again(&self, report: &mut TickReport) {
         // Held throughout, so a run that is ending now can't get ahead of its own earlier write.
         let mut unclosed = self.unclosed();
+        if unclosed.is_empty() {
+            return;
+        }
+        let arc = match self.daemon.arc_store() {
+            Ok(arc) => arc,
+            Err(e) => {
+                report.errors.push(e.to_string());
+                return;
+            }
+        };
         while let Some(next) = unclosed.first() {
-            match (next.write)(arc) {
+            match (next.write)(&arc) {
                 Err(e) if e.is_busy() => {
                     report.errors.push(e.to_string());
                     return;
@@ -1949,6 +1979,7 @@ impl BackgroundScheduler {
                 no_result = matches!(&e, DaemonError::Turn(TurnError::NoResult(_)));
                 let err_msg = self.daemon.redactor().redact(&e.to_string());
                 report.errors.push(err_msg.clone());
+                self.close_failed(arc, &run_session, &key, &err_msg, report);
                 failed = Some(err_msg.clone());
                 no_model = matches!(
                     &e, DaemonError::Turn(TurnError::Model(why)) if why.fails_over()
@@ -2287,7 +2318,6 @@ impl BackgroundScheduler {
         report: &mut TickReport,
     ) -> Option<CredentialWait> {
         let (mut waiting, mut held) = (None, 0);
-        self.close_again(arc, report);
         // Every copy of the agent has the same habits: one of them runs each.
         let copies = self.daemon.copies();
         let max_runs = self.config.max_runs_per_tick.max(1);
@@ -2537,6 +2567,7 @@ impl BackgroundScheduler {
             Err(e) => {
                 let err_msg = self.daemon.redactor().redact(&e.to_string());
                 report.errors.push(err_msg.clone());
+                self.close_failed(arc, &req.session, key, &err_msg, report);
                 ("failed".to_string(), 0, truncate_summary(&err_msg), false)
             }
         };
@@ -2693,6 +2724,8 @@ impl BackgroundScheduler {
                         ticked();
                     }
                 });
+                // The last runs have ended: a restart would forget what they couldn't write.
+                self.close_again(&mut TickReport::default());
             })
             .ok();
 
@@ -4033,6 +4066,107 @@ mod tests {
         let receipts = store.list_habit_receipts(Some("pulse")).unwrap();
         assert_eq!(receipts.len(), 2);
         assert!(receipts.iter().all(|r| r.outcome == "completed"));
+    }
+
+    #[test]
+    fn a_run_that_finds_the_store_locked_before_it_starts_is_put_off_and_not_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("not-started.ouro");
+        bundle(&root, true);
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+        let store = daemon.arc_store().unwrap();
+        let model = Arc::new(LocksAsItAnswers(Mutex::new(None), AtomicUsize::new(0)));
+        let scheduler = BackgroundScheduler::new(
+            Arc::clone(&daemon),
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+            SchedulerConfig::default(),
+        );
+
+        let connection = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(scheduler.tick().habits_ran.is_empty());
+        connection.execute_batch("COMMIT").unwrap();
+        assert_eq!(model.1.load(Ordering::SeqCst), 0);
+
+        assert_eq!(scheduler.tick().habits_ran, ["pulse"]);
+        assert_eq!(model.1.load(Ordering::SeqCst), 1);
+        assert_eq!(store.list_habit_receipts(Some("pulse")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_pause_does_not_hold_up_the_writes_that_end_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("paused-close.ouro");
+        bundle(&root, true);
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let (daemon, scheduler, _, _) =
+            answer_under_a_lock_that_outlasts_the_pass(&root, &clock, None);
+        let store = daemon.arc_store().unwrap();
+        assert!(store.list_habit_receipts(Some("pulse")).unwrap().is_empty());
+
+        daemon.set_paused(true).unwrap();
+        assert!(scheduler.tick().skipped_paused);
+        assert_eq!(store.list_habit_receipts(Some("pulse")).unwrap().len(), 1);
+    }
+
+    /// Locks the store as it is asked, and then fails.
+    struct LocksAndFails(LocksAsItAnswers);
+
+    impl ModelExecutor for LocksAndFails {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> std::result::Result<ModelStream, ModelError> {
+            self.0.complete(request, cancel)?;
+            Err(ModelError::InvalidRequest("made up".into()))
+        }
+    }
+
+    #[test]
+    fn a_turn_that_failed_under_a_lock_is_closed_with_its_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("failed-lock.ouro");
+        bundle(&root, false);
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let (locked, held) = std::sync::mpsc::channel();
+        let path = ouro_arc::bundle_db_path(&root);
+        let model = LocksAndFails(LocksAsItAnswers(
+            Mutex::new(Some(Box::new(move || {
+                let connection = rusqlite::Connection::open(path).unwrap();
+                connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+                locked.send(connection).unwrap();
+            }))),
+            AtomicUsize::new(0),
+        ));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+        let store = daemon.arc_store().unwrap();
+        let now = clock.now_ms();
+        store
+            .create_scheduled_task(&task_due("failed-lock", now, "every 30m", None))
+            .unwrap();
+        let scheduler = BackgroundScheduler::new(
+            Arc::clone(&daemon),
+            Arc::new(model) as Arc<dyn ModelExecutor>,
+            SchedulerConfig::default(),
+        );
+        scheduler.tick();
+        held.recv().unwrap().execute_batch("COMMIT").unwrap();
+        let key = format!("scheduled:failed-lock:{now}");
+        let turn = || store.turn_attempt(&key).unwrap().unwrap();
+        assert_eq!(
+            turn().status,
+            TurnStatus::Running,
+            "the lock did not outlast the pass"
+        );
+
+        scheduler.tick();
+        assert_eq!(turn().status, TurnStatus::Abandoned);
+        assert!(turn().last_error.unwrap().contains("made up"));
+        let receipts = store.list_habit_receipts(Some("failed-lock")).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].outcome, "failed");
     }
 
     #[test]
