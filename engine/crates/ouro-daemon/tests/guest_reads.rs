@@ -1132,6 +1132,7 @@ fn check_group_approval(family_only: bool) {
     turn.group = Some(GroupChat {
         name: Some("Orchard".into()),
         participants: vec![Participant {
+            saved: None,
             handle: "pat".into(),
             friend: Some(("Pat".into(), "pat".into())),
         }],

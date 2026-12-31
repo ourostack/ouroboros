@@ -1504,6 +1504,7 @@ fn sense_bridge_renders_group_chat_into_turn_context_never_system() {
         effective: Trust::Family,
     };
     let participant = |handle: &str, friend: Option<(&str, &str)>| Participant {
+        saved: None,
         handle: handle.into(),
         friend: friend.map(|(n, id)| (n.into(), id.into())),
     };

@@ -1,0 +1,3 @@
+- When someone new writes in iMessage, or is in a group chat, the agent looks up the people in that chat, and nobody else, in the contacts of the family member whose Messages it can read, on this Mac or another of its machines. It sees "saved as Kit in Pat's contacts" beside the number. A saved name never gives anyone trust.
+- A friend who writes from a new number or email is answered as that friend when the same contact card has an address already on their record, and the card's other addresses are added to that record. If a card fits two records, nothing is merged and the agent is told both names. An address that two people share identifies neither.
+- If the contacts can't be read, chats go on as before.

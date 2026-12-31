@@ -1,0 +1,4 @@
+- An agent that ran the first engine has a friend record, as an acquaintance, for everybody it was ever in a group with. Someone known only that way no longer gets a turn when they write to the agent directly, or in a group with no family member in it. In an iMessage group with a family member in it they are answered as before. People the agent has no record for are strangers everywhere, as before.
+- When someone writes to the agent directly and gets no turn, and your contacts have a name for their address or the agent has such an old record, the agent is woken, at most once a day, to ask you who they are, and then answers what they wrote. Nobody else's number does this.
+- Someone you shut out (`admissionState: revoked`) gets no turn, whatever trust their record has.
+- A friend who writes from a number that only a group knew is still recognised by their contact card, and the number moves to their own record.

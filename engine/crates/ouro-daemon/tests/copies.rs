@@ -7572,11 +7572,12 @@ mod only_one_has {
             );
         }
         assert!(home.host.wait_idle(Duration::from_secs(30)));
-        // Nothing of it stays on the way.
+        // Nothing of it stays on the way, nor of asking the other machine who the sender is.
         let until = std::time::Instant::now() + Duration::from_secs(30);
         while !left_of_calls(&w).is_empty() {
             assert!(std::time::Instant::now() < until, "{}", left_of_calls(&w));
             home.copies.make_calls();
+            other.copies.make_calls();
             std::thread::sleep(Duration::from_millis(100));
         }
 
@@ -7720,6 +7721,55 @@ mod only_one_has {
         let both = timed("text-2", &first);
         w.clock.advance(2 * 24 * 60 * MINUTE);
         timed("text-3", &both[1..]);
+    }
+
+    #[test]
+    fn a_friend_texting_from_a_new_number_is_known_by_a_card_on_the_other_machine() {
+        let w = World::new();
+        let kit = json!({"id": "kit", "name": "Kit", "trustLevel": "friend", "externalIds": [
+            {"provider": "imessage-handle", "externalId": "kit@example.test"}]});
+        for machine in ["mini", "studio"] {
+            std::fs::write(w.root(machine).join("friends/kit.json"), kit.to_string()).unwrap();
+        }
+        let home = w.home("mini");
+        std::fs::create_dir_all(home.join(".ouro-cli/imsg")).unwrap();
+        std::fs::write(home.join(".ouro-cli/imsg/imsg.sock"), "").unwrap();
+        let book = home.join("Library/Application Support/AddressBook");
+        std::fs::create_dir_all(&book).unwrap();
+        let book = rusqlite::Connection::open(book.join("AddressBook-v22.abcddb")).unwrap();
+        book.execute_batch(
+            "CREATE TABLE ZABCDRECORD (Z_PK INTEGER PRIMARY KEY, ZFIRSTNAME TEXT, ZLASTNAME TEXT,
+                 ZNICKNAME TEXT, ZORGANIZATION TEXT);
+             CREATE TABLE ZABCDPHONENUMBER (ZOWNER INTEGER, ZFULLNUMBER TEXT);
+             CREATE TABLE ZABCDEMAILADDRESS (ZOWNER INTEGER, ZADDRESS TEXT);
+             INSERT INTO ZABCDRECORD (Z_PK, ZFIRSTNAME) VALUES (1, 'Kit');
+             INSERT INTO ZABCDPHONENUMBER VALUES (1, '(555) 010-0001');
+             INSERT INTO ZABCDEMAILADDRESS VALUES (1, 'kit@example.test');",
+        )
+        .unwrap();
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let up = [&first, &second];
+        w.pass(MINUTE, &up);
+
+        let from = |number: &str, id: &str| {
+            let mut message = w.message(id);
+            message.sender_external_id = number.into();
+            message.conversation_id = format!("iMessage;-;{number}");
+            message
+        };
+        // A stranger until the turn has read the card.
+        let ack = second.sense.send_inbound(&from("+15550100001", "from-kit"));
+        assert!(!ack.unwrap().accepted);
+        let until = std::time::Instant::now() + Duration::from_secs(120);
+        while total(&up, "question from-kit") == 0 {
+            assert!(std::time::Instant::now() < until, "Kit was never answered");
+            w.pass(15 * SECOND, &up);
+            for copy in up {
+                copy.copies.make_calls();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(total(&up, "question from-kit"), 1);
     }
 
     #[test]

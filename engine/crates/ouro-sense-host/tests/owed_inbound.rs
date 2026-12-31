@@ -16,7 +16,8 @@ use crate::common::*;
 use ouro_arc::{ArcStore, InboundEvent};
 use ouro_core::exec::{CancelToken, Clock, ManualClock, Trust};
 use ouro_core::telemetry::MemorySink;
-use ouro_sense_host::config::HostConfig;
+use ouro_sense_host::config::{HostConfig, TransportBinding};
+use ouro_sense_host::contacts::{Card, Contacts};
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Host, HostParts, OWED_WINDOW_MS, owed_orientation};
 use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner};
@@ -27,6 +28,7 @@ use std::sync::{Arc, Mutex, mpsc};
 /// 2026-12-20T15:00:00Z, when the group's first message failed.
 const T15: u64 = 1_797_778_800_000;
 const HOUR: u64 = 60 * 60 * 1000;
+const KIT: &str = "kit@example.test";
 const OWNER_CHAT: &str = "dm;-;owner";
 const GROUP: &str = "group;+;book-club";
 
@@ -121,6 +123,11 @@ fn start_with(
     let sink = Arc::new(MemorySink::default());
     let mut people = friends();
     people.push(friend("juno", Trust::Friend, "chat-dm", "juno-ext"));
+    people.push(friend("kit", Trust::Friend, "imessage-handle", KIT));
+    let mut grouped = friend("g-1", Trust::Acquaintance, "imessage-handle", GROUPED);
+    let group = friend("g-1", Trust::Acquaintance, "imessage-handle", "group:g1");
+    grouped.external_ids.extend(group.external_ids);
+    people.push(grouped);
     let host = Host::new(HostParts {
         config: cfg,
         store: store.clone(),
@@ -1763,5 +1770,164 @@ fn a_chat_that_waits_for_a_turn_answers_what_it_owes_in_that_turn_only() {
     );
     assert!(owed(&d).is_empty());
     assert_eq!(over(&d, 3 * HOUR), 0, "answered once");
+    stop(d, client);
+}
+
+/// A number that only Kit's contact card ties to them.
+const NUMBER: &str = "+15550100001";
+/// Another of Kit's, which has a record that only says it was in a group.
+const GROUPED: &str = "+15550100002";
+
+/// Contacts that say `0` when it holds an error, and who has [`NUMBER`] otherwise. They can't save
+/// the number to Kit's record.
+struct Cards(Arc<Mutex<Option<&'static str>>>, Mutex<usize>);
+
+impl Contacts for Cards {
+    fn cards(&self, _: &[String]) -> Result<Vec<Card>, String> {
+        *self.1.lock().unwrap() += 1;
+        match *self.0.lock().unwrap() {
+            Some(why) => Err(why.into()),
+            None => Ok(vec![Card {
+                name: "Kit".into(),
+                whose: None,
+                addresses: vec![NUMBER.into(), GROUPED.into(), KIT.into()],
+                shared: Vec::new(),
+            }]),
+        }
+    }
+
+    fn link(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("not saved".into())
+    }
+}
+
+fn imessage(cfg: &mut HostConfig) {
+    cfg.senses[0].transports.push(TransportBinding {
+        transport: "imessage".into(),
+        trust_ceiling: Trust::Family,
+    });
+}
+
+/// Kit's message `from` a number was given up, and the daemon that starts next can't read the
+/// contacts for `why`. Returns what was sent once they can be read.
+fn after_contacts_failed_with(why: &'static str, from: &str) -> Vec<String> {
+    let (well, failing) = (Arc::new(Mutex::new(false)), Arc::new(Mutex::new(None)));
+    let (runner, _) = stuck_until(&well, "Yes, Thursday works.");
+    let d = start_with(None, "v1", runner.clone(), T15, imessage);
+    let cards = || Arc::new(Cards(failing.clone(), Mutex::default()));
+    d.rig.host.set_contacts(cards(), T);
+    let (client, _) = connected(&d);
+    let mut message = in_group("e1", from, "Thursday?");
+    message.transport = "imessage".into();
+    send(&d, &client, &message);
+    over(&d, 10 * MINUTE);
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up, and owed");
+
+    *failing.lock().unwrap() = Some(why);
+    *well.lock().unwrap() = true;
+    let now = d.clock.now_ms();
+    let d = start_with(Some(stop(d, client)), "v1", runner, now, imessage);
+    let book = cards();
+    d.rig.host.set_contacts(book.clone(), T);
+    let (client, rec) = connected(&d);
+    over(&d, HOUR);
+    assert!(*book.1.lock().unwrap() > 0, "it was tried");
+    assert!(sent_to(&rec, GROUP).is_empty());
+
+    *failing.lock().unwrap() = None;
+    over(&d, 3 * HOUR);
+    let sent = sent_to(&rec, GROUP);
+    stop(d, client);
+    sent
+}
+
+/// As when the Mac with the contacts is asleep: that doesn't say its sender is a stranger.
+#[test]
+fn contacts_that_could_not_be_read_do_not_end_the_tries() {
+    for from in [NUMBER, GROUPED] {
+        let sent = after_contacts_failed_with("asleep", from);
+        assert_eq!(sent, ["Yes, Thursday works."], "{from}");
+    }
+}
+
+/// No family member's contacts are kept anywhere any more, so nothing is left to wait for.
+#[test]
+fn having_no_contacts_ends_the_tries_at_a_stranger() {
+    for from in [NUMBER, GROUPED] {
+        assert!(after_contacts_failed_with("", from).is_empty(), "{from}");
+    }
+}
+
+/// `messages` were given up with the contacts read, and the daemon that starts next can't read
+/// them, though its model is well.
+fn restarted_without_contacts(
+    messages: &[InboundParams],
+    failing: &Arc<Mutex<Option<&'static str>>>,
+) -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
+    let well = Arc::new(Mutex::new(false));
+    let (runner, seen) = stuck_until(&well, "Yes, that works.");
+    let d = start_with(None, "v1", runner.clone(), T15, imessage);
+    let cards = || Arc::new(Cards(failing.clone(), Mutex::default()));
+    d.rig.host.set_contacts(cards(), T);
+    let (client, _) = connected(&d);
+    for message in messages {
+        send(&d, &client, message);
+        over(&d, 10 * MINUTE);
+    }
+    assert_eq!(owed(&d), [(GROUP.to_string(), messages.len())]);
+    *failing.lock().unwrap() = Some("asleep");
+    *well.lock().unwrap() = true;
+    seen.lock().unwrap().clear();
+    let now = d.clock.now_ms();
+    let d = start_with(Some(stop(d, client)), "v1", runner, now, imessage);
+    d.rig.host.set_contacts(cards(), T);
+    let (client, rec) = connected(&d);
+    (d, client, rec, seen)
+}
+
+/// The newer message waits for the contacts, and an older one from someone known doesn't wait with
+/// it until nobody owes it an answer any more.
+#[test]
+fn a_message_that_waits_for_the_contacts_holds_up_no_older_one() {
+    let from = |key: &str, who: &str, text: &str| {
+        let mut message = in_group(key, who, text);
+        message.transport = "imessage".into();
+        message
+    };
+    let messages = [from("e1", KIT, "Thursday?"), from("e2", NUMBER, "Friday?")];
+    let failing = Arc::default();
+    let (d, client, rec, seen) = restarted_without_contacts(&messages, &failing);
+    over(&d, 5 * HOUR);
+    assert_eq!(sent_to(&rec, GROUP).len(), 1);
+    let turns = owed_turns(&seen);
+    assert!(turns.iter().all(|t| t.contains("Thursday?")), "{turns:?}");
+    assert!(!turns.iter().any(|t| t.contains("Friday?")), "{turns:?}");
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+
+    *failing.lock().unwrap() = None;
+    over(&d, 3 * HOUR);
+    assert_eq!(sent_to(&rec, GROUP).len(), 2);
+    assert!(owed_turns(&seen).last().unwrap().contains("Friday?"));
+    stop(d, client);
+}
+
+/// "Scrap that" is never left out of the answer to what it was about.
+#[test]
+fn what_one_person_wrote_is_answered_together_once_the_contacts_are_read() {
+    let messages = [("e1", "Dinner at 7?"), ("e2", "Scrap that")].map(|(key, text)| {
+        let mut message = in_group(key, NUMBER, text);
+        message.transport = "imessage".into();
+        message
+    });
+    let failing = Arc::default();
+    let (d, client, rec, seen) = restarted_without_contacts(&messages, &failing);
+    over(&d, 5 * HOUR);
+    assert!(sent_to(&rec, GROUP).is_empty());
+    *failing.lock().unwrap() = None;
+    over(&d, 3 * HOUR);
+    assert_eq!(sent_to(&rec, GROUP).len(), 1);
+    let turns = owed_turns(&seen);
+    let both = |t: &String| t.contains("Dinner at 7?") && t.contains("Scrap that");
+    assert!(!turns.is_empty() && turns.iter().all(both), "{turns:?}");
     stop(d, client);
 }
