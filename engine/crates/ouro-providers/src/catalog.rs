@@ -10,11 +10,18 @@ use ouro_core::exec::{Clock, Effort, ModelError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 pub const DEFAULT_TTL_MS: u64 = 6 * 60 * 60 * 1000;
 /// After a failed fetch, wait this long before asking again (so a dead endpoint is not hammered).
 pub const FAILURE_BACKOFF_MS: u64 = 60 * 1000;
+/// How long others wait for a listing one of them is reading before one of them asks again. As long
+/// as a chat's request may be silent (Ari, #4823, 2026-12-28), so that its second request isn't
+/// stuck behind the first.
+const STUCK_MS: u64 = 30_000;
+/// How soon a stuck listing is seen; a guess nobody can feel, not a limit.
+const LOOK_EVERY: Duration = Duration::from_millis(10);
 const MAX_MODELS: usize = 4096;
 const BODY_LIMIT: u64 = 16 * 1024 * 1024;
 
@@ -441,6 +448,10 @@ struct State {
     models: HashMap<String, Discovered>,
     fetched_at: Option<u64>,
     last_failure: Option<(u64, ModelError)>,
+    /// Since when the newest listing is being read.
+    reading: Option<u64>,
+    /// How many were read or are being read.
+    reads: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -464,6 +475,7 @@ pub struct ModelCatalog {
     routes_requests: bool,
     preference: Vec<EndpointFamily>,
     state: Mutex<State>,
+    read: Condvar,
 }
 
 impl ModelCatalog {
@@ -488,6 +500,7 @@ impl ModelCatalog {
                 EndpointFamily::ChatCompletions,
             ],
             state: Mutex::new(State::default()),
+            read: Condvar::new(),
         }
     }
 
@@ -513,27 +526,59 @@ impl ModelCatalog {
         self
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+    fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn fetch(&self, state: &mut State) -> Result<usize, ModelError> {
+    /// The state once nobody is reading a listing, or once the one being read is stuck.
+    fn settled(&self) -> MutexGuard<'_, State> {
+        let mut state = self.state();
+        while let Some(since) = state.reading
+            && self.clock.now_ms().saturating_sub(since) < STUCK_MS
+        {
+            let woken = self.read.wait_timeout(state, LOOK_EVERY);
+            state = woken.unwrap_or_else(|e| e.into_inner()).0;
+        }
+        state
+    }
+
+    /// Reads the listing without holding the state, so a stuck one stops nobody else.
+    fn fetch<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+    ) -> (MutexGuard<'a, State>, Result<usize, ModelError>) {
         let now = self.clock.now_ms();
+        state.reads += 1;
+        let this = state.reads;
+        state.reading = Some(now);
+        drop(state);
         let result = self.fetch_listing();
-        match result {
+        let mut state = self.state();
+        let newest = state.reads == this;
+        if newest {
+            state.reading = None;
+            self.read.notify_all();
+        }
+        let result = match result {
             Ok(models) => {
                 let n = models.len();
-                remember_listing(&self.provider, &models);
-                state.models = models;
-                state.fetched_at = Some(now);
-                state.last_failure = None;
+                // A stuck one can come back after a newer one did.
+                if state.fetched_at.is_none_or(|at| at <= now) {
+                    remember_listing(&self.provider, &models);
+                    state.models = models;
+                    state.fetched_at = Some(now);
+                    state.last_failure = None;
+                }
                 Ok(n)
             }
             Err(e) => {
-                state.last_failure = Some((self.clock.now_ms(), e.clone()));
+                if newest {
+                    state.last_failure = Some((self.clock.now_ms(), e.clone()));
+                }
                 Err(e)
             }
-        }
+        };
+        (state, result)
     }
 
     fn fetch_listing(&self) -> Result<HashMap<String, Discovered>, ModelError> {
@@ -557,15 +602,14 @@ impl ModelCatalog {
 
     /// Forces a re-fetch (the `ouro provider refresh` path); returns the number of models listed.
     pub fn refresh(&self) -> Result<usize, ModelError> {
-        let mut state = self.state();
-        self.fetch(&mut state)
+        self.fetch(self.settled()).1
     }
 
     /// Asks `/models` now: the URL it asked and the ids it lists, sorted. What `doctor` checks a
     /// lane's model against.
     pub fn offered(&self) -> Result<(String, Vec<String>), ModelError> {
-        let mut state = self.state();
-        self.fetch(&mut state)?;
+        let (state, read) = self.fetch(self.settled());
+        read?;
         let url = self
             .discovery
             .lock()
@@ -585,9 +629,11 @@ impl ModelCatalog {
             .is_some()
     }
 
-    fn ensure_fresh(&self, state: &mut State) {
+    /// The state with a new enough listing, or with what kept this from reading one.
+    fn fresh(&self) -> (MutexGuard<'_, State>, Result<(), ModelError>) {
+        let state = self.settled();
         if !self.has_discovery() {
-            return;
+            return (state, Ok(()));
         }
         let now = self.clock.now_ms();
         let fresh = state
@@ -601,25 +647,30 @@ impl ModelCatalog {
             };
             now.saturating_sub(*at) < FAILURE_BACKOFF_MS.max(requested)
         });
-        if !fresh && !backing_off {
-            let _ = self.fetch(state);
+        if fresh || backing_off {
+            return (state, Ok(()));
         }
+        let (state, read) = self.fetch(state);
+        (state, read.map(drop))
     }
 
     /// Metadata for `model`: every field the provider reported is `Discovered`; omitted fields,
     /// unlisted models and failed fetches fall back to the static table per field.
     pub fn info(&self, model: &str) -> ModelInfo {
-        let mut state = self.state();
-        self.ensure_fresh(&mut state);
+        let (state, _) = self.fresh();
         self.resolve(model, &state)
     }
 
     /// A failed listing must not turn the provider default into a guessed route.
     pub(crate) fn routing_info(&self, model: &str) -> Result<ModelInfo, ModelError> {
-        let mut state = self.state();
-        let missing_route = state.models.get(model).is_none_or(|d| d.endpoint.is_none())
-            && static_lookup(model).endpoint.is_none();
-        if missing_route && let Some((at, error)) = &state.last_failure {
+        let mut state = self.settled();
+        let missing_route = |state: &State| {
+            state.models.get(model).is_none_or(|d| d.endpoint.is_none())
+                && static_lookup(model).endpoint.is_none()
+        };
+        if missing_route(&state)
+            && let Some((at, error)) = &state.last_failure
+        {
             if !self.has_discovery() {
                 return Ok(self.resolve(model, &state));
             }
@@ -634,11 +685,18 @@ impl ModelCatalog {
                 return Err(error.clone());
             }
             // A forced refresh can fail while the old listing is fresh but lacks this route.
-            self.fetch(&mut state)?;
+            let read;
+            (state, read) = self.fetch(state);
+            read?;
         } else {
-            self.ensure_fresh(&mut state);
-            if missing_route && let Some((_, error)) = &state.last_failure {
-                return Err(error.clone());
+            drop(state);
+            let read;
+            (state, read) = self.fresh();
+            if missing_route(&state) {
+                read?;
+                if let Some((_, error)) = &state.last_failure {
+                    return Err(error.clone());
+                }
             }
         }
         Ok(self.resolve(model, &state))
@@ -652,8 +710,7 @@ impl ModelCatalog {
     /// Every listed model resolved through `info`, sorted by id.
     pub fn list(&self) -> Vec<ModelInfo> {
         let mut ids: Vec<String> = {
-            let mut state = self.state();
-            self.ensure_fresh(&mut state);
+            let (state, _) = self.fresh();
             state.models.keys().cloned().collect()
         };
         ids.sort();
