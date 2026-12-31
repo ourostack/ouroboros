@@ -42,6 +42,8 @@ pub(crate) struct SignIns {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) sink: Arc<dyn TelemetrySink>,
     pub(crate) stopping: CancelToken,
+    /// Cancelled once the daemon is about to be replaced: each turn leaves at the end of its step.
+    pub(crate) leaving: CancelToken,
 }
 
 impl SignIns {
@@ -376,12 +378,22 @@ where
         Ok(taken)
     }
 
+    /// Whether the turn leaves here, between two of its steps, for the next daemon to go on with.
+    /// Only a turn with a journal entry can: a sub-agent's steps are saved nowhere.
+    fn leaves(&self, sign_ins: &SignIns) -> bool {
+        self.waiter.is_some() && sign_ins.leaving.is_cancelled()
+    }
+
     fn check_stop(&self, sign_ins: &SignIns, cancel: &CancelToken) -> Result<(), ModelError> {
         if sign_ins.stopping.is_cancelled() {
             return Err(self.leave("the daemon is stopping"));
         }
+        // One that somebody stopped is over, and must not come back in the next daemon.
         if cancel.is_cancelled() {
             return Err(ModelError::Cancelled);
+        }
+        if self.leaves(sign_ins) {
+            return Err(self.leave("the daemon is about to restart"));
         }
         Ok(())
     }
@@ -463,6 +475,9 @@ where
         let Some(sign_ins) = &self.sign_ins else {
             return self.model.complete(request, cancel);
         };
+        if self.leaves(sign_ins) && !cancel.is_cancelled() {
+            return Err(self.leave("the daemon is about to restart"));
+        }
         let ask = || {
             let Some((model, name)) = self.moved() else {
                 return self.model.complete(request, cancel);

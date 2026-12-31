@@ -138,7 +138,9 @@ pub use heart::scheduler::{
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
 };
-pub use ouro_sandbox::{booted_at, holds_lock, stop_foreground, stop_if_told, watch_for_stop};
+pub use ouro_sandbox::{
+    booted_at, holds_lock, stop_foreground, stop_if_told, stop_self, watch_for_stop,
+};
 #[cfg(windows)]
 pub use ouro_sandbox::{install_windows_shell, observe_foreground_exit, uninstall_windows_shell};
 pub use ouro_sense_sdk::ActionName;
@@ -1245,6 +1247,22 @@ impl Drop for OwnTurnListing<'_> {
 
 type PluginFetcher = Arc<dyn Fn(&Path, &[String]) -> std::result::Result<(), String> + Send + Sync>;
 
+/// Counts a turn until it is settled, however it ends.
+struct Unsettled<'a>(&'a AtomicUsize);
+
+impl<'a> Unsettled<'a> {
+    fn one_more(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Unsettled<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct Daemon {
     /// The bundle versions the daemon has run on, oldest first; [`Daemon::bundle`] is the
     /// newest.
@@ -1318,6 +1336,11 @@ pub struct Daemon {
     foreground: Option<Arc<interruptions::Foreground>>,
     /// Cancelled once the daemon starts to stop, so a turn waiting to start ends its wait.
     stopping: CancelToken,
+    /// Cancelled once the daemon is about to be replaced ([`Self::let_turns_go`]).
+    leaving: CancelToken,
+    /// How many turns of its own (not the sense host's), and approved calls that go on without one,
+    /// the daemon has taken and not yet settled in the journal. A turn's listing ends before that.
+    unsettled: AtomicUsize,
     /// How often each sense was restarted for being silent, when it last was, and whether the agent
     /// was told.
     silent_restarts: Mutex<HashMap<String, (u32, u64, bool)>>,
@@ -2923,6 +2946,8 @@ impl Daemon {
             serves: AtomicBool::new(false),
             foreground: None,
             stopping: CancelToken::new(),
+            leaving: CancelToken::new(),
+            unsettled: AtomicUsize::new(0),
             silent_restarts: Mutex::default(),
             logs_providers: AtomicBool::new(false),
             in_doubt: Mutex::default(),
@@ -4812,6 +4837,19 @@ impl Daemon {
         ))
     }
 
+    /// Has every turn leave at the end of the step it is in, for the daemon that replaces this one
+    /// to go on with, and starts no other. It can't be taken back. Sub-agents and approved calls
+    /// run on, since nothing could go on with those.
+    pub(crate) fn let_turns_go(&self) {
+        self.leaving.cancel();
+    }
+
+    /// How many turns this process runs or hasn't settled yet, the sense host's among them.
+    pub(crate) fn turns_unsettled(&self, sense_host: Option<&Host>) -> usize {
+        let chats = sense_host.map_or(0, |host| host.active_turns_snapshot().len());
+        self.unsettled.load(Ordering::SeqCst) + chats
+    }
+
     /// Whether [`Self::interrupted_turns`] left turns whose process may still live.
     pub(crate) fn has_turns_in_doubt(&self) -> bool {
         #[cfg(windows)]
@@ -6307,6 +6345,7 @@ impl Daemon {
             clock: Arc::clone(&self.clock),
             sink: self.log_sink(),
             stopping: self.stopping.clone(),
+            leaving: self.leaving.clone(),
         }
     }
 }
@@ -6466,11 +6505,15 @@ impl Daemon {
     /// Waits while `lane`'s model can't be asked yet, however long that takes, and looks again at
     /// an edited `agent.json` too. Called before a turn starts, so the wait uses none of its
     /// attempts and a restart takes it up as new. Over at once when the turn is stopped. False when
-    /// the daemon stops first.
+    /// the daemon stops first, or lets its turns go.
     pub(crate) fn wait_for_model(&self, lane: LaneName, model: &dyn ModelExecutor) -> bool {
         // Dropping the last look's wait only after the next one is noted keeps when it began.
         let mut _waiting = None;
         while !model.stopped() {
+            // It is for the next daemon, which finds it as it came in. One somebody stopped isn't.
+            if self.leaving.is_cancelled() {
+                return false;
+            }
             let Some(unread) = self.not_yet(lane, model) else {
                 break;
             };
@@ -7258,6 +7301,7 @@ impl Daemon {
         }
         preparation.next(Phase::Journal);
         let arc = &shared.arc;
+        let _unsettled = Unsettled::one_more(&self.unsettled);
         let now = self.clock.now_ms();
         let key = req
             .inbound_key
@@ -7932,6 +7976,10 @@ impl Daemon {
                 ])),
             )
         };
+        let active_tools: Arc<dyn ToolExecutor> = Arc::new(hands::last_calls::LastCalls::new(
+            active_tools,
+            self.leaving.clone(),
+        ));
         if cut_off.is_some() {
             resume::restore_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
@@ -8306,6 +8354,24 @@ impl Daemon {
         }
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         if outcome.is_err() && waits.left() {
+            // Being stopped kills the commands that run, so what a step made then isn't whole.
+            if self.leaving.is_cancelled()
+                && !self.stopping.is_cancelled()
+                && !ouro_sandbox::told_to_stop()
+                && let Err(error) = shared.arc.note_let_go(key)
+            {
+                // The next attempt is then told that it was cut off, and goes on all the same.
+                self.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "let_go_not_noted",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("inbound_key", key)
+                    .attr("error", error.to_string()),
+                );
+            }
             return Ok(report(key, "in_progress", ""));
         }
         let outcome = outcome
@@ -8945,6 +9011,10 @@ impl Daemon {
         let approved = checkpoint
             .as_ref()
             .filter(|cp| answer.approved && cp.stage.is_pending());
+        // The next daemon takes the answer, rather than this one starting what the stop cuts off.
+        if self.leaving.is_cancelled() && !cancel.is_cancelled() {
+            return early_err(DaemonError::ApprovalStillWaits);
+        }
         let active_tools = match approved {
             Some(cp) => {
                 let ready = hands::approved_call::once_started(
@@ -9209,6 +9279,7 @@ impl Daemon {
         model: Arc<dyn ModelExecutor>,
         listed: impl FnOnce(&TurnMailbox),
     ) -> Result<TurnReport> {
+        let _unsettled = Unsettled::one_more(&self.unsettled);
         let mut req = TurnRequest::new(session, "");
         req.lane = lane;
         req.trust = answer.actor_trust;
@@ -9354,6 +9425,76 @@ mod approval_durability_tests {
         let text = std::fs::read_to_string(note.path()).unwrap();
         std::fs::write(note.path(), text.replace("unsaved:family:", "unsaved:")).unwrap();
         assert_eq!(held(), (Trust::Family, Some(Trust::Own)));
+    }
+
+    #[test]
+    fn once_turns_are_let_go_a_waiting_one_is_kept_and_a_stopped_one_is_over() {
+        struct Stopped(bool);
+        impl ModelExecutor for Stopped {
+            fn stopped(&self) -> bool {
+                self.0
+            }
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                _: &CancelToken,
+            ) -> std::result::Result<ModelStream, ModelError> {
+                unreachable!("nothing is asked")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(make_test_bundle(dir.path())).unwrap();
+        let goes_on = |stopped| daemon.wait_for_model(LaneName::Outward, &Stopped(stopped));
+        assert!(goes_on(false) && goes_on(true));
+        daemon.let_turns_go();
+        assert!(!goes_on(false), "the next daemon has it");
+        assert!(
+            goes_on(true),
+            "this one ends it, so that it never comes back"
+        );
+    }
+
+    #[test]
+    fn an_approval_given_once_turns_are_let_go_waits_for_the_next_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let daemon = Daemon::open(make_test_bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(runs.clone())));
+        let daemon = Arc::new(daemon);
+        let model = Arc::new(SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        });
+        let mut req = TurnRequest::new("sess-late", "ship v9");
+        req.trust = Trust::Family;
+        let asked = daemon
+            .run_turn_unjournaled_arc(&req, model.clone(), CancelToken::new())
+            .unwrap();
+        let approval = asked.approval.expect("approval payload");
+        let answer = ApprovalAnswer {
+            checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+            digest: approval["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        daemon.let_turns_go();
+        for approved in [true, false] {
+            let answer = ApprovalAnswer {
+                approved,
+                ..answer.clone()
+            };
+            let outward = LaneName::Outward;
+            let said = daemon.resume_approval(&answer, "sess-late", outward, model.clone(), |_| {});
+            assert!(matches!(said, Err(DaemonError::ApprovalStillWaits)));
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert_eq!(daemon.turns_unsettled(None), 0);
+        let store = daemon.arc_store().unwrap();
+        assert_eq!(
+            store.list_approvals(None).unwrap().len(),
+            1,
+            "it still waits"
+        );
     }
 
     #[test]
