@@ -1705,7 +1705,6 @@ impl<L: Fn(&str)> crate::ouro_update::Job for OuroJob<L> {
         if let Some(did) = &did {
             (self.log)(&format!("ouro: {}", did.says));
         }
-        lock(&self.passes).running = false;
         did
     }
 
@@ -1724,6 +1723,8 @@ impl<L: Fn(&str)> crate::ouro_update::Job for OuroJob<L> {
 
     fn keep_retry(&self, retry: &crate::ouro_update::Retry) {
         crate::ouro_update::keep_retry(&self.home, retry);
+        // Only now, or the job could end before the gap is kept.
+        lock(&self.passes).running = false;
     }
 }
 

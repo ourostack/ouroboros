@@ -538,9 +538,8 @@ fn tag_list_url(repo: &str) -> String {
     format!("https://github.com/{repo}.git/git-upload-pack")
 }
 
-/// What `ouro-v2` releases' tags start with. The list without that prefix
-/// has every pull request in it: 606 KB against 12 KB (measured 2026-12-31), too much to read
-/// every minute.
+/// What the tags of `ouro-v2`'s releases start with. Asked for every ref instead, git also lists
+/// all pull requests: 606 KB against 12 KB (measured 2026-12-31), too much to read every minute.
 const V2_TAGS: &str = "refs/tags/v2-";
 
 /// git's request, by protocol version 2, for the refs that start with any of `prefixes`.

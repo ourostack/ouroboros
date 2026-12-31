@@ -50,7 +50,7 @@ pub(crate) struct Kept {
     #[serde(default)]
     pub held: Option<String>,
     #[serde(default)]
-    retry: Retry,
+    pub retry: Retry,
 }
 
 /// How long repeated passes wait, kept so that the next hourly job goes on from it.
@@ -218,7 +218,8 @@ pub(crate) fn installed(home: &Path) -> Option<String> {
 pub(crate) trait Job {
     fn now_ms(&self) -> u64;
     fn pause(&self, time: Duration);
-    /// Whether another pass may start. The job then lasts until that pass is over.
+    /// Whether another pass may start. The job then lasts until that pass is over and
+    /// [`Job::keep_retry`] has kept what to do next.
     fn begin(&self) -> bool;
     /// Runs a pass when it is ouro-v2's to run. `again` when this job has run one already.
     fn pass(&self, again: bool) -> Option<Kept>;
@@ -321,21 +322,25 @@ pub(crate) fn watch(job: &dyn Job) {
             let (over, open): (Vec<_>, Vec<_>) = ahead
                 .into_iter()
                 .partition(|r| number(&r.version) <= refused);
+            let wanted = open
+                .iter()
+                .find(|r| retry.wanted.as_ref() == Some(&r.version))
+                .map(|r| r.commit.clone());
             let Some(newest) = open.into_iter().next_back() else {
                 continue;
             };
-            let base = over.last().map_or(installed, |r| r.commit.clone());
-            if !asked.urgent(job, base, &newest.commit) {
-                continue;
+            if wanted.is_some() && due {
+                break;
             }
-            if retry.wanted.as_ref() != Some(&newest.version) {
+            // An ordinary release after the wanted one is no reason to try sooner.
+            let base = wanted
+                .or(over.last().map(|r| r.commit.clone()))
+                .unwrap_or(installed);
+            if base != newest.commit && asked.urgent(job, base, &newest.commit) {
                 retry = Retry {
                     gap_ms: 0,
                     wanted: Some(newest.version),
                 };
-                break;
-            }
-            if due {
                 break;
             }
         }
@@ -963,9 +968,26 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         };
         assert_eq!(hour(&|_| Ok(3), &older, &[3]).0, [0, 1]);
         // The urgent one's pass finds a newer one, whose tag comes later.
-        let newest = |minute| Ok(if minute < 10 { 2 } else { 3 });
-        let newer = |_| "rejected: v3 failed its pre-activation check: no detail";
-        assert_eq!(hour(&newest, &newer, &[2]).0, [0]);
+        let newest = |minute| {
+            Ok(match minute {
+                0..5 => 1,
+                5..10 => 2,
+                _ => 3,
+            })
+        };
+        let newer = |minute| match minute {
+            0..5 => "current: v1",
+            _ => "rejected: v3 failed its pre-activation check: no detail",
+        };
+        assert_eq!(hour(&newest, &newer, &[2]).0, [0, 5]);
+    }
+
+    #[test]
+    fn ordinary_ouro_releases_do_not_hurry_an_urgent_one_that_keeps_failing() {
+        let every_5 = |minute| Ok(2 + minute / 5);
+        let broken = |_| "install-failed: the disk is full";
+        let passes = hour(&every_5, &broken, &[2]).0;
+        assert_eq!(passes, [0, 1, 2, 3, 5, 9, 17, 33]);
     }
 
     #[test]
