@@ -4,7 +4,7 @@
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
-use super::hand_off;
+use super::{coding_tools, hand_off};
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::cards::is_card;
 use crate::heart::copies::{For, Place, Watch, abroad, home_name, machines};
@@ -57,6 +57,9 @@ fn soonest(next: &str) -> Value {
          to it, have a run pass long work to a job of its own."
     ))
 }
+
+/// What a list shows of a task that comes from the job itself.
+const FROM_JOB: [&str; 2] = ["asks", "coding_tool"];
 
 const WHOLE_HABIT: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
     list_scheduled_tasks with the habit's `id` shows it whole in `last_receipt`.";
@@ -135,6 +138,14 @@ pub type IsCard = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Looks cards up on the desks of the agent in `root`.
 pub fn cards_of(root: std::path::PathBuf) -> IsCard {
     Arc::new(move |id| is_card(&root, id))
+}
+
+/// The notes for those of `parts` in which a link's key is hidden.
+fn hidden_note(parts: &[(&Value, &str)]) -> Option<String> {
+    let hidden = |part: &Value| part.to_string().contains(ouro_core::redact::LINK_KEY);
+    let notes = parts.iter().filter(|(part, _)| hidden(part));
+    let notes: Vec<&str> = notes.map(|(_, note)| *note).collect();
+    (!notes.is_empty()).then(|| notes.join(" "))
 }
 
 /// `fields` without those that say nothing.
@@ -283,6 +294,11 @@ impl ScheduleTools {
             "target_conversation_id": task.target_conversation_id,
             "machine": machine,
             "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
+            "coding_tool": hand_off::of(&self.store, &task.id).and_then(|job| job.tool).map(|run| said(json!({
+                "name": run.name,
+                "cwd": run.cwd,
+                "shows": (!run.text.is_empty()).then(|| self.brief(&run.text)),
+            }))),
             "watch": watch.map(|m| said(json!({
                 "wake_on": m.wake_on,
                 "job_id": (m.wake_on != WakeOn::Event).then_some(&m.job_id),
@@ -517,13 +533,73 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
-    fn hand_off(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    /// Hides the keys of the links in `task` unless `ctx`'s chat made it. Says whether it did.
+    fn hide_keys(&self, task: &mut ScheduledTask, ctx: &ToolContext) -> bool {
+        let own = alarms::made_here(&self.store, task, ctx);
+        if !own {
+            task.title = ouro_core::redact::hide_link_keys(&task.title);
+            task.prompt = ouro_core::redact::hide_link_keys(&task.prompt);
+            // A watch's holds its pattern.
+            task.schedule = ouro_core::redact::hide_link_keys(&task.schedule);
+        }
+        own
+    }
+
+    fn coding_tools(&self) -> Option<coding_tools::Tools> {
+        Some(coding_tools::Tools {
+            root: self.bundle_root.clone()?,
+            jobs: Arc::clone(self.jobs.as_ref()?),
+            redactor: Arc::clone(&self.redactor),
+        })
+    }
+
+    /// Cancels job `id`, which a coding tool does, and stops the tool.
+    fn cancel_coding_tool(
+        &self,
+        id: &str,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
+        let held = coding_tools::hold(id);
+        let scanning = monitors::scanning();
+        hand_off::cancelled(&self.store, &held, id)?;
+        let task = self.store.cancel_scheduled_task(id);
+        let mut task = task.map_err(|e| e.to_string())?;
+        // The tool may take minutes to stop, and no scan can start it again now.
+        drop(scanning);
+        let (now_ms, tools) = (self.clock.now_ms(), self.coding_tools());
+        let job = hand_off::stop(&self.store, &held, now_ms, id, tools.as_ref(), cancel);
+        if let Some(hook) = &self.on_arc_write {
+            hook();
+        }
+        let mut payload = json!({"cancelled": true, "job": job});
+        if !self.hide_keys(&mut task, ctx) {
+            payload["job"] = hand_off::hide_from_others(&self.store, id, &payload["job"]);
+        }
+        payload["task"] = json!(task);
+        let notes = [
+            (&payload["task"], WHOLE_TASK),
+            (&payload["job"], hand_off::WHOLE_JOB),
+        ];
+        if let Some(note) = hidden_note(&notes) {
+            payload["hidden"] = json!(note);
+        }
+        Ok(self.scrub(&payload))
+    }
+
+    fn hand_off(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         let now_ms = self.clock.now_ms();
         let host = self
             .sense_host
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        let tools = self.coding_tools();
         let done = hand_off::call(
             &self.store,
             host.as_ref(),
@@ -532,7 +608,10 @@ impl ScheduleTools {
             now_ms,
             input,
             ctx,
-        )?;
+            tools.as_ref(),
+            cancel,
+        )
+        .map_err(|e| self.redactor.redact(&e))?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -678,7 +757,7 @@ impl ScheduleTools {
                 continue;
             }
             let last_receipt = self.store.latest_habit_receipt(&task.id).ok().flatten();
-            scheduled_tasks.push(json!({
+            let mut whole = json!({
                 "id": task.id,
                 "title": task.title,
                 "prompt": task.prompt,
@@ -701,6 +780,11 @@ impl ScheduleTools {
                 "job": unconfirmed,
                 "last_receipt": last_receipt,
                 "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
+                "coding_tool": hand_off::of(&self.store, &task.id).and_then(|job| job.tool).map(|run| json!({
+                    "name": run.name,
+                    "cwd": run.cwd,
+                    "shows": run.text,
+                })),
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
                     if let Some((_, runs, _)) = theirs {
@@ -720,7 +804,13 @@ impl ScheduleTools {
                     }
                     monitor
                 }),
-            }));
+            });
+            if !own {
+                for from_job in FROM_JOB {
+                    whole[from_job] = ouro_core::redact::hide_link_keys_in(&whole[from_job]);
+                }
+            }
+            scheduled_tasks.push(whole);
         }
 
         let noted = |id: &str, title: &str, watch: &Watch| {
@@ -763,7 +853,12 @@ impl ScheduleTools {
         if asked.is_some()
             && let Some(task) = scheduled_tasks.pop()
         {
-            return Ok(self.scrub(&json!({"now_ms": now_ms, "scheduled_tasks": [task]})));
+            let from_job = json!(FROM_JOB.map(|key| &task[key]));
+            let mut payload = json!({"now_ms": now_ms, "scheduled_tasks": [task]});
+            if let Some(note) = hidden_note(&[(&from_job, hand_off::WHOLE_JOB)]) {
+                payload["hidden"] = json!(note);
+            }
+            return Ok(self.scrub(&payload));
         }
 
         let mut habit_records = self.store.list(KIND_HABITS).map_err(|e| e.to_string())?;
@@ -876,11 +971,16 @@ impl ScheduleTools {
                 "tasks that are over, by status: include_completed true lists them, and id shows one whole"
             );
         }
-        if payload["scheduled_tasks"]
-            .to_string()
-            .contains(ouro_core::redact::LINK_KEY)
-        {
-            payload["hidden"] = json!(WHOLE_TASK);
+        let mut tasks = payload["scheduled_tasks"].clone();
+        let mut from_jobs = Vec::new();
+        for task in tasks.as_array_mut().into_iter().flatten() {
+            from_jobs.extend(FROM_JOB.map(|key| task[key].take()));
+        }
+        if let Some(note) = hidden_note(&[
+            (&tasks, WHOLE_TASK),
+            (&json!(from_jobs), hand_off::WHOLE_JOB),
+        ]) {
+            payload["hidden"] = json!(note);
         }
         Ok(self.scrub(&payload))
     }
@@ -1112,6 +1212,9 @@ impl ScheduleTools {
                 .cancel_scheduled_task(id)
                 .map_err(|e| e.to_string())?;
             return Ok(self.scrub(&done));
+        }
+        if hand_off::of(&self.store, id).is_some_and(|job| job.tool.is_some()) {
+            return self.cancel_coding_tool(id, ctx, cancel);
         }
         let mut job = None;
         let mut unsent = serde_json::Map::new();
@@ -1673,6 +1776,12 @@ impl ScheduleTools {
 
 impl ToolExecutor for ScheduleTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let to = match coding_tools::names(self.bundle_root.as_deref()).join(", ") {
+            none if none.is_empty() => {
+                "none is set up; `codingTools` in agent.json adds one".to_string()
+            }
+            names => names,
+        };
         vec![
             ToolDescriptor::new(
                 "schedule_task",
@@ -1711,8 +1820,10 @@ impl ToolExecutor for ScheduleTools {
                         "part_of": {"type": "string", "description": "Always give it with job: the open card or bigger ask of theirs this helps finish, as `track/slug` and which part, or else where you looked."},
                         "answer_to": {"type": "object", "description": "Your turn context's `reply_to` as it is, if it has one.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
                         "by": {"type": "string", "description": "When they want it, if they said."},
+                        "to": {"type": "string", "description": format!("A coding tool to do the job instead of you ({to}). Needs Family trust and cwd.")},
+                        "cwd": {"type": "string", "description": "With to: the full path of an existing folder it works in. Put what it needs from the plan in job: a coding tool can't look it up."},
                         "tries": {"type": "integer", "minimum": 1, "description": "Copies doing the same job side by side, each its own way."},
-                        "id": {"type": "string", "description": "The job. `list_scheduled_tasks` shows what it asks."},
+                        "id": {"type": "string", "description": "The job. `list_scheduled_tasks` shows what it asks; wrote has whole what a reply hid."},
                         "say": {"type": "string", "description": "Pass on a person's answer in their words."},
                         "ask": {"type": "string", "description": "Inside a job: the one question it can't go on without. End your turn after it."}
                     }
@@ -1842,7 +1953,7 @@ impl ToolExecutor for ScheduleTools {
                 ),
             },
             "run_habit_now" => self.run_habit_now(&call.input, ctx),
-            "hand_off" => self.hand_off(&call.input, ctx),
+            "hand_off" => self.hand_off(&call.input, ctx, cancel),
             "tune_habit" => self.tune_habit(call, ctx, cancel),
             other => Err(format!(
                 "unknown schedule tool `{other}` in session {}",
