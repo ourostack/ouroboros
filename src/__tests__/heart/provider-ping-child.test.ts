@@ -65,7 +65,7 @@ describe("pingProviderInChild", () => {
   it("falls back to a real in-process ping by default when the built entry isn't there", async () => {
     // Under the test runner the compiled entry doesn't exist, so the child exits without a result.
     await expect(pingProviderInChild("github-copilot", {})).resolves.toMatchObject({ ok: false, classification: "auth-failure", message: "no credentials configured" })
-  }, 30_000)
+  })
 })
 
 describe("serveProviderPingChild", () => {

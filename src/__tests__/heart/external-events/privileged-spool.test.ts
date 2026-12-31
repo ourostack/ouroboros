@@ -400,7 +400,7 @@ describe("privileged external-event spool", () => {
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 140, rejected: 0, replayed: 0 })
     expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 140 })
     expect(JSON.parse(fs.readFileSync(path.join(eventRoot, "caretaker", "house-watch", SOURCE_MANIFEST), "utf8"))).toMatchObject({ observedCount: 140 })
-  }, 15_000)
+  })
 
   it("records an authenticated pause claim whose independent read says unpaused as agent-visible unverified evidence", () => {
     const spoolRoot = root("ouro-privileged-unverified")
@@ -519,7 +519,7 @@ describe("privileged external-event spool", () => {
     expect(newestRecord).not.toHaveProperty("privilegedReplayManifest")
     expect(newestRecord.retentionSummary).not.toHaveProperty("privilegedReplayManifest")
     expect(Buffer.byteLength(JSON.stringify(newestRecord))).toBeLessThanOrEqual(64 * 1024)
-  }, 45_000)
+  })
 
   it.each(["deleted", "corrupt"])("fails closed when the source replay manifest is %s", (failure) => {
     const spoolRoot = root("ouro-source-manifest-fail-closed")
@@ -575,7 +575,7 @@ describe("privileged external-event spool", () => {
     const contender = outcomes.find((outcome) => outcome.result!.accepted === 0)!
     spoofRootOwnership(contender.spoolRoot)
     expect(scanPrivilegedEventSpool({ spoolRoot: contender.spoolRoot, eventRoot, now: () => NOW })).toEqual({ accepted: 0, rejected: 0, replayed: 1 })
-  }, 15_000)
+  })
 
   it("does not steal an aged global replay lock from its live PID and process start owner", async () => {
     const eventRoot = root("ouro-scanner-live-lease-events")
@@ -622,7 +622,7 @@ describe("privileged external-event spool", () => {
     const outcome = await holder.completion
     expect(outcome.code, formatScannerOutcomes([outcome])).toBe(0)
     expect(outcome.result, formatScannerOutcomes([outcome])).toEqual({ accepted: 1, rejected: 0, replayed: 0 })
-  }, 15_000)
+  })
 
   it.each([
     ["wrong agent", { agent: "slugger" }],

@@ -1846,7 +1846,7 @@ describe("atomic habit cancellation", () => {
     expect(receipts[0]).toEqual(receipts[1])
     expect(fs.readFileSync(path.join(agentRoot, "habits", `${SYNTHETIC_HABIT_ID}.md`), "utf8")
       .match(/^status: cancelled$/gm)).toHaveLength(1)
-  }, 45_000)
+  })
 
   it.each([
     [null, "crossing_unknown"],

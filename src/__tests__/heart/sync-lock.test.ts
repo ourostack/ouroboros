@@ -120,7 +120,7 @@ describe("sync lock", () => {
     const result = await acquireSyncLock(root, 250)
     expect(result).toEqual({ busy: true, holderPid: child.pid })
     expect(Date.now() - started).toBeGreaterThanOrEqual(200)
-  }, 20000)
+  })
 
   it("acquires once the holder releases while waiting", async () => {
     const first = tryAcquireSyncLockSync(root) as { release(): void }
@@ -689,7 +689,7 @@ describe("minor fixes", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
-  }, 30_000)
+  })
 
   it("a pending wait keeps a one-shot process alive until it times out", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sync-lock-build-"))
@@ -701,7 +701,7 @@ describe("minor fixes", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
-  }, 30_000)
+  })
 
   it("a failed first read of our own start time is retried, not cached", () => {
     __testHooks.readProcStat = () => null

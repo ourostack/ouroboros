@@ -72,5 +72,5 @@ describe("stopping a worker that ignores SIGTERM", () => {
       }
       fs.rmSync(dir, { recursive: true, force: true })
     }
-  }, 30_000)
+  })
 })

@@ -202,7 +202,7 @@ describe("package asset validation", () => {
     expect(names).not.toContain("selectA003LegacyRequiredCorrections")
     expect(resolveToolDefinition("session_redaction_repair")).toBeUndefined()
     expect(resolveToolDefinition("session-redaction-repair")).toBeUndefined()
-  }, 30_000)
+  })
   it("declares RepairGuide files as required package assets", () => {
     expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("assets/bluebubbles-host")
     expect(REQUIRED_PACKAGE_ASSET_PATHS).toContain("RepairGuide.ouro/agent.json")

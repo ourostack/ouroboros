@@ -979,11 +979,13 @@ setTimeout(() => process.exit(1), ${watchdogMs})
     expect(run.status).toBe(101)
   })
 
-  it("says so, and how to run it here, when the runner stops early", () => {
+  // A whole suite on a Mac that many agents share slows all of them down, and GitHub can still run it.
+  it("says so, and how to send it again, when the runner stops early", () => {
     const run = setUp({ finishes: false }).cargo(["test"])
     expect(run.status).toBe(1)
     expect(run.stderr).toContain("the runner stopped before cargo finished")
-    expect(run.stderr).toContain("cargo on-host test")
+    expect(run.stderr).toContain("To run it on GitHub again, use the same command.\n")
+    expect(run.stderr).not.toContain("cargo on-host")
   })
 
   it("reports cargo's failure in the log without failing the run, so GitHub emails nobody", () => {

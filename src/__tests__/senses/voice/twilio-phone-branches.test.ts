@@ -622,7 +622,7 @@ describe("OpenAI Realtime media stream session over a VoiceSessionSocket", voice
     expect(greeting.response?.instructions).toContain("You are slugger.")
     expect(greeting.response?.instructions).toContain("never call yourself ChatGPT")
     expect(greeting.response?.instructions).toContain("A Twilio phone voice call just connected.")
-  }, 15_000)
+  })
 
   it("rejects junk, ignores a repeated start, and closes on stop", async () => {
     const { f, fake, session, openaiSockets, lifecycle } = await realtime()

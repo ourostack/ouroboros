@@ -73,7 +73,7 @@ describe("foreground shell process boundary", () => {
     await vi.waitFor(() => {
       for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }))
     }, { timeout: 3000 })
-  }, 30000)
+  })
 
   it.skipIf(process.platform === "win32").each(["", "exec "])("Stop ends a program that starts its own session as the whole command: %ssetsid", async (exec) => {
     const home = mkdtempSync(join(tmpdir(), "shell-setsid-"))
@@ -93,7 +93,7 @@ describe("foreground shell process boundary", () => {
     controller.abort()
     await stopped
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" })), { timeout: 3000 })
-  }, 30000)
+  })
 
   it("does not launch a foreground command if the turn stopped before dispatch", async () => {
     const home = mkdtempSync(join(tmpdir(), "shell-before-dispatch-"))

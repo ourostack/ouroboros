@@ -27,11 +27,16 @@ export interface CrossChatDeliveryRequest {
 /** Settled, but nothing was sent this time: this chat already has the words, a guard kept them back, or they wait while notices are paused. `detail` says why. */
 export type CrossChatNotSent = "repeated" | "withheld" | "paused"
 
+/** Where an owner notice ended up: the owner's own chat, the owner's main agent, waiting to go to either, or nowhere. */
+export type OwnerReach = "owner" | "main_agent" | "held" | "dropped"
+
 export interface CrossChatDeliveryResult {
   status: "delivered_now" | "queued_for_later" | "blocked" | "failed"
   detail: string
   rawStatus?: CrossChatDirectDeliveryResult["status"] | "queued_for_later"
   notSent?: CrossChatNotSent
+  /** Set for an owner notice, which counts as handed over even while the owner doesn't have it. */
+  reached?: OwnerReach
 }
 
 export interface CrossChatDirectDeliveryResult {
@@ -39,6 +44,7 @@ export interface CrossChatDirectDeliveryResult {
   status: "delivered_now" | "unavailable" | "blocked" | "failed" | "forwarded"
   detail: string
   notSent?: CrossChatNotSent
+  reached?: OwnerReach
 }
 
 export interface CrossChatDeliveryDeps {
@@ -145,6 +151,7 @@ export async function deliverCrossChatMessage(
         status: direct.status,
         detail: direct.detail,
         ...(direct.notSent ? { notSent: direct.notSent } : {}),
+        ...(direct.reached ? { reached: direct.reached } : {}),
       } satisfies CrossChatDeliveryResult
       emitNervesEvent({
         level: result.status === "failed" ? "error" : result.status === "blocked" ? "warn" : "info",

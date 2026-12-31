@@ -684,6 +684,23 @@ pub fn load_bundle_mcp_entries(bundle_root: &Path) -> (Vec<McpServerEntry>, Vec<
     parse_entries(&root)
 }
 
+/// The names under `"mcpServers"` in `<bundle>/agent.json` that aren't switched off, with those
+/// whose entry can't be read.
+pub fn named_servers(bundle_root: &Path) -> Vec<String> {
+    let Ok((_, root)) = updates::read_config(bundle_root) else {
+        return Vec::new();
+    };
+    let servers = root["mcpServers"].as_object().into_iter().flatten();
+    servers
+        .filter(|(_, entry)| !switched_off(entry))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn switched_off(entry: &Value) -> bool {
+    entry["disabled"] == true || entry["enabled"] == false
+}
+
 fn parse_entries(root: &Value) -> (Vec<McpServerEntry>, Vec<String>) {
     let mut entries = Vec::new();
     let mut diagnostics = Vec::new();
@@ -710,9 +727,7 @@ fn parse_entries(root: &Value) -> (Vec<McpServerEntry>, Vec<String>) {
             ));
             continue;
         };
-        if obj.get("disabled").and_then(Value::as_bool) == Some(true)
-            || obj.get("enabled").and_then(Value::as_bool) == Some(false)
-        {
+        if switched_off(val) {
             continue;
         }
         let require_approval = match obj

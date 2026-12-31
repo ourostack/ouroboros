@@ -119,6 +119,9 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
                     Some(p) if l.ok => line == peers::problem(&l.area, Some(p), ""),
                     _ => line.starts_with(&format!("{}:", l.area)),
                 })
+            || lines
+                .iter()
+                .any(|l| (l.untried.iter()).any(|p| line == peers::problem(&l.area, Some(p), "")))
     })
 }
 
@@ -3051,6 +3054,75 @@ mod tests {
         assert!(cleared("connected", json!({"web": {"authenticated": false}})).is_empty());
         let renewed = json!({"web": {"authenticated": true, "ends_at": null}});
         assert_eq!(cleared("connected", renewed), [key]);
+    }
+
+    #[test]
+    fn a_server_that_failed_clears_only_once_it_runs_again() {
+        let key = "slugger mcp: mcp_server_failed:web".to_string();
+        let told = BTreeMap::from([(key.clone(), String::from("isn't running"))]);
+        let cleared = |status: &str| {
+            let servers = json!([{"name": "web", "status": status}]);
+            let lines =
+                crate::doctor_report::lines(&json!({"lanes": {}, "mcp": {"servers": servers}}));
+            assert!(lines.iter().all(|l| !l.unproven()), "{lines:?}");
+            news(&[(member("slugger"), lines)], &told).1
+        };
+        for waiting in ["configured", "starting", "down"] {
+            assert!(cleared(waiting).is_empty(), "{waiting}");
+        }
+        assert_eq!(cleared("connected"), [key]);
+    }
+
+    /// #5395: doctor ran while the daemon was still starting, and told a sign-in about to end as
+    /// cleared.
+    #[test]
+    fn a_tool_servers_red_lines_outlast_a_daemon_that_does_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("slugger.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
+        let told: BTreeMap<String, String> = ["sign_in_ends web", "mcp_signed_out:web"]
+            .into_iter()
+            .chain(["mcp_server_failed:web"])
+            .map(|problem| (format!("slugger mcp: {problem}"), String::from("red")))
+            .collect();
+        let doctor = |servers: Value| {
+            let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+            let config = json!({"name": "slugger", "outward": lane, "inner": lane, "desk": false,
+                "mcpServers": servers});
+            std::fs::write(root.join("agent.json"), config.to_string()).unwrap();
+            let daemon = ouro_daemon::Daemon::open(&root).unwrap();
+            let data = crate::doctor_report::report_with(
+                None,
+                &daemon,
+                "slugger",
+                true,
+                |_| vec![],
+                |_| vec![],
+                &|_, _| Err(crate::doctor_build::NoAnswer::NotNow("offline".into())),
+            );
+            crate::doctor_report::lines(&data)
+        };
+        let cleared = |lines: Vec<Line>| {
+            assert!(lines.iter().any(|l| l.area == "lanes"), "{lines:?}");
+            news(&[(member("slugger"), lines)], &told).1
+        };
+        // The second entry can't be read, which is no news of its server either.
+        for web in [
+            json!({"command": "no-such-program"}),
+            json!({"command": ""}),
+        ] {
+            let lines = doctor(json!({"web": web}));
+            let line = lines.iter().find(|l| l.area == "mcp").unwrap();
+            assert!(line.unproven() && line.says.contains("`web`"), "{line:?}");
+            assert!(cleared(lines).is_empty());
+        }
+        // An agent without tool servers, or with them switched off, has nothing left to ask.
+        for none in [json!({}), json!({"web": {"command": "", "disabled": true}})] {
+            let lines = doctor(none);
+            assert!(lines.iter().all(|l| l.area != "mcp"), "{lines:?}");
+            assert_eq!(cleared(lines).len(), told.len());
+        }
     }
 
     #[test]
