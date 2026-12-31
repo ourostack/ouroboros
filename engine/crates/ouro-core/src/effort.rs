@@ -14,7 +14,8 @@ pub const SET_EFFORT: &str = "set_effort";
 
 /// How the note starts that a turn goes on behind when its call was approved after others spoke
 /// (#5194). It opens that turn again, with the steps it had already done still its own.
-const ANSWERED_LATER: &str = "[The conversation went on while a call you made waited for approval.";
+pub const ANSWERED_LATER: &str =
+    "[The conversation went on while a call you made waited for approval.";
 
 /// Whether a text of `message` starts with one of `prompts`.
 fn has_any(message: &Message, prompts: &[&str]) -> bool {
