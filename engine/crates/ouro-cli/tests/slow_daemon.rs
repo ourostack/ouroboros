@@ -188,12 +188,17 @@ fn ask_partial(also: Option<&str>) -> (i32, Value, Value) {
     let unread = partial["state"]["unread"].as_array_mut().unwrap();
     unread.extend(also.map(|part| json!(part)));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    record_daemon(&root, &listener.local_addr().unwrap().to_string());
+    let addr = listener.local_addr().unwrap().to_string();
+    record(&root, std::process::id(), &addr);
     std::thread::spawn(move || {
         for asked in listener.incoming() {
             let mut asked = asked.unwrap();
             let mut request = [0; 4096];
-            let n = asked.read(&mut request).unwrap();
+            let n = asked.read(&mut request).unwrap_or(0);
+            // One that only looks whether anybody listens says nothing, and has gone.
+            if n == 0 {
+                continue;
+            }
             let status = request[..n].starts_with(b"GET /v1/status");
             let body = if status {
                 partial.to_string()
@@ -204,7 +209,7 @@ fn ask_partial(also: Option<&str>) -> (i32, Value, Value) {
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            asked.write_all(reply.as_bytes()).unwrap();
+            let _ = asked.write_all(reply.as_bytes());
         }
     });
     let args = ["status", "--bundle", bundle, "--json"].map(String::from);
