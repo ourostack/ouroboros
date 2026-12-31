@@ -729,6 +729,8 @@ fn before_and_after(
 #[test]
 fn no_cut_of_a_notes_text_shows_part_of_a_secret() {
     let key = format!("aws_secret_access_key =\n{}", "Zq7".repeat(13) + "Z");
+    let redactor = knows_the_passphrase();
+    redactor.add_vault_value("kettle-77");
     for (secret, query, start) in [
         (PASSPHRASE, None, "zebra"),
         (PASSPHRASE, Some("lantern"), "zebra"),
@@ -739,14 +741,15 @@ fn no_cut_of_a_notes_text_shows_part_of_a_secret() {
             None,
             "=Bearer Zq7",
         ),
+        // A token over a line's end that starts with a saved secret.
+        ("Bearer\nkettle-77.Zq7Zq7Zq7Zq7Zq7", None, ".Zq7"),
     ] {
         let mut cut_inside = 0;
         for length in (225..320).step_by(3) {
             let dir = tempfile::tempdir().unwrap();
             let text = format!("lantern {} {secret} and more\n", "x".repeat(length));
             write(dir.path(), "desk/_record/notes/attic.md", &text);
-            let (raw, hit) =
-                before_and_after(dir.path(), KIND_NOTES, query, &knows_the_passphrase());
+            let (raw, hit) = before_and_after(dir.path(), KIND_NOTES, query, &redactor);
             let whole = secret.replace('\n', " ");
             let inside = raw.snippet.contains(start) && !raw.snippet.contains(&whole);
             cut_inside += usize::from(inside);
