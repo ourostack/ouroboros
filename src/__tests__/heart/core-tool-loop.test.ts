@@ -2700,6 +2700,20 @@ describe("runAgent tool loop guard", () => {
       expect(JSON.stringify(mockCreate.mock.calls.at(-2)![0].messages)).toContain("not executed: send the message without other calls beside it, then rest")
     })
 
+    it("turns down a failure report sent beside such a message, then takes each alone", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const delegatedOrigins = [{ delegationId: "held-1" }]
+      const execTool = vi.fn(async (name: string) => { if (name === "surface") delegatedOrigins.length = 0; return "ok" })
+      const surfaceBeside = { index: 1, id: "s1", function: { name: "surface", arguments: JSON.stringify({ content: "here", delegationId: "held-1" }) } }
+      const pastTheBudget = [() => reportCall("r1", { summary: "stuck" }, [surfaceBeside]), () => reportCall("r2", { summary: "stuck" }), () => surfaceHeld("held-1")]
+      always((step) => step < MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same") : pastTheBudget[step - MAX_PROVIDER_ITERATIONS - 1]?.() ?? restCall("done"))
+      const result = await runWith("inner", { tools: [probeTool, surfaceTool, named("report_failure", ["summary"])], execTool, toolContext: { signin: async () => undefined, delegatedOrigins } })
+      expect(result.outcome).toBe("rested")
+      expect(timesRun(execTool, "report_failure")).toBe(1)
+      expect(timesRun(execTool, "surface")).toBe(1)
+      expect(JSON.stringify(mockCreate.mock.calls.at(-3)![0].messages)).toContain("not executed: call report_failure alone, then rest in the next step")
+    })
+
     it("lets only a few such messages through, then closes those tools too", async () => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       const execTool = vi.fn(async () => "ok")
@@ -2709,6 +2723,26 @@ describe("runAgent tool loop guard", () => {
       expect(timesRun(execTool, "surface")).toBe(4)
       expect(toolsAsked(-2)).toContain("surface")
       expect(toolsAsked(-1)).toEqual(["rest"])
+    })
+
+    it.each([
+      ["first", 1, true],
+      ["last", 4, false],
+    ] as const)("asks for a refused message again only while one still goes through: the %s one", async (_which, refused, again) => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const execTool = vi.fn(async () => "ok")
+      const sameId = () => makeStream([makeChunk(undefined, [0, 1].map((index) => ({ index, id: "same", function: { name: "surface", arguments: JSON.stringify({ content: `part ${index}`, delegationId: "held-1" }) } })))])
+      always((step) => {
+        const past = step - MAX_PROVIDER_ITERATIONS
+        return past < 0 ? probeCall(`call_${step}`, "same") : past === refused ? sameId() : past === 0 || past > 4 ? restCall("done") : surfaceHeld("held-1")
+      })
+      const result = await runWith("inner", { tools: [probeTool, surfaceTool], execTool, toolContext: { signin: async () => undefined, delegatedOrigins: [{ delegationId: "held-1" }] } })
+      const next = JSON.stringify(mockCreate.mock.calls[MAX_PROVIDER_ITERATIONS + refused]![0].messages)
+      expect(next).toContain("duplicate tool call id")
+      expect(next.includes("Retry with distinct ids")).toBe(again)
+      expect(next.includes("no more messages go through this turn")).toBe(!again)
+      expect(timesRun(execTool, "surface")).toBe(3)
+      expect(result.outcome).toBe("rested")
     })
 
     it.each([

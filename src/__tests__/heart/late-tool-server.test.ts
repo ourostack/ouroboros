@@ -260,6 +260,25 @@ describe("a turn whose tool server starts late", () => {
     expect(offered(MAX_PROVIDER_ITERATIONS)).toEqual(["report_failure", "settle"])
   })
 
+  it.each([
+    ["is still starting", TOO_LONG, 0, "isn't up, so"],
+    ["has just come up", 20_000, 25_000, "came up too late"],
+  ])("promises none of the server's tools in the last report when it %s", async (_which, laterMs, passes, told) => {
+    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    const view = await viewWithoutDesk(laterMs)
+    for (let call = 1; call < MAX_PROVIDER_ITERATIONS; call++) mockCreate.mockImplementationOnce(lookAround)
+    mockCreate
+      .mockImplementationOnce(async () => { await vi.advanceTimersByTimeAsync(passes); return lookAround() })
+      .mockImplementationOnce(() => settle("couldn't save it"))
+    const result = await whilePassing(run(request(), view))
+    expect(sent(0)).toContain("A call to one of them by name waits for that start")
+    expect(offered(MAX_PROVIDER_ITERATIONS)).toEqual(["report_failure", "settle"])
+    expect(sent(MAX_PROVIDER_ITERATIONS)).toContain(`tool server \\"desk\\" ${told}`)
+    expect(sent(MAX_PROVIDER_ITERATIONS)).toContain("never report it as done")
+    expect(sent(MAX_PROVIDER_ITERATIONS)).not.toMatch(/waits for that start|its tools are here|join this turn/)
+    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "couldn't save it" } })
+  })
+
   it("stops waiting when the turn is aborted", async () => {
     const view = await viewWithoutDesk(TOO_LONG)
     const stop = new AbortController()

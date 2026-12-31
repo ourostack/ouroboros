@@ -2213,6 +2213,8 @@ async function runCountedTurn(
   const goesThroughInWrapUp = (name: string): boolean => name === "report_failure"
     ? mayReportInWrapUp()
     : mayMessageInWrapUp && deliverySteps < STEP_BUDGET_EXTENSION && DELIVERY_TOOLS.has(name)
+  // Set on the step that spends the last message, so the next request says so even when that step was refused.
+  let messagesSpentNote: string | null = null
   // The message tools this step had, held back ones among them.
   let messageToolNames: readonly string[] = []
   // A sole call's contract becomes advisory after two rejections. A batch must never
@@ -2281,7 +2283,7 @@ async function runCountedTurn(
     return lastReportAgain(stepReportTool, messageToolNames.filter(goesThroughInWrapUp))
   }
   const rejectAttempt = (assistant: OpenAI.ChatCompletionAssistantMessageParam, controls: OpenAI.ChatCompletionMessageParam[]): void => {
-    const again = lastReportAfterRefusal(assistant)
+    const again = lastReportAfterRefusal(assistant) ?? messagesSpentNote
     rejectedAttempt = [structuredClone(assistant)]
     nextAttemptControls = again ? [...controls, { role: "user", content: again }] : controls
   }
@@ -2635,7 +2637,7 @@ async function runCountedTurn(
       const currentTurnStart = (): number => currentUserMessage ? Math.max(0, attemptMessages.indexOf(currentUserMessage)) : 0
       if (replayedReasoningDropped) attemptMessages = dropReplayedReasoning(attemptMessages, currentTurnStart())
       // Sent with each request while it holds and never kept, so the history has no stale word about a server.
-      const toolServerNote = toolServers.note(ordinaryDefinitionsByName)
+      const toolServerNote = toolServers.note(ordinaryDefinitionsByName, stepReportIteration !== null)
       if (toolServerNote) attemptMessages.push({ role: "user", content: toolServerNote })
       if (corrected || canonicalBudget.status !== "within_budget" || replayedReasoningDropped || toolServerNote || toolServerNoteSent) providerRuntime.resetTurnState(attemptMessages)
       const turnCallbackBufferRef: { current: HabitCallbackBuffer | null } = { current: null };
@@ -2805,6 +2807,7 @@ async function runCountedTurn(
       let reportNotAlone = false
       let calledClosedTool = false
       nextAttemptControls = [];
+      messagesSpentNote = null
       providerIterations += 1
       turnTally.step(result.usage, providerRuntime.id, providerRuntime.model)
       if (stepReportIteration !== null) {
@@ -2818,7 +2821,8 @@ async function runCountedTurn(
           reportNotAlone = telling.length < result.toolCalls.length || (telling.length > 1 && telling.includes("report_failure"))
           // The step that spends the last message says so, or the agent would go on sending what no longer goes through.
           if (mayMessageInWrapUp && deliverySteps >= STEP_BUDGET_EXTENSION && telling.some((name) => name !== "report_failure")) {
-            nextAttemptControls = [{ role: "user", content: `no more messages go through this turn; whatever is still held stays held for the next one. ${lastReportOnly(stepReportTool, [])}` }]
+            messagesSpentNote = `no more messages go through this turn; whatever is still held stays held for the next one. ${lastReportOnly(stepReportTool, [])}`
+            nextAttemptControls = [{ role: "user", content: messagesSpentNote }]
           }
         }
         const settledReport = reports || closesTurn(result.toolCalls)
@@ -3038,7 +3042,9 @@ async function runCountedTurn(
           });
           rejectAttempt(msg, [{
             role: "user",
-            content: `this exact request previously reached a tool that is advertised again now. Its unresolved historical effect is through ${retryableHistoricalTools.join(", ")}. Only that tool is available now. Read current state if needed, then retry the exact failed effect. Do not report completion until the effect succeeds.`,
+            content: stepReportIteration !== null
+              ? `this exact request failed before through ${retryableHistoricalTools.join(", ")}, and that change is still unconfirmed. It can't be tried again in this turn. Say plainly that it isn't confirmed; don't report it as done.`
+              : `this exact request previously reached a tool that is advertised again now. Its unresolved historical effect is through ${retryableHistoricalTools.join(", ")}. Only that tool is available now. Read current state if needed, then retry the exact failed effect. Do not report completion until the effect succeeds.`,
           }]);
           continue;
         }
@@ -3250,11 +3256,13 @@ async function runCountedTurn(
           }
           return reason === "dependency_rejected" || reason === "inadmissible" ? neverRan(text) : text
         }
+        // Asks for another try only while the next step can still make one.
+        const sendAgain = (how: string): string => stepReportIteration === null || result.toolCalls.some((call) => goesThroughInWrapUp(call.name)) ? ` ${how}` : ""
         const refusalTexts = (fallback: string) => result.toolCalls.map((call) => reportRefusal(call) ?? (refusals.size ? neverRan(fallback) : fallback))
         // Duplicate ids cannot be paired with results, even if a third call has a unique id.
         if (new Set(result.toolCalls.map((call) => call.id)).size < result.toolCalls.length) {
           streamCallbackBuffer?.discard()
-          rejectToolBatch(msg, refusalTexts("rejected: duplicate tool call id in this batch. Retry with distinct ids."))
+          rejectToolBatch(msg, refusalTexts(`rejected: duplicate tool call id in this batch.${sendAgain("Retry with distinct ids.")}`))
           continue
         }
         for (const entry of validCalls) {
@@ -3269,7 +3277,7 @@ async function runCountedTurn(
         const stopRefusedBatch = (): boolean => {
           if (!refusals.size || (!habitSession && refusals.size < result.toolCalls.length)) return false
           streamCallbackBuffer?.discard()
-          rejectRefused(msg, refusalTexts("rejected: another call in this habit step was refused. Retry this call separately."))
+          rejectRefused(msg, refusalTexts(`rejected: another call in this habit step was refused.${sendAgain("Retry this call separately.")}`))
           return true
         }
         if (stopRefusedBatch()) continue

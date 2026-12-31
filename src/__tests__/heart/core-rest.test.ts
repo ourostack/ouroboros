@@ -994,7 +994,26 @@ describe("rest tool in runAgent", () => {
     ] as any[], callbacks, "telegram", undefined, { tools: [restartTool], execTool: vi.fn() })
 
     expect(mockCreate.mock.calls[0]?.[0]?.tools.map((tool: any) => tool.function.name)).toEqual(["house_restart"])
+    expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("Only that tool is available now")
     expect(result).toMatchObject({ outcome: "blocked", completion: { intent: "blocked" } })
+  })
+
+  it("asks for an honest report, not the closed tool, when a failed effect is still owed in the last report", async () => {
+    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    for (let step = 1; step <= MAX_PROVIDER_ITERATIONS; step += 1) {
+      mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: `again_${step}`, function: { name: "house_restart", arguments: JSON.stringify({ container: "flaresolverr" }) } }])]))
+    }
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk("it'll work later.", undefined)]))
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("I can't confirm the restart.")))
+    const result = await runAgent([...earlierFailedRestart] as any[], makeCallbacks({ settleOutputMode: "retractable_buffer" }), "telegram", undefined, {
+      tools: [restartTool], execTool: vi.fn(async () => "error: restart approval authority is invalid"),
+    })
+
+    const last = mockCreate.mock.calls.at(-1)![0]
+    expect(last.tools.map((tool: any) => tool.function.name)).not.toContain("house_restart")
+    expect(JSON.stringify(last.messages)).toContain("Say plainly that it isn't confirmed")
+    expect(JSON.stringify(last.messages)).not.toMatch(/Only that tool is available now|retry the exact failed effect/)
+    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I can't confirm the restart." } })
   })
 
   const lapsedApprovals = ["expired", "drifted", "abandoned_before_attempt"] as const
