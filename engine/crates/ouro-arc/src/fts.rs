@@ -291,7 +291,7 @@ struct PendingDoc {
 
 impl PendingDoc {
     fn new(kind: &str, id: &str, title: String, body: String, explicit_ts_ms: Option<u64>) -> Self {
-        let clean_title = truncate_chars(title.trim(), MAX_TITLE_CHARS);
+        let clean_title = whole_words(&title, MAX_TITLE_CHARS - 3);
         let body = body.trim().to_string();
         let doc_id = format!("{kind}:{id}");
         let mut digest_input =
@@ -977,8 +977,8 @@ fn clean_snippet(raw: &str, fallback_body: &str, fallback_title: &str) -> String
     } else {
         fallback_title
     };
-    let collapsed: String = source.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_chars(&collapsed, MAX_SNIPPET_CHARS)
+    // Never partway through a word: half a secret is one the redactor can't recognise.
+    whole_words(source, MAX_SNIPPET_CHARS - 3)
 }
 
 fn collapse_ws(text: &str) -> String {
@@ -1162,7 +1162,7 @@ fn note_person(rel_path: &str) -> Option<String> {
 
 /// A hit for a continuity record, with provenance read from its canonical body.
 fn record_hit(kind: &str, id: &str, body: &Value, fallback_ms: u64) -> MemoryHit {
-    let title = truncate_chars(&collapse_ws(&extract_json_title(body, id)), MAX_TITLE_CHARS);
+    let title = whole_words(&extract_json_title(body, id), MAX_TITLE_CHARS - 3);
     let (due, due_at_ms) = extract_due(body);
     let (friend_ids, people) = extract_links(body);
     MemoryHit {
@@ -1380,26 +1380,76 @@ fn around(line: &str, before: usize) -> String {
     clean_snippet(&shown, "", "")
 }
 
-/// The start of a text, cut between words so redaction still sees tokens.
+/// Whether a word ends at this character: a space, a quote in packed JSON, or a letter from Thai on,
+/// where scripts mostly run words together and no key or token is written.
+fn ends_word(c: char) -> bool {
+    c.is_whitespace() || c == '"' || c >= '\u{0E00}'
+}
+
+/// The start of a text, cut between words so redaction still sees tokens. A word that would take
+/// more than half the room, such as a long link, becomes `[...]`.
 fn whole_words(text: &str, max_chars: usize) -> String {
     let text = collapse_ws(text);
     if text.chars().count() <= max_chars {
         return text;
     }
+    let text = without_long_words(&text, max_chars / 2);
+    if text.chars().count() <= max_chars {
+        return text;
+    }
     let head: String = text.chars().take(max_chars).collect();
-    let cut = head.rfind(char::is_whitespace).unwrap_or(0);
+    let cut = head
+        .char_indices()
+        .rev()
+        .find(|(_, c)| ends_word(*c))
+        .map_or(0, |(at, c)| match c {
+            c if c.is_whitespace() || c == '"' => at,
+            c => at + c.len_utf8(),
+        });
     format!("{}...", &head[..cut])
+}
+
+fn without_long_words(text: &str, max_chars: usize) -> String {
+    text.split_inclusive(ends_word)
+        .map(|run| {
+            let word = run.trim_end_matches(ends_word);
+            if word.chars().count() > max_chars {
+                format!("[...]{}", &run[word.len()..])
+            } else {
+                run.to_string()
+            }
+        })
+        .collect()
+}
+
+/// How many characters into a text the longest of the words it has is, in any form, such as
+/// "battery" for "batteries".
+fn said_at(text: &str, words: &[String]) -> Option<usize> {
+    let mut longest: Vec<&String> = words.iter().collect();
+    longest.sort_by_key(|w| std::cmp::Reverse(w.len()));
+    longest.into_iter().find_map(|sought| {
+        let mut at = 0;
+        text.split_inclusive(char::is_whitespace).find_map(|word| {
+            let start = at;
+            at += word.chars().count();
+            lines::says(word, sought).then_some(start)
+        })
+    })
 }
 
 /// Whether a snippet already shows a line.
 fn shows(snippet: &str, line: &str) -> bool {
     let (line, shown) = (collapse_ws(line), snippet.trim_matches('.').trim());
-    let start: String = line.chars().take(MAX_SNIPPET_CHARS / 2).collect();
-    !shown.is_empty() && (line.contains(shown) || shown.contains(start.trim_matches('.').trim()))
+    let short = without_long_words(&line, (MAX_SNIPPET_CHARS - 3) / 2);
+    let start: String = short.chars().take(MAX_SNIPPET_CHARS / 2).collect();
+    !shown.is_empty()
+        && (line.contains(shown)
+            || short.contains(shown)
+            || shown.contains(start.trim_matches('.').trim()))
 }
 
 /// Fills a hit's snippet from its indexed row: the latest matching line of a diary or notes file,
-/// with the time that line was written, else the FTS snippet around the match. False for a file that
+/// with the time that line was written, else the text around the match. False for a file that
 /// has no one line with every word.
 fn fill_ranked_snippet(
     conn: &Connection,
@@ -1408,12 +1458,11 @@ fn fill_ranked_snippet(
     rowid: i64,
     hit: &mut MemoryHit,
 ) -> bool {
-    let (snip, body) = conn
+    let body: String = conn
         .query_row(
-            "SELECT snippet(memory_fts, -1, '', '', '...', 32), body \
-             FROM memory_fts WHERE memory_fts MATCH ?1 AND rowid = ?2",
-            params![fts_query, rowid],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            "SELECT body FROM memory_fts WHERE rowid = ?1",
+            params![rowid],
+            |r| r.get(0),
         )
         .unwrap_or_default();
     // FTS stems more than `lines::says` does; a word only it can see can't be placed on a line.
@@ -1431,8 +1480,15 @@ fn fill_ranked_snippet(
     let line = is_file(&hit.kind)
         .then(|| latest_line(fts_query, &hit.id, &body, hit.updated_at_ms))
         .flatten();
-    (hit.updated_at_ms, hit.snippet) =
-        line.unwrap_or_else(|| (hit.updated_at_ms, clean_snippet(&snip, &body, &hit.title)));
+    (hit.updated_at_ms, hit.snippet) = line.unwrap_or_else(|| {
+        // Not FTS5's own `snippet`, which cuts at a hyphen and so inside a key.
+        let whole = collapse_ws(&body);
+        let snippet = said_at(&whole, words)
+            .map(|at| around(&whole, at))
+            .or_else(|| around_match(&whole, words))
+            .unwrap_or_else(|| clean_snippet(&whole, "", &hit.title));
+        (hit.updated_at_ms, snippet)
+    });
     true
 }
 
@@ -1484,6 +1540,37 @@ fn has_word(title: &str, text: &str, word: &str) -> bool {
         .any(|t| t.to_lowercase().contains(word) || lines::says(t, word))
 }
 
+/// Memories to pick from. `newest` is where in `hits` the newest entry that has every word asked
+/// for is, if any has them. A profile or habit is it only when nothing else has them. `more` says
+/// that something else matched and had no place.
+pub struct Candidates {
+    pub hits: Vec<MemoryHit>,
+    pub newest: Option<usize>,
+    pub more: bool,
+}
+
+/// How many hits a search returns, and how many of those warnings may take.
+#[derive(Clone, Copy)]
+struct Places {
+    limit: usize,
+    warnings: usize,
+}
+
+/// How many of `limit` places a word search keeps for warnings: a third, and one of any two. More
+/// warnings take only places nothing else needs.
+pub fn warning_places(limit: usize) -> usize {
+    (limit / 3).max(usize::from(limit > 1))
+}
+
+/// What a model reads to pick from. Chosen 28 December 2026 by the agent building #4118: in a
+/// made-up year of 20,000 lines, the line that mattered was among the first 500 for 46 of 50
+/// English questions and among the first 1,000 for 48, at about 80 KB a search. Sure of it for
+/// piles that size.
+const CANDIDATES: Places = Places {
+    limit: 1000,
+    warnings: 100,
+};
+
 /// Recall in three parts: entries that have every word, warnings about whoever or whatever the
 /// query names, then the closest lines. Warnings keep up to a third of the places.
 fn worded_recall(
@@ -1491,10 +1578,11 @@ fn worded_recall(
     query: &str,
     also: &[String],
     kinds: &[String],
-    limit: usize,
+    places: Places,
     now_ms: u64,
     keep: &dyn Fn(&MemoryHit) -> bool,
-) -> Result<Vec<MemoryHit>> {
+) -> Result<Candidates> {
+    let limit = places.limit;
     let texts = indexed_texts(tx.conn(), kinds)?;
     let mut lines: Vec<Line<'_>> = Vec::new();
     let mut text_of: Vec<usize> = Vec::new();
@@ -1570,14 +1658,15 @@ fn worded_recall(
     let ranked = lines::rank(&lines, query, also, now_ms);
     let mut warnings: Vec<(usize, MemoryHit)> = Vec::new();
     for found in &ranked.warnings {
-        if warnings.len() >= (limit / 3).max(usize::from(limit > 1)) {
+        if warnings.len() >= places.warnings {
             break;
         }
         if let Some(hit) = hit_of(found, FoundAs::Warning)? {
             warnings.push((found.line, hit));
         }
     }
-    let mut hits = every_word_recall(tx, query, kinds, limit - warnings.len(), now_ms, keep)?;
+    let room = limit - warnings.len();
+    let mut hits = every_word_recall(tx, query, kinds, room, now_ms, keep)?;
     // A record is one hit; a file has one for each line worth showing.
     let same = |shown: &MemoryHit, hit: &MemoryHit, line: usize| {
         shown.kind == hit.kind
@@ -1595,26 +1684,49 @@ fn worded_recall(
         }
     });
     let every_word = hits.len();
-    let warned: HashSet<usize> = warnings.iter().map(|(line, _)| *line).collect();
+    let mut seen: HashSet<usize> = warnings.iter().map(|(line, _)| *line).collect();
     hits.extend(warnings.into_iter().map(|(_, warning)| warning));
-    for found in &ranked.close {
-        if hits.len() >= limit {
-            break;
-        }
-        if warned.contains(&found.line) {
+    let close = ranked.close.iter().map(|found| (found, FoundAs::Close));
+    let warnings = ranked
+        .warnings
+        .iter()
+        .map(|found| (found, FoundAs::Warning));
+    let mut more = false;
+    for (found, found_as) in close.chain(warnings) {
+        if !seen.insert(found.line) {
             continue;
         }
-        let Some(hit) = hit_of(found, FoundAs::Close)? else {
+        let Some(hit) = hit_of(found, found_as)? else {
             continue;
         };
-        if !hits[..every_word]
+        if hits[..every_word]
             .iter()
             .any(|shown| same(shown, &hit, found.line))
         {
-            hits.push(hit);
+            continue;
         }
+        if hits.len() >= limit {
+            more = true;
+            break;
+        }
+        hits.push(hit);
     }
-    Ok(hits)
+    // The index also matches the start of a word, which the ranker may not.
+    if !more && every_word >= room {
+        let wider = every_word_recall(tx, query, kinds, limit + 1, now_ms, keep)?;
+        let shown = |hit: &MemoryHit| hits.iter().any(|h| h.kind == hit.kind && h.id == hit.id);
+        more = !wider.iter().all(shown);
+    }
+    let newest = hits[..every_word]
+        .iter()
+        .position(|hit| is_news(&hit.kind))
+        .or((every_word > 0).then_some(0));
+    Ok(Candidates { hits, newest, more })
+}
+
+/// A profile's or habit's time is its last touch, not news on the subject.
+fn is_news(kind: &str) -> bool {
+    !matches!(kind, KIND_FRIENDS | KIND_HABITS)
 }
 
 /// Entries that have every word of the query, newest first.
@@ -1634,8 +1746,6 @@ fn every_word_recall(
             continue;
         };
         let mut hits: Vec<MemoryHit> = Vec::new();
-        // A profile's or habit's time is its last touch, not news on the subject.
-        let is_news = |kind: &str| !matches!(kind, KIND_FRIENDS | KIND_HABITS);
         let mut newest_ms = 0;
         for row in rows {
             // Past the limit, only a newer entry on the subject still earns a place.
@@ -1966,12 +2076,45 @@ impl ArcStore {
         options: &MemorySearchOptions,
         keep: &dyn Fn(&MemoryHit) -> bool,
     ) -> Result<Vec<MemoryHit>> {
+        if let Some(query) = query.map(str::trim).filter(|q| !q.is_empty()) {
+            let found = self.recall_closest(query, also, options, keep)?;
+            return Ok(found.hits);
+        }
         let kinds = normalize_kinds(&options.kinds)?;
         let limit = effective_limit(options.limit);
-        let query = query.map(str::trim).filter(|q| !q.is_empty());
-        self.read_transaction(|tx| match query {
-            Some(q) => worded_recall(tx, q, also, &kinds, limit, options.now_ms, keep),
-            None => listed_recall(tx, &kinds, limit, keep),
+        self.read_transaction(|tx| listed_recall(tx, &kinds, limit, keep))
+    }
+
+    /// [`ArcStore::recall_memory_worded`] for a query, saying whether `options.limit` left any
+    /// match out.
+    pub fn recall_closest(
+        &self,
+        query: &str,
+        also: &[String],
+        options: &MemorySearchOptions,
+        keep: &dyn Fn(&MemoryHit) -> bool,
+    ) -> Result<Candidates> {
+        let kinds = normalize_kinds(&options.kinds)?;
+        let limit = effective_limit(options.limit);
+        let warnings = warning_places(limit);
+        let places = Places { limit, warnings };
+        self.read_transaction(|tx| {
+            worded_recall(tx, query, also, &kinds, places, options.now_ms, keep)
+        })
+    }
+
+    /// The hits [`ArcStore::recall_memory_worded`] would choose from, in its order: far more than
+    /// anybody should be shown, for a model to read and pick from. `options.limit` is ignored.
+    pub fn recall_candidates(
+        &self,
+        query: &str,
+        also: &[String],
+        options: &MemorySearchOptions,
+        keep: &dyn Fn(&MemoryHit) -> bool,
+    ) -> Result<Candidates> {
+        let kinds = normalize_kinds(&options.kinds)?;
+        self.read_transaction(|tx| {
+            worded_recall(tx, query, also, &kinds, CANDIDATES, options.now_ms, keep)
         })
     }
 }
@@ -1998,6 +2141,42 @@ mod tests {
 
         assert!(build_fts_query_candidates("??? --- !!!").is_empty());
         assert!(build_fts_query_candidates("   ").is_empty());
+    }
+
+    #[test]
+    fn a_long_snippet_is_never_cut_inside_a_token() {
+        let token = "k".repeat(40);
+        let spaced = format!("{} {token}", "word ".repeat(60));
+        let part = "n".repeat(140);
+        let packed = format!(r#"{{"a":"{part}","b":"{part}","key":"{token}"}}"#);
+        for text in [spaced, packed] {
+            let shown = clean_snippet(&text, "", "");
+            assert!(shown.len() > 200 && !shown.contains("kk"), "{shown}");
+        }
+        let unspaced = clean_snippet(&format!("2026 {}", "\u{6f22}".repeat(400)), "", "");
+        assert_eq!(unspaced.chars().count(), MAX_SNIPPET_CHARS);
+
+        // A link too long to show neither empties a snippet nor hides the file's other lines.
+        let link = format!("- https://example.com/{} is the kiln", "a".repeat(400));
+        let shown = clean_snippet(&link, "", "");
+        assert_eq!(shown, "- [...] is the kiln");
+        assert!(shows(&shown, &link));
+        assert!(!shows(&shown, "- The kiln broke today"));
+        let late = format!("{} kiln {}", "word ".repeat(50), "a".repeat(400));
+        let shown = around_match(&late, &["kiln".into()]).unwrap();
+        assert!(
+            shown.starts_with("...") && shown.ends_with("kiln [...]"),
+            "{shown}"
+        );
+        assert!(shows(&shown, &late));
+    }
+
+    #[test]
+    fn a_long_record_is_shown_around_the_word_in_any_form() {
+        let text = format!("{}the battery died at the lake", "located here ".repeat(40));
+        let at = said_at(&text, &["batteries".into()]).unwrap();
+        assert!(around(&text, at).contains("battery died"));
+        assert_eq!(said_at(&text, &["cat".into()]), None);
     }
 
     #[test]
