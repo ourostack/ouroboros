@@ -291,6 +291,8 @@ impl ShellTools {
         } else if out.cancelled {
             body["note"] = json!(if cancel.is_cancelled() {
                 "stopped because the turn was cancelled"
+            } else if cancel.must_stop() {
+                "stopped before it was done, because Ouro is stopping; part of it may have happened"
             } else {
                 "stopped before it was done, because of what they just wrote; part of it may have happened"
             });

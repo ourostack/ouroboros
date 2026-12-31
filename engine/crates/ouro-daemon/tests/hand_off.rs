@@ -2320,6 +2320,8 @@ struct TwoSteps {
     asked: Arc<AtomicUsize>,
     began: std::sync::mpsc::Receiver<()>,
     go: std::sync::mpsc::Sender<()>,
+    /// While it is locked, the job doesn't finish.
+    ends: Arc<std::sync::Mutex<()>>,
 }
 
 fn two_steps() -> (Arc<ScriptedModel>, TwoSteps) {
@@ -2327,15 +2329,24 @@ fn two_steps() -> (Arc<ScriptedModel>, TwoSteps) {
     let (begins, began) = std::sync::mpsc::channel();
     let (go, goes) = std::sync::mpsc::channel::<()>();
     let (times, goes) = (Arc::clone(&asked), std::sync::Mutex::new(goes));
+    let ends = Arc::new(std::sync::Mutex::new(()));
+    let may_end = Arc::clone(&ends);
     let model = model(move |_, _| {
         if times.fetch_add(1, Ordering::SeqCst) > 0 {
+            let _ends = may_end.lock();
             return Ok(say("Tram A is 2 euros cheaper."));
         }
         let _ = begins.send(());
         let _ = goes.lock().unwrap().recv_timeout(Duration::from_secs(60));
         Ok(call("look", "list_scheduled_tasks", json!({})))
     });
-    (model, TwoSteps { asked, began, go })
+    let job = TwoSteps {
+        asked,
+        began,
+        go,
+        ends,
+    };
+    (model, job)
 }
 
 fn eventually(what: &str, done: impl Fn() -> bool) {
@@ -2407,8 +2418,15 @@ fn a_bare_wait_stands_the_chats_job_still_until_they_say_go_on() {
     let mut w = world(model);
     with_friends(&mut w);
     let id = w.nora_hands_off(&Value::Null);
-    let (held, other, asked, after) = w.while_settling(|| {
+    let told = || {
+        let history = w.arc().session_history_blob("teams:conv-nora");
+        history.unwrap().unwrap_or_default()
+    };
+    let (elsewhere, held, other, asked, after) = w.while_settling(|| {
+        let ends = job.ends.lock().unwrap();
         job.began.recv_timeout(Duration::from_secs(60)).unwrap();
+        w.writes("nora", "conv-other", "Wait!", Value::Null);
+        let elsewhere = w.stands_still(&id);
         w.writes("nora", "conv-nora", "Wait!", Value::Null);
         let held = w.stands_still(&id);
         job.go.send(()).unwrap();
@@ -2416,18 +2434,18 @@ fn a_bare_wait_stands_the_chats_job_still_until_they_say_go_on() {
         std::thread::sleep(Duration::from_millis(1_500));
         let (other, asked) = (w.stands_still(&id), job.asked.load(Ordering::SeqCst));
         w.writes("nora", "conv-nora", "ok, go on", Value::Null);
-        (held, other, asked, w.stands_still(&id))
+        let after = w.stands_still(&id);
+        // A job that is over by then is told of as finished instead.
+        eventually("word that it goes on", || told().contains("hold 2"));
+        drop(ends);
+        (elsewhere, held, other, asked, after)
     });
+    assert_eq!(elsewhere, Value::Null, "another chat held it");
     assert_eq!(held, "Wait!");
     assert_eq!(other, "Wait!", "another chat let it go on");
     assert_eq!(asked, 1, "it went on while it was to wait");
     assert_eq!(after, Value::Null);
     assert_eq!(job.asked.load(Ordering::SeqCst), 2);
-    let told = || {
-        let history = w.arc().session_history_blob("teams:conv-nora");
-        history.unwrap().unwrap_or_default()
-    };
-    eventually("word that it goes on", || told().contains("hold 2"));
     let told = told();
     assert!(told.contains("stands still"), "{told}");
     assert!(told.contains("They wrote: Wait!"), "{told}");
@@ -2452,6 +2470,12 @@ fn in_a_group_only_a_wait_meant_for_the_agent_holds_what_that_person_asked_for()
     assert_eq!(w.stands_still(&id), "handy, wait");
     w.writes("ola", "conv-nora", "handy, go on", group);
     assert_eq!(w.stands_still(&id), "handy, wait");
+    // Teams takes the mention of the agent out of the text.
+    let mentioned = json!({"is_group": true, "bot_mentioned": true});
+    w.writes("nora", "conv-nora", "go on", mentioned.clone());
+    assert_eq!(w.stands_still(&id), Value::Null);
+    w.writes("nora", "conv-nora", "wait", mentioned);
+    assert_eq!(w.stands_still(&id), "wait");
 }
 
 #[test]

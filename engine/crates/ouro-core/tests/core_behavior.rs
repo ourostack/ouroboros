@@ -1183,14 +1183,65 @@ fn a_paused_turn_starts_nothing_until_it_may_go_on_and_then_finishes() {
             std::thread::sleep(Duration::from_millis(5));
         }
         std::thread::sleep(Duration::from_millis(400));
-        assert_eq!(rig.tools.log.lock().unwrap().len(), 1, "it went on");
-        assert!(matches!(rig.cancel.alive_inside(), Alive::WaitingFor(_)));
+        let ran = rig.tools.log.lock().unwrap().len();
+        let alive = rig.cancel.alive_inside();
         rig.clock.advance(200);
+        // Before anything is checked: a turn that is never let go hangs the test.
         pause.carry_on();
-        turn.join().unwrap()
+        let out = turn.join().unwrap();
+        assert_eq!(ran, 1, "it went on");
+        assert!(matches!(alive, Alive::WaitingFor(_)), "{alive:?}");
+        out
     });
     assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
     assert_eq!(rig.tools.log.lock().unwrap().len(), 2);
+}
+
+/// Pauses the turn while its first reply is on its way.
+struct PausesAsItAnswers<'a>(&'a Scripted, Arc<Pause>);
+
+impl ModelExecutor for PausesAsItAnswers<'_> {
+    fn complete(&self, req: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        if self.0.seen.lock().unwrap().is_empty() {
+            self.1.pause();
+        }
+        self.0.complete(req, c)
+    }
+}
+
+#[test]
+fn a_turn_paused_during_its_last_reply_is_not_over_and_writes_it_again_after_new_words() {
+    for (told, last, requests) in [(false, "done", 1), (true, "changed", 2)] {
+        let rig = Rig::new(vec![say("done"), say("changed")]);
+        let pause = Arc::new(Pause::default());
+        rig.cancel.heed_pause(&pause);
+        rig.cancel.before_changes(move || match told {
+            true => BeforeChange::Reread,
+            false => BeforeChange::Go,
+        });
+        let model = PausesAsItAnswers(&rig.model, Arc::clone(&pause));
+        let (over, out) = std::thread::scope(|scope| {
+            let turn = scope.spawn(|| {
+                let mut deps = rig.deps();
+                deps.model = &model;
+                let user = Message::user_text("go");
+                run_turn(&deps, &cfg(), &mut Vec::new(), user).unwrap()
+            });
+            while !pause.is_paused() && !turn.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+            let over = turn.is_finished();
+            pause.carry_on();
+            (over, turn.join().unwrap())
+        });
+        assert!(!over, "it ended while it was paused");
+        let TurnOutcome::Completed { text, .. } = out else {
+            panic!("{out:?}");
+        };
+        assert_eq!(text, last);
+        assert_eq!(rig.model.seen.lock().unwrap().len(), requests);
+    }
 }
 
 #[test]

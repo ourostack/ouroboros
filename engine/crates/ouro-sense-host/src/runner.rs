@@ -299,6 +299,8 @@ pub trait OmissionBatcher {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hears {
     pub in_group: bool,
+    /// It mentions the agent in a way its text doesn't show: Teams takes that out.
+    pub to_me: bool,
     /// It answers something the host asked there.
     pub answers: bool,
 }

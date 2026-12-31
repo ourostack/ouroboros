@@ -3080,6 +3080,7 @@ impl Host {
         {
             let at = Hears {
                 in_group: identity::is_group(&p.transport, &p.transport_meta),
+                to_me: p.transport_meta["bot_mentioned"] == true,
                 answers: ask.is_some() || bound_approval.is_some(),
             };
             let session = session_of(&conv_key(&p.transport, &p.conversation_id), &p);
