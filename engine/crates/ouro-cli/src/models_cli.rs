@@ -4,7 +4,7 @@
 
 use crate::ax::{AxErrorShape, AxRef, EXIT_USAGE, OutcomeBuilder, Postcondition};
 use crate::backup_cli::reply;
-use crate::memory_cli::shell_word;
+use crate::memory_cli::{path_word, shell_word};
 use crate::restart_cli::nobody_there;
 use crate::{ExecResult, Parsed, Reached, SOON, TOOL_NAME, failure, flag, has, next_step};
 use ouro_core::ouro_cli::agent_word;
@@ -462,7 +462,7 @@ fn list(daemon: &Daemon) -> ExecResult {
                 format!("could not read the models `{provider}` offers: {why}"),
                 format!(
                     "store the credential with `{TOOL_NAME} auth --bundle {} --provider {provider} --credential-stdin` or check the provider's status, then run `{TOOL_NAME} models` again",
-                    root.display()
+                    path_word(root)
                 ),
             ),
             None => (
@@ -526,7 +526,7 @@ fn list(daemon: &Daemon) -> ExecResult {
         Some(n) => vec![next_step(
             format!(
                 "{TOOL_NAME} models --bundle {} --use {}",
-                root.display(),
+                path_word(root),
                 n.model
             ),
             format!(
@@ -739,7 +739,7 @@ fn switch(p: &Parsed, daemon: &Daemon, model: &str) -> ExecResult {
                 ),
                 format!(
                     "say which: `{TOOL_NAME} models --bundle {} --use {model} --lane outward` (or `inner`, or `both`)",
-                    root.display()
+                    path_word(root)
                 ),
             ),
             String::new(),
@@ -756,7 +756,7 @@ fn switch(p: &Parsed, daemon: &Daemon, model: &str) -> ExecResult {
                 format!("the `{}` lane names no provider", lanes[0].as_str()),
                 format!(
                     "name one: `{TOOL_NAME} models --bundle {} --use {model} --lane {} --provider <provider>`",
-                    root.display(),
+                    path_word(root),
                     lanes[0].as_str()
                 ),
             ),
@@ -804,7 +804,7 @@ fn switch(p: &Parsed, daemon: &Daemon, model: &str) -> ExecResult {
                 format!("{text}\nTo {why}: {command}")
             });
             let mut next = vec![next_step(
-                format!("{TOOL_NAME} status --bundle {} --json", root.display()),
+                format!("{TOOL_NAME} status --bundle {} --json", path_word(root)),
                 "see the lanes the agent runs on",
             )];
             next.extend(
@@ -983,7 +983,10 @@ mod tests {
         assert_eq!(
             back,
             [(
-                "ouro-v2 models --bundle '/a b/x.ouro' --use claude-opus-5.6 --lane outward --provider anthropic".to_string(),
+                format!(
+                    "ouro-v2 models --bundle {} --use claude-opus-5.6 --lane outward --provider anthropic",
+                    path_word(Path::new("/a b/x.ouro"))
+                ),
                 "put the outward lane back on claude-opus-5.6".to_string()
             )]
         );

@@ -13,7 +13,10 @@ const WATCH: Duration = Duration::from_secs(3);
 pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
     let root = daemon.bundle().root();
     let session = flag(p, "session").unwrap_or_default();
-    let doctor = format!("{TOOL_NAME} doctor --bundle {} --json", root.display());
+    let doctor = format!(
+        "{TOOL_NAME} doctor --bundle {} --json",
+        ouro_core::ouro_cli::path_word(root)
+    );
     let live = match daemon_for(p, root) {
         Ok(live) => live,
         Err(silent) => return *silent,

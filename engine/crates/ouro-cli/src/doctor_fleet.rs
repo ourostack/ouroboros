@@ -467,8 +467,8 @@ fn name_member(m: &Member, home: Option<&Path>, lines: &mut [Line]) {
         Some(_) => {
             let bundle = m.remote_bundle();
             let path = match bundle.strip_prefix("~/") {
-                Some(rest) => format!("~/{}", crate::memory_cli::shell_word(rest)),
-                None => crate::memory_cli::shell_word(&bundle),
+                Some(rest) => format!("~/{}", ouro_core::ouro_cli::posix_word(rest)),
+                None => ouro_core::ouro_cli::posix_word(&bundle),
             };
             format!("--bundle {path}")
         }
@@ -532,7 +532,7 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
                     format!("doctor couldn't run for {}: {why}", m.agent),
                     format!(
                         "run `ouro-v2 doctor --bundle {} --fix` and read what it prints",
-                        root.display()
+                        ouro_core::ouro_cli::path_word(&root)
                     ),
                 )],
             };
@@ -568,7 +568,7 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
                 format!("{host} answered with something that isn't doctor's JSON: {e}"),
                 format!(
                     "run `ssh {host} {}` and read what it prints",
-                    remote_command(m, mode)
+                    ouro_core::ouro_cli::shell_word(&remote_command(m, mode))
                 ),
             )],
         },

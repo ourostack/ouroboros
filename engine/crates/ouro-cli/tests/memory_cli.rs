@@ -1814,7 +1814,7 @@ fn a_long_message_is_passed_on_exactly_as_it_was_sent() {
         let command = command.as_str().unwrap();
         // A Windows path is quoted for the shell.
         let words = command.split(' ').skip(1);
-        let args: Vec<&str> = words.map(|word| word.trim_matches('\'')).collect();
+        let args: Vec<&str> = words.map(|word| word.trim_matches(['\'', '"'])).collect();
         let out = call(&args);
         assert_eq!((out.exit, out.stderr.as_str()), (EXIT_DONE, ""));
         assert_eq!(out.stdout, sent);
@@ -1891,12 +1891,7 @@ fn sessions_take_a_hashed_stand_in_under_its_canonical_id() {
 
 /// A bundle's path as a suggested command shows it: Windows paths need quotes.
 fn shown(bundle: &Path) -> String {
-    let path = bundle.display();
-    if cfg!(windows) {
-        format!("'{path}'")
-    } else {
-        path.to_string()
-    }
+    ouro_core::ouro_cli::path_word(bundle)
 }
 
 #[test]

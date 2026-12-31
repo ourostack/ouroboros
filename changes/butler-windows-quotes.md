@@ -1,0 +1,2 @@
+- The commands `ouro-v2` suggests now work when you paste them into Command Prompt on Windows, as well as PowerShell.
+- On every system, a suggested command now also works when the agent's folder or the session's name has a space in it, and so do the `ssh` commands that check another machine.

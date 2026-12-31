@@ -171,14 +171,15 @@ fn a_command_with_no_flag_finds_the_only_agent_on_ouro_v2() {
     write(&agents.join("my pal.ouro/state/ouro.db"), "");
     write(&agents.join("my pal.ouro/agent.json"), "{");
     let several = status(&elsewhere);
+    let pal = ouro_core::ouro_cli::shell_word("my pal");
     assert_eq!(several["error"]["code"], "which_agent", "{several}");
     assert_eq!(
         several["error"]["fix"],
-        "run it again with `--agent 'my pal'` or `--agent twin`"
+        format!("run it again with `--agent {pal}` or `--agent twin`")
     );
     let nobody = typed(&home, &elsewhere, &["status", "--agent", "nobody"]);
     let fix = nobody["error"]["fix"].as_str().unwrap();
-    assert!(fix.contains("--agent 'my pal'"), "{fix}");
+    assert!(fix.contains(&format!("--agent {pal}")), "{fix}");
     assert_eq!(
         typed(&home, &elsewhere, &["status", "--agent", "twin"])["data"]["agent"],
         "twin"
