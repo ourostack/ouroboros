@@ -38,3 +38,25 @@ fn read_card(bundle_root: &Path, id: &str) -> Option<String> {
     live.chain(archived)
         .find_map(|dir| std::fs::read_to_string(dir.join("task.md")).ok())
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_live_card_on_any_desk_is_read_before_an_archived_one() {
+        let bundle = tempfile::tempdir().unwrap();
+        let nora = tempfile::tempdir().unwrap();
+        let desks = serde_json::json!({"desks": {"nora": nora.path()}}).to_string();
+        std::fs::write(bundle.path().join("agent.json"), desks).unwrap();
+        let put = |dir: std::path::PathBuf, status: &str| {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("task.md"), format!("---\nstatus: {status}\n---\n")).unwrap();
+        };
+        put(bundle.path().join("desk/_archive/trips/boat"), "cancelled");
+        assert!(!is_card(bundle.path(), "trips/boat"));
+        put(nora.path().join("trips/boat"), "processing");
+        assert!(is_card(bundle.path(), "trips/boat"));
+    }
+}
