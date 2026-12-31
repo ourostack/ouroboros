@@ -5489,8 +5489,9 @@ mod one_of_them_was_away {
     }
 
     #[test]
-    fn a_copy_made_before_this_machine_gave_up_on_its_answer_does_not_stop_the_next_try() {
-        let w = World::new();
+    fn an_owed_question_that_waited_for_a_place_is_not_settled_by_a_copy_of_this_machines_answer() {
+        let mut w = World::new();
+        w.one_turn = Some("mini");
         let first = w.start("mini");
         let teams = w.teams_that(&first, true);
         w.pass(MINUTE, &[&first]);
@@ -5502,8 +5503,25 @@ mod one_of_them_was_away {
         let second = w.start("studio");
         w.pass_for_chats(8 * MINUTE, &[&first, &second]);
         let key = format!("teams:teams:{}", zero.idempotency_key);
+        let owed = first.store.owed_inbound(0).unwrap();
+        assert_eq!(owed[0].messages[0].inbound_key, key);
+        let copied = second.store.recent_turns(0, 100).unwrap();
+        assert!(ouro_arc::answered_in(&copied, &key), "{copied:?}");
+
+        // Another chat has the only place when Teams is back, so the next try waits for it.
+        let hangs = w.hang_next_in_chat();
+        first.hear(w.message("two"));
+        w.pass_for_chats_while_busy(2 * MINUTE, &[&first, &second]);
+        assert_eq!(first.asked("question two"), 1);
+        teams.sense.shutdown();
+        until_teams_is_gone(&first);
+        let back = w.teams_on(&first);
+        w.pass_for_chats_while_busy(3 * MINUTE, &[&first, &second]);
+        assert_eq!(sent_by(&back), 0, "the only place is still taken");
+        hangs.store(false, SeqCst);
+        w.pass_for_chats(3 * MINUTE, &[&first, &second]);
+        assert_eq!(sent_by(&back), 1);
         assert!(!first.store.settled_elsewhere(&key).unwrap());
-        assert!(first.asked("question zero") > 1, "it was tried again");
     }
 
     #[test]
