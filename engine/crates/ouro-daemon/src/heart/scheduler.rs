@@ -2615,6 +2615,8 @@ pub(crate) struct LiveHabitRunner {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) redactor: Arc<SecretRedactor>,
     pub(crate) sink: Arc<crate::nerves::surface_usage::LedgerSink>,
+    /// Whether stderr is a log.
+    pub(crate) logs: Arc<AtomicBool>,
     pub(crate) policy: PolicyEngine,
     pub(crate) session_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     pub(crate) lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
@@ -2800,10 +2802,15 @@ impl HabitRunner for LiveHabitRunner {
 
         let rng = OsRng;
         let cancel = CancelToken::new();
+        let log = crate::log_sink(&self.sink, &self.logs, &self.redactor);
+        let turn_sink = crate::TurnSink {
+            sink: Arc::clone(&self.sink),
+            log: Arc::clone(&log),
+        };
         let model = SessionMediaExecutor::new(
             model.as_ref(),
             bundle.root(),
-            self.sink.as_ref(),
+            log.as_ref(),
             self.clock.as_ref(),
         );
         // A habit's history is read at the trust it runs with now.
@@ -2811,7 +2818,7 @@ impl HabitRunner for LiveHabitRunner {
             &model,
             budget,
             &session,
-            self.sink.as_ref(),
+            log.as_ref(),
             self.clock.as_ref(),
             crate::TurnGuard {
                 start: own,
@@ -2837,7 +2844,7 @@ impl HabitRunner for LiveHabitRunner {
             hooks: &hooks,
             policy: &self.policy,
             approvals: self.store.as_ref(),
-            telemetry: self.sink.as_ref(),
+            telemetry: &turn_sink,
             redactor: self.redactor.as_ref(),
             clock: self.clock.as_ref(),
             rng: &rng,

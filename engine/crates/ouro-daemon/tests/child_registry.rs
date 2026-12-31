@@ -12,6 +12,7 @@ use ouro_core::{
 };
 use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use ouro_mind::LaneName;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -494,8 +495,58 @@ fn another_daemon_starting_on_the_bundle_leaves_a_live_child_running() {
     assert_eq!(waited["status"], "cancelled", "{waited}");
 }
 
+/// Answers a child whose task is `BLANK` with nothing, however often it is asked.
+struct BlankChild(Arc<dyn ModelExecutor>);
+
+impl ModelExecutor for BlankChild {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        if request.messages.iter().any(|m| m.text() == "BLANK") {
+            return Ok(reply(String::new()));
+        }
+        self.0.complete(request, cancel)
+    }
+}
+
 #[test]
-fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
+fn a_child_that_says_nothing_is_failed_with_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::open(synthetic_bundle(dir.path())).unwrap();
+    let model: Arc<dyn ModelExecutor> = Arc::new(BlankChild(gated_model().1));
+    let id = spawn_child(&daemon, &model, "chat-1", "BLANK");
+    let waited = call(
+        &daemon,
+        &model,
+        "chat-1",
+        "subagent_wait",
+        json!({"id": id, "timeout_ms": 120_000}),
+    );
+    assert_eq!(waited["status"], "failed", "{waited}");
+    let why = waited["summary"].as_str().unwrap();
+    assert!(why.contains("it stopped with EndTurn"), "{why}");
+
+    // Handed over from outside a turn, it isn't called completed either.
+    let answer = daemon
+        .execute_action_arc(
+            "delegate",
+            &json!({"task": "BLANK"}),
+            None,
+            model,
+            LaneName::Inner,
+        )
+        .unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    let outcome = &answer["outcome"];
+    assert_eq!(outcome["state"], "failed", "{answer}");
+    let why = outcome["error"]["message"].as_str().unwrap();
+    assert!(why.contains("it stopped with EndTurn"), "{why}");
+}
+
+#[test]
+fn a_child_spawned_without_allowed_tools_gets_the_read_only_and_web_tools() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::open(synthetic_bundle(dir.path())).unwrap();
     let (_gate, model) = gated_model();
@@ -503,14 +554,16 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
         .tool_descriptors()
         .unwrap()
         .into_iter()
-        .filter(|d| d.effect == Effect::Read)
+        .filter(|d| d.effect == Effect::Read || d.looks_up_web)
         .map(|d| d.name)
         .collect();
     // Each turn adds this one, for its own model.
     read_only.push("set_effort".into());
     read_only.sort();
     read_only.dedup();
-    assert!(read_only.iter().any(|name| name == "sense_status"));
+    for held in ["sense_status", "web_search", "fetch_url"] {
+        assert!(read_only.iter().any(|name| name == held), "{held}");
+    }
     assert!(!read_only.iter().any(|name| name == "desk_record_write"));
 
     let spawned = call(

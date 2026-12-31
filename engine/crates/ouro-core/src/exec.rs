@@ -1,9 +1,13 @@
 //! Lower-layer execution callbacks. Layers above implement these; layers below consume them,
 //! so no crate imports upward.
 
-use crate::message::{ContentBlock, Effect, Message, SILENT_REPLY, ToolDescriptor};
+use crate::message::{
+    ContentBlock, ESTIMATED_MEDIA_BYTES, Effect, Message, SILENT_REPLY, ToolDescriptor,
+    estimate_block_bytes,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -1387,6 +1391,13 @@ fn model_name(id: &str) -> String {
     name
 }
 
+/// How an overflow that [`ModelRequest::explain_overflow`] has explained starts.
+const LARGEST_PARTS: &str = "largest: ";
+
+/// How many parts an explained overflow names. Chosen by Slugger, 27 December 2026: doctor's line
+/// keeps 256 characters of the error, and three parts leave room for the provider's own words.
+const NAMED_PARTS: usize = 3;
+
 impl ModelRequest {
     /// Whether this is the blocked request itself, which nothing may shorten.
     pub fn is_handed_over(&self) -> bool {
@@ -1420,6 +1431,78 @@ impl ModelRequest {
             }),
             None => std::borrow::Cow::Borrowed(self),
         })
+    }
+
+    /// `error` with the largest parts of what was sent, when it says the prompt was too long:
+    /// this request's instructions and tools with `sent` as its messages. It names them by kind,
+    /// tool and size, never by what they hold. Any other error, or one explained already, comes
+    /// back as it was.
+    pub fn explain_overflow(&self, sent: &[Message], error: ModelError) -> ModelError {
+        match error {
+            ModelError::ContextOverflow(why) if !why.starts_with(LARGEST_PARTS) => {
+                let parts = self.largest_parts(sent).join(", ");
+                ModelError::ContextOverflow(format!("{LARGEST_PARTS}{parts}; {why}"))
+            }
+            other => other,
+        }
+    }
+
+    fn largest_parts(&self, sent: &[Message]) -> Vec<String> {
+        let called: HashMap<&str, &str> = sent
+            .iter()
+            .flat_map(Message::tool_uses)
+            .map(|(id, name, _)| (id, name))
+            .collect();
+        let mut sizes: BTreeMap<String, usize> = BTreeMap::new();
+        let mut add = |part: String, bytes: usize| *sizes.entry(part).or_default() += bytes;
+        let system = self.system.iter().map(|s| s.text.len()).sum();
+        add("instructions".into(), system);
+        for tool in &self.tools {
+            let bytes =
+                tool.name.len() + tool.description.len() + tool.input_schema.to_string().len();
+            add("tool definitions".into(), bytes);
+        }
+        for block in sent.iter().flat_map(|m| &m.content) {
+            let bytes = estimate_block_bytes(block);
+            match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    media,
+                    ..
+                } => {
+                    let tool = called.get(tool_use_id.as_str()).unwrap_or(&"a tool");
+                    add(format!("{tool} results"), content.len());
+                    for block in media {
+                        // A note may stand where an image was.
+                        let (part, bytes) = match block {
+                            ContentBlock::Media { .. } => {
+                                ("images and files", ESTIMATED_MEDIA_BYTES)
+                            }
+                            _ => ("results", estimate_block_bytes(block)),
+                        };
+                        add(format!("{tool} {part}"), bytes);
+                    }
+                }
+                ContentBlock::ToolUse { name, .. } => add(format!("{name} calls"), bytes),
+                ContentBlock::Media { .. } => {
+                    add("images and files".into(), ESTIMATED_MEDIA_BYTES);
+                }
+                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
+                    add("thinking".into(), bytes);
+                }
+                _ => add("messages".into(), bytes),
+            }
+        }
+        let mut sizes: Vec<(String, usize)> = sizes.into_iter().filter(|(_, n)| *n > 0).collect();
+        sizes.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+        let named = sizes.into_iter().take(NAMED_PARTS);
+        named
+            .map(|(part, bytes)| match bytes.div_ceil(4) {
+                tokens @ 0..1000 => format!("{part} ~{tokens} tokens"),
+                tokens => format!("{part} ~{}k tokens", tokens / 1000),
+            })
+            .collect()
     }
 
     pub fn new(lane: &str, model: &str, messages: Vec<Message>) -> Self {

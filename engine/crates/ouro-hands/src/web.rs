@@ -14,7 +14,7 @@
 //! - Enforces a 2 MiB download cap and 20s deadline.
 
 use crate::amazon;
-use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
+use ouro_core::{ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -513,7 +513,7 @@ impl ToolExecutor for WebTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false)
+            .for_web_lookup()
             .in_chat(),
         ]
     }

@@ -47,14 +47,14 @@ use ouro_arc::{
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
-use ouro_core::subagent::{NarrowedTools, stopped_short};
+use ouro_core::subagent::{NarrowedTools, child_result};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
-use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
+use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_counted};
 use ouro_core::{
-    AS_SAID, Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelExecutor,
-    OsRng, Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec,
-    SubagentState, SubagentStatus, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome, Trust, Usage, deed, random_hex,
+    AS_SAID, Alive, CancelToken, Clock, Effect, Message, ModelError, ModelExecutor, OsRng, Rng,
+    SpawnError, SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentState,
+    SubagentStatus, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage,
+    deed, random_hex,
 };
 use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
@@ -3528,21 +3528,6 @@ fn status_label(status: &SubagentStatus) -> String {
         .unwrap_or_default()
 }
 
-fn successful_tool_ids(history: &[Message]) -> Vec<String> {
-    history
-        .iter()
-        .flat_map(|m| m.content.iter())
-        .filter_map(|b| match b {
-            ContentBlock::ToolResult {
-                tool_use_id,
-                is_error: false,
-                ..
-            } => Some(tool_use_id.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
 fn run_child(
     rt: &DaemonSubagentRuntime,
     spec: &SubagentSpec,
@@ -3571,7 +3556,8 @@ fn run_child(
     };
     let mut history: Vec<Message> = spec.context_slice.clone();
     let own_jobs = OwnJobs::of_turn(&rt.store, &rt.redactor, &cfg.session_id, rt.clock.now_ms());
-    let result = run_turn_observed(
+    let mut usage = Usage::default();
+    let result = run_turn_counted(
         &deps,
         &cfg,
         &mut history,
@@ -3580,56 +3566,12 @@ fn run_child(
             news: Some(&mut |history| Ok(own_jobs.news(history))),
             ..TurnObserver::default()
         },
+        &mut usage,
     );
     // A sub-agent can't wait for an approval: only a finished one has dealt with its jobs.
     let finished = matches!(result, Ok(TurnOutcome::Completed { .. }));
     own_jobs.end(&history, finished);
-    let evidence_refs = successful_tool_ids(&history);
-    let (status, summary, usage) = match result {
-        Ok(TurnOutcome::Completed { text, usage, .. }) => (SubagentStatus::Completed, text, usage),
-        Ok(TurnOutcome::AwaitingApproval(cp)) => (
-            SubagentStatus::BlockedOnApproval,
-            format!(
-                "blocked: `{}` needs an approval a sub-agent cannot give",
-                cp.tool_call.name
-            ),
-            Usage::default(),
-        ),
-        Ok(TurnOutcome::LoopBroken { reason, usage }) => (
-            SubagentStatus::BudgetExceeded,
-            format!("stopped: {reason}"),
-            usage,
-        ),
-        Ok(TurnOutcome::BudgetExceeded { usage }) => (
-            SubagentStatus::BudgetExceeded,
-            stopped_short("step or token budget exhausted", &history),
-            usage,
-        ),
-        Ok(TurnOutcome::TimedOut { usage }) => (
-            SubagentStatus::TimedOut,
-            stopped_short("timed out", &history),
-            usage,
-        ),
-        Ok(TurnOutcome::Cancelled) => (
-            SubagentStatus::Cancelled,
-            "cancelled".into(),
-            Usage::default(),
-        ),
-        // A provider call cut short by this child's own cancel is a cancellation, not a fault.
-        Err(_) if cancel.is_cancelled() => (
-            SubagentStatus::Cancelled,
-            "cancelled".into(),
-            Usage::default(),
-        ),
-        Err(e) => (SubagentStatus::Failed, e.to_string(), Usage::default()),
-    };
-    SubagentResult {
-        status,
-        summary,
-        artifacts: Vec::new(),
-        evidence_refs,
-        usage,
-    }
+    child_result(result, &history, usage, cancel.is_cancelled())
 }
 
 impl SubagentSpawner for DaemonSubagentSpawner {

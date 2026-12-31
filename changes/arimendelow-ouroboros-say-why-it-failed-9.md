@@ -1,0 +1,3 @@
+- A child agent sent to look something up can now search and open web pages without being given those tools by name, when its turn has Friend trust or more. If you name its tools and leave the web ones out, the reply to `subagent_spawn` says so before the child has run.
+- A child agent that ends without saying anything is now reported as failed, with the reason the model stopped, instead of completed with a blank summary. A child that fails or runs out of steps or time also says which tools it had used and the last thing it said.
+- When a prompt is refused as too long, the error, the log and doctor's line now name the largest parts of it, by tool and rough size, and never what they contain.
