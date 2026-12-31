@@ -173,6 +173,12 @@ impl Daemon {
     }
 }
 
+/// Whether turn `key` wakes the agent for messages that failed.
+pub(crate) fn is_unanswered_wake(key: &str) -> bool {
+    let id = key.strip_prefix("scheduled:");
+    id.is_some_and(|id| id.starts_with(UNANSWERED_WAKE))
+}
+
 /// Whether the scheduler runs failed turn `key` again itself.
 fn runs_again(key: &str) -> bool {
     is_occurrence(key) || crate::heart::asks::goes_on(key)

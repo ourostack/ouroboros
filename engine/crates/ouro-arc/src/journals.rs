@@ -1358,6 +1358,18 @@ impl ArcStore {
         })
     }
 
+    /// Records what a turn that saved no step yet says now, when that isn't what it first said.
+    pub fn set_turn_message(&self, inbound_key: &str, message: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.message', ?1) \
+                 WHERE idempotency_key = ?2",
+                params![message, inbound_key],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Notes that a turn still runs, as `alive_ms` in its inbound payload, so a long one that a
     /// restart cuts off doesn't read as having stopped when it started.
     pub fn note_turn_alive(&self, inbound_key: &str, now_ms: u64) -> Result<()> {

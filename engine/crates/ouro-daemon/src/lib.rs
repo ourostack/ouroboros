@@ -6979,6 +6979,19 @@ impl Daemon {
         )
     }
 
+    /// Why turn `key` can't start. A scheduled one that finds the store locked before it starts
+    /// hasn't run: it's put off.
+    fn not_started(&self, key: &str, error: ouro_arc::ArcError) -> DaemonError {
+        if error.is_busy() && heart::scheduler::is_occurrence(key) {
+            DaemonError::HistoryBusy {
+                path: ouro_arc::bundle_db_path(self.bundle().root()),
+                detail: error.to_string(),
+            }
+        } else {
+            error.into()
+        }
+    }
+
     /// Records `req` with who runs it, runs one attempt and settles it. `held` is the session's
     /// lock when the caller already has it, and `by` is who asked when `req` names no transport.
     #[allow(clippy::too_many_arguments)]
@@ -7012,17 +7025,7 @@ impl Daemon {
         payload["inbound_key"] = json!(key);
         payload["owner"] = owner.clone();
         payload["command"] = json!(!self.serves.load(Ordering::SeqCst));
-        // A scheduled turn that finds the store locked before it starts hasn't run: it's put off.
-        let not_started = |error: ouro_arc::ArcError| {
-            if error.is_busy() && heart::scheduler::is_occurrence(&key) {
-                DaemonError::HistoryBusy {
-                    path: ouro_arc::bundle_db_path(self.bundle().root()),
-                    detail: error.to_string(),
-                }
-            } else {
-                error.into()
-            }
-        };
+        let not_started = |error| self.not_started(&key, error);
         arc.record_inbound(
             &InboundEvent {
                 transport: turn_sense(req),
@@ -7455,6 +7458,9 @@ impl Daemon {
         show_failed: bool,
     ) -> Result<TurnReport> {
         preparation.next(Phase::History);
+        // A scheduled turn has no sender whose failed messages it could show, and a store locked for
+        // the note of them would fail it.
+        let show_failed = show_failed && !heart::scheduler::is_occurrence(key);
         if shared.arc.turn_refused(key)? {
             preparation.discard();
             return self.refused_report(&req.session, key);
@@ -7502,7 +7508,15 @@ impl Daemon {
         // The results a restart just added are in no saved history yet.
         let mut unsaved = None;
         let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
-            Found::Nothing => None,
+            Found::Nothing => {
+                // One put off earlier was recorded with the list of failed messages of that time,
+                // and what is recorded says which of them the agent was told of.
+                if waiting::is_unanswered_wake(key) {
+                    let shown = shared.arc.set_turn_message(key, &req.message);
+                    shown.map_err(|error| self.not_started(key, error))?;
+                }
+                None
+            }
             Found::Steps { start, ask, added } => {
                 unsaved = added;
                 Some((start, ask))
