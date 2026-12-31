@@ -1,0 +1,1 @@
+When GitHub can't take a problem an `ouro-v2` agent reports with a public title and body, the daemon now keeps those words and files them by itself once the wait is over, restarts included. It ends as one issue with its link on the report. Until then the reply and the now board say it isn't filed yet.

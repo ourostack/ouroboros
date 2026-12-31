@@ -255,11 +255,14 @@ impl View<'_> {
             let severity = entry["severity"]
                 .as_str()
                 .filter(|s| severity_rank(s).is_some());
+            let refused =
+                entry["offer"]["issue_url"].is_null() && entry["offer"]["filing"].is_object();
             list.push(Named {
                 id: id.into(),
                 name: Some(format!(
-                    "{title} ({})",
-                    severity.unwrap_or("unknown severity")
+                    "{title} ({}{})",
+                    severity.unwrap_or("unknown severity"),
+                    if refused { ", not filed yet" } else { "" }
                 )),
             });
         }

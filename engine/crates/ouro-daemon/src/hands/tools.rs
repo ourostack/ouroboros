@@ -2143,6 +2143,8 @@ impl DaemonTools {
                 friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref())
             {
                 result["issue"] = issue;
+            } else if let Some(issue) = friction_issue::pending(&self.bundle_root, &result) {
+                result["issue"] = issue;
             }
             return Ok(self.friction_receipt(result));
         }
@@ -2183,16 +2185,21 @@ impl DaemonTools {
                 if self.redactor.redact(title) != title || self.redactor.redact(body) != body {
                     friction_issue::local("Remove secrets from public_title and public_body.")
                 } else {
-                    let product = friction_issue::product(component, &self.builtins);
-                    friction_issue::file(&self.bundle_root, &result, &desk, product, title, body)
+                    let text = friction_issue::Text {
+                        product: friction_issue::product(component, &self.builtins),
+                        title,
+                        body,
+                    };
+                    let now_ms = || self.clock.now_ms();
+                    friction_issue::file(&self.bundle_root, &result, &desk, &now_ms, Some(text))
                 }
             }
             (Some(_), Some(_)) => friction_issue::local(
                 "Use a top-level Family-only session on the machine offering this problem.",
             ),
-            _ => {
+            _ => friction_issue::pending(&self.bundle_root, &result).unwrap_or_else(|| {
                 friction_issue::local("To file publicly, supply both public_title and public_body.")
-            }
+            }),
         };
         if issue["url"].is_string() {
             result.as_object_mut().map(|r| r.remove("linked_issue"));
