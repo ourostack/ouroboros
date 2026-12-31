@@ -127,13 +127,30 @@ fn v1_tools() -> Vec<Value> {
 fn v2_tools(change: &str) -> Vec<Value> {
     let mut tools = v1_tools();
     if matches!(change, NEEDS_FAMILY | UNRESTRICTED_TWIN) {
-        for (name, ty) in [
-            ("tickets", json!("string")),
-            ("receipts", json!(["string", "null"])),
+        let by_id =
+            json!({"type":"object","required":["id"],"properties":{"id":{"type":"string"}}});
+        for (name, schema) in [
+            ("tickets", by_id.clone()),
+            (
+                "bookings",
+                json!({"properties":{"id":{"type":"string"}},"allOf":[{"required":["id"]}]}),
+            ),
+            (
+                "rentals",
+                json!({"$defs":{"args":by_id},"$ref":"#/$defs/args"}),
+            ),
+            (
+                "receipts",
+                json!({"allOf":[{"required":["id"]},{"properties":{"id":{"type":["string","null"]}}}]}),
+            ),
+            (
+                "invoices",
+                json!({"$defs":{"args":{"properties":{"id":{"type":"string"}}}},"$ref":"#/$defs/args"}),
+            ),
         ] {
             let mut tool = json!({
                 "name":name,
-                "inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":ty}}},
+                "inputSchema":schema,
                 "annotations":{"readOnlyHint":true}
             });
             if change == NEEDS_FAMILY {
@@ -1102,15 +1119,31 @@ fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
     assert_eq!(find(Trust::Own, json!({"names":both})), [both[1]]);
     assert_eq!(find(Trust::Family, json!({"names":both})), both);
     assert_eq!(find(Trust::Family, json!({"need":"ping"})), both);
-    let tickets = ["mcp__a__tickets", "mcp__b__tickets"];
-    assert!(!listing.contains(tickets[0]) && listing.contains(tickets[1]));
-    assert_eq!(find(Trust::Own, json!({"need":"tickets"})), [tickets[1]]);
-    assert_eq!(find(Trust::Own, json!({"names":tickets})), [tickets[1]]);
-    assert_eq!(find(Trust::Family, json!({"need":"tickets"})), tickets);
-    assert_eq!(find(Trust::Family, json!({"names":tickets})), tickets);
-    let args = json!({"id":"sample"});
-    assert!(!call_as(Trust::Own, &catalog, tickets[1], args.clone(), false).is_error);
-    assert!(!call_as(Trust::Family, &catalog, tickets[0], args, false).is_error);
+    let family_tools = ouro_core::offered_tools(&catalog, Trust::Family);
+    let family_listing = &family_tools
+        .iter()
+        .find(|t| t.name == "find_tools")
+        .unwrap()
+        .description;
+    for name in ["tickets", "bookings", "rentals"] {
+        let names = ["a", "b"].map(|server| format!("mcp__{server}__{name}"));
+        let [a, b] = &names;
+        assert!(!listing.contains(a) && listing.contains(b));
+        assert!(family_listing.contains(a) && family_listing.contains(b));
+        for query in [json!({"need":name}), json!({"names":names})] {
+            assert_eq!(find(Trust::Own, query.clone()), [b.as_str()]);
+            assert_eq!(find(Trust::Family, query), names);
+        }
+        let args = json!({"id":"sample"});
+        assert!(call_as(Trust::Own, &catalog, a, json!({}), false).is_error);
+        assert!(call_as(Trust::Own, &catalog, a, json!({"id":null}), false).is_error);
+        assert!(call_as(Trust::Own, &catalog, a, args.clone(), false).is_error);
+        assert!(!call_as(Trust::Own, &catalog, b, args.clone(), false).is_error);
+        assert!(!call_as(Trust::Family, &catalog, a, args, false).is_error);
+    }
+    let invoices = ["mcp__a__invoices", "mcp__b__invoices"];
+    assert_eq!(find(Trust::Own, json!({"need":"invoices"})), invoices);
+    assert!(!call_as(Trust::Own, &catalog, invoices[0], json!({}), false).is_error);
     let receipts = ["mcp__a__receipts", "mcp__b__receipts"];
     assert_eq!(find(Trust::Own, json!({"need":"receipts"})), receipts);
     assert!(!call_as(Trust::Own, &catalog, receipts[0], json!({"id":null}), false).is_error);

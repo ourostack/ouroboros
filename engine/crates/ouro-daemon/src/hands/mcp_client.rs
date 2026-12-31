@@ -575,21 +575,11 @@ impl ToolContract {
             .collect();
         let schema = &self.input_schema;
         let mut validator = SchemaValidator::new(schema);
-        let required = schema["required"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str);
-        for name in required.filter(|name| restricted.contains(*name)) {
-            if let Some(property) = schema["properties"]
-                .get(name)
-                .or_else(|| schema.get("additionalProperties"))
+        for name in &restricted {
+            if !validator.permits_argument(schema, name, false, 0)
+                && !validator.permits_argument(schema, name, true, 0)
             {
-                let mut problems = Vec::new();
-                validator.validate(property, &Value::Null, "$", 1, &mut problems);
-                if !problems.is_empty() {
-                    return FamilyRequirement::Always;
-                }
+                return FamilyRequirement::Always;
             }
         }
         FamilyRequirement::Arguments(restricted)
@@ -617,6 +607,7 @@ impl ToolContract {
 struct ToolRoute {
     server_idx: usize,
     contract: ToolContract,
+    family_requirement: FamilyRequirement,
 }
 
 struct InnerState {
@@ -635,11 +626,13 @@ impl InnerState {
         let mut routes = HashMap::new();
         for (idx, slot) in self.slots.iter().enumerate() {
             for tool in &slot.tools {
+                let contract = ToolContract::of(tool, slot.entry.require_approval);
                 routes.insert(
                     exposed_name(&slot.entry.name, &tool.name),
                     ToolRoute {
                         server_idx: idx,
-                        contract: ToolContract::of(tool, slot.entry.require_approval),
+                        family_requirement: contract.family_requirement(),
+                        contract,
                     },
                 );
             }
@@ -1287,6 +1280,89 @@ impl<'a> SchemaValidator<'a> {
             ),
             problems,
         );
+    }
+
+    /// Can this object omit `name` (or supply null)? Check the same choice in
+    /// every conjunct: one can require the field and another can forbid null.
+    /// Other arguments are unknown, so a possible alternative is not a refusal.
+    fn permits_argument(
+        &mut self,
+        schema: &Value,
+        name: &str,
+        present: bool,
+        depth: usize,
+    ) -> bool {
+        if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
+            return false;
+        }
+        self.steps += 1;
+        let Some(map) = schema.as_object() else {
+            return !matches!(schema, Value::Bool(false));
+        };
+        let fits = |object: &Value| {
+            object.is_object()
+                && if present {
+                    object.get(name).is_some_and(Value::is_null)
+                } else {
+                    object.get(name).is_none()
+                }
+        };
+        if map.get("const").is_some_and(|object| !fits(object))
+            || map
+                .get("enum")
+                .and_then(Value::as_array)
+                .is_some_and(|choices| !choices.iter().any(fits))
+        {
+            return false;
+        }
+        if let Some(reference) = map.get("$ref") {
+            let Some(target) = reference
+                .as_str()
+                .and_then(|r| resolve_local_ref(self.root, r))
+            else {
+                return false;
+            };
+            if !self.permits_argument(target, name, present, depth + 1) {
+                return false;
+            }
+        }
+        if present {
+            if let Some(property) = map
+                .get("properties")
+                .and_then(|p| p.get(name))
+                .or_else(|| map.get("additionalProperties"))
+            {
+                let mut problems = Vec::new();
+                self.validate(property, &Value::Null, "$", depth + 1, &mut problems);
+                if !problems.is_empty() || self.aborted.is_some() {
+                    return false;
+                }
+            }
+        } else if map
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|keys| keys.iter().any(|key| key == name))
+        {
+            return false;
+        }
+        if let Some(all) = map.get("allOf").and_then(Value::as_array)
+            && !all
+                .iter()
+                .all(|rule| self.permits_argument(rule, name, present, depth + 1))
+        {
+            return false;
+        }
+        for either in ["anyOf", "oneOf"] {
+            if let Some(branches) = map.get(either).and_then(Value::as_array)
+                && !branches.is_empty()
+                && !branches
+                    .iter()
+                    .any(|rule| self.permits_argument(rule, name, present, depth + 1))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn validate(
@@ -3081,8 +3157,7 @@ impl ToolExecutor for McpClientTools {
                 )
                 .with_effect(effect, confirm)
                 .refusing_guests();
-                listed.family_requirement =
-                    guard.routes[&listed.name].contract.family_requirement();
+                listed.family_requirement = guard.routes[&listed.name].family_requirement.clone();
                 listed.mcp_origin = Some((sanitize_ident(&slot.entry.name), tool.name.clone()));
                 listed.in_chat = tool.only_records();
                 out.push(listed);
@@ -3484,6 +3559,27 @@ mod tests {
         assert!(!ToolContract::of(&tool(set), false).needs_approval);
         let poke = ToolContract::of(&tool(json!({"name": "poke"})), true);
         assert!(!poke.repeatable && !poke.needs_approval, "{poke:?}");
+    }
+
+    #[test]
+    fn a_family_argument_can_be_avoided_in_a_viable_schema_alternative() {
+        let mandatory = json!({"required":["id"], "properties":{"id":{"type":"string"}}});
+        let rule = |schema: Value| {
+            let lookup = tool(json!({
+                "name": "lookup",
+                "inputSchema": schema,
+                "_meta": {"ouro.bot/needs-family": ["id"]},
+            }));
+            ToolContract::of(&lookup, false).family_requirement()
+        };
+        for either in ["anyOf", "oneOf"] {
+            let guarded = json!({(either):[mandatory, {"const":{"id":"other"}}]});
+            assert_eq!(rule(guarded), FamilyRequirement::Always);
+            let optional = json!({(either):[mandatory, {"enum":[{}, {"id":null}]}]});
+            assert!(argument_problems(&optional, &json!({})).is_empty());
+            assert!(matches!(rule(optional), FamilyRequirement::Arguments(_)));
+        }
+        assert_eq!(rule(json!({"$ref":"#"})), FamilyRequirement::Always);
     }
 
     #[test]
