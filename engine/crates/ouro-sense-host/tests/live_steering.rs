@@ -2243,7 +2243,7 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
     let (opened, reads) = rig.host.said(turn).unwrap();
     let said = |said: &Said| (said.message_id.clone().unwrap(), said.text.clone());
     let one = |id: &str, text: &str| (id.to_string(), text.to_string());
-    let opened: Vec<_> = opened.iter().map(said).collect();
+    let opened: Vec<_> = opened.iter().map(|opened| said(&opened.said)).collect();
     assert_eq!(opened, [one("m1", "one"), one("m2", "two")]);
     say("m3", "three");
     rig.host.turn_saved(turn);
