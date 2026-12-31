@@ -420,7 +420,7 @@ fn a_child_a_stopped_daemon_left_running_reads_interrupted_after_restart() {
         status["summary"]
             .as_str()
             .unwrap()
-            .contains("Spawn it again"),
+            .contains("may already have sent or changed something"),
         "{status}"
     );
 
@@ -453,6 +453,109 @@ fn a_child_a_stopped_daemon_left_running_reads_interrupted_after_restart() {
         json!({"id": "sub-1-orphan", "timeout_ms": 1}),
     );
     assert!(foreign.to_string().contains("no sub-agent"), "{foreign}");
+}
+
+/// A child that calls what its task names, `CALL <tool> <input>`, then waits at the gate.
+struct ActingChild(Arc<Gate>);
+
+impl ModelExecutor for ActingChild {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let task = request.messages.iter().find_map(|m| {
+            let text = m.text();
+            text.strip_prefix("CALL ").map(str::to_string)
+        });
+        let Some(task) = task else {
+            return GatedModel(Arc::clone(&self.0)).complete(request, cancel);
+        };
+        if request.messages.iter().any(|m| m.has_tool_use()) {
+            self.0.hold(cancel)?;
+            return Ok(reply("done".into()));
+        }
+        let (tool, input) = task.split_once(' ').unwrap();
+        Ok(Box::new(
+            vec![
+                Ok(ModelEvent::Block(ContentBlock::ToolUse {
+                    id: "call-1".into(),
+                    name: tool.into(),
+                    input: serde_json::from_str(input).unwrap(),
+                })),
+                Ok(ModelEvent::Usage(Usage::default())),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]
+            .into_iter(),
+        ))
+    }
+}
+
+/// What the parent hears of a child that made one call and was then cut off by a restart.
+fn told_of_a_cut_off_child(tool: &str, input: &Value) -> (tempfile::TempDir, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let before = Daemon::open(&root).unwrap();
+    let gate = Arc::new(Gate::default());
+    let model: Arc<dyn ModelExecutor> = Arc::new(ActingChild(Arc::clone(&gate)));
+    let spawned = call(
+        &before,
+        &model,
+        "chat-1",
+        "subagent_spawn",
+        json!({"task": format!("CALL {tool} {input}"), "allowed_tools": [tool]}),
+    );
+    let id = spawned["id"].as_str().unwrap().to_string();
+    gate.wait_until_holding(1);
+
+    // The bundle as the killed process leaves it: its database, naming a process that is gone.
+    let left = dir.path().join("left");
+    let root = synthetic_bundle(&left);
+    let mut orphan = record(&before, &id);
+    orphan["boot"] = json!("a-stopped-process");
+    orphan.as_object_mut().unwrap().remove("owner_pid");
+    let store = Daemon::open(&root).unwrap().arc_store().unwrap();
+    store.put_record(SUBAGENT_ARC_KIND, &id, &orphan).unwrap();
+    drop(store);
+    gate.open();
+
+    let after = Daemon::open(&root).unwrap();
+    let status = call(
+        &after,
+        &model,
+        "chat-1",
+        "subagent_wait",
+        json!({"id": id, "timeout_ms": 1}),
+    );
+    assert_eq!(status["status"], "interrupted", "{status}");
+    (dir, id, status["summary"].as_str().unwrap().to_string())
+}
+
+#[test]
+fn a_parent_hears_what_its_cut_off_child_already_did() {
+    let input = json!({"path": "sent.txt", "content": "synthetic order"});
+    let (dir, id, told) = told_of_a_cut_off_child("write_file", &input);
+    let wrote = dir.path().join("companion.ouro").join("sent.txt");
+    assert!(wrote.is_file(), "the child acted before it was cut off");
+    for part in [
+        "`write_file`",
+        "synthetic order",
+        "finished",
+        "check",
+        "arc_query",
+        &id,
+    ] {
+        assert!(told.contains(part), "no {part:?} in: {told}");
+    }
+    assert!(!told.contains("Spawn it again"), "{told}");
+}
+
+#[test]
+fn a_child_cut_off_after_only_reading_can_be_spawned_again() {
+    let (_dir, _id, told) =
+        told_of_a_cut_off_child("read_file", &json!({"path": "psyche/SOUL.md"}));
+    assert!(told.contains("Spawn it again"), "{told}");
+    assert!(!told.contains("may already"), "{told}");
 }
 
 #[test]
