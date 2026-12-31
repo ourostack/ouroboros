@@ -253,16 +253,22 @@ export function productHiddenValues(agentName: string, homeOf: () => string): re
   }
 }
 
-/** What the product adds to the result of a call this agent made, or undefined. The call is done, so a throw costs only the note. */
-export function productResultNote(agentName: string, homeOf: () => string, call: Pick<ProductToolCall, "name" | "args">): string | undefined {
+/**
+ * Lets the product look before a call this agent makes, and gives back what asks for its note after it. A throw costs only the
+ * note. `hide` takes the saved keys out of the error, which can quote a file.
+ */
+export function productResultNote(agentName: string, homeOf: () => string, call: Pick<ProductToolCall, "name" | "args">, hide: (text: string) => string): () => string | undefined {
   const product = productFor(agentName)
-  if (!product?.tools?.resultNote) return undefined
-  try {
-    return product.tools.resultNote({ agentName, agentRoot: homeOf(), name: call.name, args: { ...call.args } })
-  } catch (error) {
-    hookFailed(product, "tools.resultNote", agentName, error, "the product's note on a tool's result failed, so the result goes without it")
-    return undefined
+  const quietly = <T>(ask: () => T): T | undefined => {
+    try {
+      return ask()
+    } catch (error) {
+      hookFailed(product!, "tools.resultNote", agentName, hide(error instanceof Error ? error.message : String(error)), "the product's note on a tool's result failed, so the agent gets the result without it")
+      return undefined
+    }
   }
+  const after = quietly(() => product?.tools?.resultNote?.({ agentName, agentRoot: homeOf(), name: call.name, args: { ...call.args } }))
+  return () => after && quietly(after)
 }
 
 /** The sections the product adds to `query_active_work` for this agent (J7), or null when it adds none. A rejection fails the call. */

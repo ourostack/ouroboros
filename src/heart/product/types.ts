@@ -378,12 +378,15 @@ export interface ProductTools {
    */
   hiddenValues?(input: { agentName: string; agentRoot: string }): readonly ProductHiddenValue[]
   /**
-   * What the agent should know about the call it just made, or undefined when there is nothing to say. Core puts it after the
-   * tool's own result, as a paragraph of its own, for core's tools too: for example, that the file it edited comes with your
-   * release, which will put its own copy back. Asked after every call that worked, so answer fast. The call has already
-   * happened, so a throw is only logged and the agent gets the result without a note.
+   * What the agent should know about a call it makes, for core's tools too: for example, that the file it edited comes with your
+   * release, which will put its own copy back. Asked just before the tool runs. Return undefined when the call is none of your
+   * concern, or a function that core asks once the call has ended, however it ended: compare what you see then with what you saw
+   * before, because a tool can fail after it changed something and can say in plain text that it changed nothing. Core shows the
+   * note to the agent after the result, and to nobody else: whatever reads the result, a person included, gets it without the
+   * note. Answer fast. A throw is only logged, and the call goes on without a note. The tools the engine answers itself, such as
+   * `settle` and `speak`, never ask.
    */
-  resultNote?(input: ProductToolCall): string | undefined
+  resultNote?(call: ProductToolCall): (() => string | undefined) | undefined
 }
 
 export interface ProductToolCall {

@@ -11,6 +11,7 @@ import { isGuest } from "../repertoire/guest-tools";
 import { findToolsSkillNote } from "../repertoire/skill-search";
 import { declaredTools } from "../repertoire/skill-summaries";
 import { APPROVAL_UNAVAILABLE_REJECTION, approvalPolicyForToolName, classifyApprovalForInvocation, executeTool, preflightToolCall, summarizeArgs, buildToolResultSummary, selectToolsForChannel, reduceToolSelection, ToolSelectionError, riskProfileForToolName, resolveToolDefinition, turnAdmitsTool } from "../repertoire/tools";
+import { collectResultNotes } from "../repertoire/result-notes";
 import { shellCommandLooksUp } from "../repertoire/guardrails";
 import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelection } from "../repertoire/tools-base";
 import { withCode } from "../repertoire/tools-base";
@@ -3325,13 +3326,17 @@ async function runCountedTurn(
           let terminalResult: string
           let terminalSucceeded = false
           let terminalRefused = false
+          const terminalNotes = collectResultNotes()
+          const withNoteSink = (context: ToolContext | undefined): ToolContext | undefined => context
+            ? { ...context, attachResultNote: terminalNotes.attach }
+            : context
           try {
             if (options?.execTool && !relationship) {
               await callbacks.onToolDispatch?.(soleTerminalCall.name)
-              terminalResult = await options.execTool(soleTerminalCall.name, terminalArgs, trustedToolContext)
+              terminalResult = await options.execTool(soleTerminalCall.name, terminalArgs, withNoteSink(trustedToolContext))
               terminalSucceeded = true
             } else {
-              const execution = await executeTool(soleTerminalCall.name, terminalArgs, withDispatchNotice(augmentedToolContext, soleTerminalCall.name), options?.execTool)
+              const execution = await executeTool(soleTerminalCall.name, terminalArgs, withNoteSink(withDispatchNotice(augmentedToolContext, soleTerminalCall.name)), options?.execTool)
               terminalResult = "error" in execution
                 ? `error: ${execution.error instanceof Error ? execution.error.message : String(execution.error)}`
                 : execution.text
@@ -3348,7 +3353,7 @@ async function runCountedTurn(
           )
           pushGenerated(msg)
           const shieldedTerminalResult = shieldDelegatedBanner(terminalResult)
-          const receipt = terminalRefused ? neverRan(shieldedTerminalResult) : shieldedTerminalResult
+          const receipt = terminalNotes.after(terminalRefused ? neverRan(shieldedTerminalResult) : shieldedTerminalResult)
           pushGenerated({ role: "tool", tool_call_id: soleTerminalCall.id, content: receipt })
           providerRuntime.appendToolOutput(soleTerminalCall.id, receipt)
           callbacks.onTextChunk(terminalResult)
@@ -4114,8 +4119,9 @@ async function runCountedTurn(
           // Only an explicit pre-handler refusal proves nothing ran. An exception leaves dispatch unknown.
           let invoked: boolean | undefined;
           const toolImages: ToolResultImage[] = [];
+          const resultNotes = collectResultNotes();
           const withToolImageSink = (context: ToolContext | undefined): ToolContext | undefined => context
-            ? { ...context, attachToolImages: (images: ToolResultImage[]) => { toolImages.push(...images) } }
+            ? { ...context, attachToolImages: (images: ToolResultImage[]) => { toolImages.push(...images) }, attachResultNote: resultNotes.attach }
             : context;
           try {
             const routineActionSelection = approvalCalls.find((entry) => entry.call.id === tc.id)?.routineActionSelection
@@ -4170,7 +4176,7 @@ async function runCountedTurn(
           if (recordToolOutcome(toolLoopState, tc.name, args, fittedResult, success, bringsChange, answerSaysItFailed(tc.name, toolResult), toolResult)) lastProgressIteration = providerIterations
           // A refused report comes back as text with an error code; only one that was filed or saved ends the tries.
           if (success && stepReportIteration !== null && tc.name === "report_failure" && !FAILURE_CODE.test(toolResult)) wrapUpReportTries = WRAP_UP_REPORT_TRIES
-          const modelResult = withBudgetNote(invoked === false ? neverRan(fittedResult) : fittedResult, isLastCall(tc), candidateToolNames)
+          const modelResult = withBudgetNote(resultNotes.after(invoked === false ? neverRan(fittedResult) : fittedResult), isLastCall(tc), candidateToolNames)
           pushGenerated({ role: "tool", tool_call_id: tc.id, content: modelResult });
           providerRuntime.appendToolOutput(tc.id, modelResult);
           if (!success) augmentedToolContext?.habitSession?.recordError?.(toolResult);

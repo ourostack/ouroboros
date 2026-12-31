@@ -1810,6 +1810,33 @@ describe("runAgent tool loop guard", () => {
     }
   })
 
+  it("shows the agent the product's note on a terminal tool, and the person only the tool's own answer", async () => {
+    const terminalToolName = "synthetic_noted_terminal_projection"
+    const { baseToolDefinitions } = await import("../../repertoire/tools-base")
+    baseToolDefinitions.push({
+      tool: { type: "function", function: { name: terminalToolName, description: "synthetic terminal projection", parameters: { type: "object", properties: {}, additionalProperties: false } } },
+      handler: async () => "unused",
+      terminalProjection: { mode: "verbatim", requiresSoleCall: true },
+    })
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: "call_noted", function: { name: terminalToolName, arguments: "{}" } }])]))
+    try {
+      const { runAgent } = await import("../../heart/core")
+      const messages: any[] = [{ role: "user", content: "go" }]
+      const said: string[] = []
+      const result = await runAgent(messages, makeCallbacks({ onTextChunk: (text: string) => { said.push(text) } }), "cli", undefined, {
+        toolChoiceRequired: true,
+        tools: [{ type: "function", function: { name: terminalToolName, description: "terminal", parameters: { type: "object", properties: {}, additionalProperties: false } } }],
+        execTool: async (_name, _args, ctx) => { ctx?.attachResultNote?.("The release owns it."); return "Done." },
+        toolContext: { signin: async () => undefined },
+      })
+      expect(messages.find((message) => message.role === "tool").content).toBe("Done.\n\nThe release owns it.")
+      expect(said).toEqual(["Done."])
+      expect(result.completion).toEqual({ answer: "Done.", intent: "complete" })
+    } finally {
+      baseToolDefinitions.splice(baseToolDefinitions.findIndex((d) => d.tool.function.name === terminalToolName), 1)
+    }
+  })
+
   it("does not expose preceding provider prose before a final-only terminal projection", async () => {
     const terminalToolName = "synthetic_final_only_terminal_projection"
     const { baseToolDefinitions } = await import("../../repertoire/tools-base")

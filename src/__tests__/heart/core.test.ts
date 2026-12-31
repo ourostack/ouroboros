@@ -2359,6 +2359,36 @@ describe("runAgent", () => {
     expect(toolStarts).toEqual(["read_file", "read_file"])
   })
 
+  it("puts the product's note after the result it is about, whole, even when that result had to be cut", async () => {
+    let callCount = 0
+    mockCreate.mockImplementation(() => {
+      callCount++
+      return callCount > 1 ? makeStream([makeChunk("done")]) : makeStream([
+        makeChunk(undefined, [
+          { index: 0, id: "call_1", function: { name: "read_file", arguments: '{"path":"long.txt"}' } },
+          { index: 1, id: "call_2", function: { name: "read_file", arguments: '{"path":"notes.txt"}' } },
+        ]),
+      ])
+    })
+    const long = "x".repeat(400_000)
+    const messages: any[] = [{ role: "system", content: "test" }, { role: "user", content: "read them" }]
+    await (runAgent as any)(messages, {
+      onModelStart: () => {}, onModelStreamStart: () => {}, onTextChunk: () => {}, onReasoningChunk: () => {}, onToolStart: () => {}, onToolEnd: () => {}, onError: () => {},
+    }, undefined, undefined, {
+      tools: [{ type: "function" as const, function: { name: "read_file", description: "read", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
+      execTool: async (_name: string, args: Record<string, string>, ctx?: { attachResultNote?: (note: string) => void }) => {
+        if (args.path !== "long.txt") return "notes"
+        ctx?.attachResultNote?.("The release owns it.")
+        return long
+      },
+      toolContext: { signin: async () => undefined },
+    })
+    const [cut, plain] = messages.filter((message) => message.role === "tool").map((message) => message.content as string)
+    expect(cut!.length).toBeLessThan(long.length)
+    expect(cut).toMatch(/\n\nThe release owns it\.$/)
+    expect(plain).toBe("notes")
+  })
+
   it.each([
     { model: "MiniMax-VL-01", visible: true, text: "front door" },
     { model: "test-model", visible: false, text: "" },
