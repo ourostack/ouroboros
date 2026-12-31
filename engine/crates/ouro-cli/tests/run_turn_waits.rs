@@ -189,10 +189,9 @@ fn a_daemon_that_never_answers_is_named_and_no_turn_is_started() {
 fn a_daemon_that_is_gone_is_not_waited_for() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
-    let gone = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let gone = near.local_addr().unwrap();
     let left = json!({"pid": std::process::id(), "addr": gone.to_string(), "token": "t",
         "agent": "long", "started_at_ms": 1});
     std::fs::create_dir_all(root.join("state")).unwrap();

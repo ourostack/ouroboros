@@ -474,10 +474,9 @@ fn mail_sense_logs_why_a_read_failed() {
     sense.stop();
 
     // Nothing listening: retryable, and the log names the door it could not reach.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let closed = near.local_addr().unwrap();
     let unreachable = WorkSubstrateAdapter::new(WorkSubstrateConfig {
         base_url: format!("http://{closed}"),
         bearer_token: "substrate-tok".into(),
@@ -875,9 +874,9 @@ fn work_substrate_send_outbound_classifies_http_errors_and_surfaces_detail() {
     }
 
     // Connection refused / unreachable endpoint classifies as RETRYABLE.
-    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed_addr = closed_listener.local_addr().unwrap();
-    drop(closed_listener);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let closed_addr = near.local_addr().unwrap();
     let adapter = WorkSubstrateAdapter::new(WorkSubstrateConfig {
         base_url: format!("http://{closed_addr}"),
         bearer_token: "substrate-tok".into(),
@@ -1088,9 +1087,9 @@ fn a_sender_decision_goes_to_the_mail_worker_and_its_answer_comes_back() {
         .unwrap_err();
     assert!(unclear.message.contains("safe to repeat"), "{unclear:?}");
 
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed_addr = closed.local_addr().unwrap();
-    drop(closed);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let closed_addr = near.local_addr().unwrap();
     let away = door(format!("http://{closed_addr}"));
     let away = away
         .decide_sender("bo@example.com", allow, "x")
