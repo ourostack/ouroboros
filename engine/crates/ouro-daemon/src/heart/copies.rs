@@ -52,8 +52,8 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 mod calls;
-pub(crate) use calls::FOR_ANOTHER;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
+pub(crate) use calls::{FOR_ANOTHER, abroad};
 pub(crate) mod cancels;
 pub(crate) mod loss;
 mod texts;
@@ -604,6 +604,8 @@ pub struct Copies {
     place: Place,
     store: ArcStore,
     clock: Arc<dyn Clock>,
+    /// When this daemon began to hear the others.
+    began_ms: u64,
     here: Box<dyn Fn() -> Here + Send + Sync>,
     log: Arc<dyn TelemetrySink>,
     state: Mutex<State>,
@@ -821,14 +823,16 @@ impl Copies {
         here: Box<dyn Fn() -> Here + Send + Sync>,
         log: Arc<dyn TelemetrySink>,
     ) -> Self {
+        let began_ms = clock.now_ms();
         let state = State {
-            settle_until: clock.now_ms() + SETTLE,
+            settle_until: began_ms + SETTLE,
             ..State::default()
         };
         Self {
             place,
             store,
             clock,
+            began_ms,
             here,
             log,
             state: Mutex::new(state),

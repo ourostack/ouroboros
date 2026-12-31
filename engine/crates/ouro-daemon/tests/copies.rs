@@ -5731,7 +5731,12 @@ fn a_task_held_back_here_lets_the_next_one_run() {
 /// The result of `tool` called on `daemon` from a Family turn.
 #[cfg(unix)]
 fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
-    let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
+    tool_in("cli", daemon, tool, input)
+}
+
+#[cfg(unix)]
+fn tool_in(chat: &str, daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
+    let mut req = TurnRequest::new(chat, &format!("/tool {tool} {input}"));
     req.trust = Trust::Family;
     // Named here, for Windows builds none of this.
     use std::sync::atomic::AtomicUsize;
@@ -5739,7 +5744,7 @@ fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, Str
     req.inbound_key = Some(format!("call-{}", CALLS.fetch_add(1, SeqCst)));
     daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
     let store = daemon.arc_store().unwrap();
-    let session = daemon.canonical_session("cli");
+    let session = daemon.canonical_session(chat);
     let history = store.session_history_blob(&session).unwrap().unwrap();
     let history: Vec<Value> = serde_json::from_str(&history).unwrap();
     let blocks = history.iter().rev().filter_map(|m| m["content"].as_array());
@@ -5780,6 +5785,26 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     let (here, here_job) = watch("sleep 601");
     let (older, older_job) = watch("sleep 602");
     let (early, early_job) = watch("sleep 603");
+    let lines = |command: &str| {
+        let input = json!({"command": command, "wake_on": "line", "match": "^READY",
+                           "debounce_seconds": 3600});
+        let made = tool_on(&first, "shell", input).unwrap();
+        let printed = || {
+            let job = tool_on(&first, "job_status", json!({"job_id": made["job_id"]})).unwrap();
+            job["log_tail"].as_str().unwrap().contains("READY")
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !printed() {
+            assert!(std::time::Instant::now() < until, "it never printed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        made["watch_id"].as_str().unwrap().to_string()
+    };
+    let unsent = lines("echo READY copied; sleep 605");
+    let left = lines("echo READY left; sleep 606");
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let linked = lines(&format!("echo READY {link}; sleep 607"));
     let to = w.root("studio").join("state/ouro.db");
     let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini"))).unwrap();
     db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
@@ -5824,6 +5849,9 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     assert!(done["job"].as_str().unwrap().contains("not confirmed"));
     assert_eq!(listed(&second, &early).0, "cancelled");
     assert!(runs(&early_job));
+    let done = tool_on(&second, "cancel_scheduled_task", json!({"id": left})).unwrap();
+    let job = done["job"].as_str().unwrap();
+    assert!(job.contains("cancel it again after that"), "{job}");
 
     w.pass(MINUTE, &up);
     assert!(!runs(&early_job));
@@ -5850,6 +5878,49 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     };
     let done = until_sent(&w, &up, cancel(&second, &kept)).unwrap();
     assert_eq!(done["job"], "stopped on mini");
+    assert!(done.get("unsent_lines").is_none(), "{done}");
+    // Its matched lines come back too, whether or not this machine has a record of it.
+    let unknown = lines("echo READY unknown; sleep 604");
+    // So do those an earlier run of its command had printed too.
+    let mut monitor = first.store.get_record("job_monitors", &unsent).unwrap();
+    let monitor = monitor.as_mut().unwrap();
+    monitor.body["repeats"] = json!(["READY before"]);
+    first
+        .store
+        .cas_update("job_monitors", &unsent, monitor.generation, &monitor.body)
+        .unwrap();
+    for (id, line) in [(&unsent, "READY copied"), (&unknown, "READY unknown")] {
+        let done = until_sent(&w, &up, cancel(&second, id)).unwrap();
+        assert_eq!(done["job"], "stopped on mini");
+        assert_eq!(done["unsent_lines"], json!([line]), "{done}");
+        assert_eq!(
+            done.get("unsent_repeats").is_some(),
+            id == &unsent,
+            "{done}"
+        );
+    }
+    // One whose cancel was left for that machine has them once it is cancelled again.
+    let after = until_sent(&w, &up, cancel(&second, &left)).unwrap();
+    assert_eq!(after["job"], "had already ended on mini");
+    assert_eq!(after["unsent_lines"], json!(["READY left"]), "{after}");
+    // The answer may have been lost, so asking again gives them again.
+    let again = until_sent(&w, &up, cancel(&second, &unsent)).unwrap();
+    assert_eq!(again["unsent_lines"], json!(["READY copied"]), "{again}");
+    assert_eq!(again["unsent_repeats"], json!(["READY before"]), "{again}");
+    // A private link's key goes to the chat that set the watch, and to no other.
+    let (daemon, input) = (Arc::clone(&second.daemon), json!({"id": linked}));
+    let other =
+        std::thread::spawn(move || tool_in("other", &daemon, "cancel_scheduled_task", &input));
+    let other = until_sent(&w, &up, other).unwrap();
+    let hidden = "READY https://plans.example/s/[REDACTED:link-key]";
+    assert_eq!(other["unsent_lines"], json!([hidden]), "{other}");
+    assert_eq!(other["task"]["created_by_session"], "cli", "{other}");
+    let how = other["hidden"].as_str().unwrap();
+    assert!(how.contains("cancelling this again from the chat"), "{how}");
+    let own = until_sent(&w, &up, cancel(&second, &linked)).unwrap();
+    let whole = json!([format!("READY {link}")]);
+    assert_eq!(own["unsent_lines"], whole, "{own}");
+    assert!(own.get("hidden").is_none(), "{own}");
     w.pass(15 * SECOND, &up);
     assert!(!runs(&kept_job));
     assert_eq!(listed(&second, &kept).0, "cancelled");
@@ -5884,7 +5955,7 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
         listed(&second, &ends),
         (json!("ended"), mini.clone(), json!(true))
     );
-    let over = tool_on(&second, "cancel_scheduled_task", json!({"id": ends})).unwrap();
+    let over = until_sent(&w, &up, cancel(&second, &ends)).unwrap();
     assert_eq!(over["job"], "had already ended on mini");
 
     // Its machine doesn't get the call, but reads the note.
@@ -5892,6 +5963,18 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     let done = until_sent(&w, &up, cancel(&second, &here)).unwrap();
     let job = done["job"].as_str().unwrap();
     assert!(job.starts_with("not confirmed stopped: mini"), "{job}");
+    // One known to be over there says so, and that its lines are still to be had.
+    let over = until_sent(&w, &up, cancel(&second, &ends)).unwrap();
+    let said = over["job"].as_str().unwrap();
+    assert!(
+        said.starts_with("had already ended on mini. ")
+            && said.contains("lines you hadn't had are still there")
+            && !said.contains("Not cancelled"),
+        "{said}"
+    );
+    // An id only that machine could know may still be there.
+    let said = until_sent(&w, &up, cancel(&second, "watch-unheard")).unwrap_err();
+    assert!(said.contains("so it may be there"), "{said}");
     std::fs::remove_file(&hook).unwrap();
     w.pass(MINUTE, &up);
     assert!(!runs(&here_job));
@@ -5993,6 +6076,73 @@ fn a_watch_whose_machine_is_gone_ends_at_its_expiry_and_can_be_cancelled() {
         (&done["status"], &done["job"]),
         (&json!("cancelled"), &Value::Null)
     );
+}
+
+/// A cancel that waited for its machine gives the lines of a wake that a restart there cut off,
+/// unless its turn had finished a step: that one goes on with them.
+#[cfg(unix)]
+#[test]
+fn a_cancel_left_for_a_machine_keeps_the_lines_of_a_wake_it_was_cut_off_from() {
+    for stepped in [false, true] {
+        assert_eq!(lines_of_a_wake_cut_off(stepped).is_null(), stepped);
+    }
+}
+
+/// What asking again gives of a wake's one line, when a restart cut its turn off.
+#[cfg(unix)]
+fn lines_of_a_wake_cut_off(stepped: bool) -> Value {
+    let w = World::new();
+    let gone = w.start("mini");
+    w.pass(MINUTE, &[&gone]);
+    let input = json!({"command": "sleep 600", "wake_on": "line", "match": "^READY",
+        "expires_in_minutes": 600});
+    let made = tool_on(&gone, "shell", input).unwrap();
+    let id = made["watch_id"].as_str().unwrap();
+    w.copy_database();
+    let copied = w.start("studio");
+    w.pass(2 * MINUTE, &[&gone, &copied]);
+    let change = |kind: &str, fields: Value| {
+        let mut row = gone.store.get_record(kind, id).unwrap().unwrap();
+        for (key, value) in fields.as_object().unwrap() {
+            row.body[key] = value.clone();
+        }
+        let done = gone.store.cas_update(kind, id, row.generation, &row.body);
+        done.unwrap();
+    };
+    let now = w.clock.now_ms();
+    let wake =
+        json!({"reason": "matched", "at_ms": now, "last": false, "lines": ["READY cut off"]});
+    change("job_monitors", json!({"wake": wake}));
+    change(
+        "scheduled_tasks",
+        json!({"status": "running", "claimed_at_ms": now, "next_run_ms": now}),
+    );
+    let run = format!("scheduled:{id}:{now}");
+    cut_off_in(&gone.store, &format!("scheduled:{id}"), &run, now);
+    if stepped {
+        gone.store.note_turn_step(&run).unwrap();
+    }
+    drop(gone);
+
+    w.pass(5 * MINUTE, &[&copied]);
+    let done = tool_on(&copied, "cancel_scheduled_task", json!({"id": id})).unwrap();
+    let job = done["job"].as_str().unwrap();
+    assert!(job.starts_with("not confirmed stopped: mini"), "{job}");
+    w.pass(MINUTE, &[&copied]);
+
+    let back = w.start("mini");
+    let up = [&back, &copied];
+    w.pass(2 * MINUTE, &up);
+    let (daemon, input) = (Arc::clone(&copied.daemon), json!({"id": id}));
+    let again = std::thread::spawn(move || tool_by(&daemon, "cancel_scheduled_task", &input));
+    let done = until_sent(&w, &up, again).unwrap();
+    assert_eq!(done["job"], "had already ended on mini");
+    let lines = done["unsent_lines"].clone();
+    assert!(
+        lines.is_null() || lines == json!(["READY cut off"]),
+        "{done}"
+    );
+    lines
 }
 
 /// Work on a wake goes on past the watch's expiry, for as long as its machine can be heard.
