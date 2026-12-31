@@ -3831,6 +3831,7 @@ mod tests {
                 starter: Some(root.clone()),
                 state: dir.join("kept"),
                 target,
+                ordinary: RefCell::default(),
             },
             agent: Agent {
                 name: "twin".into(),
