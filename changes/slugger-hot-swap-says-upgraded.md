@@ -1,0 +1,1 @@
+When `ouro-v2` is upgraded in the middle of a turn, the agent reads in that turn which version it moved from and to, with a link to what changed. This starts with upgrades from this version on, since older ones didn't note what they were.

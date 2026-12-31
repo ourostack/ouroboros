@@ -242,7 +242,7 @@ fn only_starts_since_the_last_finished_step_count_toward_the_bound() {
     for start in 1..=5 {
         let started = TurnStart::Started { attempt: start };
         assert_eq!(s.begin_turn("k", 2, 10).unwrap(), started);
-        s.note_turn_step("k").unwrap();
+        s.note_turn_step("k", "v2-0.0.1").unwrap();
         assert_eq!(s.recover_incomplete(2).unwrap().replay.len(), 1);
     }
     for start in 6..=7 {

@@ -7678,7 +7678,7 @@ impl Daemon {
                 let since = history.get(turn_start..).unwrap_or_default();
                 if since.iter().any(|m| m.role == Role::Assistant)
                     && !since.last().is_some_and(Message::has_tool_use)
-                    && let Err(error) = shared.arc.note_turn_step(key)
+                    && let Err(error) = shared.arc.note_turn_step(key, crate::ENGINE_VERSION)
                 {
                     self.sink.emit(
                         TelemetryEvent::new(

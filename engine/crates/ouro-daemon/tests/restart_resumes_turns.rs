@@ -2446,13 +2446,13 @@ fn a_turn_that_cancelled_its_own_task_goes_on_from_its_steps_after_a_restart() {
             &[asked(key), call("note", json!({})), done],
         );
         cut_off(&store, session, key, 1, false);
-        store.note_turn_step(key).unwrap();
+        store.note_turn_step(key, "v2-0.0.1").unwrap();
     }
     // One that keeps being cut off without another step is over. No task looks after it, so the
     // agent is told.
     let stuck = "scheduled:watch:500";
     cut_off(&store, "scheduled:watch", stuck, 1, false);
-    store.note_turn_step(stuck).unwrap();
+    store.note_turn_step(stuck, "v2-0.0.1").unwrap();
     for _ in 0..3 {
         store.recover_incomplete(9).unwrap();
         store.begin_turn(stuck, 9, 1).unwrap();

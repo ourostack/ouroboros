@@ -1126,7 +1126,7 @@ impl ArcStore {
             let asked = |row: &str| {
                 format!(
                     "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
-                     '$.stepped', '$.alive_ms', '$.let_go')"
+                     '$.stepped', '$.alive_ms', '$.let_go', '$.stepped_on')"
                 )
             };
             let sql = format!(
@@ -1331,16 +1331,36 @@ impl ArcStore {
         })
     }
 
-    /// Notes that a turn's running attempt finished a step, as `stepped` in its inbound payload.
-    pub fn note_turn_step(&self, inbound_key: &str) -> Result<()> {
+    /// Notes that a turn's running attempt finished a step, as `stepped` in its inbound payload,
+    /// and the `version` it finished it on ([`Self::turn_stepped_on`]).
+    pub fn note_turn_step(&self, inbound_key: &str, version: &str) -> Result<()> {
         self.transaction(|tx| {
             tx.conn().execute(
-                "UPDATE inbound_journal SET payload = json_set(payload, '$.stepped', t.attempts) \
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.stepped', t.attempts, \
+                 '$.stepped_on', ?2) \
                  FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1 \
-                 AND json_extract(payload, '$.stepped') IS NOT t.attempts",
-                params![inbound_key],
+                 AND (json_extract(payload, '$.stepped') IS NOT t.attempts \
+                 OR json_extract(payload, '$.stepped_on') IS NOT ?2)",
+                params![inbound_key, version],
             )?;
             Ok(())
+        })
+    }
+
+    /// The version turn `inbound_key` finished its last step on. `None` before its first, and when
+    /// that version was one that didn't say.
+    pub fn turn_stepped_on(&self, inbound_key: &str) -> Result<Option<String>> {
+        self.read_transaction(|tx| {
+            let version = tx
+                .conn()
+                .query_row(
+                    "SELECT json_extract(payload, '$.stepped_on') FROM inbound_journal \
+                     WHERE idempotency_key = ?1",
+                    params![inbound_key],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            Ok(version.flatten())
         })
     }
 

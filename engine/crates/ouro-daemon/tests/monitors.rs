@@ -397,7 +397,7 @@ fn pausing_holds_a_queued_event_and_resumes_at_the_next_unread_line() {
     )
     .unwrap();
     arc.begin_turn(&key, 3, now).unwrap();
-    arc.note_turn_step(&key).unwrap();
+    arc.note_turn_step(&key, "v2-0.0.1").unwrap();
     assert!(w.daemon.interrupted_turns().unwrap().is_empty());
     assert_eq!(
         arc.turn_attempt(&key).unwrap().unwrap().status,
