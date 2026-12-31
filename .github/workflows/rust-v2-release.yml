@@ -647,6 +647,10 @@ jobs:
           VERSION: ${{ steps.take.outputs.version }}
           PUBLISH: ${{ steps.take.outputs.publish }}
         run: |
+          read -ra BINS < ../crates/ouro-core/release-binaries.txt
+          for b in "${BINS[@]/#/x86_64-apple-darwin/release/}"; do
+            grep x86_64 <<< "$(file -b "$b")"
+          done
           for t in aarch64-apple-darwin x86_64-apple-darwin; do
             python ../tools/package-release.py verify-binaries \
               --bin-dir "$t/release" --version "$VERSION" --commit "$(git rev-parse HEAD)"

@@ -4,9 +4,11 @@ import importlib.util
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
@@ -108,6 +110,30 @@ fn main() {
         with mock.patch.object(release, "VERSION_TIMEOUT_SECONDS", 0.2):
             with self.assertRaisesRegex(RuntimeError, "sense-voice.*timed out"):
                 release.verify_binaries(self.directory, VERSION, COMMIT)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Exercises the Mac runner's real file command")
+    def test_the_mac_gate_rejects_an_arm_binary_in_the_intel_package(self):
+        workflow = (Path(__file__).parents[2] / ".github/workflows/rust-v2-release.yml").read_text()
+        mac = workflow.split("\n  build-macos:\n", 1)[1]
+        smoke = mac.split("      - name: Smoke-verify binaries\n", 1)[1]
+        prefix = smoke.split("        run: |\n", 1)[1].split("          for t in ", 1)[0]
+        inventory = self.directory / "crates/ouro-core/release-binaries.txt"
+        inventory.parent.mkdir(parents=True)
+        inventory.write_text(" ".join(NAMES))
+        target = self.directory / "target"
+        binaries = target / "x86_64-apple-darwin/release"
+        binaries.mkdir(parents=True)
+        # Minimal Mach-O headers let the runner's file command identify the real CPU type.
+        for cpu, subtype, accepted in ((0x01000007, 3, True), (0x0100000C, 0, False)):
+            with self.subTest(cpu=cpu):
+                header = struct.pack("<IiiIIIII", 0xFEEDFACF, cpu, subtype, 2, 0, 0, 0, 0)
+                for name in NAMES:
+                    (binaries / name).write_bytes(header)
+                result = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", textwrap.dedent(prefix)],
+                    cwd=target, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":
