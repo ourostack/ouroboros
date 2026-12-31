@@ -310,6 +310,8 @@ struct Ask {
     open: bool,
     created: String,
     updated: String,
+    /// Whether its record says when `updated` was.
+    dated: bool,
     /// What else it says, each with a label.
     more: Vec<(&'static str, String)>,
     outcome: String,
@@ -343,6 +345,7 @@ impl Ask {
         let created = created_ms(body).or_else(|| record_time_ms(body));
         let created = created.unwrap_or(now_ms);
         let updated = closed_ms(body).or_else(|| record_time_ms(body));
+        let dated = updated.is_some();
         let updated = updated.unwrap_or(created).max(created);
         let mut more = Vec::new();
         for (label, key) in [
@@ -412,6 +415,7 @@ impl Ask {
             open,
             created: stamp(created),
             updated: stamp(updated),
+            dated,
             more,
             outcome: text("status").unwrap_or_else(|| "closed".into()),
             kept_by,
@@ -431,7 +435,12 @@ impl Ask {
     }
 
     fn ending(&self) -> String {
-        format!("{}, {}", self.outcome, self.updated)
+        let at = if self.dated {
+            &self.updated
+        } else {
+            "time not recorded"
+        };
+        format!("{}, {at}", self.outcome)
     }
 
     fn leave_out_what_is_on(&mut self, card: &str) {
@@ -742,8 +751,12 @@ mod tests {
         }
 
         fn run(&self) -> Result<Option<usize>, String> {
+            self.run_at(NOW)
+        }
+
+        fn run_at(&self, now_ms: u64) -> Result<Option<usize>, String> {
             let hidden = SecretRedactor::default();
-            run(&self.arc, self.dir.path(), "Pip", &hidden, NOW)
+            run(&self.arc, self.dir.path(), "Pip", &hidden, now_ms)
         }
 
         /// The card that has `id`, by its path on the desk. There is never a second.
@@ -1056,6 +1069,9 @@ mod tests {
             let card = std::fs::read_to_string(file).unwrap();
             assert!(card.contains(lacked), "{card}");
         }
+        // A try that never got its receipt finds them all there, however much later it is.
+        keep(&agent.arc, json!({})).unwrap();
+        assert_eq!(agent.run_at(NOW + 3_600_000), Ok(Some(0)));
     }
 
     #[test]
