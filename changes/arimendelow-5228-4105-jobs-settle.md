@@ -1,1 +1,3 @@
 A longer job the agent handed off now tells you how it really ended after it waited for your approval. Before, the wait itself was reported as the end, and what happened after you approved or denied it never came back. Where the agent has no chat to ask you in, such as the command line, it says that the job waits for a yes and how to give one.
+
+A job an agent is doing for you now waits before it changes anything while you have a new message in that chat. Once the agent has dealt with your message, the job goes on, or first reads what the agent passed on to it. So “not that file” reaches the job before the next change, not after it.
