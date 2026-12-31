@@ -2,7 +2,7 @@
 //! remembers, the promises it owes, the conversations it has had, and recording what got in its
 //! way, from a shell.
 //!
-//! - Memory and promises go through `recall_memory`, the agent's own tool ([`MemoryTools`]), so
+//! - Memory and promises go through `look_up`, the agent's own tool ([`MemoryTools`]), so
 //!   the CLI ranks, filters, resolves friends and cites exactly as the agent does: FTS5 BM25
 //!   plus recency over `state/ouro.db`, each record's open or closed state read from the record
 //!   itself. Neither command creates `state/ouro.db`; refreshing its search index is all they
@@ -234,13 +234,13 @@ fn memory_tools(daemon: &Daemon, store: ArcStore) -> MemoryTools {
     )
 }
 
-/// Runs the agent's own `recall_memory` tool over `store` at family trust (this CLI is run by the
+/// Runs the agent's own `look_up` tool over `store` at family trust (this CLI is run by the
 /// bundle's owner) and returns its reply, which the tool has already redacted.
 fn recall(daemon: &Daemon, agent: &str, store: ArcStore, input: Value) -> Result<Value, String> {
     let tools = memory_tools(daemon, store);
     let call = ToolCall {
         id: CLI_SESSION.into(),
-        name: "recall_memory".into(),
+        name: "look_up".into(),
         input,
     };
     let ctx = ToolContext {
@@ -256,7 +256,7 @@ fn recall(daemon: &Daemon, agent: &str, store: ArcStore, input: Value) -> Result
         return Err(outcome.content);
     }
     serde_json::from_str(&outcome.content)
-        .map_err(|e| format!("recall_memory replied with text that is not JSON ({e})"))
+        .map_err(|e| format!("look_up replied with text that is not JSON ({e})"))
 }
 
 /// A recalled memory as text: its citation, title and due time, then the passage that matched.
@@ -389,7 +389,7 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     finish(out, &lines.join("\n"), &redactor)
 }
 
-/// Whether `recall_memory` refused `--friend`: no friend, or more than one, goes by it.
+/// Whether `look_up` refused `--friend`: no friend, or more than one, goes by it.
 fn is_friend_problem(problem: &str) -> bool {
     problem.starts_with("no friend matches")
         || problem.starts_with("friend `")

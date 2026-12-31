@@ -274,7 +274,7 @@ fn a_quoted_promise_keeps_the_speaking_chat_across_a_snapshot() {
     assert_eq!(source.at_ms, Some(NOW - 1));
     assert!(!opened.to_string().contains("source:room"));
     assert_eq!(
-        h.ok("recall_memory", json!({"query":"example-org"}))["hit_count"],
+        h.ok("look_up", json!({"query":"example-org"}))["hit_count"],
         0
     );
     ouro_arc::export_snapshots(&h.store, &h.root).unwrap();
@@ -1245,13 +1245,10 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
         json!({"content": "Ask Jordan about the old project", "status": "dismissed", "relatedFriendId": "friend-jordan"}),
     );
 
-    let open = h.ok(
-        "recall_memory",
-        json!({"friend": "Jordan", "status": "open"}),
-    );
+    let open = h.ok("look_up", json!({"friend": "Jordan", "status": "open"}));
     assert_eq!(hit_cites(&open), vec![still_open.clone()]);
     let closed = h.ok(
-        "recall_memory",
+        "look_up",
         json!({"friend": "Jordan", "status": "closed", "kinds": ["obligations"]}),
     );
     assert_eq!(closed["hit_count"], 3, "{closed}");
@@ -1264,7 +1261,7 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
         "{closed}"
     );
     let none = h.ok(
-        "recall_memory",
+        "look_up",
         json!({"friend": "Jordan", "status": "open", "query": "flight confirmation"}),
     );
     assert_eq!(none["hit_count"], 0, "{none}");
@@ -1308,7 +1305,7 @@ fn shared_first_names_never_leak_another_friends_context() {
 
     // Tools refuse the ambiguous name and say which ids to pass.
     for (tool, input) in [
-        ("recall_memory", json!({"friend": "Sam"})),
+        ("look_up", json!({"friend": "Sam"})),
         (
             "track_promise",
             json!({"action": "open", "friend": "sam", "promise": "Call back"}),
@@ -1319,9 +1316,7 @@ fn shared_first_names_never_leak_another_friends_context() {
         assert!(err.contains("`sam-lee` (Sam Lee)"), "{tool}: {err}");
         assert!(err.contains("`sam-park` (Sam Park)"), "{tool}: {err}");
     }
-    let unknown = h
-        .call("recall_memory", json!({"friend": "Robin"}))
-        .unwrap_err();
+    let unknown = h.call("look_up", json!({"friend": "Robin"})).unwrap_err();
     assert!(unknown.contains("no friend matches `Robin`"), "{unknown}");
     assert!(
         unknown.contains("`friend-jordan` (Jordan Rivera)"),
@@ -1329,7 +1324,7 @@ fn shared_first_names_never_leak_another_friends_context() {
     );
 
     // Recall by the full name finds only that Sam's records.
-    let recalled = h.ok("recall_memory", json!({"friend": "Sam Park"}));
+    let recalled = h.ok("look_up", json!({"friend": "Sam Park"}));
     let cites = hit_cites(&recalled);
     assert!(
         cites.contains(&"[obligation:park-deck status=pending]".to_string()),
@@ -1404,11 +1399,8 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
         assert!(!ctx.contains(cite.as_str()));
     }
 
-    // recall_memory: by words, by friend and date window, newest first.
-    let by_words = h.ok(
-        "recall_memory",
-        json!({"query": "kayak", "friend": "Jordan"}),
-    );
+    // look_up: by words, by friend and date window, newest first.
+    let by_words = h.ok("look_up", json!({"query": "kayak", "friend": "Jordan"}));
     assert_eq!(hit_cites(&by_words), vec![kayak.clone()]);
     assert_eq!(by_words["order"], "newest first");
     assert_eq!(by_words["hits"][0]["when"], "2026-11-02");
@@ -1422,14 +1414,14 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
     );
     assert!(by_words["searched"].as_str().unwrap().contains("`also`"));
     let other_words = h.ok(
-        "recall_memory",
+        "look_up",
         json!({"query": "paddling", "also": ["canoe", "kayak"], "friend": "Jordan"}),
     );
     assert_eq!(hit_cites(&other_words), vec![kayak.clone()]);
     assert_eq!(other_words["hits"][0]["found_as"], "close");
     assert_eq!(other_words["searched"], Value::Null);
     let this_month = h.ok(
-        "recall_memory",
+        "look_up",
         json!({"friend": "Jordan", "kinds": ["episodes", ""], "since": "2026-11-20"}),
     );
     assert_eq!(this_month["order"], "newest first");
@@ -1438,13 +1430,13 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
         vec![cutover.clone(), thanksgiving.clone()]
     );
     let first_days = h.ok(
-        "recall_memory",
+        "look_up",
         json!({"friend": "Jordan", "kinds": ["episodes"], "since": "2026-11-01", "until": "2026-11-02"}),
     );
     assert_eq!(hit_cites(&first_days), vec![kayak]);
     let backwards = h
         .call(
-            "recall_memory",
+            "look_up",
             json!({"since": "2026-12-02", "until": "2026-12-01"}),
         )
         .unwrap_err();

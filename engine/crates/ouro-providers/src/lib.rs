@@ -6,6 +6,7 @@ pub mod anthropic;
 pub mod catalog;
 pub mod chat;
 pub mod copilot;
+mod discovery;
 pub mod factory;
 pub mod failover;
 pub mod media;

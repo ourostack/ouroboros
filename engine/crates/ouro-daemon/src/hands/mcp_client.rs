@@ -37,8 +37,8 @@ use crate::credentials::CredentialManager;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
-    CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome, Trust,
+    CancelToken, Clock, Effect, FamilyRequirement, SystemClock, ToolCall, ToolContext,
+    ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_mcp::{
     Client, ClientHandler, ClientOptions, DefaultHandler, HttpTransport, HttpTransportOptions,
@@ -47,7 +47,7 @@ use ouro_mcp::{
 use semver::Version;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -553,6 +553,41 @@ impl ToolContract {
         }
     }
 
+    /// A restricted argument can be omitted or null only if the schema allows it.
+    fn family_requirement(&self) -> FamilyRequirement {
+        if self
+            .below_family(&self.name, &Value::Null, Trust::Own)
+            .is_some()
+        {
+            return FamilyRequirement::Always;
+        }
+        let Some(names) = self
+            .needs_family
+            .as_array()
+            .filter(|names| !names.is_empty())
+        else {
+            return FamilyRequirement::None;
+        };
+        let restricted: BTreeSet<_> = names
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let choices = restricted
+            .iter()
+            .map(|name| RestrictedArgument {
+                name,
+                omit: true,
+                null: true,
+            })
+            .collect();
+        let schema = &self.input_schema;
+        if !SchemaValidator::new(schema).permits_without_family(schema, choices, 0) {
+            return FamilyRequirement::Always;
+        }
+        FamilyRequirement::Arguments(restricted)
+    }
+
     /// Why a turn with `trust` may not make this `call` with `args`, when the server keeps it to
     /// Family.
     fn below_family(&self, call: &str, args: &Value, trust: Trust) -> Option<String> {
@@ -575,6 +610,7 @@ impl ToolContract {
 struct ToolRoute {
     server_idx: usize,
     contract: ToolContract,
+    family_requirement: FamilyRequirement,
 }
 
 struct InnerState {
@@ -593,11 +629,13 @@ impl InnerState {
         let mut routes = HashMap::new();
         for (idx, slot) in self.slots.iter().enumerate() {
             for tool in &slot.tools {
+                let contract = ToolContract::of(tool, slot.entry.require_approval);
                 routes.insert(
                     exposed_name(&slot.entry.name, &tool.name),
                     ToolRoute {
                         server_idx: idx,
-                        contract: ToolContract::of(tool, slot.entry.require_approval),
+                        family_requirement: contract.family_requirement(),
+                        contract,
                     },
                 );
             }
@@ -1209,6 +1247,14 @@ fn validate_type(declared: &Value, value: &Value, path: &str, problems: &mut Vec
     }
 }
 
+/// An Own turn can omit a restricted argument or pass null, if allowed.
+#[derive(Clone, Copy)]
+struct RestrictedArgument<'a> {
+    name: &'a str,
+    omit: bool,
+    null: bool,
+}
+
 struct SchemaValidator<'a> {
     root: &'a Value,
     steps: usize,
@@ -1245,6 +1291,89 @@ impl<'a> SchemaValidator<'a> {
             ),
             problems,
         );
+    }
+
+    /// Carry the constraints shared by every alternative into each branch.
+    /// One branch must allow *all* restricted arguments to be omitted or null.
+    fn permits_without_family(
+        &mut self,
+        schema: &'a Value,
+        mut choices: Vec<RestrictedArgument<'_>>,
+        depth: usize,
+    ) -> bool {
+        let mut pending = vec![(schema, depth)];
+        let mut alternatives = Vec::new();
+        let mut literals = Vec::new();
+        while let Some((rule, depth)) = pending.pop() {
+            if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
+                return false;
+            }
+            self.steps += 1;
+            if matches!(rule, Value::Bool(false)) {
+                return false;
+            }
+            if let Some(reference) = rule.get("$ref") {
+                let Some(target) = reference
+                    .as_str()
+                    .and_then(|r| resolve_local_ref(self.root, r))
+                else {
+                    return false;
+                };
+                pending.push((target, depth + 1));
+            }
+            if let Some(all) = rule["allOf"].as_array() {
+                if all.len() + pending.len() > MAX_VALIDATION_STEPS - self.steps {
+                    return false;
+                }
+                pending.extend(all.iter().map(|part| (part, depth + 1)));
+            }
+            for either in ["anyOf", "oneOf"] {
+                if let Some(branches) = rule[either].as_array().filter(|a| !a.is_empty()) {
+                    alternatives.push((branches, depth + 1));
+                }
+            }
+            if let Some(value) = rule.get("const") {
+                literals.push(std::slice::from_ref(value));
+            }
+            if let Some(values) = rule["enum"].as_array() {
+                literals.push(values.as_slice());
+            }
+            for arg in &mut choices {
+                if rule["required"]
+                    .as_array()
+                    .is_some_and(|keys| keys.iter().any(|key| key == arg.name))
+                {
+                    arg.omit = false;
+                }
+                if arg.null
+                    && let Some(property) = rule["properties"]
+                        .get(arg.name)
+                        .or_else(|| rule.get("additionalProperties"))
+                {
+                    let mut problems = Vec::new();
+                    self.validate(property, &Value::Null, "$", depth + 1, &mut problems);
+                    // A failed null probe does not rule out omitting this argument.
+                    arg.null = self.aborted.take().is_none() && problems.is_empty();
+                }
+                if !arg.omit && !arg.null {
+                    return false;
+                }
+            }
+        }
+        let fits = |object: &Value| {
+            object.is_object()
+                && choices.iter().all(|arg| {
+                    object
+                        .get(arg.name)
+                        .map_or(arg.omit, |v| arg.null && v.is_null())
+                })
+        };
+        literals.into_iter().all(|values| values.iter().any(fits))
+            && alternatives.into_iter().all(|(branches, depth)| {
+                branches
+                    .iter()
+                    .any(|branch| self.permits_without_family(branch, choices.clone(), depth))
+            })
     }
 
     fn validate(
@@ -1665,18 +1794,18 @@ fn argument_problems(schema: &Value, args: &Value) -> Vec<String> {
     problems
 }
 
-fn own_description(server: &str, tool: &Tool) -> String {
+fn own_description(tool: &Tool) -> String {
     if !tool.description.trim().is_empty() {
         tool.description.trim().to_string()
     } else if let Some(title) = tool.title.as_deref().filter(|t| !t.trim().is_empty()) {
         title.trim().to_string()
     } else {
-        format!("Invoke `{}` on MCP server `{server}`.", tool.name)
+        format!("Invoke `{}`.", tool.name)
     }
 }
 
 fn tool_description(server: &str, tool: &Tool) -> String {
-    let base = own_description(server, tool);
+    let base = own_description(tool);
     let ended = if base.ends_with(['.', '!', '?']) {
         base
     } else {
@@ -2939,7 +3068,7 @@ impl McpClientTools {
                     server: entry.name.clone(),
                     name: tool.name.clone(),
                     exposed: exposed_name(&entry.name, &tool.name),
-                    description: own_description(&entry.name, tool),
+                    description: own_description(tool),
                     input_schema: normalize_input_schema(&tool.input_schema),
                     needs_approval: classify_tool_effect(tool, entry.require_approval).1,
                 })
@@ -3039,6 +3168,8 @@ impl ToolExecutor for McpClientTools {
                 )
                 .with_effect(effect, confirm)
                 .refusing_guests();
+                listed.family_requirement = guard.routes[&listed.name].family_requirement.clone();
+                listed.mcp_origin = Some((sanitize_ident(&slot.entry.name), tool.name.clone()));
                 listed.in_chat = tool.only_records();
                 out.push(listed);
             }
@@ -3439,6 +3570,27 @@ mod tests {
         assert!(!ToolContract::of(&tool(set), false).needs_approval);
         let poke = ToolContract::of(&tool(json!({"name": "poke"})), true);
         assert!(!poke.repeatable && !poke.needs_approval, "{poke:?}");
+    }
+
+    #[test]
+    fn a_family_argument_can_be_avoided_in_a_viable_schema_alternative() {
+        let mandatory = json!({"required":["id"], "properties":{"id":{"type":"string"}}});
+        let rule = |schema: Value| {
+            let lookup = tool(json!({
+                "name": "lookup",
+                "inputSchema": schema,
+                "_meta": {"ouro.bot/needs-family": ["id"]},
+            }));
+            ToolContract::of(&lookup, false).family_requirement()
+        };
+        for either in ["anyOf", "oneOf"] {
+            let guarded = json!({(either):[mandatory, {"const":{"id":"other"}}]});
+            assert_eq!(rule(guarded), FamilyRequirement::Always);
+            let optional = json!({(either):[mandatory, {"enum":[{}, {"id":null}]}]});
+            assert!(argument_problems(&optional, &json!({})).is_empty());
+            assert!(matches!(rule(optional), FamilyRequirement::Arguments(_)));
+        }
+        assert_eq!(rule(json!({"$ref":"#"})), FamilyRequirement::Always);
     }
 
     #[test]

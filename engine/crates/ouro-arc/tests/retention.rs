@@ -87,6 +87,8 @@ fn seed(store: &ArcStore, root: &Path, watch: Option<&str>, id: &str, receipt: &
         Message::assistant(vec![
             ContentBlock::tool_use("a", "read_file", json!({"path":"fixture"})),
             ContentBlock::tool_use("c", "grep", json!({"pattern":"fixture"})),
+            ContentBlock::tool_use("old", "recall_memory", json!({"query":"garden"})),
+            ContentBlock::tool_use("new", "look_up", json!({"query":"garden"})),
             ContentBlock::tool_use(
                 "e",
                 "shell",
@@ -97,6 +99,8 @@ fn seed(store: &ArcStore, root: &Path, watch: Option<&str>, id: &str, receipt: &
         Message::user(vec![
             ContentBlock::tool_result("a", "\u{e9}".repeat(32768), false),
             ContentBlock::tool_result("c", "broken ".repeat(4096), true),
+            ContentBlock::tool_result("old", "old notes ".repeat(1024), false),
+            ContentBlock::tool_result("new", "new notes ".repeat(1024), false),
             ContentBlock::tool_result("d", "sent as 7 ".repeat(64), false),
             ContentBlock::tool_result("e", "sent as 8 ".repeat(64), false),
         ]),
@@ -218,8 +222,9 @@ fn compact_requires_a_fresh_preview_and_the_last_writer_to_leave() {
         other => panic!("{other:?}"),
     };
     assert_eq!((result(0), result(1)), ((true, false), (true, true)));
+    assert_eq!((result(2), result(3)), ((true, false), (true, false)));
     // An outside tool's answer, or a command's, may be the receipt of something it sent.
-    assert_eq!(old[2].content[2..], new[2].content[2..]);
+    assert_eq!(old[2].content[4..], new[2].content[4..]);
     assert_eq!(store.get_record("habit_receipts", "r").unwrap(), receipt);
     assert_eq!(store.get_scheduled_task(ID).unwrap(), task);
     drop(store);
