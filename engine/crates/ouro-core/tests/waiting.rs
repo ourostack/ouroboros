@@ -47,6 +47,7 @@ impl ToolExecutor for Tools {
             ToolDescriptor::new("send_message", "send", json!({}))
                 .with_effect(Effect::Write, false),
             ToolDescriptor::new("shell", "run", json!({})).with_effect(Effect::Write, false),
+            ToolDescriptor::new("rest", "stay quiet", json!({})),
         ]
     }
 
@@ -88,6 +89,8 @@ fn run_hearing(
     steps: Vec<(u64, Vec<ModelEvent>)>,
     heard: &[u64],
 ) -> (Vec<Message>, Vec<String>) {
+    let rests = |event: &ModelEvent| matches!(event, ModelEvent::Block(ContentBlock::ToolUse { name, .. }) if name == "rest");
+    let rest_enabled = steps.iter().any(|(_, events)| events.iter().any(rests));
     let clock = Arc::new(ManualClock::new(0));
     let model = Steps {
         clock: Arc::clone(&clock),
@@ -116,6 +119,7 @@ fn run_hearing(
     };
     let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
     cfg.waiting = waiting;
+    cfg.rest_enabled = rest_enabled;
     let mut history = Vec::new();
     let out = if streaming {
         run_turn_streaming(
@@ -411,4 +415,113 @@ fn a_cut_off_text_that_goes_nowhere_is_finished_and_then_handed_back() {
     let handed = handed(&history);
     assert!(handed[1].starts_with("[harness: cut off]"), "{handed:?}");
     assert_eq!(handed[2..], ["is at 4.", NOT_SENT, "NO_REPLY"]);
+}
+
+/// Resting sends nothing, so an answer written beside it used to be lost, and nobody knew.
+#[test]
+fn words_beside_a_rest_are_handed_back_once_so_an_answer_is_sent_and_not_lost() {
+    let rest = |id: &'static str| (id, "rest", json!({}));
+    let group = || Waiting {
+        who: None,
+        ..ari(false)
+    };
+    for waiting in [ari(false), group()] {
+        let steps = vec![
+            (1_000, calls("Your flight is at 4.", &[rest("lost")])),
+            (2_000, calls("", &[word("answer", false)])),
+            (3_000, calls("", &[rest("done")])),
+        ];
+        let (history, ran) = run(Some(waiting), false, steps);
+        assert_eq!(ran, ["answer", "done"]);
+        let told = history.iter().flat_map(|m| &m.content).any(|b| {
+            matches!(b, ContentBlock::ToolResult { tool_use_id, content, is_error: true, .. }
+                if tool_use_id == "lost" && content.contains("reached nobody"))
+        });
+        assert!(told, "{history:?}");
+    }
+    // A note to itself, written again: the turn ends rather than going round.
+    let notes = vec![
+        (1_000, calls("Nothing to add.", &[rest("first")])),
+        (2_000, calls("Still nothing.", &[rest("second")])),
+    ];
+    assert_eq!(run(Some(group()), false, notes).1, ["second"]);
+}
+
+/// A `rest` skipped for another reason says it too, and that is what counts as handing back.
+#[test]
+fn words_beside_a_rest_that_waits_for_something_else_are_handed_back_too() {
+    let rest = |id: &'static str, input: Value| (id, "rest", input);
+    let told = |history: &[Message], id: &str| -> String {
+        let blocks = history.iter().flat_map(|m| &m.content);
+        let mut found = blocks.filter_map(|b| match b {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: true,
+                ..
+            } if tool_use_id == id => Some(content.clone()),
+            _ => None,
+        });
+        found.next().unwrap_or_default()
+    };
+    // A call beside it failed.
+    let steps = vec![
+        (
+            1_000,
+            calls("It is at 4.", &[word("w", true), rest("r1", json!({}))]),
+        ),
+        (2_000, calls("", &[rest("done", json!({}))])),
+    ];
+    let (history, ran) = run(Some(ari(false)), false, steps);
+    assert_eq!(ran, ["w", "done"]);
+    let why = told(&history, "r1");
+    assert!(
+        why.contains("failed") && why.contains("reached nobody"),
+        "{why}"
+    );
+    // A model that fills in every field hasn't hung up.
+    let blank = json!({"hang_up": " ", "hang_up_silently": false});
+    let steps = vec![
+        (1_000, calls("It is at 4.", &[rest("r1", blank)])),
+        (2_000, calls("", &[rest("done", json!({}))])),
+    ];
+    let (history, ran) = run(Some(ari(false)), false, steps);
+    assert_eq!(ran, ["done"]);
+    assert!(told(&history, "r1").contains("as your reply"));
+    // The answer went out in the same step.
+    let steps = vec![
+        (
+            1_000,
+            calls("Told them.", &[word("w", false), rest("r1", json!({}))]),
+        ),
+        (2_000, calls("", &[rest("done", json!({}))])),
+    ];
+    let (history, ran) = run(Some(ari(false)), false, steps);
+    assert_eq!(ran, ["w", "done"]);
+    assert!(told(&history, "r1").contains("only that with send_message"));
+    // It already wrote there, so a reply would go nowhere.
+    let steps = vec![
+        (1_000, calls("", &[word("ack", false)])),
+        (2_000, calls("Told them.", &[rest("r1", json!({}))])),
+        (3_000, calls("", &[rest("done", json!({}))])),
+    ];
+    let (history, ran) = run(Some(ari(false)), false, steps);
+    assert_eq!(ran, ["ack", "done"]);
+    assert!(told(&history, "r1").contains("only that with send_message"));
+}
+
+#[test]
+fn a_rest_ends_the_turn_at_once_when_its_words_are_not_lost() {
+    let steps = |input: Value| vec![(1_000, calls("Bye for now.", &[("r", "rest", input)]))];
+    // They saw it as it was written.
+    assert_eq!(run(Some(ari(true)), true, steps(json!({}))).1, ["r"]);
+    // The turn answers nobody.
+    assert_eq!(run(None, false, steps(json!({}))).1, ["r"]);
+    // It hangs up a phone call.
+    for input in [
+        json!({"hang_up": "Bye!"}),
+        json!({"hang_up_silently": true}),
+    ] {
+        assert_eq!(run(Some(ari(false)), false, steps(input)).1, ["r"]);
+    }
 }
