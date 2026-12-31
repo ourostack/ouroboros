@@ -164,8 +164,12 @@ fn graphql(transport: &HttpsReleaseTransport, query: &str) -> Result<Value, Stri
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1");
     ouro_core::exec::find_program(&mut command);
-    HttpsReleaseTransport::gh_json(command, super::GH_LIMIT)
-        .map_err(|e| format!("GitHub priority metadata is unavailable: {}{}", e.why, e.advice))
+    HttpsReleaseTransport::gh_json(command, super::GH_LIMIT).map_err(|e| {
+        format!(
+            "GitHub priority metadata is unavailable: {}{}",
+            e.why, e.advice
+        )
+    })
 }
 
 #[cfg(test)]
