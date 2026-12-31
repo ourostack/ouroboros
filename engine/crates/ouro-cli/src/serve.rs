@@ -190,7 +190,8 @@ impl TurnDriver for LiveMcpDriver {
         if let Some(fields) = open.as_object_mut() {
             fields.remove("cares_page");
         }
-        open
+        // That route gives companions whole links; a tool's reply can reach any session.
+        ouro_daemon::recent_exchange::records_elsewhere(&open)
     }
 
     fn senses(&self) -> Value {
@@ -615,6 +616,24 @@ mod tests {
         sent["cares_page"] = json!({"text": "the bees"});
         let mock = MockDaemon::start("tok", vec![Reply::Json(200, sent)]);
         assert_eq!(driver(&root, &mock, &mock).obligations(), owed);
+    }
+
+    #[test]
+    fn a_promise_read_over_mcp_shows_no_links_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        // Made up: it opens nothing.
+        let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+        let sent = json!({"outward": [{"id": "o1", "body": {"content": format!("Update {link}")}}],
+                          "inner": [], "total": 1});
+        let mock = MockDaemon::start("tok", vec![Reply::Json(200, sent)]);
+        let read = driver(&root, &mock, &mock).obligations();
+        assert_eq!(
+            read["outward"][0]["body"]["content"],
+            "Update https://plans.example/s/[REDACTED:link-key]"
+        );
+        let how = read["hidden"].as_str().unwrap();
+        assert!(how.contains("ouro-v2 obligations --show"), "{how}");
     }
 
     #[test]
