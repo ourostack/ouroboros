@@ -17,9 +17,14 @@ const childMode = process.env.BB_SEMANTIC_CHILD_MODE
 async function enterStartBarrier(): Promise<void> {
   const readyPath = process.env.BB_SEMANTIC_CHILD_READY!
   const startPath = process.env.BB_SEMANTIC_CHILD_START!
+  await new Promise((resolve) => setTimeout(
+    resolve,
+    Number(process.env.BB_SEMANTIC_CHILD_READY_DELAY_MS ?? "0"),
+  ))
   fs.writeFileSync(readyPath, "ready", "utf8")
-  // The parent starts every child before it says go, so this has to last as long as its test.
-  await vi.waitUntil(() => fs.existsSync(startPath), { timeout: 60_000, interval: 10 })
+  while (!fs.existsSync(startPath)) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
 }
 
 function coordinateRaceFs(coordinateHash: string): {
