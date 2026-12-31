@@ -1143,7 +1143,7 @@ impl ArcStore {
             let asked = |row: &str| {
                 format!(
                     "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
-                     '$.stepped', '$.alive_ms')"
+                     '$.stepped', '$.stalls', '$.alive_ms')"
                 )
             };
             let sql = format!(
@@ -1358,6 +1358,21 @@ impl ArcStore {
                 params![inbound_key],
             )?;
             Ok(())
+        })
+    }
+
+    /// Notes that a turn's attempt stood still until it was given up, as `stalls` in its inbound
+    /// payload, and says how many of its attempts have. A step finished in between doesn't start
+    /// the count over.
+    pub fn note_turn_stall(&self, inbound_key: &str) -> Result<u32> {
+        self.transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.stalls', \
+                 coalesce(json_extract(payload, '$.stalls'), 0) + 1) WHERE idempotency_key = ?1 \
+                 RETURNING json_extract(payload, '$.stalls')",
+                [inbound_key],
+                |r| r.get(0),
+            )?)
         })
     }
 
