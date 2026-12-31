@@ -3356,8 +3356,12 @@ fn spawn_detached_daemon(
                 }
             })
             .collect();
+        let log = args.windows(2).find(|pair| pair[0] == "--bundle").map(|pair| {
+            ps_quote(&Path::new(&pair[1]).join("state/daemon.log").to_string_lossy())
+        });
+        let redirect = log.map_or(String::new(), |log| format!(" -RedirectStandardError {log}"));
         let script = format!(
-            "Start-Process -WindowStyle Hidden -FilePath {exe_q} -ArgumentList @({})",
+            "Start-Process -WindowStyle Hidden -FilePath {exe_q} -ArgumentList @({}){redirect}",
             arg_items.join(", ")
         );
         let status = ProcessCommand::new("powershell")
