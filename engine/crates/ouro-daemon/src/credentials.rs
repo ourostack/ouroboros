@@ -820,18 +820,45 @@ impl KeychainBackend for OsKeychain {
 
     fn delete(&self, service: &str, account: &str) -> Result<(), String> {
         #[cfg(target_os = "macos")]
-        {
-            let _ = Command::new("security")
-                .args(["delete-generic-password", "-s", service, "-a", account])
-                .status();
-            Ok(())
-        }
+        let mut remove = Command::new("security");
+        #[cfg(target_os = "macos")]
+        remove.args(["delete-generic-password", "-s", service, "-a", account]);
         #[cfg(target_os = "linux")]
+        let mut remove = Command::new("secret-tool");
+        #[cfg(target_os = "linux")]
+        remove.args(["clear", "service", service, "account", account]);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            let _ = Command::new("secret-tool")
-                .args(["clear", "service", service, "account", account])
-                .status();
-            Ok(())
+            // `security` prints the removed item's record, which would land in our own `--json`.
+            let out = match remove.output() {
+                Ok(out) => out,
+                Err(e) => return Err(format!("the keychain's tool didn't start: {e}")),
+            };
+            let said = String::from_utf8_lossy(&out.stderr);
+            let said = said.trim();
+            #[cfg(target_os = "macos")]
+            let absent = || out.status.code() == Some(44);
+            // `secret-tool` says nothing both for no such item and for a locked one it left, and
+            // a search lists the locked one.
+            #[cfg(target_os = "linux")]
+            let absent = || {
+                said.is_empty()
+                    && Command::new("secret-tool")
+                        .args(["search", "service", service, "account", account])
+                        .output()
+                        .is_ok_and(|found| {
+                            found.status.code() == Some(1)
+                                && found.stdout.is_empty()
+                                && found.stderr.is_empty()
+                        })
+            };
+            if out.status.success() || absent() {
+                return Ok(());
+            }
+            Err(match said {
+                "" => "the keychain didn't remove it, and may be locked".into(),
+                said => said.into(),
+            })
         }
         #[cfg(windows)]
         {
@@ -1877,9 +1904,12 @@ impl CredentialManager {
                 let _ = vault.delete_secret(&item, field);
             }
         }
-        let _ = self.keychain.delete(&self.service_name(), &item);
+        let removed = self.keychain.delete(&self.service_name(), &item);
         self.forget(provider);
-        Ok(())
+        removed.map_err(|detail| CredentialError::Backend {
+            backend: self.keychain.backend_name(),
+            detail,
+        })
     }
 
     /// Checks whether a provider credential is available without exposing its value.
