@@ -2414,6 +2414,7 @@ impl<'a> TrimmingExecutor<'a> {
                 sent.thinking = request.thinking.clone();
                 sent.effort = request.effort;
                 sent.silent_chat = request.silent_chat.clone();
+                sent.blank_fails = request.blank_fails;
                 self.inner.complete(&sent, cancel)?
             }
         };

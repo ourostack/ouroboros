@@ -1,8 +1,9 @@
 //! A chat's request that hears nothing back is asked once more beside itself, and the first of
 //! the two to answer is the answer: from its first words on, the other is dropped. The first
 //! request goes as it would alone, its retries included. If it ends before either has answered, the
-//! second may still answer. The turn gets what the first came to once the second has ended too or
-//! has gone quiet itself, or at once when the second could only come to the same.
+//! second may still answer. When neither does, the turn gets what the first came to, or what the
+//! second did if only that is something the turn can mend itself. It gets the first's end at once
+//! when the second could only come to the same, or when asking anew is sooner than waiting.
 
 use crate::retry::{RetryingExecutor, Tries};
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -254,12 +255,22 @@ impl Race {
             }
             let is_silent = |since: u64| now.saturating_sub(since.max(heard)) >= SILENT_MS;
             if let Some(ended) = &asked[0].ended {
-                let second_may_answer = asked.get(1).is_some_and(|second| {
-                    let quiet = || second.tries.unanswered_since().is_some_and(is_silent);
-                    // However quiet it is after a loss: nothing else can still answer the person.
-                    second.ended.is_none()
-                        && (is_lost(ended) || (is_worth_asking_again(ended) && !quiet()))
-                });
+                let Some(second) = asked.get(1) else {
+                    return Some(0);
+                };
+                if let Some(second) = &second.ended {
+                    return Some(self.which_end(ended, second));
+                }
+                let second_may_answer = if self.can_mend(ended) {
+                    let quiet = second.tries.unanswered_since().is_some_and(is_silent);
+                    ended.is_ok() && !quiet && !second.tries.is_put_off()
+                } else {
+                    // However quiet it is: nothing else can still answer the person.
+                    !matches!(
+                        ended,
+                        Err(ModelError::Cancelled | ModelError::SignInMissing { .. })
+                    )
+                };
                 if !second_may_answer {
                     return Some(0);
                 }
@@ -276,6 +287,24 @@ impl Race {
                 }
             }
         }
+    }
+
+    /// Whether the turn mends a request that ended this way by itself: it asks again after a
+    /// blank response, and changes a request that was too long or that the provider can't read.
+    fn can_mend(&self, ended: &Result<(), ModelError>) -> bool {
+        match ended {
+            Ok(()) => !self.request.blank_fails,
+            Err(error) => matches!(
+                error,
+                ModelError::ContextOverflow(_) | ModelError::InvalidRequest(_)
+            ),
+        }
+    }
+
+    /// Whose end the turn gets when neither answered. Nothing gets around a policy's refusal.
+    fn which_end(&self, first: &Result<(), ModelError>, second: &Result<(), ModelError>) -> usize {
+        let refused = matches!(first, Err(ModelError::Refused(_)));
+        usize::from(!refused && !self.can_mend(first) && self.can_mend(second))
     }
 
     fn relay(
@@ -342,22 +371,6 @@ impl Race {
             });
         }
     }
-}
-
-/// Whether a request failed in a way that only the other one's answer can mend.
-fn is_lost(ended: &Result<(), ModelError>) -> bool {
-    matches!(ended, Err(error) if error.is_outage()
-    || matches!(
-        error,
-        ModelError::Invalid(_) | ModelError::Refused(_) | ModelError::UnsupportedModel(_)
-    ))
-}
-
-/// Whether a request without an answer ended in a way the turn can mend itself, though the same
-/// request asked again may be answered: its response was blank, or its sign-in was refused. The
-/// turn hears of the rest at once, because it has to change the request.
-fn is_worth_asking_again(ended: &Result<(), ModelError>) -> bool {
-    matches!(ended, Ok(()) | Err(ModelError::SignInRefused { .. }))
 }
 
 /// Whether `event` is part of an answer: words or a tool call, not thinking or a bare ending.

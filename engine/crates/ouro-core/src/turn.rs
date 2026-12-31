@@ -5992,6 +5992,7 @@ fn drive(
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
         request.silent_chat = cfg.hedge_silent_model.then(|| cfg.session_id.clone());
+        request.blank_fails = !continuing && !wrote && (empty_retried || !steps_left);
 
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
