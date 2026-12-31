@@ -1,12 +1,12 @@
 //! Generic OpenAI-style Chat Completions adapter with real SSE streaming. Serves OpenAI chat,
 //! Azure OpenAI, MiniMax, GitHub Copilot's chat route and any compatible endpoint.
 
-use crate::catalog::clamp_max_tokens;
+use crate::catalog::output_limit;
 use crate::media::{self, MediaRef};
 use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
-    DecodedStream, Decoder, call_input, join_url, map_stream_error, parse_json,
+    DecodedStream, Decoder, ask_with_room, call_input, join_url, map_stream_error, parse_json,
     resolved_openai_effort, send_to_model, usage_with_cache,
 };
 use ouro_core::exec::{
@@ -226,15 +226,21 @@ pub(crate) fn run(
     if cancel.is_cancelled() {
         return Err(ModelError::Cancelled);
     }
-    let body = build_body(request, &options)?;
     let mut h = headers.to_vec();
     h.push(("accept".into(), "text/event-stream".into()));
-    let resp = send_to_model(transport, HttpRequest::post_json(url, h, &body), cancel)?;
-    Ok(DecodedStream::boxed(
-        resp.body,
-        ChatDecoder::default(),
-        cancel.clone(),
-    ))
+    ask_with_room(request, options.max_output_tokens_limit, |request| {
+        let body = build_body(request, &options)?;
+        let resp = send_to_model(
+            transport,
+            HttpRequest::post_json(url, h.clone(), &body),
+            cancel,
+        )?;
+        Ok(DecodedStream::boxed(
+            resp.body,
+            ChatDecoder::default(),
+            cancel.clone(),
+        ))
+    })
 }
 
 fn image_url_part(handle: &str, mime_type: &str) -> Result<Value, ModelError> {
@@ -372,8 +378,7 @@ pub fn build_body(req: &ModelRequest, options: &ChatOptions) -> Result<Value, Mo
     for m in &req.messages {
         convert_message(m, &mut messages)?;
     }
-    let effective_max_tokens =
-        clamp_max_tokens(req.max_tokens, &req.model, options.max_output_tokens_limit);
+    let effective_max_tokens = output_limit(req, options.max_output_tokens_limit);
     let mut body = json!({
         "model": req.model,
         "messages": messages,

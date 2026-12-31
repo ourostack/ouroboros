@@ -1019,7 +1019,7 @@ fn copilot_clamps_max_tokens_and_negotiates_discovered_effort_across_routes() {
     // 1. gemini-4-neon supports ["low","medium","high","xhigh"] and max_output_tokens 65536.
     let mut r_neon = req("gemini-4-neon");
     r_neon.effort = Some(Effort::Max);
-    r_neon.max_tokens = 100_000;
+    r_neon.max_tokens = Some(100_000);
     events(&p, &r_neon);
     let b = t.last_request().unwrap().body_json().unwrap();
     assert_eq!(b["reasoning_effort"], "xhigh");
@@ -1028,7 +1028,7 @@ fn copilot_clamps_max_tokens_and_negotiates_discovered_effort_across_routes() {
     // 2. gpt-5 on /responses supports ["low","medium","high"] -> Xhigh negotiates cleanly to "high".
     let mut r_gpt5 = req("gpt-5");
     r_gpt5.effort = Some(Effort::Xhigh);
-    r_gpt5.max_tokens = 200_000;
+    r_gpt5.max_tokens = Some(200_000);
     events(&p, &r_gpt5);
     let b = t.last_request().unwrap().body_json().unwrap();
     assert_eq!(b["reasoning"], json!({"effort": "high"}));
@@ -1041,7 +1041,7 @@ fn copilot_clamps_max_tokens_and_negotiates_discovered_effort_across_routes() {
     let b = t.last_request().unwrap().body_json().unwrap();
     assert!(b.get("reasoning_effort").is_none());
 
-    // 4. grok-code-fast-1 advertises max_output_tokens 10000 -> default 16384 clamps to 10000.
+    // 4. grok-code-fast-1 advertises max_output_tokens 10000 -> asked for by default.
     events(&p, &req("grok-code-fast-1"));
     let b = t.last_request().unwrap().body_json().unwrap();
     assert_eq!(b["max_tokens"], json!(10_000));
@@ -1049,7 +1049,7 @@ fn copilot_clamps_max_tokens_and_negotiates_discovered_effort_across_routes() {
     // 5. claude-sonnet-4.5 on /v1/messages clamps oversized max_tokens to discovered 64000 and
     //    sends output_config.effort when supported.
     let mut r_claude = req("claude-sonnet-4.5");
-    r_claude.max_tokens = 100_000;
+    r_claude.max_tokens = Some(100_000);
     r_claude.effort = Some(Effort::High);
     events(&p, &r_claude);
     let b = t.last_request().unwrap().body_json().unwrap();

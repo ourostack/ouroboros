@@ -1240,8 +1240,8 @@ impl Usage {
     }
 }
 
-/// Default output token ceiling for modern reasoning/tool-using models.
-/// Provider adapters clamp this safely to each model's catalog `max_output_tokens`.
+/// The output token limit of a step whose lane sets none, on a model whose own limit neither its
+/// provider nor the built-in table gives. A model that gives a lower one gets that.
 pub const DEFAULT_MAX_TOKENS: u32 = 16_384;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1324,7 +1324,9 @@ pub struct ModelRequest {
     pub system: Vec<SystemBlock>,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDescriptor>,
-    pub max_tokens: u32,
+    /// The lane's output token limit, thinking included. `None` asks for as much as the model can
+    /// write in the room its window has left, which each provider adapter works out.
+    pub max_tokens: Option<u32>,
     pub thinking: Option<ThinkingConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
@@ -1434,7 +1436,7 @@ impl ModelRequest {
             system: Vec::new(),
             messages,
             tools: Vec::new(),
-            max_tokens: DEFAULT_MAX_TOKENS,
+            max_tokens: None,
             thinking: None,
             effort: None,
             fallback: None,

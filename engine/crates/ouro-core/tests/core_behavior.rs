@@ -1220,10 +1220,23 @@ fn hook_command_nonzero_exit_fails_closed_even_after_printing_allow_json() {
 }
 
 #[test]
+fn a_run_with_a_token_budget_keeps_the_default_step_limit() {
+    for (lane, sent) in [(None, 16_384), (Some(4_000), 4_000)] {
+        let mut config = cfg();
+        config.token_budget = Some(20_000);
+        config.max_tokens = lane;
+        let rig = Rig::new(vec![say("ok")]);
+        let mut history = Vec::new();
+        run_turn(&rig.deps(), &config, &mut history, Message::user_text("hi")).unwrap();
+        assert_eq!(rig.model.seen.lock().unwrap()[0].max_tokens, Some(sent));
+    }
+}
+
+#[test]
 fn default_max_tokens_is_unhobbled_and_effort_propagates() {
     let mut config = cfg();
-    assert_eq!(config.max_tokens, 16_384);
-    assert_eq!(ModelRequest::new("outward", "m", vec![]).max_tokens, 16_384);
+    assert_eq!(config.max_tokens, None);
+    assert_eq!(ModelRequest::new("outward", "m", vec![]).max_tokens, None);
     config.effort = Some(Effort::Xhigh);
     config.thinking = Some(ThinkingConfig {
         adaptive: true,
@@ -1234,7 +1247,7 @@ fn default_max_tokens_is_unhobbled_and_effort_propagates() {
     let out = run_turn(&rig.deps(), &config, &mut history, Message::user_text("hi")).unwrap();
     assert!(matches!(out, TurnOutcome::Completed { ref text, .. } if text == "ok"));
     let seen = rig.model.seen.lock().unwrap();
-    assert_eq!(seen[0].max_tokens, 16_384);
+    assert_eq!(seen[0].max_tokens, None);
     assert_eq!(seen[0].effort, Some(Effort::Xhigh));
     assert_eq!(
         seen[0].thinking,
@@ -12431,6 +12444,41 @@ fn a_stored_call_without_its_result_is_answered_before_the_next_message() {
     let sent = sendable_messages(&back_to_back);
     assert_eq!(sent.len(), 3);
     assert_eq!(sent[1].role, Role::User);
+}
+
+#[test]
+fn a_cut_call_says_how_much_arrived_only_when_that_is_how_much_was_written() {
+    let told = |got: &str| cut_off_call(&json!(got)).unwrap();
+    for none in ["", " ", "{", "{ "] {
+        let why = told(none);
+        assert!(why.contains("None of them arrived"), "{why}");
+        assert!(!why.contains("characters") && !why.contains('`'), "{why}");
+    }
+    // Claude's API sends an argument once it is whole, so the long one it was writing is missing.
+    for (got, end) in [
+        ("{\"path\": \"a \\\" b.md\"", "a \\\" b.md\"`"),
+        ("{\"path\": \"a.md\",", "a.md\",`"),
+        ("{\"path\": \"a.md\", \"content\":", "\"content\":`"),
+        ("{\"path\": \"a.md\"}", "a.md\"}`"),
+        ("{\"edits\": [{\"path\": \"a.md\", \"new\":", "\"new\":`"),
+    ] {
+        let why = told(got);
+        assert!(why.contains(end) && why.contains("isn't known"), "{why}");
+        assert!(
+            !why.contains("characters") && !why.contains("half"),
+            "{why}"
+        );
+    }
+    // Sent as it is written, what arrived is what was written.
+    let why = told("{\"text\": \"1. Baste \\\"");
+    assert!(
+        why.contains("cut at 21 characters, ending `{\"text"),
+        "{why}"
+    );
+    assert!(why.contains("in parts of half that size or less"), "{why}");
+    let why = told("{\"rows\": [1, 2, 3");
+    assert!(why.contains("cut at 17 characters"), "{why}");
+    assert_eq!(cut_off_call(&json!({"path": "a.md"})), None);
 }
 
 #[test]

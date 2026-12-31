@@ -2823,9 +2823,7 @@ impl HabitRunner for LiveHabitRunner {
         let mut cfg = TurnConfig::new(&bundle.agent.name, &session, lane.as_str(), &model_name);
         cfg.trust = trust;
         cfg.rest_enabled = true;
-        if let Some(mt) = lane_cfg.max_tokens {
-            cfg.max_tokens = mt;
-        }
+        cfg.max_tokens = lane_cfg.max_tokens;
         cfg.effort = lane_cfg.effort;
         cfg.thinking = lane_cfg.thinking.clone();
 
