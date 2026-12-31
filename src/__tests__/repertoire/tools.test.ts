@@ -2836,6 +2836,7 @@ describe("save_friend_note tool", () => {
       expect.objectContaining({
         name: "Jordan Lee",
       }),
+      { expectedGeneration: undefined },
     )
     // notes should NOT contain "name" key -- name is stored on the record, not as a note
     const putArg = ctx.friendStore.put.mock.calls[0][1]
@@ -2863,6 +2864,7 @@ describe("save_friend_note tool", () => {
       expect.objectContaining({
         toolPreferences: { ado: "flat backlog view" },
       }),
+      { expectedGeneration: undefined },
     )
   })
 
@@ -2889,6 +2891,7 @@ describe("save_friend_note tool", () => {
       expect.objectContaining({
         toolPreferences: { ado: "new preference" },
       }),
+      { expectedGeneration: undefined },
     )
   })
 
@@ -2905,6 +2908,7 @@ describe("save_friend_note tool", () => {
       expect.objectContaining({
         notes: { role: { value: "engineering manager", savedAt: expect.stringMatching(/^\d{4}-/) } },
       }),
+      { expectedGeneration: undefined },
     )
   })
 
@@ -2930,6 +2934,7 @@ describe("save_friend_note tool", () => {
       expect.objectContaining({
         notes: { role: { value: "new role", savedAt: expect.stringMatching(/^\d{4}-/) } },
       }),
+      { expectedGeneration: undefined },
     )
   })
 
@@ -2945,6 +2950,7 @@ describe("save_friend_note tool", () => {
       expect.objectContaining({
         name: "Ari",
       }),
+      { expectedGeneration: undefined },
     )
     // notes should NOT contain key "name"
     const putArg = ctx.friendStore.put.mock.calls[0][1]
@@ -2972,6 +2978,7 @@ describe("save_friend_note tool", () => {
       expect.objectContaining({
         name: "Ari",
       }),
+      { expectedGeneration: undefined },
     )
   })
 

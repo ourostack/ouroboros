@@ -35,7 +35,6 @@ import {
   handleAgentReportProgress, handleAgentRequestDecision, handleAgentSearchFacts,
   handleAgentStatus,
 } from "./agent-service"
-import { getAlwaysOnSenseNames } from "@ouro.bot/friends"
 import { getSharedMcpManager, shutdownSharedMcpManager } from "../../repertoire/mcp-manager"
 import { mcpToolsAsDefinitions } from "../../repertoire/mcp-tools"
 import { leaveCommandsRunning } from "../../repertoire/stop-process-tree"
@@ -1522,9 +1521,8 @@ export class OuroDaemon {
   }
 
   /** Drains per-sense pending dirs for always-on senses across all agents. */
-  private static readonly ALWAYS_ON_SENSES = new Set(getAlwaysOnSenseNames())
-
   private async drainPendingSenseMessages(): Promise<void> {
+    let alwaysOnSenses: Set<string> | undefined
     if (!fs.existsSync(this.bundlesRoot)) return
 
     let bundleDirs: fs.Dirent[]
@@ -1561,7 +1559,8 @@ export class OuroDaemon {
 
         for (const channelDir of channelDirs) {
           if (!channelDir.isDirectory()) continue
-          if (!OuroDaemon.ALWAYS_ON_SENSES.has(channelDir.name)) continue
+          alwaysOnSenses ??= new Set((await import("@ouro.bot/friends")).getAlwaysOnSenseNames())
+          if (!alwaysOnSenses.has(channelDir.name)) continue
 
           const channelPath = path.join(friendPath, channelDir.name)
 

@@ -1,5 +1,6 @@
 import type { PendingMessage } from "../mind/pending"
-import { isTrustedLevel, type Channel, type TrustLevel } from "@ouro.bot/friends"
+import type { Channel } from "@ouro.bot/friends"
+import { isTrustedLevel, type TrustLevel } from "@ouro.bot/friends/types"
 import { emitNervesEvent } from "../nerves/runtime"
 
 export type CrossChatDeliveryIntent = "generic_outreach" | "explicit_cross_chat"
