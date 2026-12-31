@@ -264,6 +264,9 @@ impl TelegramHandler {
         while at.unanswered.is_none() && failed.is_none() {
             let left_to_send = at.words.len() < parts.len() || at.files.len() < p.attachments.len();
             if left_to_send && self.paused.load(Ordering::SeqCst) {
+                if at.words.is_empty() && at.files.is_empty() {
+                    return Err(RpcError::paused("sense is paused"));
+                }
                 failed = Some(RpcError::new(code::RETRYABLE, "sense is paused"));
                 break;
             }
@@ -1829,6 +1832,24 @@ mod tests {
         assert_eq!((e.code, e.data), (code::RETRYABLE, None));
         assert!(e.message.contains("no time left"), "{}", e.message);
         assert!(api.methods().is_empty());
+    }
+
+    #[test]
+    fn a_message_with_files_waits_whole_for_the_resume() {
+        let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+        let (h, _) = handler(&api);
+        h.pause(true);
+        for (key, text) in [("words", "Here it is"), ("bare", "")] {
+            let p = with_files(&dir, key, text, &[("a.pdf", PDF)]);
+            assert!(h.outbound(p).unwrap_err().is_paused(), "{key}");
+        }
+        assert!(api.methods().is_empty());
+
+        h.pause(false);
+        let p = with_files(&dir, "words", "Here it is", &[("a.pdf", PDF)]);
+        h.outbound(p.clone()).unwrap();
+        h.outbound(p).unwrap();
+        assert_eq!(api.methods(), ["sendMessage", "sendDocument"]);
     }
 
     #[test]
