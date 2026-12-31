@@ -553,7 +553,10 @@ fn a_steer_reaches_a_sense_turn_before_its_next_step() {
     assert!(seconds.parse::<u64>().is_ok(), "{text:?}");
     assert_eq!(
         rest,
-        "you have not written to them yet this turn.]\njust compare prices, don't book"
+        format!(
+            "you have not written to them yet this turn.{}]\njust compare prices, don't book",
+            ouro_core::waiting::SIZE
+        )
     );
     assert_eq!(w.model.call_count(), 2);
     assert_eq!(w.tools.ran(), vec!["lookup".to_string()]);
