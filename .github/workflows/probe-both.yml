@@ -1,0 +1,28 @@
+name: probe-both
+on: { push: { branches: ['probe/both-f'] } }
+permissions: { contents: read }
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: final, src: '', tests: 'scheduler:: proactive_send::' }
+          - { name: without-5976, src: 1d312825e4a74df9fea7a4567200c2111c544406, tests: 'proactive_send::' }
+          - { name: without-5968, src: 1b8255baa3, tests: 'scheduler::' }
+    name: ${{ matrix.name }}
+    defaults: { run: { working-directory: engine, shell: 'bash -eo pipefail {0}' } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - if: matrix.src != ''
+        run: git checkout ${{ matrix.src }} -- crates/ouro-daemon/src crates/ouro-sense-host/src
+      - if: matrix.src == ''
+        run: |
+          cargo fmt --all --check
+          cargo clippy -p ouro-daemon -p ouro-sense-host --all-targets -- -D warnings 2>&1 | tail -60
+          cargo test -p ouro-sense-host someone_wait 2>&1 | tail -60
+      - if: always()
+        run: cargo test -p ouro-daemon --test ouro-daemon -- ${{ matrix.tests }} 2>&1 | tail -170
