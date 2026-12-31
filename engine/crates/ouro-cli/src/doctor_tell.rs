@@ -1372,14 +1372,22 @@ mod tests {
             assert!(lines.iter().any(|l| l.area == "lanes"), "{lines:?}");
             news(&[(member("slugger"), lines)], &told).1
         };
-        let lines = doctor(json!({"web": {"command": "no-such-program"}}));
-        let line = lines.iter().find(|l| l.area == "mcp").unwrap();
-        assert!(line.unproven() && line.says.contains("`web`"), "{line:?}");
-        assert!(cleared(lines).is_empty());
-        // An agent without tool servers has nothing left to ask.
-        let lines = doctor(json!({}));
-        assert!(lines.iter().all(|l| l.area != "mcp"), "{lines:?}");
-        assert_eq!(cleared(lines).len(), told.len());
+        // The second entry can't be read, which is no news of its server either.
+        for web in [
+            json!({"command": "no-such-program"}),
+            json!({"command": ""}),
+        ] {
+            let lines = doctor(json!({"web": web}));
+            let line = lines.iter().find(|l| l.area == "mcp").unwrap();
+            assert!(line.unproven() && line.says.contains("`web`"), "{line:?}");
+            assert!(cleared(lines).is_empty());
+        }
+        // An agent without tool servers, or with them switched off, has nothing left to ask.
+        for none in [json!({}), json!({"web": {"command": "", "disabled": true}})] {
+            let lines = doctor(none);
+            assert!(lines.iter().all(|l| l.area != "mcp"), "{lines:?}");
+            assert_eq!(cleared(lines).len(), told.len());
+        }
     }
 
     #[test]
