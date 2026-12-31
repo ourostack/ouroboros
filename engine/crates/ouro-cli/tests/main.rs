@@ -19,6 +19,8 @@ mod hatch;
 mod mcp_cli;
 mod memory_cli;
 mod no_roster;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod process_files;
 mod relative_bundle;
 mod run_turn_waits;
 mod slow_daemon;

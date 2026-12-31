@@ -5283,6 +5283,27 @@ fn execute_for_bundle(
                         lines.push(line);
                     }
                     if live {
+                        if let Some(files) = data["process_files"].as_object() {
+                            let limit = |key| {
+                                files
+                                    .get(key)
+                                    .and_then(Value::as_u64)
+                                    .map_or_else(|| "unlimited".to_string(), |n| n.to_string())
+                            };
+                            let open = files
+                                .get("open")
+                                .and_then(Value::as_u64)
+                                .map_or_else(|| "unavailable".to_string(), |n| n.to_string());
+                            lines.push(format!(
+                                "  files: {open} open; soft limit {}, hard limit {} (daemon pid {})",
+                                limit("soft_limit"),
+                                limit("hard_limit"),
+                                files.get("pid").unwrap_or(&Value::Null)
+                            ));
+                            if let Some(error) = files.get("error").and_then(Value::as_str) {
+                                lines.push(format!("    {error}"));
+                            }
+                        }
                         let restarting = auto_update::restarting_now(user_home_dir().as_deref());
                         let build = doctor_build::report(Some(&data), None, restarting.as_ref());
                         lines.push(format!(
@@ -7104,8 +7125,36 @@ fn usage_output(u: Usage, json_mode: bool) -> Output {
 
 /// Runs the CLI over `args` (without the program name); `stdin` is read only for
 /// `--credential-stdin`.
+///
+/// The binary calls [`prepare_process`] first; embedded CLI readers leave their
+/// host process's limits alone.
 pub fn run(args: &[String], stdin: &mut dyn Read) -> Output {
     run_with(args, stdin, None)
+}
+
+/// Pre-thread setup for a real foreground daemon, including old LaunchAgent argv.
+pub fn prepare_process(args: &[String]) -> Result<(), Output> {
+    let Ok(parsed) = parse(args) else {
+        return Ok(());
+    };
+    if parsed.command == "up" && has(&parsed, "foreground") && !has(&parsed, "check") {
+        ouro_daemon::process_files::raise_soft_limit()
+            .map_err(|why| process_startup_error(&parsed, why))?;
+    }
+    Ok(())
+}
+
+fn process_startup_error(parsed: &Parsed, why: String) -> Output {
+    let outcome = failure(
+        "up",
+        "control_api_error",
+        why,
+        "check the process's open-file limits, then retry `ouro-v2 up --foreground`".into(),
+    );
+    if let (Ok(root), Some(error)) = (resolve_bundle_dir(parsed), outcome.error.as_ref()) {
+        early_end::leave(&root, error);
+    }
+    render_outcome(&outcome, String::new(), parsed.json)
 }
 
 /// Like [`run`], with the writer the `mcp-serve` and `acp-serve` commands speak their protocol
@@ -7399,6 +7448,32 @@ fn record_cli_use(p: &Parsed, exit: i32) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_limit_startup_failure_keeps_its_reason_for_a_background_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files.ouro");
+        std::fs::create_dir(&root).unwrap();
+        let args = [
+            "up",
+            "--foreground",
+            "--bundle",
+            root.to_str().unwrap(),
+            "--json",
+        ]
+        .map(str::to_string);
+        let parsed = parse(&args).ok().unwrap();
+        let why = "cannot raise the daemon's open-file soft limit: permission denied";
+        let output = process_startup_error(&parsed, why.into());
+        let answer: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(answer["error"]["problem"], why, "{answer}");
+        assert_eq!(output.exit, EXIT_ERROR);
+        let mut reader = early_end::Watch::new(&root, 0, None);
+        assert!(
+            matches!(reader.ended(), Some(early_end::Ended::Because(error)) if error.problem == why)
+        );
+        assert!(root.join("state/daemon.start-failed.json").exists());
+    }
 
     #[test]
     fn node_does_not_stand_in_for_desk_and_a_slow_desk_does_not_stop_the_daemon() {
