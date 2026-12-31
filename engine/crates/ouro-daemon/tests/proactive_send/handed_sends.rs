@@ -824,7 +824,7 @@ fn an_overflow_trim_keeps_the_send_on_the_retained_tool_result() {
 
 fn check_trim(overflow: bool) {
     let (world, clock) = World::at_send_time();
-    // The overflow retry cuts 60% of the request. Put the opening just before that cut.
+    // The cut takes these and the opening after them.
     if overflow {
         let earlier = ScriptedModel::new(Box::new(|_, _| Ok(reply(0))));
         for _ in 0..4 {
@@ -837,7 +837,9 @@ fn check_trim(overflow: bool) {
     } else {
         "read_file"
     };
-    let ask = format!(r#"/tool {tool} {{"note":"{HOLD}"}}"#);
+    // Nearly all of the chat, about 60,000 tokens, so the cut ends with it. As its words aren't
+    // JSON, the call holds none of them.
+    let ask = format!("/tool {tool} {HOLD} {}", "harbour ".repeat(30_000));
     assert!(world.deliver_from(FAMILY_PHONE, "bridge", &ask));
     world.model.wait_until_held();
     assert!(send(&world.daemon));
@@ -847,7 +849,7 @@ fn check_trim(overflow: bool) {
 
     // A person's lookalike survives the cut too. Only the genuine line belongs in the exchange.
     let quote = ScriptedModel::new(Box::new(move |_, _| {
-        Ok(reply(if overflow { 0 } else { 175_000 }))
+        Ok(reply(if overflow { 0 } else { 240_000 }))
     }));
     turn(&world, &sent_by("cli:w", QUOTE), Trust::Family, &quote);
     let next = ScriptedModel::new(Box::new(move |_, step| {
