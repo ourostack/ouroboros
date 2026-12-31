@@ -2432,7 +2432,16 @@ describe("private runtime", () => {
     expect(fs.existsSync(path.join(awaitingDir, "inner-wait.md"))).toBe(true)
     const content = String(mockHandleInboundTurn.mock.calls[0][0].messages[0].content)
     expect(content).toContain("await tick: inner-wait")
-    expect(mockHandleInboundTurn.mock.calls[0][0].runAgentOptions.toolContext.relationshipAuthorization).toBeUndefined()
+    const options = mockHandleInboundTurn.mock.calls[0][0].runAgentOptions
+    expect(options.toolContext.relationshipAuthorization).toBeUndefined()
+    const file = path.join(awaitingDir, "inner-wait.md")
+    expect(options.isFollowUpWaiting()).toBe(false)
+    fs.appendFileSync(file, "\nCorrection from a peer: wrong shelf.")
+    expect(options.isFollowUpWaiting()).toBe(true)
+    expect(options.drainSteeringFollowUps()).toEqual([{ text: "Correction from a peer: wrong shelf." }])
+    expect(options.drainSteeringFollowUps()).toEqual([])
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("filed_for_friend_id: self", "filed_for_friend_id: another") + "\nAnother person's note.")
+    expect(options.isFollowUpWaiting()).toBe(false)
   })
 
   it("wakes a guest's await as that guest, in a chat of its own, with none of what waits in the private one", async () => {
