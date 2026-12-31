@@ -6461,6 +6461,7 @@ fn drive(
                     live,
                     wrote: &mut wrote,
                     emitted: &mut emitted_prior_step,
+                    said: false,
                 })
             }
             _ => None,
@@ -6698,6 +6699,8 @@ struct Meanwhile<'a, 'd, 'b, 'c> {
     wrote: &'a mut bool,
     /// Whether the turn has shown text already, which the next is set apart from.
     emitted: &'a mut bool,
+    /// Whether they got their word while this step's calls ran.
+    said: bool,
 }
 
 impl Meanwhile<'_, '_, '_, '_> {
@@ -6743,8 +6746,11 @@ impl Meanwhile<'_, '_, '_, '_> {
         if self.live {
             let place = before(&calls[0].id, &message.content);
             message.content.insert(place, ContentBlock::text(&text));
-            self.save(message)?;
             self.wait.wrote(deps.clock.now_ms());
+            // No receipt shows it after a restart.
+            message.wait = Some(*self.wait);
+            self.save(message)?;
+            self.said = true;
             if let Some(cb) = self.dctx.observer.on_delta.as_deref_mut() {
                 if std::mem::replace(self.emitted, true) {
                     cb("\n\n");
@@ -6777,6 +6783,7 @@ impl Meanwhile<'_, '_, '_, '_> {
         if !sent.is_error {
             self.wait.wrote(deps.clock.now_ms());
             *self.wrote = true;
+            self.said = true;
         }
         let [prepared] = &group;
         settle(deps, cfg, &prepared.call, sent, &prepared.context, results);
@@ -7081,6 +7088,10 @@ fn says_unsent(result: &ContentBlock) -> bool {
     };
     matches!(result, ContentBlock::ToolResult { content, is_error: true, .. } if told(content))
 }
+
+/// A message written behind a slow call, once the turn has said its word while that call ran.
+const SAID_MEANWHILE: &str = "not sent: while the call before this one ran, you wrote to them. If \
+                              this says anything they don't have yet, send it again";
 
 fn skip(call: &ToolCall, why: &str) -> ContentBlock {
     let why = cut_off_call(&call.input).unwrap_or_else(|| format!("skipped: {why}"));
@@ -7513,6 +7524,13 @@ fn process_calls(
         {
             skipped(&calls, i, &mut results, why);
             break;
+        }
+        let said =
+            (meanwhile.as_deref()).is_some_and(|m| m.said && m.waiting.reaches_them(&calls[i]));
+        if said {
+            results.push(skip(&calls[i], SAID_MEANWHILE));
+            i += 1;
+            continue;
         }
         let mut group: Vec<Prepared> = Vec::new();
         let mut approval: Option<ToolCall> = None;
