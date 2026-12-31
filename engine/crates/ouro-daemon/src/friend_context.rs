@@ -2,8 +2,7 @@
 //!
 //! Appended inside `PromptInput.volatile_context` (the uncached trailing `SystemBlock::plain`)
 //! whenever an inbound turn carries `friend_id`, so Breakpoint 1 prompt caching stays intact.
-//! It is one line naming them (relationship and trust from their friend record). Promises are on
-//! the now board. Notes and episodes are not injected: recall_memory reads them when I want them.
+//! It is one line naming them (relationship and trust from their friend record). Notes and episodes are not injected: recall_memory reads them when I want them.
 //!
 //! Identity is exact. The person is the friend whose `friends/*.json` `id` equals the turn's
 //! `friend_id`, else the one friend whose `externalIds` match a `transport:sender_id` handle.

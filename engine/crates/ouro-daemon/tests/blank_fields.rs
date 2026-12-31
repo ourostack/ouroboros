@@ -62,10 +62,6 @@ fn calls() -> Vec<(&'static str, Value)> {
             "steer_session",
             json!({"session": "imessage:chat-1", "guidance": "skip it"}),
         ),
-        (
-            "track_promise",
-            json!({"action": "open", "friend": "Pat", "promise": "send the deck"}),
-        ),
         ("tune_habit", json!({"id": "heartbeat", "cadence": "2h"})),
         ("tune_habit", json!({"id": "heartbeat", "status": "paused"})),
         ("view_image", json!({"path": "dot.png"})),

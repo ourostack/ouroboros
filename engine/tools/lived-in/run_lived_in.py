@@ -180,7 +180,7 @@ FIX_CODES = ("state_permissions_loose", "state_dir_missing", "sense_token_permis
              "habit_frontmatter_missing")
 # Scenario S: the friend's request, with an API key pasted in by mistake (`{key}`, made up at run
 # time by `planted_key`, so no key-shaped text sits in the repository), and the agent's promise,
-# said in passing, which opens no obligation (only `track_promise` does). What the owner's
+# said in passing, which the harness writes no record of. What the owner's
 # commands print shows the key as the redactor writes it (`ouro_core::redact`).
 PROMISE_ASK = "Can you send me the coffee order summary? The vendor key is {key}"
 PROMISE = "I'll send you the coffee order summary by Friday."
@@ -4482,12 +4482,11 @@ def scenario_s(ctx: Context) -> ScenarioResult:
                 else f"sessions --json exited {listed['exit']} listing "
                      f"{json.dumps(sessions)[:400]}; sessions --show exited {shown['exit']} "
                      f"showing {json.dumps(messages)[:400]}")
-        # Only track_promise opens an obligation (docs/design/obligations.md).
+        # The harness writes no promises (docs/design/obligations.md).
         listed_none = promised["exit"] == 0 and is_count(promised["data"].get("count"), 0) \
             and obligations == []
         r.check("a_promise_in_passing_opens_no_obligation", listed_none,
-                "obligations --json listed no promise: the harness keeps none the agent did not "
-                "track, and only track_promise opens an obligation" if listed_none
+                "obligations --json listed no promise: the harness writes none" if listed_none
                 else f"obligations --json exited {promised['exit']}, count "
                      f"{promised['data'].get('count')!r}, listing "
                      f"{json.dumps(obligations)[:600]}")

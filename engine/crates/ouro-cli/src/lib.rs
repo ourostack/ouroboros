@@ -1036,7 +1036,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "obligations",
         aliases: &["promises"],
-        summary: "List the promises the agent made, open ones by default, newest first, optionally to one friend, or show one in full",
+        summary: "List the promises older versions kept, open ones by default, newest first, optionally to one friend, or show one in full. What people ask for now is on desk cards",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,

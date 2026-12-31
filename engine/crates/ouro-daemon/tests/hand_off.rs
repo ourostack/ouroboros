@@ -777,32 +777,6 @@ fn a_job_starts_from_the_plan_it_is_part_of() {
 }
 
 #[test]
-fn a_job_that_opens_with_its_step_is_seen_to_have_it() {
-    let w = world(model(|_, _| Ok(say("Never read."))));
-    let ask = json!({
-        "status": "asked", "words": "Which tram is cheaper?", "createdAt": "2026-12-27T16:00:00Z",
-        "origin": {"friendId": "nora", "channel": "teams", "key": "teams:conv-nora"},
-        "steps": [{"step": "compare the fares", "done": null}, {"step": "tell her", "done": null}],
-    });
-    w.arc().put_record(KIND_OBLIGATIONS, "trams", &ask).unwrap();
-    let mut job = comparison();
-    job["job"] = json!("Promise-Step: trams#1\nPromise-Step: trams#2\nCompare tram A and tram B.");
-    let id = w.hand_off(&job).remove(0);
-
-    let mut req = TurnRequest::new("cli:later", "Who has what?");
-    req.trust = Trust::Family;
-    let model = ScriptedModel::new(|_, _| Ok(say("The job.")));
-    w.daemon.run_turn_arc(&req, model.clone()).unwrap();
-    let read = newest_prompt(&model.requests()[0]);
-    let asked = read
-        .lines()
-        .find(|l| l.contains("Which tram is cheaper?"))
-        .unwrap();
-    let has = format!("job {id}: #1 compare the fares; #2 tell her");
-    assert!(asked.contains(&has), "{asked}");
-}
-
-#[test]
 fn a_strand_that_asks_wakes_it_too() {
     let w = world(model(|prompt, request| {
         Ok(if prompt.contains("word 1)\n2024, please") {
@@ -1560,80 +1534,40 @@ fn a_job_told_more_before_its_result_was_heard_hands_the_result_over_then() {
     assert_eq!(heard.matches("Tram A it is.").count(), 1, "{heard}");
 }
 
+/// Older versions told the agent to put `Promise-Step` lines in a job. They are ordinary text now.
 #[test]
-fn a_promise_can_rest_on_a_job_until_it_is_over() {
-    let w = world(model(|_, _| Ok(say("Tram A."))));
-    let promise = json!({"content": "Tell Nora which tram", "status": "pending"});
-    w.arc()
-        .put_record(KIND_OBLIGATIONS, "nora-tram", &promise)
-        .unwrap();
-    let link = |id: &str| {
-        let link = json!({"action": "link", "id": "nora-tram", "kept_by": id});
-        w.tool(Trust::Family, "track_promise", &link)
-    };
-    let cancelled = w.hand_off(&comparison()).remove(0);
-    let (text, is_error) = link(&cancelled);
-    assert!(!is_error, "{text}");
-    w.tool(
-        Trust::Family,
-        "cancel_scheduled_task",
-        &json!({"id": cancelled}),
-    );
-    let (text, is_error) = link(&cancelled);
-    assert!(is_error && text.contains("was cancelled"), "{text}");
-
-    let finished = w.hand_off(&comparison()).remove(0);
-    w.settle();
-    let (text, is_error) = link(&finished);
-    assert!(is_error && text.contains("yours to give"), "{text}");
-}
-
-#[test]
-fn a_job_that_opens_with_a_promise_step_is_shown_doing_it_until_it_is_over() {
-    let w = world(model(|_, _| Ok(say("Looked."))));
+fn a_job_with_an_older_versions_promise_step_line_runs_and_reports_as_any_other() {
+    let w = world(model(|_, _| Ok(say("Tram A is cheaper."))));
     let ask = json!({"status": "asked", "words": "Compare the trams and book one",
-        "steps": [{"step": "compare fares", "done": null}, {"step": "book seats", "done": null},
-            {"step": "check times", "done": null}],
+        "steps": [{"step": "compare fares", "done": null}, {"step": "book seats", "done": null}],
         "createdAt": "2026-12-27T16:59:00Z", "origin": {"friendId": "friend-nora"}});
     w.arc().put_record(KIND_OBLIGATIONS, "trams", &ask).unwrap();
-    let board = |session: &str| {
-        let mut req = TurnRequest::new(session, "What is open?");
-        req.trust = Trust::Family;
-        let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
-        w.daemon.run_turn_arc(&req, model).unwrap();
-        let request = w.model.requests().pop().unwrap();
-        let texts: Vec<String> = request.messages.iter().map(|m| m.text()).collect();
-        texts.join("\n")
-    };
     let mut job = comparison();
-    job["job"] =
-        json!("Promise-Step: trams#1\nPromise-Step: trams#3\nLeave Promise-Step: trams#2 alone.");
-    let id = w.hand_off(&job).remove(0);
-    let seen = board("cli:during");
-    let doing = format!("job {id}: #1 compare fares; #3 check times");
-    assert!(seen.contains(&doing), "{seen}");
-    assert!(seen.contains("nobody linked: #2 book seats"), "{seen}");
-    // The reminder that tells the chat its news quotes the job, and does no step of it.
-    let wake = format!("wake-{id}-1");
-    let told = (0..6).any(|_| {
-        w.clock.advance(1_000);
-        let fired = scan(&w.daemon, w.clock.now_ms()).fired.contains(&wake);
-        if !fired {
-            w.scheduler.tick();
-        }
-        fired
-    });
-    assert!(told, "no reminder was waiting to run");
-    let nobody = "nobody linked: #1 compare fares; #2 book seats; #3 check times";
-    let seen = board("cli:news");
-    assert!(seen.contains(nobody), "{seen}");
+    job["job"] = json!("Promise-Step: trams#1\nCompare the fares.");
+    w.hand_off(&job);
     w.settle();
-    let seen = board("cli:after");
-    assert!(seen.contains(nobody), "{seen}");
+    let requests = serde_json::to_string(
+        &w.model
+            .requests()
+            .iter()
+            .map(|r| r.messages.clone())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(
+        requests.contains("Promise-Step: trams#1\\nCompare the fares."),
+        "{requests}"
+    );
+    assert!(
+        requests.contains("Tram A is cheaper."),
+        "the chat never heard: {requests}"
+    );
+    let after = w.arc().get_record(KIND_OBLIGATIONS, "trams").unwrap();
+    assert_eq!(after.unwrap().body, ask);
 }
 
 #[test]
-fn an_ask_that_rests_on_a_job_waiting_for_an_answer_is_not_called_idle() {
+fn a_card_whose_job_waits_for_an_answer_is_not_called_idle() {
     let w = world(model(|prompt, request| {
         Ok(if has_result(request) || prompt.contains("What is open?") {
             say("Looked.")
@@ -1641,12 +1575,16 @@ fn an_ask_that_rests_on_a_job_waiting_for_an_answer_is_not_called_idle() {
             call("ask", "hand_off", json!({"ask": "Which year?"}))
         })
     }));
-    let id = w.hand_off(&comparison()).remove(0);
+    for card in ["trips/tram", "trips/boat"] {
+        let at = w.root.join("desk").join(card);
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+    }
+    let mut job = comparison();
+    job["job"] = json!("Card trips/tram: compare the fares.");
+    let id = w.hand_off(&job).remove(0);
     w.settle();
     assert_eq!(w.status(&id), TASK_WATCHING);
-    let ask = json!({"status": "asked", "words": "compare the trams", "keptBy": id,
-        "createdAt": "2026-12-27T16:59:00Z", "origin": {"friendId": "friend-nora"}});
-    w.arc().put_record(KIND_OBLIGATIONS, "trams", &ask).unwrap();
     let mut req = TurnRequest::new("cli:board", "What is open?");
     req.trust = Trust::Family;
     let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
@@ -1654,8 +1592,8 @@ fn an_ask_that_rests_on_a_job_waiting_for_an_answer_is_not_called_idle() {
     let request = w.model.requests().pop().unwrap();
     let texts: Vec<String> = request.messages.iter().map(|m| m.text()).collect();
     let seen = texts.join("\n");
-    assert!(seen.contains(&format!("- on {id} (")), "{seen}");
-    assert!(!seen.contains("nothing I can see"), "{seen}");
+    assert!(seen.contains("trips/boat (last update"), "{seen}");
+    assert!(!seen.contains("trips/tram (last update"), "{seen}");
 }
 
 #[test]
@@ -2079,7 +2017,6 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
                 "cancel_scheduled_task",
                 "send_message",
                 "rest",
-                "track_promise",
                 "schedule_task",
                 "read_file",
                 "grep",

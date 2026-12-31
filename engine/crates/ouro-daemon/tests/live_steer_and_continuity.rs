@@ -5,8 +5,7 @@
 //! promises and the relevant past episodes on its own user message while `system` stays
 //! byte-identical.
 
-use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ScheduledTask, lifecycle_open};
-use ouro_core::redact::SecretRedactor;
+use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ScheduledTask};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
     CancelToken, Clock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
@@ -14,8 +13,8 @@ use ouro_core::{
     Trust,
 };
 use ouro_daemon::{
-    BackgroundScheduler, ControlConfig, ControlServer, Daemon, DaemonTurnRunner, MemoryTools,
-    SchedulerConfig, TurnRequest, build_sense_host, ensure_sense_token,
+    BackgroundScheduler, ControlConfig, ControlServer, Daemon, DaemonTurnRunner, SchedulerConfig,
+    TurnRequest, build_sense_host, ensure_sense_token,
 };
 use ouro_mind::LaneName;
 use ouro_mind::prompt::{TURN_CONTEXT_OPEN, turn_context_of};
@@ -950,7 +949,6 @@ fn from_sam(session: &str, friend_id: Option<&str>, text: &str) -> SenseTurnRequ
 /// that answers each turn with the next scripted reply.
 struct Conversation {
     _dir: tempfile::TempDir,
-    root: PathBuf,
     clock: Arc<ManualClock>,
     daemon: Arc<Daemon>,
     model: Arc<ScriptedModel>,
@@ -980,7 +978,6 @@ impl Conversation {
         let runner = DaemonTurnRunner::new(Arc::clone(&daemon), model.clone(), LaneName::Outward);
         Self {
             _dir: dir,
-            root,
             clock,
             daemon,
             model,
@@ -1006,50 +1003,6 @@ impl Conversation {
         reply
     }
 
-    /// Runs `track_promise` with `input` in Sam's session.
-    fn track(&self, input: Value) -> Value {
-        self.clock.advance(1_000);
-        let tools = MemoryTools::new(
-            self.root.clone(),
-            Arc::new(self.daemon.arc_store().unwrap()),
-            Arc::clone(&self.clock) as Arc<dyn Clock>,
-            Arc::new(SecretRedactor::new()),
-        );
-        let outcome = tools.execute(
-            &ToolCall {
-                id: "call-track".into(),
-                name: "track_promise".into(),
-                input,
-            },
-            &ToolContext {
-                bundle_id: "agent".into(),
-                session_id: SAM_SESSION.into(),
-                trust: Trust::Family,
-                approved: false,
-                subagent_depth: 0,
-                action_key: None,
-            },
-        );
-        assert!(!outcome.is_error, "{}", outcome.content);
-        serde_json::from_str(&outcome.content).unwrap()
-    }
-
-    /// The ids of the open obligations owed to Sam.
-    fn open_for_sam(&self) -> Vec<String> {
-        self.daemon
-            .arc_store()
-            .unwrap()
-            .list(KIND_OBLIGATIONS)
-            .unwrap()
-            .into_iter()
-            .filter(|r| {
-                lifecycle_open(KIND_OBLIGATIONS, &r.body) == Some(true)
-                    && r.body["origin"]["friendId"] == "friend-sam"
-            })
-            .map(|r| r.id)
-            .collect()
-    }
-
     /// The turn context the model was shown with the person's message on model call `call`.
     fn turn_context(&self, call: usize) -> String {
         let requests = self.model.requests();
@@ -1061,7 +1014,7 @@ impl Conversation {
 }
 
 #[test]
-fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_fixed() {
+fn the_next_turn_carries_no_old_promise_or_episode_while_system_stays_fixed() {
     let decided = format!("We decided to use the March numbers because they are final. {PROMISE}");
     let c = Conversation::new(&[&decided, "On track: the draft goes out tomorrow morning."]);
     c.sam_says("Can you draft the quarterly report for the board?");
@@ -1091,14 +1044,11 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
             }),
         )
         .unwrap();
-    // The agent tracks the promise it means to keep; it is due tomorrow, so the turn shows it.
-    let tracked = c.track(json!({
-        "action": "open",
-        "friend": "friend-sam",
-        "promise": PROMISE,
-        "due": "2026-12-11",
-    }));
-    let promise = &tracked["id"].as_str().unwrap().to_string();
+    // A promise an older version kept, due tomorrow.
+    let promise = "p-draft";
+    let kept = json!({"content": PROMISE, "status": "pending", "dueAt": "2026-12-11",
+        "origin": {"friendId": "friend-sam"}});
+    store.put_record(KIND_OBLIGATIONS, promise, &kept).unwrap();
     // An older, hand-written memory of Sam's that has nothing to do with the report.
     store
         .put_record(
@@ -1118,15 +1068,11 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
 
     c.sam_says("Quarterly report: any progress?");
     let ctx = c.turn_context(1);
-    let at = |needle: &str| {
-        ctx.find(needle)
-            .unwrap_or_else(|| panic!("missing `{needle}` in:\n{ctx}"))
-    };
-    // The promise, cited and dated; episodes are recalled on request, never injected.
-    let line =
-        format!("- promise due 2026-12-11, nothing is set to keep it: {PROMISE} [{promise}]");
-    assert!(at("friend_context: Sam Rivera [friend:friend-sam]") < at(&line));
-    for injected in ["episodes:", episode.as_str(), "harbor"] {
+    assert!(
+        ctx.contains("friend_context: Sam Rivera [friend:friend-sam]"),
+        "{ctx}"
+    );
+    for injected in ["episodes:", episode.as_str(), "harbor", promise] {
         assert!(!ctx.contains(injected), "`{injected}` injected:\n{ctx}");
     }
 
@@ -1139,7 +1085,7 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
     for volatile in [
         "friend_context",
         "relevant_episodes",
-        promise.as_str(),
+        promise,
         episode.as_str(),
     ] {
         assert!(!system.contains(volatile), "`{volatile}` reached system");
@@ -1148,36 +1094,6 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
         requests[1].messages[0].text(),
         requests[0].messages[0].text()
     );
-}
-
-const TEAMS: &str = "Tell Sam when the Teams sense is live";
-
-/// The 2026-12-18 shape: the agent tracks a promise on purpose, then says it again in passing
-/// turn after turn. Only the tracked one is open. With no date it is due in 14 days, and with
-/// nothing keeping it the turn shows it once, until it is closed.
-#[test]
-fn a_tracked_promise_is_the_only_one_and_shows_until_it_is_closed() {
-    let c = Conversation::new(&[
-        "On it. I'll tell you when the Teams sense is live.",
-        "Still wiring it up. I'll tell ya when the Teams sense is live!",
-        "Nothing else for now.",
-    ]);
-    let tracked = c.track(json!({"action": "open", "friend": "friend-sam", "promise": TEAMS}));
-    assert_eq!(tracked["due"], "2026-12-24T09:00:01Z", "{tracked}");
-    let tracked = tracked["id"].as_str().unwrap().to_string();
-    c.sam_says("Can you hook up Teams?");
-    c.sam_says("How is Teams going?");
-
-    assert_eq!(c.open_for_sam(), vec![tracked.clone()]);
-    c.sam_says("Anything else?");
-    let ctx = c.turn_context(2);
-    let line = format!("- promise due 2026-12-24, nothing is set to keep it: {TEAMS} [{tracked}]");
-    assert_eq!(ctx.matches("- promise ").count(), 1, "{ctx}");
-    assert!(ctx.contains(&line), "{ctx}");
-
-    let done = c.track(json!({"action": "close", "outcome": "kept", "id": tracked}));
-    assert_eq!(done["was"], Value::Null, "{done}");
-    assert!(c.open_for_sam().is_empty());
 }
 
 /// A side turn of an older version had taken his message when the new one was installed. Whoever

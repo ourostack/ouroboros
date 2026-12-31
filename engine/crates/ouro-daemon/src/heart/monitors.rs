@@ -32,7 +32,6 @@
 
 use crate::Daemon;
 use crate::hands::carry_on::{self, Behind};
-use crate::heart::obligations;
 use crate::proprioception::card_words::CardDesks;
 use crate::senses::events::{heard_to_ms, undated};
 use ouro_arc::{
@@ -1313,14 +1312,6 @@ pub(crate) fn live_on_board(
     m.ended.is_none() && m.wakes < m.max_wakes
 }
 
-/// Only the prompt of a task that can still do the work can speak for a step.
-pub(crate) fn assigned_steps(task: &ScheduledTask) -> impl Iterator<Item = &str> {
-    let live = !crate::heart::scheduler::will_run_as_guest(task)
-        && !super::hand_off::is_news_of_one(&task.id)
-        && (task.status != "active" || task.next_run_ms.is_some());
-    obligations::step_refs(&task.prompt).filter(move |_| live)
-}
-
 /// What a watch is for, as its machine tells the agent's other copies.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Watched {
@@ -1331,10 +1322,6 @@ pub(crate) struct Watched {
     pub what: String,
     /// The desk cards it names. One that names none may still cover some.
     pub cards: Vec<String>,
-    /// Never infer assignments from `what`: it is flattened and may be cut.
-    /// Older copies report card activity only.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub steps: Vec<String>,
     /// It can wake more than once.
     pub standing: bool,
     /// Kept there but doing no work now, so it covers nothing on the board. It is still told of,
@@ -1432,10 +1419,6 @@ pub(crate) fn watched(
             cards: desks
                 .named(&words(t, Some(&monitor)), [])
                 .into_iter()
-                .collect(),
-            steps: assigned_steps(t)
-                .filter(|_| live)
-                .map(str::to_owned)
                 .collect(),
             held: !live,
             standing: monitor.max_wakes > 1,

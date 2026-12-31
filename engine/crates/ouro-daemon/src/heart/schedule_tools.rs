@@ -6,8 +6,8 @@
 
 use super::hand_off;
 use crate::hands::tools::{CopiesSlot, others};
+use crate::heart::cards::is_card;
 use crate::heart::copies::{For, Place, Watch, abroad, home_name, machines};
-use crate::heart::obligations::is_card;
 use crate::heart::scheduler::{
     habit_cancelled, manual_habit_trust, resolve_task_trust, will_run_as_guest,
 };
@@ -130,8 +130,8 @@ pub struct ScheduleTools {
 pub type IsCard = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Looks cards up on the desks of the agent in `root`.
-pub fn cards_of(store: Arc<ArcStore>, root: std::path::PathBuf) -> IsCard {
-    Arc::new(move |id| is_card(&store, &root, id))
+pub fn cards_of(root: std::path::PathBuf) -> IsCard {
+    Arc::new(move |id| is_card(&root, id))
 }
 
 /// `fields` without those that say nothing.
@@ -198,7 +198,7 @@ impl ScheduleTools {
     /// The bundle whose `habits/*.md` files `tune_habit` edits and `run_habit_now` rereads, and
     /// whose desks hold the cards.
     pub fn with_bundle_root(mut self, root: std::path::PathBuf) -> Self {
-        self.is_card = cards_of(Arc::clone(&self.store), root.clone());
+        self.is_card = cards_of(root.clone());
         self.bundle_root = Some(root);
         self
     }
