@@ -318,7 +318,16 @@ pub(super) fn report_with(
     {
         data["mcp"] = unlisted;
     } else if let Some(servers) = status.as_ref().map(|s| &s["mcp_servers"]["servers"]) {
-        let mut servers = servers.clone();
+        let asked = probe.then(|| {
+            let (_, client) = crate::live_client_for(daemon.bundle().root())?;
+            let list = || Some(crate::live_status(&client).ok()?["mcp_servers"]["servers"].clone());
+            ask_sign_ins(list, || client.mcp_sign_ins().ok())
+        });
+        // Null when the daemon couldn't be asked.
+        let (mut servers, sign_ins) = match asked.flatten() {
+            Some((servers, said)) => (servers, said),
+            None => (servers.clone(), Value::Null),
+        };
         let kept = daemon.bundle().root().join("state").join("mcp");
         let redactor = daemon.redactor();
         for server in servers.as_array_mut().into_iter().flatten() {
@@ -332,10 +341,7 @@ pub(super) fn report_with(
         }
         data["mcp"] = json!({"servers": servers});
         if probe {
-            // Null when the daemon couldn't be asked.
-            data["mcp"]["sign_ins"] = crate::live_client_for(daemon.bundle().root())
-                .and_then(|(_, client)| client.mcp_sign_ins().ok())
-                .unwrap_or_default();
+            data["mcp"]["sign_ins"] = sign_ins;
         }
         if mcp_lines(&data["mcp"]).iter().any(|line| !line.ok) {
             data["ok"] = json!(false);
@@ -722,6 +728,9 @@ pub(crate) struct Line {
     /// there. Such a line that is `ok` prints as `unproven`, not `green`.
     /// With a `problem` too, a line that is `ok` says that only for the problem.
     pub unread: bool,
+    /// Problems that may still be there though no line is red for them: what they are about hasn't
+    /// been tried yet.
+    pub untried: Vec<String>,
     /// Traffic alone can't prove delivery. Unlike an unread check, it doesn't keep a
     /// previous fault open after the sense has recovered.
     pub incoming_unproven: bool,
@@ -2332,6 +2341,28 @@ fn unlisted_servers(status: Option<&Value>, configured: &Value) -> Option<Value>
     (!names.is_empty()).then(|| json!({"unlisted": names}))
 }
 
+/// The tool servers as the daemon lists them now, and what they say of their sign-ins. The daemon
+/// may have restarted since this doctor began, and a server that isn't connected isn't asked, so
+/// what they say is null when the connected ones changed meanwhile.
+fn ask_sign_ins(
+    list: impl Fn() -> Option<Value>,
+    ask: impl FnOnce() -> Option<Value>,
+) -> Option<(Value, Value)> {
+    let connected = |servers: &Value| -> Option<Vec<String>> {
+        let up = servers.as_array()?.iter();
+        Some(
+            up.filter(|s| s["status"] == "connected")
+                .map(|s| text(&s["name"]))
+                .collect(),
+        )
+    };
+    let servers = list()?;
+    let before = connected(&servers)?;
+    let said = ask()?;
+    let same = list().and_then(|after| connected(&after)) == Some(before);
+    Some((servers, if same { said } else { Value::Null }))
+}
+
 /// The `mcp` lines for the running daemon's MCP servers other than Desk's, which `desk` covers:
 /// one red line per server that isn't running and won't come back on a call, saying when Ouro
 /// tries again, and per server that says it is signed out, or one green line. One unread line when
@@ -2439,6 +2470,13 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
         out.push(Line::green("mcp", says));
     }
     out[0].unread = unread;
+    // A server starts with the first turn or call that needs it, so after a restart one that
+    // failed is only waiting.
+    out[0].untried = servers
+        .iter()
+        .filter(|s| s["status"] != "connected" && s["status"] != "failed")
+        .map(|s| format!("mcp_server_failed:{}", text(&s["name"])))
+        .collect();
     out.extend(servers.iter().filter_map(|s| package_line(s)));
     out.extend(unsaid);
     out
@@ -3981,6 +4019,22 @@ for line in sys.stdin:
         let answer = broken.mcp_tools().call("friends", "release", json!({}));
         assert_eq!(answer.unwrap().unwrap(), "0.1.0-alpha.63");
         assert_eq!(saved(), good);
+    }
+
+    /// #5395: the list and the answers came from two daemons when one restarted during a probe.
+    #[test]
+    fn sign_ins_count_only_when_the_servers_asked_were_connected_throughout() {
+        let list = |status: &str| json!([{"name": "web", "status": status}]);
+        let unread = |before: &str, after: &str, said: Value| {
+            let lists = std::cell::RefCell::new(vec![list(after), list(before)]);
+            let (servers, said) = ask_sign_ins(|| lists.borrow_mut().pop(), || Some(said)).unwrap();
+            mcp_lines(&json!({"servers": servers, "sign_ins": said}))[0].unread
+        };
+        assert!(unread("configured", "configured", json!({})));
+        assert!(unread("configured", "connected", json!({})));
+        assert!(unread("connected", "configured", json!({})));
+        let said = json!({"web": {"authenticated": true}});
+        assert!(!unread("connected", "connected", said));
     }
 
     #[test]
