@@ -660,6 +660,12 @@ impl ModelCatalog {
         ids.iter().map(|id| self.info(id)).collect()
     }
 
+    /// The ids of the last listing, without asking for a new one. `None` before there is one.
+    pub(crate) fn known_ids(&self) -> Option<Vec<String>> {
+        let ids: Vec<String> = self.state().models.keys().cloned().collect();
+        (!ids.is_empty()).then_some(ids)
+    }
+
     pub fn status(&self) -> CatalogStatus {
         let state = self.state();
         let now = self.clock.now_ms();

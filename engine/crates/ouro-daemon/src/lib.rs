@@ -2387,6 +2387,7 @@ impl<'a> TrimmingExecutor<'a> {
                 sent.max_tokens = request.max_tokens;
                 sent.thinking = request.thinking.clone();
                 sent.effort = request.effort;
+                sent.fallback = request.fallback.clone();
                 self.inner.complete(&sent, cancel)?
             }
         };

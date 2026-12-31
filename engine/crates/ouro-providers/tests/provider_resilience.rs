@@ -1494,7 +1494,7 @@ fn a_refusal_keeps_the_category_the_provider_gave() {
             "unlisted_category",
         ),
         (json!(null), json!("policy"), "policy"),
-        (json!(null), json!(null), "refusal"),
+        (json!(null), json!(null), "no_category"),
     ] {
         let event = json!({"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":
             {"type":"refusal","category":category,"explanation":"PRIVATE"},"reason":other}});
@@ -1504,6 +1504,43 @@ fn a_refusal_keeps_the_category_the_provider_gave() {
         assert_eq!(error, Some(ModelError::Refused(kept.into())));
         assert_eq!(ModelError::refusal_category(kept), Some(kept));
     }
+}
+
+/// The whole way over the wire: what blocks names the older model this sign-in lists, and the same
+/// request with that name asks it. Its own block names nobody.
+#[test]
+fn a_blocked_request_is_asked_again_of_the_older_model_with_only_the_model_changed() {
+    let listed = r#"{"data":[{"id":"claude-opus-5.6","supported_endpoints":["/v1/messages"]},
+        {"id":"claude-opus-5","supported_endpoints":["/v1/messages"]}]}"#;
+    let block = json!({"type":"message_delta","delta":{"stop_reason":"refusal",
+        "stop_details":{"type":"refusal","category":"cyber"}}});
+    let block = FakeResponse::sse(&format!("data: {block}\n\n"));
+    let t = Arc::new(FakeTransport::new());
+    t.route("/models", FakeResponse::new(200, listed));
+    t.route("/v1/messages", block);
+    let clock = Arc::new(ManualClock::new(1_000));
+    let p = CopilotProvider::new(CopilotConfig::new("test-key"), t.clone(), clock);
+    let mut request = req("claude-opus-5.6");
+    let (_, error) = drain(&p, &request);
+    let Some(ModelError::RefusedForNow { category, fallback }) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        (category.as_str(), fallback.to.as_str()),
+        ("cyber", "claude-opus-5")
+    );
+    request.fallback = Some(fallback);
+    let (_, error) = drain(&p, &request);
+    assert_eq!(error, Some(ModelError::Refused("cyber".into())));
+    let asked: Vec<Value> = (t.requests().iter())
+        .filter(|r| r.url.contains("/v1/messages"))
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0]["model"], "claude-opus-5.6");
+    assert_eq!(asked[1]["model"], "claude-opus-5");
+    assert_eq!(asked[0]["messages"], asked[1]["messages"]);
+    assert_eq!(asked[0]["system"], asked[1]["system"]);
 }
 
 #[test]
