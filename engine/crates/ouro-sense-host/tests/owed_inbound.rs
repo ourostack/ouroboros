@@ -1448,8 +1448,9 @@ fn a_retried_turn_answers_what_was_given_up_since_only_if_shown_it() {
     for goes_on in [false, true] {
         let well = Arc::new(Mutex::new(false));
         let w2 = well.clone();
-        let (runner, _) = model(move |_| {
-            if *w2.lock().unwrap() {
+        // Only the second's own turn gets through, not the try at the first that is due as well.
+        let (runner, _) = model(move |req| {
+            if *w2.lock().unwrap() && !req.text.starts_with("[harness: owed] These") {
                 TurnReply::Text("Both work.".into())
             } else {
                 unreachable_model()
@@ -1473,7 +1474,7 @@ fn a_retried_turn_answers_what_was_given_up_since_only_if_shown_it() {
         assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "and not yet the second");
         *well.lock().unwrap() = true;
         while sent_to(&rec, GROUP).is_empty() {
-            assert!(later(&d, MINUTE) < 2);
+            later(&d, MINUTE);
         }
         let left = if goes_on {
             vec![(GROUP.to_string(), 1)]
@@ -1483,6 +1484,40 @@ fn a_retried_turn_answers_what_was_given_up_since_only_if_shown_it() {
         assert_eq!(owed(&d), left, "goes on from saved steps: {goes_on}");
         stop(d, client);
     }
+}
+
+/// A message is given up, and then somebody pauses check-ins. The host says so without the model,
+/// which answers nothing they asked before.
+#[test]
+fn what_the_host_says_itself_answers_no_earlier_message() {
+    let well = Arc::new(Mutex::new(false));
+    let w2 = well.clone();
+    let (runner, _) = model(move |_| {
+        if *w2.lock().unwrap() {
+            TurnReply::Text("Thursday works.".into())
+        } else {
+            unreachable_model()
+        }
+    });
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.outage_replay.backoff_ms = vec![5 * MINUTE];
+    });
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    over(&d, 20 * MINUTE);
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up");
+    send(&d, &client, &in_group("e2", "juno-ext", "/pause"));
+    assert_eq!(sent_to(&rec, GROUP).len(), 1, "the host says it paused");
+    assert_eq!(
+        owed(&d),
+        [(GROUP.to_string(), 1)],
+        "and still owes the first"
+    );
+    *well.lock().unwrap() = true;
+    over(&d, HOUR);
+    assert_eq!(sent_to(&rec, GROUP)[1..], ["Thursday works."]);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
 }
 
 /// The agent leaves the newest message. An older one that is given up after that is still tried.

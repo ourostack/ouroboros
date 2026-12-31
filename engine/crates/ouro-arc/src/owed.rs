@@ -76,11 +76,13 @@ fn unshown_flag(turn_key: &str, inbound_key: &str) -> String {
     format!("unshown:{inbound_key}\n{turn_key}")
 }
 
-/// Records that the turn `turn_key` read `inbound_key`, and which messages between the two it
-/// didn't: its answer to the later one is none to those.
-pub(crate) fn join(tx: &Tx<'_>, turn_key: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
-    set_flag(tx, &joined_flag(turn_key, inbound_key), true, now_ms)?;
-    set_flag(tx, &unshown_flag(turn_key, inbound_key), false, now_ms)?;
+/// Records which messages the turn `turn_key` hasn't read as it reads `inbound_key`, which came
+/// after them: its answer to that one is none to those.
+pub(crate) fn pass_over(tx: &Tx<'_>, turn_key: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
+    tx.conn().execute(
+        "UPDATE control_flags SET value = 0 WHERE name = ?1",
+        [unshown_flag(turn_key, inbound_key)],
+    )?;
     let passed: Vec<String> = tx
         .conn()
         .prepare(PASSED_OVER_SQL)?
@@ -398,70 +400,7 @@ impl ArcStore {
     /// Records that a message joined a running turn, before that turn's answer is sent: whatever
     /// becomes of the answer is then true of the message too, across a crash.
     pub fn join_turn(&self, turn_key: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
-        self.transaction(|tx| join(tx, turn_key, inbound_key, now_ms))
-    }
-
-    /// Records which unanswered messages of its chat the turn `turn_key` is about to run without
-    /// being shown: those still being tried, for a turn is shown only what was given up. One that
-    /// answers an owed message is shown none that came after it either. `afresh` when the turn is
-    /// shown its message and the chat's owed ones; otherwise it goes on from saved steps, and sees
-    /// nothing given up since. Only messages received since `since_ms` count.
-    pub fn note_unshown(
-        &self,
-        turn_key: &str,
-        afresh: bool,
-        since_ms: u64,
-        now_ms: u64,
-    ) -> Result<()> {
-        let own = answers(turn_key);
-        let since = to_i64(since_ms, "since_ms")?;
-        let newest = self.read_transaction(|tx| {
-            let later = "SELECT NOT EXISTS (SELECT 1 FROM inbound_journal own \
-                 JOIN inbound_journal i ON i.transport = own.transport \
-                 AND json_extract(i.payload, '$.params.conversation_id') \
-                     = json_extract(own.payload, '$.params.conversation_id') \
-                 AND i.seq > own.seq WHERE own.idempotency_key = ?1)";
-            Ok(tx.conn().query_row(later, [own], |r| r.get::<_, bool>(0))?)
-        })?;
-        // Nearly every turn answers its chat's newest message, and what is owed is slow to read.
-        let owed = if newest {
-            Vec::new()
-        } else {
-            self.owed_anywhere(since_ms)?
-        };
-        self.transaction(|tx| {
-            let conn = tx.conn();
-            if afresh {
-                conn.execute(
-                    "DELETE FROM control_flags WHERE name > 'unshown:' AND name < 'unshown;' \
-                     AND substr(name, -length(?1) - 1) = char(10) || ?1",
-                    [turn_key],
-                )?;
-            }
-            let tried: Vec<String> = conn
-                .prepare(STILL_TRIED_SQL)?
-                .query_map(params![turn_key, since, own], |r| r.get(0))?
-                .collect::<std::result::Result<_, _>>()?;
-            for key in tried {
-                set_flag(tx, &unshown_flag(turn_key, &key), true, now_ms)?;
-            }
-            // What it was shown is written down too, for when it goes on from its saved steps.
-            let unshown = own != turn_key || !afresh;
-            let mut given_up = conn.prepare(
-                "INSERT OR IGNORE INTO control_flags (name, value, changed_at_ms) \
-                 SELECT ?3, ?4, ?5 FROM inbound_journal i \
-                 JOIN inbound_journal own ON own.idempotency_key = ?1 \
-                 WHERE i.idempotency_key = ?2 AND i.seq > own.seq AND i.transport = own.transport \
-                 AND json_extract(i.payload, '$.params.conversation_id') \
-                     = json_extract(own.payload, '$.params.conversation_id')",
-            )?;
-            let now = to_i64(now_ms, "now_ms")?;
-            for m in owed.iter().flat_map(|chat| &chat.messages) {
-                let flag = unshown_flag(turn_key, &m.inbound_key);
-                given_up.execute(params![own, m.inbound_key, flag, unshown, now])?;
-            }
-            Ok(())
-        })
+        self.set_flag(&joined_flag(turn_key, inbound_key), true, now_ms)
     }
 
     /// Records that the side turn `side_turn` answers `inbound_key`, for [`Self::read_by_answer`].
@@ -559,6 +498,69 @@ impl ArcStore {
         }
         let more = found.iter().any(|(id, _)| !read.contains(id));
         Ok(more.then_some(read))
+    }
+
+    /// Records, as the turn `turn_key` starts, which unanswered messages of its chat it hasn't been
+    /// shown: those still being tried since `since_ms`, and those in `owed`, until
+    /// [`Self::note_shown`] says otherwise. `afresh` when it starts from its message again;
+    /// otherwise it goes on from saved steps, and what it was shown before still holds.
+    pub fn note_unshown(
+        &self,
+        turn_key: &str,
+        owed: &[OwedMessage],
+        afresh: bool,
+        since_ms: u64,
+        now_ms: u64,
+    ) -> Result<()> {
+        let own = answers(turn_key);
+        let since = to_i64(since_ms, "since_ms")?;
+        let now = to_i64(now_ms, "now_ms")?;
+        self.transaction(|tx| {
+            let conn = tx.conn();
+            if afresh {
+                conn.execute(
+                    "DELETE FROM control_flags WHERE name > 'unshown:' AND name < 'unshown;' \
+                     AND substr(name, -length(?1) - 1) = char(10) || ?1",
+                    [turn_key],
+                )?;
+            }
+            let tried: Vec<String> = conn
+                .prepare(STILL_TRIED_SQL)?
+                .query_map(params![turn_key, since, own], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            for key in tried {
+                set_flag(tx, &unshown_flag(turn_key, &key), true, now_ms)?;
+            }
+            for m in owed.iter().filter(|m| m.inbound_key != own) {
+                conn.execute(
+                    "INSERT OR IGNORE INTO control_flags (name, value, changed_at_ms) \
+                     VALUES (?1, 1, ?2)",
+                    params![unshown_flag(turn_key, &m.inbound_key), now],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Records that the turn `turn_key` is shown `owed`, so its answer is one to them too.
+    pub fn note_shown(&self, turn_key: &str, owed: &[OwedMessage], now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            for m in owed {
+                set_flag(tx, &unshown_flag(turn_key, &m.inbound_key), false, now_ms)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether the turn `turn_key` is known to have run without being shown `inbound_key`.
+    pub fn unshown(&self, turn_key: &str, inbound_key: &str) -> Result<bool> {
+        self.flag(&unshown_flag(turn_key, inbound_key))
+    }
+
+    /// Records which messages the running turn `turn_key` hasn't read as it reads `inbound_key`,
+    /// which came after them. Goes with [`Self::join_turn`].
+    pub fn pass_over(&self, turn_key: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
+        self.transaction(|tx| pass_over(tx, turn_key, inbound_key, now_ms))
     }
 
     /// A silent turn completed successfully, but did not answer earlier messages.
@@ -811,6 +813,38 @@ mod tests {
         let unshown = unshown_flag("t1", "before");
         store.set_flag(&unshown, true, 1_000).unwrap();
         assert_eq!(read().unwrap(), ["m42", "m44"]);
+    }
+
+    /// The second message comes once the first's turn runs, and waits for a turn of its own. The
+    /// first's turn then reads the third.
+    #[test]
+    fn a_turn_that_reads_a_later_message_leaves_the_one_it_passed_over_owed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let arrives = |key: &str, at: u64| {
+            let payload = json!({"params": {"conversation_id": "c", "content_blocks": [
+                {"kind": "text", "text": key}]}});
+            let event = InboundEvent {
+                transport: "slack",
+                idempotency_key: key,
+                payload: &payload,
+            };
+            store.record_inbound(&event, at).unwrap();
+        };
+        arrives("first", 1);
+        store.begin_turn("first", 3, 2).unwrap();
+        store.note_unshown("first", &[], true, 0, 2).unwrap();
+        arrives("second", 3);
+        arrives("third", 4);
+        store.pass_over("first", "third", 5).unwrap();
+        store.join_turn("first", "third", 5).unwrap();
+        store.complete_turn("first").unwrap();
+        store.complete_turn("third").unwrap();
+        store.begin_turn("second", 1, 6).unwrap();
+        store.fail_turn("second", "no", 1).unwrap();
+        let owed = store.owed_in_chat("slack", "c", 0).unwrap();
+        let owed: Vec<&str> = owed.iter().map(|m| m.inbound_key.as_str()).collect();
+        assert_eq!(owed, ["second"]);
     }
 
     /// Alice's turn had read what she wrote after Bob did. Settling that says nothing of his.
