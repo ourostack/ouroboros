@@ -98,9 +98,9 @@ pub fn trim_messages(
 
 /// What has to leave `messages` once `measured_tokens`, a whole request, is past
 /// [`ContextBudget::trims_past`], to bring it to [`ContextBudget::target_tokens`]. Messages from
-/// `keep_from` on (the current turn) stay whole, and count as part of what is fixed. `sent` is what a request carries of `messages`,
-/// each in its place, and any new message after them: what it leaves out makes no room when it
-/// goes. Everything that goes counts as its estimated share of what the chat measures.
+/// `keep_from` on (the current turn) stay, and count as part of what is fixed. `sent` is what a
+/// request carries of `messages`, each in its place, and any new message after them: what it leaves
+/// out makes no room when it goes. Everything that goes counts as its estimated share of what the chat measures.
 ///
 /// The output of old tool calls goes first, oldest first. If that isn't enough, the oldest
 /// tool-coherent blocks go. A block is an assistant message with tool calls and the tool results
@@ -108,8 +108,8 @@ pub fn trim_messages(
 /// may open with the agent's own message, which providers take (the live contract check sends
 /// them that shape, `starts_with_a_tool_call`).
 ///
-/// If even that isn't enough, output the current turn got before `own_before` goes: a turn that
-/// goes on after a restart or an approval may have filled the window itself. Its messages stay.
+/// If even that isn't enough, output the current turn got before `own_before` goes, oldest first: a
+/// long turn may have filled the window itself. Its messages stay.
 pub fn trim_report(
     messages: &[Message],
     sent: &[Message],

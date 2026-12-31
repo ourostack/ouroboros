@@ -2724,6 +2724,7 @@ impl HabitRunner for LiveHabitRunner {
         let hist_path = self.history_path(&session);
         let loaded = load_session_history_authoritative(&self.store, &session, bundle.root())?;
         let mut history: Vec<Message> = loaded.messages;
+        let unseen = crate::TrimNotice::unseen(&mut history, trust);
         let own = history.len();
         let history_gen = std::cell::Cell::new(loaded.generation);
 
@@ -2806,7 +2807,7 @@ impl HabitRunner for LiveHabitRunner {
             self.clock.as_ref(),
         );
         // A habit's history is read at the trust it runs with now.
-        let model = crate::TrimmingExecutor::new(
+        let looped = crate::TrimmingExecutor::new(
             &model,
             budget,
             &session,
@@ -2823,8 +2824,15 @@ impl HabitRunner for LiveHabitRunner {
                 crate::outbound_record::TakenSends::of(&history),
             ),
         );
+        looped.state().notice = unseen;
+        let to_save = |history: &[Message]| {
+            let mut saved = looped.saved(history).into_owned();
+            let opening = saved.get_mut(own - looped.dropped());
+            looped.keep_untold(history, opening);
+            saved
+        };
         let deps = TurnDeps {
-            model: &model,
+            model: &looped,
             tools: tools.as_ref(),
             hooks: &hooks,
             policy: &self.policy,
@@ -2845,7 +2853,7 @@ impl HabitRunner for LiveHabitRunner {
             &self.store,
             bundle.root(),
             &hist_path,
-            history,
+            &to_save(history),
             &session,
             history_gen.get(),
             self.sink.as_ref(),
@@ -2903,7 +2911,7 @@ impl HabitRunner for LiveHabitRunner {
             &self.store,
             bundle.root(),
             &hist_path,
-            &history,
+            &to_save(&history),
             &session,
             history_gen.get(),
             self.sink.as_ref(),
