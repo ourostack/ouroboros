@@ -302,7 +302,7 @@ describe("relationship-scoped canonical option boundaries", () => {
       inner: { job: { status: "queued", content: null, origin: null, mode: "reflect", obligationStatus: "pending", surfacedResult: null, queuedAt: null, startedAt: null, surfacedAt: null } },
     } as unknown as NonNullable<import("../../heart/core").RunAgentOptions["activeWorkFrame"]>
     const PONDER_REFUSAL = "someone is waiting for your answer. finish the thought first, or ponder to keep working on it privately."
-    const NOTHING_QUEUED = "this turn can't queue private work"
+    const NOTHING_QUEUED = "no private work was queued"
 
     /** Runs one turn offering only these tools, and returns what the person got and what the model was sent back. */
     async function turn(ask: string, offered: string[], options: Partial<import("../../heart/core").RunAgentOptions> = {}) {
@@ -340,11 +340,12 @@ describe("relationship-scoped canonical option boundaries", () => {
     it.each([
       ["a settle", () => call("settle", { answer: "Your private pass is queued; I'll come back later." }), {}],
       ["plain text", () => makeStream([makeChunk("Your private pass is queued; I'll come back later.")]), { toolChoiceRequired: false }],
-    ] as const)("is told nothing is queued, and not to use ponder, when it promises a private return by %s", async (_how, first, options) => {
+    ] as const)("is told nothing is queued without directing it to unavailable ponder by %s", async (_how, first, options) => {
       mockCreate.mockReturnValueOnce(first()).mockReturnValueOnce(call("settle", { answer: "Blue would suit it." }))
       const { delivered, sentBack } = await turn("think about the paint and report back", ["settle", "speak"], options)
       expect(sentBack).toContain(NOTHING_QUEUED)
-      expect(sentBack).not.toContain("ponder")
+      expect(sentBack).not.toContain("Call ponder")
+      expect(sentBack).toContain("if a later step offers ponder")
       expect(delivered).toBe("Blue would suit it.")
     })
 
@@ -2642,6 +2643,7 @@ describe("runAgent tool loop guard", () => {
 
     it("delivers a truthful private-work answer on the last report without directing the agent to closed ponder", async () => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const incorrectAnswer = "I queued the private pass and will return with it."
       const answer = "I haven't started a private pass, so I can't promise a return later. The probe found nothing new."
       const delivered: string[] = []
       const callbacks = makeCallbacks({
@@ -2649,7 +2651,7 @@ describe("runAgent tool loop guard", () => {
         onClearText: vi.fn(() => { delivered.length = 0 }),
       })
       const result = await stuckThen(
-        [probeCall("over", "same"), settleCall(answer), settleCall(answer)],
+        [probeCall("over", "same"), settleCall(incorrectAnswer), settleCall(answer)],
         vi.fn().mockResolvedValue("ok"),
         "think about this privately and report back later",
         callbacks,
@@ -2659,7 +2661,9 @@ describe("runAgent tool loop guard", () => {
 
       expect(lastToolNames).toContain("settle")
       expect(lastToolNames).not.toContain("ponder")
-      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 1)
+      expect(JSON.stringify(mockCreate.mock.calls)).not.toContain("Call ponder(action=create")
+      expect(JSON.stringify(mockCreate.mock.calls[MAX_PROVIDER_ITERATIONS + 1]![0].messages)).toContain("no private work was queued")
+      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 2)
       expect(result).toMatchObject({ outcome: "settled", completion: { answer } })
       expect(delivered.join("")).toBe(answer)
     })
@@ -2825,15 +2829,26 @@ describe("runAgent tool loop guard", () => {
       expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("iteration limit exhausted") }), "terminal")
     })
 
-    it("falls back to the error when the progress report settle is rejected and the retry would need another call", async () => {
+    it("gives a private-return progress report a truthful correction instead of asking for closed ponder", async () => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, "same"))
-      mockCreate.mockImplementation(() => settleCall("I queued the private pass and will return with it."))
-      const callbacks = makeCallbacks()
+      const answer = "I haven't started a private pass, so I can't promise a return later. The probes found nothing new."
+      mockCreate.mockReturnValueOnce(settleCall("I queued the private pass and will return with it."))
+      mockCreate.mockReturnValueOnce(settleCall(answer))
+      const delivered: string[] = []
+      const callbacks = makeCallbacks({
+        onTextChunk: vi.fn((text: string) => { delivered.push(text) }),
+        onClearText: vi.fn(() => { delivered.length = 0 }),
+      })
       const result = await run(vi.fn().mockResolvedValue("ok"), callbacks, "think privately and report back to me")
-      expect(result.outcome).toBe("errored")
+      const retryRequest = mockCreate.mock.calls[MAX_PROVIDER_ITERATIONS + 1]![0]
+      expect(retryRequest.tools.map((tool: any) => tool.function.name)).not.toContain("ponder")
+      expect(JSON.stringify(retryRequest.messages)).toContain("no private work was queued")
+      expect(JSON.stringify(retryRequest.messages)).not.toContain("Call ponder(action=create")
+      expect(result).toMatchObject({ outcome: "settled", completion: { answer } })
+      expect(delivered.join("")).toBe(answer)
       expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 2)
-      expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("iteration limit exhausted") }), "terminal")
+      expect(callbacks.onError).not.toHaveBeenCalledWith(expect.anything(), "terminal")
     })
 
     const restCall = (note: string) => makeStream([makeChunk(undefined, [{ index: 0, id: "call_rest", function: { name: "rest", arguments: JSON.stringify({ note }) } }])])

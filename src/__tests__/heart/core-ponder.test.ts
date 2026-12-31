@@ -816,6 +816,9 @@ describe("ponder packets in runAgent", () => {
       },
     )
 
+    const correctionRequest = mockCreate.mock.calls[1]![0]
+    expect(correctionRequest.tools.map((tool: any) => tool.function.name)).toContain("ponder")
+    expect(JSON.stringify(correctionRequest.messages)).toContain("If ponder is available on your next step, call ponder(action=create")
     expect(callbacks.onToolEnd).toHaveBeenCalledWith("settle", expect.any(String), false)
     expect(mockCreatePonderPacket).toHaveBeenCalledWith(
       "/mock/repo/testagent",
@@ -1068,7 +1071,8 @@ describe("ponder packets in runAgent", () => {
     expect(result.outcome).toBe("settled")
     expect(result.completion?.answer).toBe("I can't work on this privately, but here is what I know now.")
     const retry = JSON.stringify(mockCreate.mock.calls[1]![0])
-    expect(retry).toContain("this turn can't queue private work")
+    expect(retry).toContain("no private work was queued")
+    expect(retry).toContain("if a later step offers ponder")
     // await_condition is held back from this turn's menu until it's asked for, yet the turn may call it.
     expect(retry).toContain("or file await_condition if something has to happen first")
     expect(retry).not.toContain("Call ponder")
@@ -1228,8 +1232,8 @@ describe("ponder packets in runAgent", () => {
     })
 
     const refusal = mockCreate.mock.calls[1][0].messages.find((message: any) => message.tool_call_id === "self_note").content
-    expect(refusal).toContain("nothing was queued")
-    expect(refusal).not.toContain("ponder")
+    expect(refusal).toContain("no private work was queued")
+    expect(refusal).not.toContain("Call ponder")
     expect(execTool).not.toHaveBeenCalled()
     expect(result.completion?.answer).toBe("Blue would suit it.")
   })
