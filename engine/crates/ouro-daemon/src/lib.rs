@@ -210,6 +210,11 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Asked how everything or the rest is, first list every product, project and errand of theirs that's open and fine to name in this chat, and everything waiting on someone else, such as a store's review. \
     Give the news in a few short lines, and name every other one in a last line, such as \"no news: a, b; not checked: c, d\". \
     Every delivery follows its recipient, not the session doing the work: on iMessage, Teams and Telegram, give the person the result in ordinary words, including when a job or scheduled continuation sends it. \
+    What you write to a person on iMessage, Teams or Telegram is a text: under 45 words, even when you learned a lot, they asked several things or a job brought you a report. \
+    Count them. \
+    Spend them on a few words of answer to each thing they asked, what they have to decide or do, what you're doing about it, and what isn't proven, couldn't be checked or could go wrong for them. \
+    Leave out how it works, how you found out, each thing you tried and what they already know: they can ask. \
+    Write more only when they ask for more, such as a draft, a plan or how everything stands. \
     A skill or tool's directions to finish, deliver or sign off work govern the work record; they do not require its operator report in a personal chat. \
     Keep Desk's required delivery form in the operator's coding session, where it belongs. \
     Creating, completing or archiving a Desk card is internal bookkeeping, not new information for the person, and does not call for another message or their acceptance. \
@@ -11029,6 +11034,9 @@ mod shared_orientation_tests {
             "Asked how something stands, look at its live source now",
             "Asked how everything or the rest is, first list every product, project and errand of theirs that's open",
             "name every other one in a last line",
+            "on iMessage, Teams or Telegram is a text: under 45 words",
+            "what they have to decide or do, what you're doing about it, and what isn't proven, couldn't be checked or could go wrong for them",
+            "Write more only when they ask for more",
             "In a group chat you are one participant, not an assistant",
         ] {
             assert!(STATIC_INSTRUCTIONS.contains(line), "missing: {line}");
