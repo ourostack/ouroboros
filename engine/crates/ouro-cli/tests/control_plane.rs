@@ -507,3 +507,45 @@ fn mcp_serve_without_a_daemon_runs_no_turn_of_its_own() {
         std::fs::read_dir(root.join("state")).map(|d| d.count())
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn mcp_serve_on_a_copy_does_not_contact_the_original_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(&dir.path().join("original"));
+    let daemon = Arc::new(ouro_daemon::Daemon::open(&root).unwrap());
+    let server = ouro_daemon::ControlServer::start(
+        Arc::clone(&daemon),
+        Arc::new(ouro_daemon::SyntheticModel),
+        None,
+        ouro_daemon::ControlConfig::default(),
+    )
+    .unwrap();
+    let copy = synthetic_bundle(&dir.path().join("copy"));
+    std::fs::create_dir_all(copy.join("state")).unwrap();
+    std::fs::copy(
+        root.join("state/daemon.json"),
+        copy.join("state/daemon.json"),
+    )
+    .unwrap();
+
+    let results = mcp_session(
+        &["mcp-serve", "--bundle", copy.to_str().unwrap()],
+        &[
+            ("status", json!({})),
+            ("send_message", json!({"message": "must stay on the copy"})),
+            ("ouro_status", json!({})),
+            ("ouro_delegate", json!({"task": "must stay on the copy"})),
+        ],
+    );
+    assert_eq!(results[0]["structuredContent"]["daemon"]["running"], false);
+    assert_eq!(results[1]["isError"], true, "{}", results[1]);
+    assert_eq!(results[2]["structuredContent"]["ready"], false);
+    assert_ne!(
+        results[3]["structuredContent"]["result"]["status"],
+        "completed"
+    );
+    let conversations = daemon.list_conversations().unwrap();
+    assert_eq!(conversations["conversations"].as_array().unwrap().len(), 0);
+    drop(server);
+}
