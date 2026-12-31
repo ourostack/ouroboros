@@ -987,7 +987,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "memory search",
         aliases: &[],
-        summary: "Search what the agent remembers as its recall_memory tool does: every word newest first, then warnings and close matches, cited, secrets redacted",
+        summary: "Search what the agent remembers and the messages it sent and received: memories as its recall_memory tool ranks them, then each message that has every word, with who sent it and the command that prints it whole; secrets redacted",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -1004,13 +1004,13 @@ const COMMANDS: &[Command] = &[
             Flag::enum_opt(
                 "kind",
                 ouro_arc::MEMORY_KINDS,
-                "Search only this kind of memory (default: every kind)",
+                "Search only this kind of memory (default: every kind, and messages)",
             ),
             Flag::number(
                 "limit",
                 1,
-                memory_cli::MEMORY_SEARCH_MAX_LIMIT as u64,
-                "Most memories to show, 1 to 30 (default: 10)",
+                ouro_arc::MAX_MEMORY_LIMIT as u64,
+                "Most memories to show, and most messages, 1 to 30 (default: 10)",
             ),
         ],
         refusals: &["agent_not_found", "bundle_unreadable", "arc_store_error"],

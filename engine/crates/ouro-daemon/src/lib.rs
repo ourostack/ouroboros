@@ -134,7 +134,7 @@ pub use mcp_bridge::{
 pub use ouro_sandbox::observe_foreground_exit;
 pub use ouro_sandbox::{booted_at, holds_lock, stop_foreground, stop_if_told, watch_for_stop};
 pub use ouro_sense_sdk::ActionName;
-pub use proprioception::now_board::{SessionWith, who_sessions_are_with};
+pub use proprioception::now_board::{SessionWith, who_sent, who_sessions_are_with};
 pub use providers::{
     DeferredLaneExecutor, LaneExecutorRegistry, build_lane_executor, lanes_share_executor,
     model_offer_diagnostics, parse_lane_fallbacks, provider_settings,

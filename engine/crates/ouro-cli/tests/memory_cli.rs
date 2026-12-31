@@ -2,7 +2,7 @@
 //! bundles: what each prints as text and as `outcome/1` JSON, how each refuses, and that a secret
 //! in a memory, a promise, a conversation or a typed word never reaches the output.
 
-use ouro_arc::{ArcStore, InboundEvent, MEMORY_KINDS, bundle_db_path};
+use ouro_arc::{ArcStore, InboundEvent, MEMORY_KINDS, SideEffectAttempt, bundle_db_path};
 use ouro_cli::ax::validate_outcome;
 use ouro_cli::{EXIT_DONE, EXIT_ERROR, EXIT_USAGE, Output, run};
 use ouro_core::{ContentBlock, Message};
@@ -487,6 +487,181 @@ fn memory_search_ranks_cites_and_redacts_as_recall_memory_does() {
         text.stdout,
         "nothing in cares matches `kayak`; try other words, or drop --kind\n"
     );
+}
+
+/// Sam's text about the hens arrives over A2A, as in the job where agents searched for `hens` and
+/// were told nothing matched.
+#[test]
+fn memory_search_finds_words_anywhere_in_a_message_and_says_how_to_read_it_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    write(
+        &root,
+        "friends/sam.json",
+        &json!({
+            "id": "sam",
+            "name": "Sam",
+            "externalIds": [{"provider": "a2a", "externalId": "sam-phone", "linkedAt": "2026-01-01T00:00:00Z"}],
+        })
+        .to_string(),
+    );
+    let b = root.to_str().unwrap();
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let deliver = |id: &str, chat: &str, sender: &str, text: &str, secs: u64| {
+        let key = format!("a2a:{chat}:{id}");
+        let payload = json!({"session": chat, "params": {
+            "transport": "a2a",
+            "conversation_id": chat,
+            "sender_external_id": sender,
+            "content_blocks": [{"kind": "text", "text": text}],
+            "transport_meta": {"message_id": id},
+        }});
+        let event = InboundEvent {
+            idempotency_key: &key,
+            transport: "a2a",
+            payload: &payload,
+        };
+        store.record_inbound(&event, secs * 1000).unwrap();
+    };
+    let long = format!(
+        "Notes for the week.\n\n{}Please shut the Hens in before dark.\n",
+        "Water the tomatoes, then sweep the porch.\n".repeat(200)
+    );
+    deliver("m1", "sam-chat", "sam-phone", &long, JAN_2026);
+
+    let (out, v) = call_json(&["memory", "search", "hens", "--bundle", b]);
+    assert_eq!(out.exit, EXIT_DONE);
+    assert_eq!(v["summary"], "1 message matches `hens`");
+    let data = &v["data"];
+    assert_eq!(data["hit_count"], 0);
+    assert_eq!(data["message_count"], 1);
+    assert_eq!(data["more_messages"], false);
+    let message = &data["messages"][0];
+    assert_eq!(message["session"], "sam-chat");
+    assert_eq!(message["from"], "Sam");
+    assert_eq!(message["at"], "2026-01-01T00:00:00Z");
+    let excerpt = message["excerpt"].as_str().unwrap();
+    assert!(
+        excerpt.starts_with("...") && excerpt.ends_with("Please shut the Hens in before dark."),
+        "{excerpt}"
+    );
+    let whole = message["whole"].as_str().unwrap();
+    // A Windows path is quoted for the shell.
+    let words: Vec<&str> = whole
+        .split(' ')
+        .skip(1)
+        .map(|word| word.trim_matches('\''))
+        .collect();
+    assert_eq!(call(&words).stdout, long);
+    let text = call(&["memory", "search", "hens", "--bundle", b]).stdout;
+    assert!(
+        text.starts_with("1 message matches `hens`, newest first:\n  [message 2026-01-01] from Sam in session `sam-chat`\n"),
+        "{text}"
+    );
+    assert!(text.contains(excerpt), "{text}");
+    assert!(text.contains(&format!("      whole: {whole}\n")), "{text}");
+
+    // What the agent sent counts, and a sender no friend has goes by their id.
+    store
+        .begin_side_effect_with_payload(
+            &SideEffectAttempt {
+                idempotency_key: "out:reply",
+                action: "sense.outbound",
+                digest: "d",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &json!({"transport": "a2a", "conversation_id": "sam-chat", "text": "The hens are in.", "kind": "message"}),
+            None,
+            JAN_2026 * 1000 + 1,
+        )
+        .unwrap();
+    let receipt = json!({"delivered_at": JAN_2026 * 1000 + 1, "external_message_id": "r1"});
+    store
+        .record_receipt("out:reply", &receipt, JAN_2026 * 1000 + 1)
+        .unwrap();
+    deliver(
+        "m2",
+        "pat-chat",
+        "pat-phone",
+        &format!("The hens' door code is {GITHUB_TOKEN}"),
+        JUN_2026,
+    );
+    let (_, v) = call_json(&["memory", "search", "HENS", "--bundle", b]);
+    let messages = v["data"]["messages"].as_array().unwrap();
+    let from: Vec<&str> = messages
+        .iter()
+        .map(|m| m["from"].as_str().unwrap())
+        .collect();
+    assert_eq!(from, ["pat-phone", "mem-agent", "Sam"]);
+    assert_eq!(
+        messages[0]["excerpt"],
+        "The hens' door code is [REDACTED:github]"
+    );
+    assert_no_secret(&v.to_string());
+    let (_, v) = call_json(&["memory", "search", "abcdefghijkl", "--bundle", b]);
+    assert_no_secret(&v.to_string());
+
+    // --limit caps messages too, and the reply says there are more.
+    let (_, v) = call_json(&["memory", "search", "hens", "--limit", "1", "--bundle", b]);
+    assert_eq!(v["data"]["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(v["data"]["more_messages"], true);
+    let text = call(&["memory", "search", "hens", "--limit", "1", "--bundle", b]).stdout;
+    assert!(
+        text.contains("  … and more messages; `--limit 30` shows up to 30\n"),
+        "{text}"
+    );
+    for i in 0..30 {
+        deliver(
+            &format!("n{i}"),
+            "pat-chat",
+            "pat-phone",
+            "hens again",
+            JUN_2026 + i,
+        );
+    }
+    let text = call(&["memory", "search", "hens", "--limit", "30", "--bundle", b]).stdout;
+    assert!(
+        text.contains("  … and more messages; add a word to narrow them\n"),
+        "{text}"
+    );
+
+    // Every word has to be there, and only where a word starts.
+    let text = call(&["memory", "search", "hens", "kayak", "--bundle", b]).stdout;
+    assert_eq!(
+        text,
+        "nothing matches `hens kayak`; try other words, or fewer, since a message is found only when it has them all\n"
+    );
+    let text = call(&["memory", "search", "ens", "--bundle", b]).stdout;
+    assert_eq!(text, "nothing matches `ens`; try other words\n");
+
+    // A memory and a message answer together; --kind keeps to that memory.
+    drop(store);
+    seed_memory(&root);
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let payload = json!({"session": "sam-chat", "message": "Where is the tasting?"});
+    let event = InboundEvent {
+        idempotency_key: "cli:sam-chat:t1",
+        transport: "cli",
+        payload: &payload,
+    };
+    store.record_inbound(&event, JUN_2026 * 1000).unwrap();
+    drop(store);
+    let (_, v) = call_json(&["memory", "search", "tasting", "--bundle", b]);
+    assert_eq!(v["summary"], "1 memory and 1 message match `tasting`");
+    assert_eq!(v["data"]["messages"][0]["from"], Value::Null);
+    let text = call(&["memory", "search", "tasting", "--bundle", b]).stdout;
+    assert!(
+        text.contains(
+            "  [message 2026-06-01] in session `sam-chat`\n      Where is the tasting?\n"
+        ),
+        "{text}"
+    );
+    let (_, v) = call_json(&[
+        "memory", "search", "tasting", "--kind", "diary", "--bundle", b,
+    ]);
+    assert_eq!(v["summary"], "1 memory in diary matches `tasting`");
+    assert_eq!(v["data"]["messages"], json!([]));
 }
 
 #[test]

@@ -45,6 +45,8 @@ pub struct MemoryTools {
     redactor: Arc<SecretRedactor>,
     on_arc_write: Option<Arc<dyn Fn() + Send + Sync>>,
     sequence: AtomicU64,
+    /// The most hits one `recall_memory` returns, whatever its `limit` asks.
+    most_hits: usize,
 }
 
 fn optional_str<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
@@ -159,7 +161,7 @@ fn parse_also(input: &Value) -> Result<Vec<String>, String> {
     Ok(words.into_iter().filter(|word| !word.is_empty()).collect())
 }
 
-fn parse_limit(input: &Value) -> Result<usize, String> {
+fn parse_limit(input: &Value, most_hits: usize) -> Result<usize, String> {
     match input.get("limit") {
         None | Some(Value::Null) => Ok(DEFAULT_MEMORY_LIMIT),
         Some(v) => {
@@ -169,9 +171,7 @@ fn parse_limit(input: &Value) -> Result<usize, String> {
             if raw == 0 {
                 return Err("`limit` must be at least 1".into());
             }
-            Ok(usize::try_from(raw)
-                .unwrap_or(MAX_MEMORY_LIMIT)
-                .min(MAX_MEMORY_LIMIT))
+            Ok(usize::try_from(raw).map_or(most_hits, |asked| asked.min(most_hits)))
         }
     }
 }
@@ -224,7 +224,15 @@ impl MemoryTools {
             redactor,
             on_arc_write: None,
             sequence: AtomicU64::new(0),
+            most_hits: MAX_MEMORY_LIMIT,
         }
+    }
+
+    /// Lets one `recall_memory` return up to `most_hits`, for a caller that lists records for a
+    /// person. The agent's own tool keeps to [`MAX_MEMORY_LIMIT`].
+    pub fn with_most_hits(mut self, most_hits: usize) -> Self {
+        self.most_hits = most_hits;
+        self
     }
 
     /// Calls `hook` after every continuity record these tools write, so
@@ -301,7 +309,7 @@ impl MemoryTools {
         let query = optional_str(input, "query")?;
         let also = parse_also(input)?;
         let kinds = parse_kinds(input)?;
-        let limit = parse_limit(input)?;
+        let limit = parse_limit(input, self.most_hits)?;
         let status_raw = optional_str(input, "status")?;
         let status = status_raw.map(StatusFilter::parse);
         let roster = FriendRoster::load(&self.bundle_root);
@@ -1297,7 +1305,7 @@ impl ToolExecutor for MemoryTools {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": MAX_MEMORY_LIMIT,
-                            "description": "Most hits to return (default 10, at most 201)."
+                            "description": "Most hits to return (default 10, at most 30)."
                         }
                     }
                 }),

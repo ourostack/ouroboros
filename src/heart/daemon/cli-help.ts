@@ -405,7 +405,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   memory: {
     category: "Agents",
-    description: "Search what an ouro-v2 agent remembers",
+    description: "Search what an ouro-v2 agent remembers and the messages it sent and received",
     usage: "ouro memory search [--agent <name>] <words> [--kind <kind>] [--limit <n>] [--json]",
     example: "ouro memory search coffee order",
     subcommands: ["search"],
@@ -594,7 +594,7 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro db compact --retain-days 30",
   },
   "memory search": {
-    description: "Search what an ouro-v2 agent remembers, newest first",
+    description: "Search what an ouro-v2 agent remembers, and the messages it sent and received, newest first; --kind searches one kind of memory and no messages",
     usage: "ouro memory search [--agent <name>] <words> [--kind <kind>] [--limit <n>] [--json]",
     example: "ouro memory search coffee order",
   },
