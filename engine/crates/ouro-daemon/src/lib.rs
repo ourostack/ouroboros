@@ -14,6 +14,7 @@ pub mod hands;
 pub mod heart;
 pub mod installation;
 pub mod interruptions;
+mod left_out;
 pub mod local_time;
 pub mod mcp_bridge;
 pub mod models;
@@ -72,8 +73,9 @@ use ouro_core::turn::{
 use ouro_core::{
     Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent,
     ModelExecutor, ModelRequest, ModelStream, OsRng, Role, SubagentSpec, SystemBlock, SystemClock,
-    ToolContext, ToolExecutor, Trust, Usage, apply_conversation_cache_checkpoint, estimate_tokens,
-    offered_tools, random_hex, sort_tool_descriptors,
+    ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage,
+    apply_conversation_cache_checkpoint, estimate_tokens, offered_tools, random_hex,
+    sort_tool_descriptors,
 };
 use ouro_hands::plugins::load_hooks;
 use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
@@ -270,6 +272,63 @@ fn held_in_chat(tools: Arc<dyn ToolExecutor>, approved: Option<&str>) -> Arc<dyn
     kept.retain(|d| d.effect == Effect::Read || d.in_chat || Some(d.name.as_str()) == approved);
     let kept = kept.into_iter().map(|d| d.name).collect();
     Arc::new(NarrowedTools::new(tools, kept))
+}
+
+/// All that a turn which tells somebody about their blocked message may do: write to that chat. A
+/// look at the records could bring the blocked words back.
+struct TellsOneChat {
+    tools: Arc<dyn ToolExecutor>,
+    sense: String,
+    chat: String,
+    under: Option<String>,
+}
+
+impl ToolExecutor for TellsOneChat {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let mut tools = self.tools.descriptors();
+        tools.retain(|d| d.name == "send_message");
+        tools
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        if call.name != "send_message" {
+            return ToolOutcome::error(format!("this turn has no `{}`", call.name));
+        }
+        match hands::tools::destination(&call.input) {
+            Ok(to) if to.sense == self.sense && to.conversation_id == self.chat => {
+                // The call goes as it was saved, or a restart couldn't tell that it had gone.
+                if call.input["attachments"]
+                    .as_array()
+                    .is_some_and(|f| !f.is_empty())
+                {
+                    return ToolOutcome::error(
+                        "this turn sends words only; leave `attachments` out",
+                    );
+                }
+                if to.in_reply_to != self.under.as_deref() {
+                    return ToolOutcome::error(match &self.under {
+                        Some(id) => format!(
+                            "not sent: they wrote in a reply thread, so pass `in_reply_to` `{id}`"
+                        ),
+                        None => "not sent: they wrote in the main chat, so leave `in_reply_to` out"
+                            .into(),
+                    });
+                }
+                self.tools.execute_cancellable(call, ctx, cancel)
+            }
+            Ok(_) => ToolOutcome::error("this turn writes only to its delivery target"),
+            Err(why) => ToolOutcome::error(why),
+        }
+    }
 }
 
 /// Whether one person who may be written to mid-turn sees the turn's text as it is written.
@@ -481,6 +540,10 @@ impl TurnRequest {
 pub struct TurnReport {
     /// Private bridge metadata; never part of the public reply or JSON.
     pub(crate) refusal_code: Option<String>,
+    /// Who was asked, when the turn was blocked. Also private.
+    pub(crate) models_tried: Vec<ouro_core::TriedModel>,
+    /// Who answered in place of the turn's own model. Also private.
+    pub(crate) stand_in: Option<ouro_core::ModelFallback>,
     /// `completed`, `awaiting_approval`, `loop_broken`, `cancelled`,
     /// `budget_exceeded`, `timed_out`, `duplicate`, `in_progress`, `refused` or `abandoned`.
     pub status: String,
@@ -1950,16 +2013,14 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
     ) -> std::result::Result<ModelStream, ModelError> {
         // Keep completed effects in the audit history without exposing a refused span to
         // media materialization, a different executor, or a new turn in the same session.
-        let filtered = request
-            .messages
-            .iter()
-            .any(|m| m.removed.as_deref() == Some(resume::REFUSED))
-            .then(|| {
-                let mut sent = request.clone();
-                sent.messages
-                    .retain(|m| m.removed.as_deref() != Some(resume::REFUSED));
-                sent
-            });
+        let filtered = request.messages.iter().any(resume::is_refused).then(|| {
+            let mut sent = request.clone();
+            for blocked in (sent.messages.iter_mut()).filter(|m| resume::is_refused(m)) {
+                // Its place and why it is empty are what the model is told.
+                blocked.content.clear();
+            }
+            sent
+        });
         let request = filtered.as_ref().unwrap_or(request);
         let mut handles = request.messages.iter().flat_map(Message::media_handles);
         if handles.next().is_none() {
@@ -2554,6 +2615,8 @@ impl ModelExecutor for TrimmingExecutor<'_> {
 fn report(key: &str, status: &str, text: &str) -> TurnReport {
     TurnReport {
         refusal_code: None,
+        models_tried: Vec::new(),
+        stand_in: None,
         status: status.into(),
         text: text.into(),
         steps: 0,
@@ -6361,7 +6424,12 @@ impl Daemon {
             .mcp_tools
             .call(friends_living::FRIENDS_SERVER, "perceive", args)?
             .ok()?;
-        friends_living::picture(&result)
+        let reply = req.reply_to.as_ref()?;
+        let transport = req.transport.as_deref().unwrap_or(&reply.sense);
+        let blocked = (self.arc_store().ok()?)
+            .last_refusal(transport, &reply.conversation_id)
+            .ok()?;
+        friends_living::picture(&result, blocked, self.clock.now_ms())
     }
 
     /// Tells friends everyone who is in the group `req` came from, so its picture has the people who
@@ -7038,6 +7106,7 @@ impl Daemon {
             &sense,
             sender.as_ref().map(|f| (f.name.as_str(), f.id.as_str())),
             trust.min(req.trust),
+            None,
             &self.redactor,
             self.clock.now_ms(),
         )?))
@@ -7265,8 +7334,19 @@ impl Daemon {
                 return Ok(waits);
             }
         };
-        let private_notice = req.transport.as_deref() == Some("scheduler")
-            && req.session.starts_with("scheduled:refusal-");
+        let refusal = (req.session.strip_prefix("scheduled:")).filter(|id| {
+            id.starts_with("refusal-") && req.transport.as_deref() == Some("scheduler")
+        });
+        // One with a chat to tell knows what any task does. The other is for orientation only.
+        let tells = match refusal {
+            Some(id) => (shared.arc.get_scheduled_task(id)?).and_then(|task| {
+                let task = task.body;
+                let under = task.target_in_reply_to;
+                (task.target_sense.zip(task.target_conversation_id)).map(|to| (to, under))
+            }),
+            None => None,
+        };
+        let private_notice = refusal.is_some() && tells.is_none();
         // Another turn may have sent something in this chat between two attempts of this one.
         let sent_in = |turn: &[Message]| resume::delivered(turn, key);
         // Friends hears what an earlier attempt wrote before it is asked who is owed an answer.
@@ -7408,6 +7488,22 @@ impl Daemon {
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
+        } else if let Some(((sense, chat), under)) = tells {
+            Arc::new(CompositeTools::new(vec![
+                rest.clone(),
+                rest.watch(Arc::new(TellsOneChat {
+                    tools: self.tools_with_subagents(
+                        self.new_habit_origin(req, None),
+                        shared,
+                        &hooks,
+                        self.subagent_turn_config(req, model_name, &evidence),
+                        None,
+                    ),
+                    sense,
+                    chat,
+                    under,
+                })),
+            ]))
         } else {
             self.with_experiments(
                 shared,
@@ -7697,7 +7793,10 @@ impl Daemon {
         handed_off.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         if let Some(result) = refused {
-            return result.map(|r| self.finish(&cfg, r));
+            return result.map(|mut r| {
+                r.models_tried = cancel.models_tried();
+                self.finish(&cfg, r)
+            });
         }
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         if outcome.is_err() && waits.left() {
@@ -7731,6 +7830,7 @@ impl Daemon {
         report.delivered = delivered;
         report.rest = rest.decision(&hooks);
         report.undelivered_guidance = undelivered;
+        report.stand_in = cancel.stand_in();
         Ok(self.finish(&cfg, report))
     }
 
@@ -7807,7 +7907,7 @@ impl Daemon {
     ) -> Result<TurnReport> {
         let m_ref = Arc::clone(&model);
         let mut text_only = |piece: &str| {
-            if piece != ouro_core::turn::STEP_END {
+            if !ouro_core::turn::is_stream_mark(piece) {
                 on_delta(piece);
             }
         };
@@ -8459,7 +8559,10 @@ impl Daemon {
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let disposition = resume.disposition;
         let checkpoint_retired = resume.checkpoint_retired;
-        if let Some(result) = refused {
+        if let Some(mut result) = refused {
+            if let Ok(report) = &mut result {
+                report.models_tried = cancel.models_tried();
+            }
             return DaemonResumeOutcome {
                 disposition,
                 checkpoint_retired,
@@ -8885,6 +8988,9 @@ mod approval_durability_tests {
                     .as_deref(),
                 Some("safety")
             );
+            let turn = store.turn_of_retired_refusal(&answer.checkpoint_id);
+            let turn = turn.unwrap().expect("kept with the refusal");
+            assert!(store.turn_refused(&turn).unwrap(), "{turn}");
             assert!(store.list_scheduled_tasks().unwrap().is_empty());
         } else {
             assert_eq!(
@@ -8919,8 +9025,11 @@ mod approval_durability_tests {
             .iter()
             .find(|item| item["id"] == note.get().unwrap().as_str())
             .unwrap();
-        assert_eq!(entry["kind"], "steer_delivered");
-        assert_eq!(entry["text"], "[guidance for a refused turn]");
+        assert_eq!(entry["kind"], "steer_blocked");
+        assert_eq!(
+            entry["text"],
+            "[words left out: the model provider blocked the turn that held this]"
+        );
     }
 
     #[test]

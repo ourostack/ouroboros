@@ -173,7 +173,8 @@ fn an_unhedged_empty_chat_keeps_the_existing_empty_response_recovery() {
                 .send(Some(ModelEvent::Stop(StopReason::EndTurn)))
                 .unwrap();
         }
-        events.send(None).unwrap();
+        // Nobody may be listening any more: a response is over once its stop has been read.
+        let _ = events.send(None);
         let report = outcome.recv_timeout(WATCHDOG).unwrap().unwrap();
         assert_eq!(report.status, "completed");
         assert_eq!(report.text, "one answer");

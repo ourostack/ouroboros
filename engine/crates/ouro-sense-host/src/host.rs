@@ -983,6 +983,8 @@ struct Inner {
     action_seq: AtomicU64,
     alerts: Mutex<Vec<Alert>>,
     receipt_save_failed: AtomicBool,
+    /// Somebody waits to hear from the agent that their message was blocked.
+    tells: AtomicBool,
     /// Turns the model could not answer, waiting to be replayed.
     replays: Replays,
 }
@@ -1304,6 +1306,7 @@ impl Host {
                 action_seq: AtomicU64::new(1),
                 alerts: Mutex::new(Vec::new()),
                 receipt_save_failed: AtomicBool::new(false),
+                tells: AtomicBool::new(false),
                 replays: Replays::new(),
             }),
         };
@@ -1758,6 +1761,12 @@ impl Host {
             ))
         });
         turns
+    }
+
+    /// Whether somebody has begun to wait, since this was last asked, for the agent to tell them
+    /// that their message was blocked. Its task is due at once.
+    pub fn take_tells(&self) -> bool {
+        self.inner.tells.swap(false, Ordering::SeqCst)
     }
 
     /// Whether someone's turn is still getting ready to ask its model, `within_ms` of when the host
@@ -3604,6 +3613,7 @@ impl Host {
             sent: 0,
             notices: 0,
             asked: String::new(),
+            tried: Vec::new(),
             check_imessage: false,
             recovering: false,
             recovery_failed: false,
@@ -4023,6 +4033,7 @@ impl Host {
         );
         let died = ran.as_ref().err().copied();
         ctx.stalled = died.is_some();
+        ctx.tried = cancel.models_tried();
         let reply = ran.unwrap_or_else(stood_still);
         self.close_mailbox(ck, &reply, &cancel, None);
         let barged_in = cancel.is_cancelled();
@@ -4114,6 +4125,23 @@ impl Host {
     ) {
         if delta == ouro_core::turn::STEP_END {
             self.end_step(ctx, stream, group_typing);
+            return;
+        }
+        if delta == ouro_core::turn::SET_ASIDE {
+            let shows = &ctx.link.capabilities;
+            let shown = std::mem::take(&mut stream.buffer);
+            // Ends its display without keeping it as something the agent said. Where the turn
+            // stays one reply, what follows takes its place.
+            if shows.typing
+                && let Some(id) = stream.id.take()
+            {
+                let _ = self.send_outbound_unjournaled(
+                    ctx,
+                    OutboundKind::StreamFinal,
+                    Some(id),
+                    &shown,
+                );
+            }
             return;
         }
         // A new message starts with its words, not the break before them.
@@ -4260,6 +4288,48 @@ impl Host {
                 let receipt = ctx.job.sense_id == "a2a"
                     && ctx.job.params.attachments.is_empty()
                     && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if crate::runner::is_refusal_reply(text));
+                let reason = ouro_core::ModelError::refusal_category(&reason).unwrap_or("refusal");
+                let (mut joined, asked, notes): (Vec<String>, Vec<InboundParams>, _) =
+                    lock(&self.inner.convs)
+                        .running
+                        .get(ck)
+                        .map(|c| {
+                            let absorbed = c.turn.absorbed.iter().filter(|j| !j.is_handed());
+                            let (keys, asked) =
+                                absorbed.map(|j| (j.key.clone(), j.params.clone())).unzip();
+                            (keys, asked, c.turn.notes.clone())
+                        })
+                        .unwrap_or_default();
+                if ctx.job.key != key {
+                    joined.push(ctx.job.key.clone());
+                }
+                // It goes out also when part of an answer already has: they would go on waiting for
+                // the rest. In a group nobody waits for one that wasn't theirs to get.
+                let p = &ctx.job.params;
+                // Whoever answered its approval card has seen it at work, and waits.
+                let wrote = already_sent
+                    || stream_id.is_some()
+                    || ctx.job.key != key
+                    || (store.answers_sent(&key)).is_ok_and(|sent| !sent.is_empty());
+                let overheard = identity::is_group(&p.transport, &p.transport_meta)
+                    && !wrote
+                    && !self.is_for_me(p)
+                    && !asked.iter().any(|p| self.is_for_me(p));
+                let quiet = receipt
+                    || overheard
+                    || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true);
+                // Another agent gets the fixed notice alone, or two could go on telling each other.
+                // While sends are paused the agent couldn't tell anyone.
+                let told = !quiet
+                    && !matches!(ctx.job.sense_id.as_str(), "a2a" | "voice")
+                    && self.check_unprompted(&ctx.job.sense_id).is_ok();
+                let to = (told.then(|| self.reply_to(ctx.job, &ctx.session_id))).flatten();
+                // Those that joined it while it ran, and those it was already waiting with.
+                let mut with_it: Vec<_> = store.joined_to(&key).unwrap_or_default();
+                with_it.extend(joined.iter().filter(|k| **k != ctx.job.key).cloned());
+                with_it.sort_unstable();
+                with_it.dedup();
+                let with_it = with_it.len();
                 let notice = (!receipt)
                     .then(|| {
                         crate::runner::refusal_notice(
@@ -4268,30 +4338,22 @@ impl Host {
                             &ctx.sender.transport,
                             ctx.origin.friend_id.as_deref().map(|id| (id, id)),
                             ctx.origin.trust.min(ctx.sender.effective),
+                            to.as_ref().map(|to| crate::runner::Waits {
+                                to,
+                                session: &ctx.session_id,
+                                joined: with_it,
+                                group: identity::is_group(&p.transport, &p.transport_meta),
+                                reason,
+                                tried: &ctx.tried,
+                            }),
                             &self.inner.config.redactor,
                             now,
                         )
                     })
                     .transpose();
-                let reason = ouro_core::ModelError::refusal_category(&reason).unwrap_or("refusal");
-                let (mut joined, notes): (Vec<String>, _) = lock(&self.inner.convs)
-                    .running
-                    .get(ck)
-                    .map(|c| {
-                        (
-                            c.turn
-                                .absorbed
-                                .iter()
-                                .filter(|j| !j.is_handed())
-                                .map(|j| j.key.clone())
-                                .collect(),
-                            c.turn.notes.clone(),
-                        )
-                    })
-                    .unwrap_or_default();
-                if ctx.job.key != key {
-                    joined.push(ctx.job.key.clone());
-                }
+                // The agent tells them itself. The fixed notice is for whoever it can't write to.
+                let tells = (notice.as_ref().ok().and_then(Option::as_ref))
+                    .is_some_and(|task| task.target_conversation_id.is_some());
                 if let Err(e) = notice.and_then(|task| {
                     store.refuse_turn(&key, reason, task.as_ref(), &joined, &notes, now)
                 }) {
@@ -4299,11 +4361,19 @@ impl Host {
                     return false;
                 }
                 ctx.refusal_settled = true;
-                // A send already confirmed in this chat must not acquire a second answer.
-                if already_sent
-                    || receipt
-                    || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true)
-                {
+                if tells {
+                    self.inner.tells.store(true, Ordering::SeqCst);
+                    if let (Some(id), Some(shown)) = (stream_id, stream) {
+                        // Ends the display of what they saw it begin, which is no answer and isn't
+                        // kept. What follows is a message of its own.
+                        let _ = self.send_outbound_unjournaled(
+                            ctx,
+                            OutboundKind::StreamFinal,
+                            Some(id),
+                            &shown.buffer,
+                        );
+                    }
+                } else if quiet {
                     if let Some(id) = stream_id {
                         self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
                     }
@@ -4690,6 +4760,7 @@ impl Host {
             QueryOptions {
                 max_rows: 1,
                 max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                without_blocked: false,
             },
         );
         found
@@ -4775,6 +4846,7 @@ impl Host {
             QueryOptions {
                 max_rows: most,
                 max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                without_blocked: false,
             },
         );
         found
@@ -5016,6 +5088,7 @@ impl Host {
             QueryOptions {
                 max_rows: OWNER_CHAT_CANDIDATES,
                 max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                without_blocked: false,
             },
         );
         let rows = match found {
@@ -5301,6 +5374,7 @@ impl Host {
         );
         let died = ran.as_ref().err().copied();
         ctx.stalled = died.is_some();
+        ctx.tried = cancel.models_tried();
         // Whether the answer was used up is read from the store below.
         let resumed = ran.unwrap_or_else(|still| ResumeReply {
             reply: stood_still(still),
@@ -5877,7 +5951,12 @@ impl Host {
     pub(super) fn heading(&self, p: &InboundParams, joined: bool) -> Option<String> {
         let edited = p.transport_meta["edited"] == true;
         let answers = reply_target(p).map(|id| {
-            let quote = sense_quote(p).or_else(|| self.recall_quote(p, &id));
+            let mut quote = sense_quote(p).or_else(|| self.recall_quote(p, &id));
+            if let Some(quote) = &mut quote
+                && self.blocked(p, &id)
+            {
+                quote.text = None;
+            }
             if let Some(newest) = self.newest_in_thread(p, &id) {
                 let first = match quote {
                     Some(q) => self.quoted_in_thread(p, &q, &id),
@@ -5889,9 +5968,9 @@ impl Host {
             }
             match quote {
                 Some(q) => format!(
-                    "replying to {}: \"{}\" (message {id})",
+                    "replying to {}: {} (message {id})",
                     self.quote_author(p, &q.author),
-                    q.text
+                    q.words()
                 ),
                 None => format!("replying to message {id}"),
             }
@@ -5921,6 +6000,34 @@ impl Host {
         Some(format!("{open}, reply_to: {}]", to.arguments()))
     }
 
+    /// Whether a group message is meant for the agent: it mentions it, names it or answers it.
+    fn is_for_me(&self, p: &InboundParams) -> bool {
+        let me = &self.inner.config.agent_id;
+        let named = |text: &str| {
+            text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '\u{2019}'))
+                .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+                .any(|word| word.eq_ignore_ascii_case(me))
+        };
+        p.transport_meta["bot_mentioned"] == true
+            || (p.content_blocks.iter())
+                .any(|b| matches!(b, ContentBlock::Text { text } if named(text)))
+            || reply_target(p)
+                .and_then(|id| sense_quote(p).or_else(|| self.recall_quote(p, &id)))
+                .is_some_and(|quote| matches!(quote.author, QuoteAuthor::Agent))
+    }
+
+    /// Whether the model provider blocked a turn on message `id` of the chat `p` came in.
+    fn blocked(&self, p: &InboundParams, id: &str) -> bool {
+        let bind = [&*p.transport, &*p.conversation_id, id];
+        let sql = "SELECT 'true' FROM inbound_journal i JOIN control_flags f \
+             ON f.name = 'turn-refused:' || i.idempotency_key AND f.value = 1 \
+             WHERE i.transport = ?1 AND json_extract(i.payload, '$.params.conversation_id') = ?2 \
+             AND (json_extract(i.payload, '$.params.transport_meta.message_guid') = ?3 \
+             OR CAST(json_extract(i.payload, '$.params.transport_meta.message_id') AS TEXT) = ?3) \
+             LIMIT 1";
+        self.recall_payload(sql, &bind).is_some()
+    }
+
     /// Finds a replied-to message among what this host handled in the same conversation:
     /// first the agent's own sends (by the ids on their receipt), then inbound messages.
     fn recall_quote(&self, p: &InboundParams, id: &str) -> Option<Quote> {
@@ -5946,7 +6053,7 @@ impl Host {
         if let Some(text) = own {
             return Some(Quote {
                 author: QuoteAuthor::Agent,
-                text,
+                text: Some(text),
             });
         }
         let heard = "SELECT payload FROM inbound_journal WHERE transport = ?1 \
@@ -5960,7 +6067,7 @@ impl Host {
         let text = describe_heard(&inbound)?;
         Some(Quote {
             author: QuoteAuthor::Sender(inbound.sender_external_id),
-            text,
+            text: Some(text),
         })
     }
 
@@ -6020,16 +6127,16 @@ impl Host {
         );
         let found = self.recall_payload(&sql, &bind)?;
         let message = &found["message"];
-        let quote = if let Some(heard) = message.get("params") {
+        let mut quote = if let Some(heard) = message.get("params") {
             let heard: InboundParams = serde_json::from_value(heard.clone()).ok()?;
             Quote {
-                text: describe_heard(&heard)?,
+                text: Some(describe_heard(&heard)?),
                 author: QuoteAuthor::Sender(heard.sender_external_id),
             }
         } else {
             let sent: OutboundParams = serde_json::from_value(message.clone()).ok()?;
             Quote {
-                text: describe_sent(&sent)?,
+                text: Some(describe_sent(&sent)?),
                 author: QuoteAuthor::Agent,
             }
         };
@@ -6037,7 +6144,11 @@ impl Host {
             ago if ago == "just now" => "just before".to_string(),
             ago => ago.replace(" ago", " earlier"),
         };
-        let quoted = self.quoted_in_thread(p, &quote, found["id"].as_str()?);
+        let id = found["id"].as_str()?;
+        if self.blocked(p, id) {
+            quote.text = None;
+        }
+        let quoted = self.quoted_in_thread(p, &quote, id);
         Some(format!("{earlier}{quoted}"))
     }
 
@@ -6047,7 +6158,7 @@ impl Host {
             QuoteAuthor::Sender(who) if *who == p.sender_external_id => "them".into(),
             author => self.quote_author(p, author),
         };
-        format!(", from {from}: \"{}\" (message {id})", q.text)
+        format!(", from {from}: {} (message {id})", q.words())
     }
 
     /// The payload a one-row lookup in the journals finds.
@@ -7009,6 +7120,7 @@ impl Host {
             QueryOptions {
                 max_rows: 1,
                 max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                without_blocked: false,
             },
         );
         let row = found.ok()?.rows.into_iter().next()?;
@@ -8618,6 +8730,8 @@ struct Ctx<'a> {
     notices: u32,
     /// What the turn asked the model, quoted to a recovery turn if it fails.
     asked: String,
+    /// Who was asked, when its provider blocked it.
+    tried: Vec<ouro_core::TriedModel>,
     /// Keep the warning if a fresh read during clean recovery loses the owed row.
     check_imessage: bool,
     /// Whether this is the recovery turn after a failure, which is never itself recovered.
@@ -8756,8 +8870,18 @@ fn unified_threads(transport: &str) -> bool {
 /// The message an inline reply answers, as the sense reported it or the host recalled it.
 struct Quote {
     author: QuoteAuthor,
-    /// One line of what it said (see [`snippet`]), never blank.
-    text: String,
+    /// One line of what it said (see [`snippet`]), never blank. `None` when the model provider
+    /// blocked a turn on it: its words would get this one blocked too.
+    text: Option<String>,
+}
+
+impl Quote {
+    fn words(&self) -> String {
+        match &self.text {
+            Some(text) => format!("\"{text}\""),
+            None => "[words left out: the model provider blocked your turn on it]".into(),
+        }
+    }
 }
 
 enum QuoteAuthor {
@@ -8807,7 +8931,10 @@ fn sense_quote(p: &InboundParams) -> Option<Quote> {
     } else {
         QuoteAuthor::Unknown
     };
-    Some(Quote { author, text })
+    Some(Quote {
+        author,
+        text: Some(text),
+    })
 }
 
 /// A message id as text: senses report them as strings or numbers.

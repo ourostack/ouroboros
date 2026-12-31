@@ -342,6 +342,10 @@ struct TurnSignals {
     opened: AtomicU64,
     waiting: AtomicU64,
     model: Mutex<ModelCalls>,
+    /// Every model asked since one was last blocked ([`CancelToken::models_tried`]).
+    tried: Mutex<Vec<TriedModel>>,
+    /// Who answers this turn in place of the model whose provider blocked it.
+    stand_in: Mutex<Option<ModelFallback>>,
     parent: Option<Arc<TurnSignals>>,
 }
 
@@ -859,6 +863,35 @@ impl CancelToken {
         true
     }
 
+    /// Keeps who was asked for a blocked request, for whoever tells the person. A request that was
+    /// dropped while the turn goes on may still hear of its block, and has no say in it.
+    pub fn set_models_tried(&self, tried: Vec<TriedModel>) {
+        if self.0.dropped() {
+            return;
+        }
+        let kept = self.0.root().tried.lock();
+        *kept.unwrap_or_else(PoisonError::into_inner) = tried;
+    }
+
+    /// Keeps that another model answered this turn, for whoever passes its words on.
+    pub fn set_stand_in(&self, by: &ModelFallback) {
+        *(self.0.stand_in.lock()).unwrap_or_else(PoisonError::into_inner) = Some(by.clone());
+    }
+
+    /// Who answered this turn, when that isn't the model it began on.
+    pub fn stand_in(&self) -> Option<ModelFallback> {
+        (self.0.stand_in.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The models that a blocked request went to and what became of each, in order. Empty when no
+    /// provider said.
+    pub fn models_tried(&self) -> Vec<TriedModel> {
+        let kept = self.0.root().tried.lock();
+        kept.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Observe durable note IDs at a checkpoint without closing the live mailbox.
     pub fn steer_notes(&self) -> SteerNotes {
         let steering = self.steering();
@@ -1013,7 +1046,25 @@ impl Drop for AliveWhile {
 
 #[cfg(test)]
 mod cancelled_model_tests {
-    use super::{Alive, CancelToken};
+    use super::{Alive, CancelToken, TriedModel};
+
+    /// The other request of the race went on to more models before this one heard of its block.
+    #[test]
+    fn a_dropped_request_does_not_change_who_was_asked() {
+        let turn = CancelToken::new();
+        let (dropped, kept) = (turn.child(), turn.child());
+        let tried = |models: &[&str]| -> Vec<TriedModel> {
+            let one = |model: &&str| TriedModel {
+                model: (*model).into(),
+                outcome: "cyber".into(),
+            };
+            models.iter().map(one).collect()
+        };
+        kept.set_models_tried(tried(&["a", "b"]));
+        dropped.cancel();
+        dropped.set_models_tried(tried(&["a"]));
+        assert_eq!(turn.models_tried(), tried(&["a", "b"]));
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]
@@ -1270,8 +1321,8 @@ pub struct EndsTurn {
     pub cut_off: bool,
 }
 
-/// The older model that takes over a turn from one whose provider blocked it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Who answers a turn in place of `from`, whose provider blocked it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelFallback {
     pub from: String,
     pub to: String,
@@ -1279,15 +1330,77 @@ pub struct ModelFallback {
     /// all; from then on its requests may be cut to fit like any other.
     #[serde(default)]
     pub answered: bool,
+    /// Every model asked before it, `from` first. Each is asked once.
+    #[serde(default)]
+    pub tried: Vec<TriedModel>,
+    /// Who is asked after `to`, in order.
+    #[serde(default)]
+    pub then: Vec<String>,
+}
+
+/// A model that didn't answer a blocked turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriedModel {
+    pub model: String,
+    /// The category its provider gave ([`ModelError::refusal_category`]), or [`Self::NOT_ASKED`].
+    pub outcome: String,
+}
+
+impl TriedModel {
+    /// It gave no answer to the request at all: not available, out of reach, or too long for it.
+    pub const NOT_ASKED: &'static str = "could_not_take_it";
+
+    /// What became of it, as the agent is told.
+    pub fn describe(&self) -> String {
+        let name = model_name(&self.model);
+        match self.outcome.as_str() {
+            Self::NOT_ASKED => format!("{name}: couldn't take the request"),
+            ModelError::NO_CATEGORY => {
+                format!("{name}: blocked, and the provider gave no category")
+            }
+            code if ModelError::refusal(code).is_some() => {
+                format!("{name}: blocked, category not passed on")
+            }
+            category => format!("{name}: blocked, category {category}"),
+        }
+    }
 }
 
 impl ModelFallback {
-    /// What whoever reads the answer is told, so that no model speaks for another in silence.
-    pub fn label(&self) -> String {
+    /// Passes over `to`, which could not be reached. Who is asked instead is `None` when nobody is
+    /// left.
+    pub fn passed_over(mut self) -> (Vec<TriedModel>, Option<Self>) {
+        self.tried.push(TriedModel {
+            model: std::mem::take(&mut self.to),
+            outcome: TriedModel::NOT_ASKED.into(),
+        });
+        let tried = self.tried.clone();
+        if self.then.is_empty() {
+            return (tried, None);
+        }
+        self.to = self.then.remove(0);
+        (tried, Some(self))
+    }
+
+    /// What another session is told that passes on what `to` wrote.
+    pub fn told(&self) -> String {
+        let (to, from) = (model_name(&self.to), model_name(&self.from));
         format!(
-            "[Answered by {}, because a safety check stopped {}.]",
-            model_name(&self.to),
-            model_name(&self.from)
+            "{to} wrote this, standing in for {from}, this agent's usual model, because the model provider's safety check stopped {from}. The person doesn't know that and wants to, so say it once in your own words when you give them the result."
+        )
+    }
+
+    /// What the model that stands in is told. It says so to the person itself, in its own words.
+    pub fn note(&self) -> String {
+        let tried: Vec<_> = self.tried.iter().map(TriedModel::describe).collect();
+        format!(
+            "[harness: who is answering] You are {to}, standing in for {from}, this agent's usual model, until this turn ends. \
+             What happened: the model provider's safety check stopped this turn. Tried so far: {tried}. The request reached you as it was. \
+             The person doesn't know yet, and wants to. In what you send them, say in your own words that {to} is answering and why, once, without a form line. In a group, keep it to a few words. If you stay silent, say nothing of it. \
+             What was said or done earlier in this turn still stands. Their next message goes to {from} again. Judge the request yourself, as you would any other.",
+            to = model_name(&self.to),
+            from = model_name(&self.from),
+            tried = tried.join("; "),
         )
     }
 }
@@ -1450,12 +1563,12 @@ pub enum ModelError {
     /// A terminal content decision. The private reason is never part of a public error.
     #[error("the model refused the turn")]
     Refused(String),
-    /// Refused, and the provider's docs name an older model that may take the same request over.
-    /// Whoever asked does that once. To everyone further out it is [`Self::Refused`].
+    /// Refused, and there is another model that may take the same request over. Each is asked once.
+    /// To everyone further out it is [`Self::Refused`].
     #[error("the model refused the turn")]
     RefusedForNow {
         category: String,
-        fallback: ModelFallback,
+        fallback: Box<ModelFallback>,
     },
     #[error("rate limited by the model provider{}", asked_wait(*.retry_after_ms))]
     RateLimited { retry_after_ms: Option<u64> },

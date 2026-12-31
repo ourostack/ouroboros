@@ -104,8 +104,19 @@ impl ClientHandler for LaneSampler {
                 .and_then(ouro_core::collect_response)
         };
         let mut answer = ask(&request);
-        if let Err(ouro_core::ModelError::RefusedForNow { fallback, .. }) = &answer {
-            request.fallback = Some(fallback.clone());
+        loop {
+            let next = match (&answer, request.fallback.take()) {
+                (Err(ouro_core::ModelError::RefusedForNow { fallback, .. }), _) => {
+                    Some(fallback.as_ref().clone())
+                }
+                (Err(e), Some(asked)) if e.is_outage() => asked.passed_over().1,
+                (_, asked) => {
+                    request.fallback = asked;
+                    break;
+                }
+            };
+            let Some(next) = next else { break };
+            request.fallback = Some(next);
             answer = ask(&request);
         }
         let response =

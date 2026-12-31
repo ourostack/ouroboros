@@ -307,6 +307,7 @@ fn readonly_query_enforces_read_only_bounds_and_structured_lookups() {
         QueryOptions {
             max_rows: 1,
             max_bytes: 65_536,
+            without_blocked: false,
         },
     )
     .unwrap();
@@ -319,6 +320,159 @@ fn readonly_query_enforces_read_only_bounds_and_structured_lookups() {
     assert!(stats.size_bytes > 0);
     assert_eq!(stats.tables.get("obligations"), Some(&2));
     assert_eq!(stats.tables.get("arc_records"), Some(&1));
+}
+
+/// The agent reads its records with these lookups, so a blocked message would come back through them.
+#[test]
+fn a_look_at_the_records_leaves_out_blocked_words_and_nobody_elses() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+    let long = format!("SECRET \"ladder\" plans {}", "x".repeat(20_000));
+    for (key, words) in [
+        ("long", long.as_str()),
+        ("short", "yes"),
+        ("theirs", "yes"),
+        ("quoting", "you wrote SECRET plans, no?"),
+        ("told", "SECRET plans"),
+        ("status", "completed"),
+        ("field", "conversation_id"),
+    ] {
+        let block = json!({"type": "text", "text": words});
+        let payload = json!({"params": {"conversation_id": "a", "content_blocks": [block]}});
+        let event = ouro_arc::InboundEvent {
+            transport: "chat",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        store.record_inbound(&event, 1).unwrap();
+        store.begin_turn(key, 3, 1).unwrap();
+    }
+    for key in ["long", "short", "told", "status", "field"] {
+        store
+            .refuse_turn(key, "safety", None, &[], &Default::default(), 2)
+            .unwrap();
+    }
+    let look = |sql: &str, without_blocked: bool| {
+        let opts = QueryOptions {
+            without_blocked,
+            ..QueryOptions::default()
+        };
+        let found = query_readonly_sql(store.path(), sql, opts).unwrap();
+        serde_json::to_string(&found.rows).unwrap()
+    };
+    for sql in [
+        "SELECT idempotency_key, text FROM inbound_journal",
+        "SELECT payload FROM inbound_journal",
+        "SELECT 'he said: ' || text AS said FROM inbound_journal",
+    ] {
+        assert!(look(sql, false).contains("SECRET"), "{sql}");
+        let seen = look(sql, true);
+        assert!(
+            !seen.contains("SECRET") && seen.contains("words left out"),
+            "{sql}: {seen}"
+        );
+        assert!(seen.contains("you wrote"), "{sql}: {seen}");
+    }
+    // A piece of one is left out too, cut by the query or by whoever quoted it.
+    for sql in [
+        "SELECT idempotency_key, substr(text, 1, 60) AS start FROM inbound_journal",
+        "SELECT 'so: ' || substr(text, 9, 40) || ' (cut)' AS middle FROM inbound_journal",
+        "SELECT substr(payload, 1, 120) AS raw FROM inbound_journal",
+    ] {
+        assert!(look(sql, false).contains("ladder"), "{sql}");
+        let seen = look(sql, true);
+        assert!(
+            !seen.contains("ladder") && seen.contains("words left out"),
+            "{sql}: {seen}"
+        );
+    }
+    // A short one doesn't hide what the records themselves say, nor the name of a field.
+    let sql = "SELECT status, count(*) AS n FROM turn_attempts GROUP BY status";
+    assert_eq!(look(sql, true), look(sql, false));
+    let sql = "SELECT payload FROM inbound_journal WHERE text = 'completed'";
+    let seen = look(sql, true);
+    assert!(seen.contains("words left out"), "{seen}");
+    let sql = "SELECT payload FROM inbound_journal WHERE text = 'conversation_id'";
+    let seen = look(sql, true);
+    assert!(
+        seen.contains("words left out") && seen.contains("conversation_id"),
+        "{seen}"
+    );
+    // Nor what an unrelated record says of itself.
+    let theirs = json!({"content": "Paint the gate", "status": "completed"});
+    store.put_record(KIND_OBLIGATIONS, "o", &theirs).unwrap();
+    let sql = "SELECT id, body FROM obligations";
+    assert_eq!(look(sql, true), look(sql, false));
+    // A short message is anybody's words, so it is left out of its own record only.
+    let sql = "SELECT idempotency_key, text FROM inbound_journal WHERE text = 'yes' ORDER BY 1";
+    let seen: serde_json::Value = serde_json::from_str(&look(sql, true)).unwrap();
+    assert!(
+        seen[0]["text"].as_str().unwrap().contains("words left out"),
+        "{seen}"
+    );
+    assert_eq!(seen[1]["text"], "yes", "{seen}");
+}
+
+#[test]
+fn what_is_left_of_a_record_is_still_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+    for (key, words) in [
+        ("lines", "Where is the green ladder\nAnd the paint"),
+        ("brief", "red bucket one\nred bucket two\nred three"),
+        ("json", r#"{"plan":"dig","where":"shed"}"#),
+        (
+            "laid out",
+            "{\n  \"task\": \"dig under the north wall tonight\",\n  \"at\": \"back gate\"\n}",
+        ),
+        ("mid", "SECRET plans"),
+        ("colon", "[note] He wrote \"SECRET plans\": why?"),
+        ("quoting", "You asked \"Where is the green ladder\" today"),
+    ] {
+        let event = ouro_arc::InboundEvent {
+            transport: "mcp",
+            idempotency_key: key,
+            payload: &json!({"message": words}),
+        };
+        store.record_inbound(&event, 1).unwrap();
+        store.begin_turn(key, 3, 1).unwrap();
+        if !matches!(key, "quoting" | "colon") {
+            store
+                .refuse_turn(key, "safety", None, &[], &Default::default(), 2)
+                .unwrap();
+        }
+    }
+    let look = |sql: &str| {
+        let opts = QueryOptions {
+            without_blocked: true,
+            ..QueryOptions::default()
+        };
+        let found = query_readonly_sql(store.path(), sql, opts).unwrap();
+        found.rows[0]["it"].as_str().unwrap().to_string()
+    };
+    let quoting =
+        look("SELECT payload AS it FROM inbound_journal WHERE idempotency_key = 'quoting'");
+    let quoting: serde_json::Value = serde_json::from_str(&quoting).expect(&quoting);
+    let said = quoting["message"].as_str().unwrap();
+    assert!(
+        said.starts_with("You asked \"[words left out") && said.ends_with("\" today"),
+        "{said}"
+    );
+    // JSON inside JSON, and a blocked message that was JSON itself.
+    let all = look("SELECT json_group_array(payload) AS it FROM inbound_journal");
+    for words in ["ladder", "bucket", "shed", "north", "gate", "SECRET"] {
+        assert!(!all.contains(words), "{words}: {all}");
+    }
+    let laid_out =
+        look("SELECT text AS it FROM inbound_journal WHERE idempotency_key = 'laid out'");
+    assert!(!laid_out.contains("gate"), "{laid_out}");
+    // A blocked message as JSON, beside another that is JSON inside JSON.
+    let both = look(
+        "SELECT json_array(json(j.text), json_array(b.payload)) AS it \
+         FROM inbound_journal j, inbound_journal b \
+         WHERE j.idempotency_key = 'json' AND b.idempotency_key = 'brief'",
+    );
+    assert!(!both.contains("shed") && !both.contains("bucket"), "{both}");
 }
 
 /// One of each row the lookups below read, with the shapes the daemon writes.

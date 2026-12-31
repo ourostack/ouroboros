@@ -56,8 +56,9 @@ const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with i
 /// Added when the skipped call could have said it is safe to finish first.
 const STEERED_FINISH: &str = "If it still stands, run it now; with `repeatable: true` a call that is safe to run twice is finished before new guidance is read";
 
-/// Prefix and text recorded when an approved tool call was interrupted mid-flight by a crash.
-const INTERRUPTED_TOOL_RESULT_PREFIX: &str = "interrupted:";
+/// How the result of a call starts that may or may not have finished.
+pub const INTERRUPTED_TOOL_RESULT_PREFIX: &str = "interrupted:";
+/// Recorded when an approved tool call was interrupted mid-flight by a crash.
 const INTERRUPTED_TOOL_RESULT: &str = "interrupted: the process crashed while this approved tool \
     call was executing; its outcome is unknown — verify state before retrying";
 
@@ -69,7 +70,9 @@ const EXPIRED_TOOL_RESULT_PREFIX: &str = "expired:";
 const EXPIRED_TOOL_RESULT: &str = "expired: approval timed out before this tool call was approved";
 
 /// Prefix recorded when a `PostToolUse` hook replaces model-visible output with a block notice.
-const HOOK_BLOCKED_TOOL_RESULT_PREFIX: &str = "blocked by hook:";
+pub const HOOK_BLOCKED_TOOL_RESULT_PREFIX: &str = "blocked by hook:";
+/// How the result of a call starts that never ran.
+pub const SKIPPED_TOOL_RESULT_PREFIX: &str = "skipped:";
 
 #[derive(Debug, Clone)]
 pub struct TurnConfig {
@@ -195,6 +198,15 @@ pub struct TurnDeps<'a> {
 /// after it is a new message, not more of this one.
 pub const STEP_END: &str = "\u{1e}";
 
+/// Streamed as its own piece when the model that wrote the last words was blocked, or failed in a
+/// blocked one's place: they are no part of the answer that follows.
+pub const SET_ASIDE: &str = "\u{1d}";
+
+/// Whether a streamed piece is a mark between messages and not text.
+pub fn is_stream_mark(piece: &str) -> bool {
+    matches!(piece, STEP_END | SET_ASIDE)
+}
+
 type OnDelta<'a> = &'a mut dyn FnMut(&str);
 type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
 type News<'a> = &'a mut dyn FnMut(&[Message]) -> Result<Vec<String>, String>;
@@ -202,7 +214,7 @@ type News<'a> = &'a mut dyn FnMut(&[Message]) -> Result<Vec<String>, String>;
 /// Optional callbacks into a running turn; all default to none.
 #[derive(Default)]
 pub struct TurnObserver<'a> {
-    /// Receives assistant text as it streams, with [`STEP_END`] as a piece of its own.
+    /// Receives assistant text as it streams, with [`STEP_END`] and [`SET_ASIDE`] as pieces of their own.
     pub on_delta: Option<OnDelta<'a>>,
     /// Receives the whole history each time the turn adds to it: tool calls about to run, their
     /// results, delivered guidance, a continuation request, or the final reply. A host that saves
@@ -5906,9 +5918,8 @@ fn drive(
     let mut ran_tool = dctx.prior_tool_effect;
     let mut empty_retried = false;
     let mut emitted_prior_step = false;
-    // Once the model is blocked, who answers the rest of the turn, and where its readers were told.
+    // Once the model is blocked, who answers the rest of the turn, and the category it was for.
     let mut fallback: Option<(crate::exec::ModelFallback, String)> = None;
-    let mut labelled_step = false;
     // How long the person this turn answers (`cfg.waiting`) has waited.
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
@@ -5989,7 +6000,10 @@ fn drive(
         }
 
         let mut request = ModelRequest::new(&cfg.lane, &cfg.model, req_messages);
-        request.system = system;
+        request.system.clone_from(&system);
+        if let Some((to, _)) = &fallback {
+            append_uncached_system_note(&mut request.system, to.note());
+        }
         request.tools = tools;
         request.max_tokens = cfg.max_tokens;
         request.thinking = cfg.thinking.clone();
@@ -6036,7 +6050,10 @@ fn drive(
                     category,
                     fallback: to,
                 }) => {
-                    request.fallback = Some(take_over(deps, cfg, &mut fallback, category, to)?);
+                    let to = take_over(deps, cfg, &mut fallback, category, *to)?;
+                    request.system.clone_from(&system);
+                    append_uncached_system_note(&mut request.system, to.note());
+                    request.fallback = Some(to);
                     continue;
                 }
                 Err(err) => {
@@ -6045,19 +6062,11 @@ fn drive(
                     {
                         return Err(fence.lost_error());
                     }
-                    // The older model can't be asked after all, so what stands is the block.
-                    if let Some((_, category)) = &fallback
-                        && request.is_handed_over()
-                        && matches!(
-                            err,
-                            ModelError::UnsupportedModel(_)
-                                | ModelError::InvalidRequest(_)
-                                | ModelError::ContextOverflow(_)
-                        )
-                    {
-                        return Err(ModelError::Refused(category.clone()).into());
-                    }
-                    return Err(err.into());
+                    let to = after_a_stand_in(deps, cfg, &mut fallback, &request, err)?;
+                    request.system.clone_from(&system);
+                    append_uncached_system_note(&mut request.system, to.note());
+                    request.fallback = Some(to);
+                    continue;
                 }
             };
             // Alive until the reply's first words: what comes before them (usage, thinking) says
@@ -6108,6 +6117,12 @@ fn drive(
                             Ok(_) => emitted_prior_step = true,
                             // What it had begun to say may be on screen already.
                             Err(ModelError::RefusedForNow { .. }) => {
+                                cb(SET_ASIDE);
+                                separate = true;
+                                emitted_prior_step = true;
+                            }
+                            Err(_) if request.is_handed_over() => {
+                                cb(SET_ASIDE);
                                 separate = true;
                                 emitted_prior_step = true;
                             }
@@ -6126,7 +6141,10 @@ fn drive(
                     category,
                     fallback: to,
                 }) => {
-                    request.fallback = Some(take_over(deps, cfg, &mut fallback, category, to)?);
+                    let to = take_over(deps, cfg, &mut fallback, category, *to)?;
+                    request.system.clone_from(&system);
+                    append_uncached_system_note(&mut request.system, to.note());
+                    request.fallback = Some(to);
                     continue;
                 }
                 Err(err) => {
@@ -6135,7 +6153,11 @@ fn drive(
                     {
                         return Err(fence.lost_error());
                     }
-                    return Err(err.into());
+                    let to = after_a_stand_in(deps, cfg, &mut fallback, &request, err)?;
+                    request.system.clone_from(&system);
+                    append_uncached_system_note(&mut request.system, to.note());
+                    request.fallback = Some(to);
+                    continue;
                 }
             }
         };
@@ -6145,6 +6167,7 @@ fn drive(
         usage.add(&response.usage);
         if let Some((to, _)) = &mut fallback {
             to.answered = true;
+            deps.cancel.set_stand_in(to);
         }
         deps.telemetry.emit(
             event(deps, cfg, "model_step", Level::Debug)
@@ -6182,9 +6205,6 @@ fn drive(
                 "rest",
                 serde_json::json!({"reason":"NO_REPLY"}),
             ));
-        }
-        if let Some((to, _)) = &fallback {
-            label_sends(&mut message, &history[dctx.turn_start..], &to.label());
         }
         let calls = message_tool_calls(&message).unwrap_or_default();
         if calls.is_empty() {
@@ -6256,24 +6276,6 @@ fn drive(
                 )?;
                 continue;
             }
-            let mut text = text;
-            let whole = so_far.clone().unwrap_or_default() + &text;
-            if let Some((to, _)) = &fallback
-                && !wrote
-                && !crate::is_silent_reply(&whole)
-            {
-                let label = format!("\n\n{}", to.label());
-                if let Some(cb) = dctx.observer.on_delta.as_deref_mut() {
-                    cb(&label);
-                }
-                if text.trim().is_empty() {
-                    message
-                        .content
-                        .retain(|b| !matches!(b, ContentBlock::Text { .. }));
-                }
-                message.content.push(ContentBlock::text(label.clone()));
-                text += &label;
-            }
             history.push(message);
             commit_step(
                 history,
@@ -6299,13 +6301,6 @@ fn drive(
         // Saved before any call runs. A resumed approval saves under its own fence instead.
         if dctx.ownership_fence.is_none() {
             commit_step(history, dctx.observer, dctx.commit_history, None)?;
-        }
-        // Some chats show this as a message of its own, others only the turn's last words.
-        if let (Some((to, _)), Some(cb)) = (&fallback, dctx.observer.on_delta.as_deref_mut())
-            && said
-            && !std::mem::replace(&mut labelled_step, true)
-        {
-            cb(&format!("\n\n{}", to.label()));
         }
         dctx.observer.step_end(said);
         let assistant_message_index = history.len() - 1;
@@ -6397,7 +6392,35 @@ fn drive(
     }
 }
 
-/// Hands the rest of a turn whose model was blocked to `to`, once: a second refusal stands. A turn
+/// Who answers after `err`, when that came from a model asked in a blocked one's place: the next
+/// one, or nobody, and then what stands is the block. Any other error stays what it is.
+fn after_a_stand_in(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    fallback: &mut Option<(crate::exec::ModelFallback, String)>,
+    request: &ModelRequest,
+    err: ModelError,
+) -> Result<crate::exec::ModelFallback, TurnError> {
+    // A sign-in is waited for, and serves the usual model too.
+    let out_of_reach = !matches!(
+        err,
+        ModelError::Cancelled | ModelError::SignInRefused { .. } | ModelError::SignInMissing { .. }
+    );
+    let Some((to, category)) = fallback.clone() else {
+        return Err(err.into());
+    };
+    if !request.is_handed_over() || !out_of_reach {
+        return Err(err.into());
+    }
+    let (tried, next) = to.passed_over();
+    deps.cancel.set_models_tried(tried);
+    match next {
+        Some(next) => take_over(deps, cfg, fallback, category, next),
+        None => Err(ModelError::Refused(category).into()),
+    }
+}
+
+/// Hands the rest of a turn whose model was blocked to `to`, which is told so in the request. A turn
 /// that goes on after an approval or a restart starts on its own model again.
 fn take_over(
     deps: &TurnDeps,
@@ -6406,7 +6429,8 @@ fn take_over(
     category: String,
     to: crate::exec::ModelFallback,
 ) -> Result<crate::exec::ModelFallback, TurnError> {
-    if fallback.is_some() {
+    // Each model is asked once, so this ends.
+    if (fallback.as_ref()).is_some_and(|(last, _)| to.tried.len() <= last.tried.len()) {
         return Err(ModelError::Refused(category).into());
     }
     deps.telemetry.emit(
@@ -6417,51 +6441,6 @@ fn take_over(
     );
     *fallback = Some((to.clone(), category));
     Ok(to)
-}
-
-/// Adds `label` to what `message` sends to each chat that hasn't had it yet in `turn`.
-fn label_sends(message: &mut Message, turn: &[Message], label: &str) {
-    let chat = |input: &serde_json::Value| {
-        let part = |key: &str| input[key].as_str().unwrap_or_default().trim().to_string();
-        let (sense, id) = (part("sense"), part("conversation_id"));
-        // A chat also goes by its session's name, `<sense>:<conversation>`.
-        let bare = id.strip_prefix(&sense).and_then(|id| id.strip_prefix(':'));
-        (bare.unwrap_or(&id).trim().to_string(), sense)
-    };
-    let failed = |call: &str| {
-        turn.iter().flat_map(|m| &m.content).any(|b| {
-            matches!(b, ContentBlock::ToolResult { tool_use_id, is_error: true, .. }
-                if tool_use_id == call)
-        })
-    };
-    let mut told: std::collections::HashSet<_> = turn
-        .iter()
-        .flat_map(Message::tool_uses)
-        .filter(|(id, name, input)| {
-            *name == "send_message"
-                && input["text"].as_str().is_some_and(|t| t.ends_with(label))
-                && !failed(id)
-        })
-        .map(|(_, _, input)| chat(input))
-        .collect();
-    for block in &mut message.content {
-        let ContentBlock::ToolUse { name, input, .. } = block else {
-            continue;
-        };
-        let said = input["text"].as_str().unwrap_or_default();
-        // One that says nothing is turned away, and stays that way.
-        let files = (input["attachments"].as_array()).is_some_and(|files| !files.is_empty());
-        let says = !said.trim().is_empty()
-            || (files
-                && matches!(
-                    &input["text"],
-                    serde_json::Value::Null | serde_json::Value::String(_)
-                ));
-        if name == "send_message" && says && !told.contains(&chat(input)) {
-            told.insert(chat(input));
-            input["text"] = format!("{said}\n\n{label}").trim_start().into();
-        }
-    }
 }
 
 fn loop_broken(

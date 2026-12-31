@@ -411,11 +411,116 @@ fn refusal_during_recovery_closes_an_exhausted_attempt() {
         .unwrap();
     assert!(rig.host.wait_idle(T));
     assert_eq!(seen.lock().unwrap().len(), 2);
-    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    assert!(rec.texts().is_empty(), "the agent tells them itself");
     assert!(rig.store.turn_refused("chat:chat-dm:one").unwrap());
-    assert_eq!(rig.store.list_scheduled_tasks().unwrap().len(), 1);
+    let tasks = rig.store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].target_conversation_id.as_deref(), Some(OWNER_CHAT));
     assert_eq!(rig.host.replay_owed("chat"), 0);
     client.shutdown();
+}
+
+/// Somebody with half an answer is told that the rest isn't coming. In a group, only whoever wrote
+/// to the agent is.
+#[test]
+fn whoever_was_waiting_hears_that_the_provider_blocked_the_turn() {
+    let direct = || inbound("chat-dm", OWNER_CHAT, "alice-ext", "one", "hello");
+    let overheard = || in_group("chat-orchard", "one", "lovely weather");
+    let mentioned = || {
+        let mut p = overheard();
+        p.transport_meta["bot_mentioned"] = json!(true);
+        p
+    };
+    for (message, already_sent, told) in [
+        (direct(), false, true),
+        (direct(), true, true),
+        (mentioned(), false, true),
+        (overheard(), false, false),
+        (overheard(), true, true),
+    ] {
+        let rig = rig_with(
+            FnRunner::new(move |_, _| TurnReply::Refused {
+                reason: "safety".into(),
+                already_sent,
+            }),
+            |_| {},
+        );
+        let (client, rec) = connected(&rig);
+        client.send_inbound(&message).unwrap();
+        assert!(rig.host.wait_idle(T));
+        assert!(rig.store.turn_refused("chat:chat-dm:one").unwrap());
+        // Whoever waits hears it from the agent, so no fixed line goes out beside that.
+        assert!(rec.texts().is_empty(), "{already_sent} {:?}", rec.texts());
+        let task = &rig.store.list_scheduled_tasks().unwrap()[0];
+        let target = (task.target_sense.as_deref()).zip(task.target_conversation_id.as_deref());
+        let chat = message.conversation_id.as_str();
+        assert_eq!(target, told.then_some(("chat", chat)), "{task:?}");
+        assert_eq!(task.created_by_session.is_some(), told);
+        assert_eq!(
+            task.prompt.contains("Tell them now"),
+            told,
+            "{}",
+            task.prompt
+        );
+        assert!(!task.prompt.contains("hello") && !task.prompt.contains("weather"));
+        client.shutdown();
+    }
+}
+
+/// A message answered late has a journal row for each try. They know it by when they wrote it.
+#[test]
+fn a_blocked_message_answered_late_is_named_by_when_it_came_in() {
+    let rig = rig_with(FnRunner::new(|_, _| TurnReply::Silent), |_| {});
+    let late = format!("{}build:chat:one", ouro_arc::OWED_REPLAY_PREFIX);
+    let payload = json!({});
+    for (key, at) in [("chat:one", 60_000), (late.as_str(), 7_200_000)] {
+        let event = ouro_arc::InboundEvent {
+            transport: "chat",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        rig.store.record_inbound(&event, at).unwrap();
+    }
+    let to = ouro_sense_host::runner::ReplyTo {
+        sense: "chat".into(),
+        conversation_id: "orchard".into(),
+        message_id: None,
+        in_reply_to: None,
+    };
+    let task = |trust| {
+        let waits = ouro_sense_host::runner::Waits {
+            to: &to,
+            session: "chat:orchard",
+            joined: 0,
+            group: true,
+            reason: "refusal",
+            tried: &[],
+        };
+        let redactor = ouro_core::redact::SecretRedactor::new();
+        ouro_sense_host::runner::refusal_notice(
+            &rig.store,
+            &late,
+            "chat",
+            None,
+            trust,
+            Some(waits),
+            &redactor,
+            8_000_000,
+        )
+        .unwrap()
+    };
+    let told = task(Trust::Family);
+    assert!(
+        told.prompt.contains("at about 1970-01-01T00:01:00Z."),
+        "{}",
+        told.prompt
+    );
+    assert_eq!(
+        told.trust.as_deref(),
+        Some("friend"),
+        "a group isn't told as Family is"
+    );
+    assert!(task(Trust::Acquaintance).target_sense.is_none());
 }
 
 #[test]
@@ -441,9 +546,7 @@ fn a_model_refusal_answers_once_without_recovery_or_an_owed_replay() {
     assert!(rig.host.wait_idle(T));
     client.send_inbound(&message).unwrap();
     assert_eq!(rig.host.replay_owed("chat"), 0);
-    let replies = rec.texts();
-    assert_eq!(replies.len(), 1);
-    assert!(replies[0].contains("refused") && !replies[0].contains("PRIVATE_REQUEST"));
+    assert!(rec.texts().is_empty());
     let tasks = rig.store.list_scheduled_tasks().unwrap();
     assert_eq!(tasks.len(), 1);
     assert!(!tasks[0].prompt.contains("PRIVATE_REQUEST"));
@@ -466,8 +569,10 @@ fn a_model_refusal_answers_once_without_recovery_or_an_owed_replay() {
     client.shutdown();
 }
 
+const PAUSED: &str = "paused:chat";
+
 #[test]
-fn a_refused_turn_does_not_double_answer_or_invent_delivery_on_a_broken_link() {
+fn a_refused_turn_tells_once_and_invents_no_delivery_on_a_broken_link() {
     for already_sent in [true, false] {
         let rig = rig_with(
             FnRunner::new(move |_, _| TurnReply::Refused {
@@ -478,11 +583,13 @@ fn a_refused_turn_does_not_double_answer_or_invent_delivery_on_a_broken_link() {
         );
         let (client, rec) = connected(&rig);
         *rec.refusal.lock().unwrap() = Some(RpcError::new(code::INTERNAL_ERROR, "closed"));
+        // While its sends are paused the agent can't tell them, so the fixed line goes at once.
+        rig.store.set_flag(PAUSED, true, 1).unwrap();
         client
             .send_inbound(&inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "hi"))
             .unwrap();
         assert!(rig.host.wait_idle(T));
-        assert_eq!(rec.texts().is_empty(), already_sent);
+        assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
         let outbound = rig.store.get_side_effect("out:chat:chat-dm:b1:1").unwrap();
         assert!(outbound.is_none_or(|r| r.receipt.is_none()));
         assert!(rig.store.turn_refused("chat:chat-dm:b1").unwrap());

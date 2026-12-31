@@ -350,9 +350,26 @@ pub fn roster(req: &TurnRequest, room: &str, friends: &[FriendRecord]) -> Option
     Some(json!({ "groupExternalId": room, "participants": people, "replaceMembers": true }))
 }
 
-/// `perceive`'s picture, as the lines that go into the turn's context.
-pub fn picture(result: &Value) -> Option<String> {
-    let text = result.get("text").and_then(Value::as_str)?.trim();
+/// Stands where friends would quote a message from before the chat's latest blocked turn.
+const NOT_QUOTED: &str = "(words left out: the model provider blocked a turn here)";
+
+/// `perceive`'s picture, as the lines that go into the turn's context. friends isn't told that the
+/// model provider `blocked` a turn, so it still counts that message as owed and quotes it. Its
+/// words would get this turn blocked too, and every one after it, so nothing owed from before then
+/// is quoted.
+pub fn picture(result: &Value, blocked: Option<u64>, now_ms: u64) -> Option<String> {
+    let mut text = result.get("text").and_then(Value::as_str)?.to_string();
+    for owed in result["now"]["owed"].as_array().into_iter().flatten() {
+        let (Some(blocked), Some(quote)) = (blocked, owed["quote"].as_str()) else {
+            continue;
+        };
+        // One with no age may be the blocked one.
+        let age_ms = owed["ageSeconds"].as_u64().map(|s| s.saturating_mul(1_000));
+        if age_ms.is_none_or(|age| now_ms.saturating_sub(age) <= blocked.saturating_add(1_000)) {
+            text = text.replace(&format!("(\"{quote}\")"), NOT_QUOTED);
+        }
+    }
+    let text = text.trim();
     (!text.is_empty()).then(|| format!("social picture (friends, private to you):\n{text}"))
 }
 
@@ -703,10 +720,40 @@ mod tests {
     #[test]
     fn the_picture_is_perceives_text() {
         assert_eq!(
-            picture(&json!({ "ok": true, "text": "Room: X (group, 2 people).\nAri (family), 4:02pm Sun, usually awake" })).unwrap(),
+            picture(&json!({ "ok": true, "text": "Room: X (group, 2 people).\nAri (family), 4:02pm Sun, usually awake" }), None, NOW).unwrap(),
             "social picture (friends, private to you):\nRoom: X (group, 2 people).\nAri (family), 4:02pm Sun, usually awake"
         );
-        assert!(picture(&json!({ "text": "  " })).is_none());
-        assert!(picture(&json!({ "status": "not_found" })).is_none());
+        assert!(picture(&json!({ "text": "  " }), None, NOW).is_none());
+        assert!(picture(&json!({ "status": "not_found" }), None, NOW).is_none());
+    }
+
+    #[test]
+    fn a_blocked_message_is_owed_without_its_words() {
+        let owed = |words: &str, age: Option<u64>| json!({ "quote": words, "ageSeconds": age });
+        let seen = json!({
+            "text": "Now: owed by you: Sam asked you 5 min ago (\"SECRET?\"); Sam wrote to you just now (\"lunch\"). Answer.",
+            "now": { "owed": [owed("SECRET?", Some(300)), owed("lunch", Some(2))] },
+        });
+        // Blocked four minutes ago, on a message from a minute before that.
+        let told = picture(&seen, Some(NOW - 240_000), NOW).unwrap();
+        assert!(!told.contains("SECRET"), "{told}");
+        assert!(told.contains(
+            "Sam asked you 5 min ago (words left out: the model provider blocked a turn here)"
+        ));
+        assert!(
+            told.contains("(\"lunch\")"),
+            "a later one is quoted: {told}"
+        );
+        // With no block here, or one from before it was sent, nothing changes.
+        for blocked in [None, Some(NOW - 600_000)] {
+            assert!(picture(&seen, blocked, NOW).unwrap().contains("SECRET"));
+        }
+        let mut ageless = seen.clone();
+        ageless["now"]["owed"][0] = owed("SECRET?", None);
+        assert!(
+            !picture(&ageless, Some(NOW - 600_000), NOW)
+                .unwrap()
+                .contains("SECRET")
+        );
     }
 }

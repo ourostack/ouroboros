@@ -948,13 +948,14 @@ fn older(answered: bool) -> ModelFallback {
         from: "synthetic".into(),
         to: "older".into(),
         answered,
+        ..ModelFallback::default()
     }
 }
 
 fn blocked() -> ModelError {
     ModelError::RefusedForNow {
         category: "synthetic".into(),
-        fallback: older(false),
+        fallback: Box::new(older(false)),
     }
 }
 
@@ -971,7 +972,8 @@ fn a_block_that_an_older_model_may_take_over_is_what_the_turn_gets_at_once() {
     assert!(second.is_cancelled());
 }
 
-/// The older model takes over once, and gets the blocked request whole or not at all.
+/// One that has taken over gets the blocked request whole or not at all, and can be blocked too:
+/// then the next one is asked, however the other request ended.
 #[test]
 fn what_the_turn_can_mend_depends_on_whether_an_older_model_has_taken_over() {
     let too_long = || ModelError::ContextOverflow("synthetic".into());
@@ -982,6 +984,12 @@ fn what_the_turn_can_mend_depends_on_whether_an_older_model_has_taken_over() {
         (None, gave_up(), blocked(), true),
         (None, ModelError::Refused("flat".into()), blocked(), false),
         (Some(older(false)), blocked(), too_long(), false),
+        (
+            Some(older(false)),
+            blocked(),
+            ModelError::Refused("flat".into()),
+            true,
+        ),
         (Some(older(false)), gave_up(), too_long(), false),
         (Some(older(true)), gave_up(), too_long(), true),
         (Some(older(true)), blocked(), too_long(), false),
