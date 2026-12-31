@@ -3634,6 +3634,11 @@ fn a_blocked_turn_no_journal_holds_stays_out_when_a_save_fails() {
             .find(|e| e["kind"] == "steer_blocked")
             .unwrap_or_else(|| panic!("{peek}"));
         assert!(sent.contains(note["id"].as_str().unwrap()), "{sent}");
+        // Nor does a look at the saved chats bring any of it back.
+        let sql = "SELECT body FROM runtime_blobs WHERE key GLOB 'session_history:*'";
+        let saved = call(&d, "cli", "arc_query", json!({"sql": sql})).to_string();
+        assert!(saved.contains("words left out"), "{saved}");
+        assert!(!saved.contains("the blocked words"), "{saved}");
     }
 }
 

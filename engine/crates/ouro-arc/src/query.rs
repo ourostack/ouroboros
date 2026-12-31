@@ -513,10 +513,11 @@ impl Blocked {
              WHERE f.name > 'steer-read:' AND f.name < 'steer-read;'",
         )?;
         let rows = query.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?)))?;
+        let mut held = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        held.extend(Self::unjournaled(conn)?);
         let mut found = Self::default();
         let mut long = Vec::new();
-        for row in rows {
-            let (key, words) = row?;
+        for (key, words) in held {
             found.keys.insert(key);
             let Some(words) = words.filter(|w| !w.trim().is_empty()) else {
                 continue;
@@ -530,6 +531,37 @@ impl Blocked {
             }
         }
         found.runs = BlockedRuns::of(long.iter().map(String::as_str));
+        Ok(found)
+    }
+
+    /// The words of blocked turns no journal holds, which only their sessions' histories have,
+    /// without what the harness added to them.
+    fn unjournaled(conn: &Connection) -> Result<Vec<(String, Option<String>)>> {
+        const ADDED: [&str; 2] = ["<turn_context", "[harness: now]"];
+        let mut flags = conn.prepare(
+            "SELECT substr(name, 21) FROM main.control_flags \
+             WHERE name > 'refused-unjournaled:' AND name < 'refused-unjournaled;'",
+        )?;
+        let mut histories = conn.prepare(
+            "SELECT body FROM main.runtime_blobs \
+             WHERE key GLOB 'session_history:*' AND instr(body, ?1)",
+        )?;
+        let mut found = Vec::new();
+        for flag in flags.query_map([], |r| r.get::<_, String>(0))? {
+            let flag = flag?;
+            let key = flag.rsplit_once('\n').map_or(&*flag, |(key, _)| key);
+            let id = format!("{}{key}", ouro_core::effort::TURN_MARK);
+            let written = Value::from(id.as_str()).to_string();
+            for body in histories.query_map([written], |r| r.get::<_, String>(0))? {
+                let history: Vec<Value> = serde_json::from_str(&body?)?;
+                let texts = (history.iter().filter(|m| m["id"] == id.as_str()))
+                    .filter_map(|m| m["content"].as_array())
+                    .flatten()
+                    .filter_map(|block| block["text"].as_str())
+                    .filter(|text| !ADDED.iter().any(|added| text.starts_with(added)));
+                found.extend(texts.map(|text| (key.to_owned(), Some(text.to_owned()))));
+            }
+        }
         Ok(found)
     }
 
