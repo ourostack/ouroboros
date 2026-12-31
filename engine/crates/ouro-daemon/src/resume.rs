@@ -271,6 +271,9 @@ pub(crate) enum Found {
     },
 }
 
+/// Asks a turn on owed messages to go on once some that it showed have been answered.
+const ANSWERED_SINCE: &str = "[Some of the messages this turn was shown have been answered since. A reply you wrote above was not sent, unless a result there says so, and this turn goes on. What is still to answer is below. Reply to that alone, and leave out what has been answered.]";
+
 /// What turn `key` was handed that the host still leaves to it, as it read it.
 fn left_with(store: &ArcStore, key: &str) -> ouro_arc::Result<Vec<String>> {
     let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
@@ -359,10 +362,18 @@ pub(crate) fn find(
         added = Some(at + 1);
         end += 1;
     }
-    if let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end]) {
+    let shown = &history[latest].owed;
+    let answered_since = shown.iter().any(|key| !req.owed.contains(key));
+    if !answered_since
+        && let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end])
+    {
         return Ok(Found::Reply(reply));
     }
-    let mut ask = String::from(GO_ON);
+    let mut ask = if answered_since {
+        format!("{ANSWERED_SINCE}\n\n{}", req.message)
+    } else {
+        String::from(GO_ON)
+    };
     // The host left the turn what it was handed before it last wrote, and settles the rest itself.
     // Ask what it did: a turn can write in ways its history doesn't show going out.
     let texts = history[start..end]
@@ -384,7 +395,7 @@ pub(crate) fn find(
     if !changed.is_empty() {
         ask = format!("{ask}\n\n{CHANGED}\n{}", changed.join("\n"));
     }
-    if others_ran(&history[end..]) {
+    if !answered_since && others_ran(&history[end..]) {
         ask = format!("{ask}\n\nThe message you were answering:\n{}", req.message);
     }
     Ok(Found::Steps { start, ask, added })
@@ -409,6 +420,40 @@ mod tests {
     /// What `find` leaves of a turn `k` in session `desk` whose history is `history`.
     fn found(store: &ArcStore, history: &mut Vec<Message>) -> Found {
         find(store, &TurnRequest::new("desk", "book it"), "k", history).unwrap()
+    }
+
+    #[test]
+    fn a_reply_to_owed_messages_is_written_again_once_one_of_them_was_answered() {
+        let (_dir, store) = store();
+        let owed = |keys: &[&str]| keys.iter().map(|k| (*k).to_string()).collect::<Vec<_>>();
+        let shown = |text: &str, keys: &[&str]| Message {
+            owed: owed(keys),
+            ..opening(text, "k")
+        };
+        let find = |history: &[Message], still: &[&str]| {
+            let mut req = TurnRequest::new("desk", "still owed: one");
+            req.owed = owed(still);
+            find(&store, &req, "k", &mut history.to_vec()).unwrap()
+        };
+        let mut history = vec![
+            shown("owed: zero, one", &["zero", "one"]),
+            Message::assistant_text("Zero and one."),
+        ];
+        assert!(
+            matches!(find(&history, &["zero", "one"]), Found::Reply(r) if r == "Zero and one.")
+        );
+        let Found::Steps { ask, .. } = find(&history, &["one"]) else {
+            panic!("it sent the reply to both");
+        };
+        assert!(ask.contains("still owed: one"), "{ask}");
+        // Cut off again before it wrote, and then after.
+        history.push(shown(&ask, &["one"]));
+        assert!(matches!(find(&history, &["one"]), Found::Steps { .. }));
+        history.push(Message::assistant_text("One."));
+        assert!(matches!(find(&history, &["one"]), Found::Reply(r) if r == "One."));
+        // An older build didn't say what it showed.
+        history[0].owed.clear();
+        assert!(matches!(find(&history[..2], &["one"]), Found::Reply(_)));
     }
 
     fn store() -> (tempfile::TempDir, ArcStore) {

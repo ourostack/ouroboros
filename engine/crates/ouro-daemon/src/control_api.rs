@@ -1416,6 +1416,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     &idempotency_key,
                     &input,
                     &[],
+                    None,
                     &CancelToken::new(),
                 ) {
                     Ok(receipt) => {

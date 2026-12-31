@@ -47,6 +47,8 @@ pub struct TurnRequest {
     /// The inbound journal key of the message this turn answers, so the turn can tell what came
     /// before it (`None` for a turn no journaled message started).
     pub inbound_key: Option<String>,
+    /// The keys of the owed messages `text` shows, when the turn answers those.
+    pub owed: Vec<String>,
 }
 
 /// Where `send_message` reaches a turn's own conversation.

@@ -145,7 +145,8 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 impl Host {
-    /// The owed messages in `p`'s chat, other than `except` (the turn running now).
+    /// The owed messages in `p`'s chat, other than `except` (the turn running now) and those that
+    /// another copy of the agent has answered.
     pub(super) fn owed_here(&self, p: &InboundParams, except: &str) -> Vec<OwedMessage> {
         let since = self.now().saturating_sub(OWED_WINDOW_MS);
         match self
@@ -153,10 +154,11 @@ impl Host {
             .store
             .owed_in_chat(&p.transport, &p.conversation_id, since)
         {
-            Ok(owed) => owed
-                .into_iter()
-                .filter(|m| m.inbound_key != except)
-                .collect(),
+            Ok(mut owed) => {
+                owed.retain(|m| m.inbound_key != except);
+                self.drop_answered_elsewhere(&mut owed);
+                owed
+            }
             Err(e) => {
                 self.emit(
                     "owed_read_failed",
@@ -395,17 +397,15 @@ impl Host {
     }
 
     /// What the replay `key` in `p`'s chat answers: its message and the owed ones before it, but
-    /// none the agent has left unanswered on this build. Empty once its message isn't owed. An error
-    /// is not that: the message may still be owed.
-    pub(super) fn owed_to_answer(
-        &self,
-        p: &InboundParams,
-        key: &str,
-    ) -> ouro_arc::Result<Vec<OwedMessage>> {
+    /// none that another copy has answered or the agent has left unanswered on this build. Empty once
+    /// its message isn't owed. An error is not that: the message may still be owed.
+    pub(super) fn owed_to_answer(&self, job: &super::Job) -> ouro_arc::Result<Vec<OwedMessage>> {
+        let (p, key) = (&job.params, job.key.as_str());
         let (store, since) = (&self.inner.store, self.now().saturating_sub(OWED_WINDOW_MS));
         let mut owed = store.owed_in_chat(&p.transport, &p.conversation_id, since)?;
         let own = (owed.iter()).position(|m| m.inbound_key == ouro_arc::answers(key));
         owed.truncate(own.map_or(0, |own| own + 1));
+        self.drop_answered_elsewhere(&mut owed);
         let build = &self.inner.config.build;
         owed.retain(|m| {
             m.inbound_key == ouro_arc::answers(key)
@@ -413,29 +413,34 @@ impl Host {
                     .left_unanswered(build, &m.inbound_key)
                     .unwrap_or(false)
         });
+        if owed.is_empty() && store.settled_elsewhere(ouro_arc::answers(key))? {
+            // Another copy's answer was to that message alone. Ended as if it had answered, this
+            // turn would settle the earlier ones too.
+            store.settle_elsewhere(&[key.to_string()], self.now())?;
+        }
+        self.keep_shown(job, &owed);
         Ok(owed)
     }
 
     /// For a recovery turn: the message that failed and the chat's other owed messages. A
-    /// replay of owed messages has no message of its own, so the one it answers stands in.
-    pub(super) fn recovery_owed(&self, ctx: &Ctx<'_>) -> (String, Vec<OwedMessage>, bool) {
+    /// replay of owed messages has no message of its own, so its newest owed one stands in; `None`
+    /// when nothing is owed any more.
+    pub(super) fn recovery_owed(&self, ctx: &Ctx<'_>) -> Option<(String, Vec<OwedMessage>, bool)> {
         let mut owed = if is_owed_replay(&ctx.job.key) {
-            self.owed_to_answer(&ctx.job.params, &ctx.job.key)
-                .unwrap_or_default()
+            self.owed_to_answer(ctx.job).unwrap_or_default()
         } else {
             self.owed_here(&ctx.job.params, &ctx.job.key)
         };
         let check_first = ctx.check_imessage || owed.iter().any(|m| self.uncertain_imessage(m));
         let p = &ctx.job.params;
-        if is_owed_replay(&ctx.job.key)
-            && let Some(newest) = owed.last()
-        {
+        if is_owed_replay(&ctx.job.key) {
+            let newest = owed.last()?;
             let notes = self.take_notes(ctx, &conv_key(&p.transport, &p.conversation_id), &owed);
             let asked = notes + &message_text(&newest.payload);
             owed.pop();
-            return (asked, owed, check_first);
+            return Some((asked, owed, check_first));
         }
-        (ctx.asked.clone(), owed, check_first)
+        Some((ctx.asked.clone(), owed, check_first))
     }
 
     /// Records that a try at the turn `key` was given up on this build, and has the host look for

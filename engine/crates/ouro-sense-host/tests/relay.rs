@@ -490,7 +490,7 @@ impl Copies for OverlappingSweeps {
     fn alone(&self) -> bool {
         true
     }
-    fn done(&self, _: &str) -> bool {
+    fn done(&self, _: &str, _: &str) -> bool {
         false
     }
     fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
@@ -1396,7 +1396,7 @@ impl Copies for AnswersFirst {
     fn alone(&self) -> bool {
         false
     }
-    fn done(&self, _: &str) -> bool {
+    fn done(&self, _: &str, _: &str) -> bool {
         true
     }
     fn given(&self, _: &str) -> Say {

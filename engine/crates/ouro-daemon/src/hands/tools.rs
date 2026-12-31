@@ -141,6 +141,10 @@ const PIN: &str = "[shared location: ";
 const LOCATE_WAIT: Duration = Duration::from_secs(80);
 /// The sense that reads and sends the agent's mail.
 const MAIL_SENSE: &str = "mail";
+
+/// What a turn is told whose message another of the agent's machines has answered.
+pub(crate) const SECOND_ANSWER: &str = "not sent: you already answered this message from your other machine, \
+     so this would be a second answer. This turn ends here.";
 /// How long `mail_sender` waits: the mail service gets up to 15 seconds each for a mailbox read
 /// already under way, the decision, and each part of the sender's waiting mail, and the sense
 /// stops 15 seconds before the action's 60-second deadline to answer. Chosen by the agent fixing
@@ -1309,7 +1313,7 @@ impl DaemonTools {
             if handed.map_err(|e| e.to_string())? == Some(true) {
                 return Ok(handed_over(sense, conversation_id, ALREADY_HANDED));
             }
-            let here = host.is_some_and(|h| h.is_connected(sense));
+            let here = host.as_ref().is_some_and(|h| h.is_connected(sense));
             // The files by what they hold, since their paths mean nothing there.
             let mut input = deed("send_message", input).into_owned();
             if !attachments.is_empty() {
@@ -1319,6 +1323,17 @@ impl DaemonTools {
                     .collect();
             }
             if copies.carries(here, &ctx.session_id, &idempotency_key, &input) {
+                // One that was left before only asks what became of it.
+                let is_new = !copies.carries(true, &ctx.session_id, &idempotency_key, &input);
+                let host = host.filter(|_| ctx.subagent_depth == 0);
+                if is_new
+                    && (host.as_ref())
+                        .is_some_and(|h| h.turn_answered_elsewhere(cancel, sense, conversation_id))
+                {
+                    return Err(SECOND_ANSWER.into());
+                }
+                let answers =
+                    (host.as_ref()).and_then(|h| h.turn_answers(cancel, sense, conversation_id));
                 return copies
                     .send_through_another(
                         For::SendMessage,
@@ -1327,9 +1342,15 @@ impl DaemonTools {
                         &idempotency_key,
                         &input,
                         &attachments,
+                        answers,
                         cancel,
                     )
-                    .map_err(|e| e.why);
+                    .map_err(|e| {
+                        if let Some(host) = host.filter(|_| !e.answered.is_empty()) {
+                            host.turn_was_answered(cancel, sense, conversation_id, &e.answered);
+                        }
+                        e.why
+                    });
             }
         }
         let host = self.connected_host(sense)?;
@@ -1406,6 +1427,12 @@ impl DaemonTools {
             if let Some(note) = note {
                 return Ok(handed_over(sense, conversation_id, note));
             }
+        }
+        if made_here
+            && ctx.subagent_depth == 0
+            && host.turn_answered_elsewhere(cancel, sense, conversation_id)
+        {
+            return Err(SECOND_ANSWER.into());
         }
         let sent = self
             .recorder()
@@ -1558,6 +1585,7 @@ impl DaemonTools {
                         &key,
                         &input,
                         &[],
+                        None,
                         cancel,
                     )
                     .map_err(|e| e.why);
