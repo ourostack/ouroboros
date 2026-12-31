@@ -70,7 +70,7 @@ def blamed(builds):
 def choose(builds):
     """The place of the build to test, or None. builds, main first and then the queue from its front: `same` (as the one ahead,
     for the Mac), `passed_at` (when, or ""), `mac_passed_at` (when a Mac last passed it), `failed` (how often), `failed_at` and
-    `failed_last` (when), `failed_lately`, `going` (a Mac has it) and `out` (another system failed it).
+    `failed_last` (when), `failed_lately`, `going` (a Mac has it) and `out` (it can't land, because another required check failed).
 
     After a failure it looks for the change that did it, halfway between what can land and the failure. It tries a failure
     twice, then the build ahead of it, and then the failure once more, before it blames anybody."""
@@ -139,18 +139,18 @@ def checks(commit):
     return {half: [c for _, c in sorted(of.items())] for half, of in found.items()}
 
 
-QUEUE = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{target{oid ... on Commit{oid %s}}} mergeQueue{entries(first:20){nodes{position headCommit{oid %s} pullRequest{number}}}}}}"
+QUEUE = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{target{oid ... on Commit{oid %s}}} mergeQueue{entries(first:20){nodes{position state headCommit{oid %s} pullRequest{number}}}}}}"
 
 
 def commits(just_places=False):
-    """main's commit and then each queued build's, front first, as {oid, number, mac, others, whole}, each with its checks, oldest first."""
+    """main's commit and then each queued build's, front first, as {commit, number, state, mac, others, whole}, each with its checks, oldest first."""
     owner, name = os.environ["GITHUB_REPOSITORY"].split("/")
     asked = "" if just_places else checks_query()
     found = api("graphql", "-f", f"query={QUEUE % (asked, asked)}", "-f", f"owner={owner}", "-f", f"name={name}")["data"]["repository"]
     entries = sorted((found["mergeQueue"] or {"entries": {"nodes": []}})["entries"]["nodes"], key=lambda e: e["position"])
     out = []
-    for number, commit in [(0, found["defaultBranchRef"]["target"]), *((e["pullRequest"]["number"], e["headCommit"]) for e in entries if e["headCommit"])]:
-        out.append({"number": number, "commit": commit["oid"], **checks(commit)})
+    for number, state, commit in [(0, "", found["defaultBranchRef"]["target"]), *((e["pullRequest"]["number"], e["state"], e["headCommit"]) for e in entries if e["headCommit"])]:
+        out.append({"number": number, "state": state, "commit": commit["oid"], **checks(commit)})
     return out
 
 
@@ -175,6 +175,12 @@ def fetch(*oids):
             time.sleep(pause)
 
 
+def cant_land(b):
+    """Whether GitHub says this build can't land. Any required check that failed does that, and then the ones ahead of it need a pass
+    of their own. One this tool blamed isn't counted: it waits to be taken out, and testing what's behind it would waste Macs."""
+    return b["state"] == "UNMERGEABLE" and not any(c["title"] == BLAME for c in b["whole"])
+
+
 def read():
     builds, lately = commits(), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 30 * 60))
     fetch(*(b["commit"] for b in builds))
@@ -187,7 +193,7 @@ def read():
         last = max(failures, default="")
         b.update(passed_at=max(good), mac_passed_at=good[0], failed=len(failures), failed_at=min(failures, default=""), failed_last=last, failed_lately=last > lately,
                  going=any(c["status"] != "COMPLETED" and alive(c) for c in b["mac"]),
-                 out=any(c["conclusion"] not in (None, "SUCCESS") for c in b["others"][-1:]))
+                 out=any(c["conclusion"] not in (None, "SUCCESS") for c in b["others"][-1:]) or cant_land(b))
     return builds
 
 
@@ -322,7 +328,8 @@ def work(minutes, command):
             post(b["commit"], MAC, "completed", "success", "Passed", check=check, job=job)
         else:
             # Neutral, because it can be another build's fault, or chance. `reconcile` names the one that's to blame.
-            what = "\n".join(f"- `{t}`" for t in failed_tests(open(log, errors="replace").read()))
+            with open(log, errors="replace") as said:
+                what = "\n".join(f"- `{t}`" for t in failed_tests(said.read()))
             post(b["commit"], MAC, "completed", "neutral", "Failed, cause not known yet", what, check=check, job=job)
 
 

@@ -4,6 +4,7 @@
 import os
 import random
 import re
+import tempfile
 import unittest
 from unittest import mock
 
@@ -43,6 +44,13 @@ class Choose(unittest.TestCase):
     def test_one_another_system_failed_isnt_worth_a_mac(self):
         self.picks("....x......", 4)
         self.picks("xxxxx......", 10)
+
+    def test_a_pass_that_cant_land_leaves_the_ones_ahead_to_test(self):
+        """A Mac passed the fifth, and then another required check failed there."""
+        builds = line("....P.....")
+        builds[5]["out"] = True
+        self.assertEqual(q.landed(builds), 0)
+        self.assertEqual(q.choose(builds), 4)
 
     def test_nothing_to_test(self):
         for text in "", "===", "....P", "..P==":
@@ -122,6 +130,11 @@ class Choose(unittest.TestCase):
             self.assertIsNone(self.play(seed, macs_break=True)[1])
 
 
+def here(path):
+    with open(os.path.join(os.path.dirname(__file__), path)) as f:
+        return f.read()
+
+
 def build(number, engine, mac=(), others=None, whole=()):
     return {"number": number, "commit": f"c{number}", "tested": engine, "mac": [], "whole": [{"conclusion": c, "title": t} for c, t in whole], "others": [{"conclusion": others}] if others else [],
             "same": False, "passed_at": "5" if mac == "P" else "", "mac_passed_at": "5" if mac == "P" else "", "failed": 3 if mac == "F" else 0, "failed_at": "3" if mac == "F" else "", "failed_last": "6" if mac == "F" else "", "failed_lately": False, "going": False, "out": others == "FAILURE"}
@@ -166,6 +179,57 @@ class Say(unittest.TestCase):
         others = {"nodes": [{"databaseId": 163702568714, "conclusion": "SUCCESS"}]}
         found = q.checks({"mac": {"nodes": [{"mac": mac}, {"mac": mac}]}, "others": {"nodes": []}, "whole": None, "any": {"nodes": [{"mac": mac, "others": others, "whole": {"nodes": []}}]}})
         self.assertEqual({half: [c["databaseId"] for c in of] for half, of in found.items()}, {"mac": [163705120482, 163706129697], "others": [163702568714], "whole": []})
+
+    def test_no_other_job_in_the_queue_says_rust_v2(self):
+        workflow = here("../../.github/workflows/rust-v2.yml")
+        names = re.findall(r"(?m)^    name: (.+)$", workflow)
+        self.assertIn("rust-v2, both halves", names)
+        self.assertNotIn(q.WHOLE, names)
+        for job in "ask", "whole":  # what's tested mustn't bring the tool that says it passed
+            self.assertIn("ref: main\n", re.search(rf"\n  {job}:\n(.+?)(?=\n  \w+:\n|\Z)", workflow, re.S)[1])
+        self.assertIn("queue_macos.py ask", workflow)
+
+    def test_the_mac_runs_what_a_build_of_its_own_ran(self):
+        self.assertRegex(here("queue_macos_tests.sh"), r"(?m)^cargo test --locked --workspace$")
+        for tests in "sign_ins -- --ignored", "-p ouro-vault --locked -- --ignored", "store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked":
+            self.assertIn(tests, here("../../.github/workflows/rust-v2.yml"))
+            self.assertRegex(here("queue_macos_tests.sh"), rf"(?m)^(?!#).*{re.escape(tests)}")
+
+    def test_what_the_checks_on_a_build_mean(self):
+        def look(state="AWAITING_CHECKS", mac=(), others=(), whole=()):
+            made = lambda found: [{"databaseId": i, "status": "COMPLETED", "conclusion": c, "completedAt": f"2026-12-31T0{i}:00:00Z", "title": t, "externalId": ""} for i, (c, t) in enumerate(found)]
+            queue = [{"number": 0, "state": "", "commit": "c0", "mac": [], "others": [], "whole": []}, {"number": 1, "state": state, "commit": "c1", "mac": made(mac), "others": made(others), "whole": made(whole)}]
+            with mock.patch.multiple(q, commits=lambda: queue, fetch=lambda *_: None, tested=lambda commit: commit):
+                return q.read()[1]
+        self.assertTrue(look(mac=[("SUCCESS", "")])["mac_passed_at"])
+        for conclusion in "NEUTRAL", "CANCELLED", "FAILURE", "TIMED_OUT":
+            self.assertFalse(look(mac=[(conclusion, "")])["passed_at"], conclusion)
+        self.assertEqual(look(mac=[("NEUTRAL", ""), ("CANCELLED", "")])["failed"], 1)
+        self.assertFalse(look(others=[("SUCCESS", "")])["out"])
+        for conclusion in "FAILURE", "CANCELLED", "SKIPPED":
+            self.assertTrue(look(others=[(conclusion, "")])["out"], conclusion)
+        self.assertTrue(look("UNMERGEABLE", mac=[("SUCCESS", "")], others=[("SUCCESS", "")])["out"])
+        self.assertFalse(look("UNMERGEABLE", whole=[("FAILURE", q.BLAME)])["out"])
+        self.assertIn("engine", q.TESTED)
+
+    def test_only_tests_that_passed_say_so(self):
+        said = {}
+        for passed in True, False, None:
+            posted, places = [], iter([1, None])
+            with mock.patch.multiple(q, read=lambda: [build(0, "e0", "P"), build(1, "e1")], show=lambda *_: None, reconcile=lambda *_: None, choose=lambda *_: next(places), this_job=lambda: 7,
+                                     test=lambda *_: passed, post=lambda commit, name, status, conclusion=None, *more, **also: posted.append((commit, name, conclusion))), \
+                    mock.patch("shutil.disk_usage", lambda *_: mock.Mock(free=2**40)), tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, RUNNER_TEMP=temp):
+                open(os.path.join(temp, "tests.log"), "w").close()
+                q.work(1, ["tests"])
+            said[passed] = posted[-1]
+        self.assertEqual(said, {True: ("c1", q.MAC, "success"), False: ("c1", q.MAC, "neutral"), None: ("c1", q.MAC, "cancelled")})
+
+    def test_the_tests_decide_and_dont_get_the_token(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(q, "clean", lambda _: None), mock.patch.dict(os.environ, GH_TOKEN="made-up", GITHUB_TOKEN="made-up"):
+            log = os.path.join(temp, "log")
+            self.assertTrue(q.test("c1", ["true"], log))
+            self.assertFalse(q.test("c1", ["false"], log))
+            self.assertTrue(q.test("c1", ["bash", "-c", 'test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"'], log))
 
     def test_the_names_of_failed_tests(self):
         log = "test a::b ... ok\ntest a::c ... \x1b[31mFAILED\x1b[0m\ntest result: FAILED. 1 passed\ntest a::c ... FAILED\n"
