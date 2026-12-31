@@ -236,12 +236,23 @@ fn what_a_given_up_turn_had_read_is_not_tried_again_once_its_recovery_is_done() 
     }
 }
 
+/// When a turn's own message lands, beside the one that comes while it works.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Wrote {
+    Before,
+    /// It set out first, and lands before the turn has read what came meanwhile.
+    AsItCame,
+    /// The turn had read it.
+    After,
+}
+
 /// "On it" can't answer what the turn read after it said so. If that turn then fails, and nothing
-/// recovers it, what it read later is still owed. What it had read by then is not.
+/// recovers it, what it read later is still owed, even if that came while "On it" was still being
+/// delivered. What it had read by then is not (ouroboros#4701).
 #[test]
 fn what_a_turn_read_after_it_last_wrote_is_still_owed_when_it_fails() {
     for (outage, retryable) in [(true, true), (false, true), (false, false)] {
-        for wrote_after in [false, true] {
+        for wrote in [Wrote::Before, Wrote::AsItCame, Wrote::After] {
             let gate = Arc::new(Gate::default());
             let busy = gate.clone();
             let runner = FnRunner::new(move |req, _| {
@@ -268,7 +279,7 @@ fn what_a_turn_read_after_it_last_wrote_is_still_owed_when_it_fails() {
                 let said = inbound("chat-dm", "c1", "alice-ext", key, text);
                 client.send_inbound(&said).unwrap();
             };
-            let wrote = || {
+            let lands = || {
                 runner
                     .wrote
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -276,14 +287,17 @@ fn what_a_turn_read_after_it_last_wrote_is_still_owed_when_it_fails() {
             };
             say("k1", "make the album");
             gate.wait_reached(1);
-            if !wrote_after {
-                wrote();
+            if wrote == Wrote::Before {
+                lands();
             }
             say("k2", "what time's the van?");
+            if wrote == Wrote::AsItCame {
+                lands();
+            }
             gate.release();
             gate.wait_reached(2);
-            if wrote_after {
-                wrote();
+            if wrote == Wrote::After {
+                lands();
             }
             gate.release();
             assert!(rig.host.wait_idle(T));
@@ -293,12 +307,15 @@ fn what_a_turn_read_after_it_last_wrote_is_still_owed_when_it_fails() {
                 .flat_map(|chat| &chat.messages)
                 .map(|m| m.inbound_key.clone())
                 .collect();
-            let left: &[&str] = if wrote_after {
+            let left: &[&str] = if wrote == Wrote::After {
                 &[]
             } else {
                 &["chat:chat-dm:k2"]
             };
-            assert_eq!(owed, left, "outage {outage}, retryable {retryable}");
+            assert_eq!(
+                owed, left,
+                "outage {outage}, retryable {retryable}, {wrote:?}"
+            );
             client.shutdown();
         }
     }
