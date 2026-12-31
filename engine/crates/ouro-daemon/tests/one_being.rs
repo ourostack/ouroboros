@@ -3494,8 +3494,7 @@ fn a_message_that_answers_another_says_which() {
         .unwrap();
     let requests = next.0.lock().unwrap();
     let notes: Vec<_> = (requests[0].messages.iter())
-        .map(|m| m.text())
-        .filter(|text| text.contains("was in the thread that starts with"))
+        .filter_map(|m| m.removed.as_deref())
         .collect();
     let notes = notes.join("\n");
     assert!(notes.contains("message bad: "), "{notes}");
