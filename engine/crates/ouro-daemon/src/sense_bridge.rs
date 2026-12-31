@@ -1414,11 +1414,18 @@ pub(crate) fn senses_with_pauses(
         let connected = host.is_some_and(|h| h.is_connected(name));
         let health_report = host.and_then(|h| h.health(name));
         let health = health_report.as_ref().map(|h| {
+            let busy = h.counters.get("inbound_busy_since_ms").map(|since| {
+                json!({
+                    "since_ms": since, "inflight": h.inflight,
+                    "refused": h.counters.get("inbound_refused"),
+                })
+            });
             json!({
                 "status": h.status,
                 "detail": h.detail,
                 "commit": h.commit,
                 "cannot": h.cannot,
+                "inbound_busy": busy,
             })
         });
         let status = if let Some(h) = &health_report {
@@ -1447,6 +1454,7 @@ pub(crate) fn senses_with_pauses(
     json!({
         "paused": paused,
         "senses": entries,
+        "intake": host.map(Host::intake_snapshot),
         // Null when no other copy could hear of this one.
         "hears_copies": daemon.copies().map(|c| c.observing()),
     })
