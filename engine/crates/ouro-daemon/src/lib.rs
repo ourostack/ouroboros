@@ -694,6 +694,80 @@ fn stale_news(kind: ouro_arc::MomentKind, old: bool, on_record: impl FnOnce() ->
     kind != ouro_arc::MomentKind::Unconfirmed && old && on_record()
 }
 
+/// Whether nothing but blank space is left of the line `rest` goes on from.
+fn ends_line(rest: &str) -> bool {
+    rest.lines()
+        .next()
+        .is_none_or(|line| line.trim().is_empty())
+}
+
+/// What became of one iMessage, for the evidence a turn is sent.
+struct ImessageNews {
+    /// `[Outgoing iMessage ...]`: when it was sent and its verdict.
+    header: String,
+    /// What it said, unless the turn is sent that already.
+    words: Option<String>,
+}
+
+impl ImessageNews {
+    fn line(&self) -> String {
+        match &self.words {
+            Some(words) => format!("{} {words}", self.header),
+            None => self.header.clone(),
+        }
+    }
+
+    fn lines(news: &[Self]) -> String {
+        news.iter().map(Self::line).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Whether `block` tells of the send whose lines start with `attempt`, by `verdict` if one is
+    /// given, with all of `words` right after it. An unconfirmed one says why before its words.
+    fn told(block: &str, attempt: &str, verdict: Option<&str>, words: &str) -> bool {
+        block
+            .match_indices(attempt)
+            .filter(|(at, _)| *at == 0 || block[..*at].ends_with('\n'))
+            .filter_map(|(at, _)| block[at + attempt.len()..].split_once(']'))
+            .filter(|(was, _)| verdict.is_none_or(|verdict| *was == verdict))
+            .any(|(was, rest)| {
+                rest.strip_prefix(' ')
+                    .and_then(|rest| rest.strip_prefix(words))
+                    .is_some_and(ends_line)
+                    || was.starts_with(UNCONFIRMED)
+                        && rest
+                            .match_indices(&format!("\n{words}"))
+                            .any(|(at, line)| ends_line(&rest[at + line.len()..]))
+            })
+    }
+
+    /// Puts the words after a verdict that an opening in `messages` still holds without them.
+    fn complete(&self, messages: &mut [Message]) -> bool {
+        if self.words.is_none() {
+            return false;
+        }
+        for message in messages.iter_mut().filter(|m| m.removed.is_none()) {
+            if turn_context_of(message).is_none() {
+                continue;
+            }
+            let Some(ContentBlock::Text { text, .. }) = message.content.first_mut() else {
+                continue;
+            };
+            let bare = text.match_indices(&self.header).find_map(|(at, header)| {
+                let end = at + header.len();
+                (text[..at].ends_with('\n') && ends_line(&text[end..])).then_some(at..end)
+            });
+            if let Some(bare) = bare {
+                text.replace_range(bare, &self.line());
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// How the verdict on a send that may have arrived starts.
+const UNCONFIRMED: &str = "delivery unconfirmed.";
+
 /// Which parts of a send arrived, from the `told` of an unconfirmed one: `Accepted: file 1.
 /// Unconfirmed: text 1.` What follows says why, and can name a file.
 fn parts_in(told: &str) -> Option<String> {
@@ -867,6 +941,38 @@ fn evidence_sent<'h>(req: &TurnRequest, viewer: Trust, history: &'h [Message]) -
         .filter_map(turn_context_of)
         .filter(|block| !viewer.is_guest() || sent(block))
         .collect()
+}
+
+/// Whether an opening tells of the iMessage sent at `at`, whatever its verdict was then.
+fn tells_send_at(block: &str, at: &str) -> bool {
+    let when = format!(" at {at}: ");
+    block
+        .lines()
+        .any(|line| line.starts_with("[Outgoing iMessage") && line.contains(&when))
+}
+
+/// Those of `sends` that turn `key`, going on after an approval, was told of: by the openings in
+/// `history` it may read at `viewer`'s trust, or by its own.
+fn sends_told(
+    mut sends: Vec<ouro_arc::Moment>,
+    req: &TurnRequest,
+    viewer: Trust,
+    history: &[Message],
+    key: Option<&str>,
+) -> Vec<ouro_arc::Moment> {
+    let own = key
+        .into_iter()
+        .flat_map(|key| resume::own(history, key))
+        .filter_map(turn_context_of);
+    let told: Vec<&str> = evidence_sent(req, viewer, history)
+        .into_iter()
+        .chain(own)
+        .collect();
+    sends.retain(|send| {
+        let at = format_utc_iso8601(send.at_ms);
+        told.iter().any(|block| tells_send_at(block, &at))
+    });
+    sends
 }
 
 /// `instructions`, then what each of `skills` is and when it is for.
@@ -2180,6 +2286,9 @@ struct ResumedImessageEvidence<'a> {
     daemon: &'a Daemon,
     req: &'a TurnRequest,
     shared: &'a SharedState,
+    /// The checked sends that earlier openings this turn may read, or its own, tell of
+    /// ([`sends_told`]). Going on tells of no other: not of one left out as old, nor of one made
+    /// since, which its own call or the chat's next turn tells.
     sends: &'a [ouro_arc::Moment],
     opening: usize,
     history_trust: Trust,
@@ -2191,16 +2300,26 @@ impl ResumedImessageEvidence<'_> {
         messages: &[Message],
         dropped: usize,
     ) -> std::result::Result<Option<Vec<Message>>, ModelError> {
+        if self.sends.is_empty() {
+            return Ok(None);
+        }
+        // A verdict can be recorded while a step runs. This reads it and never checks a receipt.
         let news = self
-            .daemon
-            .imessage_news(
-                self.req,
-                self.shared,
-                self.sends,
-                messages,
-                self.history_trust,
-                true,
-            )
+            .shared
+            .arc
+            .checked_sends(&self.req.session)
+            .map_err(DaemonError::from)
+            .and_then(|mut sends| {
+                sends.retain(|send| self.sends.iter().any(|known| known.key == send.key));
+                self.daemon.imessage_news(
+                    self.req,
+                    self.shared,
+                    &sends,
+                    messages,
+                    self.history_trust,
+                    true,
+                )
+            })
             .map_err(|error| ModelError::Invalid(error.to_string()))?;
         if news.is_empty() {
             return Ok(None);
@@ -2211,8 +2330,16 @@ impl ResumedImessageEvidence<'_> {
                     .into(),
             )
         };
-        let opening = self.opening.checked_sub(dropped).ok_or_else(invalid)?;
         let mut messages = messages.to_vec();
+        let missing: Vec<_> = news
+            .into_iter()
+            .filter(|news| !news.complete(&mut messages))
+            .collect();
+        if missing.is_empty() {
+            return Ok(Some(messages));
+        }
+        let news = ImessageNews::lines(&missing);
+        let opening = self.opening.checked_sub(dropped).ok_or_else(invalid)?;
         let message = messages.get_mut(opening).ok_or_else(invalid)?;
         if turn_context_of(message).is_none() {
             return Err(invalid());
@@ -7320,9 +7447,9 @@ impl Daemon {
         history: &[Message],
         history_trust: Trust,
         resuming: bool,
-    ) -> Result<String> {
+    ) -> Result<Vec<ImessageNews>> {
         let told = evidence_sent(req, history_trust, history);
-        let mut news = String::new();
+        let mut news = Vec::new();
         for send in sends.iter().rev() {
             let at = format_utc_iso8601(send.at_ms);
             let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
@@ -7332,15 +7459,13 @@ impl Daemon {
                     "not sent after all: it reached nobody".into()
                 }
                 Some(id) => format!("now confirmed (message {id})"),
-                None => format!(
-                    "delivery unconfirmed. {}",
-                    ouro_sense_host::host::CHECK_IMESSAGE
-                ),
+                None => format!("{UNCONFIRMED} {}", ouro_sense_host::host::CHECK_IMESSAGE),
             };
             let clean =
                 |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
-            // A file's name, why a part failed and the sending session aren't a guest's.
-            let (from, said) = if req.trust.is_guest() {
+            // A file's name, why a part failed and the sending session aren't a guest's, nor for a
+            // Family sender's turn in a group that guests can read.
+            let (from, said) = if history_trust.is_guest() {
                 let (_, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
                 let said = stored
                     .map(|s| said_in(&s.payload, &Value::Null))
@@ -7351,31 +7476,34 @@ impl Daemon {
                 (format!(" from {from}"), send.text.clone())
             };
             let attempt = clean(&format!("[Outgoing iMessage{from} at {at}: "));
-            let header = format!("{attempt}{}]", clean(&status));
-            let words = clean(&said);
-            let seen = |prefix: &str| {
+            let verdict = clean(&status);
+            let header = format!("{attempt}{verdict}]");
+            let words = clean(&said).trim_end().to_owned();
+            let seen = |verdict: Option<&str>| {
                 told.iter()
-                    .any(|text| text.contains(prefix) && text.contains(&words))
+                    .any(|block| ImessageNews::told(block, &attempt, verdict, &words))
             };
-            if settled && seen(&attempt) {
+            if settled && seen(None) {
                 // The earlier turn already holds the actual words. Only add
                 // the change of verdict, not another copy of the message.
                 if !told.iter().any(|text| text.contains(&header)) {
-                    push_line(&mut news, &header);
+                    news.push(ImessageNews {
+                        header,
+                        words: None,
+                    });
                 }
-            } else if !seen(&header) {
+            } else if !seen(Some(&verdict)) {
                 let on_record = || {
-                    let when = format!(" at {at}: ");
-                    history.iter().filter_map(turn_context_of).any(|text| {
-                        text.lines().any(|line| {
-                            line.starts_with("[Outgoing iMessage") && line.contains(&when)
-                        })
-                    })
+                    let mut blocks = history.iter().filter_map(turn_context_of);
+                    blocks.any(|block| tells_send_at(block, &at))
                 };
                 let old = self.clock.now_ms().saturating_sub(send.at_ms) > SETTLED_NEWS_MS;
                 // A resumed turn can still rely on words in an older opening it just trimmed.
                 if resuming || !stale_news(send.kind, old, on_record) {
-                    push_line(&mut news, &format!("{header} {words}"));
+                    news.push(ImessageNews {
+                        header,
+                        words: Some(words),
+                    });
                 }
             }
         }
@@ -7501,7 +7629,14 @@ impl Daemon {
             };
             push_line(
                 &mut evidence,
-                &self.imessage_news(req, shared, &sends, &history, history_trust, false)?,
+                &ImessageNews::lines(&self.imessage_news(
+                    req,
+                    shared,
+                    &sends,
+                    &history,
+                    history_trust,
+                    false,
+                )?),
             );
         }
         let view = self.view(req, &shared.arc, &req.session);
@@ -8439,7 +8574,13 @@ impl Daemon {
             .map_or(opened, |(first, _, _)| first);
         let imessage_sends = if req.session.starts_with("imessage:") {
             match shared.arc.checked_sends(&req.session) {
-                Ok(sends) => Some(sends),
+                Ok(sends) => Some(sends_told(
+                    sends,
+                    req,
+                    history_trust,
+                    &history,
+                    original_key.as_deref(),
+                )),
                 Err(error) => return early_err(error.into()),
             }
         } else {
@@ -9390,19 +9531,378 @@ mod approval_durability_tests {
     }
 
     #[test]
+    fn a_turn_that_goes_on_tells_no_send_its_opening_did_not() {
+        let hour = 60 * 60 * 1000;
+        for (made_since, trust, mixed, age_ms) in [
+            // Told to a Family turn only, and too old by now to tell the one who asks next.
+            (false, Trust::Friend, false, SETTLED_NEWS_MS + hour),
+            (false, Trust::Family, true, SETTLED_NEWS_MS + hour),
+            (true, Trust::Friend, false, 0),
+            (true, Trust::Family, false, 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let daemon = Daemon::open(make_test_bundle(dir.path()))
+                .unwrap()
+                .with_tools(Box::new(DeployOnceTool(Arc::default())));
+            let store = daemon.arc_store().unwrap();
+            let key = "send_message:private-job:map";
+            let now = daemon.clock().now_ms();
+            let send = || {
+                let attempt = ouro_arc::SideEffectAttempt {
+                    idempotency_key: key,
+                    action: "sense.outbound",
+                    digest: "synthetic-send",
+                    supports_idempotency: false,
+                    can_reconcile: true,
+                };
+                let payload = json!({
+                    "transport":"imessage", "conversation_id":"chat", "text":"Map attached."
+                });
+                store
+                    .begin_side_effect_with_payload(&attempt, &payload, None, now - age_ms)
+                    .unwrap();
+                store
+                    .unconfirmed_send(key, "The reply took too long.", false, now)
+                    .unwrap();
+            };
+            let ask = |trust, text: &str, inbound: &str| {
+                let mut req = TurnRequest::new("imessage:chat", text);
+                req.trust = trust;
+                req.transport = Some("imessage".into());
+                req.inbound_key = Some(inbound.into());
+                req.group = mixed.then(|| ouro_sense_host::identity::GroupChat {
+                    name: None,
+                    participants: Vec::new(),
+                });
+                req
+            };
+            let answers = |text: &'static str| {
+                ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
+                    Ok(vec![
+                        ModelEvent::TextDelta(text.into()),
+                        ModelEvent::Stop(StopReason::EndTurn),
+                    ])
+                }))
+            };
+            if !made_since {
+                send();
+            }
+            let noted = answers("Noted.");
+            let earlier = ask(Trust::Family, "Which map?", "before-approval");
+            daemon.run_turn(&earlier, &noted).unwrap();
+            let told = |m: &Message| m.text().contains("Map attached.");
+            assert_eq!(noted.requests()[0].messages.iter().any(told), !made_since);
+            if !made_since {
+                let receipt = json!({"external_message_id":"message-2"});
+                store.record_receipt(key, &receipt, now + 1).unwrap();
+            }
+            let paused = SuspendThenOutageModel {
+                outage: AtomicBool::new(false),
+            };
+            let req = ask(trust, "Deploy the update.", "paused-imessage");
+            let approval = daemon.run_turn(&req, &paused).unwrap().approval.unwrap();
+            if made_since {
+                send();
+            }
+            let saved: Vec<Message> =
+                serde_json::from_str(&store.session_history_blob(&req.session).unwrap().unwrap())
+                    .unwrap();
+            let opened = resume::opened(&saved);
+            let opening = turn_context_of(&saved[opened]).unwrap();
+            assert!(!opening.contains("Outgoing iMessage"), "{opening}");
+            let answer = ApprovalAnswer {
+                checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+                digest: approval["digest"].as_str().unwrap().into(),
+                approved: true,
+                actor_trust: Trust::Family,
+            };
+            let model = answers("Deployed.");
+            let ended = daemon
+                .decide_approval(&answer, None, LaneName::Outward, &model)
+                .unwrap();
+            assert_eq!(ended.status, "completed", "{ended:?}");
+            let messages = &model.requests()[0].messages;
+            if !mixed {
+                assert_eq!(turn_context_of(&messages[opened]), Some(opening));
+            }
+            for message in messages {
+                let text = message.text();
+                assert!(!text.contains("Outgoing iMessage"), "{text}");
+            }
+        }
+    }
+
+    /// When a send's fate is recorded, in a turn that waits for an approval and then overflows.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Settled {
+        BeforeTheTurn,
+        InTheFirstStep,
+    }
+
+    struct OverflowRetry {
+        trust: Trust,
+        /// Whether the chat is a group with somebody in it who isn't Family.
+        mixed: bool,
+        body: &'static str,
+        file: bool,
+        settled: Settled,
+        refused: bool,
+    }
+
+    impl OverflowRetry {
+        const VERDICTS: [&str; 3] = [
+            "now confirmed (message message-2)]",
+            "not sent after all: it reached nobody]",
+            "delivery unconfirmed.",
+        ];
+
+        /// What the refused request and its retry told the model, after what holds for each case:
+        /// one verdict, one copy of the words, one question, one approved call and one send.
+        fn run(self) -> [String; 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = make_test_bundle(dir.path());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let daemon = Daemon::open(&root)
+                .unwrap()
+                .with_tools(Box::new(DeployOnceTool(calls.clone())));
+            let store = daemon.arc_store().unwrap();
+            let key = "send_message:private-job:map";
+            let now = daemon.clock().now_ms();
+            let mut payload =
+                json!({"transport":"imessage", "conversation_id":"chat", "text":self.body});
+            if self.file {
+                payload["attachments"] = json!([{"name":"PRIVATE.png"}]);
+            }
+            store
+                .begin_side_effect_with_payload(
+                    &ouro_arc::SideEffectAttempt {
+                        idempotency_key: key,
+                        action: "sense.outbound",
+                        digest: "synthetic-send",
+                        supports_idempotency: false,
+                        can_reconcile: true,
+                    },
+                    &payload,
+                    None,
+                    now,
+                )
+                .unwrap();
+            store
+                .unconfirmed_send(key, "The reply took too long.", false, now)
+                .unwrap();
+            let refused = self.refused;
+            let settle = move |store: &ArcStore| {
+                if refused {
+                    store.refuse_unconfirmed(key, now + 1).unwrap();
+                } else {
+                    let receipt = json!({"external_message_id":"message-2"});
+                    store.record_receipt(key, &receipt, now + 1).unwrap();
+                }
+            };
+            let ask = |text: &str, inbound: &str| {
+                let mut req = TurnRequest::new("imessage:chat", text);
+                req.trust = self.trust;
+                req.transport = Some("imessage".into());
+                req.inbound_key = Some(inbound.into());
+                req.group = self.mixed.then(|| ouro_sense_host::identity::GroupChat {
+                    name: None,
+                    participants: Vec::new(),
+                });
+                req
+            };
+            let noted = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+                Ok(vec![
+                    ModelEvent::TextDelta("Noted.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ])
+            }));
+            daemon
+                .run_turn(&ask("Which map?", "before-approval"), &noted)
+                .unwrap();
+            if self.settled == Settled::BeforeTheTurn {
+                settle(&store);
+            }
+            let paused = SuspendThenOutageModel {
+                outage: AtomicBool::new(false),
+            };
+            let approval = daemon
+                .run_turn(&ask("Deploy the update.", "paused-imessage"), &paused)
+                .unwrap()
+                .approval
+                .unwrap();
+            if self.mixed {
+                let saved = store.session_history_blob("imessage:chat").unwrap();
+                assert!(!saved.unwrap().contains("PRIVATE.png"));
+            }
+            let answer = ApprovalAnswer {
+                checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+                digest: approval["digest"].as_str().unwrap().into(),
+                approved: true,
+                actor_trust: Trust::Family,
+            };
+            let other = ArcStore::open_bundle(&root).unwrap();
+            let in_first_step = self.settled == Settled::InTheFirstStep;
+            let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+                if step == 0 {
+                    if in_first_step {
+                        settle(&other);
+                    }
+                    return Err(ModelError::ContextOverflow("too long".into()));
+                }
+                Ok(vec![
+                    ModelEvent::TextDelta("Deployed.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ])
+            }));
+            let ended = daemon
+                .decide_approval(&answer, None, LaneName::Outward, &model)
+                .unwrap();
+            assert_eq!(ended.status, "completed", "{ended:?}");
+            assert_eq!(ended.overflow_retries, 1, "{ended:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(store.get_side_effect(key).unwrap().unwrap().attempts, 1);
+            let requests = model.requests();
+            assert_eq!(requests.len(), 2);
+            let told = [0, 1].map(|n| {
+                let messages = &requests[n].messages;
+                let asked = messages
+                    .iter()
+                    .filter(|m| m.text().contains("Deploy the update."))
+                    .count();
+                assert_eq!(asked, 1, "request {n}");
+                let blocks: Vec<_> = messages.iter().filter_map(turn_context_of).collect();
+                let context = blocks.join("\n");
+                let after_verdict = format!("] {}", self.body);
+                let bodies = context
+                    .lines()
+                    .filter(|line| *line == self.body || line.ends_with(&after_verdict))
+                    .count();
+                assert_eq!(bodies, 1, "request {n}: {context}");
+                context
+            });
+            let last = usize::from(refused);
+            for (n, verdict) in Self::VERDICTS.iter().enumerate() {
+                let times = told[1].matches(verdict).count();
+                assert_eq!(times, usize::from(n == last), "{verdict}: {}", told[1]);
+            }
+            told
+        }
+    }
+
+    #[test]
+    fn an_overflow_retry_in_a_mixed_group_hides_the_file_and_the_sending_session() {
+        for (trust, mixed, private) in [
+            (Trust::Family, true, false),
+            (Trust::Family, false, true),
+            (Trust::Friend, false, false),
+        ] {
+            let told = OverflowRetry {
+                trust,
+                mixed,
+                body: "Map attached.",
+                file: true,
+                settled: Settled::BeforeTheTurn,
+                refused: false,
+            }
+            .run();
+            for context in told {
+                assert!(context.contains(OverflowRetry::VERDICTS[0]), "{context}");
+                assert_eq!(context.contains("PRIVATE.png"), private, "{context}");
+                assert_eq!(context.contains("private-job"), private, "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_verdict_that_holds_the_words_by_chance_does_not_stand_in_for_them() {
+        for trust in [Trust::Family, Trust::Friend] {
+            for (body, refused) in [("now", false), ("message", false), ("nobody", true)] {
+                OverflowRetry {
+                    trust,
+                    mixed: false,
+                    body,
+                    file: false,
+                    settled: Settled::BeforeTheTurn,
+                    refused,
+                }
+                .run();
+            }
+        }
+    }
+
+    #[test]
+    fn an_overflow_retry_tells_a_verdict_recorded_during_the_refused_step() {
+        for refused in [false, true] {
+            for (trust, mixed) in [
+                (Trust::Family, false),
+                (Trust::Family, true),
+                (Trust::Friend, false),
+            ] {
+                let [first, _] = OverflowRetry {
+                    trust,
+                    mixed,
+                    body: "Map attached.",
+                    file: true,
+                    settled: Settled::InTheFirstStep,
+                    refused,
+                }
+                .run();
+                assert!(first.contains(OverflowRetry::VERDICTS[2]), "{first}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_overflow_retry_completes_a_verdict_whose_words_were_trimmed() {
+        for trust in [Trust::Family, Trust::Friend] {
+            for refused in [false, true] {
+                let [_, retry] = OverflowRetry {
+                    trust,
+                    mixed: false,
+                    body: "Map attached.",
+                    file: false,
+                    settled: Settled::BeforeTheTurn,
+                    refused,
+                }
+                .run();
+                let whole = format!(
+                    "{} Map attached.",
+                    OverflowRetry::VERDICTS[usize::from(refused)]
+                );
+                assert_eq!(retry.matches(&whole).count(), 1, "{retry}");
+                assert_eq!(retry.matches("[Outgoing iMessage").count(), 1, "{retry}");
+            }
+        }
+    }
+
+    #[test]
     fn resumed_imessage_news_requires_the_saved_opening_not_the_guard_start() {
         let dir = tempfile::tempdir().unwrap();
         let daemon = Daemon::open(make_test_bundle(dir.path())).unwrap();
         let req = TurnRequest::new("imessage:chat", "Go on.");
-        let sends = [ouro_arc::Moment {
-            kind: ouro_arc::MomentKind::Sent,
-            key: "synthetic-send".into(),
-            message_id: Some("message-2".into()),
-            session: req.session.clone(),
-            sender: None,
-            text: "Map attached.".into(),
-            at_ms: daemon.clock().now_ms(),
-        }];
+        let store = daemon.arc_store().unwrap();
+        let now = daemon.clock().now_ms();
+        store
+            .begin_side_effect_with_payload(
+                &ouro_arc::SideEffectAttempt {
+                    idempotency_key: "synthetic-send",
+                    action: "sense.outbound",
+                    digest: "synthetic-send",
+                    supports_idempotency: false,
+                    can_reconcile: true,
+                },
+                &json!({
+                    "transport":"imessage", "conversation_id":"chat", "text":"Map attached."
+                }),
+                None,
+                now,
+            )
+            .unwrap();
+        store
+            .unconfirmed_send("synthetic-send", "The reply took too long.", false, now)
+            .unwrap();
+        let sends = store.checked_sends(&req.session).unwrap();
+        assert_eq!(sends.len(), 1);
         let evidence = ResumedImessageEvidence {
             daemon: &daemon,
             req: &req,
