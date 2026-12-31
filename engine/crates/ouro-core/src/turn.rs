@@ -5974,7 +5974,14 @@ fn retry_invalid_request(
         .map(id)
         .filter(|id| seen.insert(id.clone()))
         .collect();
-    if pictures.is_empty() || why.contains("does not support image input") {
+    // One held back for size wasn't in the refused request, so it is no suspect. It stays out of
+    // every try, because it could be damaged too, and may go out in a later step.
+    let held_back: HashSet<_> = (model.held_back_pictures(request).into_iter())
+        .map(id)
+        .collect();
+    let any = !pictures.is_empty();
+    pictures.retain(|id| !held_back.contains(id));
+    if !any || why.contains("does not support image input") {
         let stream = send(&request.repaired())?;
         refused.extend(pictures);
         return Ok(stream);
@@ -5986,26 +5993,20 @@ fn retry_invalid_request(
             other => return other,
         }
     }
-    // One held back for size wasn't in the refused request, so it is no suspect. It stays out of
-    // every try, because it could be damaged too, and may go out in a later step. When only
-    // pictures no provider takes went out, all are tried, so the last try is still words alone.
-    let mut held_back: HashSet<_> = (model.held_back_pictures(request).into_iter())
-        .map(id)
-        .collect();
-    if pictures.iter().all(|id| held_back.contains(id)) {
-        held_back.clear();
+    let mut tries = picture_omissions(&pictures);
+    if tries.is_empty() {
+        tries.push(Vec::new());
     }
-    pictures.retain(|id| !held_back.contains(id));
-    for omitted in picture_omissions(&pictures) {
+    for omitted in tries {
+        let last = omitted.len() == pictures.len();
         let mut candidate = repaired.clone();
         candidate.omit_pictures(|handle| {
             let id = ids.get(handle)?;
-            if omitted.contains(&id.as_str()) {
-                Some(PICTURE_REFUSED)
+            if held_back.contains(id) {
+                Some("newer pictures needed the room")
             } else {
-                held_back
-                    .contains(id)
-                    .then_some("newer pictures needed the room")
+                // The last try is words alone, without even those no provider takes.
+                (last || omitted.contains(&id.as_str())).then_some(PICTURE_REFUSED)
             }
         });
         match send(&candidate) {
@@ -6013,8 +6014,7 @@ fn retry_invalid_request(
                 refused.extend(omitted.into_iter().map(str::to_owned));
                 return Ok(stream);
             }
-            Err(TurnError::Model(ModelError::InvalidRequest(_)))
-                if omitted.len() < pictures.len() => {}
+            Err(TurnError::Model(ModelError::InvalidRequest(_))) if !last => {}
             Err(e) => return Err(e),
         }
     }

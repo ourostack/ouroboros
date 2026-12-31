@@ -1848,6 +1848,9 @@ pub(crate) struct SessionMediaExecutor<'a> {
     loaded: Mutex<HashMap<String, std::result::Result<String, &'static str>>>,
     /// The most image bytes a request carries, lowered to what a refusing provider then took.
     image_bytes: AtomicUsize,
+    /// The messages of the last request with pictures the provider refused for what it holds, as
+    /// they went out. An overflow leaves out more than a fresh cut to `image_bytes` would tell.
+    refused: Mutex<Vec<Message>>,
 }
 
 impl<'a> SessionMediaExecutor<'a> {
@@ -1864,6 +1867,7 @@ impl<'a> SessionMediaExecutor<'a> {
             clock,
             loaded: Mutex::new(HashMap::new()),
             image_bytes: AtomicUsize::new(MAX_REQUEST_IMAGE_BYTES),
+            refused: Mutex::default(),
         }
     }
 
@@ -1984,10 +1988,9 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
     fn held_back_pictures(&self, request: &ModelRequest) -> Vec<String> {
         let (request, _) = self.materialized_request(request);
         let mut pictures = self.inner.picture_handles(&request);
-        let mut messages = request.into_owned().messages;
-        self.fit(&mut messages, self.image_bytes.load(Ordering::SeqCst));
+        let refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
         // A picture that is in the history twice still goes out while its newer copy does.
-        let sent: HashSet<_> = messages.iter().flat_map(Message::media_handles).collect();
+        let sent: HashSet<_> = refused.iter().flat_map(Message::media_handles).collect();
         pictures.retain(|handle| !sent.contains(handle.as_str()));
         pictures
     }
@@ -2031,6 +2034,10 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
                     let fits = matches!(answer, Ok(_) | Err(ModelError::InvalidRequest(_)));
                     if fits && sent > 0 {
                         self.image_bytes.store(limit, Ordering::SeqCst);
+                    }
+                    if matches!(answer, Err(ModelError::InvalidRequest(_))) {
+                        *self.refused.lock().unwrap_or_else(PoisonError::into_inner) =
+                            request.messages;
                     }
                     return answer;
                 }

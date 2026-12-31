@@ -1304,9 +1304,9 @@ pub trait ModelExecutor: Send + Sync {
             .collect()
     }
 
-    /// The [`Self::picture_handles`] that [`Self::complete`] leaves out of `request` to keep it
-    /// small enough. None of them made the provider refuse it, but one can go out once another
-    /// picture is left out.
+    /// The [`Self::picture_handles`] of `request`, just refused, that [`Self::complete`] had left
+    /// out to keep it small enough. None of them made the provider refuse it, but one can go out
+    /// once another picture is left out.
     fn held_back_pictures(&self, _request: &ModelRequest) -> Vec<String> {
         Vec::new()
     }

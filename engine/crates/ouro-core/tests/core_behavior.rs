@@ -12653,6 +12653,83 @@ fn pictures_no_provider_takes_do_not_make_a_good_one_go_with_a_bad_one() {
 }
 
 #[test]
+fn the_last_try_is_words_alone_even_beside_pictures_no_provider_takes() {
+    struct WordsOnly;
+    impl ModelExecutor for WordsOnly {
+        fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            if (req.messages.iter().flat_map(Message::media_handles)).count() > 0 {
+                return Err(ModelError::InvalidRequest("HTTP 400: bad image".into()));
+            }
+            Ok(Box::new(say("I can't see it").into_iter().map(Ok)))
+        }
+    }
+    let rig = Rig::new(vec![]);
+    let deps = TurnDeps {
+        model: &WordsOnly,
+        ..rig.deps()
+    };
+    // 8001 px wide.
+    let wide = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAH0EAAAAKCAYAAAAA=";
+    let pictures = [wide, "bad"]
+        .map(|handle| ContentBlock::media(handle, "image/png", None))
+        .to_vec();
+    let out = run_turn(&deps, &cfg(), &mut vec![], Message::user(pictures)).unwrap();
+    assert!(matches!(out, TurnOutcome::Completed { .. }));
+}
+
+#[test]
+fn a_picture_held_back_for_size_is_not_remembered_as_refused() {
+    /// Holds "old" back in the first step, and refuses the pictures it sent.
+    struct Small {
+        why: &'static str,
+        seen: Mutex<Vec<Vec<String>>>,
+    }
+    impl ModelExecutor for Small {
+        fn held_back_pictures(&self, _: &ModelRequest) -> Vec<String> {
+            vec!["old".into()]
+        }
+        fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            let shown: Vec<_> = (req.messages.iter().flat_map(Message::media_handles))
+                .map(str::to_owned)
+                .collect();
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(shown.clone());
+            if shown.iter().any(|h| h == "new") {
+                return Err(ModelError::InvalidRequest(self.why.into()));
+            }
+            let events = if seen
+                .iter()
+                .filter(|s| !s.iter().any(|h| h == "new"))
+                .count()
+                == 1
+            {
+                call("next", "look", json!({}))
+            } else {
+                say("done")
+            };
+            Ok(Box::new(events.into_iter().map(Ok)))
+        }
+    }
+    for why in ["this model does not support image input", "bad image"] {
+        let rig = Rig::new(vec![]);
+        let model = Small {
+            why,
+            seen: Mutex::default(),
+        };
+        let deps = TurnDeps {
+            model: &model,
+            ..rig.deps()
+        };
+        let pictures = ["old", "new"]
+            .map(|handle| ContentBlock::media(handle, "image/png", None))
+            .to_vec();
+        run_turn(&deps, &cfg(), &mut vec![], Message::user(pictures)).unwrap();
+        let seen = model.seen.lock().unwrap();
+        assert_eq!(seen.last().unwrap(), &["old"], "{why}");
+    }
+}
+
+#[test]
 fn two_refused_pictures_stay_out_across_approval() {
     let rig = Rig::new(vec![
         call("pay", "send_money", json!({"amount": 5})),
