@@ -12,7 +12,7 @@ set -uo pipefail
 
 workflow=cargo-off-host.yml
 os=ubuntu-latest
-remote_only= private=
+remote_only= private= sent=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --remote-only) remote_only=1 ;;
@@ -28,7 +28,12 @@ private_notice() {
 }
 stop() {
   say "$*"
-  [ -n "$remote_only" ] || say "To run it on this Mac instead: cargo on-host $quoted_args"
+  if [ -n "$remote_only" ]; then exit 1; fi
+  if [ -n "$sent" ]; then
+    say "To run it on GitHub again: cargo ${private:+--private }${selector:+$selector }$quoted_args"
+  else
+    say "To run it on this Mac instead: cargo on-host $quoted_args"
+  fi
   exit 1
 }
 here() {
@@ -268,7 +273,7 @@ reply=$(jq -n --arg sha "$sha" --arg os "$os" --arg dir "${dir:-.}" --arg args "
   --arg seed "${OURO_SIM_SEED-}" --arg seeds "${OURO_SIM_SEEDS-}" \
   '{ref: "main", return_run_details: true, inputs: {sha: $sha, os: $os, dir: $dir, args: $args, "sim-seed": $seed, "sim-seeds": $seeds}}' |
   network gh api -X POST "repos/$repo/actions/workflows/$workflow/dispatches" --input - --jq .workflow_run_id) && [[ "$reply" =~ ^[1-9][0-9]*$ ]] || exit 1
-url=https://github.com/$repo/actions/runs/$reply run=$reply dispatching=
+url=https://github.com/$repo/actions/runs/$reply run=$reply dispatching= sent=1
 say "running on $os: $url"
 
 start_wait() {
