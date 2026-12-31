@@ -759,6 +759,27 @@ impl ArcStore {
         self.read_transaction(|tx| refused_in(tx, key))
     }
 
+    /// An approval closes the original attempt before the answer runs. While the
+    /// answer or its recovery is in flight, it can still refuse the original key.
+    pub fn turn_awaits_outcome(&self, key: &str) -> Result<bool> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM turn_attempts WHERE inbound_key = ?1 AND status IN ('running', 'pending')
+                    UNION ALL
+                    SELECT 1 FROM side_effect_payloads p
+                    JOIN turn_attempts t ON t.inbound_key = substr(p.idempotency_key, length('decisions:turn:') + 1)
+                    WHERE p.idempotency_key GLOB 'decisions:turn:*'
+                      AND t.status IN ('running', 'pending')
+                      AND json_extract(p.payload, '$.kind') = 'approval'
+                      AND json_extract(p.payload, '$.origin.key') = ?1
+                )",
+                [key],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// Return only the marked turns in the history being read, including interleaved attempts.
     pub fn refused_keys(&self, keys: &[&str]) -> Result<std::collections::HashSet<String>> {
         self.read_transaction(|tx| {
@@ -1256,6 +1277,29 @@ impl ArcStore {
         error: &str,
         max_attempts: u32,
     ) -> Result<TurnStatus> {
+        self.fail_attempt(inbound_key, error, max_attempts, TurnStatus::Abandoned)
+    }
+
+    /// [`Self::fail_turn`] when a clean start still answers for a turn out of attempts. That start
+    /// can be refused, and then what the turn read is hidden with it, so until it ends the turn
+    /// isn't over: it stays `running`, and `Abandoned` tells the caller to abandon it afterwards.
+    pub fn fail_turn_before_clean_start(
+        &self,
+        inbound_key: &str,
+        error: &str,
+        max_attempts: u32,
+    ) -> Result<TurnStatus> {
+        self.fail_attempt(inbound_key, error, max_attempts, TurnStatus::Running)
+    }
+
+    /// `at_bound` is what the journal says of a turn out of attempts.
+    fn fail_attempt(
+        &self,
+        inbound_key: &str,
+        error: &str,
+        max_attempts: u32,
+        at_bound: TurnStatus,
+    ) -> Result<TurnStatus> {
         self.transaction(|tx| {
             if refused_in(tx, inbound_key)? {
                 return Ok(TurnStatus::Completed);
@@ -1267,12 +1311,12 @@ impl ArcStore {
             if finish_deferred_stop(tx, inbound_key, turn.attempts)? {
                 return Ok(TurnStatus::Completed);
             }
-            let next = if turn.fruitless >= max_attempts {
-                TurnStatus::Abandoned
+            let (kept, next) = if turn.fruitless >= max_attempts {
+                (at_bound, TurnStatus::Abandoned)
             } else {
-                TurnStatus::Pending
+                (TurnStatus::Pending, TurnStatus::Pending)
             };
-            set_turn(tx, inbound_key, next, turn.attempts, None, Some(error))?;
+            set_turn(tx, inbound_key, kept, turn.attempts, None, Some(error))?;
             Ok(next)
         })
     }

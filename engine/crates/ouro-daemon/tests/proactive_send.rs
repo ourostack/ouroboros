@@ -173,6 +173,7 @@ struct Hold {
 #[derive(Default)]
 struct SeeingModel {
     requests: Mutex<Vec<ModelRequest>>,
+    after_hold: Mutex<Option<ouro_mind::testing::ScriptedModel>>,
     hold: Mutex<Hold>,
     hold_changed: Condvar,
 }
@@ -218,6 +219,9 @@ impl ModelExecutor for SeeingModel {
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         self.requests.lock().unwrap().push(request.clone());
+        if let Some(model) = self.after_hold.lock().unwrap().as_ref() {
+            return model.complete(request, cancel);
+        }
         let held = request
             .messages
             .last()
@@ -734,6 +738,18 @@ impl World {
         clock: Arc<dyn ouro_core::Clock>,
         sense: &str,
     ) -> Self {
+        Self::hosted(dir, clock, sense, |daemon, model| {
+            build_sense_host(daemon, model, LaneName::Outward, vec![]).unwrap()
+        })
+    }
+
+    /// With the sense host that `host` makes.
+    fn hosted(
+        dir: tempfile::TempDir,
+        clock: Arc<dyn ouro_core::Clock>,
+        sense: &str,
+        host: impl FnOnce(Arc<Daemon>, Arc<SeeingModel>) -> Host,
+    ) -> Self {
         let root = bundle(dir.path());
         if sense == "a2a" {
             let path = root.join("agent.json");
@@ -748,14 +764,7 @@ impl World {
                 .with_extra_tools(Arc::new(Book)),
         );
         let model = Arc::new(SeeingModel::default());
-        let executor: Arc<dyn ModelExecutor> = model.clone();
-        let host = build_sense_host(
-            Arc::clone(&daemon),
-            Arc::clone(&executor),
-            LaneName::Outward,
-            vec![],
-        )
-        .unwrap();
+        let host = host(Arc::clone(&daemon), Arc::clone(&model));
         // A control server would attach it too, and start a scheduler that takes the due tasks a
         // test means to run with its own.
         daemon.attach_sense_host(host.clone());
@@ -3117,3 +3126,5 @@ fn an_approval_nobody_answers_tells_its_job() {
             .contains("approved and denied nothing")
     );
 }
+
+mod handed_sends;

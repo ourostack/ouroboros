@@ -600,29 +600,65 @@ impl PendingRecord {
             .unwrap_or_else(|| recorded_text(&self.via, &self.text))
     }
 
-    fn settled(&self, arc: &ArcStore, history: &[Message]) -> ouro_arc::Result<bool> {
+    fn settlement(
+        &self,
+        arc: &ArcStore,
+        history: &[Message],
+        finished: Option<&str>,
+    ) -> ouro_arc::Result<Settlement> {
         let id = self.history_id();
         if self.note && arc.refused_steer_read(&id)?.is_some() {
-            return Ok(true);
+            return Ok(Settlement::Recorded);
         }
-        for message in history.iter().rev().filter(|m| holds_note(m, &id)) {
-            // A refused turn disappears from later prompts. Its guidance cannot stand
-            // in for a delivered send, which remains visible independently of the turn.
-            if !self.note
-                && let Some(key) = crate::resume::turn_key(message)
-                && arc.turn_refused(key)?
-            {
+        let mut refused = None;
+        for (index, message) in history.iter().enumerate().rev() {
+            if !holds_note(message, &id) {
                 continue;
             }
-            return Ok(true);
+            // Approval can checkpoint the ID on a continuation. Like hide_refused, follow
+            // the nearest opening, but never hide a send recorded independently of a turn.
+            if !self.note
+                && !message.proactive_outbound
+                && let Some(key) = history[..=index]
+                    .iter()
+                    .rev()
+                    .find_map(crate::resume::turn_key)
+            {
+                // A pending retry can still refuse. For an approval the original
+                // attempt is already completed: retirement records the IDs read
+                // before the host commits the refusal. Unread IDs aren't receipts.
+                let awaiting = finished != Some(key)
+                    && (arc.turn_awaits_outcome(key)?
+                        || arc.refused_steer_read(&id)? == Some(true));
+                if arc.turn_refused(key)? {
+                    refused = Some(index);
+                    continue;
+                }
+                if awaiting {
+                    return Ok(Settlement::AwaitingDecision);
+                }
+            }
+            return Ok(Settlement::Recorded);
+        }
+        if let Some(index) = refused {
+            let next = (index + 1..history.len())
+                .find(|&i| {
+                    history[i].proactive_outbound || crate::resume::turn_key(&history[i]).is_some()
+                })
+                .unwrap_or(history.len());
+            return Ok(Settlement::Refused(next));
         }
         // Only pre-ID writers could have checkpointed the words alone. A person
         // quoting the notice is not evidence that a turn took a new delivery.
-        Ok(!self.tracks_note_id
+        if !self.tracks_note_id
             && self
                 .guidance
                 .as_deref()
-                .is_some_and(|text| holds_guidance(history, text)))
+                .is_some_and(|text| holds_guidance(history, text))
+        {
+            return Ok(Settlement::Recorded);
+        }
+        Ok(Settlement::Missing)
     }
 
     fn message(&self) -> Message {
@@ -633,6 +669,65 @@ impl PendingRecord {
         Message::assistant_text(self.words())
             .with_proactive_outbound()
             .with_id(self.history_id())
+    }
+}
+
+/// What the chat's history says became of a send that is still waiting.
+enum Settlement {
+    Missing,
+    Recorded,
+    /// Restore a refused turn's send before any later turn or send that reached the
+    /// history while the host was committing the refusal.
+    Refused(usize),
+    /// A turn took the guidance, but the host can still hide it on refusal. Only this
+    /// send waits: the chat hears the later ones meanwhile.
+    AwaitingDecision,
+}
+
+/// When a cut splits a turn, keep the send IDs with their surviving lines. Never carry a
+/// note, or use a quote in a later turn as evidence of the earlier delivery.
+pub(crate) fn keep_send_ids(dropped: &[Message], kept: &mut [Message]) {
+    use std::collections::{HashMap, VecDeque};
+
+    let opening = |m: &Message| crate::resume::turn_key(m).is_some();
+    let start = dropped.iter().rposition(opening).unwrap_or(0);
+    let dropped = &dropped[start..];
+    // Two sends can have identical words and time. A resumed checkpoint, on the
+    // other hand, can list the same delivery again.
+    let mut ids: HashMap<_, VecDeque<_>> = HashMap::new();
+    for id in dropped.iter().flat_map(|m| &m.read_notes) {
+        if let Some((_, hash)) = id.strip_prefix(SEND_MARK).and_then(|s| s.split_once(':')) {
+            let deliveries = ids.entry(hash).or_default();
+            if !deliveries.contains(&id) {
+                deliveries.push_back(id);
+            }
+        }
+    }
+    if ids.is_empty() {
+        return;
+    }
+    // Account for lines that went with the opening before matching any that stayed.
+    let mut take = |block: &ContentBlock| match block {
+        ContentBlock::Text { text, .. } if text.starts_with(SENT_PREFIX) => {
+            ids.get_mut(digest(text).as_str())?.pop_front()
+        }
+        _ => None,
+    };
+    for message in dropped.iter().filter(|m| m.role == Role::User) {
+        for block in &message.content {
+            take(block);
+        }
+    }
+    for message in kept
+        .iter_mut()
+        .take_while(|m| !opening(m))
+        .filter(|m| m.role == Role::User)
+    {
+        for id in message.content.iter().filter_map(&mut take) {
+            if !message.read_notes.contains(id) {
+                message.read_notes.push(id.clone());
+            }
+        }
     }
 }
 
@@ -782,8 +877,13 @@ pub(crate) fn waiting_guidance(
         let pending = load_pending(root, session)?;
         let mut ready = Vec::new();
         for (_, record) in pending {
-            if record.settled(arc, history).map_err(|e| e.to_string())? {
-                continue;
+            match record
+                .settlement(arc, history, None)
+                .map_err(|e| e.to_string())?
+            {
+                // Either way the history already holds it.
+                Settlement::Recorded | Settlement::AwaitingDecision => continue,
+                Settlement::Missing | Settlement::Refused(_) => {}
             }
             let id = record.history_id();
             // Left in the queue: the history keeps it once the turn is over.
@@ -811,14 +911,25 @@ pub(crate) fn waiting_guidance(
 
 /// Appends every record waiting for `session` to its authoritative SQLite history, oldest first,
 /// and returns their delivery ids. A record whose guidance the history already holds (a running
-/// turn took it) is done without a second copy. The caller must hold the session's lock. While the history
-/// ends in a tool call still waiting for its result OR ANY unresolved approval checkpoint exists
+/// turn took it) is done without a second copy, once that turn can no longer be refused.
+/// The caller must hold the session's lock. While the history ends in a tool call still waiting for its result OR ANY unresolved approval checkpoint exists
 /// in SQLite for `session`, the records keep waiting untouched, because resuming that approval
 /// needs the turn boundary and history generation to stay intact.
 pub(crate) fn drain_pending_with_store(
     bundle_root: &Path,
     arc: &ArcStore,
     session: &str,
+) -> Result<Vec<String>, String> {
+    drain_at_boundary(bundle_root, arc, session, None)
+}
+
+/// Only the runner committing its own successful turn can vouch for that key
+/// before the host has journaled the result.
+pub(crate) fn drain_at_boundary(
+    bundle_root: &Path,
+    arc: &ArcStore,
+    session: &str,
+    finished: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let pending = load_pending(bundle_root, session)?;
     if pending.is_empty() {
@@ -827,7 +938,17 @@ pub(crate) fn drain_pending_with_store(
     let history_path = session_history_path(bundle_root, session);
     const MAX_CAS_RETRIES: usize = 8;
     let mut committed = false;
+    let mut undecided = Vec::new();
     for _ in 0..MAX_CAS_RETRIES {
+        undecided.clear();
+        // Even a guidance-only drain (no history CAS) must respect live approvals.
+        if !arc
+            .list_session_approvals(session)
+            .map_err(|e| e.to_string())?
+            .is_empty()
+        {
+            return Ok(Vec::new());
+        }
         let loaded =
             load_session_history_authoritative(arc, session, bundle_root).map_err(|e| {
                 format!(
@@ -843,14 +964,23 @@ pub(crate) fn drain_pending_with_store(
             return Ok(Vec::new());
         }
         let before = history.len();
-        for (_, record) in &pending {
-            if record
-                .settled(arc, &history[..before])
+        let mut restored = Vec::new();
+        for (path, record) in &pending {
+            match record
+                .settlement(arc, &history[..before], finished)
                 .map_err(|e| e.to_string())?
             {
-                continue;
+                Settlement::Recorded => continue,
+                Settlement::AwaitingDecision => undecided.push(path.clone()),
+                Settlement::Refused(at) if at < before => restored.push((at, record.message())),
+                Settlement::Missing | Settlement::Refused(_) => history.push(record.message()),
             }
-            history.push(record.message());
+        }
+        // Keep the original indexes for all settlement reads and the order of
+        // simultaneous sends at the same boundary.
+        restored.sort_by_key(|(at, _)| *at);
+        for (at, message) in restored.into_iter().rev() {
+            history.insert(at, message);
         }
         if history.len() == before {
             committed = true;
@@ -878,12 +1008,14 @@ pub(crate) fn drain_pending_with_store(
              concurrent history updates exceeded CAS retries"
         ));
     }
-    for (path, _) in &pending {
-        let _ = std::fs::remove_file(path);
-    }
-    Ok(pending
+    let settled = pending
         .into_iter()
-        .map(|(_, record)| record.delivery_id)
+        .filter(|(path, _)| !undecided.contains(path));
+    Ok(settled
+        .map(|(path, record)| {
+            let _ = std::fs::remove_file(path);
+            record.delivery_id
+        })
         .collect())
 }
 
@@ -1246,10 +1378,37 @@ mod tests {
                 1_000,
             )
             .unwrap();
-        store.begin_turn("refused", 1, 1_000).unwrap();
+        store.begin_turn("refused", 2, 1_000).unwrap();
+        // The runner returned, but the host has not journaled the refusal yet.
+        // A second sender draining the same chat must not claim the first line.
+        let mut second = record(session, "later", "another send", 1_500);
+        second.guidance = Some(live_guidance("send_message", None, 1_500, "another send"));
+        second.tracks_note_id = true;
+        write_pending(root, &second).unwrap();
+        let waiting = || -> Vec<_> {
+            let records = load_pending(root, session).unwrap();
+            records.into_iter().map(|(_, p)| p).collect()
+        };
+        assert_eq!(
+            drain_pending_with_store(root, &store, session).unwrap(),
+            ["later"]
+        );
+        assert_eq!(waiting(), [pending.clone()]);
+        store.fail_turn("refused", "offline", 2).unwrap();
+        assert!(
+            drain_pending_with_store(root, &store, session)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(waiting(), [pending.clone()]);
+        store.begin_turn("refused", 2, 1_900).unwrap();
         store
             .refuse_turn("refused", "safety", None, &[], &Default::default(), 2_000)
             .unwrap();
+        drain_pending_with_store(root, &store, session).unwrap();
+        // A crash after the append left the file behind. The independent record is
+        // still visible even though the nearest turn was refused.
+        write_pending(root, &pending).unwrap();
         drain_pending_with_store(root, &store, session).unwrap();
         let mut saved = load_session_history_authoritative(&store, session, root)
             .unwrap()
@@ -1257,8 +1416,70 @@ mod tests {
         crate::resume::hide_refused(&store, &mut saved).unwrap();
         assert_eq!(
             ouro_core::message::sendable_messages(&saved),
-            [pending.message()]
+            [pending.message(), second.message()]
         );
+    }
+
+    #[test]
+    fn an_undecided_send_does_not_hide_a_later_one_from_a_retry_or_another_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = ArcStore::open_bundle(root).unwrap();
+        let session = "imessage:bridge";
+        store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "imessage",
+                    idempotency_key: "first",
+                    payload: &json!({"session": session}),
+                },
+                1,
+            )
+            .unwrap();
+        store.begin_turn("first", 2, 1).unwrap();
+        let mut opening = Message::user_text("earlier").with_id("turn:first");
+        for (key, time) in [("one", 2), ("two", 3)] {
+            let mut pending = record(session, key, key, time);
+            pending.guidance = Some(live_guidance("send_message", None, time, key));
+            pending.tracks_note_id = true;
+            if key == "one" {
+                opening.read_notes.push(pending.history_id());
+                opening.content.push(ContentBlock::text(pending.words()));
+            }
+            write_pending(root, &pending).unwrap();
+        }
+        let two = live_guidance("send_message", None, 3, "two");
+        let other = Message::user_text("competing").with_id("turn:other");
+        for history in [vec![opening.clone()], vec![opening, other]] {
+            let cancel = CancelToken::new();
+            let mut news = waiting_guidance(root, &store, session, Trust::Family, &cancel);
+            assert_eq!(news(&history).unwrap(), std::slice::from_ref(&two));
+        }
+    }
+
+    #[test]
+    fn a_trim_never_transfers_a_delivery_id_to_a_quote() {
+        let gone = live_guidance("send_message", None, 1_000, "Gone.");
+        let kept = live_guidance("send_message", None, 2_000, "Kept.");
+        let id = send_id("second", &kept);
+        let mut opening = Message::user_text("start").with_id("turn:one");
+        opening.read_notes = vec![send_id("first", &gone), id.clone(), "note:helper:1".into()];
+        let mut continuation = Message::user_text(ouro_core::turn::CONTINUE_PROMPT);
+        continuation.read_notes = opening.read_notes.clone();
+        let dropped = [opening, Message::user_text(&gone), continuation];
+        let mut tail = [
+            Message::user_text(&gone),
+            Message::user_text(&kept),
+            Message::user_text(&kept).with_id("turn:two"),
+        ];
+        keep_send_ids(&dropped, &mut tail);
+        assert!(tail[0].read_notes.is_empty());
+        assert_eq!(tail[1].read_notes, [id]);
+        assert!(tail[2].read_notes.is_empty());
+        // A second cut takes the genuine line, leaving just the next turn's exact quote.
+        let (dropped, quote) = tail.split_at_mut(2);
+        keep_send_ids(dropped, quote);
+        assert!(!TakenSends::of(quote).holds(&kept));
     }
 
     #[test]
