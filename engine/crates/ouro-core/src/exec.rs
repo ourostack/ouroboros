@@ -1108,6 +1108,9 @@ pub struct ModelFallback {
     /// Every model asked before it, `from` first. Each is asked once.
     #[serde(default)]
     pub tried: Vec<TriedModel>,
+    /// Who is asked after `to`, in order.
+    #[serde(default)]
+    pub then: Vec<String>,
 }
 
 /// A model that didn't answer a blocked turn.
@@ -1119,7 +1122,7 @@ pub struct TriedModel {
 }
 
 impl TriedModel {
-    /// It couldn't take the request at all: not available, or too long or unreadable for it.
+    /// It gave no answer to the request at all: not available, out of reach, or too long for it.
     pub const NOT_ASKED: &'static str = "could_not_take_it";
 
     /// What became of it, as the agent is told.
@@ -1137,6 +1140,21 @@ impl TriedModel {
 }
 
 impl ModelFallback {
+    /// Passes over `to`, which could not be reached. Who is asked instead is `None` when nobody is
+    /// left.
+    pub fn passed_over(mut self) -> (Vec<TriedModel>, Option<Self>) {
+        self.tried.push(TriedModel {
+            model: std::mem::take(&mut self.to),
+            outcome: TriedModel::NOT_ASKED.into(),
+        });
+        let tried = self.tried.clone();
+        if self.then.is_empty() {
+            return (tried, None);
+        }
+        self.to = self.then.remove(0);
+        (tried, Some(self))
+    }
+
     /// What the model that stands in is told. It says so to the person itself, in its own words.
     pub fn note(&self) -> String {
         let tried: Vec<_> = self.tried.iter().map(TriedModel::describe).collect();
@@ -1304,7 +1322,7 @@ pub enum ModelError {
     #[error("the model refused the turn")]
     RefusedForNow {
         category: String,
-        fallback: ModelFallback,
+        fallback: Box<ModelFallback>,
     },
     #[error("rate limited by the model provider{}", asked_wait(*.retry_after_ms))]
     RateLimited { retry_after_ms: Option<u64> },

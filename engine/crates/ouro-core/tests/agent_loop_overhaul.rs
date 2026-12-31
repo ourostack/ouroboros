@@ -1341,12 +1341,13 @@ fn blocked_at(n: usize) -> Reply {
     };
     Err(ModelError::RefusedForNow {
         category: "cyber".into(),
-        fallback: ouro_core::ModelFallback {
+        fallback: Box::new(ouro_core::ModelFallback {
             from: MODELS[0].into(),
             to: MODELS[n].into(),
             answered: false,
             tried: MODELS[..n].iter().map(tried).collect(),
-        },
+            then: MODELS[n + 1..].iter().map(|m| (*m).into()).collect(),
+        }),
     })
 }
 
@@ -1463,6 +1464,46 @@ fn a_turn_nobody_takes_ends_as_blocked_and_no_model_is_asked_twice() {
         assert!(refused, "{error:?}");
         assert_eq!(rig.model.requests().len(), asked);
     }
+}
+
+/// One out of reach doesn't hold up the others, or send the turn back to who blocked it.
+#[test]
+fn a_stand_in_out_of_reach_is_passed_over() {
+    let busy = || Err(ModelError::Unavailable("busy".into()));
+    let user = || Message::user_text("go");
+    let rig = Rig::new(Scripted::with_replies(vec![
+        blocked(),
+        busy(),
+        Ok(say("Hi.")),
+    ]));
+    run_turn(&rig.deps(), &cfg(), &mut Vec::new(), user()).unwrap();
+    let last = &rig.model.requests()[2];
+    assert_eq!(last.fallback.as_ref().unwrap().to, MODELS[2]);
+    assert!(told(last).contains("Claude Opus 5: couldn't take the request"));
+
+    // With nobody left the block stands, and whoever tells the person knows who was asked.
+    let rig = Rig::new(Scripted::with_replies(vec![
+        blocked(),
+        busy(),
+        busy(),
+        busy(),
+    ]));
+    let error = run_turn(&rig.deps(), &cfg(), &mut Vec::new(), user()).unwrap_err();
+    assert!(matches!(error, TurnError::Model(ModelError::Refused(c)) if c == "cyber"));
+    assert_eq!(rig.model.requests().len(), 4);
+    let asked: Vec<_> = (rig.deps().cancel.models_tried().into_iter())
+        .map(|t| t.model)
+        .collect();
+    assert_eq!(asked, MODELS);
+
+    // Once it has answered, an outage is only that.
+    let read = Ok(calls(&[("t1", "read", json!({"tag": "a"}))]));
+    let rig = Rig::new(Scripted::with_replies(vec![blocked(), read, busy()]));
+    let error = run_turn(&rig.deps(), &cfg(), &mut Vec::new(), user()).unwrap_err();
+    assert!(matches!(
+        error,
+        TurnError::Model(ModelError::Unavailable(_))
+    ));
 }
 
 /// Blocked partway through its first words, which the reader may have on screen already.

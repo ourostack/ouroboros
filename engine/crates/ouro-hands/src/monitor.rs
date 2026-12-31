@@ -177,6 +177,7 @@ impl Request {
         };
         let (target_sense, target_conversation_id) = self.target.clone().unzip();
         let task = ScheduledTask {
+            target_in_reply_to: None,
             id: id.clone(),
             title,
             prompt: self.prompt,

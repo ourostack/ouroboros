@@ -273,6 +273,7 @@ struct TellsOneChat {
     tools: Arc<dyn ToolExecutor>,
     sense: String,
     chat: String,
+    under: Option<String>,
 }
 
 impl ToolExecutor for TellsOneChat {
@@ -297,7 +298,17 @@ impl ToolExecutor for TellsOneChat {
         }
         match hands::tools::destination(&call.input) {
             Ok(to) if to.sense == self.sense && to.conversation_id == self.chat => {
-                self.tools.execute_cancellable(call, ctx, cancel)
+                // Words only, and where they wrote.
+                let mut call = call.clone();
+                if let Some(input) = call.input.as_object_mut() {
+                    input.retain(|k, _| {
+                        matches!(k.as_str(), "sense" | "conversation_id" | "text" | "as_said")
+                    });
+                    if let Some(under) = &self.under {
+                        input.insert("in_reply_to".into(), under.as_str().into());
+                    }
+                }
+                self.tools.execute_cancellable(&call, ctx, cancel)
             }
             Ok(_) => ToolOutcome::error("this turn writes only to its delivery target"),
             Err(why) => ToolOutcome::error(why),
@@ -7237,7 +7248,8 @@ impl Daemon {
         let tells = match refusal {
             Some(id) => (shared.arc.get_scheduled_task(id)?).and_then(|task| {
                 let task = task.body;
-                task.target_sense.zip(task.target_conversation_id)
+                let under = task.target_in_reply_to;
+                (task.target_sense.zip(task.target_conversation_id)).map(|to| (to, under))
             }),
             None => None,
         };
@@ -7383,7 +7395,7 @@ impl Daemon {
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
-        } else if let Some((sense, chat)) = tells {
+        } else if let Some(((sense, chat), under)) = tells {
             Arc::new(CompositeTools::new(vec![
                 rest.clone(),
                 rest.watch(Arc::new(TellsOneChat {
@@ -7396,6 +7408,7 @@ impl Daemon {
                     ),
                     sense,
                     chat,
+                    under,
                 })),
             ]))
         } else {

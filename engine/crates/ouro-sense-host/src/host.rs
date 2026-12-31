@@ -3935,8 +3935,9 @@ impl Host {
                 if tells {
                     self.inner.tells.store(true, Ordering::SeqCst);
                     if let (Some(id), Some(shown)) = (stream_id, stream) {
-                        // Finishes what they saw it begin. What follows is a message of its own.
-                        self.deliver_notice(
+                        // Ends the display of what they saw it begin, which is no answer and isn't
+                        // kept. What follows is a message of its own.
+                        let _ = self.send_outbound_unjournaled(
                             ctx,
                             OutboundKind::StreamFinal,
                             Some(id),

@@ -122,20 +122,22 @@ pub(crate) fn naming_fallback(
                 Some(all) => (all.iter().find(|o| plain(&o.id) == *to)).map(|o| o.id.clone()),
             });
         let others = other_makers(&from, offered.as_deref().unwrap_or_default());
-        let next = own
+        let mut then: Vec<String> = own
             .chain(others.into_iter().map(str::to_string))
-            .find(|id| is_new(id));
-        match next {
-            Some(to) => ModelError::RefusedForNow {
+            .filter(|id| is_new(id))
+            .collect();
+        match then.is_empty() {
+            false => ModelError::RefusedForNow {
                 category,
-                fallback: ModelFallback {
+                fallback: Box::new(ModelFallback {
                     from: from.clone(),
-                    to,
+                    to: then.remove(0),
                     answered: false,
                     tried,
-                },
+                    then,
+                }),
             },
-            None => ModelError::Refused(category),
+            true => ModelError::Refused(category),
         }
     };
     match answer {
@@ -185,7 +187,7 @@ mod tests {
                 Some(ModelError::RefusedForNow { fallback, .. }) => {
                     assert_eq!(fallback.tried.len(), n + 1);
                     asked.push(fallback.to.clone());
-                    request.fallback = Some(fallback);
+                    request.fallback = Some(*fallback);
                 }
                 end => {
                     let tried = cancel.models_tried();
@@ -244,7 +246,7 @@ mod tests {
         ] {
             let kept = ModelError::Refused(kept.into());
             assert_eq!(
-                asked("claude-opus-5.6", &[kept.clone()], Some(all()))
+                asked("claude-opus-5.6", std::slice::from_ref(&kept), Some(all()))
                     .0
                     .len(),
                 1
@@ -258,7 +260,7 @@ mod tests {
     fn an_error_that_is_no_block_is_left_as_it_is() {
         let down = ModelError::Unavailable("down".into());
         assert_eq!(
-            asked("claude-opus-5.6", &[down.clone()], Some(all())),
+            asked("claude-opus-5.6", std::slice::from_ref(&down), Some(all())),
             (vec!["claude-opus-5.6".into()], down)
         );
     }

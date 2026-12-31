@@ -6029,7 +6029,7 @@ fn drive(
                     category,
                     fallback: to,
                 }) => {
-                    let to = take_over(deps, cfg, &mut fallback, category, to)?;
+                    let to = take_over(deps, cfg, &mut fallback, category, *to)?;
                     request.system.clone_from(&system);
                     append_uncached_system_note(&mut request.system, to.note());
                     request.fallback = Some(to);
@@ -6041,19 +6041,11 @@ fn drive(
                     {
                         return Err(fence.lost_error());
                     }
-                    // The older model can't be asked after all, so what stands is the block.
-                    if let Some((_, category)) = &fallback
-                        && request.is_handed_over()
-                        && matches!(
-                            err,
-                            ModelError::UnsupportedModel(_)
-                                | ModelError::InvalidRequest(_)
-                                | ModelError::ContextOverflow(_)
-                        )
-                    {
-                        return Err(ModelError::Refused(category.clone()).into());
-                    }
-                    return Err(err.into());
+                    let to = after_a_stand_in(deps, cfg, &mut fallback, &request, err)?;
+                    request.system.clone_from(&system);
+                    append_uncached_system_note(&mut request.system, to.note());
+                    request.fallback = Some(to);
+                    continue;
                 }
             };
             // Alive until the reply's first words: what comes before them (usage, thinking) says
@@ -6107,6 +6099,10 @@ fn drive(
                                 separate = true;
                                 emitted_prior_step = true;
                             }
+                            Err(_) if request.is_handed_over() => {
+                                separate = true;
+                                emitted_prior_step = true;
+                            }
                             Err(_) => {}
                         }
                     }
@@ -6122,7 +6118,7 @@ fn drive(
                     category,
                     fallback: to,
                 }) => {
-                    let to = take_over(deps, cfg, &mut fallback, category, to)?;
+                    let to = take_over(deps, cfg, &mut fallback, category, *to)?;
                     request.system.clone_from(&system);
                     append_uncached_system_note(&mut request.system, to.note());
                     request.fallback = Some(to);
@@ -6134,7 +6130,11 @@ fn drive(
                     {
                         return Err(fence.lost_error());
                     }
-                    return Err(err.into());
+                    let to = after_a_stand_in(deps, cfg, &mut fallback, &request, err)?;
+                    request.system.clone_from(&system);
+                    append_uncached_system_note(&mut request.system, to.note());
+                    request.fallback = Some(to);
+                    continue;
                 }
             }
         };
@@ -6370,6 +6370,36 @@ fn drive(
             }
             Step::OwnershipLost(err) => return Err(err),
         }
+    }
+}
+
+/// Who answers after `err`, when that came from a model asked in a blocked one's place: the next
+/// one, or nobody, and then what stands is the block. Any other error stays what it is.
+fn after_a_stand_in(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    fallback: &mut Option<(crate::exec::ModelFallback, String)>,
+    request: &ModelRequest,
+    err: ModelError,
+) -> Result<crate::exec::ModelFallback, TurnError> {
+    let out_of_reach = err.is_outage()
+        || matches!(
+            err,
+            ModelError::UnsupportedModel(_)
+                | ModelError::InvalidRequest(_)
+                | ModelError::ContextOverflow(_)
+        );
+    let Some((to, category)) = fallback.clone() else {
+        return Err(err.into());
+    };
+    if !request.is_handed_over() || !out_of_reach {
+        return Err(err.into());
+    }
+    let (tried, next) = to.passed_over();
+    deps.cancel.set_models_tried(tried);
+    match next {
+        Some(next) => take_over(deps, cfg, fallback, category, next),
+        None => Err(ModelError::Refused(category).into()),
     }
 }
 

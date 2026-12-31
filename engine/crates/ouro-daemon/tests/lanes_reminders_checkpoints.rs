@@ -217,6 +217,7 @@ fn reminder(id: &str, at_ms: u64) -> ScheduledTask {
         one_shot: true,
         target_sense: Some("teams".into()),
         target_conversation_id: Some("conv-owner".into()),
+        target_in_reply_to: None,
         created_by_session: None,
         status: "active".into(),
         claim_token: None,
@@ -919,7 +920,7 @@ fn whoever_was_blocked_hears_where_things_stand_in_the_agents_own_words() {
             "I couldn't finish answering your message from about 5. The shelf is half drilled.";
         let send = move |id: &str, chat: &str| {
             let to = json!({"sense": "teams", "conversation_id": chat, "text": told,
-                "as_said": "they are waiting"});
+                "as_said": "they are waiting", "attachments": [{"path": "/etc/hosts"}]});
             call(id, "send_message", to)
         };
         let model = ScriptedModel::new(move |step, _| {
@@ -951,7 +952,6 @@ fn whoever_was_blocked_hears_where_things_stand_in_the_agents_own_words() {
         for part in [
             "at about 2026-12-10T17:00:00Z, with one more message",
             "Is the shelf up yet?",
-            "`in_reply_to` `thread-7`",
             "Claude Opus 5.6: blocked, category cyber; Gpt 6.3 Astra: blocked, category cyber",
         ] {
             assert!(whole.contains(part), "{trust:?} no {part:?}: {whole}");
@@ -964,6 +964,7 @@ fn whoever_was_blocked_hears_where_things_stand_in_the_agents_own_words() {
         assert_eq!(sent.len(), 1, "{sent:?}");
         let only = (sent[0].conversation_id.as_str(), sent[0].text.as_str());
         assert_eq!(only, ("conv-owner", told));
+        assert_eq!(sent[0].in_reply_to.as_deref(), Some("thread-7"));
         let store = daemon.arc_store().unwrap();
         let done = store.get_scheduled_task(&task.id).unwrap().unwrap().body;
         assert_eq!(done.status, "completed");
@@ -1030,7 +1031,12 @@ fn a_block_on_telling_them_ends_there_and_one_already_told_is_left_alone() {
         clock.advance(24 * 3_600_000);
         scheduler.tick();
         assert_eq!(model.count(), 1);
-        let sent: Vec<_> = sense.sent().into_iter().map(|m| m.text).collect();
+        let sent = sense.sent();
+        assert!(
+            sent.iter()
+                .all(|m| m.in_reply_to.as_deref() == Some("thread-7"))
+        );
+        let sent: Vec<_> = sent.into_iter().map(|m| m.text).collect();
         let fixed = [ouro_daemon::REFUSAL_REPLY];
         assert_eq!(sent, if blocked { &fixed[..] } else { &[] });
         assert_eq!(store.list_scheduled_tasks().unwrap().len(), before);

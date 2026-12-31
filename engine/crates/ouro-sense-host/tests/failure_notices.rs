@@ -411,9 +411,11 @@ fn refusal_during_recovery_closes_an_exhausted_attempt() {
         .unwrap();
     assert!(rig.host.wait_idle(T));
     assert_eq!(seen.lock().unwrap().len(), 2);
-    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    assert!(rec.texts().is_empty(), "the agent tells them itself");
     assert!(rig.store.turn_refused("chat:chat-dm:one").unwrap());
-    assert_eq!(rig.store.list_scheduled_tasks().unwrap().len(), 1);
+    let tasks = rig.store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].target_conversation_id.as_deref(), Some(OWNER_CHAT));
     assert_eq!(rig.host.replay_owed("chat"), 0);
     client.shutdown();
 }
@@ -447,9 +449,8 @@ fn whoever_was_waiting_hears_that_the_provider_blocked_the_turn() {
         client.send_inbound(&message).unwrap();
         assert!(rig.host.wait_idle(T));
         assert!(rig.store.turn_refused("chat:chat-dm:one").unwrap());
-        let texts = rec.texts();
-        assert_eq!(texts.len(), usize::from(told), "{already_sent} {texts:?}");
-        // Whoever got the fixed notice hears where things stand too, and nobody else does.
+        // Whoever waits hears it from the agent, so no fixed line goes out beside that.
+        assert!(rec.texts().is_empty(), "{already_sent} {:?}", rec.texts());
         let task = &rig.store.list_scheduled_tasks().unwrap()[0];
         let target = (task.target_sense.as_deref()).zip(task.target_conversation_id.as_deref());
         let chat = message.conversation_id.as_str();
@@ -545,9 +546,7 @@ fn a_model_refusal_answers_once_without_recovery_or_an_owed_replay() {
     assert!(rig.host.wait_idle(T));
     client.send_inbound(&message).unwrap();
     assert_eq!(rig.host.replay_owed("chat"), 0);
-    let replies = rec.texts();
-    assert_eq!(replies.len(), 1);
-    assert!(replies[0].contains("refused") && !replies[0].contains("PRIVATE_REQUEST"));
+    assert!(rec.texts().is_empty());
     let tasks = rig.store.list_scheduled_tasks().unwrap();
     assert_eq!(tasks.len(), 1);
     assert!(!tasks[0].prompt.contains("PRIVATE_REQUEST"));
@@ -570,6 +569,8 @@ fn a_model_refusal_answers_once_without_recovery_or_an_owed_replay() {
     client.shutdown();
 }
 
+const PAUSED: &str = "paused:chat";
+
 #[test]
 fn a_refused_turn_tells_once_and_invents_no_delivery_on_a_broken_link() {
     for already_sent in [true, false] {
@@ -582,6 +583,8 @@ fn a_refused_turn_tells_once_and_invents_no_delivery_on_a_broken_link() {
         );
         let (client, rec) = connected(&rig);
         *rec.refusal.lock().unwrap() = Some(RpcError::new(code::INTERNAL_ERROR, "closed"));
+        // While its sends are paused the agent can't tell them, so the fixed line goes at once.
+        rig.store.set_flag(PAUSED, true, 1).unwrap();
         client
             .send_inbound(&inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "hi"))
             .unwrap();

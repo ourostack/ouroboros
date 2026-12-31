@@ -1544,7 +1544,7 @@ fn a_blocked_request_is_asked_again_of_the_next_models_with_only_the_model_chang
             Some(ModelError::RefusedForNow { category, fallback }) => {
                 assert_eq!(category, "cyber");
                 order.push(fallback.to.clone());
-                request.fallback = Some(fallback);
+                request.fallback = Some(*fallback);
             }
             None => break got,
             other => panic!("{other:?}"),

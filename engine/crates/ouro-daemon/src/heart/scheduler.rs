@@ -1002,7 +1002,18 @@ impl BackgroundScheduler {
         };
         let key = format!("told:{}", task.id);
         let recorder = self.daemon.outbound_recorder("scheduler");
-        match recorder.send(&host, sense, chat, crate::REFUSAL_REPLY, &key, None) {
+        let under = task.target_in_reply_to.as_deref();
+        let line = crate::REFUSAL_REPLY;
+        let sent = recorder.send_through(&host, &key, None, |host| {
+            let (message_id, replayed) =
+                host.send_proactive_with_receipt(sense, chat, under, line, &[], &key)?;
+            Ok(crate::outbound_record::Sent {
+                message_id,
+                replayed,
+                said: line.into(),
+            })
+        });
+        match sent {
             Ok(_) => ReminderVerdict::Delivered,
             Err(e) if attempt < MAX_REMINDER_ATTEMPTS => ReminderVerdict::Retry {
                 at_ms: now_ms.saturating_add(REMINDER_RETRY_BACKOFF_MS[0]),
