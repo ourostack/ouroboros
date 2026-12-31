@@ -1,8 +1,9 @@
-//! A macOS keychain save must not open the reset dialog or wait for someone to dismiss it.
+//! Bounded macOS keychain reads and saves, without repeated unattended unlock requests.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -18,6 +19,114 @@ pub const CHOOSE_DEFAULT: &str =
 pub const UNCONFIRMED: &str = "macOS didn't confirm a usable default keychain";
 pub const CHECK_FAILED: &str = "macOS default keychain check failed: ";
 pub const TIMED_OUT: &str = "macOS Keychain didn't respond";
+
+/// Reads share the vault's existing 30-second budget, including the lock check.
+pub const READ_WAIT: Duration = SAVE_WAIT;
+pub const UNLOCK: &str =
+    "Unlock it in Keychain Access or run `security unlock-keychain`, then retry";
+pub const LOCKED: &str = "macOS Keychain is locked";
+pub const LOCK_UNKNOWN: &str = "macOS Keychain's lock status could not be checked";
+pub const READ_TIMED_OUT: &str =
+    "macOS Keychain didn't respond; it may be locked or waiting for approval";
+pub const DIALOG: &str =
+    "If macOS still shows its password dialog, entering its password unlocks it; Cancel closes it";
+
+// Security's status query opens no dialog. `security show-keychain-info` reports settings,
+// not the lock bit (verified by the disposable-keychain work for #5226).
+const LOCK_STATUS_SCRIPT: &str = r#"ObjC.import("Security")
+const keychain = Ref(), status = Ref()
+const asked = $.SecKeychainCopyDefault(keychain) === 0 && $.SecKeychainGetStatus(keychain[0], status) === 0
+asked ? (status[0] & 1 ? "open" : "locked") : "unknown""#;
+
+#[derive(Default)]
+struct ReadGate {
+    requested: AtomicBool,
+}
+
+impl ReadGate {
+    fn read(
+        &self,
+        args: &[&str],
+        deadline: Instant,
+        mut invoke: impl FnMut(&str, &[&str], Instant) -> io::Result<Reply>,
+    ) -> io::Result<Reply> {
+        let probe = invoke(
+            "/usr/bin/osascript",
+            &["-l", "JavaScript", "-e", LOCK_STATUS_SCRIPT],
+            deadline,
+        )
+        .map_err(|e| io::Error::new(e.kind(), format!("{LOCK_UNKNOWN}: {e}. {UNLOCK}")))?;
+        let locked = match (probe.code, probe.stdout.trim_ascii()) {
+            (Some(0), b"open") => false,
+            (Some(0), b"locked") => true,
+            _ => return Err(io::Error::other(format!("{LOCK_UNKNOWN}. {UNLOCK}"))),
+        };
+        if locked && self.requested.swap(true, Ordering::SeqCst) {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("{LOCKED}; this process already asked to unlock it. {UNLOCK}. {DIALOG}"),
+            ));
+        }
+        let out = invoke("/usr/bin/security", args, deadline).map_err(|e| {
+            self.requested.store(true, Ordering::SeqCst);
+            if e.kind() == ErrorKind::TimedOut {
+                let why = if locked { LOCKED } else { READ_TIMED_OUT };
+                io::Error::new(
+                    e.kind(),
+                    format!("{why}; the read timed out. {UNLOCK}. {DIALOG}"),
+                )
+            } else {
+                io::Error::new(
+                    e.kind(),
+                    format!("macOS Keychain read failed: {e}. {UNLOCK}"),
+                )
+            }
+        })?;
+        // A missing item does not establish that the keychain was unlocked. Only a
+        // successful read re-arms a locked episode; retries after Cancel/wrong password don't.
+        if out.code == Some(0) {
+            self.requested.store(false, Ordering::SeqCst);
+        }
+        match out.code {
+            Some(128) => {
+                self.requested.store(true, Ordering::SeqCst);
+                Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("The macOS Keychain prompt was cancelled or denied. {UNLOCK}"),
+                ))
+            }
+            Some(51) => {
+                self.requested.store(true, Ordering::SeqCst);
+                Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!(
+                        "macOS Keychain refused access; the password may be wrong or the item may deny access. {UNLOCK}; if already open, check the item's Access Control"
+                    ),
+                ))
+            }
+            Some(36) => Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "{LOCKED}, or this session cannot ask for access. {UNLOCK} in the Mac's logged-in session"
+                ),
+            )),
+            _ => Ok(out),
+        }
+    }
+}
+
+/// One unlock opportunity per process while the default keychain stays locked. macOS owns
+/// its dialog: killing `security` cannot dismiss it. An unknown lock state fails closed.
+pub fn read_secret(args: &[&str], deadline: Instant) -> io::Result<Reply> {
+    static GATE: ReadGate = ReadGate {
+        requested: AtomicBool::new(false),
+    };
+    GATE.read(args, deadline, |program, args, end| {
+        let mut command = Command::new(program);
+        command.args(args);
+        run(command, None, end)
+    })
+}
 
 /// A tool's exit code (absent if signalled) and output. A keychain read prints its
 /// value on stdout, so it is wiped on drop.
@@ -316,4 +425,322 @@ fn communicate(
         },
         written,
     ))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod locked_reads {
+    use super::*;
+
+    const FIND: &[&str] = &[
+        "find-generic-password",
+        "-s",
+        "ouro.test",
+        "-a",
+        "synthetic",
+        "-w",
+    ];
+
+    fn reply(code: i32, stdout: &[u8]) -> Reply {
+        Reply {
+            code: Some(code),
+            stdout: Zeroizing::new(stdout.to_vec()),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn one_unlock_request_survives_timeout_cancel_wrong_password_and_missing_item() {
+        for outcome in [None, Some(128), Some(51), Some(44), Some(36)] {
+            let gate = ReadGate::default();
+            let deadline = Instant::now() + READ_WAIT;
+            let mut finds = 0;
+            let mut invoke = |program: &str, args: &[&str], end| {
+                assert_eq!(end, deadline, "probe and read share one deadline");
+                if program == "/usr/bin/osascript" {
+                    assert_eq!(args, ["-l", "JavaScript", "-e", LOCK_STATUS_SCRIPT]);
+                    return Ok(reply(0, b"locked\n"));
+                }
+                assert_eq!(program, "/usr/bin/security");
+                assert_eq!(args, FIND);
+                finds += 1;
+                match outcome {
+                    Some(code) => Ok(reply(code, b"")),
+                    None => Err(ErrorKind::TimedOut.into()),
+                }
+            };
+            let first = gate.read(FIND, deadline, &mut invoke);
+            if outcome == Some(44) {
+                assert_eq!(first.unwrap().code, Some(44));
+            } else {
+                let error = first.err().unwrap();
+                assert!(error.to_string().contains(UNLOCK), "{error}");
+                if outcome.is_none() {
+                    assert_eq!(error.kind(), ErrorKind::TimedOut);
+                    assert!(error.to_string().contains(LOCKED));
+                    assert!(error.to_string().contains(DIALOG));
+                }
+            }
+            for _ in 0..2 {
+                let error = gate.read(FIND, deadline, &mut invoke).err().unwrap();
+                assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+                assert!(error.to_string().contains("already asked"));
+                assert!(error.to_string().contains(UNLOCK));
+            }
+            assert_eq!(finds, 1);
+        }
+    }
+
+    #[test]
+    fn unlocking_recovers_the_same_secret_and_allows_a_later_unlock_request() {
+        let gate = ReadGate::default();
+        let mut finds = 0;
+        for locked in [true, false, true] {
+            let out = gate.read(FIND, Instant::now() + READ_WAIT, |program, _, _| {
+                if program == "/usr/bin/osascript" {
+                    return Ok(reply(0, if locked { b"locked" } else { b"open" }));
+                }
+                finds += 1;
+                if locked {
+                    Err(ErrorKind::TimedOut.into())
+                } else {
+                    Ok(reply(0, b"synthetic-value\n"))
+                }
+            });
+            if locked {
+                assert_eq!(out.err().unwrap().kind(), ErrorKind::TimedOut);
+            } else {
+                assert_eq!(out.unwrap().stdout.as_slice(), b"synthetic-value\n");
+            }
+        }
+        assert_eq!(finds, 3);
+    }
+
+    #[test]
+    fn an_unknown_or_failed_probe_cannot_prompt_or_rearm_a_refused_read() {
+        let gate = ReadGate {
+            requested: AtomicBool::new(true),
+        };
+        for output in ["unknown", "", "unexpected"] {
+            let error = gate
+                .read(FIND, Instant::now() + READ_WAIT, |program, _, _| {
+                    assert_eq!(program, "/usr/bin/osascript");
+                    Ok(reply(0, output.as_bytes()))
+                })
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains(LOCK_UNKNOWN));
+            assert!(error.to_string().contains(UNLOCK));
+            assert!(gate.requested.load(Ordering::SeqCst));
+        }
+        for kind in [ErrorKind::TimedOut, ErrorKind::NotFound] {
+            let error = gate
+                .read(FIND, Instant::now() + READ_WAIT, |program, _, _| {
+                    assert_eq!(program, "/usr/bin/osascript");
+                    Err(kind.into())
+                })
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), kind);
+            assert!(error.to_string().contains(LOCK_UNKNOWN));
+            assert!(gate.requested.load(Ordering::SeqCst));
+        }
+        let error = gate
+            .read(FIND, Instant::now() + READ_WAIT, |program, _, _| {
+                assert_eq!(program, "/usr/bin/osascript");
+                Ok(reply(1, b"open"))
+            })
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(LOCK_UNKNOWN));
+    }
+
+    #[test]
+    fn concurrent_locked_reads_reserve_only_one_unlock_opportunity() {
+        let gate = Arc::new(ReadGate::default());
+        let (started, waiting) = mpsc::channel();
+        let (release, proceed) = mpsc::channel();
+        let other = gate.clone();
+        let first = std::thread::spawn(move || {
+            other.read(FIND, Instant::now() + READ_WAIT, |program, _, _| {
+                if program == "/usr/bin/osascript" {
+                    return Ok(reply(0, b"locked"));
+                }
+                started.send(()).unwrap();
+                proceed.recv_timeout(READ_WAIT).unwrap();
+                Err(ErrorKind::TimedOut.into())
+            })
+        });
+        waiting.recv_timeout(READ_WAIT).unwrap();
+        let retry = gate.read(FIND, Instant::now() + READ_WAIT, |program, _, _| {
+            assert_eq!(program, "/usr/bin/osascript");
+            Ok(reply(0, b"locked"))
+        });
+        release.send(()).unwrap();
+        assert!(retry.err().unwrap().to_string().contains("already asked"));
+        assert_eq!(
+            first.join().unwrap().err().unwrap().kind(),
+            ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn open_reads_preserve_missing_status_and_do_not_hide_tool_errors() {
+        for code in [0, 44, 50] {
+            let out = ReadGate::default()
+                .read(FIND, Instant::now() + READ_WAIT, |program, _, _| {
+                    Ok(if program == "/usr/bin/osascript" {
+                        reply(0, b"open")
+                    } else {
+                        reply(code, b"synthetic-value")
+                    })
+                })
+                .unwrap();
+            assert_eq!(out.code, Some(code));
+        }
+        let error = ReadGate::default()
+            .read(FIND, Instant::now() + READ_WAIT, |program, _, _| {
+                if program == "/usr/bin/osascript" {
+                    Ok(reply(0, b"open"))
+                } else {
+                    Err(ErrorKind::NotFound.into())
+                }
+            })
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(error.to_string().contains("read failed"));
+    }
+
+    #[test]
+    fn a_real_stalled_read_is_killed_within_the_shared_deadline() {
+        let gate = ReadGate::default();
+        let start = Instant::now();
+        // Same one-second budget as the existing stalled-helper regressions.
+        let deadline = start + Duration::from_secs(1);
+        let error = gate
+            .read(FIND, deadline, |program, _, end| {
+                if program == "/usr/bin/osascript" {
+                    return Ok(reply(0, b"locked"));
+                }
+                #[cfg(windows)]
+                let mut command = {
+                    let mut c = Command::new("powershell.exe");
+                    c.args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "Start-Sleep -Seconds 30",
+                    ]);
+                    c
+                };
+                #[cfg(not(windows))]
+                let mut command = {
+                    let mut c = Command::new("sh");
+                    c.args(["-c", "sleep 30"]);
+                    c
+                };
+                command.stdin(Stdio::null());
+                run(command, None, end)
+            })
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() < READ_WAIT);
+        assert!(error.to_string().contains(UNLOCK));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "opens a disposable keychain's unlock dialog; GitHub-hosted Mac only"]
+    fn locked_disposable_keychain_is_bounded_retries_once_and_recovers() {
+        assert_eq!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted"),
+            "run only on a disposable hosted Mac, never a person's login keychain"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let keychain = dir.path().join("synthetic.keychain-db");
+        let path = keychain.to_str().unwrap();
+        let security = |args: &[&str]| {
+            let mut c = Command::new("/usr/bin/security");
+            c.args(args);
+            let out = run(c, None, Instant::now() + READ_WAIT).unwrap();
+            assert_eq!(
+                out.code,
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let mut c = Command::new("/usr/bin/security");
+                c.arg("delete-keychain").arg(&self.0);
+                let _ = run(c, None, Instant::now() + READ_WAIT);
+            }
+        }
+        security(&["create-keychain", "-p", "synthetic-password", path]);
+        let _remove = Remove(keychain.clone());
+        security(&[
+            "add-generic-password",
+            "-s",
+            "ouro.test",
+            "-a",
+            "synthetic",
+            "-w",
+            "synthetic-value",
+            path,
+        ]);
+        security(&["lock-keychain", path]);
+        let gate = ReadGate::default();
+        let mut finds = 0;
+        let script = LOCK_STATUS_SCRIPT.replace(
+            "$.SecKeychainCopyDefault(keychain)",
+            &format!(
+                "$.SecKeychainOpen({}, keychain)",
+                serde_json::to_string(path).unwrap()
+            ),
+        );
+        let mut invoke = |program: &str, args: &[&str], end| {
+            let mut c = Command::new(program);
+            if program == "/usr/bin/osascript" {
+                c.args(["-l", "JavaScript", "-e", &script]);
+            } else {
+                finds += 1;
+                c.args(args).arg(path);
+            }
+            run(c, None, end)
+        };
+        let start = Instant::now();
+        let first = gate.read(FIND, start + READ_WAIT, &mut invoke);
+        assert!(
+            first.is_err(),
+            "a locked fixture must not return its secret"
+        );
+        let first = first.err().unwrap();
+        assert!(first.to_string().contains(UNLOCK), "{first}");
+        for _ in 0..2 {
+            let error = gate
+                .read(FIND, Instant::now() + READ_WAIT, &mut invoke)
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("already asked"), "{error}");
+        }
+        security(&["unlock-keychain", "-p", "synthetic-password", path]);
+        let opened = gate
+            .read(FIND, Instant::now() + READ_WAIT, &mut invoke)
+            .unwrap();
+        assert_eq!(opened.code, Some(0));
+        assert_eq!(opened.stdout.trim_ascii(), b"synthetic-value");
+        assert_eq!(
+            finds, 2,
+            "one locked attempt, no retry prompts, one unlocked read"
+        );
+        eprintln!(
+            "Disposable Mac keychain: bounded locked read, two retries without another find, unlocked read recovered the synthetic value; elapsed {:?}",
+            start.elapsed()
+        );
+    }
 }

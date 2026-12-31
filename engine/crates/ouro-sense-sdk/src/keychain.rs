@@ -2,31 +2,43 @@
 //! no job or file holds them.
 
 use ouro_core::exec::OutputOnceEnded;
+use ouro_core::macos_keychain as mac;
 use std::process::Command;
+use std::time::Instant;
 
 /// The secret saved for `account` under `service`, or `None` when there is none.
 pub fn keychain_secret(service: &str, account: &str) -> Result<Option<String>, String> {
-    let (program, args) = if cfg!(target_os = "macos") {
-        let args = vec!["find-generic-password", "-s", service, "-a", account, "-w"];
-        ("security", args)
+    if cfg!(target_os = "macos") {
+        let out = mac::read_secret(
+            &["find-generic-password", "-s", service, "-a", account, "-w"],
+            Instant::now() + mac::READ_WAIT,
+        )
+        .map_err(|e| format!("cannot read macOS Keychain: {e}"))?;
+        secret_reply(out.code, &out.stdout, 44, "security")
     } else if cfg!(target_os = "linux") {
-        let args = vec!["lookup", "service", service, "account", account];
-        ("secret-tool", args)
+        let out = Command::new("secret-tool")
+            .args(["lookup", "service", service, "account", account])
+            .output_once_ended()
+            .map_err(|e| format!("cannot run `secret-tool`: {e}"))?;
+        secret_reply(out.status.code(), &out.stdout, 1, "secret-tool")
     } else {
-        return Err("this system has no keychain a sense can read".into());
-    };
-    let out = Command::new(program)
-        .args(args)
-        .output_once_ended()
-        .map_err(|e| format!("cannot run `{program}`: {e}"))?;
+        Err("this system has no keychain a sense can read".into())
+    }
+}
+
+fn secret_reply(
+    code: Option<i32>,
+    stdout: &[u8],
+    missing: i32,
+    program: &str,
+) -> Result<Option<String>, String> {
     // `security` says 44 for an item it doesn't have, `secret-tool` 1.
-    let missing = if cfg!(target_os = "macos") { 44 } else { 1 };
-    match out.status.code() {
+    match code {
         Some(0) => {
-            let secret = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let secret = String::from_utf8_lossy(stdout).trim().to_string();
             Ok((!secret.is_empty()).then_some(secret))
         }
         Some(code) if code == missing => Ok(None),
-        _ => Err(format!("`{program}` could not read it ({})", out.status)),
+        _ => Err(format!("`{program}` could not read it (exit {code:?})")),
     }
 }
