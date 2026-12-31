@@ -348,7 +348,7 @@ mod tests {
     fn copy(dir: &Path, name: &str, clock: &Arc<ManualClock>) -> Copies {
         let bundle = dir.join(name);
         let store = ArcStore::open_bundle(&bundle).unwrap();
-        let copy = Copies::new(
+        Copies::new(
             Place {
                 bundle,
                 remote: String::new(),
@@ -361,10 +361,7 @@ mod tests {
             clock.clone(),
             Box::new(Here::default),
             Arc::new(NullSink),
-        );
-        // It has no remote to read its last note from.
-        lock(&copy.state).recalled = true;
-        copy
+        )
     }
 
     fn run(key: &str, chat: &str, state: &str, began: u64) -> RecentTurn {

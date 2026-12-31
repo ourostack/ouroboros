@@ -1131,12 +1131,12 @@ impl Copies {
 
     /// This copy's note as things stand. The caller holds the repository.
     fn note(&self, now: u64, stopped: bool) -> Result<Note, String> {
-        // It replaces the last one, so it says what that one did.
+        // It replaces the last one, so it says what that one did. Without a remote there is none.
         let (recalled, read_ms) = {
             let state = lock(&self.state);
             (state.recalled, state.read_ms)
         };
-        if !recalled {
+        if !recalled && !self.place.remote.is_empty() {
             // It may be written before the first beat has read the last one, as when a machine is
             // declared lost while the vault is asked for the key.
             if read_ms == 0 {
@@ -2644,8 +2644,6 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
         hours: 3,
     };
     let board = |at| view.board(at, None).render().unwrap();
-    // Its bundle has no remote to read its last note from.
-    lock(&peer.state).recalled = true;
     let mut note = serde_json::to_value(peer.note(now, false).unwrap()).unwrap();
     hear(note.clone());
     let seen = board(now);
