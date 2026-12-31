@@ -1362,6 +1362,56 @@ mod tests {
         assert_eq!(handed.activity.last_inbound_ms, Some(NOW - 19 * MIN));
     }
 
+    /// Another session's note isn't a person waiting, and sending it answers no person.
+    #[test]
+    fn another_sessions_note_is_neither_a_waiting_person_nor_their_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        let came = |key: &str, meta: Value, at: u64| {
+            let payload = json!({"sense_id": "imessage", "params": {"transport": "imessage",
+                "conversation_id": "any;-;jordan", "transport_meta": meta,
+                "content_blocks": [{"kind": "text", "text": "hi"}]}});
+            let event = InboundEvent {
+                transport: "imessage",
+                idempotency_key: key,
+                payload: &payload,
+            };
+            arc.record_inbound(&event, at).unwrap();
+        };
+        let l = live(json!([connected("imessage")]), false);
+        let look = || run(&b, &db, Some(&l)).remove(0);
+        let relayed = || json!({"relay": {"from": "mcp:desk"}});
+
+        // Their text was answered, and a note then waits its turn.
+        came("imessage:imessage:1", json!({}), NOW - 60 * MIN);
+        arc.begin_turn("imessage:imessage:1", 3, NOW - 60 * MIN)
+            .unwrap();
+        reply(&arc, "out:imessage:imessage:1:0", NOW - 59 * MIN, true);
+        arc.complete_turn("imessage:imessage:1").unwrap();
+        came("imessage:imessage:relay:a", relayed(), NOW - 58 * MIN);
+        let waiting = look();
+        assert!(waiting.ok(), "{}", waiting.says);
+
+        // Their next text is given up on. A later note is sent, under the key of the session that
+        // wrote it, and its turn completes.
+        came("imessage:imessage:2", json!({}), NOW - 40 * MIN);
+        arc.begin_turn("imessage:imessage:2", 1, NOW - 40 * MIN)
+            .unwrap();
+        arc.fail_turn("imessage:imessage:2", "it stood still", 1)
+            .unwrap();
+        let sent = "tool:send_message:mcp:desk:b";
+        let note = format!("imessage:imessage:relay:{sent}");
+        came(&note, relayed(), NOW - 30 * MIN);
+        arc.begin_turn(&note, 3, NOW - 30 * MIN).unwrap();
+        reply(&arc, sent, NOW - 29 * MIN, true);
+        arc.complete_turn(&note).unwrap();
+        assert_eq!(
+            look().says,
+            "the latest message came in 40 min ago and has no reply; its turn failed and was given up on"
+        );
+    }
+
     /// A side turn took a message and failed. What came back is that message, whoever reads it.
     #[test]
     fn a_message_a_side_turn_gave_back_is_read_when_the_one_that_came_back_is() {
