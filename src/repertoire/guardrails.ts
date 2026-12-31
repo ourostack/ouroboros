@@ -279,6 +279,116 @@ export function shellCommandOnlyReads(command: string): boolean {
   return !writesOut && !SUBSHELL_PATTERN.test(command) && streams.split(PSYCHE_SHELL_SEPARATORS).filter(Boolean).every(shellSegmentOnlyReads)
 }
 
+// What follows decides only whether a repeated shell command counts as getting somewhere. It is wider than
+// shellCommandOnlyReads, which also decides what a turn may do, so nothing here may be used for permission.
+
+/** Programs that only look, besides the plain readers. */
+const SHELL_LOOKUP_PROGRAMS = new Set(["ps", "pgrep", "lsof", "df", "du", "uptime", "date", "test", "[", "[[", ":", "which", "type", "whoami", "hostname", "uname", "id", "printenv", "seq", "comm", "paste", "netstat", "vm_stat", "sw_vers", "dig", "ping", "mdfind", "exit", "wait", "break", "continue", "for", "done", "fi", "}"])
+/** Programs whose first words say whether they look: `gh pr checks`, `npm view`. */
+const SHELL_LOOKUP_VERBS: Record<string, ReadonlySet<string>> = {
+  gh: new Set(["view", "list", "checks", "status", "diff", "watch", "search"]),
+  git: new Set(["fetch", "ls-remote", "ls-files", "ls-tree", "rev-parse", "rev-list", "merge-base", "cat-file", "describe", "for-each-ref", "show-ref", "grep", "shortlog"]),
+  npm: new Set(["view", "ls", "outdated"]),
+  docker: new Set(["ps", "logs", "images", "inspect"]),
+  kubectl: new Set(["get", "describe", "logs"]),
+  launchctl: new Set(["list", "print"]),
+  brew: new Set(["list", "info"]),
+  ouro: new Set(["status", "doctor", "logs"]),
+  "ouro-v2": new Set(["status", "doctor", "logs"]),
+}
+const SHELL_VALUE_FLAGS = new Set(["-R", "--repo", "-C", "-c", "-n", "--namespace", "--agent"])
+const SHELL_CONTROL_WORDS = new Set(["do", "then", "else", "if", "elif", "while", "until", "!", "time", "{"])
+const GH_API_SENDS = /^(?:-f|-F|--field|--raw-field|--input)/
+const CURL_SENDS_OR_SAVES = /^(?:-[a-zA-WYZ]*[dFTOoc]|--(?:data|form|upload-file|output|remote-name|json|cookie-jar))/
+
+/** The command with everything quoted turned to plain letters, character for character, so its operators and comments stand out. */
+function shellQuotesMasked(command: string): string {
+  let quote: string | null = null
+  let masked = ""
+  for (let index = 0; index < command.length; index++) {
+    const char = command[index]!
+    if (char === "\\" && quote !== "'") {
+      masked += "__".slice(0, command.length - index)
+      index++
+    } else if (quote) {
+      if (char === quote) quote = null
+      masked += quote && /[\s;&|<>#()]/.test(char) ? "_" : char
+    } else {
+      if (char === "'" || char === "\"") quote = char
+      masked += char
+    }
+  }
+  return masked
+}
+
+/** The command without its comments. A command that hands text over (`<<`) is left whole, since that text may hold a `#`. */
+export function shellWithoutComments(command: string): string {
+  if (command.includes("<<")) return command
+  let kept = ""
+  let from = 0
+  for (const comment of shellQuotesMasked(command).matchAll(/(?<![^\s;&|(])#[^\n]*/g)) {
+    kept += command.slice(from, comment.index)
+    from = comment.index + comment[0].length
+  }
+  return (kept + command.slice(from)).trim()
+}
+
+/** Whether curl or `gh api` is asked for anything but a plain fetch. */
+function shellRequestChanges(words: string[]): boolean {
+  const method = words.flatMap((word, index) => /^(?:-[a-zA-WYZ]*X|--request|--method)$/.test(word) ? [words[index + 1] ?? ""] : /^(?:-[a-zA-WYZ]*X|--request=|--method=)(.+)$/.exec(word)?.[1] ?? [])
+  return method.some((name) => !/^["']?(?:GET|HEAD)["']?$/i.test(name))
+}
+
+function shellSegmentLooksUp(segment: string): boolean {
+  if (shellSegmentOnlyReads(segment)) return true
+  const words = segment.replace(/-o\s*\/dev\/null/g, "").trim().split(/\s+/).filter(Boolean)
+  while (words.length && (SHELL_CONTROL_WORDS.has(words[0]!) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]!))) words.shift()
+  if (words[0] === "timeout") words.splice(0, words.findIndex((word) => /^\d/.test(word)) + 1)
+  if (!words.length) return true
+  const program = words[0]!.split("/").pop()!
+  if (SHELL_LOOKUP_PROGRAMS.has(program)) return true
+  if (program === "awk") return !segment.includes("system")
+  if (program === "curl") return !words.some((word) => CURL_SENDS_OR_SAVES.test(word)) && !shellRequestChanges(words)
+  const plain = words.filter((word, index) => index > 0 && !word.startsWith("-") && !SHELL_VALUE_FLAGS.has(words[index - 1]!))
+  if (program === "gh" && plain[0] === "api") {
+    if (plain[1] === "graphql") return !/mutation(?![a-z])|--input|query=@/i.test(segment)
+    return !shellRequestChanges(words) && (!words.some((word) => GH_API_SENDS.test(word)) || /(?:-X|--method)[\s=]*GET\b/i.test(segment))
+  }
+  const verbs = Object.hasOwn(SHELL_LOOKUP_VERBS, program) ? SHELL_LOOKUP_VERBS[program]! : undefined
+  // gh names a group first (`gh pr checks`); the others start with what they do.
+  if (verbs) return plain.slice(0, program === "gh" ? 2 : 1).some((word) => verbs.has(word))
+  return shellSegmentOnlyReads(words.join(" "))
+}
+
+/** The command with each `$(…)` and backtick command in it cut to `${_}`, and the commands that were inside, brackets of their own included. */
+export function shellSubstitutions(command: string): { outer: string; inner: string[] } {
+  const inner: string[] = []
+  let outer = ""
+  for (let index = 0; index < command.length; index++) {
+    const ticked = command[index] === "`"
+    if (!ticked && !command.startsWith("$(", index)) {
+      outer += command[index]
+      continue
+    }
+    const from = index + (ticked ? 1 : 2)
+    let open = 1
+    for (index = from; index < command.length; index++) {
+      if (!ticked && command[index] === "(") open++
+      if (command[index] === (ticked ? "`" : ")") && --open === 0) break
+    }
+    inner.push(command.slice(from, index))
+    outer += "${_}"
+  }
+  return { outer, inner }
+}
+
+/** Whether every part of the command looks like a lookup or a check, the commands inside `$(…)` too. Decides only what counts as progress. */
+export function shellCommandLooksUp(command: string): boolean {
+  const { outer, inner } = shellSubstitutions(shellWithoutComments(command))
+  const streams = shellQuotesMasked(outer).replace(/(?:\d|&)?>\s*\/dev\/null|\d>&\d/g, "")
+  return !/>|\btee\b/.test(streams) && streams.split(PSYCHE_SHELL_SEPARATORS).filter(Boolean).every(shellSegmentLooksUp) && inner.every(shellCommandLooksUp)
+}
+
 // The harness writes the friends store (each friend's trust); the file tools refuse a model's write there
 // for everyone. The shell had no such check, so an A2A peer could ask for `sed -i s/friend/family/ friends/<it>.json` (#1949).
 // A command that names that folder, resolved against the agent's own root, runs only when every part of it plainly reads.

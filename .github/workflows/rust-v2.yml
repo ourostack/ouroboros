@@ -354,6 +354,17 @@ jobs:
             "rest": "--workspace --exclude ouro-daemon"
           }')[matrix.part || 'all'] }} ${{ matrix.os == 'ubuntu-latest' && '-- --test-threads=16' || '' }}
 
+      # Only this disposable-database regression uses SQLite's no-sync file layer.
+      # A separate target keeps its SQLite object out of ordinary and release builds.
+      - name: Concurrent database opening with native locks and no disk syncs
+        if: ${{ !startsWith(matrix.part, 'daemon') }}
+        shell: bash
+        run: >-
+          cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"'
+          test --locked -p ouro-arc --target-dir target/arc-opening-no-sync
+          --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked
+          -- --ignored --exact
+
       - name: Start a daemon after its login keychain was set aside
         if: matrix.os == 'macos-latest'
         run: cargo test -p ouro-daemon --locked sign_ins -- --ignored

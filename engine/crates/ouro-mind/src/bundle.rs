@@ -104,7 +104,7 @@ pub struct VaultCoordinates {
 /// `context` in `agent.json` (docs/design/context.md).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextSettings {
-    /// `contextMargin`: percent of the window kept free; history is trimmed past the rest.
+    /// `contextMargin`: percent of the chat's room a trim leaves free.
     pub context_margin: u8,
     /// `maxTokens`: a window tighter than the model's.
     pub max_tokens: Option<usize>,

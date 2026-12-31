@@ -3,7 +3,9 @@
 //! real sense host with a plugin connected to it.
 
 use crate::turn_watchdog::{self, step};
-use ouro_core::{CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, Role, Trust};
+use ouro_core::{
+    CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream, Role, Trust,
+};
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
 use ouro_daemon::{
     ControlConfig, ControlServer, Daemon, SyntheticModel, TurnRequest, build_sense_host,
@@ -724,7 +726,21 @@ impl World {
     }
 
     fn in_dir(dir: tempfile::TempDir, clock: Arc<dyn ouro_core::Clock>) -> Self {
+        Self::in_dir_for_sense(dir, clock, "imessage")
+    }
+
+    fn in_dir_for_sense(
+        dir: tempfile::TempDir,
+        clock: Arc<dyn ouro_core::Clock>,
+        sense: &str,
+    ) -> Self {
         let root = bundle(dir.path());
+        if sense == "a2a" {
+            let path = root.join("agent.json");
+            let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            agent["senses"] = json!({"cli": {"enabled": true}, "a2a": {"enabled": true}});
+            std::fs::write(path, agent.to_string()).unwrap();
+        }
         let daemon = Arc::new(
             Daemon::open(&root)
                 .unwrap()
@@ -743,9 +759,9 @@ impl World {
         // A control server would attach it too, and start a scheduler that takes the due tasks a
         // test means to run with its own.
         daemon.attach_sense_host(host.clone());
-        let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
+        let (_, token) = ensure_sense_token(&root, sense).unwrap();
         let outbox = Arc::new(Outbox::default());
-        let plugin = connect(&host, "imessage", &token, Arc::clone(&outbox));
+        let plugin = connect(&host, sense, &token, Arc::clone(&outbox));
         Self {
             _dir: dir,
             root,
@@ -770,7 +786,17 @@ impl World {
 
     /// The tool result as the model saw it (a long one is cut short).
     fn send_message_text(&self, session: &str, conversation_id: &str, text: &str) -> String {
-        let call = json!({"sense": "imessage", "conversation_id": conversation_id, "text": text});
+        self.send_message_via(session, "imessage", conversation_id, text)
+    }
+
+    fn send_message_via(
+        &self,
+        session: &str,
+        sense: &str,
+        conversation_id: &str,
+        text: &str,
+    ) -> String {
+        let call = json!({"sense": sense, "conversation_id": conversation_id, "text": text});
         let mut req = TurnRequest::new(session, &format!("/tool send_message {call}"));
         req.trust = Trust::Family;
         req.inbound_key = Some(self.next_key("turn"));
@@ -865,6 +891,213 @@ impl World {
             .unwrap();
         self.keys.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+struct ReceiptWriteLock {
+    db: PathBuf,
+    outbox: Arc<Outbox>,
+    release: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl SenseHandler for ReceiptWriteLock {
+    fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let db = rusqlite::Connection::open(&self.db).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let pending = self.db.with_extension("receipts");
+        let release = std::thread::spawn(move || {
+            let until = Instant::now() + WAIT;
+            while !pending.is_dir() {
+                assert!(
+                    Instant::now() < until,
+                    "no durable receipt after the failed write"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // The file is fsynced and published before the retry waits on this lock.
+            while !std::fs::read_dir(&pending).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "json")
+            }) {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            db.execute_batch("COMMIT").unwrap();
+        });
+        *self.release.lock().unwrap() = Some(release);
+        let mut receipt = self.outbox.outbound(params)?;
+        receipt.other_message_ids = vec!["a2a-part-2".into()];
+        Ok(receipt)
+    }
+}
+
+fn receipt_doctor(daemon: &Daemon) -> Value {
+    let live = daemon.status().unwrap();
+    let mut doctor = daemon.doctor();
+    ouro_daemon::nerves::imessage_health::extend_doctor(daemon, Some(&live), &mut doctor);
+    doctor
+}
+
+#[test]
+fn a_delivered_a2a_receipt_survives_its_first_failed_write_and_doctor_is_healthy() {
+    let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
+    let mut world = World::in_dir_for_sense(tempfile::tempdir().unwrap(), clock.clone(), "a2a");
+    world.plugin.take().unwrap().shutdown();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let handler = Arc::new(ReceiptWriteLock {
+        db: ouro_arc::bundle_db_path(&world.root),
+        outbox: world.outbox.clone(),
+        release: Mutex::default(),
+    });
+    world.plugin = Some(connect(&host, "a2a", &token, handler.clone()));
+    assert!(host.wait_idle(WAIT));
+    world.send_message_via("cli:receipt", "a2a", PEER, "The synthetic parcel arrived.");
+    // The synthetic model clips its reply; inspect the complete tool result it received.
+    let result: Value = world
+        .model
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .rev()
+        .flat_map(|message| &message.content)
+        .find_map(|block| match block {
+            ouro_core::ContentBlock::ToolResult {
+                content,
+                is_error: false,
+                ..
+            } => Some(serde_json::from_str(content).unwrap()),
+            _ => None,
+        })
+        .unwrap();
+    handler
+        .release
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(result["delivered"], true, "{result}");
+    assert_eq!(world.outbox.sent().len(), 1);
+    let store = ouro_arc::ArcStore::open_bundle(&world.root).unwrap();
+    let rows = store
+        .list_side_effects(Some(ouro_arc::SideEffectStatus::Receipt))
+        .unwrap();
+    let delivered = rows.iter().find(|r| r.action == "sense.outbound").unwrap();
+    assert_eq!(delivered.attempts, 1);
+    assert_eq!(
+        delivered.receipt.as_ref().unwrap(),
+        &json!({"external_message_id": "imsg-1", "delivered_at": 1_000, "other_message_ids": ["a2a-part-2"]})
+    );
+    assert!(!store.has_saved_receipt(&delivered.idempotency_key).unwrap());
+    clock.advance(10 * 60_000);
+    host.sweep_stuck_outbound();
+    let doctor = receipt_doctor(&world.daemon);
+    assert_eq!(doctor["ok"], true, "{doctor}");
+    assert_eq!(
+        doctor["self_healing"]["unresolved_outbound_sends"]["stuck"],
+        0
+    );
+    assert_eq!(world.outbox.sent().len(), 1);
+    eprintln!(
+        "receipt acceptance: sends=1, attempts=1, exact receipt saved, doctor={}",
+        doctor["ok"]
+    );
+}
+
+#[test]
+fn a_lasting_receipt_failure_never_resends_and_restart_saves_the_original_evidence() {
+    let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
+    let mut world = World::in_dir_for_sense(tempfile::tempdir().unwrap(), clock.clone(), "a2a");
+    let host = world.daemon.sense_host().unwrap();
+    assert!(host.wait_idle(WAIT));
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&world.root)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_receipt BEFORE UPDATE ON side_effect_journal
+         WHEN NEW.status = 'receipt' BEGIN SELECT RAISE(ABORT, 'receipt store unavailable'); END;",
+    )
+    .unwrap();
+    let key = "receipt:known-delivered";
+    assert_eq!(
+        host.send_proactive("a2a", PEER, "Synthetic delivery.", key)
+            .unwrap(),
+        "imsg-1"
+    );
+    let store = ouro_arc::ArcStore::open_bundle(&world.root).unwrap();
+    assert!(store.has_saved_receipt(key).unwrap());
+    store
+        .begin_side_effect(
+            &ouro_arc::SideEffectAttempt {
+                idempotency_key: "receipt:genuinely-stuck",
+                action: "sense.outbound",
+                digest: "unknown",
+                supports_idempotency: false,
+                can_reconcile: false,
+            },
+            clock.now_ms(),
+        )
+        .unwrap();
+    clock.advance(10 * 60_000);
+    for _ in 0..3 {
+        host.sweep_stuck_outbound();
+    }
+    let doctor = receipt_doctor(&world.daemon);
+    assert_eq!(
+        doctor["self_healing"]["unresolved_outbound_sends"]["stuck"], 2,
+        "{doctor}"
+    );
+    assert_eq!(world.outbox.sent().len(), 1);
+    assert!(
+        host.send_proactive("a2a", PEER, "Synthetic delivery.", key)
+            .is_err()
+    );
+    world.plugin.take().unwrap().shutdown();
+    host.shutdown();
+    // A new host on the same store restores receipts before it accepts a sense.
+    world.daemon.detach_sense_host();
+    let restarted = Arc::new(Daemon::open(&world.root).unwrap().with_clock(clock.clone()));
+    let next = build_sense_host(
+        restarted.clone(),
+        world.model.clone(),
+        LaneName::Outward,
+        vec![],
+    )
+    .unwrap();
+    restarted.attach_sense_host(next.clone());
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let plugin = connect(&next, "a2a", &token, world.outbox.clone());
+    assert!(next.wait_idle(WAIT));
+    assert_eq!(world.outbox.sent().len(), 1);
+    assert!(store.has_saved_receipt(key).unwrap());
+    db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+    next.sweep_stuck_outbound();
+    let row = store.get_side_effect(key).unwrap().unwrap();
+    assert_eq!(row.status, ouro_arc::SideEffectStatus::Receipt);
+    assert_eq!(row.receipt.unwrap()["external_message_id"], "imsg-1");
+    assert_eq!(row.attempts, 1);
+    assert!(!store.has_saved_receipt(key).unwrap());
+    assert_eq!(
+        next.send_proactive("a2a", PEER, "Synthetic delivery.", key)
+            .unwrap(),
+        "imsg-1"
+    );
+    assert_eq!(world.outbox.sent().len(), 1);
+    let unknown = store
+        .get_side_effect("receipt:genuinely-stuck")
+        .unwrap()
+        .unwrap();
+    assert!(unknown.receipt.is_none());
+    eprintln!(
+        "lasting receipt acceptance: sends=1 through sweeps/reconnect/restart; original evidence recovered; unknown send retained"
+    );
+    plugin.shutdown();
 }
 
 impl Drop for World {

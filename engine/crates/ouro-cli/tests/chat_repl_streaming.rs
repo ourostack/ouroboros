@@ -561,7 +561,7 @@ fn respond(mut stream: TcpStream, code: u16, body: &Value) {
 fn live<'d>(daemon: &'d Daemon, mock: &Mock) -> ChatBackend<'d> {
     ChatBackend::Live {
         daemon,
-        client: mock.client(),
+        client: Box::new(mock.client()),
         addr: mock.addr.clone(),
     }
 }
@@ -737,13 +737,13 @@ fn a_refusal_after_partial_output_stays_visible_and_does_not_resend_a_steer() {
             keys.press("wait for a note\r");
             tty.wait_for("↳ steering: wait for a note");
             release.send(()).unwrap();
-            tty.wait_for("the model refused the turn");
+            tty.wait_for("refused to continue");
             keys.press("\x04");
             tty.wait_for("goodbye.");
         },
     );
     let screen = tty.screen().join("\n");
-    assert!(screen.contains("Checking.") && screen.contains("the model refused the turn"));
+    assert!(screen.contains("Checking.") && screen.contains("refused to continue"));
     assert_eq!(summary.turns, 1);
     assert_eq!(model.call_count(), 1);
 }
@@ -1451,7 +1451,7 @@ fn beside_a_real_daemon_turns_and_status_go_through_its_control_api() {
     let reader = Daemon::open(&root).unwrap();
     let backend = ChatBackend::Live {
         daemon: &reader,
-        client: server.client(),
+        client: Box::new(server.client()),
         addr: server.local_addr().to_string(),
     };
     let mut script = String::new();

@@ -1,7 +1,7 @@
 //! `person.locate`: the Find My app first, then BlueBubbles, and what each said when neither knows.
 
 use sense_imessage::api::{BlueBubblesApi, BlueBubblesConfig};
-use sense_imessage::find_my::{App, Shown, locate};
+use sense_imessage::find_my::{App, Blank, Shown, locate};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::sync::mpsc;
@@ -47,6 +47,16 @@ struct FindMy {
     did: RefCell<Vec<String>>,
     clock: Cell<Duration>,
     quit: Cell<bool>,
+    /// Why it shows nothing from this time on, until it has been opened this many times.
+    blank: Option<(Blank, Duration, usize)>,
+    /// When it shows something again without that.
+    back: Option<Duration>,
+    /// When each opening and look had to end.
+    untils: RefCell<Vec<Duration>>,
+    /// When it was opened without a link.
+    opens: RefCell<Vec<Duration>>,
+    /// How long opening it takes.
+    opening: Duration,
 }
 
 fn thing(id: &str, words: &str, depth: usize) -> Shown {
@@ -62,14 +72,27 @@ fn thing(id: &str, words: &str, depth: usize) -> Shown {
 const OPEN_DETAILS: &str = "Name:Open Details\nTarget:0x0";
 
 impl App for FindMy {
-    fn open(&self, link: Option<&str>) -> Result<(), String> {
-        let Some(link) = link else { return Ok(()) };
+    fn open(&self, link: Option<&str>, until: Duration) -> Result<(), String> {
+        self.untils.borrow_mut().push(until);
+        let Some(link) = link else {
+            self.opens.borrow_mut().push(self.clock.get());
+            self.wait(self.opening);
+            return Ok(());
+        };
         self.did.borrow_mut().push(link.into());
         *self.picked.borrow_mut() = link.replace("findmyfriends://friend/", "");
         Ok(())
     }
 
-    fn shown(&self) -> Result<Vec<Shown>, String> {
+    fn shown(&self, until: Duration) -> Result<Vec<Shown>, Blank> {
+        self.untils.borrow_mut().push(until);
+        if let Some((why, from, opens)) = &self.blank
+            && self.clock.get() >= *from
+            && self.back.is_none_or(|back| self.clock.get() < back)
+            && self.opens.borrow().len() < *opens
+        {
+            return Err(why.clone());
+        }
         let button = |words| Shown {
             button: true,
             ..thing("", words, 1)
@@ -108,7 +131,7 @@ impl App for FindMy {
     }
 
     fn act(&self, at: usize, action: &str) {
-        let on = self.shown().unwrap().remove(at);
+        let on = self.shown(Duration::ZERO).unwrap().remove(at);
         self.did
             .borrow_mut()
             .push(format!("{action} {}{}", on.id, on.words));
@@ -194,12 +217,12 @@ fn a_number_in_a_list_still_loading_is_waited_for_and_beats_a_shared_name() {
 struct Stuck(Instant, mpsc::Sender<()>, u32);
 
 impl App for Stuck {
-    fn open(&self, _: Option<&str>) -> Result<(), String> {
+    fn open(&self, _: Option<&str>, _: Duration) -> Result<(), String> {
         self.1.send(()).unwrap();
         std::thread::sleep(Duration::from_millis(200));
         Err("it is stuck".into())
     }
-    fn shown(&self) -> Result<Vec<Shown>, String> {
+    fn shown(&self, _: Duration) -> Result<Vec<Shown>, Blank> {
         Ok(vec![])
     }
     fn act(&self, _: usize, _: &str) {}
@@ -270,6 +293,132 @@ fn each_way_the_app_can_fail_is_said_without_what_it_shows() {
     assert!(why(vec![("Sam R", "a"), ("sam r", "b")]).contains("more than one person"));
     assert!(why(vec![("Sam R", "elsewhere")]).contains("details did not open"));
     assert!(why(vec![("Sam R", "+15550100142")]).contains("showed no place"));
+}
+
+/// A Find My that lists Sam, but shows nothing from `from` until it has been opened `opens` times.
+fn blank(why: Blank, from: u64, opens: usize) -> FindMy {
+    FindMy {
+        rows: vec![("Pat", ""), ("Sam R", "+15550100142")],
+        places: vec!["Springfield"],
+        blank: Some((why, Duration::from_secs(from), opens)),
+        ..FindMy::default()
+    }
+}
+
+/// What it says when it shows nothing from `from` to the end, and how often it was opened.
+fn said_when(why: Blank, from: u64) -> (String, usize) {
+    let app = blank(why, from, usize::MAX);
+    let said = sam_in(&app).unwrap_err();
+    let took = app.clock.get();
+    assert!(took < Duration::from_secs(51), "it looked for {took:?}");
+    let opens = app.opens.borrow().len();
+    (said, opens)
+}
+
+#[test]
+fn a_find_my_that_isnt_running_is_said_to_be_that() {
+    let (said, opens) = said_when(Blank::NotRunning, 0);
+    assert!(said.contains("Find My isn't running"), "{said}");
+    assert!(!said.contains("window"), "{said}");
+    assert_eq!(opens, 2);
+}
+
+#[test]
+fn a_find_my_with_no_window_is_said_to_be_that() {
+    let (said, opens) = said_when(Blank::NoWindow, 0);
+    assert!(said.contains("macOS lists no window for Find My"), "{said}");
+    assert_eq!(opens, 2);
+}
+
+#[test]
+fn a_find_my_that_isnt_answering_is_said_to_be_that_and_worth_another_try() {
+    // From the start, and once it had shown its list.
+    for from in [0, 1] {
+        let (said, opens) = said_when(Blank::NotAnswering, from);
+        assert!(said.contains("isn't answering"), "{said}");
+        assert!(said.contains("again in a few minutes may work"), "{said}");
+        assert!(!said.contains("window"), "{said}");
+        // Opening it again wouldn't help: it is open.
+        assert_eq!(opens, 1);
+    }
+}
+
+#[test]
+fn a_find_my_that_took_all_the_time_to_open_is_said_to_be_that() {
+    let said = sam_in(&FindMy {
+        opening: Duration::from_secs(60),
+        ..FindMy::default()
+    });
+    let said = said.unwrap_err();
+    assert!(said.contains("took too long to open"), "{said}");
+}
+
+#[test]
+fn every_opening_and_look_is_told_when_the_time_is_up() {
+    let app = blank(Blank::NoWindow, 0, usize::MAX);
+    sam_in(&app).unwrap_err();
+    let untils = app.untils.borrow();
+    assert!(untils.len() > 50, "{untils:?}");
+    assert!(
+        untils.iter().all(|until| until.as_secs() == 50),
+        "{untils:?}"
+    );
+}
+
+#[test]
+fn a_look_cut_off_by_the_time_keeps_what_was_said_before() {
+    let (said, opens) = said_when(Blank::Late, 1);
+    assert!(said.contains("details did not open"), "{said}");
+    assert_eq!(opens, 1);
+}
+
+#[test]
+fn a_find_my_that_stalled_while_its_list_loaded_is_given_time_to_load_it() {
+    let app = FindMy {
+        // Pat alone, before it stalls and for the first looks after.
+        loading: Cell::new(10),
+        back: Some(Duration::from_secs(9)),
+        ..blank(Blank::NotAnswering, 3, usize::MAX)
+    };
+    assert_eq!(sam_in(&app).unwrap()["who"], "Sam R");
+}
+
+#[test]
+fn a_bluebubbles_that_hangs_leaves_time_to_say_why() {
+    // It takes the connection and never answers.
+    let deaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = BlueBubblesApi::new(BlueBubblesConfig {
+        base_url: format!("http://{}", deaf.local_addr().unwrap()),
+        password: "pw".into(),
+        allow_loopback_http: true,
+        timeout: Duration::from_secs(40),
+    });
+    let began = Instant::now();
+    let why = locate(&api.unwrap(), Err("it is stuck".into()), &sam(), "Sam").unwrap_err();
+    assert!(why.contains("it is stuck"), "{why}");
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(25), "{took:?}");
+}
+
+#[test]
+fn a_find_my_that_is_closed_is_opened_once_more_and_read() {
+    for why in [Blank::NotRunning, Blank::NoWindow] {
+        let app = blank(why, 0, 2);
+        assert_eq!(sam_in(&app).unwrap()["place"], "Springfield");
+        let opens = app.opens.borrow();
+        let secs: Vec<_> = opens.iter().map(Duration::as_secs).collect();
+        assert_eq!(secs, [0, 10]);
+    }
+}
+
+#[test]
+fn a_find_my_that_closed_while_its_list_loaded_loads_it_anew() {
+    let app = FindMy {
+        // Pat alone, before it closes and for the first looks after.
+        loading: Cell::new(10),
+        ..blank(Blank::NotRunning, 3, 2)
+    };
+    assert_eq!(sam_in(&app).unwrap()["who"], "Sam R");
 }
 
 #[test]

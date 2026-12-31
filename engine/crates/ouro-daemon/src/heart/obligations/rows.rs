@@ -265,6 +265,13 @@ impl Cards {
         result
     }
 
+    /// Whether the steps of `row`'s card, already looked up here, could be read.
+    pub(crate) fn could_read(&self, row: &CardRow) -> bool {
+        let card = row.id.split_once('#').map(|(card, _)| card);
+        let page = card.and_then(|card| self.0.get(card)?.as_ref());
+        page.is_some_and(|page| page.rows.is_some() && page.status != "cancelled")
+    }
+
     pub(crate) fn steps(&mut self, root: &Path, body: &Value) -> Vec<Step> {
         let steps = body["steps"].as_array().map_or(&[][..], Vec::as_slice);
         steps

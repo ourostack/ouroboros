@@ -1250,7 +1250,7 @@ fn a_message_given_up_in_an_outage_is_answered_while_its_sense_stays_connected()
     stop(d, client);
 }
 
-/// What the agent sent the chat meanwhile, from a side turn or another session, is shown to the
+/// What the agent sent the chat meanwhile, from another session, is shown to the
 /// next try, which can leave it there.
 #[test]
 fn a_try_after_the_agent_wrote_there_is_shown_what_it_said() {

@@ -59,6 +59,18 @@ describe("mcpToolsAsDefinitions", () => {
     expect(result[1].mcpServer).toBe("browser")
   })
 
+  it("marks a tool that only looks things up, by its hint or its name, and leaves what it may do as it was", () => {
+    const tool = (name: string, readOnlyHint?: boolean) => ({ name, description: name, inputSchema: { type: "object" }, ...(readOnlyHint === undefined ? {} : { annotations: { readOnlyHint } }) })
+    const lookups = [tool("anything", true), tool("search_guests"), tool("getRun"), tool("guest_lookup"), tool("guests_list")]
+    const changes = [tool("search_guests_and_tell", undefined), tool("find_or_create_guest"), tool("list_guests_once", false), tool("create_search"), tool("invite_guest"), tool("status_update"), tool("search_replace"), tool("query_execute"), tool("start_search"), tool("clear_search")]
+    for (const source of ["plugin", "builtin"] as const) {
+      const definitions = mcpToolsAsDefinitions(makeMockMcpManager([{ server: "guests", source, ...(source === "plugin" ? { pluginId: "guests" } : {}), tools: [...lookups, ...changes] }]))
+      expect(definitions.filter((definition) => definition.looksUp).map((definition) => definition.mcpBinding!.rawName)).toEqual(lookups.map(({ name }) => name))
+      const trusted = source === "builtin" ? ["anything"] : []
+      for (const definition of definitions) expect(definition.riskProfile).toMatchObject(trusted.includes(definition.mcpBinding!.rawName) ? { mutates: "none", risk: "low" } : { mutates: "external_side_effect", risk: "high" })
+    }
+  })
+
   it("names the built-in Desk's tools mcp__<server>__<tool>, trusts its read-only hints and marks its writes as desk changes", () => {
     const mgr = makeMockMcpManager([{
       server: "desk-ari",

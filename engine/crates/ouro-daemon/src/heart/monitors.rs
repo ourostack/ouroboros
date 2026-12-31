@@ -23,7 +23,8 @@
 //! A command started again, there or when a paused watch resumes, may print what it printed
 //! before. A line it prints no more often than its earlier runs did wakes the agent marked as
 //! maybe old news, and that wake counts for none of `max_wakes`: nothing here can tell a repeat
-//! from the same thing happening again, so the agent is told.
+//! from the same thing happening again, so the agent is told. The agent can also ask for the
+//! command to be started again ([`restart`]), from the watch's own wake turn too.
 //!
 //! Everything a monitor knows is in `ouro.db`, and the job outlives a daemon restart, so a
 //! restarted daemon reads on from where the last one stopped. Losses of a job count together only
@@ -34,8 +35,8 @@ use crate::heart::obligations;
 use crate::senses::events::{heard_to_ms, undated};
 use ouro_arc::{
     ArcStore, JobMonitor, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, MonitorEnd,
-    MonitorWake, ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, bundle_db_path,
-    format_iso8601_utc,
+    MonitorWake, Record, ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition,
+    bundle_db_path, format_iso8601_utc,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -70,7 +71,7 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 /// Times a wake whose turn failed or was cut off by a restart is run again.
 const MAX_WAKE_ATTEMPTS: u32 = 3;
 /// Matching lines a wake carries: the latest.
-const MAX_MATCHED: usize = 20;
+pub(super) const MAX_MATCHED: usize = 20;
 /// Lines of earlier runs a watch still knows when they're printed again: the last run's first,
 /// since a rerun begins with those. A repeat past these counts as a wake, as all of them did before.
 // 1000: agent slugger-mini 2026-12-27, keeps the record near 20 KB, it's saved at each match; guess
@@ -176,6 +177,7 @@ fn step(
         monitor.done = true;
         monitor.paused_from = None;
         monitor.resume_job = false;
+        monitor.start_again = false;
     } else if daemon.is_paused() {
         return Ok(());
     } else {
@@ -223,6 +225,7 @@ fn step(
                     let job = jobs.status(&monitor.job_id).ok();
                     if wake.last {
                         monitor.resume_job = false;
+                        monitor.start_again = false;
                     }
                     if wake.last && job.as_ref().is_some_and(|j| j.status == JobStatus::Running) {
                         let _ = jobs.kill(&monitor.job_id);
@@ -267,15 +270,51 @@ fn step(
     if started && task.title == format!("Watch {}: wake {}", kept.job_id, task.schedule) {
         task.title = format!("Watch {}: wake {}", monitor.job_id, task.schedule);
     }
-    let task = (started || task != task_rec.body).then_some((task_rec.generation, &task));
-    if let Err(e) = save(arc, id, generation, &monitor, task) {
-        // Another process may have paused the watch while the command was starting.
-        if started {
-            end_job(jobs, &monitor.job_id)?;
-        }
-        return Err(e.to_string());
+    let changed = (started || task != task_rec.body).then_some((task_rec.generation, &task));
+    let Err(e) = save(arc, id, generation, &monitor, changed) else {
+        return Ok(());
+    };
+    // The watch's turn may have ended while the command was starting. Another process may also
+    // have paused or cancelled the watch: then the new job goes.
+    if started && !save_over_newer_task(arc, id, generation, &monitor, &task_rec, &task) {
+        end_job(jobs, &monitor.job_id)?;
+    } else if started {
+        return Ok(());
     }
-    Ok(())
+    Err(e.to_string())
+}
+
+/// Keeps a watch whose command was just started, when its task has moved on from `read` since:
+/// stopping the new job would lose what it has printed. Only the task's title is this scan's to
+/// change then. False when the watch is over or paused, or its own record has changed.
+fn save_over_newer_task(
+    arc: &ArcStore,
+    id: &str,
+    generation: u64,
+    monitor: &JobMonitor,
+    read: &Record<ScheduledTask>,
+    wanted: &ScheduledTask,
+) -> bool {
+    let renamed = ScheduledTask {
+        title: wanted.title.clone(),
+        ..read.body.clone()
+    };
+    let mut tried = read.generation;
+    while renamed == *wanted
+        && let Ok(Some(newer)) = arc.get_scheduled_task(id)
+        && newer.generation != tried
+        && !matches!(newer.body.status.as_str(), TASK_PAUSED | "cancelled")
+    {
+        tried = newer.generation;
+        let mut task = newer.body;
+        if task.title == read.body.title {
+            task.title.clone_from(&wanted.title);
+        }
+        if save(arc, id, generation, monitor, Some((tried, &task))).is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Keep the task's exact place: a completed turn can still have a standing watch.
@@ -289,8 +328,14 @@ pub(super) fn pause(
             && watch.wake.is_some()
             && starter_still_runs(jobs.store(), watch, task))
     {
+        let instead = if watch.wake_on == WakeOn::Event {
+            ""
+        } else {
+            " To load a script you changed, use status `restart` now, with no pause."
+        };
         return Err(format!(
-            "Watch `{}` is already in a wake turn. Run tune_watch from a later turn after this one finishes.",
+            "Watch `{}` is already in a wake turn, so it can't be paused yet.{instead} To hold the \
+             watch, set `paused` from a later turn after this one finishes.",
             task.id
         ));
     }
@@ -351,6 +396,55 @@ pub(super) fn resume(
     Ok(())
 }
 
+/// Asks for the watch's command to be started again from the top. [`follow_job`] does it, so it
+/// needs no turn, survives a restart of the daemon and reads the old job's output to its end
+/// first. The wake whose turn may be asking for this stays as it is.
+pub(super) fn start_afresh(
+    jobs: &JobManager,
+    id: &str,
+    watch: &mut JobMonitor,
+    now_ms: u64,
+) -> Result<(), String> {
+    // A command that ended makes its wake the last, whatever wakes are left.
+    let last = watch.wake.as_ref().is_some_and(|w| w.last);
+    // `exit` waits for the end itself, so that is still told. For `line` it's no news any more.
+    let end_untold = watch.wake_on == WakeOn::Exit
+        && !last
+        && match &watch.ended {
+            Some(end) => end.reason != "stopped",
+            None => jobs
+                .status(&watch.job_id)
+                .is_ok_and(|j| j.status == JobStatus::Exited && !jobs.ended_by_restart(&j)),
+        };
+    let why = if watch.wake_on == WakeOn::Event {
+        "it waits for events and runs no command."
+    } else if last && watch.wakes >= watch.max_wakes {
+        "this wake is its last, so the watch is ending. Set a new watch with `shell` to go on."
+    } else if now_ms >= watch.expires_at_ms {
+        "it has expired. Set a new watch with `shell` to go on."
+    } else if end_untold {
+        "the command has ended, which is what it waits for. Its wake will tell you how it ended."
+    } else {
+        watch.ended = None;
+        if let Some(wake) = watch.wake.as_mut() {
+            wake.last = false;
+        }
+        // The old script's losses say nothing about the new one.
+        watch.relaunches = 0;
+        watch.running_since_ms = None;
+        watch.resume_job = true;
+        watch.start_again = true;
+        return Ok(());
+    };
+    Err(format!("Watch `{id}` can't be restarted: {why}"))
+}
+
+/// Stops the job of a watch that was just told to start again. One that can't be stopped now is
+/// stopped by the next scan.
+pub(super) fn stop_old_job(jobs: &JobManager, watch: &JobMonitor) {
+    let _ = end_job(jobs, &watch.job_id);
+}
+
 pub(super) fn stop_paused_job(jobs: &JobManager, monitor: &JobMonitor) -> Result<(), String> {
     if monitor.wake_on != WakeOn::Event {
         end_job(jobs, &monitor.job_id)?;
@@ -395,6 +489,10 @@ fn follow_job(
             });
         }
         return caught_up;
+    }
+    // The daemon may have stopped after saving the request but before stopping the job.
+    if monitor.start_again && end_job(jobs, &monitor.job_id).is_err() {
+        return false;
     }
     let job = match jobs.status(&monitor.job_id) {
         Ok(job) => Some(job),
@@ -442,6 +540,7 @@ fn follow_job(
         return caught_up;
     }
     monitor.resume_job = false;
+    let start_again = std::mem::take(&mut monitor.start_again);
     let running = job.as_ref().is_some_and(|j| j.status == JobStatus::Running);
     if running && monitor.relaunches > 0 {
         let since = *monitor.running_since_ms.get_or_insert(now_ms);
@@ -458,7 +557,7 @@ fn follow_job(
             }
         }
         Some((JobStatus::Running, _)) => {}
-        Some((JobStatus::Exited, code)) if !(restarted || killed) => {
+        Some((JobStatus::Exited, code)) if !(restarted || killed || start_again) => {
             monitor.ended = end("exited", code)
         }
         Some((JobStatus::Killed, _)) if !resume => monitor.ended = end("stopped", None),
@@ -1170,7 +1269,7 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
             format!("it exited{}", code.unwrap_or_default())
         }
         "expired" => "it expired, so it was stopped before its condition held".to_string(),
-        "resume_failed" => "its command couldn't restart unattended on resume; check the command and permissions before setting a new watch".into(),
+        "resume_failed" => "its command couldn't be started again unattended; check the command and permissions before setting a new watch".into(),
         // `crashed`: a job stopped by hand never wakes.
         _ if monitor.failed_starts > 0 => format!(
             "its process vanished, and starting it again failed {} times in a row, a minute apart; \
@@ -1227,6 +1326,14 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         task_id,
         "The watch is finished and its job stopped.",
     ));
+    if wake.last && wake.reason != "expired" && monitor.wakes < monitor.max_wakes {
+        text.push_str(&format!(
+            "That was with {} of {} wakes used. If you fix its script, call `tune_watch` with id \
+             `{task_id}` and status `restart` in this turn and it watches on; don't set a new \
+             watch.\n",
+            monitor.wakes, monitor.max_wakes
+        ));
+    }
     text
 }
 
@@ -1266,12 +1373,18 @@ fn still_watching(
         text.push('\n');
     } else {
         text.push_str(&format!(
-            "It keeps watching: {} of {} wakes used, until {}. To pause it later, use \
+            "It keeps watching: {} of {} wakes used, until {}.{} To pause it later, use \
              `tune_watch` with status `paused`. To stop it for good, call \
              `cancel_scheduled_task` with id `{task_id}`.\n",
             monitor.wakes,
             monitor.max_wakes,
-            format_iso8601_utc(monitor.expires_at_ms)
+            format_iso8601_utc(monitor.expires_at_ms),
+            if monitor.wake_on == WakeOn::Event {
+                ""
+            } else {
+                " If you change its script, load it from this turn with `tune_watch` and status \
+                 `restart`; don't set a new watch."
+            }
         ));
     }
     text

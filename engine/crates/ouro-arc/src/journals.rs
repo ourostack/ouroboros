@@ -16,6 +16,7 @@ use crate::util::{day_from_ms, from_i64, to_i64};
 use rusqlite::{OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::PoisonError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnStatus {
@@ -730,32 +731,14 @@ impl ArcStore {
     /// When this machine last sent something to `conversation_id`, of what it sent since
     /// `since_ms`.
     pub fn last_sent(&self, conversation_id: &str, since_ms: u64) -> Result<Option<u64>> {
-        self.last_sent_of(conversation_id, since_ms, true)
-    }
-
-    /// [`Self::last_sent`] without the host's own notices that a turn failed: they answer nobody.
-    /// A notice that closes a stream may carry the agent's own words, and then it counts.
-    pub fn last_said(&self, conversation_id: &str, since_ms: u64) -> Result<Option<u64>> {
-        self.last_sent_of(conversation_id, since_ms, false)
-    }
-
-    fn last_sent_of(
-        &self,
-        conversation_id: &str,
-        since_ms: u64,
-        notices: bool,
-    ) -> Result<Option<u64>> {
         let since = to_i64(since_ms, "since_ms")?;
         self.read_transaction(|tx| {
             let last: Option<i64> = tx.conn().query_row(
                 "SELECT max(j.resolved_at_ms) FROM side_effect_journal j
                  JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
                  WHERE j.attempted_at_ms >= ?1 AND j.receipt IS NOT NULL
-                 AND (?3 OR substr(j.idempotency_key, 1, 7) <> 'notice:'
-                      OR (json_extract(p.payload, '$.kind') <> 'message'
-                          AND trim(coalesce(json_extract(p.payload, '$.text'), '')) <> ''))
                  AND json_extract(p.payload, '$.conversation_id') = ?2",
-                params![since, conversation_id, notices],
+                params![since, conversation_id],
                 |r| r.get(0),
             )?;
             Ok(last.and_then(|ms| u64::try_from(ms).ok()))
@@ -1461,7 +1444,20 @@ impl ArcStore {
         a: &SideEffectAttempt<'_>,
         now_ms: u64,
     ) -> Result<AttemptOutcome> {
-        self.transaction(|tx| begin_side_effect_in_tx(tx, a, now_ms))
+        let mut guard = self
+            .receipt_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.check_receipt_reentry(&guard, a.idempotency_key)?;
+        let outcome = self.transaction(|tx| begin_side_effect_in_tx(tx, a, now_ms))?;
+        let number = match &outcome {
+            AttemptOutcome::Started { attempt } => *attempt,
+            AttemptOutcome::Existing(rec) => rec.attempts,
+        };
+        guard
+            .attempts
+            .insert(a.idempotency_key.into(), (a.digest.into(), number));
+        Ok(outcome)
     }
 
     /// Atomically persists the write-once `side_effect_payloads` row (preserving any existing
@@ -1484,7 +1480,12 @@ impl ArcStore {
         now_ms: u64,
     ) -> Result<SideEffectWithPayloadOutcome> {
         validate_approval_identity(approval)?;
-        self.transaction(|tx| {
+        let mut guard = self
+            .receipt_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.check_receipt_reentry(&guard, a.idempotency_key)?;
+        let outcome = self.transaction(|tx| {
             let existing_payload = load_side_effect_payload_with_approval(tx, a.idempotency_key)?;
             let existing_record = load_side_effect(tx, a.idempotency_key)?;
             match existing_payload {
@@ -1629,7 +1630,18 @@ impl ArcStore {
                     }
                 },
             }
-        })
+        })?;
+        let attempt = match &outcome {
+            SideEffectWithPayloadOutcome::Started { attempt, .. } => Some(*attempt),
+            SideEffectWithPayloadOutcome::Existing { record, .. } => Some(record.attempts),
+            SideEffectWithPayloadOutcome::PayloadConflict { .. } => None,
+        };
+        if let Some(attempt) = attempt {
+            guard
+                .attempts
+                .insert(a.idempotency_key.into(), (a.digest.into(), attempt));
+        }
+        Ok(outcome)
     }
 
     /// Reads both the `side_effect_journal` row and the `side_effect_payloads` row for `key`
@@ -1723,7 +1735,17 @@ impl ArcStore {
     }
 
     fn retry_attempt(&self, key: &str, now_ms: u64, expected: Option<u32>) -> Result<u32> {
-        self.transaction(|tx| {
+        let mut guard = self
+            .receipt_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.has_saved_receipt_in(&guard, key)? {
+            return Err(ArcError::Invalid {
+                what: "send retry",
+                detail: "delivery already returned a receipt; retry saving it, not sending".into(),
+            });
+        }
+        let (attempt, digest) = self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
             if expected.is_some_and(|n| n != rec.attempts) {
                 return Err(not_allowed(key, &rec, "the planned send attempt changed"));
@@ -1743,8 +1765,10 @@ impl ArcStore {
             )?;
             let rec = require_side_effect(tx, key)?;
             flight(tx, now_ms, "side_effect.attempted", &rec)?;
-            Ok(attempt)
-        })
+            Ok((attempt, rec.digest))
+        })?;
+        guard.attempts.insert(key.into(), (digest, attempt));
+        Ok(attempt)
     }
 
     /// Quarantines an `attempted` side-effect record as `unknown` (for example when crash
@@ -1796,6 +1820,13 @@ impl ArcStore {
         now_ms: u64,
         detail: Option<(&str, bool)>,
     ) -> Result<bool> {
+        let _guard = self
+            .receipt_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.has_saved_receipt_in(&_guard, key)? {
+            return Ok(false);
+        }
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
             if attempt
@@ -1845,6 +1876,7 @@ impl ArcStore {
         attempt: Option<u32>,
         now_ms: u64,
     ) -> Result<()> {
+        let _guard = self.receipt_mutation(key)?;
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
             if rec.status != SideEffectStatus::Attempted {
@@ -1883,6 +1915,7 @@ impl ArcStore {
     /// A send already reported as unconfirmed turns out to have reached nobody. The same key never
     /// sends it later: the agent decides whether to say it again.
     pub fn refuse_unconfirmed(&self, key: &str, now_ms: u64) -> Result<()> {
+        let _guard = self.receipt_mutation(key)?;
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
             if rec.status != SideEffectStatus::Unknown {
@@ -1903,6 +1936,16 @@ impl ArcStore {
 
     /// The target says this attempt at `key` never happened, so the next one may go ahead.
     pub fn clear_side_effect(&self, key: &str, now_ms: u64) -> Result<()> {
+        let guard = self
+            .receipt_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.has_saved_receipt_in(&guard, key)? {
+            return Err(ArcError::Invalid {
+                what: "send clearance",
+                detail: "delivery returned a receipt that still needs saving".into(),
+            });
+        }
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
             if !matches!(
@@ -1923,6 +1966,7 @@ impl ArcStore {
     /// Takes back an attempt at `key` that was journaled and then never made, as if it had not
     /// begun, so the same send can be tried afresh.
     pub fn withdraw_side_effect(&self, key: &str, now_ms: u64) -> Result<()> {
+        let _guard = self.receipt_mutation(key)?;
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
             if rec.status != SideEffectStatus::Attempted {
@@ -1963,15 +2007,28 @@ impl ArcStore {
         self.store_receipt(key, receipt, now_ms, Some(attempt))
     }
 
-    fn store_receipt(
+    pub(crate) fn commit_receipt(
         &self,
         key: &str,
         receipt: &Value,
         now_ms: u64,
         attempt: Option<u32>,
+        binding: Option<(&str, u32)>,
     ) -> Result<()> {
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
+            if binding
+                .is_some_and(|(digest, attempt)| rec.digest != digest || rec.attempts != attempt)
+            {
+                return Err(not_allowed(
+                    key,
+                    &rec,
+                    "the receipt belongs to a different attempt",
+                ));
+            }
+            if rec.status == SideEffectStatus::Receipt {
+                return Ok(());
+            }
             if let Some(expected) = attempt
                 && (rec.attempts != expected || rec.status != SideEffectStatus::Attempted)
             {
@@ -2014,6 +2071,10 @@ impl ArcStore {
         now_ms: u64,
         claim: impl Fn(&str) -> bool,
     ) -> Result<Vec<SideEffectRecovery>> {
+        let _guard = self
+            .receipt_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.transaction(|tx| {
             let keys: Vec<String> = {
                 let mut stmt = tx.conn().prepare(
@@ -2025,6 +2086,9 @@ impl ArcStore {
             };
             let mut out = Vec::new();
             for key in keys.into_iter().filter(|key| claim(key)) {
+                if self.has_saved_receipt_in(&_guard, &key)? {
+                    continue;
+                }
                 let rec = require_side_effect(tx, &key)?;
                 let decision = if rec.supports_idempotency {
                     RecoveryDecision::RetrySameKey

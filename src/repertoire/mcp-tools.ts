@@ -77,6 +77,23 @@ function mcpToolCard(server: string, tool: McpToolInfo, surfacedName: string, re
   }
 }
 
+const LOOKUP_WORDS = new Set(["search", "find", "get", "list", "lookup", "query", "read", "fetch", "show", "view", "describe", "count", "recall", "status"])
+const LOOKUP_ENDINGS = new Set(["search", "lookup"])
+/** Any of these in a name means it may change something, `or` and `and` because they join a second job on. */
+const CHANGE_WORDS = new Set(["create", "update", "delete", "remove", "set", "add", "save", "replace", "insert", "write", "edit", "send", "mark", "execute", "start", "stop", "clear", "or", "and"])
+
+/**
+ * Whether an MCP tool only looks things up: by its own hint, or without one by its name (`search_guests`, `guest_lookup`,
+ * not `find_or_create_guest`). A hint that says it changes things wins over the name.
+ */
+function mcpToolLooksUp(server: string, tool: McpToolInfo): boolean {
+  const hint = tool.annotations?.readOnlyHint
+  if (hint !== undefined) return hint === true
+  const ownName = tool.name.startsWith(`${server}_`) ? tool.name.slice(server.length + 1) : tool.name
+  const words = ownName.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z0-9]+/)
+  return !words.some((word) => CHANGE_WORDS.has(word)) && (LOOKUP_WORDS.has(words[0]!) || LOOKUP_ENDINGS.has(words.at(-1)!))
+}
+
 /**
  * Convert an owned frozen MCP view into ToolDefinition objects.
  *
@@ -128,6 +145,8 @@ export function mcpToolsAsDefinitions(view: McpTurnView): ToolDefinition[] {
             risk: "high" as const,
             reason: "MCP tools may mutate external systems",
           },
+        // The bundle's declaration says what a declared tool does, so nothing is read from its name or hint.
+        ...(!declared && mcpToolLooksUp(entry.server, tool) ? { looksUp: true as const } : {}),
         // A declared consequential tool waits for the person's approval, like the harness's own consequential tools.
         ...(declared?.ax.effect === "consequential"
           ? { approvalPolicy: () => ({ kind: "required" as const, policyId: "mcp.declared.consequential.v1", actionClass: `mcp.${entry.server}.${tool.name}`, requiresSoleCall: true as const }) }

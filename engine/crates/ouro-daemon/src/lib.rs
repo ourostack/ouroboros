@@ -69,15 +69,14 @@ use ouro_core::turn::{
 use ouro_core::{
     Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent,
     ModelExecutor, ModelRequest, ModelStream, OsRng, Role, SubagentSpec, SystemBlock, SystemClock,
-    ToolContext, ToolDescriptor, ToolExecutor, Trust, Usage, apply_conversation_cache_checkpoint,
-    estimate_tokens, offered_tools, random_hex, sort_tool_descriptors,
+    ToolContext, ToolExecutor, Trust, Usage, apply_conversation_cache_checkpoint, estimate_tokens,
+    offered_tools, random_hex, sort_tool_descriptors,
 };
 use ouro_hands::plugins::load_hooks;
 use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
 use ouro_mind::bundle::{BundleReload, BundleWatcher};
 use ouro_mind::context::{
-    SESSION_MEDIA_SCHEME, drop_tool_outputs, session_media_estimate_gap, session_media_path,
-    trim_report,
+    SESSION_MEDIA_SCHEME, drop_tool_outputs, estimate_sent_tokens, session_media_path, trim_report,
 };
 use ouro_mind::prompt::{
     TURN_CONTEXT_CLOSE, attach_turn_context, neutralize_turn_context_tags, render_turn_context,
@@ -86,7 +85,8 @@ use ouro_mind::prompt::{
 use ouro_mind::{Bundle, BundleError, ContextBudget, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_providers::wire::is_context_overflow;
 use ouro_providers::{
-    HttpTransport, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, model_context_window,
+    HttpTransport, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, clamp_max_tokens,
+    model_context_window,
 };
 use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
@@ -107,8 +107,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 
 pub use control_api::{
-    ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus, read_descriptor,
-    remove_descriptor, write_descriptor,
+    BackupError, ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus,
+    read_descriptor, remove_descriptor, write_descriptor,
 };
 pub use conversations::{ConversationPage, ConversationSummary};
 pub use credentials::{
@@ -183,6 +183,8 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked; in a guest's chat, schedule_task a check on it instead. \
     Move a job of more than a few minutes out of the chat with hand_off, and tell them you're on it. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
+    Before you say you couldn't see, read or get something, pass on only part of it, or go round a tool that failed, ask whether one of your own tools should have given it to you: if so, report that with report_friction, since nobody else may know, and then answer. \
+    A tool that refuses because of who is asking isn't broken. \
     A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. \
     When something is late, broken, stuck or getting out of hand, or you slip up, first change what would get it right without you, before you list fixes, add a watcher, push it through by hand or brief an agent: why the work itself keeps failing (compare recent cases), then why it was missed or stuck. \
     That change putting the real case right is the proof. \
@@ -214,12 +216,10 @@ const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It 
 
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
 /// mid-turn is shown to the model as how long they have waited, since `since_ms`.
-/// A side turn's own words are seen only once it ends, so it is told of nobody waiting.
 fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiting> {
     let to = req.reply_to.as_ref()?;
     let chat = MID_TURN_CHATS.iter().find(|(s, ..)| *s == to.sense);
-    let waits =
-        chat.is_some() && req.group.is_none() && req.trust >= Trust::Friend && req.beside.is_none();
+    let waits = chat.is_some() && req.group.is_none() && req.trust >= Trust::Friend;
     let who = req
         .sender_name
         .as_deref()
@@ -251,7 +251,6 @@ fn hands_off(req: &TurnRequest) -> bool {
 
 /// The `tools` a turn for `req` holds. One in a chat has those that read and those marked for it.
 fn chat_tools(req: &TurnRequest, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
-    let tools = beside_tools(req, tools);
     if !hands_off(req) {
         return tools;
     }
@@ -264,18 +263,6 @@ fn held_in_chat(tools: Arc<dyn ToolExecutor>, approved: Option<&str>) -> Arc<dyn
     kept.retain(|d| d.effect == Effect::Read || d.in_chat || Some(d.name.as_str()) == approved);
     let kept = kept.into_iter().map(|d| d.name).collect();
     Arc::new(NarrowedTools::new(tools, kept))
-}
-
-/// The `tools` a turn for `req` holds: a side turn has none that asks for an approval, and only
-/// those that read when what it was asked is the busy turn's to do.
-fn beside_tools(req: &TurnRequest, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
-    let Some(takes) = req.beside else {
-        return tools;
-    };
-    let may = |d: &ToolDescriptor| d.effect == Effect::Read || (takes && !d.confirm);
-    let allowed = tools.descriptors().into_iter().filter(may);
-    let allowed = allowed.map(|d| d.name).collect();
-    Arc::new(NarrowedTools::new(tools, allowed))
 }
 
 /// Whether one person who may be written to mid-turn sees the turn's text as it is written.
@@ -447,11 +434,6 @@ pub struct TurnRequest {
     /// A handed-off job owes a result; only its scheduler binds this, not the job's model.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     expects_result: bool,
-    /// Set for a turn that answers beside a chat's busy one: whether what the messages ask is its
-    /// to do (see `ouro_sense_host::runner::Beside::takes`). Otherwise it holds tools that only
-    /// read, and never one that needs an approval.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub beside: Option<bool>,
 }
 
 impl TurnRequest {
@@ -479,7 +461,6 @@ impl TurnRequest {
             habit_origin: None,
             clean_context: false,
             expects_result: false,
-            beside: None,
         }
     }
 }
@@ -1210,8 +1191,8 @@ pub(crate) fn session_history_path(bundle_root: &Path, session: &str) -> PathBuf
         .join(format!("{}.history.json", sanitize(session)))
 }
 
-/// Where the provider's measure of `session`'s last request is kept: `{"prompt_tokens": n}`,
-/// read by the next turn's trim (docs/design/context.md).
+/// Where the [`Measure`] of `session`'s last request that held the whole chat is kept, for the
+/// next turn's trim (docs/design/context.md).
 pub(crate) fn session_usage_path(bundle_root: &Path, session: &str) -> PathBuf {
     bundle_root
         .join("state")
@@ -2007,6 +1988,16 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
     }
 }
 
+/// The budget of a turn on `model` that asks for up to `reply_tokens` of answer.
+pub fn context_budget(
+    model: &str,
+    reply_tokens: u32,
+    settings: &ouro_mind::bundle::ContextSettings,
+) -> ContextBudget {
+    let reply = clamp_max_tokens(reply_tokens, model, None);
+    ContextBudget::for_model(model_context_window(model), reply as usize, settings)
+}
+
 /// Tokens a request spends next to its messages: its system blocks and its tool catalog.
 fn request_overhead_tokens(system: &[SystemBlock], tools: &[ouro_core::ToolDescriptor]) -> usize {
     let system_text = system
@@ -2016,6 +2007,32 @@ fn request_overhead_tokens(system: &[SystemBlock], tools: &[ouro_core::ToolDescr
         .join("\n");
     estimate_tokens(&[Message::user_text(system_text)])
         + serde_json::to_string(tools).map_or(0, |s| s.len().div_ceil(4))
+}
+
+/// What a provider counted a request as, and what it was estimated at. The two say how many of
+/// the provider's tokens an estimated one is, so a chat that has grown or been cut since is
+/// sized as it is now.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct Measure {
+    prompt_tokens: u64,
+    estimated_tokens: usize,
+}
+
+impl Measure {
+    /// How many of the provider's tokens an estimated one is.
+    fn scale(&self) -> f64 {
+        self.prompt_tokens as f64 / self.estimated_tokens as f64
+    }
+}
+
+/// `history` as a new turn's requests carry it, each message in its place: without the thinking,
+/// which only the turn it belongs to sends.
+fn without_thinking(history: &[Message]) -> Vec<Message> {
+    let mut sent = history.to_vec();
+    for message in &mut sent {
+        message.content.retain(|b| !b.is_thinking());
+    }
+    sent
 }
 
 /// `messages` without provider prompt-cache marks. Saved history carries none: each request
@@ -2098,8 +2115,8 @@ impl TurnGuard {
 
 /// The model a conversation turn's loop calls. When the provider rejects a step as too long for
 /// its window (`ModelError::ContextOverflow`, from the call or from the stream before any
-/// output), it trims what came before the turn as if the session measured twice the window, old
-/// tool output first and then the oldest messages, and sends the step once more
+/// output), it trims what came before the turn ([`ContextBudget::refused_tokens`]), old tool output
+/// first and then the oldest messages, and sends the step again, twice at most
 /// (docs/design/context.md). The loop's own history keeps every message whole; the trimmed
 /// session, with the sender's look-alike tags defused ([`TurnGuard`]), is what the provider
 /// gets and what the daemon checkpoints and saves ([`TrimmingExecutor::saved`]).
@@ -2114,6 +2131,8 @@ struct TrimmingExecutor<'a> {
     /// some from before `guard.start`: their output goes only when taking all that is older isn't
     /// enough, and their messages never do.
     keep_from: usize,
+    /// The session's measure from before the turn.
+    earlier_measure: Option<Measure>,
     /// Whose turn it is and the chat it answers: what of the chat's other turns it may be sent
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
     /// The sends come from the stored history: a request's messages don't hold their ids.
@@ -2130,9 +2149,11 @@ struct TrimState {
     overflow_retries: u32,
     /// What this turn tells of cuts, including any made before the loop started.
     notice: Option<TrimNotice>,
-    /// The prompt tokens the provider measured for the latest request (0 until one reports).
-    last_prompt_tokens: Arc<AtomicU64>,
-    /// Whether the latest request left out some of the history, so that measures only a part.
+    /// The turn's latest measure: of a request without thinking that held the whole history. It
+    /// stays until the provider counts another, so a refusal inside a stream, which counts
+    /// nothing, doesn't lose it.
+    measured: Arc<Mutex<Option<Measure>>>,
+    /// Whether the latest request left out some of the history.
     partial: bool,
     /// The message the latest request's refusal pointed at, and where it is in the loop's
     /// history.
@@ -2240,6 +2261,7 @@ impl<'a> TrimmingExecutor<'a> {
             clock,
             keep_from: guard.start,
             guard,
+            earlier_measure: None,
             viewer,
             state: Mutex::new(TrimState::default()),
         }
@@ -2290,12 +2312,13 @@ impl<'a> TrimmingExecutor<'a> {
         self.state().dropped
     }
 
-    /// The prompt tokens the provider measured for the turn's last request, if it reported any
-    /// and the request held the whole history.
-    fn measured_prompt_tokens(&self) -> Option<u64> {
-        let state = self.state();
-        let measured = state.last_prompt_tokens.load(Ordering::SeqCst);
-        (measured > 0 && !state.partial).then_some(measured)
+    /// The turn's latest [`Measure`], if the provider has reported one.
+    fn measure(&self) -> Option<Measure> {
+        Self::latest_measure(&self.state())
+    }
+
+    fn latest_measure(state: &TrimState) -> Option<Measure> {
+        *(state.measured.lock()).unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The message the turn's last request was refused for, if the provider pointed at one,
@@ -2340,6 +2363,12 @@ impl<'a> TrimmingExecutor<'a> {
         cancel: &CancelToken,
         state: &mut TrimState,
     ) -> std::result::Result<ModelStream, ModelError> {
+        let carried = messages.unwrap_or(&request.messages);
+        // A provider can count more thinking than it shows, and the next turn sends none of it.
+        let thinks = |m: &Message| m.content.iter().any(ContentBlock::is_thinking);
+        let estimate = (!state.partial && !carried.iter().any(thinks)).then(|| {
+            request_overhead_tokens(&request.system, &request.tools) + estimate_sent_tokens(carried)
+        });
         let stream = match (messages, &mut state.notice) {
             (None, None) => self.inner.complete(request, cancel)?,
             (messages, notice) => {
@@ -2361,14 +2390,23 @@ impl<'a> TrimmingExecutor<'a> {
                 self.inner.complete(&sent, cancel)?
             }
         };
+        let Some(estimate) = estimate else {
+            return until_first_output(stream);
+        };
         // A request's whole prompt is its uncached input plus what it read from and wrote to
         // the cache: every provider wire reports it that way.
-        let measured = Arc::clone(&state.last_prompt_tokens);
-        measured.store(0, Ordering::SeqCst);
+        let measured = Arc::clone(&state.measured);
+        let mut most = 0;
         let stream: ModelStream = Box::new(stream.inspect(move |event| {
             if let Ok(ModelEvent::Usage(u)) = event {
                 let prompt = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens;
-                measured.fetch_max(prompt, Ordering::SeqCst);
+                if prompt > most {
+                    most = prompt;
+                    *measured.lock().unwrap_or_else(PoisonError::into_inner) = Some(Measure {
+                        prompt_tokens: prompt,
+                        estimated_tokens: estimate,
+                    });
+                }
             }
         }));
         until_first_output(stream)
@@ -2409,7 +2447,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let history = heard.map_or(Cow::Borrowed(&*guarded), Cow::Owned);
         let session = (state.dropped > 0 || state.outputs_before > 0 || differs)
             .then(|| without_cache_marks(self.trimmed(&state, &history)));
-        let overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
+        let mut overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
             Err(error) if is_context_overflow(&error) => error,
             other => {
                 let sent = session.as_deref().unwrap_or(&request.messages);
@@ -2418,41 +2456,67 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             }
         };
         let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
-        // The cut is made in the saved history too, so it is chosen where every call is in sight.
-        let whole = self.trimmed(&state, &guarded);
-        let trim = trim_report(
-            &whole,
-            &working,
-            &self.budget,
-            self.budget.context_window.saturating_mul(2),
-            self.keep_from.saturating_sub(state.dropped),
-            self.guard.start.saturating_sub(state.dropped),
-        );
-        if !trim.trimmed() {
-            return Err(overflow);
+        // Sized from the request itself, so every caller's instructions and tools count.
+        let overhead = request_overhead_tokens(&request.system, &request.tools);
+        let mut budget = self.budget.after_refusal().with_fixed(overhead);
+        let measure = Self::latest_measure(&state).or(self.earlier_measure);
+        let known = measure
+            .map(|m| {
+                let scaled = |estimate: usize| (estimate as f64 * m.scale()) as usize;
+                let fixed = scaled(overhead);
+                (fixed, fixed + scaled(estimate_sent_tokens(&working)))
+            })
+            .filter(|(_, size)| budget.explains_refusal(*size))
+            .map(|(fixed, size)| {
+                budget.fixed_tokens = fixed;
+                size
+            });
+        // First by the size the provider's counts give, which can be too low: it may count thinking
+        // it doesn't show. Refused again, or without such a size, as if the chat were far too long.
+        for size in known.map(Some).into_iter().chain([None]) {
+            // The cut is made in the saved history too, so it is chosen where every call is in
+            // sight.
+            let whole = self.trimmed(&state, &guarded);
+            let trim = trim_report(
+                &whole,
+                &working,
+                &budget,
+                budget.refused_tokens(size),
+                self.keep_from.saturating_sub(state.dropped),
+                self.guard.start.saturating_sub(state.dropped),
+            );
+            if !trim.trimmed() {
+                continue;
+            }
+            state.note_cut(&working[..trim.messages_dropped]);
+            drop_tool_outputs(&mut working, trim.outputs_before, self.inner.bundle_root);
+            working.drain(..trim.messages_dropped);
+            state.outputs_before = (state.outputs_before).max(state.dropped + trim.outputs_before);
+            state.dropped += trim.messages_dropped;
+            state.overflow_retries += 1;
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "context_overflow_retry",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", self.session_id)
+                .attr("error", overflow.to_string())
+                .attr("messages_before", trim.messages_before)
+                .attr("messages_dropped", trim.messages_dropped)
+                .attr("outputs_dropped", trim.outputs_dropped),
+            );
+            match self.send(request, Some(&working), cancel, &mut state) {
+                Err(error) if is_context_overflow(&error) => overflow = error,
+                other => {
+                    let first = state.dropped;
+                    return Self::note_refusal(&mut state, &working, stored, first, other);
+                }
+            }
         }
-        state.note_cut(&working[..trim.messages_dropped]);
-        drop_tool_outputs(&mut working, trim.outputs_before, self.inner.bundle_root);
-        working.drain(..trim.messages_dropped);
-        state.outputs_before = (state.outputs_before).max(state.dropped + trim.outputs_before);
-        state.dropped += trim.messages_dropped;
-        state.overflow_retries += 1;
-        self.sink.emit(
-            TelemetryEvent::new(
-                "daemon",
-                "context_overflow_retry",
-                Level::Warn,
-                self.clock.now_ms(),
-            )
-            .attr("session_id", self.session_id)
-            .attr("error", overflow.to_string())
-            .attr("messages_before", trim.messages_before)
-            .attr("messages_dropped", trim.messages_dropped)
-            .attr("outputs_dropped", trim.outputs_dropped),
-        );
-        let sent = self.send(request, Some(&working), cancel, &mut state);
-        let first = state.dropped;
-        Self::note_refusal(&mut state, &working, stored, first, sent)
+        state.refused = None;
+        Err(overflow)
     }
 }
 
@@ -3632,6 +3696,30 @@ impl Daemon {
                 format!("read friends/{file} and its git history, and write it back as one whole record; where the copies disagree, keep the lower access and leave the key out"),
             ))
         }));
+        let read: Vec<(String, ouro_sense_host::friends::FriendRecord)> = (friends.into_iter())
+            .filter_map(|(path, record)| {
+                let file = path.file_name()?.to_string_lossy().into_owned();
+                Some((file, serde_json::from_value(record.ok()?).ok()?))
+            })
+            .collect();
+        for (i, (file, friend)) in read.iter().enumerate() {
+            for (other_file, other) in &read[i + 1..] {
+                let kinds = ouro_sense_host::friends::shared_senders(friend, other);
+                if kinds.is_empty() {
+                    continue;
+                }
+                let kinds = kinds.into_iter().collect::<Vec<_>>().join(" and ");
+                // Never an error: the lower access already applies, and a line that an update turns
+                // red has the update put back.
+                diagnostics.push(Diagnostic::new(
+                    Severity::Warning,
+                    "friends_share_a_sender",
+                    format!("friends/{file} and friends/{other_file} both have the same {kinds} id, so whoever writes or calls from it gets the lower access of the two, and none if either is revoked"),
+                    RepairActor::AgentRunnable,
+                    "a group's id (a chat, a team, a mailing list) belongs in both files, so leave it. Take an id out of a file only when the two files and their git history show it is the other person's; otherwise leave both, since the lower access already applies. If both files are one person, put every id of both, group ids too, in the file you keep, with the lower access",
+                ));
+            }
+        }
         let mut checks = vec![
             json!({"check": "bundle_loads", "ok": true}),
             json!({"check": "outward_lane_complete", "ok": self.bundle().agent.outward.is_complete()}),
@@ -5392,26 +5480,30 @@ impl Daemon {
         session_history_path(self.bundle().root(), session)
     }
 
-    /// The prompt tokens the provider measured for `session`'s last request, if it has one.
-    fn measured_prompt_tokens(&self, session: &str) -> Option<u64> {
+    /// The latest measure of `session`, if it has one. A file from before estimates were kept with
+    /// it has none: its number can't be fitted to the chat as it is now.
+    fn saved_measure(&self, session: &str) -> Option<Measure> {
         let text =
             std::fs::read_to_string(session_usage_path(self.bundle().root(), session)).ok()?;
-        serde_json::from_str::<Value>(&text).ok()?["prompt_tokens"]
-            .as_u64()
-            .filter(|n| *n > 0)
+        serde_json::from_str::<Measure>(&text)
+            .ok()
+            .filter(|m| m.prompt_tokens > 0 && m.estimated_tokens > 0)
     }
 
-    /// Keeps the provider's measure of the turn's last request for the next turn's trim. A turn
-    /// whose provider reported none leaves the earlier measure as it was.
-    fn save_measured_prompt_tokens(&self, session: &str, prompt_tokens: Option<u64>) {
-        let Some(prompt_tokens) = prompt_tokens else {
+    /// Keeps the measure of the turn's last request for the next turn's trim. Without one the
+    /// earlier measure stays: it is fitted to the chat each time it is read.
+    fn save_measure(&self, session: &str, measure: Option<Measure>) {
+        let Some(measure) = measure else {
             return;
         };
         let path = session_usage_path(self.bundle().root(), session);
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Err(e) = std::fs::write(&path, json!({"prompt_tokens": prompt_tokens}).to_string()) {
+        let saved = serde_json::to_string(&measure)
+            .map_err(std::io::Error::from)
+            .and_then(|text| std::fs::write(&path, text));
+        if let Err(e) = saved {
             self.sink.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -5919,14 +6011,27 @@ impl Daemon {
         true
     }
 
-    fn budget(&self, model: &str) -> ContextBudget {
-        let ctx = &self.bundle().agent.context;
-        let model_window = model_context_window(model);
-        let context_window = match ctx.max_tokens {
-            Some(configured) => configured.min(model_window),
-            None => model_window,
+    fn budget(&self, cfg: &TurnConfig) -> ContextBudget {
+        context_budget(&cfg.model, cfg.max_tokens, &self.bundle().agent.context)
+    }
+
+    /// What the session's next request measures when it carries `sent`, how that is known, and the
+    /// budget to trim it by. It is the estimate, in the provider's tokens once the session has a
+    /// [`Measure`].
+    fn measure(
+        &self,
+        cfg: &TurnConfig,
+        tools: &[ouro_core::ToolDescriptor],
+        sent: &[Message],
+    ) -> (usize, &'static str, ContextBudget) {
+        let (scale, by) = match self.saved_measure(&cfg.session_id) {
+            Some(m) => (m.scale(), "provider"),
+            None => (1.0, "estimate"),
         };
-        ContextBudget::from_settings(context_window, ctx)
+        let scaled = |estimate: usize| (estimate as f64 * scale) as usize;
+        let fixed = request_overhead_tokens(&cfg.system, tools);
+        let measured = scaled(fixed + estimate_sent_tokens(sent));
+        (measured, by, self.budget(cfg).with_fixed(scaled(fixed)))
     }
 
     fn volatile_context(&self, req: &TurnRequest) -> String {
@@ -5974,8 +6079,7 @@ impl Daemon {
         if seen_as_written(req) {
             lines.push(SEEN_AS_WRITTEN.into());
         }
-        // A turn beside a busy one leaves the work to that one.
-        if hands_off(req) && req.beside.is_none() {
+        if hands_off(req) {
             lines.push(HANDS_OFF.into());
         }
         match (
@@ -6341,11 +6445,6 @@ impl Daemon {
                    FROM inbound_journal WHERE idempotency_key = ?1";
         let asked = (req.inbound_key.as_deref()).and_then(|key| {
             let arc = self.arc_store().ok()?;
-            let key = if req.beside.is_some() {
-                key.strip_prefix("side:").unwrap_or(key)
-            } else {
-                key
-            };
             arc.find_payload(sql, &[ouro_arc::answers(key)]).ok()?
         });
         let times = asked.as_ref().and_then(Value::as_array).into_iter();
@@ -6382,9 +6481,30 @@ impl Daemon {
             version.instructions(&self.instructions, cfg.trust),
             Vec::new(),
             &[],
-            self.budget(&cfg.model),
+            self.budget(cfg),
         )
         .for_trust(cfg.trust)
+    }
+
+    /// The work a turn goes on with when it answers an approval: the turn that `asked`, or else the
+    /// one `key` answers for, with every other turn that answered for it.
+    fn goes_on(
+        &self,
+        history: &[Message],
+        key: &str,
+        asked: Option<&str>,
+        from: usize,
+    ) -> Option<ouro_core::effort::GoesOn> {
+        let host = self.sense_host();
+        let answered = |key: &str| host.as_ref().and_then(|host| host.answered_for(key));
+        let first = answered(asked.unwrap_or(key)).or_else(|| asked.map(str::to_owned))?;
+        let mut keys = vec![first];
+        for key in history.iter().filter_map(resume::turn_key) {
+            if !keys.iter().any(|known| known == key) && answered(key).as_ref() == keys.first() {
+                keys.push(key.into());
+            }
+        }
+        Some(ouro_core::effort::GoesOn { keys, from })
     }
 
     /// The config a conversation turn runs with. Its one system block is cached and the same on
@@ -7156,12 +7276,7 @@ impl Daemon {
         let inner_model =
             (!private_notice && req.inner_habit() && !req.trust.is_guest()).then_some(model);
         if !private_notice && inner_model.is_none() {
-            let mut board = view.board(now_ms, desk.as_ref());
-            // A read-only side turn has no family_request tool. The next full turn still sees it.
-            if req.beside == Some(false) {
-                board.family_requests.clear();
-                board.family_requests_unknown = false;
-            }
+            let board = view.board(now_ms, desk.as_ref());
             if let Some(text) = board.render() {
                 push_line(&mut evidence, &self.redactor.redact_elsewhere(&text));
             }
@@ -7198,7 +7313,7 @@ impl Daemon {
             saved
         };
         let hooks = Arc::new(self.hooks()?);
-        let child_model = child_model.filter(|_| req.beside.is_none() && !hands_off(req));
+        let child_model = child_model.filter(|_| !hands_off(req));
         let mut cfg = self.conversation_turn_config(req, model_name);
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
@@ -7313,30 +7428,16 @@ impl Daemon {
             attach_turn_context(&user_message, &evidence)
         };
         let mut opening_message = with_evidence(&history);
-        let budget = self.budget(&cfg.model);
-        // The provider's measure of the last request, as v1 trims by, plus the new message;
-        // the estimate only when the session has no measure yet.
-        let new_message = estimate_tokens(std::slice::from_ref(&opening_message));
-        let (measured, measured_by) = match self.measured_prompt_tokens(&req.session) {
-            Some(prompt) => (
-                usize::try_from(prompt)
-                    .unwrap_or(usize::MAX)
-                    .saturating_add(new_message),
-                "provider",
-            ),
-            None => (
-                request_overhead_tokens(
-                    &cfg.system,
-                    &offered_tools(active_tools.as_ref(), cfg.trust),
-                ) + session_media_estimate_gap(&history)
-                    + estimate_tokens(&history)
-                    + new_message,
-                "estimate",
-            ),
-        };
+        let mut sent = without_thinking(&history);
+        sent.push(opening_message.clone());
+        let (measured, measured_by, budget) = self.measure(
+            &cfg,
+            &offered_tools(active_tools.as_ref(), cfg.trust),
+            &sent,
+        );
         // Before the trim, which may drop the message that carries it.
         let unseen = TrimNotice::unseen(&mut history, history_trust);
-        let trim = trim_report(&history, &history, &budget, measured, own, own);
+        let trim = trim_report(&history, &sent, &budget, measured, own, own);
         if trim.trimmed() {
             drop_tool_outputs(&mut history, trim.outputs_before, self.bundle().root());
             history.drain(..trim.messages_dropped);
@@ -7351,6 +7452,7 @@ impl Daemon {
                 )
                 .attr("session_id", req.session.as_str())
                 .attr("target_tokens", trim.target_tokens)
+                .attr("fixed_tokens", budget.fixed_tokens)
                 .attr("measured_tokens", trim.measured_tokens)
                 .attr("measured_by", measured_by)
                 .attr("messages_before", trim.messages_before)
@@ -7360,6 +7462,9 @@ impl Daemon {
         }
         // Trimming only drops messages from before the turn's own.
         let mine = own - trim.messages_dropped;
+        if !req.clean_context {
+            cfg.goes_on = self.goes_on(&history, key, None, mine);
+        }
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
         let mut looped = TrimmingExecutor::new(
@@ -7385,6 +7490,7 @@ impl Daemon {
         );
         // A retry adds a new opening, and the steps of its earlier attempts are still its own.
         looped.keep_from = mine;
+        looped.earlier_measure = self.saved_measure(&req.session);
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -7421,6 +7527,10 @@ impl Daemon {
                     end: before + history.len(),
                     unsaved: None,
                 });
+                if !req.clean_context {
+                    // At each step, so a turn that dies leaves the latest measure.
+                    self.save_measure(&req.session, looped.measure());
+                }
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
                 let since = history.get(turn_start..).unwrap_or_default();
                 if since.iter().any(|m| m.role == Role::Assistant)
@@ -7520,7 +7630,7 @@ impl Daemon {
             .saved(self.clock.now_ms());
         if !req.clean_context {
             // A clean turn's prompt left the stored history out, so it measures none of it.
-            self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
+            self.save_measure(&req.session, looped.measure());
         }
         self.drain_outbound_records(&req.session);
         // The loop's own history keeps every message of the turn, trimmed or not.
@@ -7704,6 +7814,19 @@ impl Daemon {
         let base = self.live_tools(shared);
         let base = heart::hand_off::asked_by(origin.clone(), &shared.arc, base);
         let base = heart::scheduler::writing_for(origin, &shared.files, base);
+        let bundle = self.bundle();
+        let lane = [LaneName::Outward, LaneName::Inner]
+            .into_iter()
+            .find(|lane| lane.as_str() == cfg_preview.lane)
+            .map(|lane| bundle.agent.lane(lane));
+        let base: Arc<dyn ToolExecutor> = Arc::new(CompositeTools::new(vec![
+            Arc::new(hands::set_effort::EffortTool::new(
+                lane.and_then(|lane| lane.provider.as_deref()),
+                &cfg_preview.model,
+                cfg_preview.effort,
+            )),
+            base,
+        ]));
         let Some(model) = child_model else {
             return base;
         };
@@ -8013,12 +8136,20 @@ impl Daemon {
             log.as_ref(),
             self.clock.as_ref(),
         );
+        if let Some(asked) = original_key.as_deref() {
+            cfg.goes_on = self.goes_on(&history, asked, Some(asked), history.len());
+        }
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
+        let (_, _, budget) = self.measure(
+            &cfg,
+            &offered_tools(active_tools.as_ref(), cfg.trust),
+            &without_thinking(&history),
+        );
         let mut looped = TrimmingExecutor::new(
             &model,
-            self.budget(&cfg.model),
+            budget,
             &req.session,
             log.as_ref(),
             self.clock.as_ref(),
@@ -8039,6 +8170,7 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
+        looped.earlier_measure = self.saved_measure(&req.session);
         looped.keep_from = original_key
             .as_deref()
             .and_then(|key| resume::span(&history, key))
@@ -8110,6 +8242,7 @@ impl Daemon {
             match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
                 Ok(new_gen) => {
                     history_gen.set(new_gen);
+                    self.save_measure(&req.session, looped.measure());
                     view.saved(self.clock.now_ms());
                     Ok(())
                 }
@@ -8262,7 +8395,7 @@ impl Daemon {
                 };
             }
         };
-        self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
+        self.save_measure(&req.session, looped.measure());
         self.drain_outbound_records(&req.session);
         self.after_turn();
         let delivered = delivered_by(
@@ -10418,6 +10551,7 @@ mod shared_orientation_tests {
             "look at it as it is now, from the side of everyone who uses it",
             "before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up, look in sense_status",
             "A person left unanswered comes first",
+            "report that with report_friction, since nobody else may know",
             "first change what would get it right without you, before you list fixes, add a watcher",
             "why the work itself keeps failing (compare recent cases), then why it was missed or stuck",
             "That change putting the real case right is the proof",

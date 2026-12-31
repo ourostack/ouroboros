@@ -8,7 +8,7 @@ use ouro_core::exec::Alive;
 use ouro_core::policy::ApprovalStore;
 use ouro_core::telemetry::MemorySink;
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent,
+    CancelToken, Clock, ContentBlock, Effect, Effort, ManualClock, Message, ModelError, ModelEvent,
     ModelExecutor, ModelRequest, ModelStream, Role, StopReason, ToolCall, ToolContext,
     ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
@@ -20,8 +20,7 @@ use ouro_mcp::{CallContext, McpServer, ServerBackend, ToolCallResult, ToolSpec, 
 use ouro_mind::LaneName;
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Host, HostParts, Said};
-use ouro_sense_host::identity::BoundSender;
-use ouro_sense_host::runner::{Beside, ReplyTo, TurnRequest as SenseTurnRequest, TurnRunner};
+use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
     Capabilities, ClientConfig, DeliveryReceipt, NullSink, OutboundParams, RpcError, SenseClient,
@@ -1608,65 +1607,6 @@ fn ours(root: &Path) -> Vec<[String; 3]> {
     kept_of(root, |e| e["from"] == "agent" && e["type"] == "message")
 }
 
-/// A side turn's steps aren't told as they are saved, so friends hears what it sent once it ends.
-/// One that failed was looked for under a key it wasn't saved under (ouroboros#3603).
-#[test]
-fn friends_hears_what_a_side_turn_delivered_before_it_stopped_or_failed() {
-    let fails = ModelError::Invalid("not supported".into());
-    for (how, end) in [("stopped", Ok(REPLY)), ("failed", Err(fails))] {
-        let dir = tempfile::tempdir().unwrap();
-        let root = chat_bundle(dir.path());
-        let _heard = listened(&root);
-        let model = Script::new(vec![some_sends()], end);
-        let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
-        let (daemon, host, sense, _outbox, _) =
-            connected(&root, Arc::new(Stuck(None)), Arc::clone(&brain), NOON);
-        let runner = DaemonTurnRunner::new(daemon, brain, LaneName::Outward);
-        let asked = SenseTurnRequest {
-            session_id: "imessage:sam#side".into(),
-            text: "note it".into(),
-            sender: BoundSender {
-                transport: "imessage".into(),
-                external_id: SAM.into(),
-                friend_id: Some("sam".into()),
-                display_name: Some("Sam".into()),
-                friend_trust: Trust::Family,
-                ceiling: Trust::Family,
-                effective: Trust::Family,
-            },
-            attempt: 1,
-            cancel: CancelToken::new(),
-            media: Vec::new(),
-            group: None,
-            reply_to: Some(ReplyTo {
-                sense: "imessage".into(),
-                conversation_id: "sam".into(),
-                message_id: Some("m1".into()),
-                in_reply_to: None,
-            }),
-            clean_context: true,
-            inbound_key: Some(format!("side:{CHAT}")),
-        };
-        let beside = Beside {
-            chat: "imessage:sam".into(),
-            takes: true,
-        };
-        std::thread::scope(|scope| {
-            let ran = scope.spawn(|| runner.run_beside(&asked, &beside));
-            until(how, &root, || model.asked.load(Ordering::SeqCst) == 2);
-            assert_eq!(ours(&root), [[""; 3]; 0], "{how}");
-            if how == "stopped" {
-                asked.cancel.cancel();
-            }
-            model.let_on(usize::MAX);
-            ran.join().unwrap();
-        });
-        assert_eq!(ours(&root), [answered()], "{how}");
-        sense.shutdown();
-        host.shutdown();
-    }
-}
-
 /// friends counted a turn's last words as said before they were sent, so a message whose answer
 /// never arrived was no longer owed one (ouroboros#4314).
 #[test]
@@ -2923,16 +2863,23 @@ enum Act {
     Say(&'static str),
     /// Sends this much of a reply, then nothing more.
     Halfway(&'static str),
+    /// The provider is down.
+    Down,
     /// Says nothing for [`QUIET`], then answers.
     Think(&'static str),
 }
 
 /// Answers its requests in turn, and any more with the last.
-struct Scene(Vec<Act>, Mutex<Vec<String>>);
+struct Scene(Vec<Act>, Mutex<Vec<String>>, Mutex<Vec<Option<Effort>>>);
 
 impl Scene {
     fn new(acts: Vec<Act>) -> Arc<Self> {
-        Arc::new(Self(acts, Mutex::default()))
+        Arc::new(Self(acts, Mutex::default(), Mutex::default()))
+    }
+
+    /// How hard each request asked to think.
+    fn efforts(&self) -> Vec<Option<Effort>> {
+        self.2.lock().unwrap().clone()
     }
 
     fn asked(&self) -> Vec<String> {
@@ -2945,6 +2892,7 @@ impl ModelExecutor for Scene {
         let nth = {
             let mut asked = self.1.lock().unwrap();
             asked.push(serde_json::to_string(&req.messages).unwrap());
+            self.2.lock().unwrap().push(req.effort);
             asked.len() - 1
         };
         let act = self.0.get(nth).or(self.0.last()).unwrap().clone();
@@ -2960,6 +2908,7 @@ impl ModelExecutor for Scene {
                 ModelEvent::Stop(StopReason::ToolUse),
             ],
             Act::Say(words) => said(words),
+            Act::Down => return Err(ModelError::Unavailable("the model is down".into())),
             Act::Think(words) => {
                 std::thread::sleep(QUIET);
                 said(words)
@@ -3204,6 +3153,143 @@ fn a_turn_that_dies_after_an_approval_goes_on_without_asking_again() {
         1,
         "what they approved ran once: {notes}"
     );
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// The step it thinks harder for is still to do when the turn is picked up.
+#[test]
+fn a_dead_turn_goes_on_at_the_effort_it_chose_and_the_next_one_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Scene::new(vec![
+        Act::Call("set_effort", json!({"effort": "medium", "for": "turn"})),
+        Act::Call("set_effort", json!({"effort": "high"})),
+        Act::Halfway("It is"),
+        Act::Call("note", json!({})),
+        Act::Say(REPLY),
+    ]);
+    let hands = QuietTools::new(&root) as Arc<dyn ToolExecutor>;
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    let sent = || outbox.0.lock().unwrap().len();
+    say(&sense, "m1", "note it", NOON);
+    until("a reply", &root, || sent() == 1);
+    assert!(host.wait_idle(PATIENCE));
+    say(&sense, "m2", "thanks", NOON);
+    until("another reply", &root, || sent() == 2);
+    assert!(host.wait_idle(PATIENCE));
+    let (medium, high) = (Some(Effort::Medium), Some(Effort::High));
+    assert_eq!(model.efforts(), [None, medium, high, high, medium, None]);
+    sense.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn an_approved_turn_that_dies_keeps_the_effort_it_chose() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Scene::new(vec![
+        Act::Call("set_effort", json!({"effort": "high", "for": "turn"})),
+        Act::Call("sign", json!({})),
+        Act::Halfway("It is"),
+        Act::Say(REPLY),
+    ]);
+    let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    let sent = || outbox.0.lock().unwrap().len();
+    say(&sense, "m1", "note it", NOON);
+    until("a card", &root, || sent() == 1);
+    assert!(host.wait_idle(PATIENCE));
+    say(&sense, "m2", "approve", NOON);
+    until("a reply", &root, || sent() == 2);
+    assert!(host.wait_idle(PATIENCE));
+    let high = Some(Effort::High);
+    assert_eq!(model.efforts(), [None, high, high, high]);
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// Lets time pass until an outage's replay is `done`.
+fn replay(host: &Host, clock: &ManualClock, root: &Path, done: impl Fn() -> bool) {
+    until("the replay", root, || {
+        clock.advance(MIN);
+        host.poll_outage_replays();
+        assert!(host.wait_idle(PATIENCE));
+        done()
+    });
+}
+
+#[test]
+fn the_last_effort_chosen_holds_through_two_approvals_and_two_outages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Scene::new(vec![
+        Act::Call("set_effort", json!({"effort": "high", "for": "turn"})),
+        Act::Call("sign", json!({})),
+        Act::Down,
+        Act::Call("set_effort", json!({"effort": "low", "for": "turn"})),
+        Act::Call("sign", json!({"again": true})),
+        Act::Down,
+        Act::Say(REPLY),
+    ]);
+    let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_daemon, host, sense, _outbox, clock) = connected_with(&root, hands, brain, NOON, None);
+    let asked = |n: usize| {
+        until("a request", &root, || model.efforts().len() >= n);
+        assert!(host.wait_idle(PATIENCE));
+    };
+    say(&sense, "m1", "note it", NOON);
+    asked(2);
+    say(&sense, "m2", "approve", clock.now_ms());
+    asked(3);
+    replay(&host, &clock, &root, || model.efforts().len() >= 5);
+    say(&sense, "m3", "approve", clock.now_ms());
+    asked(6);
+    replay(&host, &clock, &root, || model.efforts().len() >= 7);
+    say(&sense, "m4", "thanks", clock.now_ms());
+    asked(8);
+    let (low, high) = (Some(Effort::Low), Some(Effort::High));
+    assert_eq!(
+        model.efforts(),
+        [None, high, high, high, low, low, low, None]
+    );
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// The approved call ran and its approval is spent, so a turn of its own carries on.
+#[test]
+fn an_approved_turn_whose_model_fails_keeps_the_effort_it_chose() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Scene::new(vec![
+        Act::Call("set_effort", json!({"effort": "high", "for": "turn"})),
+        Act::Call("sign", json!({})),
+        Act::Down,
+        Act::Say(REPLY),
+    ]);
+    let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_daemon, host, sense, outbox, clock) = connected_with(&root, hands, brain, NOON, None);
+    let replied = || outbox.0.lock().unwrap().iter().any(|text| text == REPLY);
+    say(&sense, "m1", "note it", NOON);
+    until("a card", &root, || outbox.0.lock().unwrap().len() == 1);
+    assert!(host.wait_idle(PATIENCE));
+    say(&sense, "m2", "approve", NOON);
+    until("the outage", &root, || model.efforts().len() >= 3);
+    assert!(host.wait_idle(PATIENCE));
+    assert!(!replied());
+    replay(&host, &clock, &root, replied);
+    say(&sense, "m3", "thanks", clock.now_ms());
+    until("the next turn", &root, || model.efforts().len() == 5);
+    assert!(host.wait_idle(PATIENCE));
+    let high = Some(Effort::High);
+    assert_eq!(model.efforts(), [None, high, high, high, None]);
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    assert_eq!(notes.lines().count(), 1, "it ran once: {notes}");
     sense.shutdown();
     host.shutdown();
 }

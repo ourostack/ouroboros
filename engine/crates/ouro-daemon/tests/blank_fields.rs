@@ -78,12 +78,19 @@ fn calls() -> Vec<(&'static str, Value)> {
 /// nothing here calls them. `read_chat` has this test beside it, on a made-up Mac.
 const NOT_CALLED: [&str; 2] = ["read_chat", "web_search"];
 
+/// When the test happens.
+const NOW: u64 = 1_798_000_000_000;
+
 fn bundle(dir: &Path) -> std::path::PathBuf {
     let root = dir.join("companion.ouro");
     let write = |rel: &str, bytes: &[u8]| {
         let path = root.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        // Some tools show when a file was last changed, and midnight can fall between two desks.
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        let day = std::time::UNIX_EPOCH + std::time::Duration::from_millis(NOW);
+        file.set_modified(day).unwrap();
     };
     let agent = json!({
         "name": "companion",
@@ -125,7 +132,7 @@ fn answers<'a>(calls: impl Iterator<Item = (&'a str, &'a Value)>) -> Vec<String>
         .to_str()
         .unwrap()
         .to_string();
-    let clock = Arc::new(ManualClock::new(1_798_000_000_000));
+    let clock = Arc::new(ManualClock::new(NOW));
     let root = bundle(dir.path());
     let daemon = Daemon::open(&root).unwrap();
     let daemon = Arc::new(daemon.with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
@@ -181,6 +188,9 @@ fn a_blank_optional_field_is_the_same_as_leaving_it_out() {
     let filled: Vec<Value> = calls.iter().map(fill).collect();
     let without = answers(calls.iter().map(|(name, call)| (*name, call)));
     let with = answers(calls.iter().map(|(name, _)| *name).zip(&filled));
+    // Pat's file is as old as the test says, and not as old as it is.
+    let dated = |said: &String| said.contains("[friend:friend-pat 2026-12-23]");
+    assert!(without.iter().any(dated), "{without:#?}");
     let mut wrong = Vec::new();
     for (n, (name, _)) in calls.iter().enumerate() {
         println!(

@@ -117,7 +117,12 @@ impl Here {
                     _ => failed(Silence::SignInRefused, None),
                 })
             },
-            start: &|daemon| ran("start", format!("started {}", daemon.bundle().agent.name)),
+            start: &|daemon| {
+                if self.fails.get() == "spoilt" {
+                    std::fs::write(self.root().join("agent.json"), "{").unwrap();
+                }
+                ran("start", format!("started {}", daemon.bundle().agent.name))
+            },
             telegram: &|_, token| ran("telegram", format!("telegram {token}")),
         };
         let result = hatch(&self.file(), &hands).unwrap_or_else(refused);
@@ -573,6 +578,223 @@ fn copilot_takes_a_token_with_or_without_its_address() {
         );
         assert!(here.root().join("friends/friend-friend.json").exists());
         assert!(here.text("psyche/TACIT.md").contains("hasn't said how"));
+    }
+}
+
+#[test]
+fn the_reply_names_the_model_the_agent_thinks_with() {
+    let told = |here: &Here, change: Value| {
+        let out = here.hatch(&with(change));
+        assert!(out.error.is_none(), "{:?}", out.error);
+        (out.data.unwrap()["model"].clone(), out.summary)
+    };
+    // Nobody chose one, so they are told which they got.
+    let (model, said) = told(&Here::new(), json!({}));
+    assert_eq!(model, default_model("anthropic"));
+    assert!(
+        said.contains("Juniper thinks with claude-opus-5-5 on `anthropic`."),
+        "{said}"
+    );
+    let (_, said) = told(
+        &Here::new(),
+        json!({"provider": "synthetic", "credentials": null}),
+    );
+    assert!(
+        said.contains("Juniper thinks with synthetic on `synthetic`."),
+        "{said}"
+    );
+
+    // Made on m-2, and then stuck. The next runs carry on, and then find it here.
+    let here = Here::new();
+    here.fails.set("start");
+    let stuck = here.hatch(&with(json!({"model": "m-2"})));
+    assert_eq!(stuck.error.unwrap().code, "hatch_unfinished");
+    here.fails.set("");
+    let ask_for_another = "models --agent Juniper --lane both --provider anthropic --use m-3";
+    let finish = json!({"model": "m-3"});
+    for change in [finish.clone(), finish, json!({"model": "m-2"}), json!({})] {
+        let other = change["model"] == "m-3";
+        let (model, said) = told(&here, change);
+        assert_eq!(model, "m-2");
+        assert!(
+            said.contains("Juniper thinks with m-2 on `anthropic`."),
+            "{said}"
+        );
+        assert_eq!(said.contains(ask_for_another), other, "{said}");
+        assert_eq!(said.contains("The answers name"), other, "{said}");
+    }
+    let (model, said) = told(
+        &here,
+        json!({"provider": "openai-codex", "model": "m-4", "credentials": {"apiKey": "sk-secret-1"}}),
+    );
+    assert_eq!(model, "m-2");
+    for says in [
+        "The answers name m-4 on `openai-codex`. If Nora Ek wants that for everything now, give",
+        "--provider openai-codex --use m-4`",
+    ] {
+        assert!(said.contains(says), "{said}");
+    }
+
+    // The same model, spelt another way.
+    for same in ["M-2", "vendor/m-2"] {
+        let (_, said) = told(&here, json!({"model": same}));
+        assert!(!said.contains("The answers"), "{said}");
+        assert!(said.ends_with("Nothing in it was changed."), "{said}");
+    }
+    // `hatch` has a model of its own for each provider, and nobody asked for that one.
+    let (_, said) = told(&here, json!({"provider": "openai-codex"}));
+    assert!(!said.contains(default_model("openai-codex")), "{said}");
+    assert!(said.contains("agree on a model"), "{said}");
+    assert!(
+        said.contains("--provider openai-codex --use <model>`"),
+        "{said}"
+    );
+
+    // The offline model takes no key.
+    let offline = json!({"provider": "synthetic", "credentials": null});
+    let (_, said) = told(&here, offline.clone());
+    assert!(said.contains("which it doesn't use"), "{said}");
+    assert!(!said.contains("ouro-v2 auth"), "{said}");
+    let made = Here::new();
+    made.hatch(&with(offline.clone()));
+    let next = made.hatch(&with(offline)).next[0].command.clone();
+    assert_eq!(next, "ouro-v2 chat --agent Juniper");
+
+    // One lane was moved since. It still has the account in the answers, on the other.
+    for (moved, provider, model, says) in [
+        (
+            "inner",
+            "anthropic",
+            "m-9",
+            "m-2 on `anthropic` when it talks to people, and m-9 on `anthropic` otherwise",
+        ),
+        (
+            "inner",
+            "minimax",
+            "m-9",
+            "m-2 on `anthropic` when it talks to people, and m-9 on `minimax` otherwise",
+        ),
+        (
+            "inner",
+            "minimax",
+            "m-2",
+            "m-2 on `anthropic` when it talks to people, and m-2 on `minimax` otherwise",
+        ),
+        (
+            "outward",
+            "minimax",
+            "m-9",
+            "m-9 on `minimax` when it talks to people, and m-2 on `anthropic` otherwise",
+        ),
+    ] {
+        let here = Here::new();
+        here.hatch(&with(json!({"model": "m-2"})));
+        let mut agent = here.json("agent.json");
+        agent[moved] = json!({"provider": provider, "model": model});
+        std::fs::write(here.root().join("agent.json"), agent.to_string()).unwrap();
+        let (_, said) = told(&here, json!({}));
+        assert!(said.contains(says), "{said}");
+        assert!(!said.contains("The answers"), "{said}");
+        let (_, said) = told(&here, json!({"model": "m-2"}));
+        let run = "for everything now, run `ouro-v2 models --agent Juniper --lane both --provider anthropic --use m-2`";
+        assert!(said.contains(says) && said.contains(run), "{said}");
+    }
+}
+
+#[test]
+fn an_agent_whose_settings_break_once_it_runs_is_said_to_be_part_set_up() {
+    for change in [json!({}), json!({"talk": null})] {
+        let here = Here::new();
+        assert!(here.hatch(&with(change.clone())).error.is_none());
+        let whole = here.text("agent.json");
+        let here = Here::new();
+        here.fails.set("spoilt");
+        let error = here.hatch(&with(change.clone())).error.unwrap();
+        assert_eq!(error.code, "hatch_unfinished");
+        // The next run finds it still broken, and says the same.
+        here.fails.set("");
+        for error in [error, here.hatch(&with(change.clone())).error.unwrap()] {
+            let problem = error.problem;
+            assert!(
+                problem.contains("Juniper is only part set up: "),
+                "{problem}"
+            );
+            let fix = error.fix.unwrap();
+            assert!(fix.contains("ouro-v2 hatch --answers"), "{fix}");
+            // `doctor` can't open it either.
+            assert!(problem.contains("agent.json"), "{problem}");
+            assert!(!fix.contains("doctor"), "{fix}");
+        }
+        std::fs::write(here.root().join("agent.json"), &whole).unwrap();
+        assert!(here.hatch(&with(change.clone())).error.is_none());
+
+        for (fails, now) in [("", "{"), ("spoilt", whole.as_str())] {
+            here.fails.set(fails);
+            std::fs::write(here.root().join("agent.json"), now).unwrap();
+            let problem = here.hatch(&with(change.clone())).error.unwrap().problem;
+            assert!(
+                problem.contains("Juniper is already set up, and "),
+                "{problem}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_commands_it_gives_keep_the_new_key() {
+    let copilot = json!({"githubToken": "sk-secret-1", "baseUrl": "https://copilot.invalid"});
+    let key = json!({"apiKey": "sk-secret-1"});
+    for (provider, credentials, given) in [
+        ("anthropic", &key, "the key"),
+        ("openai-codex", &key, "the key"),
+        ("minimax", &key, "the key"),
+        (
+            "github-copilot",
+            &json!({"githubToken": "sk-secret-1"}),
+            "the key",
+        ),
+        ("github-copilot", &copilot, "all of `credentials`"),
+    ] {
+        let here = Here::new();
+        let first = if provider == "anthropic" {
+            "minimax"
+        } else {
+            "anthropic"
+        };
+        here.hatch(&with(json!({"provider": first, "credentials": key})));
+        let out = here.hatch(&with(
+            json!({"provider": provider, "credentials": credentials, "model": "m-4"}),
+        ));
+        assert!(
+            out.summary
+                .contains(&format!("give {given} on standard input"))
+        );
+        let commands: Vec<&str> = out.summary.split('`').skip(1).step_by(2).collect();
+        let started = |with: &str| *commands.iter().find(|c| c.starts_with(with)).unwrap();
+        let run = |command: &str| {
+            let words = command.split_whitespace().skip(1).map(String::from);
+            crate::parse(&words.collect::<Vec<_>>()).unwrap_or_else(|_| panic!("{command}"))
+        };
+        run(started("ouro-v2 models"));
+        for (command, to) in [
+            (started("ouro-v2 auth"), provider),
+            (out.next[0].command.as_str(), first),
+        ] {
+            let creds = crate::tests::keychain_only();
+            let secret = match given {
+                "the key" => "sk-secret-1".to_string(),
+                _ => credentials.to_string(),
+            };
+            let kept = crate::run_auth(
+                &run(command),
+                &creds,
+                &here.root(),
+                "Juniper",
+                &mut secret.as_bytes(),
+            );
+            assert!(went_wrong(kept).is_none(), "{command}");
+            assert!(creds.status(to, false).configured, "{command}");
+        }
     }
 }
 

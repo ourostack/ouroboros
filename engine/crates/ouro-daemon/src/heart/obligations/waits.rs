@@ -5,21 +5,29 @@
 //! words is the agent's to judge, and nothing here guesses at it.
 //!
 //! The hourly sweep asks GitHub and keeps the answers in `state/waits.json`, so that no turn has to.
+//! It then saves how each part's wait stands on the part itself ([`record`]), for programs that read
+//! the asks from outside a turn.
 
 use super::rows::Cards;
 use super::unfinished_ask;
 use crate::heart::notes::{ended, passing, pattern};
-use ouro_arc::{ArcStore, KIND_OBLIGATIONS, parse_iso8601_utc_ms};
-use ouro_mind::now::{CardRow, RowState, RowWait, ago};
+use ouro_arc::{ArcError, ArcStore, KIND_OBLIGATIONS, parse_iso8601_utc_ms};
+use ouro_mind::now::{CardRow, RowState, RowWait, Step, ago};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
 const FILE: &str = "state/waits.json";
+/// The parts [`record`] last looked at, and when.
+const LOOKED: &str = "state/waits-looked.json";
+/// A wait first seen longer than this after the look before it may have begun at any time in
+/// between, so its start isn't known. 2 h: this lane's agent 12-30, for an hourly sweep that runs
+/// late or waits for GitHub; a guess
+const KNOWN_WITHIN_MS: u64 = 2 * 60 * 60 * 1000;
 
 /// One wait: a reference, a commit's release or a day. Its repository has to be named in full.
 const WAIT: &str = r"(?:(?:https://github\.com/[\w-]+/[\w.-]+/(?:pull|issues)/\d+|[\w-]+/[\w.-]+(?:#\d+|@[0-9a-f]{7,40}))(?: to (?:close|merge|land|be (?:closed|merged)|be released(?: in [\w./-]*[\w*])?))?|\d{4}-\d\d-\d\d)";
@@ -223,18 +231,56 @@ struct Happened {
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Answers(BTreeMap<String, Result<Option<Happened>, String>>);
 
+/// How each thing a row waits for stands.
+#[derive(Debug, Default)]
+struct Stands {
+    /// Hasn't happened, and whether that was checked.
+    left: Vec<(String, bool)>,
+    /// What happened, and when.
+    over: Vec<(String, u64)>,
+    /// Can't be told, and why.
+    unknown: Vec<String>,
+}
+
+fn write(bundle_root: &Path, file: &str, body: &impl Serialize) -> std::io::Result<()> {
+    let file = bundle_root.join(file);
+    let mut new = tempfile::NamedTempFile::new_in(file.parent().unwrap_or(bundle_root))?;
+    std::io::Write::write_all(&mut new, &serde_json::to_vec(body)?)?;
+    new.persist(file)?;
+    Ok(())
+}
+
 impl Answers {
     pub(crate) fn read(bundle_root: &Path) -> Self {
         let text = std::fs::read_to_string(bundle_root.join(FILE)).unwrap_or_default();
         serde_json::from_str(&text).unwrap_or_default()
     }
 
-    fn save(&self, bundle_root: &Path) -> std::io::Result<()> {
-        let file = bundle_root.join(FILE);
-        let mut new = tempfile::NamedTempFile::new_in(file.parent().unwrap_or(bundle_root))?;
-        std::io::Write::write_all(&mut new, &serde_json::to_vec(self)?)?;
-        new.persist(file)?;
-        Ok(())
+    fn stands(&self, waits: &BTreeSet<Wait>, now_ms: u64) -> Stands {
+        let mut stands = Stands::default();
+        for wait in waits {
+            let key = wait.to_string();
+            let answer = match wait {
+                Wait::Day(day) => Some(begins(day).map(|at_ms| {
+                    (now_ms >= at_ms).then(|| Happened {
+                        what: format!("{day} has begun"),
+                        at_ms,
+                        stays: true,
+                    })
+                })),
+                _ => self.0.get(&key).cloned(),
+            };
+            match answer {
+                Some(Ok(Some(h))) => stands.over.push((h.what, h.at_ms)),
+                Some(Ok(None)) => stands.left.push((key, true)),
+                Some(Err(why)) => {
+                    let why = format!("{key}, which can't be checked: {why}");
+                    stands.unknown.push(why);
+                }
+                None => stands.left.push((key, false)),
+            }
+        }
+        stands
     }
 
     /// How `row`'s wait stands at `now_ms`, if it says one that can be checked. It is over once
@@ -245,35 +291,165 @@ impl Answers {
             Says::Words => return Some(RowWait::Words),
             Says::These(waits) => waits,
         };
-        let (mut left, mut over, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
-        for wait in &waits {
-            let key = wait.to_string();
-            if let Wait::Day(day) = wait {
-                match begun(day, now_ms) {
-                    Ok(true) => over.push(format!("{day} has begun")),
-                    Ok(false) => left.push(key),
-                    Err(why) => unknown.push(format!("{key}, which can't be checked: {why}")),
-                }
-                continue;
-            }
-            match self.0.get(&key) {
-                Some(Ok(Some(h))) => {
-                    let since = ago(now_ms.saturating_sub(h.at_ms));
-                    over.push(format!("{} {since} ago", h.what));
-                }
-                Some(Ok(None)) => left.push(key),
-                Some(Err(why)) => unknown.push(format!("{key}, which can't be checked: {why}")),
-                None => left.push(format!("{key} (not checked yet)")),
-            }
-        }
-        if !unknown.is_empty() {
-            Some(RowWait::Unknown(unknown.join(", ")))
+        let Stands {
+            left,
+            over,
+            unknown,
+        } = self.stands(&waits, now_ms);
+        Some(if !unknown.is_empty() {
+            RowWait::Unknown(unknown.join(", "))
         } else if !left.is_empty() {
-            Some(RowWait::For(left.join(", ")))
+            let left = left.into_iter().map(|(key, checked)| match checked {
+                true => key,
+                false => format!("{key} (not checked yet)"),
+            });
+            RowWait::For(left.collect::<Vec<_>>().join(", "))
         } else {
-            Some(RowWait::Over(over.join(", ")))
+            // A day has no hour worth telling.
+            let over = over.into_iter().map(|(what, at_ms)| {
+                if what.ends_with(" has begun") {
+                    return what;
+                }
+                format!("{what} {} ago", ago(now_ms.saturating_sub(at_ms)))
+            });
+            RowWait::Over(over.collect::<Vec<_>>().join(", "))
+        })
+    }
+
+    /// The same for programs outside a turn: its state, the reason in words that stay the same
+    /// while it does, and when that began, where what happened tells.
+    fn to_record(&self, row: &CardRow, now_ms: u64) -> Option<(&'static str, String, Option<u64>)> {
+        let waits = match waits_of(row) {
+            Says::Nothing => return None,
+            // Only the agent can tell, so this passes on what it wrote.
+            Says::Words => return Some(("unknown", row.evidence.clone()?, None)),
+            Says::These(waits) => waits,
+        };
+        let Stands {
+            left,
+            over,
+            unknown,
+        } = self.stands(&waits, now_ms);
+        let unchecked: Vec<_> = (left.iter())
+            .filter(|(_, checked)| !checked)
+            .map(|(key, _)| format!("{key}, which hasn't been checked yet"))
+            .collect();
+        Some(if !unknown.is_empty() {
+            ("unknown", unknown.join(", "), None)
+        } else if !unchecked.is_empty() {
+            ("unknown", unchecked.join(", "), None)
+        } else if !left.is_empty() {
+            let left: Vec<_> = left.into_iter().map(|(key, _)| key).collect();
+            ("waiting", left.join(", "), None)
+        } else {
+            let last = over.iter().map(|(_, at_ms)| *at_ms).max();
+            let over: Vec<_> = over.into_iter().map(|(what, _)| what).collect();
+            ("ready", over.join(", "), last)
+        })
+    }
+}
+
+/// The parts the last look could tell about, each as its ask, number and row, and when it was.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Looked {
+    at_ms: u64,
+    parts: BTreeSet<String>,
+}
+
+/// Whether what `was` recorded goes on in `state` and `reason`. Fewer things left to wait for is
+/// the same wait; anything else is a new one.
+fn goes_on(was: &Value, state: &str, reason: &str) -> bool {
+    let Some(before) = was["reason"].as_str().filter(|_| was["state"] == state) else {
+        return false;
+    };
+    let before: Vec<_> = before.split(", ").collect();
+    before.join(", ") == reason
+        || (state == "waiting" && reason.split(", ").all(|left| before.contains(&left)))
+}
+
+/// Saves on each part left of an open ask how its wait stands: `wait: {state, reason, since}`, with
+/// `state` one of `waiting`, `ready` (what it waited for has happened, which doesn't mean the part
+/// is done) or `unknown`. `since` is when that began, or when a sweep first saw it if that was within
+/// [`KNOWN_WITHIN_MS`], else null. A part that says no wait has none, nor does one that is done.
+/// Says whether anything changed.
+pub(crate) fn record(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> ouro_arc::Result<bool> {
+    let answers = Answers::read(bundle_root);
+    let last = std::fs::read_to_string(bundle_root.join(LOOKED)).unwrap_or_default();
+    let last: Looked = serde_json::from_str(&last).unwrap_or_default();
+    let recent = now_ms.saturating_sub(last.at_ms) <= KNOWN_WITHIN_MS;
+    let mut looked = Looked {
+        at_ms: now_ms,
+        parts: BTreeSet::new(),
+    };
+    let mut cards = Cards::default();
+    let mut changed = false;
+    for mut ask in arc.list(KIND_OBLIGATIONS)? {
+        loop {
+            let made = ask.body["createdAt"].as_str();
+            let made = made.and_then(|at| parse_iso8601_utc_ms(at).ok());
+            let new = made.is_some_and(|at| at >= last.at_ms);
+            let left = match unfinished_ask(&ask.body) {
+                true => cards.steps(bundle_root, &ask.body),
+                false => Vec::new(),
+            };
+            let mut body = ask.body.clone();
+            let mut seen = Vec::new();
+            for (i, step) in (body["steps"].as_array_mut().into_iter().flatten()).enumerate() {
+                let Some(step) = step.as_object_mut() else {
+                    continue;
+                };
+                let was = step.remove("wait").unwrap_or_default();
+                let part = left.iter().find(|part| part.number == i + 1);
+                let Some(Step { row: Some(row), .. }) = part else {
+                    continue;
+                };
+                let part = format!("{}#{} {}", ask.id, i + 1, row.id);
+                let before = last.parts.contains(&part);
+                // A card that can't be read may come back with a wait it had all along.
+                if cards.could_read(row) {
+                    seen.push(part);
+                }
+                let Some((state, reason, at_ms)) = answers.to_record(row, now_ms) else {
+                    continue;
+                };
+                let since = match at_ms {
+                    Some(at_ms) => json!(at_ms),
+                    None if (new || before) && goes_on(&was, state, &reason) => {
+                        was["since"].clone()
+                    }
+                    None => json!((recent && (new || before)).then_some(now_ms)),
+                };
+                let wait = json!({"state": state, "reason": reason, "since": since});
+                step.insert("wait".into(), wait);
+            }
+            // `updatedAt` stays: the ask itself didn't change.
+            let saved = match body == ask.body {
+                true => Ok(ask.generation),
+                false => arc.cas_update(KIND_OBLIGATIONS, &ask.id, ask.generation, &body),
+            };
+            match saved {
+                Ok(_) => {
+                    changed |= body != ask.body;
+                    looked.parts.extend(seen);
+                }
+                // The agent changed it meanwhile, so look at what it says now.
+                Err(ArcError::Conflict { .. }) => {
+                    if let Some(now) = arc.get_record(KIND_OBLIGATIONS, &ask.id)? {
+                        ask = now;
+                        continue;
+                    }
+                }
+                Err(ArcError::NotFound { .. }) => {}
+                Err(e) => return Err(e),
+            }
+            break;
         }
     }
+    write(bundle_root, LOOKED, &looked).map_err(|source| ArcError::Io {
+        path: bundle_root.join(LOOKED),
+        source,
+    })?;
+    Ok(changed)
 }
 
 /// Everything the open asks' rows wait for that GitHub has to be asked about.
@@ -325,7 +501,7 @@ pub(crate) fn check(
             last.0.insert(key.clone(), answer);
         }
     }
-    last.save(bundle_root)
+    write(bundle_root, FILE, &last)
 }
 
 fn happened(wait: &Wait, get: Get<'_>) -> Result<Option<Happened>, String> {
@@ -350,10 +526,9 @@ fn happened(wait: &Wait, get: Get<'_>) -> Result<Option<Happened>, String> {
     }
 }
 
-/// The day has begun everywhere on Earth 12 hours after it does in UTC.
-fn begun(day: &str, now_ms: u64) -> Result<bool, String> {
-    let at_ms = parse_iso8601_utc_ms(&format!("{day}T12:00:00Z")).map_err(|e| e.to_string())?;
-    Ok(now_ms >= at_ms)
+/// When the day has begun everywhere on Earth: 12 hours after it does in UTC.
+fn begins(day: &str) -> Result<u64, String> {
+    parse_iso8601_utc_ms(&format!("{day}T12:00:00Z")).map_err(|e| e.to_string())
 }
 
 fn line(tag: &str) -> &str {
@@ -929,6 +1104,165 @@ mod tests {
         assert_eq!(Answers::read(dir.path()), Answers::default());
     }
 
+    /// Housesitter reads these from the asks themselves (#5263), so their names and shape stay.
+    #[test]
+    fn each_part_left_says_how_its_wait_stands_and_since_when() {
+        const HOUR: u64 = 60 * 60 * 1000;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("desk/trips/boat")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        let arc = ArcStore::open_bundle(root).unwrap();
+        let card = |rows: &[(&str, &str)]| {
+            let row = |(id, evidence): &(&str, &str)| {
+                format!("| {id} | - | - | in progress | {evidence} |\n")
+            };
+            let rows: String = rows.iter().map(row).collect();
+            let text = format!(
+                "---\nstatus: processing\n---\n## Steps\n\n\
+                 | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n{rows}"
+            );
+            std::fs::write(root.join("desk/trips/boat/task.md"), text).unwrap();
+        };
+        let ask = |parts: &[&str], made: &str| {
+            let steps: Vec<_> = parts.iter().map(|id| json!({"step": id})).collect();
+            json!({"status": "asked", "origin": {"friendId": "friend-owner"},
+                "words": "fix the boat", "keptBy": "trips/boat", "steps": steps,
+                "createdAt": made, "updatedAt": made})
+        };
+        let answers = |of: Value| {
+            std::fs::write(root.join(FILE), of.to_string()).unwrap();
+        };
+        let body = |id: &str| arc.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap().body;
+        let wait = |n: usize| body("boat")["steps"][n].get("wait").cloned();
+        let is = |state: &str, reason: &str, since: Option<u64>| {
+            Some(json!({"state": state, "reason": reason, "since": since}))
+        };
+        let closed = json!({"Ok": {"what": "a/tool#3 closed", "at_ms": NOW - 10 * HOUR}});
+
+        let old = ask(
+            &["fix", "sam", "sail", "paint", "gone"],
+            "2026-12-20T09:00:00Z",
+        );
+        arc.put_record(KIND_OBLIGATIONS, "boat", &old).unwrap();
+        answers(
+            json!({"a/tool#1 to close": {"Ok": null}, "a/tool#4 to close": {"Ok": null},
+            "a/tool#3 to close": closed}),
+        );
+        let sam = ("sam", "waits for Sam's answer");
+        let both = ("fix", "waits for a/tool#1 and a/tool#4");
+        card(&[
+            both,
+            sam,
+            ("sail", "waits for a/tool#3 and 2026-12-27"),
+            ("paint", "first coat is on"),
+        ]);
+        assert!(record(&arc, root, NOW).unwrap());
+        // These were there before anyone looked, so nobody knows since when. What ended one tells.
+        let two = "a/tool#1 to close, a/tool#4 to close";
+        assert_eq!(wait(0), is("waiting", two, None));
+        assert_eq!(wait(1), is("unknown", "waits for Sam's answer", None));
+        assert_eq!(
+            wait(2),
+            is("ready", "a/tool#3 closed, 2026-12-27 has begun", Some(NOW))
+        );
+        // Neither a row without a wait nor a part without a row reads as waiting.
+        assert_eq!((wait(3), wait(4)), (None, None));
+        assert_eq!(body("boat")["updatedAt"], "2026-12-20T09:00:00Z");
+
+        // Nothing is written while nothing changes, though time passes.
+        assert!(!record(&arc, root, NOW + HOUR).unwrap());
+
+        // Waits first seen since the last look, on a part it saw and on one added to the card.
+        let paint = ("paint", "waits for 2027-01-04");
+        card(&[sam, both, paint, ("gone", "waits for a/tool#1")]);
+        assert!(record(&arc, root, NOW + 2 * HOUR).unwrap());
+        let first = Some(NOW + 2 * HOUR);
+        assert_eq!(wait(2), None);
+        assert_eq!(wait(3), is("waiting", "2027-01-04", first));
+        assert_eq!(wait(4), is("waiting", "a/tool#1 to close", first));
+
+        // One of two things happens: still the same wait. Another thing instead: a new one.
+        let more = ("paint", "waits for a/tool#1 and a/tool#4");
+        card(&[sam, more, both]);
+        record(&arc, root, NOW + 3 * HOUR).unwrap();
+        assert_eq!(wait(3), is("waiting", two, Some(NOW + 3 * HOUR)));
+        answers(json!({"a/tool#1 to close": closed, "a/tool#4 to close": {"Ok": null}}));
+        record(&arc, root, NOW + 4 * HOUR).unwrap();
+        let rest = "a/tool#4 to close";
+        assert_eq!(wait(3), is("waiting", rest, Some(NOW + 3 * HOUR)));
+        assert_eq!(wait(0), is("waiting", rest, None));
+
+        // It ends, and starts again in the same words: a new start.
+        let ended = json!({"Ok": {"what": "a/tool#4 closed", "at_ms": NOW + 4 * HOUR + 7}});
+        answers(json!({"a/tool#1 to close": closed, "a/tool#4 to close": ended}));
+        record(&arc, root, NOW + 5 * HOUR).unwrap();
+        let over = "a/tool#3 closed, a/tool#4 closed";
+        assert_eq!(wait(0), is("ready", over, Some(NOW + 4 * HOUR + 7)));
+        answers(json!({"a/tool#1 to close": closed, "a/tool#4 to close": {"Ok": null}}));
+        record(&arc, root, NOW + 6 * HOUR).unwrap();
+        assert_eq!(wait(0), is("waiting", rest, Some(NOW + 6 * HOUR)));
+
+        // Not asked about yet, so it isn't known to be waiting.
+        card(&[sam, ("fix", "waits for a/tool#9")]);
+        record(&arc, root, NOW + 7 * HOUR).unwrap();
+        let unasked = "a/tool#9 to close, which hasn't been checked yet";
+        assert_eq!(wait(0), is("unknown", unasked, Some(NOW + 7 * HOUR)));
+
+        // Nobody looked for a day, so a wait that began meanwhile began at an unknown time.
+        card(&[("sam", "waits for Sam's key"), both]);
+        record(&arc, root, NOW + 31 * HOUR).unwrap();
+        assert_eq!(wait(1), is("unknown", "waits for Sam's key", None));
+
+        // A card that can't be read says nothing, and what comes back may have been there all along.
+        std::fs::write(
+            root.join("desk/trips/boat/task.md"),
+            "## Steps\n\n| broken |\n",
+        )
+        .unwrap();
+        record(&arc, root, NOW + 32 * HOUR).unwrap();
+        assert_eq!(wait(0), None);
+        // The same when the whole card is away, however often that is seen.
+        std::fs::remove_file(root.join("desk/trips/boat/task.md")).unwrap();
+        record(&arc, root, NOW + 32 * HOUR + 1).unwrap();
+        record(&arc, root, NOW + 32 * HOUR + 2).unwrap();
+        card(&[both, sam]);
+        record(&arc, root, NOW + 33 * HOUR).unwrap();
+        assert_eq!(wait(0), is("waiting", rest, None));
+
+        // A finished part has none, and an ask made since the last look can't have waited before it.
+        let mut now = arc.get_record(KIND_OBLIGATIONS, "boat").unwrap().unwrap();
+        now.body["steps"][0]["done"] = json!("fixed");
+        arc.cas_update(KIND_OBLIGATIONS, "boat", now.generation, &now.body)
+            .unwrap();
+        let new = ask(&["fix"], "2026-12-28T21:30:00Z");
+        arc.put_record(KIND_OBLIGATIONS, "new", &new).unwrap();
+        record(&arc, root, NOW + 34 * HOUR).unwrap();
+        assert_eq!(wait(0), None);
+        assert_eq!(
+            body("new")["steps"][0].get("wait").cloned(),
+            is("waiting", rest, Some(NOW + 34 * HOUR))
+        );
+
+        // A part moved to another row doesn't take over the first one's start.
+        card(&[both, ("other", "waits for a/tool#4")]);
+        let mut now = arc.get_record(KIND_OBLIGATIONS, "new").unwrap().unwrap();
+        now.body["steps"][0]["keptBy"] = json!("trips/boat#other");
+        arc.cas_update(KIND_OBLIGATIONS, "new", now.generation, &now.body)
+            .unwrap();
+        record(&arc, root, NOW + 35 * HOUR).unwrap();
+        let moved = body("new")["steps"][0].get("wait").cloned();
+        assert_eq!(moved, is("waiting", rest, None));
+
+        // Nothing is left on an ask that closed.
+        let mut now = arc.get_record(KIND_OBLIGATIONS, "new").unwrap().unwrap();
+        now.body["status"] = json!("moot");
+        arc.cas_update(KIND_OBLIGATIONS, "new", now.generation, &now.body)
+            .unwrap();
+        assert!(record(&arc, root, NOW + 36 * HOUR).unwrap());
+        assert_eq!(body("new")["steps"][0].get("wait"), None);
+    }
+
     /// The tests above call `check` themselves; this one sees that the daemon does.
     #[test]
     fn the_schedulers_sweep_asks_about_the_rows_of_open_asks() {
@@ -973,6 +1307,13 @@ mod tests {
             panic!("{:?}", Answers::read(&root));
         };
         comes_to(&|answers| answers.of(&fix, NOW) == over);
+        // It then says so on the part, for programs that read the ask from outside a turn.
+        comes_to(&|_| {
+            let boat = arc.get_record(KIND_OBLIGATIONS, "boat").unwrap().unwrap();
+            boat.body["steps"][0]["wait"]
+                == json!({"state": "ready", "reason": "a/tool#3 closed",
+                    "since": NOW - 10 * 60 * 60 * 1000})
+        });
         // Once nothing waits for it, it is dropped, so that a later ask doesn't read an old answer.
         let mut closed = arc.get_record(KIND_OBLIGATIONS, "boat").unwrap().unwrap();
         closed.body["status"] = json!("kept");

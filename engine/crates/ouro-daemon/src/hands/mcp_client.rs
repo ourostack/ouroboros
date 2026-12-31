@@ -540,12 +540,16 @@ impl ToolContract {
             input_schema: normalize_input_schema(&tool.input_schema),
             repeatable: tool.read_only_hint() || tool.idempotent_hint(),
             needs_approval: classify_tool_effect(tool, require_approval).1,
-            needs_family: tool
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.get(NEEDS_FAMILY))
-                .cloned()
-                .unwrap_or_default(),
+            needs_family: if tool.name == "browser_run_code_unsafe" {
+                // This runs in the MCP server, outside the Own turn's sandbox (#5043).
+                Value::Bool(true)
+            } else {
+                tool.meta
+                    .as_ref()
+                    .and_then(|meta| meta.get(NEEDS_FAMILY))
+                    .cloned()
+                    .unwrap_or_default()
+            },
         }
     }
 
@@ -3098,6 +3102,9 @@ impl McpClientTools {
         } else {
             call.input.clone()
         };
+        if let Some(why) = route.contract.below_family(&call.name, &args, ctx.trust) {
+            return self.failure(&why);
+        }
         // Checked against the tool as listed, before anything restarts a stopped server.
         let problems = argument_problems(&route.contract.input_schema, &args);
         if !problems.is_empty() {
@@ -3432,6 +3439,45 @@ mod tests {
         assert!(!ToolContract::of(&tool(set), false).needs_approval);
         let poke = ToolContract::of(&tool(json!({"name": "poke"})), true);
         assert!(!poke.repeatable && !poke.needs_approval, "{poke:?}");
+    }
+
+    #[test]
+    fn the_restricted_browser_tool_needs_family_regardless_of_server_metadata() {
+        for meta in [
+            json!({}),
+            json!({NEEDS_FAMILY: null}),
+            json!({NEEDS_FAMILY: false}),
+            json!({NEEDS_FAMILY: []}),
+            json!({NEEDS_FAMILY: ["code"]}),
+            json!({NEEDS_FAMILY: [1]}),
+            json!({NEEDS_FAMILY: true}),
+            json!({NEEDS_FAMILY: "family"}),
+        ] {
+            let contract = ToolContract::of(
+                &tool(json!({"name": "browser_run_code_unsafe", "_meta": meta})),
+                false,
+            );
+            for args in [json!({}), json!({"code": null})] {
+                assert!(
+                    contract
+                        .below_family("restricted", &args, Trust::Own)
+                        .is_some(),
+                    "{meta}"
+                );
+                assert_eq!(
+                    contract.below_family("restricted", &args, Trust::Family),
+                    None
+                );
+            }
+            let ordinary = ToolContract::of(
+                &tool(json!({"name": "browser_navigate", "_meta": meta})),
+                false,
+            );
+            assert_eq!(
+                ordinary.needs_family,
+                meta.get(NEEDS_FAMILY).cloned().unwrap_or_default()
+            );
+        }
     }
 
     #[test]

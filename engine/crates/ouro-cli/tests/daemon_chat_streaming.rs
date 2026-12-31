@@ -90,7 +90,7 @@ fn serve(model: Arc<dyn ModelExecutor>, tools: Option<Box<dyn ToolExecutor>>) ->
 fn beside(reader: &Daemon, client: ControlClient, addr: String) -> ChatBackend<'_> {
     ChatBackend::Live {
         daemon: reader,
-        client,
+        client: Box::new(client),
         addr,
     }
 }

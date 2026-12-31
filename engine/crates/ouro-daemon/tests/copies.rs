@@ -3640,8 +3640,7 @@ fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_by_both_whatever_
 }
 
 /// Only the copy a Teams message reached knows of it. While that copy is stuck on the answer, no
-/// other copy takes it over: the same copy says how it stands beside the stuck turn, and that
-/// turn's own answer comes when it can.
+/// other copy takes it over, and the answer comes once, when it can.
 #[test]
 fn a_teams_message_whose_copy_is_stuck_is_answered_by_that_copy_alone() {
     let w = World::new();
@@ -3651,7 +3650,7 @@ fn a_teams_message_whose_copy_is_stuck_is_answered_by_that_copy_alone() {
     let hangs = w.hang_next();
     let now = w.clock.now_ms();
     reach.teams_to(&a, &reach.teams_message("one"), now);
-    // The turn counts its 45 seconds from when it starts, so time stands still until it has.
+    // Time stands still until the turn has started.
     let give_up = std::time::Instant::now() + Duration::from_secs(30);
     while a.asked("question one") == 0 {
         assert!(std::time::Instant::now() < give_up, "it never asked");
@@ -3659,17 +3658,13 @@ fn a_teams_message_whose_copy_is_stuck_is_answered_by_that_copy_alone() {
     }
     // Twice as long as a copy waits on work it knows another copy is stuck on.
     w.pass_for_chats_while_busy(6 * MINUTE, &[&a, &b]);
-    // The stuck turn asked, and the one beside it.
-    assert_eq!((a.asked("question one"), b.asked("question one")), (2, 0));
-    let chat = reach.teams();
-    assert_eq!(by(&chat), ["mini"]);
-    // Due at 45 seconds, by a clock that moves half a minute at a time.
-    assert!(chat[0].at_ms < now + 90 * SECOND, "{chat:?}");
+    assert_eq!((a.asked("question one"), b.asked("question one")), (1, 0));
+    assert_eq!(by(&reach.teams()), [""; 0]);
     hangs.store(false, SeqCst);
     assert!(a.host.wait_idle(Duration::from_secs(30)));
     let chat = reach.teams();
-    assert_eq!(by(&chat), ["mini", "mini"]);
-    assert!(chat[1].at_ms >= now + 6 * MINUTE, "{chat:?}");
+    assert_eq!(by(&chat), ["mini"]);
+    assert!(chat[0].at_ms >= now + 6 * MINUTE, "{chat:?}");
     assert_eq!(b.asked("question one"), 0);
 }
 
@@ -5157,7 +5152,7 @@ fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
         assert!(w.clock.now_ms() < due + 10 * MINUTE);
         a.copies.beat();
         b.copies.beat();
-        let leave = a.copies.tasks_to_leave().unwrap();
+        let leave = a.copies.tasks_to_leave(&[]).unwrap();
         let now = w.clock.now_ms();
         let run = a.store.claim_due_scheduled_task(now, "run", false, &leave);
         claimed += usize::from(run.unwrap().is_some());
@@ -5167,7 +5162,7 @@ fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
         a.copies.beat();
         b.copies.beat();
         b.copies.take_in_tasks().unwrap();
-        let leave = b.copies.tasks_to_leave().unwrap();
+        let leave = b.copies.tasks_to_leave(&[]).unwrap();
         for id in ["bins", "post"] {
             assert!(
                 leave.contains(&id.to_string()),
@@ -5176,6 +5171,31 @@ fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
         }
         w.clock.advance(15 * SECOND);
     }
+}
+
+/// What lets a person's turn go first here is left to the other copy, and holds up nothing due
+/// after it.
+#[test]
+fn a_task_held_back_here_lets_the_next_one_run() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(5 * MINUTE, &[&a, &b]);
+    let due = w.clock.now_ms() + MINUTE;
+    a.remind("bins", due);
+    a.remind("post", due + 1);
+    w.clock.advance(2 * MINUTE);
+    let held = ["bins".to_string()];
+    for _ in 0..40 {
+        a.copies.beat();
+        b.copies.beat();
+        let leave = a.copies.tasks_to_leave(&held).unwrap();
+        assert!(leave.contains(&held[0]), "{leave:?}");
+        if !leave.contains(&"post".to_string()) {
+            return;
+        }
+        w.clock.advance(15 * SECOND);
+    }
+    panic!("the held task kept the next one waiting");
 }
 
 /// The result of `tool` called on `daemon` from a Family turn.

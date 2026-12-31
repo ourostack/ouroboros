@@ -2527,14 +2527,14 @@ fn handle_websocket(
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn build_control_agent(read_timeout: Duration) -> control_ureq::Agent {
+fn build_control_agent(read_timeout: Option<Duration>) -> control_ureq::Agent {
     control_ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
         // ureq 3 reads HTTP_PROXY by default, which would send the daemon's token to the proxy.
         .proxy(None)
         .timeout_connect(Some(CONTROL_CONNECT_TIMEOUT))
-        .timeout_per_read(Some(read_timeout))
+        .timeout_per_read(read_timeout)
         .timeout_per_write(Some(CONTROL_WRITE_TIMEOUT))
         .build()
         .into()
@@ -2548,6 +2548,14 @@ pub struct ControlClient {
     turn_timeout: Duration,
     agent: control_ureq::Agent,
     turn_agent: control_ureq::Agent,
+    backup_agent: control_ureq::Agent,
+}
+
+/// A daemon's rejection is distinct from a backup whose result the caller did not receive.
+#[derive(Debug)]
+pub enum BackupError {
+    Rejected(String),
+    Unconfirmed(String),
 }
 
 impl ControlClient {
@@ -2564,8 +2572,10 @@ impl ControlClient {
             token: token.into(),
             read_timeout,
             turn_timeout,
-            agent: build_control_agent(read_timeout),
-            turn_agent: build_control_agent(turn_timeout),
+            agent: build_control_agent(Some(read_timeout)),
+            turn_agent: build_control_agent(Some(turn_timeout)),
+            // A database copy has no turn deadline; connect and write remain bounded.
+            backup_agent: build_control_agent(None),
         }
     }
 
@@ -2575,13 +2585,20 @@ impl ControlClient {
 
     pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = timeout;
-        self.agent = build_control_agent(timeout);
+        self.agent = build_control_agent(Some(timeout));
         self
     }
 
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn_timeout = timeout;
-        self.turn_agent = build_control_agent(timeout);
+        self.turn_agent = build_control_agent(Some(timeout));
+        self
+    }
+
+    /// Bounds waiting for a backup response without changing any turn or status deadline.
+    /// A timeout does not cancel the daemon's backup.
+    pub fn with_backup_timeout(mut self, timeout: Duration) -> Self {
+        self.backup_agent = build_control_agent(Some(timeout));
         self
     }
 
@@ -2723,9 +2740,33 @@ impl ControlClient {
     /// verified copy at `state/backups/ouro-<UTC time>.db`, keeping the newest `keep` backups
     /// (default 7, at most 100). Returns the receipt: `path`, `bytes`, `sha256`, `integrity_ok`,
     /// `created_at_ms`, `keep`, `pruned` and a one-line `summary`.
-    pub fn backup(&self, keep: Option<usize>) -> std::result::Result<Value, String> {
+    /// Waits for the real receipt, independently of the turn timeout. If the connection
+    /// breaks, the backup may still finish: list and verify existing backups, rather than
+    /// requesting another one.
+    pub fn backup(&self, keep: Option<usize>) -> std::result::Result<Value, BackupError> {
         let body = keep.map_or_else(|| json!({}), |keep| json!({"keep": keep}));
-        expect_200(self.post_turn("/v1/backup", &body))
+        let url = self.url("/v1/backup").map_err(BackupError::Unconfirmed)?;
+        let response = self
+            .backup_agent
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+            .map_err(|error| BackupError::Unconfirmed(client_error(error)))?;
+        let status = response.status().as_u16();
+        let confirmed = response.status().is_success();
+        let (_, value) = parse_client_resp(Ok(response)).map_err(|problem| {
+            if confirmed {
+                BackupError::Unconfirmed(problem)
+            } else {
+                BackupError::Rejected(problem)
+            }
+        })?;
+        if confirmed {
+            Ok(value)
+        } else {
+            Err(BackupError::Rejected(status_error(status, &value)))
+        }
     }
 
     /// Counts one use of an agent-facing surface in the daemon's usage ledger.
@@ -2897,9 +2938,14 @@ fn parse_client_resp(
                 format!("HTTP {status}: {problem}")
             }
         })?;
-    let text = String::from_utf8_lossy(&bytes);
-    let value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
-    Ok((status, value))
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok((status, value)),
+        // A cut-off or empty reply says nothing about what the daemon did, so it's no success.
+        Err(e) if (200..300).contains(&status) => {
+            Err(format!("could not read the daemon's reply: {e}"))
+        }
+        Err(_) => Ok((status, Value::Null)),
+    }
 }
 
 fn expect_200(
@@ -3860,6 +3906,8 @@ mod tests {
         (model, clock, daemon, server, client)
     }
 
+    /// Passes `minutes`, looking at the turns after each. The server looks every few seconds too, so
+    /// a test that counts idle minutes first fixes where the count starts.
     fn pass_minutes(clock: &ManualClock, server: &ControlServer, minutes: u64) {
         for _ in 0..minutes {
             clock.advance(60_000);
@@ -3915,9 +3963,10 @@ mod tests {
         let (model, clock, daemon, server, client) = stalled(dir.path());
 
         // With its client waiting it is left alone. The first look finds its two steps, so the
-        // count starts there.
+        // count starts there: before any minute has passed, whether this look or the server's own.
         step("sweeping with the client still connected");
-        pass_minutes(&clock, &server, 15);
+        turns::sweep(&server.state);
+        pass_minutes(&clock, &server, 14);
         step("checking the connected turn's status");
         let status = server.client().status().unwrap();
         assert_eq!(status["detached_turns"], json!([]));
@@ -3933,7 +3982,7 @@ mod tests {
         assert_eq!(seen["state"], "running");
         assert_eq!(seen["model_steps"], 2);
         assert_eq!(seen["last_tool"], "arc_query");
-        assert_eq!(seen["running_ms"], 15 * 60_000);
+        assert_eq!(seen["running_ms"], 14 * 60_000);
         assert_eq!(seen["since_progress_ms"], 14 * 60_000);
         assert_eq!(seen["transport"], "cli");
         assert!(seen["stopping_ms"].is_null());
@@ -3941,7 +3990,9 @@ mod tests {
         // In the stall control, withhold the sweep that would let the same wait finish.
         if !turn_watchdog::stall_at("waiting for the detached turn without advancing the clock") {
             step("sweeping to stop the detached turn");
-            pass_minutes(&clock, &server, 1);
+            // One look adds at most a minute, so it has run for 16 but stood still for 15.
+            clock.advance(2 * 60_000);
+            turns::sweep(&server.state);
             step("waiting for the turn to stop");
         }
         until("the turn stopped", || {
@@ -4106,7 +4157,9 @@ mod tests {
         let children = ChildRegistry::for_store(&daemon.arc_store().unwrap());
         let child = CancelToken::new();
         children.start("sub-1", "desk", child.clone(), json!({"id": "sub-1"}));
-        pass_minutes(&clock, &server, 15);
+        // Its count starts at the first look, and the server's own may come before the next minute.
+        turns::sweep(&server.state);
+        pass_minutes(&clock, &server, 14);
         assert!(!child.is_cancelled());
         pass_minutes(&clock, &server, 1);
         assert!(child.is_cancelled());
