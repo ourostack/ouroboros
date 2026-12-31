@@ -1,0 +1,15 @@
+name: released-habits-and-links
+on: push
+permissions: {contents: read}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy: {fail-fast: false, matrix: {v: [2.0.72, 2.0.318], what: [habits, link]}}
+    steps:
+      - uses: actions/checkout@v4
+      - env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          gh release download v2-${{ matrix.v }} -R ourostack/ouroboros -p '*x86_64-unknown-linux-gnu.tar.gz'
+          tar xzf *.tar.gz
+          python3 ${{ matrix.what }}.py ouro-v2-v2-${{ matrix.v }}-x86_64-unknown-linux-gnu
