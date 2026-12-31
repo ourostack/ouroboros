@@ -6,9 +6,9 @@ use ouro_arc::{events_log_path, parse_iso8601_utc_ms};
 use ouro_core::ManualClock;
 use ouro_daemon::Daemon;
 use ouro_daemon::senses::peers::{
-    CHECK_EVERY, DARK_AFTER, Fault, Peer, READ_EVERY, RESTART_TAKES, SAY_AGAIN, Seen, check,
-    daemon_answers, dark_prompt, doctor_probed, names_a_restart, names_an_upgrade, observe, peers,
-    probe_card, recovery, report, spawn, told, watch_own,
+    CHECK_EVERY, DARK_AFTER, Fault, OWNER_DECIDES, Peer, READ_EVERY, RESTART_TAKES, SAY_AGAIN,
+    Seen, check, daemon_answers, dark_prompt, doctor_probed, names_a_restart, names_an_upgrade,
+    observe, peers, probe_card, recovery, report, spawn, told, watch_own,
 };
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -193,7 +193,7 @@ fn a_peer_whose_machine_cannot_be_asked_may_be_fine_so_this_side_comes_first() {
             at("Start on your own side"),
             at("Only if your side is right, turn to aris-mac-mini"),
             at(state),
-            at("for the machine's owner to decide"),
+            at(OWNER_DECIDES),
             at("`housesitter status aris-mac-mini`"),
             at("once you have seen that aris-mac-mini or its agent is down"),
             at("`gh pr list --author @me --state open`"),
@@ -211,7 +211,7 @@ fn a_peer_whose_machine_cannot_be_asked_may_be_fine_so_this_side_comes_first() {
     let proxy = recovery(&on("127.0.0.1"), Fault::Unknown, None, &no_kvm);
     assert!(proxy.starts_with("Whether the fault is on your side or the peer's isn't known"));
     assert!(proxy.contains("Start on your own side: check that its `url`"));
-    assert!(proxy.contains("for the machine's owner to decide"));
+    assert!(proxy.contains(OWNER_DECIDES));
 }
 
 #[test]
@@ -525,7 +525,7 @@ fn a_running_peer_whose_sense_lost_its_daemon_is_mended_there() {
         "Your link to it works",
         "So look on aris-mac-mini",
         "mend the a2a sense",
-        "for the machine's owner to decide",
+        OWNER_DECIDES,
     ] {
         assert!(text.contains(want), "missing {want:?} in {text}");
     }
@@ -917,8 +917,7 @@ fn a_peer_whose_program_is_gone_is_left_to_its_machines_owner() {
         "`wdavdaemon` (Microsoft Defender) killed the daemon",
         "`mdatp threat list`",
         "Don't use `mdatp threat get` or `mdatp exclusion list` there",
-        "don't put it back",
-        "for the machine's owner to decide",
+        OWNER_DECIDES,
     ] {
         assert!(text.contains(want), "missing {want:?} in {text}");
     }

@@ -713,6 +713,14 @@ pub fn this_kvm() -> Option<String> {
     machine_name(&host).filter(|name| kvm_here(name))
 }
 
+/// Whose decision a removed `ouro-v2` is, and what their yes covers.
+pub const OWNER_DECIDES: &str = "what happens next is for the machine's owner to decide. Tell your \
+    owner what you found. If the machine's owner has already said what to do about this removal, or \
+    about any later one, do that; what they said about an earlier removal alone doesn't count. \
+    Otherwise ask now, because the agent stays off until it's settled. A yes to installing it again \
+    means the newest published release, the usual way. It doesn't cover taking the removed file out \
+    of quarantine or changing the security software.";
+
 /// What to do about a `peer` that doesn't answer, for the wake and doctor alike. `fault` is where
 /// the fault is and `tailnet` what the tailnet watch last saw of its machine (`None` without one);
 /// `kvm` says whether Housesitter keeps a KVM for it.
@@ -742,9 +750,10 @@ pub fn recovery(
         host.as_str()
     };
     // For a sense too old to say so, or one that is gone as well.
-    let lost = "If `ouro-v2` itself is gone there, find out what removed it before anything else: \
-                putting back a file that security software removed is for the machine's owner to \
-                decide.";
+    let lost = format!(
+        "If `ouro-v2` itself is gone there, find out what removed it before anything else, only by \
+         reading. If security software removed it, or you can't tell what did, {OWNER_DECIDES}"
+    );
     match fault {
         Fault::Program => {
             return format!(
@@ -756,10 +765,9 @@ pub fn recovery(
                  `/var/log/com.apple.xpc.launchd/launchd.log` says what killed the daemon, and \
                  `mdatp threat list` what Microsoft Defender removed. Don't use `mdatp threat get` \
                  or `mdatp exclusion list` there: they wait for an admin password on that Mac's \
-                 screen. If security software removed it, or you can't tell what did, don't put it \
-                 back, install it again, or change that software: that is for the machine's owner to \
-                 decide, so tell your owner what you found and ask. Only if you have seen that \
-                 something else removed it, install `ouro-v2` there again."
+                 screen. If security software removed it, or you can't tell what did, \
+                 {OWNER_DECIDES} If you have seen that something else removed it, install \
+                 `ouro-v2` there again."
             );
         }
         Fault::Link => {

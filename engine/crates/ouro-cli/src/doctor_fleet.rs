@@ -19,6 +19,7 @@
 
 use crate::ax::{AxRef, OutcomeBuilder, Postcondition};
 use crate::doctor_report::{self, Line};
+use ouro_daemon::senses::peers::OWNER_DECIDES;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -590,8 +591,7 @@ fn unanswered_fix(host: &str, binary: &str, why: &str) -> String {
     if why.starts_with("exit status: 127") || why.starts_with("exit code: 127") {
         return format!(
             "{binary} isn't on {host}: find out why, only by reading. If security software removed \
-             it, or you can't tell what did, don't put it back: that is for the machine's owner to \
-             decide. If it was never installed there, install it"
+             it, or you can't tell what did, {OWNER_DECIDES} If it was never installed there, install it"
         );
     }
     format!("check that `ssh {host}` works without a prompt and that {binary} is there")
@@ -1032,10 +1032,7 @@ mod tests {
         );
 
         let missing = "exit status: 127: zsh:1: no such file or directory: ouro-v2";
-        assert!(
-            unanswered_fix("mini", "ouro-v2", missing)
-                .contains("for the machine's owner to decide")
-        );
+        assert!(unanswered_fix("mini", "ouro-v2", missing).contains(OWNER_DECIDES));
         assert_eq!(
             unanswered_fix("mini", "ouro-v2", "exit status: 255: timed out"),
             "check that `ssh mini` works without a prompt and that ouro-v2 is there"

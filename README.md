@@ -48,7 +48,7 @@ If no password works, you may have mistyped it the first time. Move that keyring
    ./ouro-v2 update --install-dir ~/.local/bin
    ```
 
-   If you downloaded it with a browser on a Mac, first run `xattr -dr com.apple.quarantine .` there: the programs are signed but not notarized, so macOS blocks them.
+   The Mac programs are signed and notarized. If you downloaded them with a browser, be online the first time you run one, so macOS can check it with Apple. If macOS blocks one from a release that is only minutes old, Apple may still be checking it: try again a little later.
 3. Make your first agent. The guide asks who it is and which model it uses, and it runs on v2 because `ouro-v2` is there. (If this machine already runs v1 agents, a new one is made on v1 too, until you [move them](docs/migrations/v1-to-v2-cutover.md).)
 
    ```sh
