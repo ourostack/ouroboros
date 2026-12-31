@@ -78,17 +78,34 @@ class Choose(unittest.TestCase):
         builds[1].update(out=True, passed_at="5", mac_passed_at="5")
         self.assertEqual(q.blamed(builds), 2)
 
-    def test_one_that_fails_everywhere_isnt_tried_again_and_again(self):
-        builds = line("xf...")
-        builds[1].update(failed=1, failed_at="2", failed_last="2")
-        self.assertNotEqual(q.choose(builds), 1)
+    def test_when_the_first_with_an_engine_cant_land_one_behind_it_is_tested(self):
+        self.picks("x====", 5)
+        self.picks("x=======..", 5)  # the last one that lands with the front
+        self.picks("x====.....", 5)
+        builds = line("x====")
+        builds[1].update(passed_at="5", mac_passed_at="5")
+        self.assertIsNone(q.choose(builds))  # that pass counts for the others
 
-    def play(self, seed, macs_break=False):
+    def test_one_the_same_as_main_that_cant_land_doesnt_move_the_front(self):
+        builds = line("=.....")
+        builds[1]["out"] = True
+        self.assertEqual(q.choose(builds), 5)
+
+    def test_a_mac_on_a_build_that_cant_land_covers_nobody(self):
+        builds = line("....g.....")
+        builds[5]["out"] = True
+        self.assertEqual(q.choose(builds), 4)
+
+    def play(self, seed, macs_break=False, out=0):
         """Lets Macs test a made-up queue until nothing is left: (how many can land, who's blamed, its broken one, builds)."""
         dice, now = random.Random(seed), 10
         n = dice.randint(1, 15)
         builds = [{"same": i > 0 and dice.random() < .3, "passed_at": "" if i else "01", "mac_passed_at": "" if i else "01", "failed": 0, "failed_at": "", "failed_last": "", "failed_lately": False, "going": False, "out": False} for i in range(n + 1)]
         broken = dice.choice([None, *[i for i in range(1, n + 1) if not builds[i]["same"]]])
+        for b in builds[1:]:
+            b["out"] = dice.random() < out
+        for b in builds[1:next((i for i in range(1, n + 1) if not builds[i]["same"]), n + 1)]:
+            b["passed_at"] = "01"  # `settle` passes the ones with main's engine
         halves = 0
         while (place := q.choose(builds)) is not None or any(b["failed_lately"] for b in builds) and halves < 5:
             if place is None:  # half an hour goes by
@@ -103,6 +120,12 @@ class Choose(unittest.TestCase):
                 b["failed"], b["failed_at"], b["failed_last"], b["failed_lately"] = b["failed"] + 1, b["failed_at"] or str(now), str(now), True
             else:
                 b["passed_at"], b["mac_passed_at"], b["failed_lately"] = str(now), str(now), False
+                for step in 1, -1:  # `settle` passes the ones with the same engine
+                    k = place + (step == 1)
+                    while 0 < k < len(builds) and builds[k]["same"]:
+                        other = builds[k if step == 1 else k - 1]
+                        other["passed_at"] = other["passed_at"] or str(now)
+                        k += step
         return q.landed(builds), q.blamed(builds), broken, builds
 
     def test_whatever_is_broken_or_flaky_the_right_one_is_blamed_and_the_rest_land(self):
@@ -118,6 +141,23 @@ class Choose(unittest.TestCase):
                     self.assertIsNotNone(blamed)
                     by_chance += blamed != broken
         self.assertLess(by_chance, 40)  # a test that fails one time in ten can fail twice in a row, and then somebody queues it again
+
+    def test_with_other_checks_failing_the_right_one_is_still_blamed_and_the_front_lands(self):
+        wrong = found = 0
+        for seed in range(2000):
+            good, blamed, broken, builds = self.play(seed, out=.25)
+            with self.subTest(seed=seed):
+                fine = [i for i in range(1, broken or len(builds)) if not builds[i]["out"]]
+                self.assertLess(good, broken or len(builds))
+                waits = [i for i in fine if good < i <= good + q.LANDS]
+                self.assertTrue(blamed or not waits, "one that could land with the front still waits")
+                # Where none behind the broken one could land anyway, nobody needs to know which it is.
+                if broken and any(not b["out"] for b in builds[broken:good + q.LANDS + 1]):
+                    found += 1
+                    self.assertIsNotNone(blamed)
+                    wrong += blamed != broken
+        self.assertGreater(found, 500)
+        self.assertLess(wrong, found * .1)
 
     def test_an_outage_that_ends_blames_nobody(self):
         builds = line(".PPPF.....")  # both failures were in it, and the one ahead passed after
@@ -182,7 +222,8 @@ class Say(unittest.TestCase):
 
     def test_no_other_job_in_the_queue_says_rust_v2(self):
         workflow = here("../../.github/workflows/rust-v2.yml")
-        names = re.findall(r"(?m)^    name: (.+)$", workflow)
+        names = [name.strip("'\"") for name in re.findall(r"(?m)^    name: (.+)$", workflow)]
+        self.assertNotRegex(workflow, r"(?m)^  rust-v2:")
         self.assertIn("rust-v2, both halves", names)
         self.assertNotIn(q.WHOLE, names)
         for job in "ask", "whole":  # what's tested mustn't bring the tool that says it passed
@@ -191,6 +232,11 @@ class Say(unittest.TestCase):
 
     def test_the_mac_runs_what_a_build_of_its_own_ran(self):
         self.assertRegex(here("queue_macos_tests.sh"), r"(?m)^cargo test --locked --workspace$")
+        self.assertRegex(here("queue_macos_tests.sh"), r"(?m)^set -euo pipefail$")
+        ran, runs = (re.sub(r"\s+", " ", here(path).replace("\\\n", " ")) for path in ("../../.github/workflows/rust-v2.yml", "queue_macos_tests.sh"))
+        for whole in re.search(r"cargo --config 'env\.LIBSQLITE3.+? --exact", ran)[0], "cargo clippy --workspace --all-targets --locked -- -D warnings":
+            self.assertIn(whole, ran)
+            self.assertIn(whole, runs)
         for tests in "sign_ins -- --ignored", "-p ouro-vault --locked -- --ignored", "store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked":
             self.assertIn(tests, here("../../.github/workflows/rust-v2.yml"))
             self.assertRegex(here("queue_macos_tests.sh"), rf"(?m)^(?!#).*{re.escape(tests)}")
@@ -209,7 +255,10 @@ class Say(unittest.TestCase):
         for conclusion in "FAILURE", "CANCELLED", "SKIPPED":
             self.assertTrue(look(others=[(conclusion, "")])["out"], conclusion)
         self.assertTrue(look("UNMERGEABLE", mac=[("SUCCESS", "")], others=[("SUCCESS", "")])["out"])
+        # It can't land because of this tool's own word: it waits to be taken out, or for a Mac after Windows passed on a rerun.
         self.assertFalse(look("UNMERGEABLE", whole=[("FAILURE", q.BLAME)])["out"])
+        self.assertFalse(look("UNMERGEABLE", others=[("FAILURE", ""), ("SUCCESS", "")], whole=[("FAILURE", "Linux or Windows didn't pass")])["out"])
+        self.assertTrue(look("UNMERGEABLE", whole=[("FAILURE", q.BLAME), ("SUCCESS", "")])["out"])
         self.assertIn("engine", q.TESTED)
 
     def test_only_tests_that_passed_say_so(self):
