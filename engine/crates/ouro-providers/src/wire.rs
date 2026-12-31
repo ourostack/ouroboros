@@ -355,9 +355,10 @@ pub(crate) fn refusal(code: &str, details: &Value) -> Option<ModelError> {
     } else if details["stop_details"]
         .get("category")
         .is_some_and(Value::is_null)
-        && ["reason", "refusal_reason", "category"]
+        && details["stop_details"]["reason"].is_null()
+        && ["refusal_reason", "category", "reason"]
             .iter()
-            .all(|k| named(&details[*k]).is_none())
+            .all(|k| details[*k].is_null())
     {
         Some(ModelError::NO_CATEGORY)
     } else {

@@ -2385,7 +2385,9 @@ impl<'a> TrimmingExecutor<'a> {
         let carried = messages.unwrap_or(&request.messages);
         // A provider can count more thinking than it shows, and the next turn sends none of it.
         let thinks = |m: &Message| m.content.iter().any(ContentBlock::is_thinking);
-        let estimate = (!state.partial && !carried.iter().any(thinks)).then(|| {
+        // An older model that takes over a blocked turn counts for itself, not for the session.
+        let own = request.fallback.is_none();
+        let estimate = (own && !state.partial && !carried.iter().any(thinks)).then(|| {
             request_overhead_tokens(&request.system, &request.tools) + estimate_sent_tokens(carried)
         });
         let stream = match (messages, &mut state.notice) {

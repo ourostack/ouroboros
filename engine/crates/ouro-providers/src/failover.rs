@@ -207,9 +207,9 @@ impl FailoverStream {
             let mut req = continuation_request(&self.original_request, &self.emitted_text);
             req.model.clone_from(&entry.model);
             let asked = Some(self.state.clock.now_ms());
-            match entry
-                .executor
-                .complete(&req, &self.cancel)
+            match req
+                .may_ask(&entry.model)
+                .and_then(|()| entry.executor.complete(&req, &self.cancel))
                 .and_then(prime_stream)
             {
                 Ok(stream) => {
@@ -298,7 +298,11 @@ impl ModelExecutor for FailoverChain {
             let mut req = request.clone();
             req.model = entry.model.clone();
             let asked = Some(self.state.clock.now_ms());
-            match entry.executor.complete(&req, cancel).and_then(prime_stream) {
+            match req
+                .may_ask(&entry.model)
+                .and_then(|()| entry.executor.complete(&req, cancel))
+                .and_then(prime_stream)
+            {
                 Ok(stream) => {
                     return Ok(Box::new(FailoverStream {
                         state: Arc::clone(&self.state),
