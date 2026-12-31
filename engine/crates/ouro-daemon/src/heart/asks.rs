@@ -91,7 +91,18 @@ fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Never the chat it only writes to, whose person may not be the one who asked for it. A thread
 /// with a session of its own gives `None`: only a turn there can write in it.
 pub(super) fn chat_of(arc: &ArcStore, task: &ScheduledTask) -> Option<(String, String)> {
-    let mut made_by = task.created_by_session.clone()?;
+    chat_behind(arc, task.created_by_session.clone()?)
+}
+
+/// The sense and chat that `made_by`, a chat or a job made from one, goes back to.
+fn chat_behind(arc: &ArcStore, made_by: String) -> Option<(String, String)> {
+    let (sense, chat) = session_behind(arc, made_by)?;
+    let thread = chat.contains('#') && !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&&*sense);
+    (!thread).then_some((sense, chat))
+}
+
+/// [`chat_behind`], with a thread's own session as it is.
+pub(super) fn session_behind(arc: &ArcStore, mut made_by: String) -> Option<(String, String)> {
     let mut seen = HashSet::new();
     while let Some(id) = made_by.strip_prefix(JOB) {
         if !seen.insert(id.to_string()) {
@@ -102,8 +113,7 @@ pub(super) fn chat_of(arc: &ArcStore, task: &ScheduledTask) -> Option<(String, S
     // A side turn speaks in the chat it runs beside.
     let made_by = (made_by.strip_suffix(ouro_core::waiting::BESIDE)).unwrap_or(&made_by);
     let (sense, chat) = made_by.split_once(':')?;
-    let thread = chat.contains('#') && !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&sense);
-    (!matches!(sense, "cli" | "mcp" | "habit") && !chat.is_empty() && !thread)
+    (!matches!(sense, "cli" | "mcp" | "habit") && !chat.is_empty())
         .then(|| (sense.to_string(), chat.to_string()))
 }
 

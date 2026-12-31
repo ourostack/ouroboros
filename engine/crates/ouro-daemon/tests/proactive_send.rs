@@ -3200,6 +3200,21 @@ impl World {
         serde_json::from_str(said.unwrap_or_else(|| panic!("{report:?}"))).unwrap()
     }
 
+    /// Request `id`, whole: a turn's own report cuts a long result short.
+    fn request_as_family_reads_it(&self, id: &str) -> Value {
+        let ask = format!("/tool family_request {}", json!({"id": id}));
+        let mut read = TurnRequest::new("cli:read", &ask);
+        read.trust = Trust::Family;
+        self.daemon.run_turn(&read, &SyntheticModel).unwrap();
+        let arc = self.daemon.arc_store().unwrap();
+        let saved = arc.session_history_blob("cli:read").unwrap().unwrap();
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        let blocks = saved.as_array().unwrap().iter();
+        let mut blocks = blocks.filter_map(|m| m["content"].as_array()).flatten();
+        let shown = blocks.find(|b| b["type"] == "tool_result").unwrap();
+        serde_json::from_str(shown["content"].as_str().unwrap()).unwrap()
+    }
+
     fn state_of_the_request(&self) -> String {
         let listed = self.family_request("cli", Trust::Family, json!({}));
         listed["pending"][0]["state"].as_str().unwrap().into()
@@ -3253,11 +3268,59 @@ fn a_review_by(
     (world, clock, scheduler, id)
 }
 
+/// Somebody at Family trust isn't the owner for being that, so nobody is guessed at.
+#[test]
+fn a_family_review_with_no_owner_on_record_asks_nobody() {
+    let (world, _) = World::at_send_time();
+    world.ari_says("Hi");
+    world.inbound("guest", "Could you book a table?");
+    let ask = json!({"step": "Book the table", "why": "A guest asked", "evidence": "The chat"});
+    let left = world.family_request("imessage:guest", Trust::Friend, ask);
+    let sent = world.outbox.sent().len();
+    let scheduler = ouro_daemon::BackgroundScheduler::new(
+        Arc::clone(&world.daemon),
+        Reviewer::new(json!({"status": "done"}), usize::MAX),
+        ouro_daemon::SchedulerConfig::default(),
+    );
+    for _ in 0..3 {
+        scheduler.tick();
+    }
+    assert_eq!(world.outbox.sent().len(), sent, "{:?}", world.outbox.sent());
+    assert_eq!(world.waiting(), 1, "the step waits for `approvals`");
+    let shown = world.request_as_family_reads_it(left["id"].as_str().unwrap());
+    assert!(shown["owners_chat"].is_null(), "{shown}");
+    assert_eq!(shown["asked_in"]["conversation_id"], "guest", "{shown}");
+    assert_eq!(shown["status"], "pending", "{shown}");
+}
+
+/// With no message kept from a chat, a connected sense can still answer in it, but nothing says
+/// that one person reads it.
+#[test]
+fn a_chat_with_no_message_kept_is_answered_only_if_its_sense_is_connected() {
+    let (world, _) = World::at_send_time();
+    let ask = json!({"step": "Book the table", "why": "A guest asked", "evidence": "The chat"});
+    let left = world.family_request("imessage:newcomer#t1", Trust::Friend, ask.clone());
+    assert_eq!(left["answer_coming"], true, "{left}");
+    let shown = world.request_as_family_reads_it(left["id"].as_str().unwrap());
+    let to = &shown["asked_in"];
+    assert_eq!(to["sense"], "imessage", "{to}");
+    assert_eq!(to["conversation_id"], "newcomer", "{to}");
+    assert_eq!(to["thread"], "t1", "{to}");
+    assert!(to["readers"].as_str().unwrap().contains("group"), "{to}");
+
+    let left = world.family_request("glasses:newcomer", Trust::Friend, ask);
+    assert_eq!(left["answer_coming"], false, "{left}");
+}
+
 #[test]
 fn a_family_review_that_needs_a_yes_asks_the_owner_and_goes_on() {
     let (world, _, scheduler, id) = a_review_that_waits();
     scheduler.tick();
     assert_eq!(world.outbox.sent().len(), 3, "asked once");
+    // The turn is told both chats by the records, so a question for Ari can't go to the guest.
+    let shown = world.request_as_family_reads_it(&id);
+    assert_eq!(shown["owners_chat"]["conversation_id"], "ari", "{shown}");
+    assert_eq!(shown["asked_in"]["conversation_id"], "guest", "{shown}");
     assert_eq!(
         world.state_of_the_request(),
         "its own turn waits for a person's yes"

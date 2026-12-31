@@ -2217,6 +2217,7 @@ impl Host {
             "peer",
             "admitted",
             "conversation_type",
+            "chat_type",
             "member_id",
         ] {
             if let Some(v) = person.transport_meta.get(field) {
@@ -5672,23 +5673,25 @@ impl Host {
         format!("my chat with {who}")
     }
 
-    /// The transport and conversation of the 1:1 the owner last wrote in, on any sense.
+    /// The sense and conversation of the 1:1 the owner last wrote in, on any sense. A phone call
+    /// is over by the time it would be written in.
     pub fn owners_own_chat(&self) -> Option<(String, String)> {
         let owner = self.inner.friends.owner()?;
         let senses = self.inner.config.senses.iter();
+        let senses = senses.filter(|s| s.sense_id != "voice");
         let chats = senses.flat_map(|s| s.transports.iter().map(move |t| (s, &t.transport)));
         chats
             .filter_map(|(sense, transport)| {
                 let (last, chat) = self.owner_chat(&sense.sense_id, transport, &owner.id)?;
-                Some((last, transport.clone(), chat))
+                Some((last, sense.sense_id.clone(), chat))
             })
             .max()
-            .map(|(_, transport, chat)| (transport, chat))
+            .map(|(_, sense, chat)| (sense, chat))
     }
 
     /// The owner's 1:1 on `transport`, after its last message's place in the journal: the latest
-    /// chat not marked a group, and not a relay, whose sender binds to the owner's friend record
-    /// (`owner_id`).
+    /// chat that is one-to-one by every message kept from it, and not a relay, whose sender binds
+    /// to the owner's friend record (`owner_id`).
     fn owner_chat(&self, sense_id: &str, transport: &str, owner_id: &str) -> Option<(i64, String)> {
         if transport.contains('\0') {
             return None;
@@ -5735,6 +5738,10 @@ impl Host {
         rows.into_iter().find_map(|row| {
             let conversation = row.get("conversation_id")?.as_str()?.to_string();
             let sender = row.get("sender")?.as_str()?;
+            let alone = self.inner.store.is_one_to_one(transport, &conversation);
+            if !alone.unwrap_or(false) {
+                return None;
+            }
             let last = row.get("last")?.as_i64()?;
             let tenant = row
                 .get("tenant")
