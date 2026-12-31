@@ -284,7 +284,8 @@ fn a_kept_call_result_lasts_until_its_step_is_saved() {
     let (first, second) = (json!({"id": "a"}), json!({"id": "b"}));
     s.keep_call_result("k", &first).unwrap();
     s.keep_call_result("k", &second).unwrap();
-    assert_eq!(s.kept_call_results("k").unwrap(), [first, second]);
+    let kept = s.kept_call_results("k").unwrap();
+    assert_eq!(kept, [first.clone(), second]);
     assert!(s.kept_call_results("other").unwrap().is_empty());
     s.note_turn_step("k", "v2-0.0.1").unwrap();
     assert!(s.kept_call_results("k").unwrap().is_empty());
