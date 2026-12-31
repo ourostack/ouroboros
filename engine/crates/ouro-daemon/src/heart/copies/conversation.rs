@@ -619,6 +619,17 @@ impl Copies {
         lock(&self.git)
     }
 
+    /// Whether this copy already tried to answer the message of turn `key`, in that turn or, when
+    /// it answers an owed message, in the message's own.
+    fn tried_before(&self, key: &str) -> bool {
+        let attempts = |key| {
+            let turn = self.store.turn_attempt(key).ok().flatten();
+            turn.map_or(0, |t| t.attempts)
+        };
+        let original = ouro_arc::answers(key);
+        attempts(key) > 1 || original != key && attempts(original) > 0
+    }
+
     /// What the chat itself shows from the agent since the iMessage `key`, that this copy didn't
     /// send; `None` when it can't be read. A copy that answers and stops before its next note
     /// leaves no other word of it. The other senses can't read a chat back.
@@ -629,10 +640,9 @@ impl Copies {
         };
         // The first copy in line is answering it now. The next one waited this long. What this copy
         // itself tried before may be in the chat too, and only its own journal can speak of that.
-        let tried = self.store.turn_attempt(key).ok().flatten();
         if p.transport != "imessage"
             || now.saturating_sub(p.sent_at) < TURN_TO_ACT
-            || tried.is_none_or(|t| t.attempts > 1)
+            || self.tried_before(key)
             || !lock(&self.state).heard_within(now, FORGOTTEN)
         {
             return none;
@@ -837,6 +847,49 @@ mod tests {
         }))
         .unwrap();
         assert!(exchange.thread.is_none());
+    }
+
+    #[test]
+    fn an_owed_message_this_copy_tried_before_is_no_first_try() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("fixture.ouro");
+        std::fs::create_dir(&root).unwrap();
+        let store = ArcStore::open_bundle(&root).unwrap();
+        let copies = Copies::new(
+            Place {
+                bundle: root,
+                machine: "machine_a".into(),
+                name: "a".into(),
+                host: "host-a".into(),
+                remote: String::new(),
+                vault: None,
+            },
+            store,
+            Arc::new(ManualClock::new(1_800_000_000_000)),
+            Box::new(Here::default),
+            Arc::new(ouro_core::telemetry::NullSink),
+        );
+        let hears = |key: &str, starts: u32| {
+            let event = ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: key,
+                payload: &json!({"message": "when?"}),
+            };
+            copies.store.record_inbound(&event, 1).unwrap();
+            for _ in 0..starts {
+                copies.store.begin_turn(key, 5, 1).unwrap();
+                copies.store.recover_incomplete(5).unwrap();
+            }
+        };
+        hears("tried", 1);
+        hears("owed:build:tried", 1);
+        hears("only-heard", 0);
+        hears("owed:build:only-heard", 1);
+        hears("twice", 2);
+        assert!(!copies.tried_before("tried"));
+        assert!(copies.tried_before("owed:build:tried"));
+        assert!(!copies.tried_before("owed:build:only-heard"));
+        assert!(copies.tried_before("twice"));
     }
 
     #[test]

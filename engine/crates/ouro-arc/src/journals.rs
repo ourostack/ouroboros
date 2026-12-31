@@ -702,29 +702,34 @@ impl ArcStore {
         self.turns_where("i.received_at_ms >= ?2", &[&limit, &since])
     }
 
-    /// The newest turns of one chat, newest first and at most `limit`.
+    /// The newest turns of one chat that ran here, newest first and at most `limit`. A message
+    /// another copy answered, or that joined a running turn, never ran.
     pub fn recent_chat_turns(
         &self,
         transport: &str,
         conversation_id: &str,
         limit: u32,
     ) -> Result<Vec<RecentTurn>> {
-        let which = "i.transport = ?2 AND json_extract(i.payload, '$.params.conversation_id') = ?3";
+        let which = "i.transport = ?2 AND json_extract(i.payload, '$.params.conversation_id') = ?3
+                     AND t.last_started_ms IS NOT NULL";
         self.turns_where(which, &[&limit, &transport, &conversation_id])
     }
 
-    /// The transport and conversation id of every chat a message came from, and how many did, the
-    /// chat heard from last first. It reads the index `inbound_chat`, not the messages. The id is
-    /// a `max` though it's the same in the whole group: as a bare column, SQLite would open a
-    /// message each time `newest` rises.
+    /// The transport and conversation id of every chat that had a turn here, and how many it had,
+    /// the chat with the newest one first. It finds the chats in the index `inbound_chat` and
+    /// opens no message's payload. The id is a `max` though it's the same in the whole group: as a
+    /// bare column, SQLite would open a payload each time `newest` rises.
     pub fn chats_by_newest(&self) -> Result<Vec<(String, String, u32)>> {
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
-                "SELECT transport, max(json_extract(payload, '$.params.conversation_id')) AS chat,
-                        count(*), max(seq) AS newest
-                 FROM inbound_journal
-                 GROUP BY transport, json_extract(payload, '$.params.conversation_id')
-                 HAVING chat IS NOT NULL ORDER BY newest DESC",
+                "SELECT i.transport, max(json_extract(i.payload, '$.params.conversation_id')) AS chat,
+                        count(*), max(i.seq) AS newest
+                 FROM inbound_journal i INDEXED BY inbound_chat
+                 CROSS JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+                 WHERE json_extract(i.payload, '$.params.conversation_id') IS NOT NULL
+                   AND t.last_started_ms IS NOT NULL
+                 GROUP BY i.transport, json_extract(i.payload, '$.params.conversation_id')
+                 ORDER BY newest DESC",
             )?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)

@@ -48,6 +48,9 @@ pub struct ChatInfo {
 
 /// 2 s: Claude 12-24, other messages wait while BlueBubbles names the account; guess, not measured.
 const OWN_HANDLES_LIMIT: Duration = Duration::from_secs(2);
+/// 5 s: Ouroboros 2026-12-31, #3899, as long as a turn waits to hear what the chat shows, since the
+/// answer waits behind this read; guess, not measured.
+const SENT_AFTER_LIMIT: Duration = Duration::from_secs(5);
 /// 15 s: Claude 12-24, so a BlueBubbles still starting is soon asked again; guess, not measured.
 const OWN_HANDLES_RETRY_MS: u64 = 15 * 1000;
 /// 5 min: Claude 12-24, as long as a chat's members are kept; guess, not measured.
@@ -790,7 +793,7 @@ impl BlueBubblesApi {
             "{}&after={after_ms}&sort=DESC&limit=50",
             self.endpoint(&path)?
         );
-        let body = handle_json_response(&path, self.agent.get(&url).call(), &self.password)?;
+        let body = self.get_json(&path, &url, Some(SENT_AFTER_LIMIT.min(self.timeout)))?;
         // A tapback names the message it is on: it is no answer. Nor is one that never went out.
         let sent = body["data"].as_array().into_iter().flatten().filter(|m| {
             m["isFromMe"] == true

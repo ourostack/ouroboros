@@ -5001,6 +5001,30 @@ fn conversation_is_not_crowded_out_by_other_work_or_busier_chats() {
     assert!(asked.contains("history may be missing"), "{asked}");
 }
 
+/// The second copy hears every text and leaves each to the first.
+#[test]
+fn conversation_a_copy_only_listened_to_is_neither_named_nor_called_missing() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let (here, _there) = (w.teams_on(&a), w.teams_on(&b));
+    for i in 0..101 {
+        w.clock.advance(1);
+        let key = format!("heard:{i}");
+        let event = ouro_arc::InboundEvent {
+            transport: "teams",
+            idempotency_key: &key,
+            payload: &json!({"params": {"conversation_id": "a:quiet"}}),
+        };
+        b.store.record_inbound(&event, w.clock.now_ms()).unwrap();
+        b.store.complete_turn(&key).unwrap();
+    }
+    assert!(b.store.chats_by_newest().unwrap().is_empty());
+    b.copies.beat();
+    a.copies.beat();
+    let asked = in_teams_chat(&w, &a, &here, "quiet", "which spare?");
+    assert!(!asked.contains("history may be missing"), "{asked}");
+}
+
 #[test]
 fn conversation_left_out_for_want_of_room_is_called_missing() {
     let w = World::new();
