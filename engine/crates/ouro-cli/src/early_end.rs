@@ -39,12 +39,13 @@ pub(crate) fn now_ms() -> u64 {
     ouro_core::SystemClock.now_ms()
 }
 
-/// Why a daemon couldn't take the startup lock: `LOST` only when another daemon took it.
+/// Why a daemon couldn't take the startup lock: `LOST` only when another daemon took it, however
+/// far that one has got since.
 pub(crate) fn no_lock(root: &Path, error: &std::io::Error) -> String {
     let until = Instant::now() + SAYS_WHO;
     while error.kind() == std::io::ErrorKind::WouldBlock {
         // Let go of already: it was a daemon's, whose start is over.
-        if Startup::in_progress(root) || !Startup::held(root) {
+        if Startup::active(root).is_some() || !Startup::held(root) {
             return LOST.into();
         }
         if Instant::now() >= until {
@@ -55,10 +56,10 @@ pub(crate) fn no_lock(root: &Path, error: &std::io::Error) -> String {
     format!("cannot take the daemon startup lock: {error}")
 }
 
-/// Leaves this daemon's reason, unless another daemon is starting: that one's start is what
+/// Leaves this daemon's reason, unless another daemon has the bundle: that one's start is what
 /// counts, and this one only lost to it.
 pub(crate) fn leave(root: &Path, error: &AxErrorShape) {
-    if error.problem == LOST || Startup::in_progress(root) {
+    if error.problem == LOST || Startup::active(root).is_some() {
         return;
     }
     let left = Left {
@@ -156,6 +157,7 @@ impl<'a> Watch<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ouro_daemon::control_api::DaemonPhase;
 
     fn bundle() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -196,10 +198,14 @@ mod tests {
     #[test]
     fn a_daemon_that_lost_to_another_start_leaves_no_reason() {
         let dir = bundle();
-        let starting = Startup::begin(dir.path()).unwrap();
+        let mut starting = Startup::begin(dir.path()).unwrap();
         leave(dir.path(), &reason());
         assert!(left(dir.path(), 0, None).is_none());
         let refused = Startup::begin(dir.path()).err().unwrap();
+        starting.set_phase(DaemonPhase::Running).unwrap();
+        assert_eq!(no_lock(dir.path(), &refused), LOST, "it runs by now");
+        leave(dir.path(), &reason());
+        assert!(left(dir.path(), 0, None).is_none());
         let mut lost = reason();
         lost.problem = no_lock(dir.path(), &refused);
         drop(starting);

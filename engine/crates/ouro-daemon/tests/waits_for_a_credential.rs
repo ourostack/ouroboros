@@ -389,6 +389,30 @@ fn a_chat_turn_waits_too() {
     });
 }
 
+#[test]
+fn a_ready_chat_defers_new_work_after_shutdown_instead_of_asking_the_model() {
+    let w = world();
+    let runner = DaemonTurnRunner::new(
+        Arc::clone(&w.daemon),
+        Arc::clone(&w.model),
+        LaneName::Outward,
+    );
+    std::thread::scope(|s| {
+        let ready = s.spawn(|| runner.wait_ready());
+        waiting(&w.daemon, 1);
+        w.vault.open.store(true, Ordering::SeqCst);
+        assert!(ready.join().unwrap());
+    });
+    let mut server = serve(&w);
+    server.shutdown();
+    let before = w.asked.lock().unwrap().len();
+    assert!(!runner.wait_ready());
+    let request = TurnRequest::new("new-chat-during-shutdown", "Are you there?");
+    let reply = w.daemon.run_turn(&request, w.model.as_ref()).unwrap();
+    assert_eq!(reply.status, "in_progress", "{reply:?}");
+    assert_eq!(w.asked.lock().unwrap().len(), before);
+}
+
 /// Answering it at once would run the tool and then fail, with the answer used up.
 #[test]
 fn an_answered_approval_waits_before_its_tool_runs() {

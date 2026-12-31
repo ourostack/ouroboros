@@ -7917,7 +7917,7 @@ async function executeRepair(
       const exitCode = await (deps.runV2Command ?? runV2Command)("doctor", line)
       if (exitCode === null) throw v2Missing(`${name} runs on ouro-v2`, "it was not checked or repaired", line.map(shellArg).join(" "))
       if (exitCode !== 0) failed.push(exitCode)
-      const stopped = v2StoppedLine(agent)
+      const stopped = await v2StoppedLine(agent, deps)
       if (stopped === null) continue
       repairDeps.writeStdout(stopped)
       failed.push(3)
