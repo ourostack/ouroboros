@@ -2493,6 +2493,10 @@ fn a_pause_holds_what_the_agent_starts_and_not_its_answers() {
     for (key, waits) in [
         ("out:telegram:telegram:question:1", false),
         ("notice:telegram:telegram:question:1", false),
+        (
+            "out:tell:owner-notice:telegram:telegram:question:1:1:1",
+            true,
+        ),
         ("stream:telegram:telegram:question:1", false),
         (owed.as_str(), true),
         ("owner-notice:telegram:telegram:question:1:1", true),

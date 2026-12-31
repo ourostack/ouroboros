@@ -1,0 +1,3 @@
+- When you pause or resume your agent, or answer an approval that has expired or gone, your agent now tells you itself. Before, a ready-made line answered in its name.
+- When something fails or keeps getting stuck in another chat, your agent tells you what happened in its own words, once. Three failures in a row used to bring you two messages about the same one.
+- If your agent can't answer just then, a short fixed line still tells you, and your agent knows afterwards what was said in its name.

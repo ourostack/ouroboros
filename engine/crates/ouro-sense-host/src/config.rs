@@ -105,6 +105,9 @@ pub struct HostConfig {
     /// The same for one step of getting ready to ask the model, such as reading the desk. Such a
     /// step names nothing alive in it, and on an overloaded machine it can be slow and still end.
     pub ready_stall_ms: u64,
+    /// How long a turn that has to tell somebody what happened may stand still, whatever it waits
+    /// for, before a fixed line tells them.
+    pub tell_within_ms: u64,
     /// How long someone typing must have been quiet before their message starts a turn, so a
     /// quick burst runs as one. Mid-turn messages don't wait.
     pub settle_ms: u64,
@@ -137,6 +140,8 @@ impl HostConfig {
             // 10 min: Slugger 12-30, ouroboros#5315. On an overloaded Mac, turns given up at 3 min
             // were ready at 3 to 5.5 min in all, measured; nearly twice that for one step.
             ready_stall_ms: 600_000,
+            // 1 min: Slugger 12-31, ouroboros#5702. Someone waits for it; a guess, not measured.
+            tell_within_ms: 60_000,
             // 3 s: this lane 12-22, Ari's "**4" fix came 2.6 s after its typo; one sample measured,
             // the margin a guess.
             settle_ms: 3_000,

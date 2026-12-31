@@ -2589,6 +2589,10 @@ impl ModelExecutor for TurnModel {
         self.inner.not_yet()
     }
 
+    fn worth_asking(&self) -> bool {
+        self.inner.worth_asking()
+    }
+
     fn stopped(&self) -> bool {
         self.turn.stopped()
     }

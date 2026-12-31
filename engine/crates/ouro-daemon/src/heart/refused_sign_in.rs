@@ -451,6 +451,10 @@ where
         self.model.not_yet()
     }
 
+    fn worth_asking(&self) -> bool {
+        self.model.worth_asking()
+    }
+
     fn stopped(&self) -> bool {
         self.model.stopped()
     }

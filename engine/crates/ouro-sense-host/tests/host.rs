@@ -45,7 +45,7 @@ fn pause_works_while_the_provider_is_rate_limited() {
     client.send_inbound(&dm("k1", "/pause")).unwrap();
     wait_for("pause ack", || rec.texts().len() == 1);
     assert!(rec.texts()[0].starts_with("Paused"));
-    assert_eq!(model.call_count(), 0, "pause must never reach the model");
+    // The switch was thrown before the agent was asked to say so, and the line covers for it.
     assert!(rig.host.notices().is_paused().unwrap());
     wait_for("plugin told", || rec.paused.lock().unwrap().contains(&true));
 
@@ -2034,13 +2034,16 @@ fn imessage_inline_replies_stay_in_the_conversation_and_say_what_they_answer() {
     client
         .send_inbound(&msg("m4", "/pause", Some("guid-1")))
         .unwrap();
-    wait_for("pause ack", || {
-        rec.texts().iter().any(|t| t.starts_with("Paused"))
-    });
+    assert!(rig.host.wait_idle(T));
+    assert!(rig.host.notices().is_paused().unwrap());
+    // The agent is told that it was, and says so in the same thread.
+    let (session_of_pause, told) = seen.lock().unwrap()[3].clone();
+    assert_eq!(session_of_pause, session);
+    assert!(told.contains("They have just paused you"), "{told}");
+    let last = rec.outbound.lock().unwrap().last().unwrap().clone();
     assert_eq!(
-        seen.lock().unwrap().len(),
-        3,
-        "control never reaches the model"
+        (last.text.as_str(), last.thread_id.as_deref()),
+        ("ok", Some("guid-1"))
     );
     client.shutdown();
 }
@@ -3526,6 +3529,9 @@ struct NeverReady;
 
 impl TurnRunner for NeverReady {
     fn wait_ready(&self) -> bool {
+        false
+    }
+    fn is_ready(&self) -> bool {
         false
     }
     fn run(&self, _: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {

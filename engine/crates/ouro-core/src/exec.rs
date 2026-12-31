@@ -2682,6 +2682,11 @@ pub trait ModelExecutor: Send + Sync {
         None
     }
 
+    /// False while the model is known to be one that can't be asked yet. Reads no credential.
+    fn worth_asking(&self) -> bool {
+        self.not_yet().is_none()
+    }
+
     /// Whether the turn this model serves has been stopped, so it has nothing to wait for.
     fn stopped(&self) -> bool {
         false

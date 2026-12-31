@@ -84,7 +84,11 @@ fn a_failed_group_turn_tells_the_owner_in_their_chat_and_says_nothing_in_the_gro
          I'll keep trying."
     );
     let notice = rec.outbound.lock().unwrap()[1].clone();
-    assert_eq!(notice.idempotency_key, "owner-notice:chat:chat-dm:g1:1:1");
+    // This runner fails on the word "failed" in what it is told, so the line went out instead.
+    assert_eq!(
+        notice.idempotency_key,
+        "out:tell:owner-notice:chat:chat-dm:g1:1:1:1"
+    );
     assert_eq!(notice.transport, "chat-dm");
     // Journaled under its key, so a replay never sends it twice.
     let journaled = rig.store.get_side_effect(&notice.idempotency_key).unwrap();
@@ -121,7 +125,7 @@ fn word_to_the_owner_left_in_doubt_waits_out_its_senses_pause_over_a_reconnect()
     wait_for("sent after the resume", || {
         let sent = rec.outbound.lock().unwrap();
         sent.iter()
-            .any(|o| o.idempotency_key == "owner-notice:chat:chat-dm:g1:1:1")
+            .any(|o| o.idempotency_key == "out:tell:owner-notice:chat:chat-dm:g1:1:1:1")
     });
     client.shutdown();
 }
@@ -1335,10 +1339,12 @@ fn a_group_turn_that_keeps_stalling_is_told_to_the_owner_alone() {
     wait_for("owner told", || sent_to(&rec, OWNER_CHAT).len() == 2);
     assert!(rig.host.wait_idle(T));
     assert!(sent_to(&rec, GROUP).is_empty(), "nothing goes to the group");
-    assert_eq!(
-        sent_to(&rec, OWNER_CHAT)[1],
-        "A turn in Test Group has got stuck 2 times, so I haven't finished there yet. I'm still \
-         trying, with a wait between tries."
+    // The agent says it: the runner echoes what it was told.
+    let told = &sent_to(&rec, OWNER_CHAT)[1];
+    assert!(told.starts_with("echo: [harness]"), "{told}");
+    assert!(
+        told.contains("\"Test Group\" has got stuck 2 times"),
+        "{told}"
     );
     client.shutdown();
 }
