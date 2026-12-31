@@ -1,0 +1,1 @@
+Watch news already answered during a long job stays settled if a later step fails. Unanswered news waits for that job's retry; if it will not retry, pending watches from the same session are handled together in one watch turn rather than starting competing sessions.

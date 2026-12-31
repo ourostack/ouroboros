@@ -7687,7 +7687,7 @@ impl Daemon {
             }
             _ => None,
         };
-        own_jobs.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
+        own_jobs.end(&history);
         handed_off.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         if let Some(result) = refused {
@@ -8446,7 +8446,7 @@ impl Daemon {
             _ => None,
         };
         let finished = resume.result.as_ref().is_ok_and(answered_or_waits);
-        own_jobs.end(&history, finished);
+        own_jobs.end(&history);
         handed_off.end(&history, finished);
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
