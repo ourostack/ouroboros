@@ -75,7 +75,7 @@ const GONE_AFTER: u32 = 20;
 // guess, not measured.
 const OUTAGE_LOOKS: u32 = 6;
 // 12 min: coordinating session for #2979 12-22, the restart job's own 11-minute wait for a
-// daemon plus a minute for its senses; derived from restart_cli's COMES_BACK.
+// daemon plus a minute to hear from its senses; derived from restart_cli's COMES_BACK.
 const SETTLE_LOOKS: u32 = 72;
 // 10 s between checks of a restarted agent: coordinating session for #2979 12-22, so 72 of them
 // make the 12 minutes above; guess, not measured.

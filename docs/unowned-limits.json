@@ -258,9 +258,6 @@
   "engine/crates/ouro-sense-host/src/media.rs": {
     "MAX_NAME_CHARS": 1
   },
-  "engine/crates/ouro-sense-sdk/src/client.rs": {
-    "ReconnectPolicy.max": 1
-  },
   "engine/crates/ouro-sense-sdk/src/protocol.rs": {
     "Limits.max_inflight": 1,
     "Limits.max_frame_bytes": 1,

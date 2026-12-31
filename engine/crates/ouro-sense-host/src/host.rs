@@ -1130,6 +1130,9 @@ struct Inner {
     links: Mutex<HashMap<String, Arc<SenseLink>>>,
     /// Dropping a sender ends that silence watch, even if the new link soon goes away.
     silent: Mutex<HashMap<String, Sender<()>>>,
+    /// Senses refused since they last got in. A refused one tries again every second, so each is
+    /// said once: saying it every time would push all else out of the daemon's diagnostics.
+    refused: Mutex<HashSet<String>>,
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<Conversations>,
     active_keys: Mutex<HashSet<String>>,
@@ -1484,6 +1487,7 @@ impl Host {
                 notices,
                 links: Mutex::new(HashMap::new()),
                 silent: Mutex::new(HashMap::new()),
+                refused: Mutex::default(),
                 health: Mutex::new(HashMap::new()),
                 convs: Mutex::default(),
                 active_keys: Mutex::new(HashSet::new()),
@@ -3155,13 +3159,16 @@ impl Host {
             return reject(&mut out, code::INVALID_PARAMS, "bad handshake");
         };
         if !self.inner.auth.verify(&hello.sense_id, &hello.token) {
-            self.emit(
-                "auth_rejected",
-                Level::Warn,
-                &[("sense_id", json!(hello.sense_id))],
-            );
+            if lock(&self.inner.refused).insert(hello.sense_id.clone()) {
+                self.emit(
+                    "auth_rejected",
+                    Level::Warn,
+                    &[("sense_id", json!(hello.sense_id))],
+                );
+            }
             return reject(&mut out, code::UNAUTHENTICATED, "authentication failed");
         }
+        lock(&self.inner.refused).remove(&hello.sense_id);
         if hello.protocol_version.split('.').next() != Some("1") {
             return reject(&mut out, code::UNSUPPORTED, "unsupported protocol version");
         }

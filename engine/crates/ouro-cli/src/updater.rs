@@ -21,6 +21,9 @@ use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+#[path = "build_code.rs"]
+mod code;
 #[path = "build_source.rs"]
 mod source;
 

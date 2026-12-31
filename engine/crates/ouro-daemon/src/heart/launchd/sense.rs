@@ -6,13 +6,15 @@ use crate::Daemon;
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_host::host::Host;
-use ouro_sense_sdk::ReconnectPolicy;
 use ouro_sense_sdk::waiting::is_waiting;
 use std::path::Path;
 use std::sync::PoisonError;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
+// 30 s: the longest a sense built before ourostack/ouroboros#5962 waits between tries, and one like
+// that can run beside this daemon; derived.
+const RECONNECTS: Duration = Duration::from_secs(30);
 /// How long launchd is given between its steps.
 const PAUSE: Duration = Duration::from_secs(1);
 // 3 tries: v1's, src/heart/daemon/sense-manager.ts BLUEBUBBLES_STALE_PROOF_MAX_DOUBLINGS,
@@ -91,13 +93,7 @@ fn restarted(id: &str, label: &str, done: Result<(), String>, now_ms: u64) -> Te
 /// Brings back sense `id`, whose process stopped answering without exiting, unless it reconnects
 /// first, which drops the sender of `reconnected`.
 pub(crate) fn recover_silent(daemon: &Daemon, host: &Host, id: &str, reconnected: &Receiver<()>) {
-    recover(
-        daemon,
-        host,
-        id,
-        reconnected,
-        ReconnectPolicy::default().max,
-    );
+    recover(daemon, host, id, reconnected, RECONNECTS);
 }
 
 /// The same for one that hasn't connected since the daemon started. It may only be starting too,
@@ -148,7 +144,7 @@ impl Recovery<'_> {
         let mut looks = 0;
         loop {
             let (tries, told) = self.daemon.silent_restarts(self.id);
-            let first = ReconnectPolicy::default().max;
+            let first = RECONNECTS;
             let doubled = first.saturating_mul(1 << (tries + looks).min(7));
             let wait = doubled.max(self.patience).min(LONGEST);
             if (self.over)(wait) || !self.enabled() {
@@ -374,7 +370,7 @@ mod tests {
 
         /// Goes silent now, and is watched until `over`, or for a day.
         fn silent(&self, id: &str, over: impl Fn() -> bool) {
-            self.gone(id, ReconnectPolicy::default().max, over);
+            self.gone(id, RECONNECTS, over);
         }
 
         fn gone(&self, id: &str, patience: Duration, over: impl Fn() -> bool) {

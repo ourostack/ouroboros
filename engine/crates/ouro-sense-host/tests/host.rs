@@ -496,6 +496,37 @@ fn an_a2a_sender_passes_friend_only_as_a_peer_the_sense_vouches_for() {
 }
 
 #[test]
+fn a_refused_sense_is_said_once_until_it_gets_in() {
+    use ouro_sense_sdk::transport::{FrameReader, FrameWriter, duplex};
+    let rig = rig_with(echo_runner(), |_| {});
+    let gets_in = |token: &str| {
+        let (mut plugin, host_end) = duplex();
+        let h = rig.host.clone();
+        let served = std::thread::spawn(move || h.serve_connection(host_end));
+        let mut out = FrameWriter::new(std::mem::replace(&mut plugin.writer, Box::new(Vec::new())));
+        out.send(&hello("voice", token)).unwrap();
+        let mut frames = FrameReader::new(plugin.reader, 1 << 20);
+        let answer = frames.next_frame().unwrap();
+        let ok = matches!(answer, Some(Frame::Response { outcome: Ok(_), .. }));
+        (plugin.closer)();
+        drop(out);
+        served.join().unwrap();
+        ok
+    };
+    let said = || {
+        let names = rig.sink.names();
+        names
+            .iter()
+            .filter(|n| n.ends_with("auth_rejected"))
+            .count()
+    };
+    assert!(!gets_in("wrong") && !gets_in("wrong"));
+    assert_eq!(said(), 1);
+    assert!(gets_in("tok-voice") && !gets_in("wrong"));
+    assert_eq!(said(), 2, "it had got in since");
+}
+
+#[test]
 fn wrong_token_never_connects() {
     let rig = rig_with(echo_runner(), |_| {});
     let (client, _rec) = connect(&rig.host, "chat", "not-the-token", text_caps());

@@ -76,7 +76,7 @@ CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 SECOND_SENSE = "ahp"
 SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
                 "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE", "AF",
-                "AG")
+                "AG", "AH")
 # Scenarios that spend minutes waiting on the agent's own clocks run on a thread of their own,
 # beside the others, each in worlds of its own (`run`): N lets a look-up run for minutes, and V
 # waits for one copy to take over another.
@@ -5989,6 +5989,237 @@ def scenario_ag(ctx: Context) -> ScenarioResult:
     return r
 
 
+class WebSocket:
+    """An app's connection to `sense-ahp`: just enough of RFC 6455 to ask and hear."""
+
+    def __init__(self, port: int) -> None:
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        self.sock.sendall((f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
+                           "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").encode())
+        self.stream = self.sock.makefile("rb")
+        status = self.stream.readline()
+        if b" 101 " not in status:
+            raise HarnessError(f"sense-ahp refused a WebSocket: {status!r}")
+        while self.stream.readline().strip():
+            pass
+        self.asked = 0
+
+    def answers(self) -> bool:
+        """Whether a ping sent now on this connection is answered on it."""
+        self.asked += 1
+        text = json.dumps({"jsonrpc": "2.0", "id": self.asked, "method": "ping"}).encode()
+        try:
+            # A client masks what it sends; a mask of zeros leaves it readable.
+            self.sock.sendall(bytes([0x81, 0x80 | len(text)]) + bytes(4) + text)
+            while True:
+                head = self.stream.read(2)
+                if len(head) < 2 or head[0] & 0x0F == 8:
+                    return False
+                size = head[1] & 0x7F
+                if size > 125:
+                    size = int.from_bytes(self.stream.read(2 if size == 126 else 8), "big")
+                body = self.stream.read(size)
+                if head[0] & 0x0F == 1 and json.loads(body).get("id") == self.asked:
+                    return True
+        except OSError:
+            return False
+
+    def close(self) -> None:
+        self.stream.close()
+        self.sock.close()
+
+
+class StandInLaunchd:
+    """`launchctl`, `plutil` and `id` for one world, first on the PATH of the `ouro-v2 restart` it
+    runs, and of nothing else. Its jobs are the world's own processes, so no job of this machine is
+    ever touched. `while_down` runs once the daemon has gone and before the next one starts."""
+
+    DAEMON = f"bot.ouro.v2.{AGENT_NAME}"
+
+    def __init__(self, world: World) -> None:
+        self.world = world
+        self.calls: List[str] = []
+        self.while_down: Callable[[], None] = lambda: None
+        self.error: Optional[BaseException] = None
+        self.over = threading.Event()
+        self.dir = world.root / "launchd"
+        agents = world.home / "Library" / "LaunchAgents"
+        # Made by the run, so that it is removed with the rest.
+        world._run.mkdir(self.dir)
+        agents.mkdir(parents=True)
+        tools = {
+            # Each call is a file the harness answers with another: an exit code, then the output.
+            "launchctl": f"""d='{self.dir}'; echo "$*" > "$d/$$.new"; mv "$d/$$.new" "$d/$$.ask"
+while [ ! -e "$d/$$.said" ]; do sleep 0.05; done
+read -r code < "$d/$$.said"; tail -n +2 "$d/$$.said"; rm "$d/$$.said"; exit "$code\"""",
+            "plutil": 'case "$1" in -convert) exec cat "$5";; *) exit 1;; esac',
+            "id": "echo 501",
+        }
+        for name, body in tools.items():
+            path = self.dir / name
+            path.write_text(f"#!/bin/sh\n{body}\n")
+            path.chmod(0o755)
+        self.agents = agents
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def add(self, label: str, command: List[str]) -> None:
+        """The job that runs `command`, written now: start its process after this."""
+        path = self.agents / f"{label}.plist"
+        path.write_text(json.dumps({"Label": label, "ProgramArguments": command}))
+
+    def restart(self) -> Tuple[int, str]:
+        """Runs what the restart's own launchd job runs, and says how it ended."""
+        w = self.world
+        old = (w.descriptor() or {}).get("started_at_ms", 0)
+        self.calls = []
+        out = subprocess.run(
+            [w._bin("ouro-v2"), "restart", "--bundle", str(w.bundle), "--replacing", str(old)],
+            env={**w.env, "PATH": f"{self.dir}{os.pathsep}{w.env.get('PATH', '')}"},
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+        if self.error is not None:
+            raise self.error
+        return out.returncode, out.stdout + out.stderr
+
+    def reloaded(self) -> List[str]:
+        """The jobs the last restart took down, by label."""
+        return [c.rsplit("/", 1)[1] for c in self.calls if c.startswith("bootout ")]
+
+    def close(self) -> None:
+        self.over.set()
+        self.thread.join(timeout=10)
+
+    def _serve(self) -> None:
+        while not self.over.wait(0.02):
+            for ask in self.dir.glob("*.ask"):
+                call = ask.read_text().strip()
+                ask.unlink()
+                self.calls.append(call)
+                try:
+                    code, said = self._answer(call)
+                except BaseException as err:
+                    self.error = self.error or err
+                    code, said = 1, str(err)
+                new = ask.with_suffix(".now")
+                new.write_text(f"{code}\n{said}\n")
+                new.rename(ask.with_suffix(".said"))
+
+    def _answer(self, call: str) -> Tuple[int, str]:
+        w = self.world
+        verb, _, rest = call.partition(" ")
+        label = rest.rsplit("/", 1)[-1].removesuffix(".plist")
+        jobs = {self.DAEMON: ("daemon", w.stop_daemon, w.start_daemon),
+                "sense.imessage": ("sense", lambda: w.stop_sense(wait=False), w.start_sense),
+                "sense.ahp": ("second", lambda: w.stop_second_sense(wait=False),
+                              w.start_second_sense)}
+        if label not in jobs:
+            return 0, ""
+        held, stop, start = jobs[label]
+        child = getattr(w, held)
+        if verb == "print":
+            if child is None:
+                return 1, ""
+            loaded = "\n\t\t".join(child.command)
+            return 0, f"\targuments = {{\n\t\t{loaded}\n\t}}\n\tpid = {child.pid}"
+        if verb == "bootout":
+            stop()
+            if held == "daemon":
+                self.while_down()
+        elif verb == "bootstrap" and child is None:
+            start()
+        return 0, ""
+
+
+def scenario_ah(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("AH", TITLES["AH"])
+    ask, answer = "Is the ferry still at four?", "The ferry is still at four, from pier two."
+    away_ask, away_answer = "Which pier did you say?", "Pier two, on the north side."
+    after_ask, after_answer = "Do I need a ticket?", "Yes, I put yours in your inbox."
+    held = threading.Event()
+    with World("AH", ctx, extra_senses=(SECOND_SENSE,)) as w:
+        for name, asked, said in (("ferry", ask, answer), ("pier", away_ask, away_answer),
+                                  ("ticket", after_ask, after_answer)):
+            w.model.add_rule(name, when_user_ends_with(asked), Reply(text=said))
+        w.bb.history = []
+        w.start()
+        w.start_second_sense()
+        launchd = StandInLaunchd(w)
+        for label, child in ((launchd.DAEMON, w.daemon), ("sense.imessage", w.sense),
+                             ("sense.ahp", w.second)):
+            launchd.add(label, child.command)
+        w.stop_sense()
+        w.stop_second_sense()
+        w.start_sense()
+        w.start_second_sense()
+        app = WebSocket(int(re.findall(r"listening on ws://127\.0\.0\.1:(\d+)",
+                                       w.log_tail("sense-ahp"))[-1]))
+        try:
+            before = (w.sense.pid, w.second.pid, w.daemon.pid)
+            r.check("app_connected", app.answers(), "an app is connected to sense-ahp")
+
+            # The answer to the first message is on its way out as the daemon goes, and the second
+            # message comes in while there is none.
+            w.bb.hold_sends = held
+            w.deliver("li-ah-1", ask)
+            sending = wait_until(lambda: w.bb.text_sends_of(answer), 30)
+            away: Dict[str, Any] = {}
+
+            def while_down() -> None:
+                away["status"] = w.deliver("li-ah-2", away_ask)
+                away["app"] = app.answers()
+                held.set()
+
+            launchd.while_down = while_down
+            code, said = launchd.restart()
+            launchd.while_down = lambda: None
+            now = (w.sense.pid, w.second.pid, w.daemon.pid)
+            r.check("the_daemon_was_restarted", code == 0 and now[2] != before[2],
+                    f"`restart` exited {code}: {said.strip()[-300:]}")
+            r.check("both_senses_ran_on", now[:2] == before[:2]
+                    and launchd.reloaded() == [launchd.DAEMON],
+                    f"processes {before} before and {now} after; reloaded {launchd.reloaded()}")
+            r.check("the_apps_connection_stayed_open", away.get("app") and app.answers(),
+                    "the app's own connection answered while no daemon ran and after the restart")
+            # BlueBubbles posts a message once, whatever the answer. The sense finds it by itself,
+            # in two looks ten seconds apart.
+            answered = wait_until(lambda: w.bb.agent_bubbles_with(away_answer), 60)
+            w.deliver("li-ah-3", after_ask)
+            later = wait_until(lambda: w.bb.agent_bubbles_with(after_answer), 30)
+            time.sleep(GRACE_SECONDS)
+            seen = {text: len(w.bb.agent_bubbles_with(text))
+                    for text in (answer, away_answer, after_answer)}
+            sends = [(s["status"], s["attempts"])
+                     for s in w.answer_sends(imessage_turn_key("li-ah-1"))]
+            r.check("the_send_under_way_went_out_once", sending and seen[answer] == 1,
+                    f"the friend sees it {seen[answer]} time(s); the journal says {sends}")
+            r.check("it_is_not_left_open", sends and all(s[0] != "attempted" for s in sends),
+                    f"the journal says {sends}")
+            r.check("a_message_sent_meanwhile_was_answered_once",
+                    away["status"] == 503 and answered and seen[away_answer] == 1
+                    and len(w.model.asked(away_ask)) == 1,
+                    f"{seen[away_answer]} answer(s), {len(w.model.asked(away_ask))} model run(s), "
+                    f"its one webhook got HTTP {away['status']}")
+            r.check("a_later_message_was_answered_once", later and seen[after_answer] == 1,
+                    f"{seen[after_answer]} answer(s)")
+
+            # Somebody changes a setting of one sense.
+            os.utime(w.webhook_secret_file)
+            code, said = launchd.restart()
+            last = (w.sense.pid, w.second.pid)
+            r.check("only_a_sense_with_changed_settings_restarts", code == 0
+                    and last[0] != now[0] and last[1] == now[1] and app.answers()
+                    and launchd.reloaded() == [launchd.DAEMON, "sense.imessage"],
+                    f"`restart` exited {code} and reloaded {launchd.reloaded()}")
+            r.metrics.update({"processes": [before, now, last], "answer_sends": sends,
+                              "bubbles": seen, "webhook_status_while_down": away["status"]})
+        finally:
+            held.set()
+            launchd.close()
+            app.close()
+    return r
+
+
 def _tool_result(text: str) -> Dict[str, Any]:
     try:
         value = json.loads(text)
@@ -6036,6 +6267,7 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "AE": scenario_ae,
     "AF": scenario_af,
     "AG": scenario_ag,
+    "AH": scenario_ah,
 }
 TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
@@ -6070,6 +6302,7 @@ TITLES = {
     "AE": "A text sent while work they asked for runs is answered in seconds, and the work reports",
     "AF": "Repeated unchanged tools warn and stop, while changing results keep going",
     "AG": "A release installed in the middle of two turns loses neither, and no message",
+    "AH": "A restart leaves a sense and its connections alone unless something of it changed",
 }
 
 
