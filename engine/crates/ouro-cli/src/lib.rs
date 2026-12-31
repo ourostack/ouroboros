@@ -69,6 +69,8 @@ pub mod updater;
 #[cfg(unix)]
 pub use messages_door::messages_door;
 
+mod copy_inventory;
+
 use ax::{
     Audience, AxEffect, AxErrorShape, AxRef, NextStep, OutcomeBuilder, OutcomeHuman, OutcomeState,
     Postcondition, Receipt, TOOL_NAME, did_you_mean, error_line, exit_codes_manifest, next_step,
@@ -380,6 +382,7 @@ const COMMANDS: &[Command] = &[
             "credential_required",
             "provider_unsupported",
             "control_api_error",
+            "inventory_error",
         ],
         example: "ouro-v2 up --bundle ~/AgentBundles/me.ouro --synthetic --json",
     },
@@ -391,13 +394,21 @@ const COMMANDS: &[Command] = &[
         read_only: false,
         protocol: false,
         args: &[],
-        flags: &[BUNDLE, AGENT],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt(
+                "confirm-gone",
+                "After verifying a silent remote copy is gone, record the observation ID from doctor. Stops nothing here or there",
+            ),
+        ],
         refusals: &[
             "bundle_unreadable",
             "control_api_error",
             "stop_failed",
             "still_running",
             "sense_socket_unconfirmed",
+            "inventory_error",
         ],
         example: "ouro-v2 down --bundle ~/AgentBundles/me.ouro --json",
     },
@@ -2521,6 +2532,17 @@ const LEFT_WITH_A_SILENT_DAEMON: Duration = Duration::from_millis(100);
 /// longer than one health check allows, and a person is told within a minute or so.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(60);
 
+/// Whether the daemon of the bundle at `root` runs, however slow it is to answer.
+pub(crate) fn runs(root: &Path) -> bool {
+    read_descriptor(root).is_some_and(|desc| {
+        #[cfg(windows)]
+        if !desc.may_contact(root) {
+            return false;
+        }
+        still_runs(&desc)
+    })
+}
+
 /// [`live_client_for`] for a command that would do the daemon's work itself: `None` only when no
 /// daemon runs. One that runs and is slow is waited for, and an error if it stays silent.
 pub(crate) fn daemon_for(
@@ -3145,8 +3167,11 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         let said = backup.as_ref().map_or("", |b| b.message.as_str());
         (format!("{startup_message}{minder}{said}"), backup)
     };
-    if let Some((desc, _)) = running {
+    if let Some((desc, client)) = running {
+        let warning = copy_inventory::Start::observed(&daemon, &desc, &client)
+            .unwrap_or_else(|e| Some(copy_inventory::unrecorded(&e)));
         let (how, backup) = finish();
+        let how = format!("{}{how}", copy_inventory::unsaid(warning.as_deref()));
         let mut out = OutcomeBuilder::done(
             "up",
             format!(
@@ -3174,6 +3199,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             "systemd_unit": systemd_unit,
             "startup": startup_message.trim(),
             "first_backup": backup,
+            "start_warning": warning,
         }));
         out.next = vec![
             next_step(
@@ -3203,6 +3229,15 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
 
     if let Some(mut starting) = starting {
         let mut daemon = daemon.with_trial(auto_update::trial_of(&agent));
+        let mut inventory = match copy_inventory::Start::register(&daemon) {
+            Ok(record) => Some(record),
+            // The record only informs. An agent that can't keep one still answers people.
+            Err(e) => {
+                crate::printing::say_err!("copy start: {}", copy_inventory::unrecorded(&e));
+                None
+            }
+        };
+        let mut unkept = None;
         daemon.watch_for_exit();
         if !uses_synthetic {
             prepare_desk(&daemon, DESK_AT_START);
@@ -3398,7 +3433,14 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 }
                 daemon.finish_run();
                 drop(daemon.flush_snapshots_now());
+                // The signal then ends the process at once, so its stop is recorded here.
+                drop(inventory.take());
             });
+            if let Some(inventory) = inventory.as_mut() {
+                inventory.pulse(&daemon);
+            } else {
+                copy_inventory::log_unkept(&daemon, &mut unkept);
+            }
             let _ = daemon.flush_snapshots_if_due();
             daemon.seen_running();
         }
@@ -3418,6 +3460,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         syncing.stop();
         drop(beating);
         let _stopped = ouro_daemon::stop_foreground();
+        drop(inventory);
         if let Some(e) = phase_error {
             return refused(Box::new(failure(
                 "up",
@@ -3560,9 +3603,11 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
     let mut watch = early_end::Watch::new(&root, asked_ms, child);
     let deadline = Instant::now() + UP_ANSWERS;
     while Instant::now() < deadline {
-        if let Some((desc, _)) = live_client_for(&root) {
+        if let Some((desc, client)) = live_client_for(&root) {
+            let warning = copy_inventory::Start::observed(&daemon, &desc, &client)
+                .unwrap_or_else(|e| Some(copy_inventory::unrecorded(&e)));
             let (setup, backup) = finish();
-            let how = format!("{how}{setup}");
+            let how = format!("{how}{}{setup}", copy_inventory::unsaid(warning.as_deref()));
             let mut out = OutcomeBuilder::done(
                 "up",
                 format!("Started daemon for `{agent}` at http://{}.{how}", desc.addr),
@@ -3584,6 +3629,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 "url": desc.base_url(),
                 "sense_socket": desc.sense_socket,
                 "already_running": false,
+                "start_warning": warning,
                 "launch_agent": launch_agent,
                 "systemd_unit": systemd_unit,
                 "startup": startup_message.trim(),
@@ -6097,6 +6143,31 @@ fn execute(
     if p.command == "undo-later keep" {
         return Ok(undo::keep_cli(&bundle_dir, arg(p, "number")));
     }
+    if p.command == "down"
+        && !has(p, "confirm-gone")
+        && has(p, "bundle")
+        && matches!(bundle_dir.try_exists(), Ok(false))
+    {
+        match copy_inventory::stopped(
+            &bundle_dir,
+            None,
+            ouro_core::Clock::now_ms(&ouro_core::SystemClock),
+        ) {
+            Ok(stop) if stop.confirmed || stop.warning.is_some() => {
+                let text = format!(
+                    "Confirmed the removed copy at {} is stopped.{}",
+                    bundle_dir.display(),
+                    copy_inventory::unsaid(stop.warning.as_deref())
+                );
+                return Ok(ExecResult::Outcome {
+                    outcome: Box::new(OutcomeBuilder::done("down", &text)),
+                    text,
+                });
+            }
+            Err(e) => return Ok(copy_inventory::stop_error("down", e)),
+            Ok(_) => {}
+        }
+    }
     let daemon = match Daemon::open(&bundle_dir) {
         Ok(d) => d,
         Err(e) => {
@@ -6216,6 +6287,27 @@ fn execute_for_bundle(
     let lane = parse_lane(p);
     let trust = parse_trust(p);
     let agent = daemon.bundle().agent.name.clone();
+    if let Some(oid) = flag(p, "confirm-gone") {
+        return Ok(
+            match copy_inventory::confirm_gone(daemon.bundle().root(), oid, daemon.clock().now_ms())
+            {
+                Ok(()) => {
+                    let text =
+                        format!("Recorded observation {oid} as gone. No daemon was stopped.");
+                    ExecResult::Outcome {
+                        outcome: Box::new(OutcomeBuilder::done("down", &text)),
+                        text,
+                    }
+                }
+                Err(why) => refused(Box::new(failure(
+                    "down",
+                    "inventory_error",
+                    format!("{why}; no daemon was stopped"),
+                    "check the current observation with `ouro-v2 doctor`".into(),
+                ))),
+            },
+        );
+    }
     if p.command == "status"
         && let Some(status) = owning_status(&daemon, &agent)
     {
@@ -6529,7 +6621,7 @@ fn execute_for_bundle(
             }
         }
         "up" => run_up(p, daemon, lane, stdin),
-        "down" => run_down(&daemon),
+        "down" => copy_inventory::down(&daemon),
         "restart" => restart_cli::run(p, &daemon),
         "cancel" => cancel_cli::run(p, &daemon),
         "flight" => flight_cli::run(p, &daemon, stdout),
