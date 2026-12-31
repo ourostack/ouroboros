@@ -1592,6 +1592,11 @@ impl BackgroundScheduler {
                 runs += usize::from(self.run_task(arc, claimed, now_ms, report));
                 continue;
             };
+            // A lone copy bypasses peer arbitration. Don't spend a start slot on a
+            // blocked follow-up: its resolver may be next in this same pass.
+            if !self.ready_to_run(arc, &claimed, now_ms, report) {
+                continue;
+            }
             if let Err(e) = start(arc, &claimed, now_ms) {
                 let _ = arc.release_scheduled_task_claim(&claimed);
                 self.emit(
@@ -1744,12 +1749,10 @@ impl BackgroundScheduler {
         );
     }
 
-    /// Runs the turn of a claimed task and settles the task by how it went. False when its session
-    /// turned out busy and the claim was released.
-    fn run_task(
+    fn ready_to_run(
         &self,
         arc: &ArcStore,
-        mut claimed: ClaimedScheduledTask,
+        claimed: &ClaimedScheduledTask,
         now_ms: u64,
         report: &mut TickReport,
     ) -> bool {
@@ -1758,7 +1761,7 @@ impl BackgroundScheduler {
             &claimed.task,
             self.daemon.clock().now_ms(),
         ) {
-            Ok(true) => {}
+            Ok(true) => true,
             ready => {
                 if let Err(e) = ready {
                     self.emit(
@@ -1768,15 +1771,28 @@ impl BackgroundScheduler {
                     );
                     report.errors.push(e.to_string());
                 }
-                if let Err(e) = arc.release_scheduled_task_claim(&claimed) {
+                if let Err(e) = arc.release_scheduled_task_claim(claimed) {
                     report.errors.push(e.to_string());
                 }
                 self.emit(
                     TelemetryEvent::new("scheduler", "promise_carry_held", Level::Debug, now_ms)
                         .attr("task_id", claimed.task.id.as_str()),
                 );
-                return false;
+                false
             }
+        }
+    }
+
+    /// Recheck at execution: another copy may have answered while the worker started.
+    fn run_task(
+        &self,
+        arc: &ArcStore,
+        mut claimed: ClaimedScheduledTask,
+        now_ms: u64,
+        report: &mut TickReport,
+    ) -> bool {
+        if !self.ready_to_run(arc, &claimed, now_ms, report) {
+            return false;
         }
         // A peer that changed its key since the task was made is reached at its DID now.
         let root = self.daemon.bundle().root();
