@@ -4000,6 +4000,10 @@ fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_once_if_the_notes
         assert!(chat.iter().all(|r| r.from == BOT), "{chat:?}");
         assert!(took.iter().all(|r| r.from == reach.agent.did), "{took:?}");
         assert!(refused.is_empty(), "{notes:?}: {refused:?}");
+        if notes == Notes::SayAnswered {
+            // It ran no turn for them, so no tool either.
+            assert_eq!((b.asked("question one"), b.asked("question two")), (0, 0));
+        }
     }
 }
 

@@ -4,16 +4,18 @@
 
 use crate::common::*;
 use ouro_arc::{ArcStore, InboundEvent, SideEffectAttempt, SideEffectStatus, TurnStatus};
-use ouro_core::exec::{Clock, ManualClock, SystemClock, Trust};
+use ouro_core::exec::{CancelToken, Clock, ManualClock, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Copies, Host, HostParts, REPEAT_WINDOW_MS, Say};
 use ouro_sense_host::relay::{Handed, IN_DOUBT, Relayed};
-use ouro_sense_host::runner::{ApprovalPrompt, TurnReply, TurnRequest};
-use ouro_sense_sdk::{Capabilities, RpcError, code};
+use ouro_sense_host::runner::{
+    ApprovalDecision, ApprovalPrompt, TurnReply, TurnRequest, TurnRunner,
+};
+use ouro_sense_sdk::{Capabilities, RpcError, SenseClient, code};
 use serde_json::json;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 const FROM: &str = "a2a:did:key:zPeer";
 const LINK: &str = "approve this: https://x/2fa";
@@ -1401,6 +1403,243 @@ impl Copies for AnswersFirst {
     }
     fn given(&self, _: &str) -> Say {
         Say::Act
+    }
+    fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        Say::Act
+    }
+    fn nobody_on(&self, _: &str, _: u64) -> bool {
+        true
+    }
+}
+
+/// Asks to run `build`, then `deploy`, then says it did.
+#[derive(Default)]
+struct AsksTwice {
+    asked: Mutex<Vec<String>>,
+    /// Whether each resumed turn's `send_message` would be refused once another copy answered.
+    refusable: Mutex<Vec<bool>>,
+    rig: OnceLock<Weak<Rig>>,
+    /// Whether the model can't be reached once a card is answered.
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl AsksTwice {
+    fn card(id: &str) -> TurnReply {
+        TurnReply::NeedsApproval(ApprovalPrompt {
+            checkpoint_id: id.into(),
+            digest: format!("digest-{id}"),
+            summary: format!("Run `{id}`"),
+            min_trust: Trust::Friend,
+            expires_at_ms: u64::MAX,
+        })
+    }
+}
+
+impl TurnRunner for AsksTwice {
+    fn run(&self, req: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
+        self.asked.lock().unwrap().push(req.text.clone());
+        if req.text.contains("[harness: owed]") {
+            return TurnReply::Text("It was built.".into());
+        }
+        Self::card("build")
+    }
+    fn resume(&self, _: &str, d: &ApprovalDecision, token: &CancelToken) -> TurnReply {
+        let rig = self.rig.get().unwrap().upgrade().unwrap();
+        let answers = rig.host.turn_answers(token, "teams", "c1");
+        self.refusable.lock().unwrap().push(answers.is_some());
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return TurnReply::Failed {
+                retryable: true,
+                outage: true,
+                detail: "provider unavailable: connection refused".into(),
+            };
+        }
+        match d.checkpoint_id.as_str() {
+            "build" => Self::card("deploy"),
+            _ => TurnReply::Text("Deployed.".into()),
+        }
+    }
+}
+
+/// A chat with the first card open, after which another copy answers whatever arrives.
+fn card_then_another_copy_answers(
+    clock: Arc<dyn Clock>,
+    tries: u32,
+) -> (Arc<Rig>, Arc<AsksTwice>, SenseClient, Arc<Recorder>) {
+    let runner = Arc::new(AsksTwice::default());
+    let rig = Arc::new(rig_on(clock, runner.clone(), |c| {
+        c.senses[0].sense_id = "teams".into();
+        c.max_turn_attempts = tries;
+    }));
+    rig.store.set_machine("mini").unwrap();
+    assert!(runner.rig.set(Arc::downgrade(&rig)).is_ok());
+    let copies = Arc::new(AnswersLater::default());
+    rig.host.set_copies(copies.clone());
+    let (client, rec) = connect(&rig.host, "teams", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    client.send_inbound(&dm("k1", "deploy it")).unwrap();
+    wait_for("the first card", || rec.texts().len() == 1);
+    assert!(rig.host.wait_idle(T));
+    copies.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    (rig, runner, client, rec)
+}
+
+/// The cards are this copy's, and a pause is this machine's, whatever another copy said to them.
+/// Anything else it answered runs nothing here, card or no card.
+#[test]
+fn a_card_answer_and_a_pause_are_acted_on_even_if_another_copy_took_them_first() {
+    let (rig, runner, client, rec) = card_then_another_copy_answers(Arc::new(SystemClock), 3);
+    client
+        .send_inbound(&dm("k2", "How long will it take?"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(*runner.asked.lock().unwrap(), ["deploy it"]);
+    client.send_inbound(&dm("k3", "1")).unwrap();
+    wait_for("the next card", || rec.texts().len() == 2);
+    assert!(rec.texts()[1].contains("deploy"), "{:?}", rec.texts());
+    assert!(rig.host.wait_idle(T));
+    let mut press = dm("k4", "");
+    press.content_blocks = vec![ouro_sense_sdk::ContentBlock::ApprovalAnswer {
+        request_id: "deploy".into(),
+        digest: "digest-deploy".into(),
+        decision: ouro_sense_sdk::Decision::Granted,
+    }];
+    client.send_inbound(&press).unwrap();
+    wait_for("what came of it", || rec.texts().len() == 3);
+    assert_eq!(rec.texts()[2], "Deployed.");
+    assert_eq!(*runner.refusable.lock().unwrap(), [false, false]);
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("k5", "/pause")).unwrap();
+    wait_for("the pause", || rig.store.flag("paused").unwrap());
+    client.shutdown();
+}
+
+#[test]
+fn a_next_card_lost_on_the_way_is_sent_again_though_another_copy_answered() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let (rig, _, client, rec) = card_then_another_copy_answers(clock.clone(), 3);
+    let lost = RpcError::new(code::INTERNAL_ERROR, "the line dropped");
+    *rec.refusal.lock().unwrap() = Some(lost);
+    client.send_inbound(&dm("k2", "1")).unwrap();
+    wait_for("the card that is lost", || rec.texts().len() == 2);
+    assert!(rig.host.wait_idle(T));
+    *rec.refusal.lock().unwrap() = None;
+    clock.advance(60_000);
+    rig.host.sweep_stuck_outbound();
+    wait_for("the card again", || rec.texts().len() == 3);
+    assert_eq!(rec.texts()[2], rec.texts()[1]);
+    client.shutdown();
+}
+
+/// On the machine that decided it, that is. On one its database was copied to, the word of
+/// another copy counts, since that may be the machine that had the card.
+#[test]
+fn what_came_of_an_approval_stays_owed_though_another_copy_answered() {
+    for copied in [false, true] {
+        an_approval_whose_outcome_is_owed(copied);
+    }
+}
+
+fn an_approval_whose_outcome_is_owed(copied: bool) {
+    let (rig, runner, client, rec) = card_then_another_copy_answers(Arc::new(SystemClock), 1);
+    runner.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    client.send_inbound(&dm("k2", "1")).unwrap();
+    wait_for("the approved turn", || {
+        !runner.refusable.lock().unwrap().is_empty()
+    });
+    assert!(rig.host.wait_idle(T));
+    if copied {
+        rig.store.set_machine("studio").unwrap();
+    }
+    rig.host.replay_owed("teams");
+    let told = || rec.texts().iter().any(|text| text == "It was built.");
+    let left = || rig.store.settled_elsewhere("teams:chat-dm:k2").unwrap();
+    wait_for("its outcome, told here or left to the other copy", || {
+        told() || left()
+    });
+    assert!(rig.host.wait_idle(T));
+    assert_eq!((told(), left()), (!copied, copied), "{:?}", rec.texts());
+    client.shutdown();
+}
+
+/// Another copy that answered only the message `b2`.
+struct AnsweredTheSecond;
+
+impl Copies for AnsweredTheSecond {
+    fn alone(&self) -> bool {
+        false
+    }
+    fn done(&self, key: &str, _: &str) -> bool {
+        key.ends_with(":b2")
+    }
+    fn answered(self: Arc<Self>, keys: &[String], sense: &str, _: bool, _: bool) -> bool {
+        keys.iter().all(|key| self.done(key, sense))
+    }
+    fn given(&self, _: &str) -> Say {
+        Say::Act
+    }
+    fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        Say::Act
+    }
+    fn nobody_on(&self, _: &str, _: u64) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_message_another_copy_answered_joins_no_turn_here() {
+    let rig = rig_with(echo_runner(), |c| {
+        c.senses[0].sense_id = "teams".into();
+        c.settle_ms = 3_000;
+    });
+    rig.host.set_copies(Arc::new(AnsweredTheSecond));
+    let caps = Capabilities {
+        typing: true,
+        ..text_caps()
+    };
+    let (client, rec) = connect(&rig.host, "teams", "tok-chat", caps);
+    assert!(client.wait_connected(T));
+    client.send_inbound(&dm("b1", "When is the van?")).unwrap();
+    client.send_inbound(&dm("b2", "And the boxes?")).unwrap();
+    client.send_inbound(&dm("b3", "And the keys?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let texts = rec.texts();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].contains("van") && texts[0].contains("keys") && !texts[0].contains("boxes"),
+        "{texts:?}"
+    );
+    assert!(rig.store.settled_elsewhere("teams:chat-dm:b2").unwrap());
+    client.shutdown();
+}
+
+/// Another copy whose note says it answered once this is set.
+#[derive(Default)]
+struct AnswersLater(std::sync::atomic::AtomicBool);
+
+impl Copies for AnswersLater {
+    fn alone(&self) -> bool {
+        false
+    }
+    fn done(&self, _: &str, _: &str) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn answered(self: Arc<Self>, _: &[String], _: &str, _: bool, _: bool) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn answered_there(&self, key: &str, sense: &str) -> bool {
+        self.done(key, sense)
+    }
+    fn answered_of(self: Arc<Self>, keys: &[String], sense: &str) -> Vec<String> {
+        let mut answered = keys.to_vec();
+        answered.retain(|key| self.done(key, sense));
+        answered
+    }
+    fn given(&self, _: &str) -> Say {
+        match self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            true => Say::Done,
+            false => Say::Act,
+        }
     }
     fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
         Say::Act

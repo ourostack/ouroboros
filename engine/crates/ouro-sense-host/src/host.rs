@@ -288,6 +288,18 @@ impl Job {
             && self.params.attachments.is_empty()
     }
 
+    /// Whether it answers an approval card, which only the copy that asked can act on.
+    fn answers_card(&self) -> bool {
+        let blocks = &self.params.content_blocks;
+        let words = blocks.iter().filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        });
+        (blocks.iter()).any(|b| matches!(b, ContentBlock::ApprovalAnswer { .. }))
+            || matches!(self.bound_approval, IngressApprovalContext::Open(_))
+                && is_typed_approval_reply(&words.collect::<Vec<_>>().join("\n"))
+    }
+
     /// Whether the running turn can take it now: it steers, and its files are read.
     fn ready(&self) -> bool {
         self.steer.is_some() && self.files.iter().all(|file| file.get().is_some())
@@ -2805,6 +2817,11 @@ impl Host {
     fn start(&self, mut job: Job) {
         job.at = Instant::now();
         if !lock(&self.inner.active_keys).insert(job.key.clone()) {
+            return;
+        }
+        // Settled before it can join a turn here, whose answer would then answer it again.
+        if self.known_answered(&job) && self.settle_answered(&job) {
+            lock(&self.inner.active_keys).remove(&job.key);
             return;
         }
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);

@@ -202,7 +202,8 @@ pub struct RecentTurn {
     #[serde(default)]
     pub limit_ms: u64,
     /// Whether an answer of its may have reached the chat: `false` when each certainly never left
-    /// ([`ArcStore::mark_unsent`]), `None` when it gave none or its build doesn't say.
+    /// ([`ArcStore::mark_unsent`]), had nowhere to go, or was withheld from a stranger. `None` when
+    /// it gave none or its build doesn't say.
     #[serde(default)]
     pub went_out: Option<bool>,
     /// The machine whose turn gave the answer, which for a turn in a copied database is the one it
@@ -216,14 +217,19 @@ pub struct RecentTurn {
 
 fn recent_turns_sql() -> String {
     let answered = crate::owed::answered_sql("i.idempotency_key");
+    // Nobody got an answer sense-a2a had no address for (its receipt says so), or one to a
+    // stranger, whose message is done without any: a copy that knows its sender still answers it.
     let went_out = |turn: &str| {
         format!(
-            "(SELECT max(NOT (j.receipt IS NULL AND j.attempts = 1
+            "coalesce((SELECT max(NOT (j.receipt IS NULL AND j.attempts = 1
                         AND EXISTS (SELECT 1 FROM control_flags f
-                                    WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1)))
+                                    WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1))
+                      AND coalesce(json_extract(j.receipt, '$.external_message_id'), '')
+                          NOT LIKE 'a2a-no-reply:%')
         FROM side_effect_journal j
         WHERE j.idempotency_key > 'out:' || {turn} || ':'
-        AND j.idempotency_key < 'out:' || {turn} || ';')"
+        AND j.idempotency_key < 'out:' || {turn} || ';'),
+        (SELECT 0 FROM side_effect_journal s WHERE s.idempotency_key = 'stranger:' || {turn}))"
         )
     };
     let own = went_out("i.idempotency_key");
@@ -2728,6 +2734,82 @@ mod tests {
         assert_eq!((went_out("one"), went_out("two")), (Some(true), Some(true)));
         assert_eq!(went_out("three"), None);
         assert_eq!(went_out("handed"), None, "the answer may have left it out");
+    }
+
+    #[test]
+    fn a_message_whose_sender_got_nothing_is_not_told_as_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let take = |key: &str, chat: &str| {
+            let text = json!([{"kind": "text", "text": "Hello"}]);
+            let event = InboundEvent {
+                transport: "a2a",
+                idempotency_key: key,
+                payload: &json!({"params": {"conversation_id": chat, "content_blocks": text}}),
+            };
+            store.record_inbound(&event, 1).unwrap();
+            store.begin_turn(key, 1, 2).unwrap();
+        };
+        let send = |answer: &str, receipt: &str| {
+            let attempt = SideEffectAttempt {
+                idempotency_key: answer,
+                action: "send_message",
+                digest: "digest",
+                supports_idempotency: false,
+                can_reconcile: false,
+            };
+            store.begin_side_effect(&attempt, 4).unwrap();
+            let receipt = json!({"external_message_id": receipt});
+            store.record_receipt(answer, &receipt, 5).unwrap();
+        };
+        // Each chat's first message failed. What came after it got no answer either, so it's
+        // still to give, but for the last chat's.
+        for (failed, later) in [
+            ("known-1", "stranger"),
+            ("known-2", "nowhere"),
+            ("known-3", "sent"),
+        ] {
+            take(failed, failed);
+            store.fail_turn(failed, "the provider is down", 1).unwrap();
+            take(later, failed);
+        }
+        // Each took in the next one of a burst.
+        for (first, next) in [("stranger", "stranger-next"), ("nowhere", "nowhere-next")] {
+            take(next, "burst");
+            store.join_turn(first, next, 3).unwrap();
+        }
+        take("silent", "rest");
+        store.hold_stranger("stranger", &json!({}), 3).unwrap();
+        send("out:nowhere:1", "a2a-no-reply:out:nowhere:1");
+        send("out:sent:1", "m1");
+        for key in [
+            "stranger",
+            "stranger-next",
+            "nowhere",
+            "nowhere-next",
+            "sent",
+            "silent",
+        ] {
+            store.complete_turn(key).unwrap();
+        }
+        let turns = store.recent_turns(0, 20).unwrap();
+        for (key, answered) in [
+            ("known-1", false),
+            ("stranger", false),
+            ("stranger-next", false),
+            ("known-2", false),
+            ("nowhere", false),
+            ("nowhere-next", false),
+            ("known-3", true),
+            ("sent", true),
+            ("silent", true),
+        ] {
+            assert_eq!(crate::owed::answered_in(&turns, key), answered, "{key}");
+        }
+        let owed = store.owed_inbound(0).unwrap();
+        let owed: Vec<_> = owed.iter().flat_map(|chat| &chat.messages).collect();
+        assert!(owed.iter().any(|m| m.inbound_key == "known-1"), "{owed:?}");
+        assert!(owed.iter().all(|m| m.inbound_key != "known-3"), "{owed:?}");
     }
 
     #[test]
