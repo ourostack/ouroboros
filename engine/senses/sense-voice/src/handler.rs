@@ -24,7 +24,6 @@ use ouro_voice_sense::reconnect::{AudioChunk, LinkState, RealtimeSessionManager,
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -420,7 +419,7 @@ impl VoiceHandler {
     }
 
     /// Sends what an earlier run of the sense couldn't, and keeps what this one can't in `folder`.
-    pub(crate) fn resume(&self, client: &Arc<SenseClient>, folder: PathBuf) {
+    pub(crate) fn resume(&self, client: &Arc<SenseClient>, folder: std::path::PathBuf) {
         self.outbox.resume(client, folder);
     }
 
