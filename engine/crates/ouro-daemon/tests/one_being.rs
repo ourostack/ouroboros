@@ -701,11 +701,10 @@ fn a_chat_turn_leaves_its_own_chat_off_the_board() {
     );
 }
 
-/// Asks and promises an older version kept are history: no turn lists them, and the hourly sweep
-/// neither closes nor deletes one.
+/// Open asks and promises an older version kept are among the open cards from the first turn, and
+/// the records stay as they were.
 #[test]
-fn what_an_older_version_kept_is_on_no_turn_and_stays_as_it_was() {
-    use ouro_daemon::{BackgroundScheduler, SchedulerConfig};
+fn what_an_older_version_kept_open_is_on_the_first_turn_as_a_card() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let clock = Arc::new(ManualClock::new(T1430));
@@ -751,8 +750,7 @@ fn what_an_older_version_kept_is_on_no_turn_and_stays_as_it_was() {
     let inner = ouro_arc::KIND_OBLIGATIONS_INNER;
     arc.put_record(inner, "april", &april).unwrap();
 
-    let model = Arc::new(Recording(Mutex::default()));
-    BackgroundScheduler::new(Arc::clone(&d), model, SchedulerConfig::default()).tick();
+    d.put_old_asks_on_cards();
     for (id, body) in &records {
         let now = arc.get_record(kind, id).unwrap().unwrap().body;
         assert_eq!(&now, body, "{id}");
@@ -760,12 +758,15 @@ fn what_an_older_version_kept_is_on_no_turn_and_stays_as_it_was() {
     let kept = arc.get_record(inner, "april").unwrap().unwrap().body;
     assert_eq!(kept, april);
 
-    for (chat, trust) in [("cli:board", Trust::Family), ("chat-sam", Trust::Friend)] {
-        let seen = turn_context(&asked(&d, chat, trust, "hi")[0]);
-        assert!(!seen.contains("boat"), "{seen}");
-    }
-    let habit = habit_turn(&d, &Recording(Mutex::default()));
-    assert!(!habit.contains("boat"), "{habit}");
+    let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    // The four still open; the kept one is on a card in the archive.
+    assert!(
+        seen.contains("nothing I can see running on them or set to wake me: 4 ("),
+        "{seen}"
+    );
+    assert!(!seen.contains("photos"), "{seen}");
+    let seen = turn_context(&asked(&d, "chat-sam", Trust::Friend, "hi")[0]);
+    assert!(!seen.contains("boat"), "{seen}");
 }
 
 #[test]

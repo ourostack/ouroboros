@@ -1,17 +1,18 @@
 //! Older versions kept what people asked for, and what the agent promised, as `obligations`
 //! records that every turn showed. Those live on desk cards now. This puts each old one on a card,
-//! once per store: its receipt says it is done. The records stay as they are, for `recall_memory`
-//! and `ouro-v2 obligations`.
+//! once per store, before the first turn: its receipt says it is done. The records stay as they are,
+//! for `recall_memory` and `ouro-v2 obligations`.
 
-use super::cards::{card_field, card_files, find_card};
+use super::cards::{Card, card_field, card_files, find_card};
 use super::git::{address, git_in, run_until};
+use crate::Daemon;
 use crate::friend_context::FriendRoster;
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, Record, lifecycle_open};
-use ouro_arc::{closed_ms, created_ms, format_iso8601_utc, record_time_ms};
+use ouro_arc::{bundle_db_path, closed_ms, created_ms, format_iso8601_utc, record_time_ms};
 use ouro_core::redact::SecretRedactor;
+use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_mind::bundle::DeskRoots;
 use ouro_mind::now::gist;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -25,21 +26,56 @@ const HEADER: &str = "| Step | Depends on | Repo | State | Evidence |\n|---|---|
 /// Desk's row names go up to this.
 const NAME_CHARS: usize = 40;
 
-/// What an unfinished try leaves for the next.
-#[derive(Default, Serialize, Deserialize)]
-struct Unfinished {
-    /// The records it was putting on cards, by kind and id. Their cards can name each other, so
-    /// only a card's own line about one counts for these.
-    records: BTreeSet<(String, String)>,
-    /// Each file it was writing: its desk, its path there and the text's hash. One that says
-    /// anything else by now is its author's to commit.
-    files: BTreeSet<(PathBuf, PathBuf, String)>,
+/// The files an unfinished try was writing: each one's desk, its path there and the text's hash. One
+/// that says anything else by now is its author's to commit.
+type Written = BTreeSet<(PathBuf, PathBuf, String)>;
+
+impl Daemon {
+    /// Moves what older versions kept as promises to where it is read now, and says how many
+    /// records changed tables. The next try goes on from an error.
+    pub fn put_old_asks_on_cards(&self) -> usize {
+        let root = self.bundle().root();
+        if !bundle_db_path(root).exists() {
+            return 0;
+        }
+        let now_ms = self.clock().now_ms();
+        let say = |name: &str, level: Level| TelemetryEvent::new("scheduler", name, level, now_ms);
+        let failed = |name: &str, why: String| {
+            let event = say(name, Level::Warn).attr("error", why);
+            self.telemetry_sink().emit(event);
+        };
+        let arc = self.arc_store().map_err(|e| e.to_string());
+        let folded = arc.and_then(|arc| {
+            let folded = arc.fold_old_promises().map_err(|e| e.to_string())?;
+            Ok((arc, folded))
+        });
+        let (arc, folded) = match folded {
+            Ok(done) => done,
+            Err(why) => {
+                failed("old_promises_not_moved", why);
+                return 0;
+            }
+        };
+        if folded > 0 {
+            self.mark_snapshots_dirty();
+        }
+        let name = &self.bundle().agent.name;
+        match run(&arc, root, name, &self.redactor(), now_ms) {
+            Ok(None) => {}
+            Ok(Some(asks)) => {
+                let event = say("old_asks_on_cards", Level::Info).attr("asks", asks as u64);
+                self.telemetry_sink().emit(event);
+            }
+            Err(why) => failed("old_asks_not_on_cards", why),
+        }
+        folded
+    }
 }
 
-/// Puts every old record whose id is on no card on one, and says how many it put there, or `None`
+/// Puts every old record that no card has whole on one, and says how many it put there, or `None`
 /// when there was nothing to do: it was done before, or the agent has no desk yet. An error leaves
 /// what is written, and the next try goes on from there.
-pub(super) fn run(
+fn run(
     arc: &ArcStore,
     bundle: &Path,
     agent: &str,
@@ -61,49 +97,60 @@ pub(super) fn run(
         let list = arc.list(kind).map_err(|e| e.to_string())?;
         records.extend(list.into_iter().map(|record| (kind, record)));
     }
-    let mut unfinished: Unfinished = serde_json::from_value(receipt).unwrap_or_default();
-    for file in desks.roots.iter().flat_map(|(_, desk)| card_files(desk)) {
-        if let Ok(card) = std::fs::read_to_string(file) {
-            records.retain(|(kind, record)| {
-                let key = (kind.to_string(), record.id.clone());
-                match unfinished.records.contains(&key) {
-                    true => !card.contains(&own_line(&record.id)),
-                    false => !has_id(&card, &record.id),
-                }
-            });
+    let mut written: Written = serde_json::from_value(receipt["files"].clone()).unwrap_or_default();
+    let mut cards = Vec::new();
+    for (_, desk) in &desks.roots {
+        for file in card_files(desk) {
+            if let Ok(text) = std::fs::read_to_string(&file) {
+                let mut folders = file.strip_prefix(desk).unwrap_or(&file).iter();
+                cards.push(Card {
+                    archived: folders.any(|f| f == "_archive"),
+                    desk: desk.clone(),
+                    file,
+                    text,
+                });
+            }
         }
+    }
+    cards.sort_by_key(|card| card.archived);
+    // What Git would commit on each desk, before this writes anything.
+    let mut edits = BTreeMap::new();
+    for (_, desk) in &desks.roots {
+        edits.insert(desk, changes(desk)?.unwrap_or_default());
     }
 
     let friends = FriendRoster::load(bundle);
     // Each file's text before and after.
     let mut pages: BTreeMap<PathBuf, (String, String)> = BTreeMap::new();
     let mut desk_of = BTreeMap::new();
+    let mut asks = 0;
     for (kind, record) in &records {
-        let ask = Ask::read(kind, record, &friends, redactor, now_ms);
+        let mut ask = Ask::read(kind, record, &friends, redactor, now_ms);
+        // A card can name a record in passing, so its id alone doesn't say that its ask is there.
+        let named = cards.iter().filter(|card| has_id(&card.text, &record.id));
+        let named: Vec<&Card> = named.collect();
+        if named.iter().any(|card| ask.is_on(&card.text)) {
+            continue;
+        }
+        asks += 1;
         let kept = ask.kept_by.as_deref().and_then(|by| {
             let id = by.split('#').next().unwrap_or(by);
             find_card(bundle, id)
         });
-        let kept = kept.filter(|card| match card_field(&card.text, "status").as_str() {
+        let takes = |card: &&Card| match card_field(&card.text, "status").as_str() {
             "cancelled" => false,
             "done" => !ask.open,
             _ => !(ask.open && card.archived),
-        });
-        // Someone's edit that isn't committed yet stays theirs to commit.
-        let kept = match kept {
-            Some(card) => {
-                let path = card.file.strip_prefix(&card.desk).unwrap_or(&card.file);
-                let edited = in_git(&card.desk)? && dirty(&card.desk, path)?;
-                (!edited).then_some(card)
-            }
-            None => None,
         };
-        if let Some(card) = kept {
+        if let Some(card) = kept.iter().chain(named).find(takes) {
+            if has_id(&card.text, &record.id) {
+                ask.leave_out_what_is_on(&card.text);
+            }
             let page = pages
                 .entry(card.file.clone())
-                .or_insert_with(|| (card.text.clone(), card.text));
+                .or_insert_with(|| (card.text.clone(), card.text.clone()));
             page.1 = ask.onto(&page.1);
-            desk_of.insert(card.file, card.desk);
+            desk_of.insert(card.file.clone(), card.desk.clone());
             continue;
         }
         let track = own.join(TRACK);
@@ -133,41 +180,47 @@ pub(super) fn run(
     for (file, (_, after)) in &pages {
         if let Some(desk) = desk_of.remove(file)
             && let Ok(path) = file.strip_prefix(&desk)
+            // A card with someone's edits in it is theirs to commit, with this in it.
+            && !edits.get(&desk).is_some_and(|e| e.contains(&slashed(path)))
         {
             let path = path.to_path_buf();
-            unfinished.files.insert((desk, path, hash(after)));
+            written.insert((desk, path, hash(after)));
         }
     }
-    let keys = records
-        .iter()
-        .map(|(kind, r)| (kind.to_string(), r.id.clone()));
-    unfinished.records.extend(keys);
-    keep(json!(unfinished))?;
+    keep(json!({"done": false, "files": written}))?;
     for (file, (before, after)) in &pages {
         write(file, before, after)?;
     }
     let mut by_desk: BTreeMap<&Path, BTreeSet<&Path>> = BTreeMap::new();
-    for (desk, path, written) in &unfinished.files {
+    for (desk, path, was) in &written {
         let text = std::fs::read_to_string(desk.join(path)).unwrap_or_default();
-        if hash(&text) == *written {
+        if hash(&text) == *was {
             by_desk.entry(desk).or_default().insert(path);
         }
     }
     for (desk, paths) in by_desk {
         commit(desk, &paths, agent)?;
     }
-    keep(json!({"done": true, "at": format_iso8601_utc(now_ms), "asks": records.len()}))?;
-    Ok(Some(records.len()))
-}
-
-/// The line by which a card this wrote says which record it has.
-fn own_line(id: &str) -> String {
-    format!("- Old record: `{id}`")
+    keep(json!({"done": true, "at": format_iso8601_utc(now_ms), "asks": asks}))?;
+    Ok(Some(asks))
 }
 
 fn hash(text: &str) -> String {
     let digest = Sha256::digest(text);
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether `card` says `words`. Cards wrap and punctuate them anew, so only the letters and digits
+/// count.
+fn says(card: &str, words: &str) -> bool {
+    let bare = |text: &str| {
+        let kept = text.chars().filter(|c| c.is_alphanumeric());
+        kept.flat_map(char::to_lowercase).collect::<String>()
+    };
+    match bare(words) {
+        none if none.is_empty() => flat(card).contains(&flat(words)),
+        words => bare(card).contains(&words),
+    }
 }
 
 /// Whether `card` has `id` as a whole word. A short id can be an ordinary word, so one with no
@@ -198,6 +251,8 @@ struct Ask {
     slug: String,
     title: String,
     words: String,
+    /// The card it goes on has the words already.
+    told: bool,
     promised: Option<String>,
     who: Option<String>,
     open: bool,
@@ -298,6 +353,7 @@ impl Ask {
             id: record.id.clone(),
             slug: format!("{}-{mark}", name(&words).unwrap_or_else(|| "ask".into())),
             title: gist(&words),
+            told: false,
             promised: promised.filter(|p| *p != words),
             words,
             who: who.map(|id| friends.identity_for_turn(id).display_name().to_string()),
@@ -309,6 +365,16 @@ impl Ask {
             kept_by,
             parts,
         }
+    }
+
+    /// Whether `card` has its words and every part.
+    fn is_on(&self, card: &str) -> bool {
+        says(card, &self.words) && self.parts.iter().all(|part| says(card, &part.words))
+    }
+
+    fn leave_out_what_is_on(&mut self, card: &str) {
+        self.told = says(card, &self.words);
+        self.parts.retain(|part| !says(card, &part.words));
     }
 
     /// A card of its own.
@@ -338,7 +404,7 @@ impl Ask {
              ## The ask\n\n{}",
             quoted(&self.title),
             who.unwrap_or_default(),
-            self.told(),
+            self.telling(),
         )
     }
 
@@ -346,13 +412,16 @@ impl Ask {
     fn onto(&self, card: &str) -> String {
         let end = line_end(card);
         let card = with_rows(card, &self.parts);
-        let added = format!("\n\n## Asked earlier: {}\n\n{}", self.title, self.told());
+        let added = format!("\n\n## Asked earlier: {}\n\n{}", self.title, self.telling());
         format!("{}{}", card.trim_end(), added.replace('\n', end))
     }
 
-    fn told(&self) -> String {
-        let mut text: String = self.words.lines().map(|l| format!("> {l}\n")).collect();
-        text.push('\n');
+    fn telling(&self) -> String {
+        let mut text = String::new();
+        if !self.told {
+            text = self.words.lines().map(|l| format!("> {l}\n")).collect();
+            text.push('\n');
+        }
         let mut say = |label: &str, what: &str| {
             text.push_str(&format!("- {label}: {}\n", flat(what)));
         };
@@ -372,7 +441,7 @@ impl Ask {
                 &format!("{}, {}", self.outcome, self.updated),
             );
         }
-        text.push_str(&format!("{}\n", own_line(&self.id)));
+        text.push_str(&format!("- Old record: `{}`\n", self.id));
         if !self.parts.is_empty() {
             text.push_str("\nThe parts, in the words they were written down in:\n\n");
         }
@@ -494,8 +563,8 @@ fn write(file: &Path, before: &str, after: &str) -> Result<(), String> {
 }
 
 fn git(desk: &Path, args: &[&str], paths: Option<&str>) -> Result<String, String> {
-    // 60 s: the old-asks import (#6060) 12-31, all local steps that the scheduler waits for; guess, not measured
-    const STEP_LIMIT: Duration = Duration::from_secs(60);
+    // 10 s: the old-asks import (#6060) 12-31, a local step that the agent's start waits for; guess, not measured
+    const STEP_LIMIT: Duration = Duration::from_secs(10);
     let mut c = git_in(desk);
     c.arg("--literal-pathspecs");
     c.args(["-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false"]);
@@ -503,42 +572,54 @@ fn git(desk: &Path, args: &[&str], paths: Option<&str>) -> Result<String, String
     run_until(c, paths, STEP_LIMIT, &AtomicBool::new(false))
 }
 
-fn in_git(desk: &Path) -> Result<bool, String> {
-    match git(desk, &["rev-parse", "--is-inside-work-tree"], None) {
-        Ok(said) => Ok(said.trim() == "true"),
-        Err(why) if why.contains("not a git repository") => Ok(false),
-        Err(why) => Err(why),
-    }
-}
-
 fn slashed(path: &Path) -> String {
     let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
     parts.join("/")
 }
 
-/// Whether the file at `path` on `desk` has something that Git would commit. The path stays
-/// relative: through a symlinked desk, Git takes a whole one for a file outside the repository.
-fn dirty(desk: &Path, path: &Path) -> Result<bool, String> {
-    let path = slashed(path);
-    let said = git(desk, &["status", "--porcelain", "-uall", "--", &path], None)?;
-    Ok(!said.is_empty())
+/// The files on `desk` that Git would commit something of, by their paths there. None when it isn't
+/// in Git. Paths stay relative: through a symlinked desk, Git takes a whole one for a file outside
+/// the repository.
+fn changes(desk: &Path) -> Result<Option<HashSet<String>>, String> {
+    let at = ["rev-parse", "--is-inside-work-tree", "--show-prefix"];
+    let said = match git(desk, &at, None) {
+        Ok(said) => said,
+        Err(why) if why.contains("not a git repository") => return Ok(None),
+        Err(why) => return Err(why),
+    };
+    let mut lines = said.lines();
+    if lines.next() != Some("true") {
+        return Ok(None);
+    }
+    let prefix = lines.next().unwrap_or_default();
+    let list = [
+        "status",
+        "--porcelain",
+        "-z",
+        "-uall",
+        "--no-renames",
+        "--",
+        ".",
+    ];
+    let said = git(desk, &list, None)?;
+    let paths = said
+        .split('\0')
+        .filter_map(|l| l.get(3..)?.strip_prefix(prefix));
+    Ok(Some(paths.map(String::from).collect()))
 }
 
 /// Commits the files at `paths` and nothing else that is staged or changed there.
 fn commit(desk: &Path, paths: &BTreeSet<&Path>, agent: &str) -> Result<(), String> {
-    if !in_git(desk)? {
+    let Some(changes) = changes(desk)? else {
         return Ok(());
-    }
-    // They go in on stdin, since hundreds don't fit on a command line on Windows.
-    let mut changed = String::new();
-    for path in paths {
-        if dirty(desk, path)? {
-            changed.push_str(&format!("{}\0", slashed(path)));
-        }
-    }
+    };
+    let paths = paths.iter().map(|path| slashed(path));
+    let changed: Vec<_> = paths.filter(|path| changes.contains(path)).collect();
     if changed.is_empty() {
         return Ok(());
     }
+    // They go in on stdin, since hundreds don't fit on a command line on Windows.
+    let changed = changed.join("\0");
     let listed = ["--pathspec-from-file=-", "--pathspec-file-nul"];
     git(desk, &[&["add"], &listed[..]].concat(), Some(&changed))?;
     let name = format!("user.name={agent}");
@@ -708,6 +789,7 @@ mod tests {
         agent.ask(ids[0], first);
         let mut kept = open_ask();
         kept["keptBy"] = "trips/boat".into();
+        kept["words"] = "Is the boat still on?".into();
         agent.ask(ids[1], kept);
         agent.ask(ids[2], finished_ask());
         // The last card can't be written, so the try ends with the others written.
@@ -798,10 +880,10 @@ mod tests {
         let rows = "| sort-lunch | — | — | active | — |\n\
                     | book-the-boat | — | — | delivered | Booked \\| ref B2 |\n\nMore.\n";
         assert!(card.contains(rows), "{card}");
-        for id in ["1764579600002-bb", "1764579600003-cc"] {
-            assert!(agent.card(id).0.starts_with("earlier-asks/"), "{id}");
-        }
-        // Its own uncommitted card is still its author's to commit.
+        let at = agent.card("1764579600002-bb").0;
+        assert!(at.starts_with("earlier-asks/"), "{at}");
+        // An uncommitted card gets the ask, and stays its author's to commit.
+        assert_eq!(agent.card("1764579600003-cc").0, "trips/changed/task.md");
         assert_eq!(agent.git(&["status", "--porcelain"]), "?? trips/changed/\n");
     }
 
@@ -813,7 +895,9 @@ mod tests {
         std::fs::write(agent.dir.path().join("agent.json"), desks).unwrap();
         let there = nora.path().join("_archive/trips/boat");
         std::fs::create_dir_all(&there).unwrap();
-        std::fs::write(there.join("task.md"), "From 1764579600123-aa11bb, `boat`.").unwrap();
+        let card = "From 1764579600123-aa11bb, `boat`.\n\n> Can you book the boat,\n> and sort \
+                    Nora’s lunch\n\n1. book the boat\n2. sort\n   lunch\n";
+        std::fs::write(there.join("task.md"), card).unwrap();
         agent.ask("1764579600123-aa11bb", open_ask());
         agent.ask("1764579600123-aa11", open_ask());
         agent.ask("boat", open_ask());
@@ -822,6 +906,54 @@ mod tests {
         assert_eq!(agent.run(), Ok(Some(3)));
         assert_eq!(card_files(&agent.desk()).len(), 3);
         assert!(agent.card("odd").1.contains("> not an object\n"));
+    }
+
+    #[test]
+    fn a_card_that_only_names_an_ask_gets_what_it_lacks() {
+        let agent = Agent::with_desk(true);
+        let ids = ["1764579600001-aa", "1764579600002-bb", "1764579600003-cc"];
+        agent.put_card(
+            "trips/named",
+            "processing",
+            &format!("\nAfter {}.\n", ids[0]),
+        );
+        let half = format!(
+            "\n{}: can you book the boat and sort Nora's lunch? Book the boat.\n",
+            ids[1]
+        );
+        agent.put_card("trips/half", "processing", &half);
+        agent.put_card("trips/over", "done", &format!("\nAfter {}.\n", ids[2]));
+        agent.git(&["add", "."]);
+        agent.git(&["commit", "-qm", "cards"]);
+        for id in ids {
+            agent.ask(id, open_ask());
+        }
+        assert_eq!(agent.run(), Ok(Some(3)));
+
+        let read = |at: &str| std::fs::read_to_string(agent.desk().join(at)).unwrap();
+        let named = read("trips/named/task.md");
+        assert!(
+            named.contains("> Can you book the boat | and sort"),
+            "{named}"
+        );
+        assert!(
+            named.contains("| sort-lunch | — | — | pending | — |"),
+            "{named}"
+        );
+        let half = read("trips/half/task.md");
+        assert!(
+            half.contains("| sort-lunch | — | — | pending | — |"),
+            "{half}"
+        );
+        assert!(
+            !half.contains("> Can you") && !half.contains("| book-the-boat |"),
+            "{half}"
+        );
+        // An open ask isn't left on a finished card, where nobody would see it.
+        assert!(!read("trips/over/task.md").contains("Can you"));
+        let own = std::fs::read_dir(agent.desk().join("earlier-asks")).unwrap();
+        assert_eq!(own.count(), 2, "track.md and one card");
+        assert_eq!(agent.git(&["status", "--porcelain"]), "");
     }
 
     #[test]
