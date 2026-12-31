@@ -77,6 +77,17 @@ struct Dialed {
     outcome: DialOutcome,
 }
 
+impl Dialed {
+    fn describe(&self) -> Value {
+        json!({
+            "call_id": self.placed.call_sid,
+            "to": self.to,
+            "from": self.placed.from,
+            "outcome": self.outcome.as_str(),
+        })
+    }
+}
+
 #[derive(Default)]
 struct Book {
     calls: HashMap<String, Dialed>,
@@ -198,6 +209,24 @@ impl Dialer {
         }
     }
 
+    /// Waits for a call being dialed now to have its call SID, or to have failed.
+    pub fn wait_dialed(&self) {
+        drop(lock(&self.placing));
+    }
+
+    /// The call `which` picks out by its SID and the key it was asked for under, if nobody
+    /// answered it: what became of it, with that key.
+    pub fn unanswered(&self, which: impl Fn(&str, Option<&str>) -> bool) -> Option<Value> {
+        let book = lock(&self.book);
+        let mut calls = book.calls.iter();
+        let (_, d) = calls.find(|(sid, d)| which(sid, d.key.as_deref()))?;
+        (d.outcome != DialOutcome::Answered).then(|| {
+            let mut call = d.describe();
+            call["key"] = json!(d.key);
+            call
+        })
+    }
+
     /// Waits until `deadline` for the call to stop ringing, and describes it.
     pub fn wait_outcome(&self, call_sid: &str, deadline: Instant) -> Option<Value> {
         let mut book = lock(&self.book);
@@ -205,12 +234,7 @@ impl Dialer {
             let d = book.calls.get(call_sid)?;
             let left = deadline.saturating_duration_since(Instant::now());
             if d.outcome != DialOutcome::Ringing || left.is_zero() {
-                return Some(json!({
-                    "call_id": call_sid,
-                    "to": d.to,
-                    "from": d.placed.from,
-                    "outcome": d.outcome.as_str(),
-                }));
+                return Some(d.describe());
             }
             book = self
                 .changed

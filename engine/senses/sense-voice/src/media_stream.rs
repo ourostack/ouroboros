@@ -64,6 +64,11 @@ impl ModelEvents for CallEvents {
         }
     }
 
+    fn catch_up(&self, call_id: &str) -> Vec<Value> {
+        let handler = self.handler.upgrade();
+        handler.map_or_else(Vec::new, |handler| handler.catch_up(call_id))
+    }
+
     fn on_link_lost(&self, call_id: &str) {
         if let Some(handler) = self.handler.upgrade() {
             handler.talk_lost(call_id);
