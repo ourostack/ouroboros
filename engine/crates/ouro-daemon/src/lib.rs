@@ -7870,6 +7870,8 @@ impl Daemon {
                 if heart::scheduler::is_occurrence(key)
                     && matches!(outcome, TurnOutcome::Completed { .. })
                     && (rest.decision(&hooks).is_some()
+                        // The answer is kept for the session's next turn instead.
+                        || matches!(&error, DaemonError::HistorySaveBusy { .. })
                         || checkpointed.borrow().as_ref() == Some(&saved)
                             && !matches!(&error, DaemonError::History { detail, .. }
                                 if detail.starts_with("stale session history generation "))) =>
