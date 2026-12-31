@@ -1,7 +1,8 @@
 import { createHash } from "crypto"
 import * as fs from "fs"
+import * as os from "os"
 import * as path from "path"
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { canInstallOuroV2, howToGetOuroV2, installOuroV2, type InstallOuroV2Deps } from "../../../heart/versioning/install-ouro-v2"
 
 vi.mock("crypto", async (original) => {
@@ -10,6 +11,10 @@ vi.mock("crypto", async (original) => {
 })
 
 const PUBLISHED = "60de939bc479afca7a8ed8f1218827f8451168a79ceb3e18ddb99f024dbc400b"
+
+let home = ""
+beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), "install-ouro-v2-")) })
+afterEach(() => fs.rmSync(home, { recursive: true, force: true }))
 
 /** Has the next file hash to what was published, since the real one is 30 MB. */
 function matches(): void {
@@ -22,7 +27,7 @@ function mac(over: Partial<InstallOuroV2Deps> = {}) {
   const deps: InstallOuroV2Deps = {
     platform: "darwin",
     arch: "arm64",
-    homeDir: "/home/sam",
+    homeDir: home,
     download: vi.fn(async (_url: string, file: string) => { folder = path.dirname(file); fs.writeFileSync(file, "release") }),
     run: async (program, args) => { ran.push([path.basename(program), ...args]) },
     ...over,
@@ -37,7 +42,7 @@ describe("installing ouro-v2", () => {
     await installOuroV2(deps)
     expect(vi.mocked(deps.download).mock.calls[0]![0]).toMatch(/^https:\/\/github\.com\/ourostack\/ouroboros\/releases\/download\/(v2-[^/]+)\/ouro-v2-\1-aarch64-apple-darwin\.tar\.gz$/)
     expect(ran.map(([program]) => program)).toEqual(["tar", "ouro-v2"])
-    expect(ran[1]).toEqual(["ouro-v2", "update", "--install-dir", path.join("/home/sam", ".local", "bin")])
+    expect(ran[1]).toEqual(["ouro-v2", "update", "--install-dir", path.join(home, ".local", "bin")])
     expect(fs.existsSync(folder())).toBe(false)
   })
 
@@ -51,7 +56,10 @@ describe("installing ouro-v2", () => {
   it("says so where there is none, and how to get it", async () => {
     await expect(installOuroV2(mac({ platform: "win32", arch: "x64" }).deps)).rejects.toThrow("there is none for win32 on x64")
     expect(canInstallOuroV2("win32", "x64")).toBe(false)
-    expect(canInstallOuroV2("linux", "x64")).toBe(true)
+    // Alpine has no glibc, and Debian 12 on Arm has one older than the program asks for.
+    expect([["x64", 34], ["x64", 31], ["x64", undefined], ["arm64", 39], ["arm64", 36]].map(([arch, glibc]) => canInstallOuroV2("linux", arch as string, () => glibc as number | undefined))).toEqual([true, false, false, true, false])
+    expect(canInstallOuroV2("darwin", "arm64", () => undefined)).toBe(true)
+    expect(canInstallOuroV2("linux", "x64")).toBe(Number(/^2\.(\d+)/.exec((process.report.getReport() as { header: { glibcVersionRuntime?: string } }).header.glibcVersionRuntime ?? "")?.[1] ?? 0) >= 34)
     expect(howToGetOuroV2(false)).toContain("#install-a-release")
     expect(howToGetOuroV2(true)).toBe("To install it, run: ouro update")
   })

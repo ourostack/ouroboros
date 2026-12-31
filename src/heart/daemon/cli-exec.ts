@@ -88,7 +88,7 @@ import {
 import { getDefaultModelForProvider, getProviderModelMismatchMessage } from "../provider-models"
 import { getOuroCliHome, buildChangelogCommand, compareCliVersions } from "../versioning/ouro-version-manager"
 import type { VersionIntent } from "../versioning/version-intent"
-import { howToGetOuroV2, INSTALL_OURO_V2 } from "../versioning/install-ouro-v2"
+import { canInstallOuroV2, howToGetOuroV2, INSTALL_OURO_V2 } from "../versioning/install-ouro-v2"
 import { SELF_UPDATE_FAILURE_OUTCOMES } from "../versioning/update-state"
 import { isTarballNotServedYet, ReleaseInstallError } from "../versioning/release-sources"
 import { CLI_UPDATE_CHECK_TIMEOUT_MS, type CheckForUpdateResult } from "../versioning/update-checker"
@@ -1190,16 +1190,18 @@ export async function getOuroV2(effect: string, deps: OuroCliDeps): Promise<bool
   try {
     await deps.installOuroV2()
   } catch (error) {
-    throw Object.assign(new Error(`ouro-v2, which runs agents here, couldn't be installed, so ${effect}: ${error instanceof Error ? error.message : String(error)}.\nTry again, or install it yourself: ${INSTALL_OURO_V2}`), { code: "v2-missing" })
+    // Node's "fetch failed" keeps what went wrong, such as a refused connection, in its cause.
+    const { message, cause } = error as Error & { cause?: { message?: string } }
+    throw Object.assign(new Error(`ouro-v2, which runs agents here, couldn't be installed, so ${effect}: ${message}${cause?.message ? ` (${cause.message})` : ""}.\nTry again, or install it yourself: ${INSTALL_OURO_V2}`), { code: "v2-missing" })
   }
   return true
 }
 
-/** The error for a command that needs ouro-v2 where it isn't installed. It is here because the Ouro AX census looks for a card's codes in this file. */
-export function v2Missing(why: string, effect: string, run: string): Error {
+/** The error for a command that needs ouro-v2 where it isn't installed. `ouro update` installs it only for an agent here. It is here because the Ouro AX census looks for a card's codes in this file. */
+export function v2Missing(why: string, effect: string, run: string, updateInstalls = canInstallOuroV2()): Error {
   const message = [
     `${why}, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so ${effect}.`,
-    howToGetOuroV2(),
+    howToGetOuroV2(updateInstalls),
     `If it is installed somewhere else, add its folder to PATH, or run it from there: <path to ouro-v2> ${run}`,
   ].join("\n")
   return Object.assign(new Error(message), { code: "v2-missing" })
@@ -1394,7 +1396,7 @@ async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" | "v2.
   if (exitCode === null) {
     // The error is logged too, so it leaves out what was typed: that may be what someone searched an agent's memory for.
     const bundle = agent ? ` --bundle ${shellArg(agentBundleRoot(agent, deps))}` : ""
-    throw v2Missing(`ouro-v2 does \`ouro ${name}\``, "it can't run", `${name} <the rest of what you typed, without --agent>${bundle}`)
+    throw v2Missing(`ouro-v2 does \`ouro ${name}\``, "it can't run", `${name} <the rest of what you typed, without --agent>${bundle}`, ...(agent ? [] : [false]))
   }
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
@@ -2641,9 +2643,9 @@ async function resolveHatchInput(command: Extract<OuroCliCommand, { kind: "hatch
 
 /**
  * Whether a new agent belongs on ouro-v2: v1's daemon runs no agent here (by the rule `ouro up` follows), or there are no
- * agents yet. With `install`, ouro-v2 is there afterwards.
+ * agents yet. With `install`, ouro-v2 is there afterwards. A new computer gets v1 for a provider only v1 has.
  */
-async function hatchesOnV2(deps: OuroCliDeps, install = true): Promise<boolean> {
+async function hatchesOnV2(deps: OuroCliDeps, install = true, provider?: string): Promise<boolean> {
   // The switch keeps a test that gives no stand-in away from the agents of the machine that runs it.
   if (!deps.findOuroV2 && (globalThis as Record<symbol, unknown>)[Symbol.for("ouro.test.noRealOuroV2")]) return false
   const bundlesRoot = (await import("./v2-lifecycle")).bundlesRootOf(deps)
@@ -2651,7 +2653,8 @@ async function hatchesOnV2(deps: OuroCliDeps, install = true): Promise<boolean> 
   if (!v2Only && anyAgentIn(bundlesRoot)) return false
   /* v8 ignore next -- production default: tests stand in for the installed program @preserve */
   if ((deps.findOuroV2 ?? findOuroV2Binary)()) return true
-  if (install ? await getOuroV2("no agent was made", deps) : deps.installOuroV2) return true
+  const onlyV1 = !v2Only && provider !== undefined && !(V2_PROVIDERS as readonly string[]).includes(provider.trim())
+  if (!onlyV1 && (install ? await getOuroV2("no agent was made", deps) : deps.installOuroV2)) return true
   if (!v2Only) return false
   throw Object.assign(new Error([
     "The agents on this machine run on ouro-v2, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so a new agent can't be hatched. Nothing was changed.",
@@ -2850,6 +2853,7 @@ async function bringUpOnV2(agent: string, provider: AgentProvider, credentialKep
 async function hatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, answers: HatchAnswers, deps: OuroCliDeps): Promise<string> {
   const input = await resolveHatchOnV2(command, answers, deps)
   const { agentName, provider } = input
+  await hatchesOnV2(deps)
   const { vaultLocked } = await deps.runHatchFlow!(input)
   await performSystemSetup(deps)
   if (vaultLocked) {
@@ -11231,7 +11235,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     // Read once, here: a pipe can't be read twice.
     const answers: HatchAnswers = command.answersFile ? readHatchAnswers(command.answersFile) : {}
     if (answers.forOuroV2) return handHatchToOuroV2(command, answers, deps)
-    if (await hatchesOnV2(deps)) return hatchOnV2(command, answers, deps)
+    if (await hatchesOnV2(deps, false, command.provider ?? answers.provider)) return hatchOnV2(command, answers, deps)
 
     const hatchInput = await resolveHatchInput(command, answers, deps)
     const result = await hatchRunner(hatchInput)

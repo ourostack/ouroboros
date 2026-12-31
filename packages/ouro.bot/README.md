@@ -6,7 +6,7 @@
 
 ## New here?
 
-Run `npx ouro.bot@latest` to make your first agent ([what you need first](https://github.com/ourostack/ouroboros#install-v2)). Ouroboros has two engines. On a computer with no agents yet it installs v2 and makes yours on that. v1 takes survival fixes only.
+Run `npx ouro.bot@latest` to make your first agent ([what you need first](https://github.com/ourostack/ouroboros#install-v2)). Ouroboros has two engines. On a Mac or a recent Linux with no agents yet (WSL2 too), it installs v2 and makes yours on that. v1 takes survival fixes only.
 
 [What state each engine is in, and which to pick](https://github.com/ourostack/ouroboros#two-engines-one-bundle-format) · [Moving an agent from v1 to v2, and back](https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md)
 

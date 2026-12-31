@@ -397,8 +397,8 @@ describe("which engine a new agent gets", () => {
   })
 
   it("makes no agent when ouro-v2 can't be installed, and says why", async () => {
-    const { done } = run(["hatch", "--answers", answersFile(ANSWERS)], { findOuroV2: () => null, installOuroV2: async () => { throw new Error("HTTP 503 from github.com") } })
-    await expect(done).rejects.toMatchObject({ code: "v2-missing", message: expect.stringMatching(/so no agent was made: HTTP 503 from github\.com\.\nTry again, or .*#install-a-release/) })
+    const { done } = run(["hatch", "--answers", answersFile(ANSWERS)], { findOuroV2: () => null, installOuroV2: async () => { throw Object.assign(new Error("fetch failed"), { cause: new Error("connect ECONNREFUSED") }) } })
+    await expect(done).rejects.toMatchObject({ code: "v2-missing", message: expect.stringMatching(/so no agent was made: fetch failed \(connect ECONNREFUSED\)\.\nTry again, or .*#install-a-release/) })
     expect(fs.readdirSync(bundlesRoot)).toEqual([])
   })
 
@@ -408,6 +408,15 @@ describe("which engine a new agent gets", () => {
     const { done, deps } = run(["hatch", "--answers", answersFile({ ...ANSWERS, helpWith: "travel" })], { captureV2Command, installOuroV2: async () => { installed = true } })
     await done
     expect(deps.runV2Command).toHaveBeenCalledWith("hatch", expect.anything(), { aboutAgent: "Ada" })
+  })
+
+  it("installs nothing until the answers are good, and nothing for a provider only v1 has", async () => {
+    const installOuroV2 = vi.fn()
+    const over = { findOuroV2: () => null, installOuroV2 }
+    await expect(run(["hatch", "--answers", answersFile({ ...ANSWERS, agentName: "../Ada" })], over).done).rejects.toThrow("Nothing was changed")
+    const runHatchFlow = vi.fn(async () => { throw new Error("on v1") }) as unknown as OuroCliDeps["runHatchFlow"]
+    await expect(run(["hatch", "--answers", answersFile({ ...ANSWERS, provider: "azure", credentials: { apiKey: "k", endpoint: "https://e", deployment: "d" } })], { ...over, runHatchFlow }).done).rejects.toThrow("on v1")
+    expect(installOuroV2).not.toHaveBeenCalled()
   })
 
   it("stays v1 beside an agent on v1, and installs nothing", async () => {
