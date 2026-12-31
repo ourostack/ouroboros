@@ -5,6 +5,7 @@ import { prepareCodingContextPack } from "./context-pack"
 import type { ToolContext, ToolDefinition } from "../tools-base"
 import { canSendCodingInput } from "../mcp-write-guard"
 import { withCode } from "../tool-error-code"
+import { TURN_ENV, turnEnv } from "../mcp-write-guard"
 import { getAgentRoot } from "../../heart/identity"
 import { advanceObligation, createObligation, findPendingObligationForOrigin } from "../../arc/obligations"
 import { appendEvolutionTraceEvent, checkEvolutionCaseOpen, recordEvolutionDelegation, type EvolutionCaseCheck } from "../../arc/evolution"
@@ -338,6 +339,7 @@ export const codingToolDefinitions: ToolDefinition[] = [
         workdir,
         prompt,
         taskRef,
+        turn: turnEnv(ctx)[TURN_ENV],
       }
       const rawBackend = optionalArg(args, "backend")
       if (rawBackend) {

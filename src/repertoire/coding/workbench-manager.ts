@@ -2,6 +2,7 @@ import * as fs from "fs"
 import * as path from "path"
 
 import { emitNervesEvent } from "../../nerves/runtime"
+import { TURN_ENV } from "../mcp-write-guard"
 import { buildCodingPrompt } from "./spawner"
 import type {
   CodingActionResult,
@@ -90,8 +91,17 @@ function sessionNameForRequest(request: CodingSessionRequest, nowIso: string): s
   ].join("-")
 }
 
-function commandForRunner(runner: CodingRunner): string {
-  return runner === "claude" ? "claude" : "codex"
+/**
+ * The command Workbench runs. The turn goes in the runner's own settings, because resuming a session keeps its runner's
+ * arguments and drops everything before them. Every special character has a backslash because Workbench's parser, unlike a
+ * shell, also reads backslashes inside single quotes.
+ */
+function commandForRunner(runner: CodingRunner, turn?: string): string {
+  if (turn === undefined) return runner
+  const settings = runner === "claude"
+    ? ["--settings", JSON.stringify({ env: { [TURN_ENV]: turn } })]
+    : ["-c", `shell_environment_policy.set.${TURN_ENV}=${JSON.stringify(turn)}`]
+  return [runner, ...settings].map((word) => word.replace(/[^\w./:=,-]/gu, "\\$&")).join(" ")
 }
 
 function runnerFromWorkbenchSession(session: WorkbenchSession, fallback: CodingRunner): CodingRunner {
@@ -210,7 +220,7 @@ export class WorkbenchCodingSessionManager implements CodingSessionManagerApi, R
     const result = await this.client.createCodingSession({
       owner: normalizedRequest.parentAgent,
       name,
-      command: commandForRunner(normalizedRequest.runner),
+      command: commandForRunner(normalizedRequest.runner, normalizedRequest.turn),
       workingDirectory: normalizedRequest.workdir,
       prompt,
       group: path.basename(normalizedRequest.workdir),
