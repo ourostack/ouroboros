@@ -3265,6 +3265,7 @@ mod tests {
             at_ms: 1,
             pid: 42,
             back: false,
+            ..Default::default()
         };
         let status = |engine: &str, plugins: Value| {
             json!({

@@ -1,1 +1,2 @@
 - A new release runs on a Mac within about two minutes of being published, even while the agent works. Its running work carries on after the restart, however many releases come out in a row, and a phone call still ends first.
+- A release that crashes at every start no longer ends the work that was running: once the build from before is back, each running turn goes on and finishes.

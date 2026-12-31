@@ -114,8 +114,8 @@ pub use schema::SCHEMA_VERSION;
 pub use store::{
     ArcStore, KIND_CARES, KIND_CONTEXT_LOSS_SENTINEL, KIND_EPISODES, KIND_EVOLUTION_CASES,
     KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS,
-    KIND_PRESENCE, KIND_SCHEDULED_TASKS, Lane, Record, Records, TYPED_KINDS, Tx, bundle_db_path,
-    not_live_db,
+    KIND_PRESENCE, KIND_SCHEDULED_TASKS, Lane, OnTrial, Record, Records, TYPED_KINDS, Tx,
+    bundle_db_path, not_live_db,
 };
 pub use store::{PRIVATE_STATE, close_state};
 pub use util::day_from_ms;

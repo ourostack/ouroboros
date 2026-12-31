@@ -170,6 +170,44 @@ pub(crate) struct Restarting {
     /// `tag` is the build from before the update, which the job has put back.
     #[serde(default)]
     pub back: bool,
+    /// The commit of the last build that ran well on every agent, which isn't `from` when an urgent
+    /// release was installed over one still on trial. Empty when an older build wrote this.
+    #[serde(default)]
+    pub proven: String,
+    /// The agents seen running well on `commit`.
+    #[serde(default)]
+    pub well: BTreeSet<String>,
+}
+
+impl Restarting {
+    /// Whether `agent`, on the build `on`, runs one that the job doesn't know to run well there.
+    fn unproven(&self, agent: &str, on: &str) -> bool {
+        let proven = match (&*self.proven, self.back) {
+            ("", true) => &self.commit,
+            ("", false) => &self.from,
+            (proven, _) => proven,
+        };
+        on != proven && !(on == self.commit && self.well.contains(agent))
+    }
+}
+
+/// Whether `agent`'s daemon, on the build `on`, is on trial: a turn's start on it says nothing
+/// against the turn, since launchd starts a release that crashes again and again. It lasts from the
+/// install until the job has seen the agent run well or has put the build back, and ends with the
+/// job's own process however that ends.
+fn on_trial(state: State, agent: &str, on: &str, run: launchd::Runner<'_>) -> bool {
+    // Its own record first, so launchd is only asked during an update.
+    let unproven = |now: &Restarting| now.unproven(agent, on);
+    state.restarting.as_ref().is_some_and(unproven) && restarting(state, run).is_some()
+}
+
+/// [`on_trial`] for this process, as `agent`'s daemon, asked afresh each time.
+pub(crate) fn trial_of(agent: &str) -> ouro_arc::OnTrial {
+    let agent = agent.to_string();
+    std::sync::Arc::new(move || {
+        let state = read_state(crate::user_home_dir().as_deref());
+        on_trial(state, &agent, ouro_core::build::commit(), &launchd::system)
+    })
 }
 
 /// The release this machine's job is moving agents onto now.
@@ -521,6 +559,11 @@ fn restart_onto(
                 // With no line to check, nothing says it runs well.
                 if !before.is_empty() {
                     watch.well.insert((agent.name.clone(), commit.to_string()));
+                    let mut state = host.state();
+                    if let Some(now) = state.restarting.as_mut().filter(|r| r.commit == commit) {
+                        now.well.insert(agent.name.clone());
+                        host.save(&state);
+                    }
                 }
                 checked.push(agent.name.clone());
             }
@@ -785,6 +828,12 @@ impl Watch {
             tries: State::default(),
             well: BTreeSet::new(),
         }
+    }
+
+    /// The agents seen running well on `commit`.
+    fn well_on(&self, commit: &str) -> BTreeSet<String> {
+        let on = self.well.iter().filter(|(_, on)| on == commit);
+        on.map(|(agent, _)| agent.clone()).collect()
     }
 
     /// Installs an urgent release over what is installed, if there is one. Until its files are in
@@ -1174,6 +1223,7 @@ fn finish(
         proven,
     } = this;
     let cut = *cut;
+    let known_good = proven.as_ref().map_or(from_commit, |(_, commit)| commit);
     let build = host.installed();
     if let Some((_, commit)) = &build {
         state.restarting = Some(Restarting {
@@ -1183,6 +1233,8 @@ fn finish(
             at_ms: host.now_ms(),
             pid: std::process::id(),
             back: false,
+            proven: known_good.clone(),
+            well: watch.well_on(commit),
         });
         host.save(&state);
     }
@@ -1198,7 +1250,7 @@ fn finish(
     let halt = match checked {
         Ok(mut checked) => {
             state = State {
-                restarting: state.restarting,
+                restarting: host.state().restarting,
                 ..State::default()
             };
             host.save(&state);
@@ -1272,6 +1324,8 @@ fn finish(
                 at_ms: host.now_ms(),
                 pid: std::process::id(),
                 back: true,
+                proven: known_good.clone(),
+                well: watch.well_on(from_commit),
             });
             host.save(&state);
             // A build that failed is not left running until its turns end.
@@ -2134,6 +2188,17 @@ mod tests {
         /// Doctor's lines on the old release and on the new one, instead of the usual ones.
         line_change: RefCell<Option<[Areas; 2]>>,
         steps: RefCell<Vec<String>>,
+        /// Each change of the build the first agent runs and whether that is on trial.
+        trials: RefCell<Vec<(String, bool)>>,
+    }
+
+    /// launchd, running the update job as process `pid`, or not at all.
+    fn job_as(pid: Option<u32>) -> impl Fn(&str, &[&str]) -> Result<String, String> {
+        move |program, _| match (program, pid) {
+            ("id", _) => Ok("501\n".into()),
+            (_, Some(pid)) => Ok(format!("job = {{\n\tstate = running\n\tpid = {pid}\n}}")),
+            _ => Err("Could not find service".into()),
+        }
     }
 
     impl World {
@@ -2190,7 +2255,23 @@ mod tests {
                 hold_during_checks: RefCell::default(),
                 line_change: RefCell::default(),
                 steps: RefCell::default(),
+                trials: RefCell::default(),
             }
+        }
+
+        fn note_trial(&self) {
+            let agent = self.agent();
+            let on = self.on(&agent);
+            let job = job_as(Some(std::process::id()));
+            let now = on_trial(self.state(), &agent.name, &on, &job);
+            let mut trials = self.trials.borrow_mut();
+            if trials.last() != Some(&(on.clone(), now)) {
+                trials.push((on, now));
+            }
+        }
+
+        fn on_trial(&self) -> Vec<(String, bool)> {
+            self.trials.borrow().clone()
         }
 
         fn minute(&self) -> u64 {
@@ -2230,6 +2311,7 @@ mod tests {
         }
         fn pause(&self, time: Duration) {
             let ms = u64::try_from(time.as_millis()).unwrap();
+            self.note_trial();
             if self.minute() >= self.peek_at && self.peeked.borrow().is_none() {
                 *self.peeked.borrow_mut() = Some(self.state());
             }
@@ -2390,6 +2472,7 @@ mod tests {
                 });
             assert_eq!(now, Some((format!("commit-of-{tag}"), back == Some(true))));
             self.step(&format!("restart onto {tag}"));
+            self.note_trial();
             if self.down == Some("during") {
                 self.stopped.set(true);
                 return Err("no new daemon answered".into());
@@ -2680,6 +2763,89 @@ mod tests {
                 assert_eq!((failed.tag.as_str(), failed.from.as_str()), (NEWER, NEW));
                 assert_eq!(*world.installed.borrow(), NEW);
             }
+        }
+    }
+
+    #[test]
+    fn a_release_is_on_trial_until_the_agent_runs_well_on_it_or_it_is_put_back() {
+        let on = |build: &str, trial| (format!("commit-of-{build}"), trial);
+        for good in [true, false] {
+            let mut world = World::new(good);
+            // Keeps the job busy after it has seen the first agent.
+            world.busy_neighbour = true;
+            world.may_cut = true;
+            run(&world);
+            let after = if good { NEW } else { OLD };
+            assert_eq!(world.on_trial(), [on(NEW, true), on(after, false)]);
+        }
+    }
+
+    #[test]
+    fn a_build_put_back_before_it_was_known_good_is_still_on_trial() {
+        let of = |build: &str| format!("commit-of-{build}");
+        // An urgent release went over one that nobody had seen run well yet, and came back off.
+        let mut now = Restarting {
+            commit: of(NEW),
+            from: of(NEWER),
+            proven: of(OLD),
+            back: true,
+            ..Default::default()
+        };
+        assert!(now.unproven("slugger", &of(NEW)) && now.unproven("slugger", &of(NEWER)));
+        assert!(!now.unproven("slugger", &of(OLD)));
+        now.well.insert("slugger".into());
+        assert!(!now.unproven("slugger", &of(NEW)) && now.unproven("twin", &of(NEW)));
+
+        // An older job says only which build it installs, and over which.
+        for (back, good, new) in [(false, OLD, NEW), (true, NEW, OLD)] {
+            let old = json!({"tag": NEW, "commit": of(NEW), "from": of(OLD), "at_ms": 1,
+                "pid": 1, "back": back});
+            let old: Restarting = serde_json::from_value(old).unwrap();
+            assert!(!old.unproven("slugger", &of(good)));
+            assert!(old.unproven("slugger", &of(new)));
+        }
+    }
+
+    #[test]
+    fn an_update_job_that_dies_during_a_trial_leaves_no_turn_without_a_limit() {
+        for after in [None, Some(43)] {
+            let dir = tempfile::tempdir().unwrap();
+            let job = std::sync::Arc::new(std::sync::Mutex::new(Some(42)));
+            let runs = std::sync::Arc::clone(&job);
+            let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+            let store = store.with_trial(std::sync::Arc::new(move || {
+                let restarting = Some(Restarting {
+                    commit: NEW.into(),
+                    from: OLD.into(),
+                    pid: 42,
+                    ..Default::default()
+                });
+                let state = State {
+                    restarting,
+                    ..State::default()
+                };
+                on_trial(state, "slugger", NEW, &job_as(*runs.lock().unwrap()))
+            }));
+            let message = ouro_arc::InboundEvent {
+                transport: "test",
+                idempotency_key: "k",
+                payload: &json!({}),
+            };
+            store.record_inbound(&message, 1).unwrap();
+            let start = || {
+                let started = store.begin_turn("k", 3, 10).unwrap();
+                store.recover_incomplete(3).unwrap();
+                started
+            };
+            for attempt in 1..=5 {
+                assert_eq!(start(), ouro_arc::TurnStart::Started { attempt });
+            }
+            *job.lock().unwrap() = after;
+            for attempt in 6..=8 {
+                assert_eq!(start(), ouro_arc::TurnStart::Started { attempt });
+            }
+            let turn = store.turn_attempt("k").unwrap().unwrap();
+            assert_eq!(turn.status, ouro_arc::TurnStatus::Abandoned);
         }
     }
 

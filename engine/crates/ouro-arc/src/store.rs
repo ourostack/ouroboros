@@ -472,7 +472,12 @@ pub struct ArcStore {
     snapshot_read_failures: Arc<AtomicUsize>,
     pub(crate) receipt_gate: Arc<Mutex<crate::receipts::ReceiptState>>,
     pub(crate) direct_approval: Option<Arc<crate::runtime::DirectApproval>>,
+    pub(crate) on_trial: Option<OnTrial>,
 }
+
+/// Whether the build this process runs is on trial: an update installed it and hasn't seen it run
+/// well yet.
+pub type OnTrial = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl Clone for ArcStore {
     fn clone(&self) -> Self {
@@ -483,6 +488,7 @@ impl Clone for ArcStore {
             snapshot_read_failures: Arc::clone(&self.snapshot_read_failures),
             receipt_gate: Arc::clone(&self.receipt_gate),
             direct_approval: self.direct_approval.clone(),
+            on_trial: self.on_trial.clone(),
         }
     }
 }
@@ -772,7 +778,15 @@ impl ArcStore {
             snapshot_read_failures: Arc::new(AtomicUsize::new(0)),
             receipt_gate: crate::receipts::shared_receipts(path),
             direct_approval: None,
+            on_trial: None,
         }
+    }
+
+    /// Asks `on_trial` at each start of a turn, and doesn't count the start towards the turn's
+    /// limit when it says yes.
+    pub fn with_trial(mut self, on_trial: OnTrial) -> Self {
+        self.on_trial = Some(on_trial);
+        self
     }
 
     #[doc(hidden)]

@@ -1224,6 +1224,7 @@ pub struct Daemon {
     state: OnceLock<Arc<SharedState>>,
     /// This machine's id; asked for once the state opens unless given.
     machine: Option<String>,
+    on_trial: Option<ouro_arc::OnTrial>,
     copies: hands::tools::CopiesSlot,
     /// Serializes cold initialization of [`Self::state`] (and cold [`Self::open_arc_readonly`]
     /// checks) so concurrent callers inside one daemon open a single shared SQLite connection.
@@ -2801,6 +2802,7 @@ impl Daemon {
             policy: PolicyEngine::default(),
             state: OnceLock::new(),
             machine: None,
+            on_trial: None,
             copies: Arc::default(),
             state_init: Mutex::new(()),
             sense_host: Arc::clone(&sense_host),
@@ -2946,6 +2948,13 @@ impl Daemon {
     /// Runs as machine `id` rather than the one `~/.ouro-cli/machine.json` names.
     pub fn with_machine(mut self, id: &str) -> Self {
         self.machine = Some(id.into());
+        self
+    }
+
+    /// Doesn't count a turn's start towards [`MAX_TURN_ATTEMPTS`] while `on_trial` says that an
+    /// update is still finding out whether this build runs well.
+    pub fn with_trial(mut self, on_trial: ouro_arc::OnTrial) -> Self {
+        self.on_trial = Some(on_trial);
         self
     }
 
@@ -3210,7 +3219,11 @@ impl Daemon {
         if let Some(s) = self.state.get() {
             return Ok(s);
         }
-        let arc = Arc::new(ArcStore::open_bundle(self.bundle().root())?);
+        let mut arc = ArcStore::open_bundle(self.bundle().root())?;
+        if let Some(on_trial) = &self.on_trial {
+            arc = arc.with_trial(Arc::clone(on_trial));
+        }
+        let arc = Arc::new(arc);
         // Before anything is made here, so a copied database's rows aren't taken for this one's.
         let machine = self.machine.clone();
         if let Some(machine) = machine.or_else(|| ouro_core::turn::local_machine_id().ok()) {

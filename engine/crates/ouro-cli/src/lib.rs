@@ -2899,7 +2899,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 )));
             }
         };
-        let mut daemon = daemon;
+        let mut daemon = daemon.with_trial(auto_update::trial_of(&agent));
         daemon.watch_for_exit();
         if !uses_synthetic {
             prepare_desk(&daemon, DESK_AT_START);
