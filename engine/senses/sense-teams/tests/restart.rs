@@ -97,7 +97,7 @@ fn until(done: impl Fn() -> bool) {
     }
 }
 
-fn webhook(staging: &Path, sink: &Arc<Sink>) -> Webhook {
+fn webhook<S: InboundSink>(staging: &Path, sink: &Arc<S>) -> Webhook {
     let mut stager = StagerConfig::new(staging.to_path_buf());
     stager.allow_loopback_http = true;
     Webhook::new(
@@ -111,7 +111,7 @@ fn webhook(staging: &Path, sink: &Arc<Sink>) -> Webhook {
             stager,
             Arc::new(StaticToken("bot-token".into())),
         )),
-        Arc::clone(sink) as Arc<dyn InboundSink>,
+        Arc::<S>::clone(sink),
         Arc::new(NullSink),
     )
 }
@@ -199,19 +199,28 @@ fn next_inbound(host: &MockHost, timeout: Duration) -> Option<InboundParams> {
 }
 
 /// The real process: it answers 200 with the host away, is killed, and the next one, with a
-/// host, hands each message over. The one after that has nothing left to hand over.
+/// host, hands the message over. The one after that has nothing left to hand over.
 #[test]
-fn a_killed_sense_loses_no_message_it_answered_200() {
+fn a_killed_sense_loses_no_file_it_answered_200() {
+    survives_a_kill(|fake| with_file(fake, "f1", "read this"), "read this");
+}
+
+#[test]
+fn a_killed_sense_loses_no_words_sent_while_the_host_was_away() {
+    survives_a_kill(|fake| message(&fake.url, "t1", "and this"), "and this");
+}
+
+fn survives_a_kill(act: impl Fn(&Fake) -> Value, text: &str) {
     let dir = tempfile::tempdir().unwrap();
     let fake = Fake::start();
     fake.serve_file("/plan.txt", b"synthetic plan");
     let (mut process, url) = start_without_a_host(dir.path(), &fake);
-    assert_eq!(post_to(&url, &with_file(&fake, "f1", "read this")), 200);
-    assert_eq!(post_to(&url, &message(&fake.url, "t1", "and this")), 200);
+    let act = act(&fake);
+    assert_eq!(post_to(&url, &act), 200);
     process.0.kill().unwrap();
     process.0.wait().unwrap();
 
-    for expected in [vec!["and this", "read this"], vec![]] {
+    for expected in [Some(text), None] {
         let (host, connector) = MockHost::new("secret", Limits::default(), true);
         let mut cfg = TeamsConfig::new(APP_ID, "127.0.0.1:0", dir.path().join("staging"));
         cfg.allow_loopback_http = true;
@@ -225,17 +234,15 @@ fn a_killed_sense_loses_no_message_it_answered_200() {
         )
         .unwrap();
         assert!(sense.client().wait_connected(T));
-        let mut got = vec![];
-        for _ in &expected {
+        if let Some(text) = expected {
             let inbound = next_inbound(&host, T).expect("a message Teams got a 200 for is gone");
-            if said(&inbound) == "read this" {
-                let path = inbound.attachments[0].path.as_deref().unwrap();
-                assert_eq!(std::fs::read(path).unwrap(), b"synthetic plan");
+            assert_eq!(said(&inbound), text);
+            assert_eq!(inbound.attachments.is_empty(), act["attachments"].is_null());
+            for file in &inbound.attachments {
+                let read = std::fs::read(file.path.as_deref().unwrap());
+                assert_eq!(read.unwrap(), b"synthetic plan");
             }
-            got.push(said(&inbound));
         }
-        got.sort();
-        assert_eq!(got, expected);
         assert_eq!(next_inbound(&host, QUIET), None, "handed over twice");
         assert!(kept(&dir.path().join("staging")).is_empty());
         sense.stop();
@@ -393,4 +400,57 @@ fn a_message_too_big_for_the_link_never_reaches_it() {
     assert_eq!(post(&hook, &act), 500);
     assert_eq!(*sink.tries.lock().unwrap(), 0);
     assert!(kept(staging.path()).is_empty());
+}
+
+/// A host link that hits a bug on one message.
+#[derive(Default)]
+struct Buggy {
+    tries: Mutex<usize>,
+    taken: Sink,
+}
+
+impl InboundSink for Buggy {
+    fn send_inbound(&self, params: &InboundParams) -> Result<InboundAck, ClientError> {
+        if said(params) == "bad" {
+            *self.tries.lock().unwrap() += 1;
+            panic!("synthetic bug");
+        }
+        self.taken.send_inbound(params)
+    }
+}
+
+/// In a process of its own, because a sense's panic ends the process.
+#[test]
+fn a_bug_on_one_message_ends_neither_the_sense_nor_the_others() {
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "restart::one_bad_message"])
+        .arg("--nocapture")
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&child.stdout);
+    let err = String::from_utf8_lossy(&child.stderr);
+    assert!(
+        child.status.success() && out.contains("the rest arrived"),
+        "{}: {out}\n{err}",
+        child.status
+    );
+}
+
+#[test]
+#[ignore = "runs in its own process with the sense's fatal panic hook"]
+fn one_bad_message() {
+    ouro_sense_sdk::panics::end_process_on_panic();
+    let staging = tempfile::tempdir().unwrap();
+    let fake = Fake::start();
+    fake.serve_file("/plan.txt", b"synthetic plan");
+    let sink = Arc::new(Buggy::default());
+    let hook = webhook(staging.path(), &sink);
+    assert_eq!(post(&hook, &with_file(&fake, "f1", "bad")), 200);
+    until(|| *sink.tries.lock().unwrap() == 3);
+    assert_eq!(post(&hook, &with_file(&fake, "f2", "good")), 200);
+    until(|| sink.taken.texts() == ["good"]);
+    std::thread::sleep(QUIET);
+    assert_eq!(*sink.tries.lock().unwrap(), 3, "left for the next start");
+    assert_eq!(kept(staging.path()).len(), 1);
+    println!("the rest arrived");
 }
