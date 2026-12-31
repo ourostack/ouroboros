@@ -1464,11 +1464,65 @@ fn rollback_swapped(swapped: &[SwappedBinary]) -> Vec<String> {
     issues
 }
 
+/// Moves what is in `from` into `to`, all or nothing. Windows won't move a folder with a running
+/// program in it, but moves the program itself.
+#[cfg(windows)]
+fn move_files(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut moved = Vec::new();
+    let all = std::fs::read_dir(from)?.try_for_each(|entry| {
+        let entry = entry?;
+        let new = to.join(entry.file_name());
+        // Renaming would replace it, and it may be the only copy of a build.
+        if new.try_exists()? {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        std::fs::rename(entry.path(), &new)?;
+        moved.push((entry.path(), new));
+        Ok(())
+    });
+    if all.is_err() {
+        for (old, new) in moved {
+            let _ = std::fs::rename(new, old);
+        }
+    }
+    all
+}
+
+/// Moves the kept build and its hold to `aside`, and leaves `kept` empty.
+fn set_kept_aside(kept: &Path, aside: &Path) -> std::io::Result<()> {
+    match std::fs::rename(kept, aside) {
+        Ok(()) => std::fs::create_dir(kept).inspect_err(|_| {
+            let _ = std::fs::rename(aside, kept);
+        }),
+        #[cfg(windows)]
+        Err(_) => {
+            std::fs::create_dir(aside)?;
+            move_files(kept, aside).inspect_err(|_| {
+                let _ = std::fs::remove_dir(aside);
+            })
+        }
+        #[cfg(not(windows))]
+        Err(e) => Err(e),
+    }
+}
+
 fn restore_kept_folder(kept: &Path, aside: Option<&Path>) -> Vec<String> {
     let Some(aside) = aside else {
         return Vec::new();
     };
-    match std::fs::remove_dir(kept).and_then(|()| std::fs::rename(aside, kept)) {
+    let put_back = || {
+        let moved = std::fs::rename(aside, kept);
+        #[cfg(windows)]
+        let moved = moved.or_else(|_| {
+            std::fs::create_dir(kept)?;
+            move_files(aside, kept)?;
+            std::fs::remove_dir(aside)
+        });
+        moved
+    };
+    // Refuses a folder that still holds the build being replaced.
+    let restored = std::fs::remove_dir(kept).and_then(|()| put_back());
+    match restored {
         Ok(()) => Vec::new(),
         Err(e) => vec![format!(
             "cannot restore the previous build and hold from {}: {e}; they remain there",
@@ -1583,18 +1637,10 @@ pub fn install_binaries_atomically(
 
     let kept_before = if keep {
         let aside = install_dir.join(format!(".ouro-v2-previous.{transaction}.bak"));
-        if let Err(e) = std::fs::rename(&kept, &aside) {
+        if let Err(e) = set_kept_aside(&kept, &aside) {
             let issues = rollback_swapped(&swapped);
             return Err(format!(
                 "cannot preserve the previous build and hold: {e}; rollback issues: {}",
-                issues.join("; ")
-            ));
-        }
-        if let Err(e) = std::fs::create_dir(&kept) {
-            let restored = std::fs::rename(&aside, &kept).err();
-            let issues = rollback_swapped(&swapped);
-            return Err(format!(
-                "cannot stage the kept build: {e}; restore error: {restored:?}; rollback issues: {}",
                 issues.join("; ")
             ));
         }
@@ -4796,6 +4842,35 @@ pub(crate) mod tests {
         );
         assert!(!dir.path().join("ouro-v2.bak").exists());
         assert!(previous::kept(dir.path()).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_update_goes_on_while_a_daemon_still_runs_the_kept_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("ouro-v2{}", std::env::consts::EXE_SUFFIX);
+        let kept = previous::folder(dir.path());
+        std::fs::create_dir_all(&kept).unwrap();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        std::fs::copy(system.join("ping.exe"), kept.join(&name)).unwrap();
+        let mut daemon = Command::new(kept.join(&name))
+            .args(["-n", "120", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let old = [b"old".as_slice(), ouro_arc::compatibility::stamp()].concat();
+        std::fs::write(dir.path().join(&name), &old).unwrap();
+        let new = [b"new".as_slice(), ouro_arc::compatibility::stamp()].concat();
+        let staged = dir.path().join("staged");
+        std::fs::write(&staged, &new).unwrap();
+        let done = install_binaries_atomically(dir.path(), &[(name.clone(), staged)], true);
+        let running = daemon.try_wait().unwrap().is_none();
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+        done.unwrap();
+        assert!(running, "the kept build was still running");
+        assert_eq!(std::fs::read(dir.path().join(&name)).unwrap(), new);
+        assert_eq!(std::fs::read(kept.join(&name)).unwrap(), old);
     }
 
     /// macOS finds a running job's permissions through this path (#4140).

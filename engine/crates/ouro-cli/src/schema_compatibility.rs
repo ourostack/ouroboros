@@ -7,6 +7,11 @@ use std::path::Path;
 const WHY: &str = "database compatibility";
 pub(crate) const REPAIR: &str = "keep both builds and data. Install a fixed release supporting the required schema: `ouro-v2 update --version <compatible-tag>`. If none exists, report this error and wait; do not retry the downgrade";
 
+/// Whether `why` is a database in use for longer than a replacement waits. It passes by itself.
+pub(crate) fn busy(why: &str) -> bool {
+    why.contains(&ouro_arc::ArcError::CompatibilityBusy.to_string())
+}
+
 pub(crate) fn refused(why: &str) -> bool {
     why.contains(WHY)
 }
@@ -33,12 +38,12 @@ fn support(program: &Path) -> Result<Option<u32>, String> {
     if schema.is_some() {
         return Ok(schema);
     }
-    // #5030's release census, 2026-12-30: exactly these 52 releases all use schema 7.
-    // No inference from the version of an untagged, alpha, or later unstamped build.
+    // #5030, 2026-12-31: every v2-2.0.N before this stamp opens schema 7, however many ship first.
+    // A later one that lost its stamp never gets out: the release job checks for it.
     let tag = Record::read(program).and_then(|r| r.tag);
     Ok(tag.and_then(|tag| {
         let patch = tag.strip_prefix("v2-2.0.")?.parse::<u32>().ok()?;
-        (patch <= 51 && tag == format!("v2-2.0.{patch}")).then_some(7)
+        (tag == format!("v2-2.0.{patch}")).then_some(7)
     }))
 }
 
@@ -55,7 +60,11 @@ pub(crate) fn check(installed: &Path, candidate: &Path) -> Result<Option<Guard>,
     installation(installed)?
         .replacing(supported)
         .map(Some)
-        .map_err(|e| format!("{WHY}: {e}"))
+        .map_err(|e| match e {
+            // Passes by itself, so it isn't told as a build that can't open the data.
+            ouro_arc::ArcError::CompatibilityBusy => e.to_string(),
+            e => format!("{WHY}: {e}"),
+        })
 }
 
 #[cfg(test)]
@@ -339,16 +348,14 @@ mod tests {
     }
 
     #[test]
-    fn only_the_censused_legacy_tags_have_an_unstamped_schema_allowance() {
+    fn only_numbered_releases_have_an_unstamped_schema_allowance() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("engine");
         for (tag, expected) in [
             ("v2-2.0.0", Some(7)),
             ("v2-2.0.47", Some(7)),
-            ("v2-2.0.48", Some(7)),
-            ("v2-2.0.50", Some(7)),
-            ("v2-2.0.51", Some(7)),
-            ("v2-2.0.52", None),
+            ("v2-2.0.70", Some(7)),
+            ("v2-2.0.1000", Some(7)),
             ("v2-2.0.047", None),
             ("v2-alpha.47", None),
             ("v2-2.0.47-extra", None),
