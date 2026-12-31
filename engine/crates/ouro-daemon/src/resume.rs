@@ -206,6 +206,18 @@ pub(crate) fn owners(history: &[Message]) -> Vec<Option<&str>> {
     owners
 }
 
+/// Drops the `count` oldest messages. The steps left without the opening before them still say
+/// whose they are.
+pub(crate) fn drop_oldest(history: &mut Vec<Message>, count: usize) {
+    let count = count.min(history.len());
+    let opened = (history.drain(..count).rev()).find_map(|m| turn_key(&m).map(str::to_owned));
+    for step in history.iter_mut().take_while(|m| turn_key(m).is_none()) {
+        if step.role == Role::Assistant && step.turn.is_none() {
+            step.turn.clone_from(&opened);
+        }
+    }
+}
+
 /// `history` with what the step `waiting` stopped had finished by then, which only the checkpoint
 /// holds until the turn goes on.
 pub(crate) fn with_cut_step(history: &[Message], waiting: &ApprovalCheckpoint) -> Vec<Message> {

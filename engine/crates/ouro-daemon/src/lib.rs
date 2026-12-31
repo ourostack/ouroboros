@@ -101,7 +101,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
@@ -2296,9 +2296,7 @@ impl<'a> TrimmingExecutor<'a> {
     fn saved<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
         let state = self.state();
         match self.guard.apply(history) {
-            Cow::Borrowed(h) if state.outputs_before <= state.dropped => {
-                Cow::Borrowed(h.get(state.dropped..).unwrap_or_default())
-            }
+            Cow::Borrowed(h) if state.outputs_before == 0 && state.dropped == 0 => Cow::Borrowed(h),
             h => Cow::Owned(self.trimmed(&state, &h)),
         }
     }
@@ -2322,7 +2320,8 @@ impl<'a> TrimmingExecutor<'a> {
 
     /// The loop's `history` without what its steps trimmed.
     fn trimmed(&self, state: &TrimState, history: &[Message]) -> Vec<Message> {
-        let mut kept = history.get(state.dropped..).unwrap_or_default().to_vec();
+        let mut kept = history.to_vec();
+        resume::drop_oldest(&mut kept, state.dropped);
         let outputs_before = state.outputs_before.saturating_sub(state.dropped);
         drop_tool_outputs(&mut kept, outputs_before, self.inner.bundle_root);
         kept
@@ -7562,7 +7561,7 @@ impl Daemon {
         let trim = trim_report(&history, &sent, &budget, measured, own, own);
         if trim.trimmed() {
             drop_tool_outputs(&mut history, trim.outputs_before, self.bundle().root());
-            history.drain(..trim.messages_dropped);
+            resume::drop_oldest(&mut history, trim.messages_dropped);
             // The trim may have dropped the message that told of the late skills.
             opening_message = with_evidence(&history);
             log.emit(
@@ -8190,10 +8189,8 @@ impl Daemon {
             .get(opened)
             .and_then(resume::turn_key)
             .map(str::to_owned);
-        // Another turn may have opened since the work the call belongs to.
-        let asked_by = origin
+        let owner = origin
             .and_then(|at| *resume::owners(&history[..=at]).last()?)
-            .or(original_key.as_deref())
             .map(str::to_owned);
         // The approver's chat and the session's latest board can have different
         // readers. Only the saved opening can establish a group's original audience.
@@ -8363,6 +8360,10 @@ impl Daemon {
             .sense_host()
             .and_then(|host| host.mailbox_turn(&cancel).map(|key| (host, key)));
         let by = answering.as_ref().map(|(_, key)| key.as_str());
+        // Another turn may have opened since the work the call belongs to, and dropped its steps.
+        let asked_by = owner
+            .or_else(|| (answering.as_ref()).and_then(|(host, key)| host.answered_for(key)))
+            .or_else(|| original_key.clone());
         let asked_by = asked_by.as_deref();
         let resumed_at = history.len();
         let mut commit_history = |history: &[Message], fence: Option<&HistoryOwnershipFence>| {

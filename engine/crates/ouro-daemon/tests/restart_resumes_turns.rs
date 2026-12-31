@@ -2977,6 +2977,8 @@ enum Act {
     Halfway(&'static str),
     /// The provider is down.
     Down,
+    /// The provider refuses the request as too long.
+    TooLong,
     /// Says nothing for [`QUIET`], then answers.
     Think(&'static str),
 }
@@ -3046,6 +3048,7 @@ impl ModelExecutor for Scene {
                 .collect(),
             Act::Say(words) => said(words),
             Act::Down => return Err(ModelError::Unavailable("the model is down".into())),
+            Act::TooLong => return Err(ModelError::ContextOverflow("too long".into())),
             Act::Think(words) => {
                 std::thread::sleep(QUIET);
                 said(words)
@@ -3502,6 +3505,66 @@ fn steps_saved_after_another_turn_stay_with_the_turn_that_made_them() {
                 .find(|m| m.tool_uses().iter().any(|made| made.0 == call))
                 .unwrap();
             assert_eq!(step.turn.as_deref(), Some(CHAT), "{call}: {saved}");
+        }
+        sense.shutdown();
+        host.shutdown();
+    }
+}
+
+/// A full chat can drop what the approved turn was asked, and the step that asked, before the turn
+/// goes on. The other turn's send is still not its own, and its own next steps still are.
+#[test]
+fn an_approved_turn_keeps_its_name_when_a_full_chat_drops_its_start() {
+    let long = "dinner ".repeat(9_000);
+    for (question, note) in [(long.as_str(), ""), ("When is dinner?", long.as_str())] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = chat_bundle(dir.path());
+        let model = Scene::new(vec![
+            Act::Call("sign", json!({"note": note})),
+            Act::Say(UNSAVED),
+            Act::TooLong,
+            quiet_after(vec![sends("sam", "Jo is.")]),
+            send("sam", "At six."),
+            Act::Call("sign", json!({"again": true})),
+            Act::Say(REPLY),
+        ]);
+        let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+        let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let (_daemon, host, sense, _outbox, clock) =
+            connected_with(&root, hands, brain, NOON, None);
+        fail_the_unsaved(&root);
+        let hears = |id: &str, text: &str, asked: usize| {
+            say(&sense, id, text, clock.now_ms());
+            until(id, &root, || model.asked().len() >= asked);
+            assert!(host.wait_idle(PATIENCE));
+        };
+        hears("m1", question, 1);
+        hears("m2", "approve", 2);
+        hears("m3", "Who is coming?", 4);
+        let store = ArcStore::open_bundle(&root).unwrap();
+        let saved = || store.session_history_blob("imessage:sam").unwrap().unwrap();
+        let opening = format!("turn:{CHAT}\"");
+        assert!(!saved().contains(&opening), "its opening was dropped");
+        assert_eq!(
+            saved().contains("call_0"),
+            note.is_empty(),
+            "its first step"
+        );
+        replay(&host, &clock, &root, || model.asked().len() >= 6);
+        hears("m4", "approve", 7);
+        let door = &model.quiet_doors()[4];
+        assert!(door.starts_with(NO_SEND), "{door}");
+        assert!(
+            door.contains("write the answer as your final text"),
+            "{door}"
+        );
+        doors_say(&model, 5, SENT, false);
+        let history: Vec<Message> = serde_json::from_str(&saved()).unwrap();
+        for call in ["call_0", "call_4", "call_5"] {
+            let step = (history.iter())
+                .find(|m| m.tool_uses().iter().any(|made| made.0 == call))
+                .unwrap();
+            assert_eq!(step.turn.as_deref(), Some(CHAT), "{call}");
         }
         sense.shutdown();
         host.shutdown();
