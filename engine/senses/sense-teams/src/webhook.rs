@@ -4,16 +4,24 @@ use crate::activity::{Activity, url_allowed};
 use crate::hub::{Bounded, Hub, emit, lock};
 use crate::inbound::{Stager, build_inbound, candidates, idempotency_key};
 use crate::jwt::{AuthError, JwtValidator};
+use crate::waiting::{Message, WaitingRoom};
 use ouro_sense_sdk::telemetry::{Level, TelemetrySink};
-use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, now_ms};
+use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, code, now_ms};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MESSAGES_PATH: &str = "/api/messages";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_ASYNC_WORKERS: usize = 16;
+/// The longest wait before a message is tried again: with no host connection, where trying costs
+/// nothing and people wait for it to come back, and with a host that answered.
+const RETRY_AWAY_MS: u64 = 1_000;
+const RETRY_BUSY_MS: u64 = 5_000;
+/// Tries after which a message still waiting is reported once, about three minutes with a busy
+/// host.
+const TELL_AFTER: u32 = 40;
 
 /// Where verified inbound events go: the Sense Protocol client in production.
 pub trait InboundSink: Send + Sync + 'static {
@@ -75,15 +83,11 @@ pub struct WebhookConfig {
 pub struct Webhook {
     validator: JwtValidator,
     cfg: WebhookConfig,
-    hub: Arc<Hub>,
-    stager: Arc<Stager>,
-    sink: Arc<dyn InboundSink>,
-    telemetry: Arc<dyn TelemetrySink>,
-    seen: Arc<Mutex<Bounded<()>>>,
-    workers: Arc<AtomicUsize>,
+    worker: Arc<Worker>,
 }
 
 impl Webhook {
+    /// Also takes up the messages an earlier process answered 200 and didn't hand over.
     pub fn new(
         validator: JwtValidator,
         cfg: WebhookConfig,
@@ -92,24 +96,59 @@ impl Webhook {
         sink: Arc<dyn InboundSink>,
         telemetry: Arc<dyn TelemetrySink>,
     ) -> Self {
-        Self {
+        let (waiting, unread) = WaitingRoom::open(stager.waiting_dir());
+        let mut seen = Bounded::new(8192);
+        let left = waiting.keys();
+        for key in &left {
+            seen.insert(key, ());
+        }
+        let webhook = Self {
             validator,
             cfg,
-            hub,
-            stager,
-            sink,
-            telemetry,
-            seen: Arc::new(Mutex::new(Bounded::new(8192))),
-            workers: Arc::new(AtomicUsize::new(0)),
+            worker: Arc::new(Worker {
+                hub,
+                stager,
+                sink,
+                telemetry,
+                seen: Mutex::new(seen),
+                waiting,
+            }),
+        };
+        for (path, e) in unread {
+            let detail = format!("{}: {e}", path.display());
+            webhook.emit(
+                "waiting_not_read",
+                Level::Error,
+                &[("detail", detail.into())],
+            );
+        }
+        if !left.is_empty() {
+            let count = [("count", left.len().into())];
+            webhook.emit("waiting_taken_up", Level::Info, &count);
+            webhook.start_workers();
+        }
+        webhook
+    }
+
+    /// Ends the workers. What the host doesn't have yet stays on disk for the next start.
+    pub fn stop(&self) {
+        self.worker.waiting.stop();
+    }
+
+    fn start_workers(&self) {
+        while self.worker.waiting.wants_worker(MAX_ASYNC_WORKERS) {
+            let worker = Arc::clone(&self.worker);
+            std::thread::spawn(move || worker.work());
         }
     }
 
     fn emit(&self, name: &str, level: Level, attrs: &[(&str, Value)]) {
-        emit(self.telemetry.as_ref(), name, level, attrs);
+        self.worker.emit(name, level, attrs);
     }
 
-    /// Handles one POST body. Authentication and validation answer synchronously; activities
-    /// with attachments are acknowledged at once and finished on a worker.
+    /// Handles one POST body. Authentication and validation answer synchronously. A 200 means
+    /// the host has the message, or that it is on disk and a worker hands it over: one with
+    /// attachments always goes that way, any other when the host is away.
     pub fn handle(&self, auth: Option<&str>, body: &[u8]) -> Reply {
         if body.len() > MAX_BODY_BYTES {
             return Reply::refused(413, "payload too large");
@@ -157,17 +196,17 @@ impl Webhook {
             self.emit("tenant_rejected", Level::Warn, &[]);
             return Reply::refused(403, "tenant is not allowed");
         }
-        self.dispatch(act)
+        self.dispatch(act, body)
     }
 
-    fn dispatch(&self, act: Activity) -> Reply {
+    fn dispatch(&self, act: Activity, body: &[u8]) -> Reply {
         if act.kind == "message"
             && let Some(id) = act.id.as_deref().filter(|id| !id.is_empty())
         {
-            self.hub.heard(&act.conversation.id, id);
+            self.worker.hub.heard(&act.conversation.id, id);
         }
         if !act.conversation.id.is_empty()
-            && let Err(e) = self.hub.remember_verified(
+            && let Err(e) = self.worker.hub.remember_verified(
                 &act.conversation.id,
                 crate::connector::ConversationRef {
                     service_url: act.service_url.clone(),
@@ -201,57 +240,66 @@ impl Webhook {
             Reply::status(200)
         };
         let key = idempotency_key(&act);
-        if lock(&self.seen).contains(&key) {
+        if lock(&self.worker.seen).contains(&key) {
             return invoke_reply;
         }
+        let message = |activity, ready| Message {
+            key: key.clone(),
+            chat: act.conversation.id.clone(),
+            received_ms: now_ms(),
+            activity,
+            ready,
+        };
         let wants_files = act.kind == "message" && !candidates(&act).is_empty();
-        if !wants_files {
-            let Some(params) = build_inbound(&act, &self.hub, now_ms(), vec![], vec![]) else {
+        let kept = if wants_files {
+            // It parsed as an activity, so it is JSON.
+            message(serde_json::from_slice(body).unwrap_or_default(), None)
+        } else {
+            let params = build_inbound(&act, &self.worker.hub, now_ms(), vec![], vec![]);
+            let Some(params) = params else {
                 return invoke_reply;
             };
-            return match self.deliver_once(&params) {
-                Ok(()) => invoke_reply,
-                Err(reply) => reply,
-            };
+            if !self.worker.waiting.holds_up(&act.conversation.id) {
+                match self.worker.sink.send_inbound(&params) {
+                    Ok(_) => {
+                        lock(&self.worker.seen).insert(&key, ());
+                        return invoke_reply;
+                    }
+                    Err(ClientError::Backpressure) => return Reply::retry(429, 1),
+                    Err(ClientError::Rejected(e)) if is_final(e.code) => {
+                        self.emit("inbound_rejected", Level::Error, &[("code", e.code.into())]);
+                        return Reply::status(500);
+                    }
+                    // Teams doesn't promise to send again what gets a 503, so it waits here.
+                    Err(_) => {}
+                }
+            }
+            message(Value::Null, Some(params))
+        };
+        if let Err(e) = self.worker.waiting.keep(kept) {
+            let error = [("error", e.to_string().into())];
+            self.emit("inbound_not_kept", Level::Error, &error);
+            return Reply::retry(503, 2);
         }
-        if self.workers.fetch_add(1, Ordering::SeqCst) >= MAX_ASYNC_WORKERS {
-            self.workers.fetch_sub(1, Ordering::SeqCst);
-            return Reply::retry(429, 2);
-        }
-        lock(&self.seen).insert(&key, ());
-        let ctx = self.worker_ctx();
-        std::thread::spawn(move || {
-            ctx.finish_with_attachments(&act, &key);
-            ctx.workers.fetch_sub(1, Ordering::SeqCst);
-        });
+        lock(&self.worker.seen).insert(&key, ());
+        self.start_workers();
         invoke_reply
     }
+}
 
-    fn worker_ctx(&self) -> Worker {
-        Worker {
-            hub: Arc::clone(&self.hub),
-            stager: Arc::clone(&self.stager),
-            sink: Arc::clone(&self.sink),
-            telemetry: Arc::clone(&self.telemetry),
-            seen: Arc::clone(&self.seen),
-            workers: Arc::clone(&self.workers),
-        }
+impl Drop for Webhook {
+    fn drop(&mut self) {
+        self.stop();
     }
+}
 
-    fn deliver_once(&self, params: &InboundParams) -> Result<(), Reply> {
-        match self.sink.send_inbound(params) {
-            Ok(_) => {
-                lock(&self.seen).insert(&params.idempotency_key, ());
-                Ok(())
-            }
-            Err(ClientError::Backpressure) => Err(Reply::retry(429, 1)),
-            Err(ClientError::Rejected(e)) if !e.is_retryable() => {
-                self.emit("inbound_rejected", Level::Error, &[("code", e.code.into())]);
-                Err(Reply::status(500))
-            }
-            Err(_) => Err(Reply::retry(503, 2)),
-        }
-    }
+/// Whether the host will never take a message it answers with `code`. A fault of its own, such
+/// as a database it can't write, may pass.
+fn is_final(code: i64) -> bool {
+    matches!(
+        code,
+        code::INVALID_PARAMS | code::FORBIDDEN | code::UNSUPPORTED | code::TERMINAL
+    )
 }
 
 struct Worker {
@@ -259,8 +307,8 @@ struct Worker {
     stager: Arc<Stager>,
     sink: Arc<dyn InboundSink>,
     telemetry: Arc<dyn TelemetrySink>,
-    seen: Arc<Mutex<Bounded<()>>>,
-    workers: Arc<AtomicUsize>,
+    seen: Mutex<Bounded<()>>,
+    waiting: WaitingRoom,
 }
 
 impl Worker {
@@ -268,32 +316,65 @@ impl Worker {
         emit(self.telemetry.as_ref(), name, level, attrs);
     }
 
-    fn finish_with_attachments(&self, act: &Activity, key: &str) {
-        let (refs, errors) = self.stager.stage(act);
+    fn work(&self) {
+        while let Some(mut message) = self.waiting.take(now_ms) {
+            self.hand_over(&mut message);
+        }
+    }
+
+    /// Tries once to give the host `message`, which goes back to wait unless the host has it or
+    /// never will.
+    fn hand_over(&self, message: &mut Message) {
+        let key = [("idempotency_key", message.key.clone().into())];
+        let Some(params) = self.ready(message) else {
+            return self.forget(&message.key);
+        };
+        let limit_ms = match self.sink.send_inbound(&params) {
+            Ok(_) => return self.forget(&message.key),
+            Err(ClientError::Rejected(e)) if is_final(e.code) => {
+                lock(&self.seen).remove(&message.key);
+                self.emit("inbound_undelivered", Level::Error, &key);
+                return self.forget(&message.key);
+            }
+            Err(ClientError::NotConnected | ClientError::Disconnected) => RETRY_AWAY_MS,
+            Err(_) => RETRY_BUSY_MS,
+        };
+        if self.waiting.put_back(&message.key, now_ms(), limit_ms) == TELL_AFTER {
+            self.emit("inbound_still_waiting", Level::Error, &key);
+        }
+    }
+
+    /// `message` as the host takes it, its files fetched once. `None` when it says nothing.
+    fn ready(&self, message: &mut Message) -> Option<InboundParams> {
+        let is_here = |p: &InboundParams| {
+            let mut paths = p.attachments.iter().filter_map(|a| a.path.as_deref());
+            paths.all(|path| Path::new(path).is_file())
+        };
+        if let Some(params) = &message.ready
+            && (message.activity.is_null() || is_here(params))
+        {
+            return message.ready.clone();
+        }
+        let act = serde_json::from_value::<Activity>(message.activity.clone()).ok()?;
+        let (refs, errors) = self.stager.stage(&act);
         for e in &errors {
             self.emit("attachment_skipped", Level::Warn, &[("detail", e.clone())]);
         }
-        let Some(params) = build_inbound(act, &self.hub, now_ms(), refs, errors) else {
-            return;
-        };
-        // Teams already got its 200, so retry here until the host has room; a bounded wait
-        // keeps a dead host from pinning a worker forever, and the loss is logged loudly.
-        let mut wait = Duration::from_millis(250);
-        for _ in 0..40 {
-            match self.sink.send_inbound(&params) {
-                Ok(_) => return,
-                Err(ClientError::Rejected(e)) if !e.is_retryable() => break,
-                Err(_) => {
-                    std::thread::sleep(wait);
-                    wait = (wait * 2).min(Duration::from_secs(5));
-                }
-            }
+        let params = build_inbound(&act, &self.hub, message.received_ms, refs, errors)?;
+        message.ready = Some(params.clone());
+        if let Err(e) = self.waiting.ready(message) {
+            // It still goes out; only a restart before then would fetch its files again.
+            let error = [("error", e.to_string().into())];
+            self.emit("waiting_not_updated", Level::Warn, &error);
         }
-        lock(&self.seen).remove(key);
-        self.emit(
-            "inbound_undelivered",
-            Level::Error,
-            &[("idempotency_key", params.idempotency_key.clone().into())],
-        );
+        Some(params)
+    }
+
+    fn forget(&self, key: &str) {
+        if let Err(e) = self.waiting.done(key) {
+            // The next start hands it over again, and the host knows its key.
+            let error = [("error", e.to_string().into())];
+            self.emit("waiting_not_removed", Level::Warn, &error);
+        }
     }
 }

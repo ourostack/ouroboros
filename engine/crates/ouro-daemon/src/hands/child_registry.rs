@@ -20,7 +20,7 @@
 //! named is judged by `boot` alone: interrupted on reconcile, running on lookup. No child looks
 //! like it is running forever, and no live one looks interrupted.
 
-use super::SUBAGENT_ARC_KIND;
+use super::{SUBAGENT_ARC_KIND, child_calls};
 use ouro_arc::{ArcStore, Record};
 use ouro_core::{
     CancelToken, OsRng, SubagentResult, SubagentState, SubagentStatus, Usage, random_hex,
@@ -37,10 +37,6 @@ const ELSEWHERE_POLL: Duration = Duration::from_millis(100);
 
 /// How often a wait on a child another process runs checks that process still lives.
 const OWNER_POLL: Duration = Duration::from_secs(1);
-
-/// What a child reports when the process running it stopped before it reported.
-const INTERRUPTED: &str = "interrupted: the sub-agent stopped before reporting a result, because \
-     the process running it stopped. Spawn it again if its work is still needed.";
 
 /// This process's id, saved in the record of every child it runs.
 fn boot_id() -> &'static str {
@@ -111,6 +107,12 @@ fn owner_gone(body: &Value, legacy: bool) -> bool {
             saved != 0 && live != 0 && saved != live
         }
     }
+}
+
+/// The result of a child whose process stopped before it reported.
+fn cut_off(record: &Record) -> SubagentResult {
+    let told = child_calls::told(&record.id, &record.body);
+    ended(SubagentStatus::Interrupted, told)
 }
 
 /// A result for a child that ended without running to a reply of its own.
@@ -219,6 +221,7 @@ impl ChildRegistry {
         if let Some(fields) = record.as_object_mut() {
             fields.insert("parent_session".into(), json!(session));
             fields.insert("state".into(), json!("running"));
+            fields.insert("calls".into(), json!({"total": 0, "latest": []}));
             fields.extend(owner().as_object().cloned().unwrap_or_default());
         }
         {
@@ -239,6 +242,23 @@ impl ChildRegistry {
         }
         // Saved only once it is held, so no lookup finds it running here and not held.
         self.save(id, &record);
+    }
+
+    /// Saves what child `id` has done so far (see [`child_calls`]), unless it has reported. False
+    /// when it could not be saved.
+    pub(crate) fn note_calls(&self, id: &str, calls: &Value) -> bool {
+        let saved = self.store.transaction(|tx| {
+            let Some(mut record) = tx.get_record(SUBAGENT_ARC_KIND, id)? else {
+                return Ok(());
+            };
+            if record.body["state"].as_str() != Some("running") {
+                return Ok(());
+            }
+            record.body["calls"] = calls.clone();
+            tx.cas_update(SUBAGENT_ARC_KIND, id, record.generation, &record.body)?;
+            Ok(())
+        });
+        saved.is_ok()
     }
 
     /// Records a child's result: saves it, then wakes everyone waiting. The first result is
@@ -399,7 +419,7 @@ impl ChildRegistry {
         }
         if record.body["state"].as_str() != Some("running") {
             // An `interrupted` record saved before results were saved with it.
-            return SubagentState::Finished(ended(SubagentStatus::Interrupted, INTERRUPTED));
+            return SubagentState::Finished(cut_off(&record));
         }
         let gone = if judge_owner {
             owner_gone(&record.body, false)
@@ -408,7 +428,7 @@ impl ChildRegistry {
         };
         if gone && self.interrupt_unheld(&record) {
             // No process holds it any more: it ended without its result reaching the store.
-            return SubagentState::Finished(ended(SubagentStatus::Interrupted, INTERRUPTED));
+            return SubagentState::Finished(cut_off(&record));
         }
         // Another process runs it, or it changed since it was read: look again later.
         SubagentState::Running
@@ -423,10 +443,7 @@ impl ChildRegistry {
         let mut marked = record.body.clone();
         if let Some(fields) = marked.as_object_mut() {
             fields.insert("state".into(), json!("interrupted"));
-            fields.insert(
-                "result".into(),
-                json!(ended(SubagentStatus::Interrupted, INTERRUPTED)),
-            );
+            fields.insert("result".into(), json!(cut_off(record)));
         }
         self.store
             .cas_update(SUBAGENT_ARC_KIND, &record.id, record.generation, &marked)
@@ -461,6 +478,8 @@ fn held(children: &HashMap<String, Child>, id: &str, session: &str) -> Option<Su
 fn finished(record: &Value, result: &SubagentResult, finished_at_ms: u64) -> Value {
     let mut done = record.clone();
     if let Some(fields) = done.as_object_mut() {
+        // Its own report says what it did.
+        fields.remove("calls");
         fields.insert("state".into(), json!("finished"));
         fields.insert("finished_at_ms".into(), json!(finished_at_ms));
         fields.insert("result".into(), json!(result));
