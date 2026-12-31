@@ -176,7 +176,7 @@ ORDER BY t.last_started_ms DESC";
 /// A message another session handed the chat isn't somebody's, and one replayed to pay what a turn
 /// owed was read when it first came.
 const UNFINISHED_SQL: &str = "\
-SELECT i.idempotency_key, t.status, i.payload, t.machine_id
+SELECT i.payload, t.machine_id
 FROM inbound_journal i CROSS JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE i.received_at_ms > ?1 AND t.status IN ('pending', 'running')
 AND substr(i.idempotency_key, 1, 5) <> 'owed:'";
@@ -479,27 +479,25 @@ impl ArcStore {
         })
     }
 
-    /// The messages that reached `session` on this machine after `since_ms` and whose turn isn't
-    /// over: the key of each, and whether its turn has begun.
-    pub fn unfinished_messages(&self, session: &str, since_ms: u64) -> Result<Vec<(String, bool)>> {
+    /// Whether a message reached `session` on this machine after `since_ms` whose turn isn't over.
+    pub fn has_unfinished_message(&self, session: &str, since_ms: u64) -> Result<bool> {
         let since = to_i64(since_ms, "since_ms")?;
         let elsewhere = self.elsewhere();
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare_cached(UNFINISHED_SQL)?;
             let mut rows = stmt.query(params![since])?;
-            let mut found = Vec::new();
             while let Some(row) = rows.next()? {
-                let payload: String = row.get(2)?;
+                let payload: String = row.get(0)?;
                 let payload = serde_json::from_str(&payload).unwrap_or(Value::Null);
                 let source = Source::inbound(&payload, 0, None);
                 if payload["params"]["transport_meta"]["relay"].is_null()
                     && matches!(source.place, Place::Chat(chat) if chat == session)
-                    && !elsewhere(row.get::<_, Option<String>>(3)?.as_deref())
+                    && !elsewhere(row.get::<_, Option<String>>(1)?.as_deref())
                 {
-                    found.push((row.get(0)?, row.get::<_, String>(1)? == "running"));
+                    return Ok(true);
                 }
             }
-            Ok(found)
+            Ok(false)
         })
     }
 

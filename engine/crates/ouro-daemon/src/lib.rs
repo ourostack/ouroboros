@@ -34,7 +34,7 @@ mod waiting;
 mod chat_attempt_tests;
 
 use hands::{chat_history, outbound_record};
-use heart::hand_off::{Carried, InTurn};
+use heart::hand_off::InTurn;
 use heart::monitors::OwnJobs;
 use nerves::{experiments, imessage_health, surface_usage};
 
@@ -8081,10 +8081,6 @@ impl Daemon {
                 Some(cancel.alive_while(Alive::WaitingFor("its model and its chat")))
             }
             TurnMailbox::Own { .. } => None,
-        };
-        let _carried = match (&mailbox, self.arc_store()) {
-            (TurnMailbox::Caller(_), Ok(arc)) => Carried::begin(&arc, &req.session),
-            _ => None,
         };
         // Before the answer is used up: the tool it allows runs only when the turn can go on. A
         // turn its caller already stopped only records the answer, and asks no model.
