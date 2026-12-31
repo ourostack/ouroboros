@@ -1219,7 +1219,7 @@ fn busy_reminder(
     write(
         w.daemon.bundle().root(),
         "habits/heartbeat.md",
-        "---\ncadence: 30m\nstatus: paused\n---\nBeat.\n",
+        "---\ncadence: 30m\nstatus: paused\npause_reason: Testing the train reminder alone\npause_until: permanent\n---\nBeat.\n",
     );
     w.sam_writes("table", "Find a table for tonight.");
     w.gate.wait_reached(1);

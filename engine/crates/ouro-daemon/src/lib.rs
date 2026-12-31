@@ -4357,8 +4357,12 @@ impl Daemon {
                 heart::scheduler::still_scheduled(&arc, &turn.inbound_key)?
             };
             // Turning a task off means it doesn't wake again. A turn it woke that has done some of
-            // its work goes on, as any other turn does.
-            let scheduled = scheduled.filter(|on| *on || turn.payload["stepped"].is_null());
+            // its work goes on, except for pause questions: only the scheduler can check that
+            // the pause still applies and that the turn still has permission to resume it.
+            let scheduled = scheduled.filter(|on| {
+                *on || turn.payload["stepped"].is_null()
+                    || heart::habit_pause::is_question(&turn.inbound_key)
+            });
             let schedulers =
                 scheduled.is_some() && heart::scheduler::is_occurrence(&turn.inbound_key);
             if turn.fruitless() >= MAX_TURN_ATTEMPTS && !theirs {

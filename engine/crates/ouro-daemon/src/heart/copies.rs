@@ -27,6 +27,7 @@ use crate::canonical_session;
 use crate::hands::messages;
 use crate::heart::asks;
 use crate::heart::git::{address, git_in, run_until};
+use crate::heart::habit_pause;
 use crate::heart::monitors::{self, Watched};
 use crate::senses::peers;
 use crate::senses::teams_endpoint::{self, Word};
@@ -61,6 +62,7 @@ pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 mod takeover;
 
 const REFS: &str = "refs/ouro/copies/";
+pub(super) const ABROAD_SUFFIX: &str = " on another machine";
 const MINUTE: u64 = 60_000;
 /// How often a copy with company publishes its note and reads the others'.
 const BEAT: u64 = 30_000;
@@ -1167,6 +1169,15 @@ impl Copies {
         );
         // A watch or a handed-off job is told of only by its own machine.
         tasks.retain(|t| !paused_here(t) && !crate::heart::hand_off::stays(store, &t.id));
+        // A copy can receive the file long after the turn leaves the note. Keep telling it
+        // that the question was settled for as long as the file still names that pause.
+        let mut pauses = HashSet::new();
+        if tasks
+            .iter()
+            .any(|t| !t.enabled && t.id.starts_with(habit_pause::PREFIX))
+        {
+            pauses.extend(habit_pause::current(store).map_err(err)?.map(|(id, _)| id));
+        }
         // Until the task is settled, how its run ended is not the last word on it.
         for t in tasks.iter().filter(|t| t.status == "running") {
             let mut runs = turns.iter_mut();
@@ -1192,6 +1203,7 @@ impl Copies {
             tasks.retain(|t| {
                 let mut theirs = state.peers.values().flat_map(|p| &p.note.tasks);
                 matches!(t.status.as_str(), "active" | "running")
+                    || pauses.contains(habit_pause::pause_id(&t.id))
                     || t.status != "interrupted"
                         && theirs.any(|o| o.id == t.id && how_far(o) < how_far(t))
             });
@@ -1808,6 +1820,15 @@ impl Copies {
                     }
                 }
                 None => {
+                    // Task notes can arrive before the file. Leave the question with its sender
+                    // until this copy can verify the pause, but always learn a final decision.
+                    if task.enabled
+                        && task.id.starts_with(habit_pause::PREFIX)
+                        && !habit_pause::current(&self.store)?
+                            .any(|(id, _)| id == habit_pause::pause_id(&task.id))
+                    {
+                        continue;
+                    }
                     self.store.create_scheduled_task(&task)?;
                     learn(&task)?;
                 }
@@ -1996,6 +2017,13 @@ impl Copies {
     /// copy's to run. Those in `held` wait here, so none of them is that one: another copy can run
     /// it, and what comes after it goes on.
     pub fn tasks_to_leave(&self, held: &[String]) -> ouro_arc::Result<Vec<String>> {
+        self.tasks_to_leave_where(|task| held.contains(&task.id))
+    }
+
+    pub(super) fn tasks_to_leave_where(
+        &self,
+        held: impl Fn(&ScheduledTask) -> bool,
+    ) -> ouro_arc::Result<Vec<String>> {
         let mut leave = Vec::new();
         let holding = self.store.held_reminders()?;
         let now = self.clock.now_ms();
@@ -2034,7 +2062,7 @@ impl Copies {
                 continue;
             }
             let home = task.machine_id.as_deref();
-            if held.contains(&task.id)
+            if held(&task)
                 || holding.contains_key(&key)
                 || on.is_some()
                 || self.turn_of(&key, &chat, None, home, Asks::First) == Some(Say::Wait)
