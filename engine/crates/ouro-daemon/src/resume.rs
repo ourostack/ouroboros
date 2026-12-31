@@ -181,10 +181,13 @@ pub(crate) fn steps_of(history: &[Message], keys: &[impl AsRef<str>]) -> Vec<Mes
         .collect()
 }
 
-/// Where the steps of the turns `keys` end in `history`, if it holds any.
+/// Where the steps of the turns `keys` end in `history`: 0 when it holds none and ends in another
+/// turn's, and `None` when it doesn't say whose its last message is.
 pub(crate) fn end_of(history: &[Message], keys: &[String]) -> Option<usize> {
     let own = |owner: &Option<&str>| owner.is_some_and(|owner| keys.iter().any(|k| k == owner));
-    owners(history).iter().rposition(own).map(|at| at + 1)
+    let owners = owners(history);
+    let end = owners.iter().rposition(own).map(|at| at + 1);
+    end.or_else(|| owners.last().copied().flatten().map(|_| 0))
 }
 
 /// The turn each message in `history` is the work of. A step that went on after an approval says so

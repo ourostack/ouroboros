@@ -11968,6 +11968,97 @@ fn an_approved_turn_never_takes_another_turns_reply_for_its_own() {
     }
 }
 
+/// The call's result, or the whole step that asked, can be missing from the history when another
+/// message was answered since. The turn still goes on, told what became of the call and never that a
+/// declined one was approved.
+#[test]
+fn an_approved_turn_goes_on_after_another_when_its_call_has_no_saved_result() {
+    let ran = ContentBlock::tool_result("call-pay", "sent 42", false);
+    let denied = ContentBlock::tool_result("call-pay", "denied by the approver", true);
+    let executed = |approved, result, disposition| {
+        ApprovalStage::executed_unowned(approved, vec![result], false, Some(disposition))
+    };
+    for (approved, stage, told) in [
+        (
+            true,
+            executed(true, ran, ApprovalDisposition::Executed),
+            "sent 42",
+        ),
+        (
+            true,
+            ApprovalStage::executing_unowned(true),
+            "its outcome is unknown",
+        ),
+        (
+            false,
+            executed(false, denied, ApprovalDisposition::Denied),
+            "denied by the approver",
+        ),
+        (
+            false,
+            ApprovalStage::executing_unowned(false),
+            "denied by the approver",
+        ),
+    ] {
+        for keeps_step in [true, false] {
+            let rig = Rig::new(vec![
+                call("call-pay", "send_money", json!({"amount": 42})),
+                say("Done."),
+            ]);
+            let mut history = Vec::new();
+            let asks = Message::user_text("pay 42");
+            let asked = run_turn(&rig.deps(), &cfg(), &mut history, asks).unwrap();
+            let TurnOutcome::AwaitingApproval(cp) = asked else {
+                panic!("expected awaiting approval");
+            };
+            let answer = ApprovalAnswer {
+                checkpoint_id: cp.id.clone(),
+                digest: cp.digest.clone(),
+                approved,
+                actor_trust: Trust::Family,
+            };
+            let mut waiting = (*cp).clone();
+            waiting.stage = stage.clone();
+            rig.approvals.put(&waiting).unwrap();
+            if !keeps_step {
+                history.clear();
+            }
+            history.push(Message::user_text("Who is coming?"));
+            history.push(Message::assistant_text("Jo is.").with_id("step_other"));
+            restore_unsaved_results(&mut history, &waiting);
+            let mut cfg = cfg();
+            cfg.own_end = Some(if keeps_step { 3 } else { 0 });
+            let report = resume_turn_durable_with_liveness(
+                &rig.deps(),
+                &cfg,
+                &mut history,
+                &answer,
+                TurnObserver::default(),
+                None,
+                &|_| false,
+            );
+            let case = format!("{stage:?}, keeps the step: {keeps_step}");
+            assert!(
+                matches!(&report.result, Ok(TurnOutcome::Completed { text, .. }) if text == "Done."),
+                "{case}: {report:?}"
+            );
+            let seen = rig.model.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "{case}");
+            let request = serde_json::to_string(&seen[1].messages).unwrap();
+            assert_eq!(request.matches(told).count(), 1, "{case}: {request}");
+            assert!(!request.contains(UNANSWERED_TOOL_CALL), "{case}: {request}");
+            assert!(
+                request.contains("answered another message"),
+                "{case}: {request}"
+            );
+            assert!(
+                approved || !request.contains("approved"),
+                "{case}: {request}"
+            );
+        }
+    }
+}
+
 #[test]
 fn executed_and_executing_recovery_fail_closed_on_untagged_legacy_proactive_and_unidd_assistant() {
     let legacy_proactive_send: Message = serde_json::from_str(
