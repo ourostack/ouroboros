@@ -336,18 +336,8 @@ impl Host {
         } else if !answered(&keys, job.is_cut_off()) {
             return false;
         }
-        {
-            let mut convs = lock(&self.inner.convs);
-            let Some(conv) = convs.get_mut(&ck).filter(|conv| conv.turn.key == job.key) else {
-                return false;
-            };
-            if conv.turn.keys() != keys {
-                return false;
-            }
-            conv.turn.answered_elsewhere = true;
-            if let Some(mailbox) = &conv.turn.mailbox {
-                mailbox.token.cancel();
-            }
+        if !self.stop_answered(job, |now| now == keys) {
+            return false;
         }
         if on_owed {
             // Unsaved, they are asked about again before the next turn on what is owed.
@@ -355,6 +345,58 @@ impl Host {
         }
         self.say_answered(&job.key);
         true
+    }
+
+    /// Stops the turn of `job`, which another copy answered, if `all` still holds of the messages
+    /// it answers.
+    fn stop_answered(&self, job: &Job, all: impl Fn(&[String]) -> bool) -> bool {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        let mut convs = lock(&self.inner.convs);
+        let Some(conv) = convs.get_mut(&ck).filter(|conv| conv.turn.key == job.key) else {
+            return false;
+        };
+        if !all(&conv.turn.keys()) {
+            return false;
+        }
+        conv.turn.answered_elsewhere = true;
+        if let Some(mailbox) = &conv.turn.mailbox {
+            mailbox.token.cancel();
+        }
+        true
+    }
+
+    /// The machine that posts for the turn that `token` belongs to didn't, because it had itself
+    /// answered the messages `answered` in this chat. The turn stops as it does when this machine
+    /// finds that out ([`Self::answered_meanwhile`]), unless it has read another one since.
+    pub fn turn_was_answered(
+        &self,
+        token: &CancelToken,
+        sense: &str,
+        conversation: &str,
+        answered: &[String],
+    ) {
+        let Some(TurnIn::Chat(job)) = self.turn_in(token, sense, conversation) else {
+            return;
+        };
+        let on_owed = Self::is_owed_of_one_copy(&job);
+        if on_owed {
+            // That one's notes may not be here yet, and these aren't asked about again.
+            self.settle_elsewhere(answered);
+        }
+        // A turn on owed messages has a key of its own, which names no message.
+        let own = usize::from(on_owed);
+        if self.stop_answered(&job, |now| {
+            now[own..].iter().all(|key| answered.contains(key))
+        }) {
+            self.say_answered(&job.key);
+        }
+    }
+
+    /// Whether `messages`, which the turn of `job` was shown and left without a word, were left so
+    /// by its choice: it may have stopped because another copy had answered one of them.
+    pub(super) fn chose_silence(&self, job: &Job, messages: &[String]) -> bool {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        !self.was_answered(&ck, &job.key) && !messages.iter().any(|key| self.settled_elsewhere(key))
     }
 
     /// Ends the turn of `job`, which [`Self::answered_meanwhile`] stopped. Whether it is finished:

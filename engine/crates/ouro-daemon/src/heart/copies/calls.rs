@@ -132,6 +132,7 @@ impl For {
         NoReceipt {
             why: format!("{why}. {nothing}."),
             never_sent: true,
+            answered: Vec::new(),
         }
     }
 
@@ -151,6 +152,7 @@ impl For {
         NoReceipt {
             why: format!("{why}, {rest}"),
             never_sent: false,
+            answered: Vec::new(),
         }
     }
 
@@ -162,6 +164,7 @@ impl For {
         NoReceipt {
             why: format!("Stopped: {why}; {check}."),
             never_sent: false,
+            answered: Vec::new(),
         }
     }
 
@@ -300,6 +303,10 @@ pub struct NoReceipt {
     pub why: String,
     /// The message certainly didn't go out, or nobody's phone rang.
     pub never_sent: bool,
+    /// The messages it was an answer to that the other machine had answered itself, when that is
+    /// why it didn't go out.
+    #[serde(default)]
+    pub answered: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1457,18 +1464,22 @@ impl Copies {
         }
     }
 
-    /// Whether this machine itself answered what `answers` names. Unread, it didn't: a message
-    /// sent twice is better than one lost.
-    fn gave_all(&self, answers: &Answering) -> bool {
+    /// Which of the messages `answers` names this machine itself answered, once those settle it.
+    /// Unread, it answered none: a message sent twice is better than one lost.
+    fn gave(&self, answers: &Answering) -> Option<Vec<String>> {
         let since = self.clock.now_ms().saturating_sub(NOTE_WINDOW);
         let turns = self.store.recent_turns(since, u32::MAX).unwrap_or_default();
-        answers.is_settled(|key| {
+        let gave = |key: &str| {
             ouro_arc::settled_in(&turns, key, |t| {
                 t.state == "done"
                     && t.went_out != Some(false)
                     && !t.elsewhere
                     && t.machine.as_ref() == Some(&self.place.machine)
             })
+        };
+        answers.is_settled(gave).then(|| {
+            let named = answers.any_of.iter().chain(&answers.all_of);
+            named.filter(|key| gave(key)).cloned().collect()
         })
     }
 
@@ -1496,7 +1507,7 @@ impl Copies {
         let made_before = self.made_before(host.as_ref(), sense, &call);
         if connected
             && made_before.is_none()
-            && (call.answers.as_ref()).is_some_and(|answers| self.gave_all(answers))
+            && let Some(answered) = call.answers.as_ref().and_then(|a| self.gave(a))
         {
             return Some(Answer {
                 id: call.id,
@@ -1504,6 +1515,7 @@ impl Copies {
                 said: Err(NoReceipt {
                     why: SECOND_ANSWER.into(),
                     never_sent: true,
+                    answered,
                 }),
             });
         }
@@ -1558,6 +1570,7 @@ impl Copies {
                 return NoReceipt {
                     why,
                     never_sent: false,
+                    answered: Vec::new(),
                 };
             }
             let why = why.trim_end_matches('.');

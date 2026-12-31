@@ -3218,8 +3218,9 @@ impl Host {
                 + &self.owed_replay_brief(&owed, self.tried_here(&ctx.job.key));
             let session_id = ctx.session_id.clone();
             let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
-            let stopped = self.was_answered(&ck, &ctx.job.key);
-            if finished && !stopped && !ctx.recovering && ctx.rested {
+            let keys: Vec<String> = owed.iter().map(|m| m.inbound_key.clone()).collect();
+            let chosen = self.chose_silence(ctx.job, &keys);
+            if finished && chosen && !ctx.recovering && ctx.rested {
                 // Shown them, it chose silence. One that goes on from saved steps may have been
                 // shown only its own.
                 let shown = if ctx.attempt == 1 {
@@ -4116,7 +4117,12 @@ impl Host {
             && !self.settled_elsewhere(&ctx.job.key);
         if finished && (ctx.wrote || answered) {
             self.settle_owed(&ctx.job.key);
-        } else if finished && !ctx.recovery_failed && ctx.sent == 0 && ctx.rested {
+        } else if finished
+            && !ctx.recovery_failed
+            && ctx.sent == 0
+            && ctx.rested
+            && self.chose_silence(ctx.job, &shown)
+        {
             shown.iter().for_each(|key| self.note_left_unanswered(key));
         }
     }

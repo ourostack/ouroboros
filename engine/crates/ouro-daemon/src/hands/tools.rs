@@ -1316,7 +1316,8 @@ impl DaemonTools {
                 {
                     return Err(SECOND_ANSWER.into());
                 }
-                let answers = host.and_then(|h| h.turn_answers(cancel, sense, conversation_id));
+                let answers =
+                    (host.as_ref()).and_then(|h| h.turn_answers(cancel, sense, conversation_id));
                 return copies
                     .send_through_another(
                         For::SendMessage,
@@ -1328,7 +1329,12 @@ impl DaemonTools {
                         answers,
                         cancel,
                     )
-                    .map_err(|e| e.why);
+                    .map_err(|e| {
+                        if let Some(host) = host.filter(|_| !e.answered.is_empty()) {
+                            host.turn_was_answered(cancel, sense, conversation_id, &e.answered);
+                        }
+                        e.why
+                    });
             }
         }
         let host = self.connected_host(sense)?;

@@ -72,6 +72,10 @@ struct Model {
     refused: AtomicBool,
     /// It refuses to answer what this copy asks.
     declines: AtomicBool,
+    /// This copy's next call fails for good, and takes it.
+    breaks: AtomicBool,
+    /// It has nothing to say once a tool answered.
+    done_after_tools: AtomicBool,
 }
 
 struct ModelCall {
@@ -115,6 +119,9 @@ impl ModelExecutor for Model {
                 why,
             });
         }
+        if self.breaks.swap(false, SeqCst) {
+            return Err(ModelError::Invalid("broken".into()));
+        }
         let own = self.own_hang.lock().unwrap().take();
         let mut ids = request.messages.iter().filter_map(|m| m.id.as_deref());
         let habit = ids.any(|id| id.starts_with("turn:habit:"));
@@ -133,6 +140,17 @@ impl ModelExecutor for Model {
             let events = [
                 ModelEvent::Block(call),
                 ModelEvent::Stop(StopReason::ToolUse),
+            ];
+            return Ok(Box::new(events.into_iter().map(Ok)));
+        }
+        let of_a_tool = |m: &ouro_core::Message| {
+            let mut blocks = m.content.iter();
+            blocks.any(|b| matches!(b, ouro_core::ContentBlock::ToolResult { .. }))
+        };
+        if self.done_after_tools.load(SeqCst) && request.messages.last().is_some_and(of_a_tool) {
+            let events = [
+                ModelEvent::TextDelta("NO_REPLY".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
             ];
             return Ok(Box::new(events.into_iter().map(Ok)));
         }
@@ -336,6 +354,8 @@ impl World {
             tool: Arc::clone(&self.tool),
             refused: AtomicBool::new(false),
             declines: AtomicBool::new(false),
+            breaks: AtomicBool::new(false),
+            done_after_tools: AtomicBool::new(false),
         });
         let executor: Arc<dyn ModelExecutor> = model.clone();
         let host =
@@ -429,6 +449,16 @@ impl World {
             sender_external_id: "aad-ari".into(),
             ..self.message("one")
         }
+    }
+
+    /// Whether a machine has asked another one to make a call.
+    fn has_a_call_left(&self) -> bool {
+        let refs = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(self.dir.path().join("remote.git"))
+            .args(["for-each-ref", "refs/ouro/calls/"])
+            .output();
+        !refs.unwrap().stdout.is_empty()
     }
 
     fn copy_database(&self) {
@@ -4457,15 +4487,7 @@ fn posted_through_the_other(chat: &str, answered: Answered) -> Vec<String> {
     hangs.store(false, SeqCst);
     let until = std::time::Instant::now() + Duration::from_secs(120);
     if let Some(theirs) = theirs {
-        let asked = || {
-            let refs = std::process::Command::new("git")
-                .arg("--git-dir")
-                .arg(w.dir.path().join("remote.git"))
-                .args(["for-each-ref", "refs/ouro/calls/"])
-                .output();
-            !refs.unwrap().stdout.is_empty()
-        };
-        while !asked() {
+        while !w.has_a_call_left() {
             assert!(std::time::Instant::now() < until, "it never asked");
             w.pass(SECOND, &up);
         }
@@ -4492,6 +4514,89 @@ fn an_answer_the_other_machine_would_post_is_not_sent_once_that_one_answered() {
     }
     let sent = posted_through_the_other("a:chat", Answered::Never);
     assert_eq!(by_hand(&sent), 1, "{sent:?}");
+}
+
+/// The first machine is on questions zero and one, which only it has, and loses its Teams. The
+/// other one answers one of them, and so won't post what the first then sends about both. That
+/// ends the first one's turn without a word, which says nothing of the question nobody answered.
+#[test]
+fn a_question_nobody_answered_stays_owed_when_the_other_machine_would_not_post_the_answer() {
+    for recovering in [false, true] {
+        let w = World::new();
+        let first = w.start("mini");
+        trusts_the_asker(&w, "mini");
+        w.pass(MINUTE, &[&first]);
+        w.copy_database();
+        let zero = also_in_teams(&w, "zero");
+        let until = std::time::Instant::now() + Duration::from_secs(180);
+        // The other machine answers the question whose turn failed, or the earlier one.
+        let (teams, hangs, theirs, left) = if recovering {
+            let teams = w.teams_on(&first);
+            gives_up_on(&w, &first, &zero);
+            first.model.breaks.store(true, SeqCst);
+            let hangs = w.hang_next_in_chat();
+            assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+            (teams, hangs, w.in_teams(), "question zero")
+        } else {
+            gives_up_on(&w, &first, &zero);
+            gives_up_on(&w, &first, &w.in_teams());
+            let hangs = w.hang_next_in_chat();
+            (w.teams_on(&first), hangs, zero, "question one")
+        };
+        let (kind, answered) = if recovering {
+            ("harness: recovery", "question one")
+        } else {
+            ("question zero", "question zero")
+        };
+        while !shown_beside(&first, kind, "question one") {
+            assert!(std::time::Instant::now() < until, "it never tried again");
+            w.pass_for_chats_while_busy(30 * SECOND, &[&first]);
+        }
+        assert!(shown_beside(&first, "question zero", "question one"));
+        teams.sense.shutdown();
+        until_teams_is_gone(&first);
+        let second = w.start("studio");
+        let there = w.teams_on(&second);
+        let up = [&first, &second];
+        let answering = w.hang_next_in_chat();
+        assert!(there.sense.send_inbound(&theirs).unwrap().accepted);
+        while second.asked(answered) == 0 {
+            assert!(std::time::Instant::now() < until, "nobody else answers");
+            w.pass_for_chats_while_busy(30 * SECOND, &[&second]);
+        }
+        // The first hears that the other one has Teams.
+        w.pass_for_chats_while_busy(MINUTE, &up);
+        let to = json!({"sense": "teams", "conversation_id": "a:chat", "text": "By hand"});
+        *w.tool.lock().unwrap() = Some(("send_message", to));
+        first.model.done_after_tools.store(true, SeqCst);
+        hangs.store(false, SeqCst);
+        while !w.has_a_call_left() {
+            assert!(std::time::Instant::now() < until, "it never asked");
+            w.pass(SECOND, &up);
+        }
+        answering.store(false, SeqCst);
+        assert!(second.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!(sent_by(&there), 1);
+        while !first.host.wait_idle(Duration::from_millis(100)) {
+            assert!(std::time::Instant::now() < until, "it still waits");
+            w.pass(15 * SECOND, &up);
+            second.copies.make_calls();
+        }
+        assert_eq!((sent_by(&teams), sent_by(&there)), (0, 1), "{recovering}");
+        let before = first.model.asked.lock().unwrap().len();
+        let back = w.teams_on(&first);
+        w.pass_for_chats(10 * MINUTE, &up);
+        assert_eq!((sent_by(&back), sent_by(&there)), (1, 1), "{recovering}");
+        assert!(first.store.owed_inbound(0).unwrap().is_empty());
+        let asked = first.model.asked.lock().unwrap();
+        let then = asked[before..].iter().map(|c| format!("{:?}", c.last));
+        let then: Vec<_> = then.filter(|m| m.contains("harness: owed")).collect();
+        assert_eq!(then.len(), 1, "{recovering}: {then:?}");
+        assert!(
+            then[0].contains(left) && !then[0].contains(answered),
+            "{then:?}"
+        );
+    }
 }
 
 #[test]
