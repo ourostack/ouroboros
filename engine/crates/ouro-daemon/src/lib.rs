@@ -1145,6 +1145,8 @@ pub struct Daemon {
     habit_runs: Mutex<BTreeMap<String, &'static str>>,
     /// Due habits the scheduler has held back while a person's turn got ready, until they ran.
     habits_after_person: Mutex<BTreeSet<String>>,
+    /// The scheduler's looks at the due tasks and at the due habits.
+    scheduler_looks: [Mutex<crate::heart::scheduler::Looks>; 2],
     scheduler_tick_ms: AtomicU64,
     /// The turns running now, and how to steer one: [`Daemon::steer_turn`] and the
     /// `steer_session` tool share it.
@@ -2644,6 +2646,7 @@ impl Daemon {
             session_locks: Arc::new(Mutex::new(HashMap::new())),
             habit_runs: Mutex::default(),
             habits_after_person: Mutex::default(),
+            scheduler_looks: Default::default(),
             scheduler_tick_ms: AtomicU64::new(DEFAULT_SCHEDULER_TICK.as_millis() as u64),
             steering: Arc::new(Steering::new(sense_host, sink)),
             lanes,
@@ -3689,6 +3692,7 @@ impl Daemon {
             "active_turns": self.active_turns(effective_host),
             "habit_workers": self.habit_runs.lock().unwrap_or_else(PoisonError::into_inner).clone(),
             "habits_after_person": self.habits_after_person.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+            "habits_back_ms": crate::heart::scheduler::habits_back_ms(self),
             "running_habits": running_habits,
             "running_habits_elsewhere": self.copies().map(|c| c.running_habits()).unwrap_or_default(),
             "habit_process_waits": habit_process_waits,
