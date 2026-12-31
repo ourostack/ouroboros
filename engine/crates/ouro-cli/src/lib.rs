@@ -1342,7 +1342,7 @@ const COMMANDS: &[Command] = &[
             BUNDLE,
             Flag::bool_opt(
                 "at-lull",
-                "Set by the launchd job a daemon starts while autoUpdate is on: look for a newer release every minute, install it at a lull in every agent this install starts (at once when it is urgent, and after 3 minutes anyway, though never during a phone call), restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
+                "Set by the launchd job a daemon starts while autoUpdate is on: look for a newer release every half minute, install it as soon as no turn runs in any agent this install starts (at once when it is urgent, and after half a minute anyway, though never during a phone call), restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
             ),
         ],
         refusals: &["unsupported_target", "rate_limited", "checksum_mismatch", "update_failed"],
@@ -4463,7 +4463,7 @@ fn restart_in(
             "{TOOL_NAME} restart --agent {}",
             memory_cli::shell_word(agent)
         );
-        let (old, asked) = (behind.join(", "), restart_cli::submit(agent, &root));
+        let (old, asked) = (behind.join(", "), restart_cli::submit(agent, &root, true));
         let (says, next) = match &asked {
             Ok(()) => (
                 format!(

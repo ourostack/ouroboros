@@ -256,6 +256,44 @@ fn only_starts_since_the_last_finished_step_count_toward_the_bound() {
     }
 }
 
+/// Releases can come out every few minutes, and one model call or command can outlast several.
+#[test]
+fn a_turn_that_only_updates_cut_off_is_never_given_up() {
+    let b = bundle();
+    let s = store_in(b.path());
+    for key in ["cut", "done"] {
+        s.record_inbound(&inbound(key, &json!({"k": key})), 1)
+            .unwrap();
+    }
+    s.begin_turn("done", 2, 10).unwrap();
+    s.complete_turn("done").unwrap();
+    for start in 1..=5 {
+        let started = TurnStart::Started { attempt: start };
+        assert_eq!(s.begin_turn("cut", 2, 10).unwrap(), started);
+        s.note_update_cuts_turns().unwrap();
+        assert_eq!(s.recover_incomplete(2).unwrap().replay.len(), 1);
+    }
+    // One that stops the daemon itself still is, whatever cuts it off in between.
+    for start in [6, 8] {
+        let started = TurnStart::Started { attempt: start };
+        assert_eq!(s.begin_turn("cut", 2, 10).unwrap(), started);
+        let over = s.recover_incomplete(2).unwrap().abandoned;
+        assert_eq!(over.is_empty(), start == 6, "{over:?}");
+        if start == 6 {
+            assert_eq!(
+                s.begin_turn("cut", 2, 10).unwrap(),
+                TurnStart::Started { attempt: 7 }
+            );
+            // Noted twice, as when a restart is asked for again, it still spares one start.
+            s.note_update_cuts_turns().unwrap();
+            s.note_update_cuts_turns().unwrap();
+            assert_eq!(s.turn_attempt("cut").unwrap().unwrap().fruitless, 1);
+            assert_eq!(s.recover_incomplete(2).unwrap().replay.len(), 1);
+        }
+    }
+    assert_eq!(s.turn_attempt("done").unwrap().unwrap().fruitless, 1);
+}
+
 #[test]
 fn recovery_says_which_turns_failed_and_which_process_ran_them() {
     let b = bundle();

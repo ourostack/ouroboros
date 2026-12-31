@@ -173,7 +173,7 @@ fn inbound_is_acked_and_heartbeats_flow() {
 
 /// The host forgets the last report when a sense reconnects, and an update must not take that for "no call".
 #[test]
-fn a_live_call_is_reported_as_soon_as_the_sense_connects() {
+fn a_live_call_is_reported_as_soon_as_the_sense_connects_and_at_each_change() {
     let (host, connector) = MockHost::new("secret", Limits::default(), true);
     let handler = Arc::new(Recorder::default());
     handler.live.store(1, std::sync::atomic::Ordering::SeqCst);
@@ -182,11 +182,25 @@ fn a_live_call_is_reported_as_soon_as_the_sense_connects() {
     let _client = SenseClient::start(
         cfg,
         Arc::new(connector_clone(&connector)),
-        handler,
+        handler.clone(),
         Arc::new(MemorySink::default()),
     );
     let Some(Frame::Notification { params, .. }) = host.recv_method(method::HEALTH, T) else {
         panic!("the host must hear of the call before the first heartbeat is due");
+    };
+    assert_eq!(params["live"], 1);
+
+    // And so is its end, or an update would go on waiting for it.
+    handler.live.store(0, std::sync::atomic::Ordering::SeqCst);
+    let Some(Frame::Notification { params, .. }) = host.recv_method(method::HEALTH, T) else {
+        panic!("the host must hear that the call is over");
+    };
+    assert!(params["live"].is_null(), "{params}");
+
+    // One that begins while the sense is connected is what an update must not cut off.
+    handler.live.store(1, std::sync::atomic::Ordering::SeqCst);
+    let Some(Frame::Notification { params, .. }) = host.recv_method(method::HEALTH, T) else {
+        panic!("the host must hear of the next call");
     };
     assert_eq!(params["live"], 1);
 }

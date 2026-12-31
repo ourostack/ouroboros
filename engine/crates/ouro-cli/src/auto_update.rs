@@ -1,13 +1,13 @@
 //! `ouro-v2 update --at-lull`: the launchd job a daemon starts, unless it runs already, while its
 //! agent's `autoUpdate` is on ([`ouro_daemon::heart::launchd::submit_update`]). It looks for a
-//! newer `v2-*` release every minute, also while one waits or an agent is too busy to restart, and
-//! launchd starts it again whenever it ends, so a new build looks with its own program. It installs
-//! through the same [`updater::run_update`] as `ouro-v2 update`, and ordinary releases only at a
-//! lull: no turn running in any agent this install starts and no person messaging them for
-//! [`QUIET_MS`]. After waiting [`FALLBACK_MS`] for a lull it installs at its next check, whatever
-//! runs, except that a live phone call ends first. A verified priority fix doesn't wait for a lull.
+//! newer `v2-*` release every half minute ([`LOOK_EVERY`]), also while one waits or an agent is too
+//! busy to restart, and launchd starts it again whenever it ends, so a new build looks with its own
+//! program. It downloads a release as soon as it sees it, and installs it through the same
+//! [`updater::run_update`] as `ouro-v2 update` once no turn runs in any agent this install starts,
+//! or after [`FALLBACK_MS`] whatever runs, except that a live phone call ends first. A verified
+//! priority fix doesn't wait for running turns at all.
 //! The new daemon goes on with the turns the restart cuts off. An agent on its way back from
-//! a restart holds it either way, for up to [`BACK_LOOKS`]. Then it restarts each agent the old
+//! a restart holds it either way, for up to [`BACK_MS`]. Then it restarts each agent the old
 //! build ran, checks the new build answers and that every doctor line that was green still is, and
 //! puts the old binaries back when not.
 //!
@@ -32,25 +32,28 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-// 15 min: coordinating session for #2979 12-22, the issue's unnamed N, long enough for a
-// conversation to have paused and short enough for a lull most hours; guess, not measured.
-pub(crate) const QUIET_MS: u64 = 15 * 60 * 1000;
-// 3 min: Slugger 12-31, for Ari's "TEN MINUTES" from a finished fix to running; long enough for 12 of 13 real answers measured
-// that day to end by themselves. A turn that is cut off goes on from its last saved step. It was 24 h, which an agent wrote in
-// #2979; Ari had said "at next lull", and an agent that works all day has none.
-pub(crate) const FALLBACK_MS: u64 = 3 * 60 * 1000;
+// 30 s: Slugger 12-31, so that a release runs within two minutes of being published: at most half a
+// minute until it is seen, this, and about a minute to install, stop and start. A short answer ends
+// in it, and a turn that is cut off goes on from its last saved step; guess, not measured.
+pub(crate) const FALLBACK_MS: u64 = 30 * 1000;
+// 5 s: Slugger 12-31, between looks at the agents while a release waits for their turns, so that
+// the first lull is used, for half a minute at most; guess, not measured.
+const LULL_EVERY: Duration = Duration::from_secs(5);
 // 3 h: Slugger 12-31, after a release could wait 24 h with nobody told. Longer than an hour's phone call,
 // putting the release back and the hour before the next try; guess, not measured.
 const TOO_LONG_MS: u64 = 3 * 60 * 60 * 1000;
-// 1 min: coordinating session for #2979 12-22, fine next to the 15-minute window; guess, not
-// measured.
-const LOOK_EVERY: Duration = Duration::from_secs(60);
-// 3 looks: Slugger 12-31, a daemon that misses three in a row is stuck and not just slow, and a voice
+// 30 s: Slugger 12-31, a quarter of the two minutes a release may take to run here. A look is git's
+// tag list, 12 KB, and one small file, neither counted by GitHub's API limit; guess, not measured.
+const LOOK_EVERY: Duration = Duration::from_secs(30);
+// 2 min: Slugger 12-31, a daemon that is silent this long is stuck and not just slow, and a voice
 // sense is normally back within 30 s; guess, not measured.
-const SILENT_LOOKS: u32 = 3;
-// 60 looks: coordinating session for #2979 12-22, one hour, after which launchd starts the job
-// again, which also updates v1's `ouro` hourly; derived from that hour.
-const LOOKS: u32 = 60;
+const SILENT_MS: u64 = 2 * 60 * 1000;
+// 1 h: coordinating session for #2979 12-22, after which launchd starts the job again, which also
+// updates v1's `ouro` hourly; and how long an agent may hold its restart. Guess, not measured.
+const RUN_MS: u64 = 60 * 60 * 1000;
+// 1 min: butler-sanctuary for #5583 12-31, before the second try of an install that failed, doubled
+// for each one after it; guess, not measured.
+const FIRST_GAP_MS: u64 = 60 * 1000;
 // 30 min: butler-sanctuary for #5583 12-31, the longest gap between tries of an install that keeps
 // failing. A release is about 26 MB, so two tries an hour are about 1.3 GB a day; guess, not
 // measured.
@@ -63,24 +66,24 @@ const PUT_BACK_GAP_MS: u64 = 60 * 60 * 1000;
 // commits took 12 (measured 12-31), so 30 repeats of the one batch that fails are about 360, or
 // twice that when each is asked twice; derived from the issue.
 const ASK_AGAIN_MS: u64 = 2 * 60 * 1000;
-// 10 looks: butler-sanctuary for #5583 12-31, a release missing for ten minutes has been withdrawn,
+// 20 looks: butler-sanctuary for #5583 12-31, a release missing for ten minutes has been withdrawn,
 // and a shorter gap is one wrong answer, which must not start its wait again; guess, not
 // measured.
-const GONE_AFTER: u32 = 10;
-// 3 looks: butler-sanctuary for #5583 12-31, failing in a row before it counts as an outage that
+const GONE_AFTER: u32 = 20;
+// 6 looks, about 3 minutes: butler-sanctuary for #5583 12-31, failing in a row before it counts as an outage that
 // may be why an install failed. One lost look isn't, or a full disk would fetch 26 MB after each;
 // guess, not measured.
-const OUTAGE_LOOKS: u32 = 3;
+const OUTAGE_LOOKS: u32 = 6;
 // 12 min: coordinating session for #2979 12-22, the restart job's own 11-minute wait for a
 // daemon plus a minute for its senses; derived from restart_cli's COMES_BACK.
 const SETTLE_LOOKS: u32 = 72;
 // 10 s between checks of a restarted agent: coordinating session for #2979 12-22, so 72 of them
 // make the 12 minutes above; guess, not measured.
 const SETTLE_EVERY: Duration = Duration::from_secs(10);
-// 12 looks, a minute apart: worker for #4279 12-28, the same 12 minutes SETTLE_LOOKS gives a
-// restarted agent; derived from it. After that the update goes ahead, since a newer build may be
-// what a daemon that can't start needs, and the agent is checked once the others are.
-const BACK_LOOKS: u32 = 12;
+// 12 min: worker for #4279 12-28, the same 12 minutes SETTLE_LOOKS gives a restarted agent; derived
+// from it. After that the update goes ahead, since a newer build may be what a daemon that can't
+// start needs, and the agent is checked once the others are.
+const BACK_MS: u64 = 12 * 60 * 1000;
 
 /// One agent this install starts.
 #[derive(Debug, Clone, PartialEq)]
@@ -216,7 +219,7 @@ pub(crate) struct Tried {
 }
 
 impl State {
-    /// Whether the wait for a lull is over at `now`, so turns and messages no longer hold it.
+    /// Whether the wait for a lull is over at `now`, so running turns no longer hold it.
     fn overdue(&self, now: u64) -> bool {
         now.saturating_sub(self.seen_ms) >= FALLBACK_MS
     }
@@ -238,9 +241,10 @@ impl State {
 
     /// Notes that installing `tag` failed, and doubles the wait before the next try.
     fn failed_to_install(&mut self, now: u64, tag: &str, why: &str) {
-        let first = u64::try_from(LOOK_EVERY.as_millis()).unwrap_or(LONGEST_GAP_MS);
         let last = self.tried.as_ref().filter(|t| t.tag == tag && !t.put_back);
-        let gap_ms = last.map_or(first, |t| (t.gap_ms * 2).clamp(first, LONGEST_GAP_MS));
+        let gap_ms = last.map_or(FIRST_GAP_MS, |t| {
+            (t.gap_ms * 2).clamp(FIRST_GAP_MS, LONGEST_GAP_MS)
+        });
         self.tried = Some(Tried {
             tag: tag.into(),
             next_ms: now + gap_ms,
@@ -269,6 +273,9 @@ pub(crate) trait Host {
     fn installed(&self) -> Option<(String, String)>;
     /// Why updates wait, when someone went back to an older build.
     fn on_hold(&self) -> Option<Hold>;
+    /// Downloads `tag` for [`Host::install`], unless it is here already, so that nothing waits for
+    /// it later. After a failure the install downloads it.
+    fn fetch(&self, _tag: &str) {}
     /// Installs the newest release, when it is newer than the installed build. With a
     /// `priority_commit` it installs only `tag`, built from that commit. The replaced build is kept for [`Host::put_back`].
     fn install(&self, tag: &str, priority_commit: Option<&str>) -> Result<Option<String>, String>;
@@ -309,11 +316,41 @@ fn calls(status: &Value) -> Option<u64> {
     Some(live)
 }
 
+/// Something every look finds, since the first of them.
+#[derive(Clone, Copy)]
+struct Lasting {
+    since_ms: u64,
+    looks: u32,
+}
+
+impl Lasting {
+    /// `before` seen once more at `now`.
+    fn again(before: Option<Self>, now: u64) -> Self {
+        before.map_or(
+            Self {
+                since_ms: now,
+                looks: 1,
+            },
+            // A clock set back since doesn't make it last longer than it can.
+            |b| Self {
+                since_ms: b.since_ms.min(now),
+                looks: b.looks + 1,
+            },
+        )
+    }
+
+    /// Whether it has lasted `ms` at `now`. While a Mac sleeps time passes and nothing is looked at,
+    /// so it takes several looks too.
+    fn lasted(self, now: u64, ms: u64) -> bool {
+        self.looks > 2 && now.saturating_sub(self.since_ms) >= ms
+    }
+}
+
 /// What a run remembers of the agents from one look to the next.
 #[derive(Clone, Default)]
 struct Seen {
-    /// How many looks in a row found each agent on its way back.
-    back: BTreeMap<String, u32>,
+    /// The agents on their way back.
+    back: BTreeMap<String, Lasting>,
     /// The agents whose voice sense reported a phone call the last time it reported at all.
     on_call: BTreeSet<String>,
 }
@@ -335,7 +372,7 @@ impl Seen {
     }
 }
 
-/// The agents that run and those still not back after [`BACK_LOOKS`], when all can update now; or
+/// The agents that run and those still not back after [`BACK_MS`], when all can update now; or
 /// everything that holds them. Once the wait is `overdue`, only an agent that is on a live call,
 /// doesn't answer or is on its way back holds it.
 fn at_lull(
@@ -356,9 +393,9 @@ fn at_lull(
             Live::Unsure(_) => false,
         };
         if coming_back {
-            let looks = seen.back.entry(name.clone()).or_default();
-            *looks += 1;
-            if *looks <= BACK_LOOKS {
+            let back = Lasting::again(seen.back.get(name).copied(), now);
+            seen.back.insert(name.clone(), back);
+            if !back.lasted(now, BACK_MS) {
                 holds.push(format!("{name} is restarting or not answering yet"));
                 continue;
             }
@@ -392,20 +429,6 @@ fn at_lull(
             Some(n) if n == 0 || overdue => {}
             Some(n) => holds.push(format!("{name} is running {n} turn(s)")),
             None => holds.push(format!("{name} does not say what it runs")),
-        }
-        if overdue {
-            continue;
-        }
-        match status.get("last_inbound_ms").map(Value::as_u64) {
-            Some(None) => {}
-            Some(Some(at)) if now.saturating_sub(at) >= QUIET_MS => {}
-            Some(Some(at)) => {
-                let ago = now.saturating_sub(at) / 60_000;
-                holds.push(format!("a person messaged {name} {ago} min ago"));
-            }
-            None => holds.push(format!(
-                "{name} does not say when a person last messaged it"
-            )),
         }
     }
     if holds.is_empty() {
@@ -481,9 +504,9 @@ struct Move {
 }
 
 /// Restarts each of `agents` onto `commit` once it is on no call, and waits until it runs that build
-/// with every area of `before` still green. Without `cut`, running turns first get up to
-/// [`FALLBACK_MS`] to end. Answers the names of those it saw run well, which leaves out any that
-/// someone stopped. While it waits, `watch` looks for an urgent release.
+/// with every area of `before` still green. Without `cut`, running turns first get what is left of
+/// the release's own [`FALLBACK_MS`] to end. Answers the names of those it saw run well, which
+/// leaves out any that someone stopped. While it waits, `watch` looks for an urgent release.
 fn restart_onto(
     host: &dyn Host,
     agents: &[(Agent, BTreeSet<String>)],
@@ -541,27 +564,33 @@ fn restart_one(
     let mut why = String::new();
     let mut cut_turns = false;
     'restart: for again in [false, true] {
-        let mut idle = false;
-        let (mut silent, mut busy) = (0, false);
-        let began = host.now_ms();
-        for _ in 0..LOOKS {
-            let over = cut || host.now_ms().saturating_sub(began) >= FALLBACK_MS;
-            idle = match host.live(agent) {
+        let mut busy = false;
+        let mut began = host.now_ms();
+        // Whether nothing says if a call is on.
+        let mut silent: Option<Lasting> = None;
+        loop {
+            let now = host.now_ms();
+            // A clock set back since doesn't make a wait longer than it can be.
+            began = began.min(now);
+            watch.since_ms = watch.since_ms.min(now);
+            let over = cut || now.saturating_sub(watch.since_ms) >= FALLBACK_MS;
+            let idle = match host.live(agent) {
                 Live::Down => true,
                 // A call can have started since the install.
                 Live::Up(status) => {
                     let on_call = watch.seen.on_call(&agent.name, &status);
                     let known = calls(&status).is_some();
-                    silent = if known { 0 } else { silent + 1 };
+                    silent = (!known).then(|| Lasting::again(silent, now));
+                    let stuck = silent.is_some_and(|s| s.lasted(now, SILENT_MS));
                     busy = turns(&status) != Some(0);
-                    let no_call = !on_call && (known || silent >= SILENT_LOOKS);
-                    no_call && (over || !busy)
+                    !on_call && (known || stuck) && (over || !busy)
                 }
                 // A busy Mac misses a look now and then, and a call may be on meanwhile.
                 Live::Unsure(_) => {
-                    silent += 1;
+                    let since = Lasting::again(silent, now);
+                    silent = Some(since);
                     let on_call = watch.seen.on_call.contains(&agent.name);
-                    cut && !on_call && silent >= SILENT_LOOKS
+                    cut && !on_call && since.lasted(now, SILENT_MS)
                 }
             };
             if idle {
@@ -573,20 +602,20 @@ fn restart_one(
                     ..halt(0, "an urgent release was installed".into())
                 });
             }
-            host.pause(LOOK_EVERY);
-        }
-        if !idle {
-            return Err(Halt {
-                busy: true,
-                ..halt(
-                    0,
-                    if watch.seen.on_call.contains(&agent.name) {
-                        format!("{} was on a phone call for an hour", agent.name)
-                    } else {
-                        format!("{} could not be restarted for an hour", agent.name)
-                    },
-                )
-            });
+            if now.saturating_sub(began) >= RUN_MS {
+                return Err(Halt {
+                    busy: true,
+                    ..halt(
+                        0,
+                        if watch.seen.on_call.contains(&agent.name) {
+                            format!("{} was on a phone call for an hour", agent.name)
+                        } else {
+                            format!("{} could not be restarted for an hour", agent.name)
+                        },
+                    )
+                });
+            }
+            host.pause(if over { LOOK_EVERY } else { LULL_EVERY });
         }
         if stopped() {
             return Ok(false);
@@ -737,6 +766,8 @@ struct Watch {
     priority: Priority,
     failed: Option<Failure>,
     seen: Seen,
+    /// When the wait for running turns began.
+    since_ms: u64,
     /// What it couldn't install, and when it may try again.
     tries: State,
     /// Each agent seen running well on a build, with that build's commit.
@@ -745,11 +776,12 @@ struct Watch {
 
 impl Watch {
     /// `seen` is what the job knows of the agents already.
-    fn new(failed: Option<Failure>, seen: Seen) -> Self {
+    fn new(failed: Option<Failure>, seen: Seen, since_ms: u64) -> Self {
         Self {
             priority: Priority::new(),
             failed,
             seen,
+            since_ms,
             tries: State::default(),
             well: BTreeSet::new(),
         }
@@ -831,9 +863,9 @@ fn holds(host: &dyn Host, agents: &[Agent]) -> Option<Done> {
         .or_else(|| host.on_hold().map(Done::OnHold))
 }
 
-/// Looks for a newer release every minute for an hour, and installs it at the first lull, or at
-/// once when it is urgent. It returns early only once it has installed something, or when no agent
-/// uses this install: launchd or a daemon starts the job again when it ends, so ending early on a
+/// Looks for a newer release every [`LOOK_EVERY`] for an hour, and installs it at the first lull or
+/// after [`FALLBACK_MS`], or at once when it is urgent. It returns early only once it has installed
+/// something, or when no agent uses this install: launchd or a daemon starts the job again when it ends, so ending early on a
 /// failure would repeat that failure every few seconds. Once `over`, the look under way is its last.
 fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
     let mut state = host.state();
@@ -841,12 +873,15 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
     let mut seen = Seen::default();
     // How many looks in a row found no newer release, and how many failed.
     let (mut missing, mut offline) = (0, 0);
-    let mut look = 1;
+    let mut began = host.now_ms();
     loop {
+        began = began.min(host.now_ms());
         let agents = host.agents();
         if agents.is_empty() {
             return Done::Failed("no agent's LaunchAgent starts this install".into());
         }
+        // Whether a release is here and waits for running turns to end.
+        let mut waits = false;
         let done = 'look: {
             if let Some(done) = holds(host, &agents) {
                 if matches!(done, Done::Held(_)) {
@@ -914,9 +949,10 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
             let priority = priority.of(host, &tag, installed.as_ref(), state.failed.as_ref());
             let priority_commit = priority.as_ref().ok().and_then(|commit| commit.as_deref());
             let now = host.now_ms();
+            // A clock set back since doesn't make the wait longer than it can be.
+            state.seen_ms = state.seen_ms.min(now);
             let cut = priority_commit.is_some() || state.overdue(now);
             if let Some(tried) = state.tried.clone().filter(|t| {
-                // A clock set back since doesn't make the wait longer than it can be.
                 let left = t.next_ms.saturating_sub(now);
                 t.tag == tag
                     && left > 0
@@ -930,6 +966,10 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
                     Done::Failed(tried.why)
                 };
             }
+            if !cut {
+                host.fetch(&tag);
+            }
+            let cut = cut || state.overdue(host.now_ms());
             let ready = match at_lull(host, &agents, cut, &mut seen) {
                 Ok(ready) => ready,
                 Err(why) => {
@@ -938,10 +978,11 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
                         _ => why,
                     };
                     state.waits(host, &why);
+                    waits = !cut;
                     break 'look Done::Waiting(format!("{tag} waits for a lull: {why}"));
                 }
             };
-            let watch = Watch::new(state.failed.clone(), seen.clone());
+            let watch = Watch::new(state.failed.clone(), seen.clone(), state.seen_ms);
             let done = match begin(host, &tag, priority_commit, &agents, ready, cut) {
                 Ok(next) => move_onto(host, state, next, watch),
                 Err(done) => done,
@@ -980,11 +1021,32 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
             }
             done
         };
-        if look >= LOOKS || over() {
+        let every = u64::try_from(LOOK_EVERY.as_millis()).unwrap_or(RUN_MS);
+        if host.now_ms().saturating_sub(began) + every >= RUN_MS || over() {
             return done;
         }
-        look += 1;
-        host.pause(LOOK_EVERY);
+        until_next_look(host, &agents, &state, waits, &mut seen);
+    }
+}
+
+/// Waits [`LOOK_EVERY`]. While a release `waits` for running turns, it ends as soon as none runs or
+/// their time is up.
+fn until_next_look(host: &dyn Host, agents: &[Agent], state: &State, waits: bool, seen: &mut Seen) {
+    let mut left = LOOK_EVERY;
+    while !left.is_zero() {
+        let mut nap = left;
+        if waits {
+            let turns_end = (state.seen_ms + FALLBACK_MS).saturating_sub(host.now_ms());
+            if turns_end == 0 {
+                return;
+            }
+            nap = left.min(LULL_EVERY).min(Duration::from_millis(turns_end));
+        }
+        host.pause(nap);
+        left -= nap;
+        if waits && at_lull(host, agents, false, seen).is_ok() {
+            return;
+        }
     }
 }
 
@@ -1194,6 +1256,8 @@ fn finish(
     let mut unwell = Vec::new();
     let mut over = None;
     let none = BTreeSet::new();
+    // An agent whose build didn't fail gets the whole wait for its turns again.
+    watch.since_ms = host.now_ms();
     let back = host
         .put_back()
         .and_then(|()| match host.installed() {
@@ -1357,7 +1421,7 @@ fn waiting(installed: Option<&str>, state: &State) -> Option<String> {
         return Some(since);
     }
     Some(format!(
-        "{since}. From {}, running turns and messages no longer hold it; `{TOOL_NAME} update` installs it now",
+        "{since}. From {}, running turns no longer hold it; `{TOOL_NAME} update` installs it now",
         at(state.seen_ms + FALLBACK_MS)
     ))
 }
@@ -1491,6 +1555,8 @@ struct Mac {
     target: updater::ReleaseTarget,
     /// The commits this process has seen to be no priority fix.
     ordinary: RefCell<BTreeSet<String>>,
+    /// The release [`Host::fetch`] downloaded, and its archive.
+    fetched: RefCell<Option<(String, updater::Archive)>>,
 }
 
 impl Mac {
@@ -1526,7 +1592,9 @@ impl Mac {
             install_dir: Some(self.dir.clone()),
             target: self.target,
         };
-        let transport = updater::HttpsReleaseTransport::new(crate::cli_version());
+        let github = updater::HttpsReleaseTransport::new(crate::cli_version());
+        let fetched = self.fetched.take().map(|(_, archive)| archive);
+        let transport = updater::Fetched::new(&github, fetched);
         updater::run_pinned_update(&options, &transport, pinned)
     }
 }
@@ -1612,6 +1680,15 @@ impl Host for Mac {
         previous::hold(&self.dir, self.now_ms())
     }
 
+    fn fetch(&self, tag: &str) {
+        let mut fetched = self.fetched.borrow_mut();
+        if fetched.as_ref().is_none_or(|(here, _)| here != tag) {
+            let github = updater::HttpsReleaseTransport::new(crate::cli_version());
+            let archive = updater::fetch_archive(&github, tag, self.target).ok();
+            *fetched = archive.map(|archive| (tag.into(), archive));
+        }
+    }
+
     fn install(&self, tag: &str, priority_commit: Option<&str>) -> Result<Option<String>, String> {
         match self.update(priority_commit.map(|commit| (tag, commit)))? {
             updater::UpdateResult::Installed(rep) => {
@@ -1630,7 +1707,7 @@ impl Host for Mac {
 
     fn restart(&self, agent: &Agent) -> Result<(), String> {
         let old = crate::read_descriptor(&agent.root).map_or(0, |d| d.started_at_ms);
-        crate::restart_cli::submit(&agent.name, &agent.root)?;
+        crate::restart_cli::submit(&agent.name, &agent.root, true)?;
         for _ in 0..SETTLE_LOOKS {
             if crate::restart_cli::answering_since(&agent.root) > old {
                 return Ok(());
@@ -1827,6 +1904,7 @@ fn job(starter: Option<PathBuf>) -> Result<Done, String> {
         state: state_dir().ok_or("no home folder to keep the update's state in")?,
         target: updater::current_target()?,
         ordinary: RefCell::default(),
+        fetched: RefCell::default(),
     };
     // launchd names the job a process runs in XPC_SERVICE_NAME.
     if std::env::var("XPC_SERVICE_NAME").is_ok_and(|job| job == launchd::UPDATE_JOB) {
@@ -1873,11 +1951,11 @@ fn ask(run: launchd::Runner<'_>, agents_dir: &Path, agent: &Agent) -> Result<Don
     Ok(Done::Waiting(if started {
         let log = launchd::update_log(&agent.root);
         format!(
-            "started the update job, which looks for a release every minute and installs it at a lull; {} says what it did",
+            "started the update job, which looks for a release every half minute and installs it within a minute of seeing it; {} says what it did",
             log.display()
         )
     } else {
-        "the update job is already under way, and looks for a release every minute".into()
+        "the update job is already under way, and looks for a release every half minute".into()
     }))
 }
 
@@ -1914,6 +1992,7 @@ mod tests {
                 state: dir.path().join("state"),
                 target,
                 ordinary: RefCell::default(),
+                fetched: RefCell::default(),
             };
             for name in ["ouro", "ouro-v2", "ouro-v2-2.0.37", "ouro-v2-2.0.37-helper"] {
                 let program = install.join(format!("{name}{}", target.exe_suffix));
@@ -1962,9 +2041,8 @@ mod tests {
         now: Cell<u64>,
         auto_update: Cell<bool>,
         turns: RefCell<Vec<usize>>,
-        last_inbound: Cell<Option<u64>>,
         release: Option<&'static str>,
-        /// What a look finds from each minute on, instead of `release`, or why it fails.
+        /// What a look finds from each moment (ms) on, instead of `release`, or why it fails.
         looks: Vec<(u64, Result<Option<&'static str>, String>)>,
         began: u64,
         priority: Result<bool, String>,
@@ -1974,6 +2052,8 @@ mod tests {
         asked: RefCell<Vec<(u64, String)>>,
         /// Whether downloads fail, and the minute of each try.
         no_download: bool,
+        /// How long a release takes to download.
+        fetch_takes: u64,
         downloads: RefCell<Vec<u64>>,
         /// The build that already has that priority fix.
         fixed_in: Option<&'static str>,
@@ -1988,7 +2068,7 @@ mod tests {
         bad: Option<&'static str>,
         /// Whether the second agent does badly on every build but the old one.
         unwell_neighbour: bool,
-        /// Whether the first agent's mail works, by the minute and the installed build.
+        /// Whether the first agent's mail works, by the moment (ms) and the installed build.
         mail: fn(u64, &str) -> bool,
         /// The one release that can't be downloaded.
         no_download_of: Option<&'static str>,
@@ -2059,17 +2139,17 @@ mod tests {
     impl World {
         fn new(good: bool) -> Self {
             Self {
-                now: Cell::new(100 * FALLBACK_MS),
+                now: Cell::new(100 * HOUR),
                 auto_update: Cell::new(true),
                 turns: RefCell::new(vec![0]),
-                last_inbound: Cell::new(None),
                 release: Some(NEW),
                 looks: Vec::new(),
-                began: 100 * FALLBACK_MS,
+                began: 100 * HOUR,
                 priority: Ok(false),
                 urgent: None,
                 asked: RefCell::default(),
                 no_download: false,
+                fetch_takes: 0,
                 downloads: RefCell::default(),
                 fixed_in: None,
                 installed: RefCell::new(OLD),
@@ -2114,7 +2194,11 @@ mod tests {
         }
 
         fn minute(&self) -> u64 {
-            (self.now.get() - self.began) / MIN
+            self.elapsed() / MIN
+        }
+
+        fn elapsed(&self) -> u64 {
+            self.now.get() - self.began
         }
 
         /// The commit `agent`'s daemon runs.
@@ -2182,7 +2266,7 @@ mod tests {
                 let live = usize::from(self.on_call && (*self.installed.borrow() == NEW || stays));
                 let commit = |new| format!("commit-of-{}", if new { NEW } else { OLD });
                 return Live::Up(json!({"active_turns": vec![json!({}); turns],
-                    "last_inbound_ms": null, "engine": {"commit": commit(stays)},
+                    "engine": {"commit": commit(stays)},
                     "installed_engine": {"commit": self.installed().unwrap().1},
                     "senses": {"senses": [{"id": "teams", "connected": true,
                         "health": {"commit": commit(stays || then == Some("sense")), "live": live}}]}}));
@@ -2203,14 +2287,13 @@ mod tests {
             let mut status = json!({"active_turns": vec![json!({}); self.turns.borrow()[0]],
                 "senses": {"senses": [{"id": "voice", "enabled": true, "connected": connected,
                     "health": {"live": usize::from(self.now.get() < self.call_until.get())}}]}});
-            status["last_inbound_ms"] = json!(self.last_inbound.get());
             status["engine"] = json!({"commit": self.on(agent)});
             Live::Up(status)
         }
         fn newer(&self) -> Result<Option<String>, String> {
             let mut release = Ok(self.release);
             for (from, next) in &self.looks {
-                if self.minute() >= *from {
+                if self.elapsed() >= *from {
                     release = next.clone();
                 }
             }
@@ -2238,6 +2321,9 @@ mod tests {
         }
         fn on_hold(&self) -> Option<Hold> {
             self.hold.borrow().clone()
+        }
+        fn fetch(&self, _: &str) {
+            self.now.set(self.now.get() + self.fetch_takes);
         }
         fn install(
             &self,
@@ -2373,7 +2459,7 @@ mod tests {
                 (
                     "mail".into(),
                     agent.name == "neighbour"
-                        || (self.mail)(self.minute(), *self.installed.borrow()),
+                        || (self.mail)(self.elapsed(), *self.installed.borrow()),
                 ),
                 // BlueBubbles updated itself at the same moment, which is no fault of the build.
                 (crate::doctor_bluebubbles::AREA.into(), !new),
@@ -2441,8 +2527,8 @@ mod tests {
         let mut world = World::new(true);
         world.looks = vec![
             (0, Ok(None)),
-            (7, Err("connection reset".into())),
-            (9, Ok(Some(NEW))),
+            (7 * MIN, Err("connection reset".into())),
+            (9 * MIN, Ok(Some(NEW))),
         ];
         assert_eq!(run(&world), onto(NEW));
         assert_eq!(world.minute(), 9);
@@ -2457,7 +2543,7 @@ mod tests {
             assert_eq!(world.world.minute(), 3, "{on_hold}");
         }
 
-        // A look that fails all hour is repeated every minute, and never ends the run early.
+        // A look that fails all hour is repeated all hour, and never ends the run early.
         let mut world = World::new(true);
         world.looks = vec![(0, Err("connection reset".into()))];
         let done = run(&world);
@@ -2466,17 +2552,17 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_release_replaces_the_one_that_waits_and_only_an_urgent_one_hurries() {
-        for (urgent, minute) in [(Some(NEWER), 1), (None, 3)] {
+    fn a_newer_release_replaces_the_one_that_waits() {
+        for urgent in [Some(NEWER), None] {
             let mut world = World::new(true);
-            world.looks = vec![(0, Ok(Some(NEW))), (1, Ok(Some(NEWER)))];
+            world.looks = vec![(0, Ok(Some(NEW))), (10_000, Ok(Some(NEWER)))];
             world.urgent = urgent;
             world.may_cut = true;
             *world.turns.borrow_mut() = vec![1];
             assert_eq!(run(&world), onto(NEWER), "{urgent:?}");
-            assert_eq!(world.minute(), minute, "{urgent:?}");
+            assert_eq!(world.elapsed(), FALLBACK_MS, "{urgent:?}");
             // GitHub counts this question, so it is asked once for each release.
-            let asked = [(0, NEW.to_string()), (1, NEWER.to_string())];
+            let asked = [(0, NEW.to_string()), (0, NEWER.to_string())];
             assert_eq!(*world.asked.borrow(), asked);
         }
     }
@@ -2521,8 +2607,8 @@ mod tests {
         world.no_download = true;
         world.looks = vec![
             (0, Ok(Some(NEW))),
-            (4, Err("offline".into())),
-            (17, Ok(Some(NEW))),
+            (4 * MIN, Err("offline".into())),
+            (17 * MIN, Ok(Some(NEW))),
         ];
         run(&world);
         assert_eq!(world.downloads.borrow()[..5], [0, 1, 3, 17, 18]);
@@ -2570,7 +2656,7 @@ mod tests {
             world.may_cut = true;
             world.good = true;
             world.bad = (!good).then_some(NEWER);
-            world.looks = vec![(0, Ok(Some(NEW))), (1, Ok(Some(NEWER)))];
+            world.looks = vec![(0, Ok(Some(NEW))), (10_000, Ok(Some(NEWER)))];
             world.urgent = Some(NEWER);
             let done = run(&world);
             assert_eq!(
@@ -2582,7 +2668,7 @@ mod tests {
                 ]
             );
             if good {
-                assert!(world.minute() < 3, "{}", world.minute());
+                assert!(world.elapsed() < FALLBACK_MS, "{}", world.elapsed());
                 let Done::Installed { tag, checked, .. } = done else {
                     panic!("{done:?}")
                 };
@@ -2603,7 +2689,7 @@ mod tests {
         world.busy_neighbour = true;
         world.may_cut = true;
         world.unwell_neighbour = true;
-        world.looks = vec![(0, Ok(Some(NEW))), (1, Ok(Some(NEWER)))];
+        world.looks = vec![(0, Ok(Some(NEW))), (10_000, Ok(Some(NEWER)))];
         world.urgent = Some(NEWER);
         let done = run(&world);
         assert!(matches!(done, Done::Stuck { .. }), "{done:?}");
@@ -2630,12 +2716,12 @@ mod tests {
             world.busy_neighbour = true;
             world.may_cut = true;
             world.mail = mail;
-            world.looks = vec![(0, Ok(Some(NEW))), (2, Ok(Some(NEWER)))];
+            world.looks = vec![(0, Ok(Some(NEW))), (20_000, Ok(Some(NEWER)))];
             world.urgent = Some(NEWER);
             run(&world)
         };
         // Its sign-in ran out while the job waited for the other agent.
-        let done = outcome(|minute, _| minute < 1);
+        let done = outcome(|ms, _| ms < 10_000);
         assert!(
             matches!(&done, Done::Installed { tag, .. } if tag == NEWER),
             "{done:?}"
@@ -2653,7 +2739,7 @@ mod tests {
         world.unwell_neighbour = true;
         world.bad = Some(NEWER);
         world.then = Some("on the new build");
-        world.looks = vec![(0, Ok(Some(NEW))), (1, Ok(Some(NEWER)))];
+        world.looks = vec![(0, Ok(Some(NEW))), (10_000, Ok(Some(NEWER)))];
         world.urgent = Some(NEWER);
         let done = run(&world);
         assert!(matches!(done, Done::Stuck { .. }), "{done:?}");
@@ -2665,7 +2751,7 @@ mod tests {
         world.busy_neighbour = true;
         world.on_call = true;
         world.priority = Err("gh is signed out".into());
-        world.looks = vec![(0, Ok(Some(NEW))), (5, Ok(Some(NEWER)))];
+        world.looks = vec![(0, Ok(Some(NEW))), (5 * MIN, Ok(Some(NEWER)))];
         world.peek_at = 30;
         run(&world);
         let seen = world.peeked.borrow().clone().unwrap();
@@ -2681,10 +2767,11 @@ mod tests {
         world.on_call = true;
         world.may_cut = true;
         world.no_download_of = Some(NEWER);
-        world.looks = vec![(0, Ok(Some(NEW))), (5, Ok(Some(NEWER)))];
+        world.looks = vec![(0, Ok(Some(NEW))), (5 * MIN, Ok(Some(NEWER)))];
         world.urgent = Some(NEWER);
-        run(&world);
-        run(&world);
+        for _ in 0..3 {
+            run(&world);
+        }
         let tries = world.downloads.borrow();
         let gaps: Vec<u64> = tries.windows(2).map(|t| t[1] - t[0]).collect();
         assert!(gaps.len() > 5, "{tries:?}");
@@ -2697,8 +2784,8 @@ mod tests {
         world.no_download = true;
         world.looks = vec![(0, Ok(Some(NEW)))];
         for lost in (9..180).step_by(10) {
-            world.looks.push((lost, Err("timed out".into())));
-            world.looks.push((lost + 1, Ok(Some(NEW))));
+            world.looks.push((lost * MIN, Err("timed out".into())));
+            world.looks.push(((lost + 1) * MIN, Ok(Some(NEW))));
         }
         for _ in 0..3 {
             run(&world);
@@ -2715,8 +2802,8 @@ mod tests {
         world.on_call = true;
         world.may_cut = true;
         world.then = Some("first");
-        // The neighbour's hour is over by then, and the first agent's three minutes have begun.
-        world.looks = vec![(0, Ok(Some(NEW))), (61, Ok(Some(NEWER)))];
+        // The neighbour's hour is over by then, and the wait for the first agent's turn has begun.
+        world.looks = vec![(0, Ok(Some(NEW))), (HOUR + 10_000, Ok(Some(NEWER)))];
         world.urgent = Some(NEWER);
         let done = run(&world);
         assert!(
@@ -2733,22 +2820,23 @@ mod tests {
     #[test]
     fn a_release_missing_for_one_look_keeps_its_place() {
         let mut world = World::new(true);
-        let now = world.now.get();
-        world.save(&State {
-            candidate: Some(NEW.into()),
-            seen_ms: now + 5 * MIN - FALLBACK_MS,
-            ..State::default()
-        });
-        world.last_inbound.set(Some(now));
-        world.looks = vec![(0, Ok(Some(NEW))), (2, Ok(None)), (3, Ok(Some(NEW)))];
+        world.may_cut = true;
+        *world.turns.borrow_mut() = vec![1];
+        // The call ends while the release is missing, and the wait for the turn was over by then.
+        world.call_until.set(world.now.get() + 170_000);
+        world.looks = vec![
+            (0, Ok(Some(NEW))),
+            (150_000, Ok(None)),
+            (180_000, Ok(Some(NEW))),
+        ];
         assert_eq!(run(&world), onto(NEW));
-        assert_eq!(world.minute(), 5);
+        assert_eq!(world.elapsed(), 180_000);
     }
 
     #[test]
     fn a_release_installs_while_ouro_s_own_pass_still_runs() {
         let mut world = World::new(true);
-        world.looks = vec![(0, Ok(None)), (1, Ok(Some(NEW)))];
+        world.looks = vec![(0, Ok(None)), (MIN, Ok(Some(NEW)))];
         let at = Cell::new(None);
         let log = |said: &str| {
             if said.starts_with("installed") {
@@ -2761,7 +2849,7 @@ mod tests {
 
         // The installed build takes over once the pass is done.
         let mut world = World::new(true);
-        world.looks = vec![(0, Ok(None)), (1, Ok(Some(NEW)))];
+        world.looks = vec![(0, Ok(None)), (MIN, Ok(Some(NEW)))];
         beside(&world, &|_| true, &|| world.minute() >= 5, &|_| {});
         assert!((5..7).contains(&world.minute()), "{}", world.minute());
     }
@@ -2859,21 +2947,6 @@ mod tests {
         assert!(!again(&Done::UpToDate, &root));
     }
 
-    #[test]
-    fn a_release_waits_for_quiet_for_three_minutes_then_installs() {
-        let world = World::new(true);
-        let now = world.now.get();
-        world.last_inbound.set(Some(now - 5 * MIN));
-        // The quiet window would take ten more minutes.
-        assert_eq!(run(&world), onto(NEW));
-        assert_eq!(world.now.get(), now + FALLBACK_MS);
-        assert_eq!(
-            *world.steps.borrow(),
-            ["install v2-alpha.48", "restart onto v2-alpha.48"]
-        );
-        assert_eq!(world.state(), State::default());
-    }
-
     /// An update during which doctor's lines go from `before` to `after`.
     fn update_between(before: &[(&str, bool)], after: &[(&str, bool)]) -> (World, Done) {
         let world = World::new(true);
@@ -2917,40 +2990,6 @@ mod tests {
                 update_between(&[("daemon", true), (area, true)], &[("daemon", true)]);
             assert!(matches!(done, Done::RolledBack { .. }), "{area}: {done:?}");
             assert!(world.state().failed.unwrap().why.contains(area));
-        }
-    }
-
-    /// What a daemon says of the traffic in its own journal, with a message every two minutes.
-    #[test]
-    fn agents_and_coding_sessions_never_hold_a_release_and_a_person_does() {
-        for (person_ago, waits) in [(None, 0), (Some(20), 0), (Some(5), FALLBACK_MS / MIN)] {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().join("slugger.ouro");
-            std::fs::create_dir_all(&root).unwrap();
-            let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
-            let agent = json!({"name": "slugger", "outward": lane, "inner": lane});
-            std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
-            let world = World::new(true);
-            let now = world.now.get();
-            let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
-            let said = |transport, ago: u64| {
-                let event = ouro_arc::InboundEvent {
-                    transport,
-                    idempotency_key: &format!("{transport}:{ago}"),
-                    payload: &json!({}),
-                };
-                store.record_inbound(&event, now - ago * MIN).unwrap();
-            };
-            for ago in (0..15).rev() {
-                if let Some(at) = person_ago.filter(|at| at / 2 == ago) {
-                    said("imessage", at);
-                }
-                said(["a2a", "mcp", "cli"][ago as usize % 3], 2 * ago);
-            }
-            let status = ouro_daemon::Daemon::open(&root).unwrap().status().unwrap();
-            world.last_inbound.set(status["last_inbound_ms"].as_u64());
-            assert_eq!(run(&world), onto(NEW));
-            assert_eq!(world.now.get(), now + waits * MIN, "{person_ago:?}");
         }
     }
 
@@ -3134,7 +3173,7 @@ mod tests {
             (20 * MIN, 5..12, 20),
             (20 * MIN, 0..2, 20),
             // It never comes back, and no call was seen.
-            (0, 0..u64::MAX, u64::from(SILENT_LOOKS) - 1),
+            (0, 0..u64::MAX, SILENT_MS / MIN),
         ] {
             let mut world = World::new(true);
             world.urgent = Some(NEW);
@@ -3160,7 +3199,7 @@ mod tests {
 
         // Seen while a restart waited, and away when an urgent release came out.
         let mut world = World::new(true);
-        world.looks = vec![(0, Ok(Some(NEW))), (6, Ok(Some(NEWER)))];
+        world.looks = vec![(0, Ok(Some(NEW))), (6 * MIN, Ok(Some(NEWER)))];
         world.urgent = Some(NEWER);
         world.call_after_install = 20 * MIN;
         world.no_voice = 5..12;
@@ -3196,7 +3235,7 @@ mod tests {
         // So the restart onto the old build waits, and looks for urgent releases meanwhile.
         world.no_voice = 0..u64::MAX;
         // Withdrawn after an hour, so that a job that did install it again would still end.
-        world.looks = vec![(0, Ok(Some(NEW))), (60, Ok(None))];
+        world.looks = vec![(0, Ok(Some(NEW))), (60 * MIN, Ok(None))];
         // While the restart onto the old build waits.
         world.peek_at = 14;
         let done = run(&world);
@@ -3216,30 +3255,52 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_that_starts_once_the_release_is_in_holds_the_restart_for_three_minutes() {
-        let mut world = World::new(true);
-        world.may_cut = true;
-        *world.turns.borrow_mut() = vec![0];
-        world.turn_after_install = true;
-        assert_eq!(run(&world), onto(NEW));
-        assert_eq!(world.minute(), FALLBACK_MS / MIN);
+    fn a_running_turn_holds_the_install_and_the_restart_until_one_wait_is_over() {
+        // It starts once the release is in, or runs from the start.
+        for late in [true, false] {
+            let mut world = World::new(true);
+            world.may_cut = true;
+            world.peek_at = 0;
+            world.turn_after_install = late;
+            *world.turns.borrow_mut() = vec![usize::from(!late)];
+            assert_eq!(run(&world), onto(NEW), "{late}");
+            assert_eq!(world.elapsed(), FALLBACK_MS, "{late}");
+            if !late {
+                let held = world.peeked.borrow().clone().unwrap().held.unwrap();
+                assert!(held.contains("running 1 turn(s)"), "{held}");
+            }
+        }
     }
 
     #[test]
-    fn messages_and_turns_hold_a_release_until_the_wait_is_over() {
-        for turns in [0, 1] {
-            let mut world = World::new(true);
-            world.may_cut = true;
-            world.peek_at = 1;
-            *world.turns.borrow_mut() = vec![turns];
-            // Someone writes the whole time.
-            world.last_inbound.set(Some(world.now.get() + HOUR));
+    fn a_slow_download_is_part_of_the_wait() {
+        for takes in [20_000, 40_000] {
+            let mut world = never_idle(true, 0);
+            world.save(&State::default());
+            world.fetch_takes = takes;
             assert_eq!(run(&world), onto(NEW));
-            assert_eq!(world.minute(), FALLBACK_MS / MIN);
-            let held = world.peeked.borrow().clone().unwrap().held.unwrap();
-            assert!(held.contains("a person messaged slugger"), "{held}");
-            assert_eq!(held.contains("running 1 turn(s)"), turns == 1, "{held}");
+            assert_eq!(world.elapsed(), takes.max(FALLBACK_MS), "{takes}");
         }
+    }
+
+    #[test]
+    fn a_release_goes_in_within_seconds_of_the_last_turn_ending() {
+        let world = World::new(true);
+        *world.turns.borrow_mut() = vec![1, 1, 0];
+        assert_eq!(run(&world), onto(NEW));
+        assert_eq!(world.elapsed(), 2 * LULL_EVERY.as_millis() as u64);
+    }
+
+    /// What the two minutes from published to running are made of, but for the work itself, which
+    /// `a_published_release_runs_on_a_busy_real_mac_within_two_minutes` measures.
+    #[test]
+    fn a_release_is_seen_and_waits_for_a_minute_at_most() {
+        let mut world = never_idle(true, 0);
+        world.save(&State::default());
+        // Published just after a look.
+        world.looks = vec![(0, Ok(None)), (1, Ok(Some(NEW)))];
+        assert_eq!(run(&world), onto(NEW));
+        assert_eq!(world.elapsed(), 60_000);
     }
 
     #[test]
@@ -3274,11 +3335,11 @@ mod tests {
 
     #[test]
     fn a_newer_release_keeps_the_original_wait_across_runs() {
-        let mut world = never_idle(true, FALLBACK_MS - MIN);
+        let mut world = never_idle(true, FALLBACK_MS - 10_000);
         let start = world.now.get();
         world.release = Some(NEWER);
         assert_eq!(run(&world), onto(NEWER));
-        assert_eq!(world.now.get(), start + MIN);
+        assert_eq!(world.now.get(), start + 10_000);
     }
 
     #[test]
@@ -3287,13 +3348,14 @@ mod tests {
         let now = world.now.get();
         world.save(&State {
             candidate: Some(NEW.into()),
-            seen_ms: now + MIN - FALLBACK_MS,
+            seen_ms: now + 10_000 - FALLBACK_MS,
             ..State::default()
         });
         world.release = Some(NEWER);
-        world.last_inbound.set(Some(now));
+        world.may_cut = true;
+        *world.turns.borrow_mut() = vec![1];
         assert_eq!(run(&world), onto(NEWER));
-        assert_eq!(world.now.get(), now + MIN);
+        assert_eq!(world.now.get(), now + 10_000);
     }
 
     #[test]
@@ -3310,7 +3372,8 @@ mod tests {
 
         let now = world.now.get();
         world.release = Some(NEWER);
-        world.last_inbound.set(Some(now));
+        world.may_cut = true;
+        *world.turns.borrow_mut() = vec![1];
         assert_eq!(run(&world), onto(NEWER));
         assert_eq!(world.now.get(), now + FALLBACK_MS);
     }
@@ -3321,7 +3384,6 @@ mod tests {
         *world.turns.borrow_mut() = vec![1];
         // The job looks for an hour, which is longer than the wait.
         world.may_cut = true;
-        world.last_inbound.set(Some(world.now.get()));
         world.save(&State {
             candidate: Some(NEW.into()),
             seen_ms: world.now.get() - ago,
@@ -3332,14 +3394,10 @@ mod tests {
 
     #[test]
     fn an_agent_that_is_never_idle_gets_the_release_once_the_wait_is_over() {
-        let world = never_idle(true, FALLBACK_MS - 2 * MIN);
+        let world = never_idle(true, FALLBACK_MS - 10_000);
         let now = world.now.get();
         assert_eq!(run(&world), onto(NEW));
-        assert_eq!(
-            world.now.get(),
-            now + 2 * MIN,
-            "not before the wait is over"
-        );
+        assert_eq!(world.now.get(), now + 10_000, "not before the wait is over");
         assert_eq!(
             *world.steps.borrow(),
             ["install v2-alpha.48", "restart onto v2-alpha.48"]
@@ -3366,10 +3424,10 @@ mod tests {
     fn an_ordinary_release_and_one_whose_priority_cannot_be_read_wait_first() {
         for priority in [Ok(false), Err("metadata unavailable".to_string())] {
             let mut world = never_idle(true, 0);
-            world.peek_at = 1;
+            world.peek_at = 0;
             world.priority = priority.clone();
             assert_eq!(run(&world), onto(NEW));
-            assert_eq!(world.minute(), FALLBACK_MS / MIN);
+            assert_eq!(world.elapsed(), FALLBACK_MS);
             let held = world.peeked.borrow().clone().unwrap().held.unwrap();
             let unread = "priority not verified: metadata unavailable";
             assert_eq!(held.contains(unread), priority.is_err(), "{held}");
@@ -3453,7 +3511,7 @@ mod tests {
         world.installed = RefCell::new(NEW);
         world.release = Some(NEWER);
         assert_eq!(run(&world), onto(NEWER));
-        assert_eq!(world.minute(), FALLBACK_MS / MIN);
+        assert_eq!(world.elapsed(), FALLBACK_MS);
     }
 
     /// The first agent runs the new build when the second turns out busy, and has a turn of its
@@ -3729,7 +3787,7 @@ mod tests {
         let late = Late(World::new(true));
         let before = late.0.now.get();
         assert_eq!(run(&late), onto(NEW));
-        assert_eq!(late.0.now.get(), before + 2 * MIN, "it waited out the turn");
+        assert_eq!(late.0.now.get(), before + 10_000, "it waited out the turn");
     }
 
     #[test]
@@ -3933,9 +3991,8 @@ mod tests {
         world.now.set(now);
         world.release = Some(NEWER);
         world.good = true;
-        world.last_inbound.set(Some(now));
         assert_eq!(run(&world), onto(NEWER));
-        assert_eq!(world.now.get(), now + FALLBACK_MS);
+        assert_eq!(world.now.get(), now);
     }
 
     #[test]
@@ -4101,6 +4158,10 @@ mod tests {
         cut: Cell<usize>,
         priority: Cell<bool>,
         applied: Cell<bool>,
+        /// When a release came out, for a trial that installs the newest published one itself and
+        /// says when each step was over.
+        published: Cell<Option<std::time::Instant>>,
+        real: bool,
         /// Unloads the agent however the test ends, then removes the folder.
         _leave: Leave,
         dir: tempfile::TempDir,
@@ -4138,6 +4199,12 @@ mod tests {
             assert!(said.contains("job_id"), "{key}: {said}");
         }
 
+        fn step(&self, what: &str) {
+            if let Some(at) = self.published.get() {
+                eprintln!("STEP {:6.1} s {what}", at.elapsed().as_secs_f32());
+            }
+        }
+
         /// A copy of the release it started on.
         fn before(&self) -> PathBuf {
             self.dir.path().join("before")
@@ -4162,8 +4229,9 @@ mod tests {
         fn now_ms(&self) -> u64 {
             self.mac.now_ms()
         }
-        fn pause(&self, _: Duration) {
-            std::thread::sleep(Duration::from_secs(1));
+        fn pause(&self, time: Duration) {
+            let short = Duration::from_secs(1);
+            std::thread::sleep(if self.real { time.max(short) } else { short });
         }
         fn agents(&self) -> Vec<Agent> {
             let mut agents = self.mac.agents();
@@ -4174,6 +4242,16 @@ mod tests {
             self.mac.live(agent)
         }
         fn newer(&self) -> Result<Option<String>, String> {
+            if self.real {
+                if self.published.get().is_none() {
+                    // It comes out just after a look, which is the longest it can take to be seen.
+                    self.published.set(Some(std::time::Instant::now()));
+                    return Ok(None);
+                }
+                let found = self.mac.newer();
+                self.step(&format!("looked: {found:?}"));
+                return found;
+            }
             Ok((!self.applied.get()).then(|| "v2-alpha.999".into()))
         }
         fn priority(&self, _: &str, _: &str) -> Result<Option<String>, String> {
@@ -4188,12 +4266,23 @@ mod tests {
         fn on_hold(&self) -> Option<Hold> {
             None
         }
-        fn install(&self, _: &str, commit: Option<&str>) -> Result<Option<String>, String> {
+        fn fetch(&self, tag: &str) {
+            if self.real {
+                self.mac.fetch(tag);
+                self.step("downloaded");
+            }
+        }
+        fn install(&self, tag: &str, commit: Option<&str>) -> Result<Option<String>, String> {
             if let Some(commit) = commit {
                 assert_eq!(Record::read(&self.new).unwrap().commit, commit);
             }
             if let Live::Up(status) = self.live(&self.agent) {
                 self.cut.set(turns(&status).unwrap_or(0));
+            }
+            if self.real {
+                let done = self.mac.install(tag, commit);
+                self.step(&format!("installed: {done:?}"));
+                return done;
             }
             let staged = self.mac.dir.join("staged");
             std::fs::copy(&self.new, &staged).map_err(|e| e.to_string())?;
@@ -4208,7 +4297,10 @@ mod tests {
             Ok(())
         }
         fn restart(&self, agent: &Agent) -> Result<(), String> {
-            self.mac.restart(agent)
+            self.step("restarts");
+            let done = self.mac.restart(agent);
+            self.step(&format!("the new daemon answers: {done:?}"));
+            done
         }
         fn stopped(&self, agent: &Agent) -> bool {
             self.mac.stopped(agent)
@@ -4217,10 +4309,13 @@ mod tests {
             self.mac.restarting(agent)
         }
         fn runs(&self, agent: &Agent, commit: &str) -> bool {
-            self.mac.runs(agent, commit)
+            let runs = self.mac.runs(agent, commit);
+            self.step(&format!("runs {commit}: {runs}"));
+            runs
         }
         fn lines(&self, agent: &Agent) -> Option<Vec<(String, bool)>> {
             let lines = self.mac.lines(agent)?;
+            self.step("doctor has looked");
             if self.good || !self.runs_build(&self.new) {
                 return Some(lines);
             }
@@ -4333,6 +4428,7 @@ mod tests {
                 state: dir.join("kept"),
                 target,
                 ordinary: RefCell::default(),
+                fetched: RefCell::default(),
             },
             agent: Agent {
                 name: "twin".into(),
@@ -4344,6 +4440,8 @@ mod tests {
             cut: Cell::new(0),
             priority: Cell::new(false),
             applied: Cell::new(false),
+            published: Cell::new(None),
+            real: false,
             _leave: Leave(
                 launchd::Service::new(&launchd::system, &label, plist.clone()).unwrap(),
                 plist,
@@ -4363,7 +4461,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "adds a synthetic LaunchAgent; disposable GitHub runner only"]
-    fn priority_busy_disposable_runner_waits_for_ordinary_then_continues_once() {
+    fn priority_busy_disposable_runner_continues_once() {
         assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
         let trial = trial_on(None, true);
         let ran = trial.agent.root.join("ran.txt");
@@ -4387,20 +4485,6 @@ mod tests {
             let before = crate::read_descriptor(&trial.agent.root)
                 .unwrap()
                 .started_at_ms;
-            let ordinary = run(&trial);
-            assert!(matches!(ordinary, Done::Waiting(_)), "{ordinary:?}");
-            assert_eq!(trial.cut.get(), 0);
-            assert_eq!(
-                crate::read_descriptor(&trial.agent.root)
-                    .unwrap()
-                    .started_at_ms,
-                before
-            );
-            assert!(
-                matches!(trial.live(&trial.agent), Live::Up(status) if turns(&status) == Some(1))
-            );
-            eprintln!("ordinary control: waiting, turn still active, no install or restart");
-
             trial.priority.set(true);
             let started = std::time::Instant::now();
             let urgent = run(&trial);
@@ -4433,7 +4517,7 @@ mod tests {
         assert_eq!(end.attempts, 2, "{end:?}");
         assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
         eprintln!(
-            "::notice title=Priority busy-agent proof::ordinary waited with one active turn; priority installed at the next check; one completed turn, two attempts, one side effect; repeated check did not restart"
+            "::notice title=Priority busy-agent proof::priority installed with one active turn; one completed turn, two attempts, one side effect; repeated check did not restart"
         );
     }
 
@@ -4483,6 +4567,56 @@ mod tests {
         assert_eq!(end.attempts, 2, "{end:?}");
         assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
         assert!(trial.runs_build(&trial.new));
+    }
+
+    /// The whole way from published to running, with the real newest release, launchd, downloads and
+    /// waits, and a turn that never ends by itself. Run it on a Mac no agent lives on:
+    /// `cargo on-macos test -p ouro-cli within_two_minutes -- --ignored --nocapture`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "downloads two releases and adds a LaunchAgent"]
+    fn a_published_release_runs_on_a_busy_real_mac_within_two_minutes() {
+        let mut trial = trial_on(Some("v2-2.0.300"), true);
+        trial.real = true;
+        let ran = trial.agent.root.join("ran.txt");
+        let work = json!({"command": format!("echo ran >> '{}'; sleep 600", ran.display())});
+        let store = ouro_arc::ArcStore::open_bundle(&trial.agent.root).unwrap();
+        let turn = || store.turn_attempt("long").unwrap();
+        let (tag, took) = std::thread::scope(|s| {
+            s.spawn(|| {
+                let desc = crate::read_descriptor(&trial.agent.root).unwrap();
+                let message = json!({"message": format!("/tool shell {work}"),
+                    "trust": "family", "inbound_key": "long"});
+                let _ = ControlClient::from_descriptor(&desc).post_message("terminal", &message);
+            });
+            for _ in 0..60 {
+                if ran.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            assert!(ran.exists(), "the turn started");
+            let done = run(&trial);
+            let took = trial.published.get().unwrap().elapsed();
+            let Done::Installed { tag, checked, .. } = done else {
+                panic!("{done:?}")
+            };
+            assert_eq!(checked, ["twin"]);
+            (tag, took)
+        });
+        assert_eq!(trial.cut.get(), 1, "a turn ran during the install");
+        eprintln!("STEP {:6.1} s {tag} is checked", took.as_secs_f32());
+        for _ in 0..60 {
+            if turn().is_some_and(|t| t.status == ouro_arc::TurnStatus::Completed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let end = turn().unwrap();
+        assert_eq!(end.status, ouro_arc::TurnStatus::Completed, "{end:?}");
+        assert_eq!(end.attempts, 2, "{end:?}");
+        assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
+        assert!(took < Duration::from_secs(120), "{took:?}");
     }
 
     /// Run it on a Mac no agent lives on, since it adds a LaunchAgent:

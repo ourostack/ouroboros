@@ -1155,7 +1155,7 @@ impl ArcStore {
             let asked = |row: &str| {
                 format!(
                     "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
-                     '$.stepped', '$.stalls', '$.alive_ms')"
+                     '$.stepped', '$.stalls', '$.spared', '$.alive_ms')"
                 )
             };
             let sql = format!(
@@ -1385,6 +1385,26 @@ impl ArcStore {
                 [inbound_key],
                 |r| r.get(0),
             )?)
+        })
+    }
+
+    /// Notes that a release being installed is about to cut off the turns this machine runs. That
+    /// says nothing against them, so their running attempt doesn't count towards `max_attempts`:
+    /// several releases in a row would otherwise end a turn in the middle of one long step. Starts
+    /// that ended some other way still count.
+    pub fn note_update_cuts_turns(&self) -> Result<()> {
+        let here = self.machine();
+        self.transaction(|tx| {
+            // `spared` is the attempt this was last noted for, so noting it twice changes nothing.
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.spared', t.attempts, \
+                 '$.stepped', min(t.attempts, coalesce(json_extract(payload, '$.stepped'), 0) + 1)) \
+                 FROM turn_attempts t WHERE t.inbound_key = idempotency_key \
+                 AND t.status = 'running' AND (t.machine_id IS NULL OR ?1 IS NULL OR t.machine_id = ?1) \
+                 AND json_extract(payload, '$.spared') IS NOT t.attempts",
+                params![here],
+            )?;
+            Ok(())
         })
     }
 
