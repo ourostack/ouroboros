@@ -1,0 +1,1 @@
+A job that works for hours in one turn no longer dies when its own tool output fills the model's context window. The oldest output leaves, with a line saying so, and the turn goes on. What you wrote, what the agent said and the newest output stay whole. The same goes for a habit you start by hand, which also no longer saves a history too long for its next run.
