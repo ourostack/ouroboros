@@ -1,0 +1,1 @@
+A job an agent is doing for you now waits before it changes anything while you have a new message in that chat. Once the agent has dealt with your message, the job goes on, or first reads what the agent passed on to it. So “not that file” reaches the job before the next change, not after it.
