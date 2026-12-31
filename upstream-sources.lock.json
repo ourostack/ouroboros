@@ -4,7 +4,7 @@
     {
       "id": "ourostack-ouro-ui-ax",
       "repository": "ourostack/ouro-ui",
-      "commit": "e42063f186347f56dafc09e6e833ccaa4bae66b9",
+      "commit": "f0cc902c0a7831ca3c43925d9e1e87f378863ce0",
       "license": "MIT",
       "files": [
         {
@@ -20,7 +20,7 @@
         {
           "sourcePath": "registry/ouro/ax/ax-claims.ts",
           "generatedPath": "src/ouro-ax/ax-claims.ts",
-          "sha256": "bd266c64857c0bc9a7d6051b9b06c97c8e6a486d709ca1445cb66706448f5d66"
+          "sha256": "19a2d2eca7a92a78421113226c7e2c81f29fc067be2514033243df796c3a4f0c"
         },
         {
           "sourcePath": "registry/ouro/ax/cli.ts",
@@ -105,7 +105,7 @@
         {
           "sourcePath": "registry/ouro/ax/precise-copy.ts",
           "generatedPath": "src/ouro-ax/precise-copy.ts",
-          "sha256": "3cf4ae137f2f81a207d9bfcf71cdcef3b19912f9596ed435d0d9e33017a3c593"
+          "sha256": "331482e3d439e9a91c0723ed3f31fc3a74b4411439e997ccb0c4f8f05f62a739"
         },
         {
           "sourcePath": "registry/ouro/ax/problem.ts",
@@ -150,17 +150,17 @@
         {
           "sourcePath": "registry/ouro/ax/xray.kit.mts",
           "generatedPath": "src/ouro-ax/xray.kit.mts",
-          "sha256": "17b8318c1a152a798bac5d1a691220c68611e6bf2aa4a6c56936a7948d2a580f"
+          "sha256": "bb7540d823803e3b480697595512c864e00d40275378d5ac72861fcd502c24f0"
         },
         {
           "sourcePath": "registry/ouro/ax/xray.ts",
           "generatedPath": "src/ouro-ax/xray.ts",
-          "sha256": "12295206b4b537abbcf5d5c701f5d56eb266439bf507e5f187a107227e61ff23"
+          "sha256": "36f0e3647396930e1cea0411659d7e29693e5b4803eac9e42d07720360bf1f27"
         },
         {
           "sourcePath": "scripts/ouro-census/dist-manifest.json",
           "generatedPath": "scripts/ouro-census/dist-manifest.json",
-          "sha256": "2ec8796f2e5b8c7de7f2d786c3993a6368a5755e54d4dde9d7110de15f6087df"
+          "sha256": "d98cccfdd8636e58846509f07a8c9e151eaf94e378d662f9f4b6e944599f18e6"
         },
         {
           "sourcePath": "scripts/ouro-census/base.mts",
@@ -180,12 +180,12 @@
         {
           "sourcePath": "scripts/ouro-census/census.mts",
           "generatedPath": "scripts/ouro-census/census.mts",
-          "sha256": "d0c4766c0e7902c6858958d3b62b94650a2e3111a741f1118bca70c3e0329c2b"
+          "sha256": "2fa8b9bf4b689fbdf4cc1311169d906036740dc5ec08e4bbe760c32f39e18bd2"
         },
         {
           "sourcePath": "scripts/ouro-census/checker.mts",
           "generatedPath": "scripts/ouro-census/checker.mts",
-          "sha256": "0abc2e0c5a50a6b1aab3f341f5d60199a6ee335e0c1924d219aceec6eba520fa"
+          "sha256": "8a7b2c82ea5a036b4e4863337dfbc0a07114c15e0f494ee382fec74d334d5ad0"
         },
         {
           "sourcePath": "scripts/ouro-census/child.mts",
@@ -195,7 +195,17 @@
         {
           "sourcePath": "scripts/ouro-census/guard.mjs",
           "generatedPath": "scripts/ouro-census/guard.mjs",
-          "sha256": "dc1f6da80c7168e042f90c3ca5333337351b7177ac476d679f34e818e0b16f0c"
+          "sha256": "59e4158630d32e99f75412b5065ff06465d58c45e64512c641ebf98749bc497a"
+        },
+        {
+          "sourcePath": "scripts/ouro-census/job.ps1",
+          "generatedPath": "scripts/ouro-census/job.ps1",
+          "sha256": "f5d9cb85afbc083edb621a0d03a2165e322c9fd210bc2a3bb5ee3661c1d82011"
+        },
+        {
+          "sourcePath": "scripts/ouro-census/processes.mts",
+          "generatedPath": "scripts/ouro-census/processes.mts",
+          "sha256": "de04ef3194ee8c71e3042c7e2a74e37f35ccfb34f78e381203f0eb95e3df96e7"
         },
         {
           "sourcePath": "scripts/ouro-census/report.mts",
@@ -210,17 +220,17 @@
         {
           "sourcePath": "scripts/ouro-census/walkers/argv-entries.mts",
           "generatedPath": "scripts/ouro-census/walkers/argv-entries.mts",
-          "sha256": "4359358c115dfc320294edd39f52f8c7af0824ba4985669932829040dabdb82b"
+          "sha256": "5c700e5b52af99a233f58b4143797e1a7736450dbedf05ec6a9c142fa4259146"
         },
         {
           "sourcePath": "scripts/ouro-census/walkers/cli-cards.mts",
           "generatedPath": "scripts/ouro-census/walkers/cli-cards.mts",
-          "sha256": "0bc8b21d7da196a09cf302ebeda14f6ef3631b4e7a396e70cf21ac7f61ec533c"
+          "sha256": "fb7e5c05f65be1ad845b9ff267e9b76a4f76cd3a9f8c4473a00c7c5bcfa82d1f"
         },
         {
           "sourcePath": "scripts/ouro-census/walkers/declared-tools.mts",
           "generatedPath": "scripts/ouro-census/walkers/declared-tools.mts",
-          "sha256": "979604f93bf798479de2a1cb808393c4345f392c9608453a034794abaf30b128"
+          "sha256": "cc9ab76405dfd0c561796db280677b3183b06dc35cb1b44f80e4d04160d5def5"
         },
         {
           "sourcePath": "scripts/ouro-census/walkers/literals.mts",
@@ -230,7 +240,7 @@
         {
           "sourcePath": "scripts/ouro-census/walkers/mcp-schemas.mts",
           "generatedPath": "scripts/ouro-census/walkers/mcp-schemas.mts",
-          "sha256": "4ea014694750d9c0e80a85bfcdf2442ce5524904cc9874532720793263f4c991"
+          "sha256": "4574ba0d759f58e787e00ad6d7a3ba515bdd130d257d9261348c29603dcea7a0"
         },
         {
           "sourcePath": "scripts/ouro-census/walkers/registry.mts",
@@ -240,12 +250,12 @@
         {
           "sourcePath": "scripts/ouro-census/walkers/source-files.mts",
           "generatedPath": "scripts/ouro-census/walkers/source-files.mts",
-          "sha256": "4f12c2e19b930e44d23391679180f1d060a27552d949c4a7edf920940eb7b0bb"
+          "sha256": "8406e66b7225d68295f716f0c5b8fe3b9fd7af5424a0e611772d3d62077d1d8c"
         },
         {
           "sourcePath": "scripts/ouro-census/walkers/tool-schemas.mts",
           "generatedPath": "scripts/ouro-census/walkers/tool-schemas.mts",
-          "sha256": "7bcb38585884cc24f6b6f28faab4cd80fe2f471a48c4e28af69da283f79137a8"
+          "sha256": "c58b65112b483a2ce5a88d4091ac6c9f1b631fa5b2c79b8743a55db145bcff4b"
         },
         {
           "sourcePath": "scripts/ouro-census/walkers/ts-argv.mts",
@@ -255,7 +265,7 @@
         {
           "sourcePath": "scripts/ouro-census/walkers/ts-parser.mts",
           "generatedPath": "scripts/ouro-census/walkers/ts-parser.mts",
-          "sha256": "0ce06b5c80a9179f6b6f178ef23bf55be0f4906bdfaa1ce8396ddb2bbd827820"
+          "sha256": "33e67e7bf5086bc800412629f66880caca81ff056d31552b356d3431926b4f97"
         }
       ]
     }

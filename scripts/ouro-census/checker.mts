@@ -19,6 +19,8 @@ export const CHECKER_FILES = [
   "checker.mts",
   "child.mts",
   "guard.mjs",
+  "job.ps1",
+  "processes.mts",
   "report.mts",
   "types.mts",
   "walkers/argv-entries.mts",
