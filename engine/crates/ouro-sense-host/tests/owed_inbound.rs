@@ -516,6 +516,49 @@ fn recovery_does_not_settle_a_follow_up_whose_question_was_cut_off() {
 }
 
 #[test]
+fn a_silent_recovery_does_not_mark_a_cut_follow_up_unanswered() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
+    let continue_rx = Arc::new(Mutex::new(continue_rx));
+    let (runner, _) = model(move |req| {
+        if req.clean_context {
+            return TurnReply::Silent;
+        }
+        started_tx.send(()).unwrap();
+        continue_rx.lock().unwrap().recv_timeout(T).unwrap();
+        req.cancel.take_steering();
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    client
+        .send_inbound(&in_group("silent-paste", "juno-ext", "A paste"))
+        .unwrap();
+    started_rx.recv_timeout(T).unwrap();
+    client
+        .send_inbound(&in_group("silent-question", "juno-ext", &"paste ".repeat(500)))
+        .unwrap();
+    continue_tx.send(()).unwrap();
+    assert!(d.rig.host.wait_idle(T));
+    let key = "chat:chat-dm:silent-question";
+    assert!(
+        d.rig
+            .store
+            .owed_in_chat("chat-dm", GROUP, 0)
+            .unwrap()
+            .iter()
+            .any(|message| message.inbound_key == key)
+    );
+    assert!(!d.rig.store.flag(&format!("unanswered:{key}")).unwrap());
+    assert!(!d.rig.store.left_unanswered("v1", key).unwrap());
+    stop(d, client);
+}
+
+#[test]
 fn an_older_long_owed_message_waits_until_its_own_complete_retry() {
     let (runner, seen) = model(|_| TurnReply::Text("Here are the answers.".into()));
     let d = start(None, "v1", runner, T15);

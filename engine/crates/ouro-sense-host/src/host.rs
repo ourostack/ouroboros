@@ -2959,7 +2959,7 @@ impl Host {
                 .flag(&format!("unanswered:{turn_key}"))
                 .unwrap_or(false);
             for steer in absorbed {
-                if silent {
+                if silent && matches!(store.unshown(turn_key, &steer.key), Ok(false)) {
                     let _ = store.mark_unanswered(&steer.key, self.now());
                 }
                 if let Some(error) = &failed {
