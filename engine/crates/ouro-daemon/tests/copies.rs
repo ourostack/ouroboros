@@ -1023,7 +1023,7 @@ mod left_lock {
         let note = leave(&w, "studio", Duration::from_secs(60 * 60)).with_extension("");
         std::fs::rename(note.with_extension("lock"), &note).unwrap();
         w.pass(9 * MINUTE, &[&a, &b]);
-        assert!(std::fs::metadata(&note).map_or(true, |m| m.len() > 0));
+        assert!(!std::fs::metadata(&note).is_ok_and(|m| m.len() == 0));
         assert!(a.copies.observing(), "the notes are read again");
         assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 0));
     }
