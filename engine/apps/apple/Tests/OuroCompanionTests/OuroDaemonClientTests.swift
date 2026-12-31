@@ -320,6 +320,10 @@ final class OuroDaemonClientTests: XCTestCase {
             "/v1/obligations": #"{"outward":[{"id":"o1","title":"Reply to Ari","status":"open"}],"inner":[],"total":1}"#,
         ])
         let state = await MainActor.run { OuroCompanionState(client: try! makeClient(transport)) }
+        await MainActor.run {
+            XCTAssertNil(state.obligationsCount, "nothing has answered yet")
+            XCTAssertNil(state.continuityTotalCount)
+        }
         await state.refresh()
 
         await MainActor.run {

@@ -679,7 +679,7 @@ public struct OuroCompanionView: View {
     private func countOrUnknown(_ count: Int?) -> String { count.map(String.init) ?? "unknown" }
 
     private func unreadNote(_ singular: String) -> some View {
-        Text("Ouro couldn't read its \(singular)s. Refresh to try again.")
+        Text(state.status == nil ? "Ouro hasn't sent its \(singular)s yet." : "Ouro couldn't read its \(singular)s. Refresh to try again.")
             .font(.callout)
             .foregroundStyle(.secondary)
     }

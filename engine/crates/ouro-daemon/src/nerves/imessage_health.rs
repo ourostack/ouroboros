@@ -1420,6 +1420,9 @@ impl SelfHealingScorecard {
                 entry["ok"] = json!((!v.ok()).then_some(false));
                 entry["activity_error"] = json!(why);
             }
+            if v.unknown {
+                entry["ok"] = Value::Null;
+            }
             senses.insert(v.sense.clone(), entry);
         }
         let mut result = json!({
@@ -2640,6 +2643,7 @@ mod tests {
             }),
             activity: Default::default(),
             runs_on: None,
+            unknown: false,
         };
         diagnostics.extend(teams.diagnostic());
         // The same code twice is one breach.

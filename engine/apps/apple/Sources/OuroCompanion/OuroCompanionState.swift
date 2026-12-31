@@ -172,7 +172,7 @@ public final class OuroCompanionState {
     public var isPaused: Bool { status?.paused ?? health?.paused ?? false }
     public var address: String { client.address }
 
-    // Each count is nil when Ouro couldn't read its records and nothing is listed: unknown, never zero.
+    // Each count is nil when Ouro hasn't answered yet or couldn't read its records, and nothing is listed: unknown, never zero.
     public var obligationsCount: Int? { count(obligations.count, recorded: "obligations", "obligations/inner") }
     public var habitsCount: Int? { count(habits.count, recorded: "habits") }
     public var scheduledTasksCount: Int? { count(scheduledTasks.count, recorded: "scheduled_tasks") }
@@ -184,7 +184,8 @@ public final class OuroCompanionState {
     }
 
     private func count(_ listed: Int, recorded kinds: String...) -> Int? {
-        guard let state = status?.state else { return listed }
+        guard let status else { return listed > 0 ? listed : nil }
+        guard let state = status.state else { return listed }
         let recorded = kinds.compactMap(state.recordCount)
         guard recorded.count == kinds.count else { return listed > 0 ? listed : nil }
         return max(listed, recorded.reduce(0, +))

@@ -550,6 +550,25 @@ fn status_slow_read_names_the_missing_result_and_releases_its_wal_snapshot() {
 }
 
 #[test]
+fn a_real_database_error_in_the_work_counts_does_not_fail_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    drop(ouro_arc::ArcStore::open_bundle(&root).unwrap());
+    rusqlite::Connection::open(ouro_arc::bundle_db_path(&root))
+        .unwrap()
+        .execute_batch("DROP TABLE turn_attempts; CREATE TABLE turn_attempts(x);")
+        .unwrap();
+    let out = call(&["status", "--bundle", root.to_str().unwrap(), "--json"]);
+    let data = &json_of(&out)["data"];
+    assert_eq!(out.exit, EXIT_DONE, "{data}");
+    assert_eq!(data["ready"], true, "{data}");
+    for part in ["self_healing", "recent_turn_failures"] {
+        let why = data[part]["error"].as_str().unwrap();
+        assert!(why.contains("no such column"), "{part}: {data}");
+    }
+}
+
+#[test]
 fn status_that_ran_out_of_time_keeps_what_memory_knows_and_names_the_rest() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), "synthetic");

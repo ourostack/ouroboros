@@ -110,6 +110,8 @@ pub struct SenseVerdict {
     /// The machine of another copy that had it last, when it isn't on here. Nothing here is to
     /// be asked, repaired or started: two copies could then answer the same person.
     pub runs_on: Option<String>,
+    /// The daemon runs but didn't answer, so nothing says whether the sense works.
+    pub unknown: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,14 +128,16 @@ impl SenseVerdict {
 
     pub fn to_json(&self) -> Value {
         let a = &self.activity;
-        let incoming = (self.ok() && self.runs_on.is_none()).then(|| match a.unusually_quiet() {
-            Some(true) => "quiet",
-            Some(false) => "usual",
-            None => "unproven",
+        let incoming = (self.ok() && !self.unknown && self.runs_on.is_none()).then(|| {
+            match a.unusually_quiet() {
+                Some(true) => "quiet",
+                Some(false) => "usual",
+                None => "unproven",
+            }
         });
         json!({
             "sense": self.sense,
-            "ok": self.ok(),
+            "ok": (!self.unknown).then_some(self.ok()),
             "says": self.says,
             "code": self.problem.as_ref().map(|p| p.code),
             "fix": self.problem.as_ref().map(|p| p.fix.as_str()),
@@ -214,7 +218,7 @@ pub fn check(
             // One connected here gets the messages that come here, even paused.
             let off_here = live.is_some_and(|live| {
                 let entry = live_entry(live, id).unwrap_or(&Value::Null);
-                live["paused"] != true && entry["connected"] != true
+                live["paused"] != true && entry["connected"] != true && !unanswered(entry)
             });
             match off_here.then(|| copy_with(&copies, id)).flatten() {
                 None => found,
@@ -249,6 +253,11 @@ fn live_entry<'a>(live: &'a Value, id: &str) -> Option<&'a Value> {
         .find(|s| s["id"].as_str() == Some(id))
 }
 
+/// `ouro-v2 status` marks a sense this way when the daemon that knows about it didn't answer.
+fn unanswered(entry: &Value) -> bool {
+    entry["status"] == "unknown"
+}
+
 fn verdict(
     id: &str,
     live: Option<&Value>,
@@ -263,6 +272,7 @@ fn verdict(
         problem: Some(Problem { code, fix, actor }),
         activity: activity.clone(),
         runs_on: None,
+        unknown: false,
     };
     let Some(live) = live else {
         return red(
@@ -280,6 +290,17 @@ fn verdict(
             "run `ouro-v2 senses --resume` when the pause should end".into(),
             RepairActor::HumanChoice,
         );
+    }
+    if unanswered(entry) {
+        return SenseVerdict {
+            sense: id.to_string(),
+            says: "the daemon is running but didn't answer, so whether this sense works is unknown"
+                .into(),
+            problem: None,
+            activity,
+            runs_on: None,
+            unknown: true,
+        };
     }
     if entry["connected"] != json!(true) {
         return red(
@@ -374,6 +395,7 @@ fn verdict(
         problem: None,
         activity,
         runs_on: None,
+        unknown: false,
     }
 }
 
