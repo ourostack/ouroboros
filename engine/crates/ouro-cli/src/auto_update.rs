@@ -26,6 +26,7 @@ use ouro_daemon::heart::launchd;
 use ouro_daemon::installation::Record;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -51,13 +52,18 @@ const LONGEST_GAP_MS: u64 = 30 * 60 * 1000;
 // tried again, as when the job ran hourly; derived from that hour.
 const PUT_BACK_GAP_MS: u64 = 60 * 60 * 1000;
 // 2 min: butler-sanctuary for #5583 12-31, the issue's "a couple of minutes" before a priority check
-// that failed is tried again. Only a signed-in Mac asks, and GitHub allows it 5,000 requests an
-// hour; derived from the issue.
+// that failed is tried again. A signed-in account has 5,000 points an hour and a query of ten
+// commits took 12 (measured 12-31), so 30 repeats of the one batch that fails are about 360, or
+// twice that when each is asked twice; derived from the issue.
 const ASK_AGAIN_MS: u64 = 2 * 60 * 1000;
 // 10 looks: butler-sanctuary for #5583 12-31, a release missing for ten minutes has been withdrawn,
 // and a shorter gap is one wrong answer, which must not start its 24 hours again; guess, not
 // measured.
 const GONE_AFTER: u32 = 10;
+// 3 looks: butler-sanctuary for #5583 12-31, failing in a row before it counts as an outage that
+// may be why an install failed. One lost look isn't, or a full disk would fetch 26 MB after each;
+// guess, not measured.
+const OUTAGE_LOOKS: u32 = 3;
 // 12 min: coordinating session for #2979 12-22, the restart job's own 11-minute wait for a
 // daemon plus a minute for its senses; derived from restart_cli's COMES_BACK.
 const SETTLE_LOOKS: u32 = 72;
@@ -135,6 +141,10 @@ pub(crate) struct Failure {
     /// The failed release's commit; empty when a build before this field wrote it.
     #[serde(default)]
     pub commit: String,
+    /// The build that is installed now, when it is neither `tag` nor `from`: an urgent release was
+    /// put back to it, and an agent that never ran it before doesn't run well on it.
+    #[serde(default)]
+    pub on: String,
 }
 
 /// A release the job has installed and is moving the agents onto.
@@ -379,6 +389,9 @@ struct Move {
     late: Vec<Agent>,
     /// Whether it may cut turns off.
     cut: bool,
+    /// The build every agent ran before `from`, when `from` was still being moved onto and so
+    /// isn't known to run well on each of them.
+    proven: Option<(String, String)>,
 }
 
 /// Restarts each of `agents` onto `commit`, once none runs a turn unless it may `cut` turns off,
@@ -527,9 +540,14 @@ fn needs(host: &dyn Host, agent: &Agent, commit: &str) -> Option<bool> {
     None
 }
 
-/// One run of the job: [`update`], keeping for doctor why a release still waits.
+/// One run of the job, for an hour.
 pub(crate) fn run(host: &dyn Host) -> Done {
-    let done = update(host);
+    run_until(host, &|| false)
+}
+
+/// [`update`], keeping for doctor why a release still waits.
+fn run_until(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
+    let done = update(host, over);
     let mut state = host.state();
     if state.candidate.is_some()
         && matches!(done, Done::Held(_) | Done::Waiting(_) | Done::Failed(_))
@@ -571,7 +589,9 @@ impl Priority {
     ) -> &Result<Option<String>, String> {
         let base = match (installed, failed) {
             // What it was put back from had these fixes, so only later ones are a reason to hurry.
-            (Some((installed, _)), Some(failed)) if failed.from == *installed => {
+            (Some((installed, _)), Some(failed))
+                if [&failed.from, &failed.on].contains(&installed) =>
+            {
                 if failed.commit.is_empty() {
                     Err("which commit the failed update was built from is not known")
                 } else {
@@ -603,11 +623,12 @@ struct Watch {
 }
 
 impl Watch {
-    fn new(failed: Option<Failure>) -> Self {
+    /// `late` are the agents the job has waited out already.
+    fn new(failed: Option<Failure>, late: &[Agent]) -> Self {
         Self {
             priority: Priority::new(),
             failed,
-            back: BTreeMap::new(),
+            back: late.iter().map(|a| (a.name.clone(), BACK_LOOKS)).collect(),
             tries: State::default(),
         }
     }
@@ -625,19 +646,54 @@ impl Watch {
         }
         let installed = host.installed();
         let failed = self.failed.as_ref();
-        let urgent = self.priority.of(host, &tag, installed.as_ref(), failed);
-        let commit = urgent.as_ref().ok()?.clone()?;
-        let tried = self.tries.tried.as_ref().filter(|t| t.tag == tag);
-        if tried.is_some_and(|t| host.now_ms() < t.next_ms) {
-            return None;
+        let why = match self.priority.of(host, &tag, installed.as_ref(), failed) {
+            Ok(Some(commit)) => {
+                let commit = commit.clone();
+                match self.install(host, &tag, &commit, &agents) {
+                    Ok(next) => return Some(next),
+                    Err(why) => why,
+                }
+            }
+            unhurried => {
+                let first = installed.map_or_else(String::new, |(on, _)| on);
+                let why = format!("every agent moves onto {first} first");
+                match unhurried {
+                    Err(error) => format!("{why}; priority not verified: {error}"),
+                    _ => why,
+                }
+            }
+        };
+        // For doctor. The job's own record of what it moves agents onto stays.
+        let mut state = host.state();
+        if state.candidate.is_none() {
+            state.seen_ms = host.now_ms();
         }
-        let ready = at_lull(host, &agents, true, &mut self.back).ok()?;
-        match begin(host, &tag, Some(&commit), &agents, ready, true) {
-            Ok(next) => Some(Box::new(next)),
+        state.candidate = Some(tag);
+        state.waits(host, &why);
+        None
+    }
+
+    fn install(
+        &mut self,
+        host: &dyn Host,
+        tag: &str,
+        commit: &str,
+        agents: &[Agent],
+    ) -> Result<Box<Move>, String> {
+        let tried = self.tries.tried.as_ref().filter(|t| t.tag == tag);
+        if let Some(tried) = tried.filter(|t| host.now_ms() < t.next_ms) {
+            return Err(tried.why.clone());
+        }
+        let ready = at_lull(host, agents, true, &mut self.back)?;
+        match begin(host, tag, Some(commit), agents, ready, true) {
+            Ok(next) => {
+                self.tries = State::default();
+                Ok(Box::new(next))
+            }
             Err(done) => {
                 let why = said(&done).0;
-                self.tries.failed_to_install(host.now_ms(), &tag, &why);
-                None
+                self.tries.failed_to_install(host.now_ms(), tag, &why);
+                Err(why)
             }
         }
     }
@@ -653,13 +709,13 @@ fn holds(host: &dyn Host, agents: &[Agent]) -> Option<Done> {
 /// Looks for a newer release every minute for an hour, and installs it at the first lull, or at
 /// once when it is urgent. It returns early only once it has installed something, or when no agent
 /// uses this install: launchd or a daemon starts the job again when it ends, so ending early on a
-/// failure would repeat that failure every few seconds.
-fn update(host: &dyn Host) -> Done {
+/// failure would repeat that failure every few seconds. Once `over`, the look under way is its last.
+fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
     let mut state = host.state();
     let mut priority = Priority::new();
     let mut back = BTreeMap::new();
-    // How many looks in a row found no newer release, and whether the last one failed.
-    let (mut missing, mut offline) = (0, false);
+    // How many looks in a row found no newer release, and how many failed.
+    let (mut missing, mut offline) = (0, 0);
     let mut look = 1;
     loop {
         let agents = host.agents();
@@ -677,13 +733,13 @@ fn update(host: &dyn Host) -> Done {
                 Ok(found) => found,
                 // Nothing installs without a network either.
                 Err(e) => {
-                    offline = true;
+                    offline += 1;
                     let why = format!("could not look for a release: {e}");
                     state.waits(host, &why);
                     break 'look Done::Failed(why);
                 }
             };
-            if std::mem::take(&mut offline) {
+            if std::mem::take(&mut offline) >= OUTAGE_LOOKS {
                 // What failed meanwhile may work now.
                 priority.again_ms = 0;
                 if let Some(tried) = state.tried.as_mut().filter(|t| !t.put_back) {
@@ -766,7 +822,9 @@ fn update(host: &dyn Host) -> Done {
             match &done {
                 Done::OnHold(_) => {}
                 Done::Waiting(why) => {
-                    state.tried = Some(Tried {
+                    // An urgent one that couldn't be installed over it keeps its own wait, since
+                    // that one is next.
+                    state.tried.get_or_insert_with(|| Tried {
                         tag,
                         next_ms: now + PUT_BACK_GAP_MS,
                         gap_ms: PUT_BACK_GAP_MS,
@@ -786,7 +844,7 @@ fn update(host: &dyn Host) -> Done {
             }
             done
         };
-        if look >= LOOKS {
+        if look >= LOOKS || over() {
             return done;
         }
         look += 1;
@@ -806,19 +864,35 @@ fn move_onto(
     ready: (Vec<Agent>, Vec<Agent>),
     cut: bool,
 ) -> Done {
+    let mut watch = Watch::new(state.failed.clone(), &ready.1);
     let mut next = match begin(host, tag, priority_commit, agents, ready, cut) {
         Ok(next) => next,
         Err(done) => return done,
     };
-    let mut watch = Watch::new(state.failed.clone());
     loop {
         match finish(host, state, &next, &mut watch) {
             Ok(done) => return done,
             Err(over) => {
-                next = *over;
+                let last = std::mem::replace(&mut next, *over);
+                // What was green before the first install: the build that waited may be at fault for
+                // what is red now.
+                for (agent, before) in &mut next.running {
+                    if let Some((_, first)) =
+                        last.running.iter().find(|(a, _)| a.name == agent.name)
+                    {
+                        before.clone_from(first);
+                        before.remove("work");
+                    }
+                }
+                next.proven = if next.from.1 == last.from.1 {
+                    last.proven
+                } else {
+                    Some(last.proven.unwrap_or(last.from))
+                };
                 state = State {
                     candidate: Some(next.tag.clone()),
                     tried: None,
+                    held: None,
                     ..host.state()
                 };
             }
@@ -875,6 +949,7 @@ fn begin(
             running,
             late,
             cut,
+            proven: None,
         }),
         Ok(None) => Err(Done::UpToDate),
         Err(e) => Err(host.on_hold().map_or_else(
@@ -903,6 +978,7 @@ fn finish(
         running,
         late,
         cut,
+        proven,
     } = this;
     let cut = *cut;
     let build = host.installed();
@@ -946,7 +1022,10 @@ fn finish(
                     Err(_) => {}
                 }
             }
-            host.save(&State::default());
+            host.save(&State {
+                tried: watch.tries.tried.clone(),
+                ..State::default()
+            });
             let mut unchecked = names.clone();
             unchecked.retain(|name| !checked.contains(name));
             return Ok(Done::Installed {
@@ -968,7 +1047,9 @@ fn finish(
         )));
     }
     let mut left = Vec::new();
+    let mut unwell = Vec::new();
     let mut over = None;
+    let none = BTreeSet::new();
     let back = host
         .put_back()
         .and_then(|()| match host.installed() {
@@ -987,9 +1068,13 @@ fn finish(
             host.save(&state);
             // A build that failed is not left running until its turns end.
             let cut = cut || !halt.busy;
-            let ran = running.iter().map(|(agent, _)| (agent, false));
-            let all = ran.chain(late.iter().map(|agent| (agent, true)));
-            for (at, (agent, late)) in all.enumerate() {
+            // What an agent never ran is checked like a new build, by the lines it had before.
+            let ran = running.iter().map(|(agent, before)| {
+                let before = if proven.is_some() { before } else { &none };
+                (agent, before, false)
+            });
+            let all = ran.chain(late.iter().map(|agent| (agent, &none, true)));
+            for (at, (agent, before, late)) in all.enumerate() {
                 // The rest still run the old build, unless a restart of their own put them on the
                 // new one. One that never answers may hang because of a build that failed; else it
                 // may be at work on the old one.
@@ -1006,7 +1091,7 @@ fn finish(
                 }
                 let down = || matches!(host.live(agent), Live::Down);
                 let was_down = down();
-                let one = [(agent.clone(), BTreeSet::new())];
+                let one = [(agent.clone(), before.clone())];
                 match restart_onto(host, &one, from_commit, cut, watch) {
                     Err(Halt {
                         over: Some(next), ..
@@ -1021,11 +1106,21 @@ fn finish(
                     // build failed.
                     Err(why) if late && halt.busy => left.push(why.why),
                     // A late one that still doesn't start is as it was before.
-                    Err(halt) if !(late && was_down && down()) => return Err(halt.why),
+                    Err(halt) if !(late && was_down && down()) => {
+                        if proven.is_none() {
+                            return Err(halt.why);
+                        }
+                        // The rest move too, so that all end on one build.
+                        unwell.push(halt.why);
+                    }
                     _ => {}
                 }
             }
-            Ok(())
+            if unwell.is_empty() {
+                Ok(())
+            } else {
+                Err(unwell.join("; "))
+            }
         });
     if let Some(next) = over {
         return Err(next);
@@ -1036,12 +1131,16 @@ fn finish(
         // The build was never judged: it is tried again at the next lull.
         let why = format!("{tag} was put back for now: {why}");
         state.held = Some(why.clone());
+        state.tried = watch.tries.tried.clone();
         host.save(&state);
         return Ok(Done::Waiting(why));
     }
+    let proven = proven.as_ref().filter(|_| back.is_err());
+    let on = proven.and_then(|_| host.installed()).map(|(on, _)| on);
     let failed = Failure {
         tag: tag.clone(),
-        from: from.clone(),
+        from: proven.map_or_else(|| from.clone(), |(proven, _)| proven.clone()),
+        on: on.filter(|on| on == from).unwrap_or_default(),
         at_ms: host.now_ms(),
         why: match &back {
             Ok(()) => why.clone(),
@@ -1059,6 +1158,7 @@ fn finish(
     state = State {
         seen_ms: state.seen_ms,
         failed: Some(failed.clone()),
+        tried: watch.tries.tried.clone(),
         ..State::default()
     };
     host.save(&state);
@@ -1121,8 +1221,12 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
     // A rollback is news while its build is installed; one it could not check, until another
     // build is.
     if let Some(failed) = &state.failed
-        && (installed == Some(failed.from.as_str())
-            || (!failed.rolled_back && installed == Some(failed.tag.as_str())))
+        && if failed.on.is_empty() {
+            installed == Some(failed.from.as_str())
+                || (!failed.rolled_back && installed == Some(failed.tag.as_str()))
+        } else {
+            installed == Some(failed.on.as_str())
+        }
     {
         let when = ouro_arc::format_iso8601_utc(failed.at_ms);
         let (says, fix) = if failed.rolled_back {
@@ -1135,6 +1239,14 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
                     "a newer release installs at the next lull; `{TOOL_NAME} update --version {}` tries this one again",
                     failed.tag
                 ),
+            )
+        } else if !failed.on.is_empty() {
+            (
+                format!(
+                    "the automatic update to {} failed at {when}, and {}, which was put back, doesn't run well either: {}. {} is the last build that did",
+                    failed.tag, failed.on, failed.why, failed.from
+                ),
+                format!("run {}", recovery(failed)),
             )
         } else {
             (
@@ -1185,6 +1297,8 @@ struct Mac {
     starter: Option<PathBuf>,
     state: PathBuf,
     target: updater::ReleaseTarget,
+    /// The commits this process has seen to be no priority fix.
+    ordinary: RefCell<BTreeSet<String>>,
 }
 
 impl Mac {
@@ -1279,7 +1393,7 @@ impl Host for Mac {
     }
 
     fn priority(&self, base: &str, tag: &str) -> Result<Option<String>, String> {
-        updater::priority::released(base, tag)
+        updater::priority::released(base, tag, &self.ordinary)
     }
 
     fn installed(&self) -> Option<(String, String)> {
@@ -1473,15 +1587,16 @@ fn goes_on(host: &dyn Host, done: &Done, starter: Option<&Path>) -> bool {
 }
 
 /// Runs the job until `ouro`'s own update pass is over too, so that neither holds up the other and
-/// the job never ends under that pass.
+/// the job never ends under that pass. After the first hour or install it ends as soon as the pass
+/// does, for launchd to start the build that is installed by then.
 fn beside(
     host: &dyn Host,
     goes_on: &dyn Fn(&Done) -> bool,
     pass_over: &dyn Fn() -> bool,
     log: &dyn Fn(&str),
 ) -> Done {
+    let mut done = run(host);
     loop {
-        let done = run(host);
         log(&said(&done).0);
         if pass_over() {
             return done;
@@ -1489,6 +1604,7 @@ fn beside(
         if !goes_on(&done) {
             host.pause(LOOK_EVERY);
         }
+        done = run_until(host, pass_over);
     }
 }
 
@@ -1503,6 +1619,7 @@ fn job(starter: Option<PathBuf>) -> Result<Done, String> {
         starter,
         state: state_dir().ok_or("no home folder to keep the update's state in")?,
         target: updater::current_target()?,
+        ordinary: RefCell::default(),
     };
     // launchd names the job a process runs in XPC_SERVICE_NAME.
     if std::env::var("XPC_SERVICE_NAME").is_ok_and(|job| job == launchd::UPDATE_JOB) {
@@ -1562,7 +1679,7 @@ fn ask(run: launchd::Runner<'_>, agents_dir: &Path, agent: &Agent) -> Result<Don
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
 
     const OLD: &str = "v2-alpha.47";
     const NEW: &str = "v2-alpha.48";
@@ -1608,6 +1725,17 @@ mod tests {
         good: bool,
         /// The one build that doesn't, whatever `good` says.
         bad: Option<&'static str>,
+        /// Whether the second agent does badly on every build but the old one.
+        unwell_neighbour: bool,
+        /// The one release that can't be downloaded.
+        no_download_of: Option<&'static str>,
+        /// The minute of the last install.
+        installed_at: Cell<u64>,
+        /// Whether the twin never starts, whatever is installed.
+        twin_stays_down: bool,
+        /// What doctor could read at the first pause from this minute on.
+        peek_at: u64,
+        peeked: RefCell<Option<State>>,
         /// Whether a restart may cut a running turn off.
         may_cut: bool,
         /// Whether a second agent starts a turn once the new build is installed, and the first
@@ -1669,6 +1797,12 @@ mod tests {
                 by_hand: Cell::new(None),
                 good,
                 bad: None,
+                unwell_neighbour: false,
+                no_download_of: None,
+                installed_at: Cell::new(0),
+                twin_stays_down: false,
+                peek_at: u64::MAX,
+                peeked: RefCell::default(),
                 may_cut: false,
                 busy_neighbour: false,
                 then: None,
@@ -1723,6 +1857,9 @@ mod tests {
         }
         fn pause(&self, time: Duration) {
             let ms = u64::try_from(time.as_millis()).unwrap();
+            if self.minute() >= self.peek_at && self.peeked.borrow().is_none() {
+                *self.peeked.borrow_mut() = Some(self.state());
+            }
             self.now.set(self.now.get() + ms);
             if let Some(build) = self.by_hand.take() {
                 *self.installed.borrow_mut() = build;
@@ -1812,7 +1949,7 @@ mod tests {
         ) -> Result<Option<String>, String> {
             let idle = self.turns.borrow()[0] == 0;
             assert!(idle || self.may_cut, "installed during a running turn");
-            if self.no_download {
+            if self.no_download || self.no_download_of == Some(tag) {
                 self.downloads.borrow_mut().push(self.minute());
                 return Err("connection reset".into());
             }
@@ -1825,7 +1962,10 @@ mod tests {
             }
             self.step(&format!("install {release}"));
             self.previous.set(self.installed.replace(release));
-            self.twin_at.set(self.twin_at.get().map(|_| 0));
+            self.installed_at.set(self.minute());
+            if !self.twin_stays_down {
+                self.twin_at.set(self.twin_at.get().map(|_| 0));
+            }
             self.twin_on.set(release);
             self.stopped
                 .set(matches!(self.down, Some("before" | "by hand")));
@@ -1895,12 +2035,13 @@ mod tests {
             }
             commit == self.on(agent)
         }
-        fn lines(&self, _: &Agent) -> Option<Vec<(String, bool)>> {
+        fn lines(&self, agent: &Agent) -> Option<Vec<(String, bool)>> {
             if let Some(hold) = self.hold_during_checks.take() {
                 *self.hold.borrow_mut() = Some(hold);
             }
             let new = *self.installed.borrow() != OLD;
-            let bad = new && !self.good || self.bad == Some(*self.installed.borrow());
+            let unwell = self.unwell_neighbour && agent.name == "neighbour";
+            let bad = new && (!self.good || unwell) || self.bad == Some(*self.installed.borrow());
             let mut killed = self.killed.borrow_mut();
             let senses_down = new && killed.first() == Some(&"senses");
             if senses_down {
@@ -2127,6 +2268,97 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_urgent_release_never_leaves_an_agent_on_a_build_it_does_not_run_well_on() {
+        let mut world = World::new(true);
+        world.busy_neighbour = true;
+        world.may_cut = true;
+        world.unwell_neighbour = true;
+        world.looks = vec![(0, Ok(Some(NEW))), (5, Ok(Some(NEWER)))];
+        world.urgent = Some(NEWER);
+        let done = run(&world);
+        assert!(matches!(done, Done::Stuck { .. }), "{done:?}");
+        let state = world.state();
+        let failed = state.failed.as_ref().unwrap();
+        assert_eq!(
+            (&*failed.tag, &*failed.on, &*failed.from),
+            (NEWER, NEW, OLD)
+        );
+        if cfg!(target_os = "macos") {
+            let red = line(true, Some(NEW), &state, None);
+            assert!(!red.ok);
+            let fix = red.fix.unwrap();
+            assert!(fix.contains(&format!("update --version {OLD}`")), "{fix}");
+            assert!(line(true, Some(OLD), &state, None).ok);
+        }
+    }
+
+    #[test]
+    fn doctor_names_the_release_that_waits_behind_a_busy_agent_and_why() {
+        let mut world = World::new(true);
+        world.busy_neighbour = true;
+        world.priority = Err("gh is signed out".into());
+        world.looks = vec![(0, Ok(Some(NEW))), (5, Ok(Some(NEWER)))];
+        world.peek_at = 30;
+        run(&world);
+        let seen = world.peeked.borrow().clone().unwrap();
+        assert_eq!(seen.candidate.as_deref(), Some(NEWER));
+        let held = seen.held.unwrap();
+        assert!(held.contains("gh is signed out"), "{held}");
+    }
+
+    #[test]
+    fn a_failed_download_keeps_its_place_after_the_older_release_is_put_back() {
+        let mut world = World::new(true);
+        world.busy_neighbour = true;
+        world.may_cut = true;
+        world.no_download_of = Some(NEWER);
+        world.looks = vec![(0, Ok(Some(NEW))), (5, Ok(Some(NEWER)))];
+        world.urgent = Some(NEWER);
+        run(&world);
+        run(&world);
+        let tries = world.downloads.borrow();
+        let gaps: Vec<u64> = tries.windows(2).map(|t| t[1] - t[0]).collect();
+        assert!(gaps.len() > 5, "{tries:?}");
+        assert!(gaps.is_sorted(), "{tries:?}");
+    }
+
+    #[test]
+    fn an_agent_already_waited_out_does_not_hold_an_urgent_release_again() {
+        let mut world = World::new(true);
+        world.busy_neighbour = true;
+        world.may_cut = true;
+        world.twin_at.set(Some(u64::MAX));
+        world.looks = vec![(0, Ok(Some(NEW))), (17, Ok(Some(NEWER)))];
+        world.urgent = Some(NEWER);
+        world.twin_stays_down = true;
+        let at = Cell::new(0);
+        let done = run(&world);
+        at.set(world.installed_at.get());
+        assert!(
+            matches!(&done, Done::Installed { tag, .. } if tag == NEWER),
+            "{done:?}"
+        );
+        assert!((17..19).contains(&at.get()), "{}", at.get());
+    }
+
+    #[test]
+    fn one_lost_look_does_not_start_a_failing_install_afresh() {
+        let mut world = World::new(true);
+        world.no_download = true;
+        world.looks = vec![(0, Ok(Some(NEW)))];
+        for lost in (9..180).step_by(10) {
+            world.looks.push((lost, Err("timed out".into())));
+            world.looks.push((lost + 1, Ok(Some(NEW))));
+        }
+        for _ in 0..3 {
+            run(&world);
+        }
+        let tries = world.downloads.borrow();
+        let last_hour = tries.iter().filter(|at| **at >= 120).count();
+        assert!(last_hour <= 3, "{tries:?}");
+    }
+
+    #[test]
     fn an_urgent_release_also_ends_the_wait_to_put_one_back() {
         let mut world = World::new(true);
         world.busy_neighbour = true;
@@ -2175,6 +2407,12 @@ mod tests {
         beside(&world, &|_| true, &|| world.minute() >= 30, &log);
         assert_eq!(at.get(), Some(1));
         assert!(world.minute() >= 30, "ending the job would end the pass");
+
+        // The installed build takes over once the pass is done.
+        let mut world = World::new(true);
+        world.looks = vec![(0, Ok(None)), (1, Ok(Some(NEW)))];
+        beside(&world, &|_| true, &|| world.minute() >= 5, &|_| {});
+        assert!((5..7).contains(&world.minute()), "{}", world.minute());
     }
 
     /// A world where updates are held for its first three minutes: by an agent.json that can't be

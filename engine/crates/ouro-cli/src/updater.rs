@@ -687,7 +687,7 @@ impl HttpsReleaseTransport {
         Some(Self::gh_json(gh, self.gh_wait))
     }
 
-    pub(super) fn gh_json(mut gh: Command, limit: Duration) -> Result<Value, GhFailure> {
+    fn gh_json(mut gh: Command, limit: Duration) -> Result<Value, GhFailure> {
         let mut child = gh
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -2324,7 +2324,7 @@ mod tests {
         };
         opts.install_dir = Some(dir.path().join("other"));
         let UpdateResult::InstalledUnpacked(done) =
-            run_update_beside(&opts, &cut_off, Some(&unpacked)).unwrap()
+            run_update_beside(&opts, &cut_off, Some(&unpacked), None).unwrap()
         else {
             panic!("the unpacked release should be installed");
         };
@@ -3473,7 +3473,7 @@ esac
             );
             assert!(!err.contains("_TOKEN"), "{err}");
             // The priority check stops there: this server's refusal would show it asked anyway.
-            let err = release_priority::SignedIn(&transport)
+            let err = priority::SignedIn(&transport)
                 .get_json(&format!("{releases}/tags/v2-alpha.29"))
                 .unwrap_err();
             assert!(
