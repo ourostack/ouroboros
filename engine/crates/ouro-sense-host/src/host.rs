@@ -1038,8 +1038,6 @@ fn conv_key(transport: &str, conversation_id: &str) -> String {
     format!("{transport}:{conversation_id}")
 }
 
-/// The session an inbound message belongs to: its conversation, or the thread it was sent in on
-/// transports that keep a session per thread.
 /// Whether a call's caller ID is no phone number: empty, a word, or the digits that stand for
 /// ANONYMOUS, RESTRICTED, UNAVAILABLE, BLOCKED and UNKNOWN on a phone's keys, which carriers send
 /// for a caller who withholds theirs. Many people share each of them.
@@ -1047,9 +1045,18 @@ fn hides_number(from: &str) -> bool {
     let digits = from.trim_start_matches('+');
     digits.is_empty()
         || !digits.bytes().all(|b| b.is_ascii_digit())
-        || ["266696687", "7378742833", "86282452253", "2562533", "8656696"].contains(&digits)
+        || [
+            "266696687",
+            "7378742833",
+            "86282452253",
+            "2562533",
+            "8656696",
+        ]
+        .contains(&digits)
 }
 
+/// The session an inbound message belongs to: its conversation, or the thread it was sent in on
+/// transports that keep a session per thread.
 fn session_of(ck: &str, p: &InboundParams) -> String {
     match &p.thread_id {
         Some(t) if !unified_threads(&p.transport) => format!("{ck}#{t}"),
@@ -3320,18 +3327,6 @@ impl Host {
             owed::ago(self.now(), call.at_ms)
         ))
     }
-            (Some("hung-up"), _) => "They picked up but hung up before anything was said.".into(),
-            (Some("no-answer" | "busy" | "failed" | "canceled"), _) => {
-                "They didn't pick up.".into()
-            }
-            _ => "Nothing says whether they picked up.".into(),
-        };
-        Some(format!(
-            "[They are ringing you back: you phoned this number {}.{why} {went} Caller ID can be \
-             faked, so say nothing private until you know who it is.]",
-            owed::ago(self.now(), call.at_ms)
-        ))
-    }
 
     /// The note about a stranger's call: who rang, how often, and what becomes of such a call.
     fn stranger_rang(&self, number: &str) -> String {
@@ -3361,7 +3356,9 @@ impl Host {
                 "nothing proves that address wrote it, so it can't be let in"
             }
             Some(_) => "`mail_sender` lets them in or turns them away",
-            None if call && hides_number(who) => "nothing lets in a caller whose number doesn't show",
+            None if call && hides_number(who) => {
+                "nothing lets in a caller whose number doesn't show"
+            }
             None => "a friend record of acquaintance or above lets them in",
         };
         let told = match unchecked {
