@@ -2374,7 +2374,8 @@ async function runCountedTurn(
   const heldCallsFrom = Math.max(0, messages.length - (options?.pausedHeldCalls?.messages ?? 0))
   let offeredTools: ToolSelection | undefined
   const heldCallsOwed = () => heldCallsNotRun(messages.slice(heldCallsFrom), (name, args) =>
-    riskProfileForToolName(name, args, offeredTools)?.mutates !== "none" && !(name === "shell" && shellCommandOnlyReads(String(args.command))))
+    // The shell's risk profile only knows a few risky commands, so any command that doesn't plainly only read counts.
+    name === "shell" ? !shellCommandOnlyReads(String(args.command)) : riskProfileForToolName(name, args, offeredTools)?.mutates !== "none")
   // An answer went back over a held call. Until another ends the turn, or a speak comes after the last piece of work, the person
   // has been told nothing that takes its place.
   let heldAnswerWentBack = options?.pausedHeldCalls?.answerOwed ?? false
@@ -2397,15 +2398,14 @@ async function runCountedTurn(
   const leaveRoomToAnswer = (): void => { stepBudget = Math.max(stepBudget, providerIterations + HELD_CALL_STEPS) }
   /** Why a turn about to end goes back while calls held in it never ran, or null. The last progress report can't go back. */
   const heldCallNudge = (ending: "answer" | "silence"): string | null => {
-    const owed = heldCallsOwed()
-    const calls = stepReportIteration === null ? heldCallsReminder(owed, heldCallsAsked) : null
-    if (!calls) return null
+    const reminder = stepReportIteration === null ? heldCallsReminder(heldCallsOwed(), heldCallsAsked) : null
+    if (!reminder) return null
     if (ending === "answer") {
       heldAnswerWentBack = true
       spokeAfterWork = false
     }
     leaveRoomToAnswer()
-    return owed.some((entry) => entry.overtaken) ? FLOW_TOOL_REFUSALS.overtakenCallsNotRun(calls, ending) : FLOW_TOOL_REFUSALS.heldCallsNotRun(calls, ending)
+    return FLOW_TOOL_REFUSALS[reminder.overtaken ? "overtakenCallsNotRun" : "heldCallsNotRun"](reminder.calls, ending)
   }
   /** Why a turn can't end in silence yet, or null. */
   const silentEndNudge = (): string | null => {
@@ -3925,9 +3925,11 @@ async function runCountedTurn(
             continue
           }
           if (options?.isFollowUpWaiting?.()) {
-            callsWereHeld = true
-            dropDraftFromBeforeHold()
             pushGenerated({ role: "tool", tool_call_id: tc.id, content: FLOW_TOOL_REFUSALS.newerMessageFirst })
+            if (heldCallsOwed().some((entry) => entry.overtaken)) {
+              callsWereHeld = true
+              dropDraftFromBeforeHold()
+            }
             providerRuntime.appendToolOutput(tc.id, FLOW_TOOL_REFUSALS.newerMessageFirst)
             emitNervesEvent({ component: "engine", event: "engine.tool_call_held_for_message", message: "a tool call was not run because a newer message arrived first", meta: { name: tc.name } })
             continue
