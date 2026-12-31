@@ -13,9 +13,6 @@ import {
 import { fetchRemote, pushHeadToBranch, syncPausedPath } from "../../../heart/sync"
 import { tryAcquireSyncLockSync } from "../../../heart/sync-lock"
 
-// These tests drive real git against a local bare remote; give them room.
-vi.setConfig({ testTimeout: 30_000 })
-
 const HERE = "machine_here"
 const THERE = "machine_there"
 const NOW = () => new Date("2026-10-10T12:00:00.000Z")

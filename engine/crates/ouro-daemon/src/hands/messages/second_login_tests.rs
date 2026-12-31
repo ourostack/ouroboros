@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 
 struct Now;
 impl Clock for Now {
@@ -22,10 +23,19 @@ impl Transcriber for Deaf {
     }
 }
 
-/// A folder of homes: `agent`'s and `pat`'s.
+/// Moves on 10 seconds each time it is looked at.
+struct Fast(AtomicU64);
+impl Clock for Fast {
+    fn now_ms(&self) -> u64 {
+        self.0.fetch_add(10_000, Ordering::SeqCst)
+    }
+}
+
+/// A folder of homes: `agent`'s and `pat`'s. No `imsg` answers while `held` is locked.
 struct Homes {
     dir: tempfile::TempDir,
     me: u32,
+    held: Arc<Mutex<()>>,
 }
 
 impl Homes {
@@ -35,7 +45,8 @@ impl Homes {
             std::fs::create_dir_all(folder(&dir.path().join(login))).unwrap();
         }
         let me = dir.path().metadata().unwrap().uid();
-        Self { dir, me }
+        let held = Arc::default();
+        Self { dir, me, held }
     }
 
     fn home(&self, login: &str) -> PathBuf {
@@ -57,6 +68,7 @@ impl Homes {
         let listener = UnixListener::bind(socket(&self.home(login))).unwrap();
         let asked = Arc::<Mutex<Vec<Value>>>::default();
         let log = Arc::clone(&asked);
+        let held = Arc::clone(&self.held);
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 let mut line = String::new();
@@ -64,6 +76,7 @@ impl Homes {
                 let request: Value = serde_json::from_str(&line).unwrap();
                 let answer = &answers[request["method"].as_str().unwrap()];
                 log.lock().unwrap().push(request);
+                drop(held.lock().unwrap());
                 let _ = writeln!(stream, "{answer}");
             }
         });
@@ -91,8 +104,11 @@ impl Homes {
 
     /// `read_chat` for the agent.
     fn tools(&self) -> MessagesTools {
+        let store = ArcStore::open(&self.home("agent").join("ouro.db")).unwrap();
         MessagesTools {
             home: self.home("agent"),
+            store: Arc::new(store),
+            wakes: Arc::new(true.into()),
             kvm: || None,
             clock: Arc::new(Now),
             copies: CopiesSlot::default(),
@@ -102,7 +118,8 @@ impl Homes {
 
     fn read(&self, input: Value) -> Result<String, String> {
         let (call, ctx) = asking(input);
-        self.tools().read(&call, &ctx, &CancelToken::new())
+        self.tools()
+            .read(&call, &ctx, &CancelToken::new(), &Mutex::default())
     }
 }
 
@@ -296,7 +313,7 @@ fn a_reader_that_cannot_answer_or_is_slow_is_passed_by_with_its_reason() {
         (readers[0].socket, readers[0].wait) = (slow.clone(), Duration::from_millis(300));
         readers.truncate(if more { 2 } else { 1 });
         let (call, ctx) = asking(input);
-        tools.read_places(readers, &call, &ctx, &CancelToken::new())
+        tools.read_places(readers, &call, &ctx, &CancelToken::new(), &Mutex::default())
     };
     let why = read(json!({"chat": "ski trip"}), false).unwrap_err();
     assert!(why.contains("it took longer than"), "{why}");
@@ -361,7 +378,7 @@ fn a_door_taken_over_while_another_place_was_asked_is_not_read() {
     let readers = tools.readers();
     std::fs::set_permissions(homes.door(), std::fs::Permissions::from_mode(0o777)).unwrap();
     let (call, ctx) = asking(json!({"chat": "ski trip"}));
-    let why = tools.read_places(readers, &call, &ctx, &CancelToken::new());
+    let why = tools.read_places(readers, &call, &ctx, &CancelToken::new(), &Mutex::default());
     assert!(why.unwrap_err().contains("no longer lets this one read"));
     assert!(asked.lock().unwrap().is_empty());
 }
@@ -671,4 +688,84 @@ fn what_another_login_says_never_passes_for_a_line_of_ours() {
     let why = homes.read(json!({})).unwrap_err();
     assert!(why.contains("all is well"), "{why}");
     assert!(!why.contains("\nRead on studio"), "{why}");
+}
+
+#[test]
+fn a_long_read_through_another_login_goes_on_and_is_joined() {
+    let homes = Homes::new();
+    let asked = homes.imsg("pat", chats("Ski trip"));
+    homes.open_door(homes.me);
+    let mut tools = homes.tools();
+    tools.clock = Arc::new(Fast(0.into()));
+    let ask = || {
+        let (call, ctx) = asking(json!({"chat": "Ski trip"}));
+        tools.execute(&call, &ctx).content
+    };
+    let held = homes.held.lock().unwrap();
+    for _ in 0..2 {
+        let said = ask();
+        assert!(
+            said.starts_with("Still reading the chat Ski trip"),
+            "{said}"
+        );
+    }
+    drop(held);
+    let said = (0..100)
+        .map(|_| ask())
+        .find(|said| !said.starts_with("Still"));
+    let said = said.unwrap();
+    assert!(said.contains("see you there"), "{said}");
+    let asked = asked.lock().unwrap();
+    let methods: Vec<_> = asked.iter().map(|a| a["method"].clone()).collect();
+    assert_eq!(methods, ["chats.list", "messages.history"]);
+}
+
+#[test]
+fn an_answer_kept_or_joined_is_not_given_once_the_other_login_shut_its_door() {
+    let homes = Homes::new();
+    let asked = homes.imsg("pat", chats("Ski trip"));
+    homes.open_door(homes.me);
+    let mut tools = homes.tools();
+    tools.clock = Arc::new(Fast(0.into()));
+    let ask = || {
+        let (call, ctx) = asking(json!({"chat": "ski trip", "limit": 7}));
+        tools.execute(&call, &ctx).content
+    };
+    let answer = || (0..100).map(|_| ask()).find(|s| !s.starts_with("Still"));
+    let mode = |mode| {
+        std::fs::set_permissions(homes.door(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let begun = |reads: usize| {
+        while asked.lock().unwrap().len() < reads {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // Shut while the read runs.
+    let held = homes.held.lock().unwrap();
+    assert!(ask().starts_with("Still reading"));
+    begun(1);
+    mode(0o777);
+    drop(held);
+    let said = answer().unwrap();
+    assert!(said.contains(SHUT), "{said}");
+    assert!(!said.contains("see you there"), "{said}");
+
+    // Shut once its answer is kept.
+    mode(0o755);
+    let before = asked.lock().unwrap().len();
+    let held = homes.held.lock().unwrap();
+    assert!(ask().starts_with("Still reading"));
+    drop(held);
+    begun(before + 2);
+    // What it says last still has to reach the kept answer.
+    std::thread::sleep(Duration::from_millis(500));
+    mode(0o777);
+    let said = ask();
+    assert!(said.contains(SHUT), "{said}");
+    assert!(!said.contains("see you there"), "{said}");
+
+    // Let in again, it is read afresh.
+    mode(0o755);
+    assert!(answer().unwrap().contains("see you there"));
 }

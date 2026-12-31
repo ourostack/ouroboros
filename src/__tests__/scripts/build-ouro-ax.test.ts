@@ -42,7 +42,7 @@ afterEach(() => {
   }
 })
 
-describe("build-ouro-ax script", { timeout: 30_000 }, () => {
+describe("build-ouro-ax script", () => {
   it("rewrites #ouro-ax subpath imports and re-exports to relative paths without touching comments", () => {
     const input = [
       'export { runCli } from "#ouro-ax/cli.ts";',

@@ -72,8 +72,7 @@ vi.mock("../../../heart/daemon/daemon-health", async (importOriginal) => ({
   startDaemonHealthHeartbeat: (writer: { writeHealth: (state: unknown) => void }, read: () => unknown) => { writer.writeHealth(read()); return () => undefined },
 }))
 
-// 20 s: butler-sanctuary 12-29, each test loads the whole daemon, 3.6 s on a busy Mac; guess, as in daemon-command-plane-branches
-describe("a cold start with the main provider out of credit", { timeout: 20_000 }, () => {
+describe("a cold start with the main provider out of credit", () => {
   const realHome = process.env.HOME
   let home: string
 

@@ -65,8 +65,8 @@ describe("deliverOrdinaryOwnerDecision", () => {
     expect(d.route).toHaveBeenCalledWith("ari", "The mini went dark; I restarted it.")
 
     const again = deps(root)
-    expect(await deliverOrdinaryOwnerDecision(again, input)).toEqual({ status: "already_sent", effectKey: sent.effectKey })
-    expect(await deliverOrdinaryOwnerDecision(again, { ...input, eventId: "peer-2", generation: 1, relatedEvents: [] })).toEqual({ status: "covered", effectKey: sent.effectKey })
+    expect(await deliverOrdinaryOwnerDecision(again, input)).toEqual({ status: "already_sent", effectKey: sent.effectKey, detail: "sent to Teams now" })
+    expect(await deliverOrdinaryOwnerDecision(again, { ...input, eventId: "peer-2", generation: 1, relatedEvents: [] })).toEqual({ status: "covered", effectKey: sent.effectKey, detail: "sent to Teams now" })
     expect(again.route).not.toHaveBeenCalled()
     const ledgerFile = path.join(root, "state", "external-events", "ordinary-owner-messages.json")
     expect(fs.statSync(ledgerFile).mode & 0o777).toBe(0o600)
@@ -85,6 +85,23 @@ describe("deliverOrdinaryOwnerDecision", () => {
     expect((await deliverOrdinaryOwnerDecision(deps(tempRoot(), route("queued")), input)).status).toBe("saved")
     expect((await deliverOrdinaryOwnerDecision(deps(tempRoot(), route("repeated")), input)).status).toBe("already_sent")
     await expect(deliverOrdinaryOwnerDecision(deps(tempRoot(), route("withheld")), input)).rejects.toThrow("could not be delivered: word it differently to send it")
+  })
+
+  it("keeps a saved message without detail on retry without sending it again", async () => {
+    const root = tempRoot()
+    const route = vi.fn(async () => ({ status: "queued" as const }))
+    const d = deps(root, { route })
+    const first = await deliverOrdinaryOwnerDecision(d, input)
+    expect(first).toEqual({ status: "saved", effectKey: expect.any(String) })
+    expect(await deliverOrdinaryOwnerDecision(d, input)).toEqual(first)
+    expect(route).toHaveBeenCalledOnce()
+  })
+
+  it("does not use the machine user when ownerUsername is explicitly null", async () => {
+    const route = vi.fn()
+    const d = deps(tempRoot(), { ownerUsername: null, listFriends: async () => [friend("maple", { externalIds: local("maple") }), friend("fern")], route })
+    await expect(deliverOrdinaryOwnerDecision(d, input)).rejects.toThrow("no single owner")
+    expect(route).not.toHaveBeenCalled()
   })
 
   it("treats an unreadable or malformed ledger as empty", async () => {

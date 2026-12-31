@@ -2,7 +2,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { describe, expect, it } from "vitest"
-import { foldHeldNotices, handoffWordsForMessage, isCriticalNoticeKey, OWNER_CHAT_HANDOFF_MS, ownerChatHandedOff, readHeldNotices, readReleasedHeldKeys, recordReleasedHeldKeys, writeHeldNotices } from "../../senses/telegram-handoff"
+import { foldHeldNotices, handoffWordsForMessage, isCriticalNoticeKey, OWNER_CHAT_HANDOFF_MS, ownerChatHandedOff, readHeldNotices, readReleasedKeys, recordReleasedKeys, writeHeldNotices } from "../../senses/telegram-handoff"
 
 const at = Date.parse("2026-03-04T10:00:00.000Z")
 const event = (role: string, content: string, observedAt: string | null = new Date(at).toISOString(), recordedAt = new Date(at).toISOString()) => ({
@@ -79,21 +79,23 @@ describe("notice keys", () => {
     expect(folded.key).toMatch(/^held-batch:[0-9a-f]{32}$/u)
   })
 
-  it("remembers keys newest last, capped at 500, and reads a missing or corrupt file as empty", () => {
+  it("remembers keys newest last with where each went, capped at 500, and reads a missing or corrupt file as empty", () => {
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "released-keys-")), "telegram", "released-held-keys.json")
-    expect(readReleasedHeldKeys(file)).toEqual([])
-    recordReleasedHeldKeys(file, ["a", "b"])
-    recordReleasedHeldKeys(file, ["a", "c"])
-    expect(readReleasedHeldKeys(file)).toEqual(["b", "a", "c"])
-    recordReleasedHeldKeys(file, Array.from({ length: 600 }, (_, index) => `k${index}`))
-    const kept = readReleasedHeldKeys(file)
+    expect([...readReleasedKeys(file)]).toEqual([])
+    recordReleasedKeys(file, ["a", "b"], "Maple")
+    recordReleasedKeys(file, ["a", "c"], "Rowan")
+    expect([...readReleasedKeys(file)]).toEqual([["b", "Maple"], ["a", "Rowan"], ["c", "Rowan"]])
+    recordReleasedKeys(file, Array.from({ length: 600 }, (_, index) => `k${index}`), "Maple")
+    const kept = [...readReleasedKeys(file)]
     expect(kept).toHaveLength(500)
-    expect(kept.at(-1)).toBe("k599")
+    expect(kept.at(-1)).toEqual(["k599", "Maple"])
     fs.writeFileSync(file, JSON.stringify({ not: "a list" }))
-    expect(readReleasedHeldKeys(file)).toEqual([])
-    fs.writeFileSync(file, JSON.stringify(["ok", 7]))
-    expect(readReleasedHeldKeys(file)).toEqual(["ok"])
+    expect([...readReleasedKeys(file)]).toEqual([])
+    // Entries saved before the destination was recorded are plain keys, and stay so when the file is written again.
+    fs.writeFileSync(file, JSON.stringify(["old", 7, null, { key: "no destination" }]))
+    recordReleasedKeys(file, ["new"], "Maple")
+    expect([...readReleasedKeys(file)]).toEqual([["old", null], ["new", "Maple"]])
     fs.writeFileSync(file, "{broken")
-    expect(readReleasedHeldKeys(file)).toEqual([])
+    expect([...readReleasedKeys(file)]).toEqual([])
   })
 })

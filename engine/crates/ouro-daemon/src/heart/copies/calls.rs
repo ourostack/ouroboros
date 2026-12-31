@@ -22,7 +22,7 @@ use ouro_arc::{SENT_ELSEWHERE, SideEffectRecord, SideEffectStatus};
 use ouro_core::{Alive, CancelToken, OsRng, Trust, random_hex};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Calls for a machine are at `<CALLS><machine>/<id>`, answers for it at `<ANSWERS><machine>/<id>`.
 const CALLS: &str = "refs/ouro/calls/";
@@ -291,12 +291,29 @@ pub struct NotThere {
     pub said: bool,
 }
 
+/// Why one machine had no answer.
+#[derive(Debug, Clone)]
+pub(crate) struct Unanswered {
+    /// Its id; `None` when what can't be read doesn't say whose it is.
+    pub machine: Option<String>,
+    pub name: String,
+    pub why: String,
+    /// It answered, and that is what it said.
+    pub said: bool,
+}
+
 /// Whether `input`, a call's, sends files.
 fn has_files(input: &Value) -> bool {
     input["attachments"]
         .as_array()
         .is_some_and(|files| !files.is_empty())
 }
+
+/// Ends why a machine that was asked isn't known to have answered.
+pub(crate) const NO_ANSWER: &str = " didn't answer";
+
+/// Begins why the files of an answer that came couldn't be brought here.
+pub(crate) const NO_FILES: &str = "the answer came, but not its files";
 
 /// Whether `call`'s answer has files, a chat's.
 fn wants_files(tool: For, input: &Value) -> bool {
@@ -458,7 +475,7 @@ impl Copies {
 
     /// What `tool` says on the machine `to`.
     #[allow(clippy::too_many_arguments)]
-    fn ask_there(
+    pub(crate) fn ask_there(
         &self,
         tool: For,
         to: (&str, &str),
@@ -483,7 +500,7 @@ impl Copies {
                  `peek_session` before you steer again: once {on} answers, it lists the note if it \
                  got there"
             ),
-            End::Paused | End::Silent => format!("{on}{has} didn't answer"),
+            End::Paused | End::Silent => format!("{on}{has}{NO_ANSWER}"),
         };
         Err(NotThere { why, said: false })
     }
@@ -498,6 +515,26 @@ impl Copies {
         input: &Value,
         cancel: &CancelToken,
     ) -> Result<(String, String), String> {
+        self.ask_the_rest(tool, session, trust, input, &mut BTreeMap::new(), cancel)
+            .map(|((_, name), said)| (name, said))
+            .map_err(|there| {
+                let why: Vec<_> = there.into_iter().map(|u| u.why).collect();
+                why.join("; ")
+            })
+    }
+
+    /// The same, without asking the machines in `told` again. It holds why each that answered had
+    /// nothing, by the machine's id, and those that answer so now are added. The one that has it is
+    /// given by its id and name.
+    pub(crate) fn ask_the_rest(
+        &self,
+        tool: For,
+        session: &str,
+        trust: Trust,
+        input: &Value,
+        told: &mut BTreeMap<String, String>,
+        cancel: &CancelToken,
+    ) -> Result<((String, String), String), Vec<Unanswered>> {
         let (mut able, mut why) = (Vec::new(), Vec::new());
         let now = self.clock.now_ms();
         let state = lock(&self.state);
@@ -518,27 +555,47 @@ impl Copies {
         for p in peers.filter(|p| (!kept || keeps(p)) && meant(p)) {
             let name = &p.note.name;
             let has = p.note.answers.as_ref();
-            if has.is_some_and(|tools| !tools.iter().any(|t| t == tool.tool())) {
+            let mut cannot = |said, reason| {
+                why.push(Unanswered {
+                    machine: Some(p.note.machine.clone()),
+                    name: name.clone(),
+                    why: reason,
+                    said,
+                });
+            };
+            if let Some(told) = told.get(&p.note.machine) {
+                cannot(true, told.clone());
+            } else if has.is_some_and(|tools| !tools.iter().any(|t| t == tool.tool())) {
                 // Its iMessage sense is what looks in Find My.
                 if tool == For::Whereabouts && p.senses.contains_key("imessage") {
-                    why.push(format!("{name}'s iMessage sense can't look in Find My now"));
+                    cannot(
+                        false,
+                        format!("{name}'s iMessage sense can't look in Find My now"),
+                    );
                 } else if tool == For::ListScheduledTasks {
-                    why.push(format!(
-                        "{name}'s Ouro is too old to show its tasks here; update it there"
-                    ));
+                    cannot(
+                        false,
+                        format!("{name}'s Ouro is too old to show its tasks here; update it there"),
+                    );
                 }
             } else if let Some(quiet) = p.quiet(now) {
-                why.push(format!("{name} can't be asked: {quiet}"));
+                cannot(false, format!("{name} can't be asked: {quiet}"));
             } else if has.is_none() {
-                why.push(format!(
-                    "{name}'s Ouro is too old to say whether it can answer; update it there"
-                ));
+                cannot(
+                    false,
+                    format!(
+                        "{name}'s Ouro is too old to say whether it can answer; update it there"
+                    ),
+                );
             } else {
                 able.push((p.note.machine.clone(), name.clone()));
             }
         }
-        why.extend(state.cant_tell(now).map(|unread| {
-            format!("what another of your machines says can't be read here ({unread})")
+        why.extend(state.cant_tell(now).map(|unread| Unanswered {
+            machine: None,
+            name: String::new(),
+            why: format!("what another of your machines says can't be read here ({unread})"),
+            said: false,
         }));
         drop(state);
         for (id, name) in able {
@@ -546,11 +603,21 @@ impl Copies {
                 break;
             }
             match self.ask_there(tool, (&id, &name), "", session, trust, input, cancel) {
-                Ok(said) => return Ok((name, said)),
-                Err(e) => why.push(e.why),
+                Ok(said) => return Ok(((id, name), said)),
+                Err(e) => {
+                    if e.said {
+                        told.insert(id.clone(), e.why.clone());
+                    }
+                    why.push(Unanswered {
+                        machine: Some(id),
+                        name,
+                        why: e.why,
+                        said: e.said,
+                    });
+                }
             }
         }
-        Err(why.join("; "))
+        Err(why)
     }
 
     /// Applies a habit status change to every recent copy that can receive calls. The operation
@@ -1230,7 +1297,7 @@ impl Copies {
                     *said = found.to_string();
                 }
                 Err(why) => {
-                    end = End::Never(format!("the answer came, but not its files: {why}"));
+                    end = End::Never(format!("{NO_FILES}: {why}"));
                 }
             }
         }

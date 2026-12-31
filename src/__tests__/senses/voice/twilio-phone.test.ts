@@ -582,7 +582,7 @@ describe("turn-owned realtime selection", () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 
   it.each(transports)("uses the caller's session for send_message and the greeting: %s", async (transport) => {
     vi.spyOn(mcp, "getSharedMcpManager").mockResolvedValue(null)
@@ -608,7 +608,7 @@ describe("turn-owned realtime selection", () => {
     }
     expect(deliver.mock.calls.map(([request]) => request.intent)).toEqual(["explicit_cross_chat", "generic_outreach", "generic_outreach"])
     vi.restoreAllMocks()
-  }, 15_000)
+  })
 
   it.each(transports.flatMap((transport) => (["missing", "empty", "missing-key"] as const).map((state) => ({ transport, state }))))("A001a coverage fails closed before tool discovery with invalid realtime credentials: $transport / $state", async ({ transport, state }) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-credentials-"))
@@ -635,7 +635,7 @@ describe("turn-owned realtime selection", () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 
   it.each(transports.flatMap((transport) => (["configuration", "publication"] as const).map((failure) => ({ transport, failure }))))("A001a coverage closes rather than publishing a failed late configuration: $transport / $failure", async ({ transport, failure }) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-config-failure-"))
@@ -681,7 +681,7 @@ describe("turn-owned realtime selection", () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 
   it("A001a coverage preserves bounded bootstrap instructions when session storage fails", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-instructions-"))
@@ -703,7 +703,7 @@ describe("turn-owned realtime selection", () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 
   it("A001a coverage refuses an invalid tool catalog before its first realtime publication", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-before-publication-"))
@@ -735,7 +735,7 @@ describe("turn-owned realtime selection", () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 
   it("A001a coverage rejects SIP configuration removed after webhook signature validation", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-sip-options-"))
@@ -761,7 +761,7 @@ describe("turn-owned realtime selection", () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 
   it.each([false, true])("A001a coverage reports failed SIP acceptance with unreadable body=%s", async (unreadable) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-sip-refusal-"))
@@ -794,7 +794,7 @@ describe("turn-owned realtime selection", () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 
   it.each(["preclassified", "configuration", "accept"] as const)("A001a coverage does not connect a SIP call stopped at %s", async (phase) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-sip-stopped-"))
@@ -862,7 +862,7 @@ describe("turn-owned realtime selection", () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 
   it("does not dispatch native tools before the first transport advertisement", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-advertisement-"))
@@ -889,7 +889,7 @@ describe("turn-owned realtime selection", () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 
   it.each(transports.flatMap((transport) => (["ready", "delayed"] as const).map((timing) => ({ transport, timing }))))("retains advertised MCP definitions across another owner: $transport / $timing", async ({ transport, timing }) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-selection-"))
@@ -943,7 +943,7 @@ describe("turn-owned realtime selection", () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 
   it.each(transports)("refuses a declared consequential MCP tool on a call, where no one can be asked (ourostack/ouroboros#1694): %s", async (transport) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-consequential-"))
@@ -974,7 +974,7 @@ describe("turn-owned realtime selection", () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 
   it.each(transports)("rejects primitive type coercion before a native write: %s", async (transport) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-arguments-"))
@@ -995,7 +995,7 @@ describe("turn-owned realtime selection", () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 
   it.each(transports.flatMap((transport) => [7, "", "[]"].map((raw) => ({ transport, raw }))))("rejects malformed argument envelopes without a handler: $transport / $raw", async ({ transport, raw }) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-envelope-"))
@@ -1014,7 +1014,7 @@ describe("turn-owned realtime selection", () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 
   it.each(transports.flatMap((transport) => (["absent", "empty", "failed", "closed"] as const).map((state) => ({ transport, state }))))("preserves the native route and closed boundary: $transport / $state", async ({ transport, state }) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-inactive-"))
@@ -1063,7 +1063,7 @@ describe("turn-owned realtime selection", () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 })
 
 describe("Twilio phone voice bridge", voiceTestOptions, () => {
@@ -1819,7 +1819,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       await fs.rm(outputDir, { recursive: true, force: true })
       mcpAcquire.mockRestore()
     }
-  }, 20_000)
+  })
 
   it("starts outbound SIP greetings immediately while preserving later human AMD status", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-openai-sip-amd-human-"))
@@ -1900,7 +1900,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       await openai.close()
       await fs.rm(outputDir, { recursive: true, force: true })
     }
-  }, 20_000)
+  })
 
   it("keeps outbound SIP greetings alive when AMD returns unknown without waiting for caller audio", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-openai-sip-amd-unknown-human-"))
@@ -1975,7 +1975,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       await openai.close()
       await fs.rm(outputDir, { recursive: true, force: true })
     }
-  }, 20_000)
+  })
 
   it("hangs up outbound SIP calls when async AMD reports voicemail after answer", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-openai-sip-amd-machine-"))
@@ -2065,7 +2065,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       await openai.close()
       await fs.rm(outputDir, { recursive: true, force: true })
     }
-  }, 20_000)
+  })
 
   it("prebuffers media-stream greetings before the WebSocket starts", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-twilio-phone-"))
@@ -2327,7 +2327,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       await fs.rm(outputDir, { recursive: true, force: true })
       mcpAcquire.mockRestore()
     }
-  }, 15_000)
+  })
 
   it("resolves Realtime media stream callers without phone metadata as local voice identities", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-twilio-phone-"))
@@ -2407,7 +2407,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       await closeWebSocketServer(openaiServer)
       await fs.rm(outputDir, { recursive: true, force: true })
     }
-  }, 15_000)
+  })
 
   it.each(["openai-sip", "openai-realtime"] as const)("keeps a call alive when saving the transcript fails: %s", async (transport) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-save-fail-"))
@@ -2433,7 +2433,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 
   it.each(["openai-sip", "openai-realtime"] as const)("never reads the friend store for an unsafe outbound friend id: %s", async (transport) => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-traversal-"))
@@ -2453,7 +2453,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
-  }, 15_000)
+  })
 
   it("plays configured initial audio after an OpenAI Realtime greeting", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-twilio-phone-"))
@@ -2525,7 +2525,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       await closeWebSocketServer(openaiServer)
       await fs.rm(outputDir, { recursive: true, force: true })
     }
-  }, 15_000)
+  })
 
   it("answers outbound call webhooks as the trusted friend's stable voice session", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-twilio-phone-"))
@@ -2643,7 +2643,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       await closeWebSocketServer(openaiServer)
       await fs.rm(outputDir, { recursive: true, force: true })
     }
-  }, 15_000)
+  })
 
   it("hangs up outbound calls answered by voicemail before starting an agent voice turn", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-twilio-phone-"))
@@ -4919,7 +4919,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       await closeWebSocketServer(openaiServer)
       await fs.rm(outputDir, { recursive: true, force: true })
     }
-  }, 20_000)
+  })
 
   it("FLOOR GATE: suppresses response.create after voice_end_call requests hangup", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-twilio-phone-gate-hangup-"))
@@ -5009,7 +5009,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       await closeWebSocketServer(openaiServer)
       await fs.rm(outputDir, { recursive: true, force: true })
     }
-  }, 20_000)
+  })
 
   it("FLOOR GATE: caller barge-in mid-greeting still lets Slugger speak on the next caller turn", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-twilio-phone-gate-barge-"))
@@ -5131,7 +5131,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       await closeWebSocketServer(openaiServer)
       await fs.rm(outputDir, { recursive: true, force: true })
     }
-  }, 25_000)
+  })
 
   it("FLOOR GATE: greeting response.done arriving BEFORE caller transcript-completed still lets Slugger respond", async () => {
     // This is the worst-case ordering: caller barges in, then OpenAI emits
@@ -5245,7 +5245,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       await closeWebSocketServer(openaiServer)
       await fs.rm(outputDir, { recursive: true, force: true })
     }
-  }, 25_000)
+  })
 
   it("FLOOR GATE: caller utterance that never transcribes still releases the floor on input_audio_buffer.speech_stopped", async () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-twilio-phone-gate-stopped-"))
@@ -5340,5 +5340,5 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       await closeWebSocketServer(openaiServer)
       await fs.rm(outputDir, { recursive: true, force: true })
     }
-  }, 25_000)
+  })
 })

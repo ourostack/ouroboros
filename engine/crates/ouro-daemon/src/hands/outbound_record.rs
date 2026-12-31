@@ -636,7 +636,7 @@ impl PendingRecord {
     }
 }
 
-fn pending_dir(bundle_root: &Path, session: &str) -> PathBuf {
+pub(crate) fn pending_dir(bundle_root: &Path, session: &str) -> PathBuf {
     bundle_root
         .join("state")
         .join("outbound-records")
@@ -729,6 +729,16 @@ pub(crate) fn has_pending_records(bundle_root: &Path, session: &str) -> Result<b
         }
     }
     Ok(false)
+}
+
+/// The trust of each note that waits to join `session`, as [`note_trust`] gives it.
+pub(crate) fn waiting_trusts(
+    bundle_root: &Path,
+    session: &str,
+) -> Result<Vec<Option<Trust>>, String> {
+    let pending = load_pending(bundle_root, session)?;
+    let ids = pending.iter().map(|(_, record)| &record.delivery_id);
+    Ok(ids.filter_map(|id| note_trust(id)).collect())
 }
 
 /// The records waiting for `session`, oldest first. A file that can't be read is set aside as

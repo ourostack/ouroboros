@@ -388,5 +388,5 @@ describe("the generated SysV script, run for real", () => {
     } finally {
       spawnSync(script, ["stop"], { encoding: "utf8" })
     }
-  }, 30_000)
+  })
 })

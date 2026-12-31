@@ -6,6 +6,9 @@
 //!   agent's bundle, and the MCP servers the client declared join its tools. It refuses a `cwd`
 //!   that is missing or not a folder, the root of the filesystem, or inside the agent's runtime
 //!   state. The reply's `_meta.ouro` names the folder and the MCP servers the session took.
+//! - `session/load` opens a chat an earlier `acp-serve` saved, with the checks of `session/new`,
+//!   and sends the client what was said in it. A chat held at a higher trust than this server's
+//!   is refused: its words would reach someone they weren't meant for.
 //! - Sessions share nothing but the bundle: each daemon has its own tools, MCP servers and
 //!   conversation, and uses the credentials, clock, sandbox and lane executors of the daemon
 //!   `acp-serve` opened, which runs no turns itself. A session's daemon opens the bundle's
@@ -22,7 +25,8 @@
 //!   the permission request. Allowing it moves the call to in progress, then completed;
 //!   rejecting it marks it failed ("Not approved"), and the agent carries on without it. An
 //!   approval left unanswered because the client cancelled is declined, without running
-//!   anything, before the session's next prompt, so the conversation can go on.
+//!   anything, before the session's next prompt, so the conversation can go on. So is one that
+//!   was still waiting when its server ended, once the chat is loaded.
 //! - The stop reason says `refusal` only for a turn that failed before the daemon saved any of
 //!   it, because ACP defines `refusal` as a prompt left out of the conversation from then on.
 //!   A turn that fails after finishing a step keeps its prompt, so it ends with `end_turn`.
@@ -31,13 +35,13 @@
 //! messages, which ACP over stdio never sends, and its turns cannot be cancelled.
 
 use ouro_core::policy::ApprovalAnswer;
-use ouro_core::{CancelToken, ModelExecutor, Trust};
+use ouro_core::{CancelToken, ModelExecutor, Role, Trust};
 use ouro_daemon::hands::mcp_client::{McpEntryTransport, McpServerEntry, exposed_name};
 use ouro_daemon::{Daemon, McpClientTools, TurnReport, TurnRequest};
 use ouro_mcp::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS};
 use ouro_mcp::{
     AcpMcpServer, AcpStopReason, AgentDriver, ApprovalRequest, DriverEvent, DriverOutcome,
-    NewSession, RpcError, ToolStatus, serve_acp,
+    NewSession, RpcError, ToolStatus, no_saved_chat, serve_acp,
 };
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
@@ -111,7 +115,8 @@ impl AcpDriver {
         format!("{TRANSPORT}:{session_id}")
     }
 
-    /// The daemon `session_id`'s turns run in; `None` for a session `session/new` never opened.
+    /// The daemon `session_id`'s turns run in; `None` for a session
+    /// `session/new` or `session/load` never opened.
     fn daemon_for(&self, session_id: &str) -> Option<Arc<Daemon>> {
         self.sessions
             .lock()
@@ -342,6 +347,18 @@ impl AcpDriver {
         }
     }
 
+    /// Why this server can't go on with a chat that has had a turn of higher trust, since a
+    /// server started with that trust can load the same chat.
+    fn outranked(&self, daemon: &Daemon, session_id: &str) -> ouro_daemon::Result<Option<String>> {
+        let held = daemon.recorded_trust(&Self::session(session_id))?;
+        Ok(held.filter(|held| *held > self.trust).map(|held| {
+            let (held, here) = (held.as_str(), self.trust.as_str());
+            format!(
+                "This chat was since held at trust `{held}`, and this server runs at `{here}`: start acp-serve with `--trust {held}` to go on with it."
+            )
+        }))
+    }
+
     /// Declines the approvals put to this session's client that it never answered, because
     /// it cancelled while asked. The cancelled token records each call as skipped and ends
     /// there, so nothing runs and the daemon's history pairs every tool call with a result.
@@ -426,7 +443,7 @@ fn no_vault(pairs: &[(String, String)], at: &str) -> Result<(), RpcError> {
     .with_data(json!({"field": format!("{at}[{j}].value")})))
 }
 
-/// Ends a prompt for a session no `session/new` opened here, so no folder is bound to it.
+/// Ends a prompt for a session never opened here, so no folder is bound to it.
 fn unbound(emit: &mut dyn FnMut(DriverEvent)) -> DriverOutcome {
     emit(DriverEvent::Text(
         "This session has no folder bound to it: start a new session.".into(),
@@ -459,6 +476,52 @@ impl AgentDriver for AcpDriver {
         }})))
     }
 
+    fn load_session(
+        &self,
+        session_id: &str,
+        session: &NewSession,
+        emit: &mut dyn FnMut(DriverEvent),
+    ) -> Result<Option<Value>, RpcError> {
+        let unreadable = |e: ouro_daemon::DaemonError| {
+            RpcError::new(
+                INTERNAL_ERROR,
+                format!("the saved chat `{session_id}` could not be read: {e}"),
+            )
+        };
+        let chat = self
+            .daemon
+            .saved_chat(&Self::session(session_id), self.trust)
+            .map_err(unreadable)?
+            .ok_or_else(|| no_saved_chat(session_id))?;
+        if chat.held_at > self.trust {
+            let (held, here) = (chat.held_at.as_str(), self.trust.as_str());
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                format!(
+                    "the saved chat `{session_id}` was held at trust `{held}` and this server runs at `{here}`: start acp-serve with `--trust {held}` to open it"
+                ),
+            )
+            .with_data(json!({"field": "sessionId"})));
+        }
+        let meta = self.open_session(session_id, session)?;
+        // The next prompt declines what the chat still waits for: whoever was asked has gone, or
+        // has the chat open here now.
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(chat.waiting.into_iter().map(|(id, digest)| {
+                let session_id = session_id.into();
+                (id, Asked { session_id, digest })
+            }));
+        for (role, text) in chat.said {
+            emit(match role {
+                Role::User => DriverEvent::UserText(text),
+                Role::Assistant => DriverEvent::Text(text),
+            });
+        }
+        Ok(meta)
+    }
+
     fn prompt(
         &self,
         session_id: &str,
@@ -472,10 +535,16 @@ impl AgentDriver for AcpDriver {
         let Some(daemon) = self.daemon_for(session_id) else {
             return unbound(emit);
         };
-        if let Err(error) = self.decline_unanswered(&daemon, session_id) {
-            emit(DriverEvent::Text(format!(
-                "The turn could not run: {error}"
-            )));
+        let refused = match self.outranked(&daemon, session_id) {
+            Ok(None) => self
+                .decline_unanswered(&daemon, session_id)
+                .err()
+                .map(|error| format!("The turn could not run: {error}")),
+            Ok(outranked) => outranked,
+            Err(error) => Some(format!("The turn could not run: {error}")),
+        };
+        if let Some(why) = refused {
+            emit(DriverEvent::Text(why));
             return DriverOutcome::done(AcpStopReason::Refusal);
         }
         let before = Self::saved(&daemon, session_id);
@@ -634,6 +703,7 @@ pub fn serve(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use ouro_core::policy::ApprovalStage;
     use ouro_core::{
         ContentBlock, Effect, ModelError, ModelEvent, ModelRequest, ModelStream, StopReason,
         ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Usage,
@@ -952,6 +1022,196 @@ mod tests {
             editor.stream.shutdown(std::net::Shutdown::Both).unwrap();
             out
         })
+    }
+
+    /// Loads the chat `session` in the editor's folder; returns the reply and the updates sent
+    /// before it.
+    fn load(driver: &AcpDriver, editor: &mut Editor, session: &str) -> (Value, Vec<Value>) {
+        let id = editor.request(
+            "session/load",
+            json!({"sessionId": session, "cwd": workspace(driver), "mcpServers": []}),
+        );
+        editor.session = session.to_string();
+        editor.until(id)
+    }
+
+    /// Answers with everything people said in the conversation it is sent.
+    struct Recall;
+
+    impl ModelExecutor for Recall {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            _: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            let heard: Vec<String> = request
+                .messages
+                .iter()
+                .filter(|m| m.role == Role::User)
+                .filter_map(|m| m.content.last())
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            Ok(Box::new(
+                [
+                    Ok(ModelEvent::TextDelta(format!("heard {}", heard.join(", ")))),
+                    Ok(ModelEvent::Usage(Usage::default())),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ]
+                .into_iter(),
+            ))
+        }
+    }
+
+    #[test]
+    fn a_loaded_chat_shows_what_was_said_and_the_agent_still_knows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = with_editor(&driver_in(dir.path(), Recall), |editor| {
+            let id = editor.prompt("the heron is blue");
+            editor.until(id);
+            editor.session.clone()
+        });
+        let later = driver_in(dir.path(), Recall);
+        with_editor(&later, |editor| {
+            let (reply, updates) = load(&later, editor, &session);
+            assert!(reply.get("error").is_none(), "{reply}");
+            let shown: Vec<_> = updates
+                .iter()
+                .map(|u| &u["params"]["update"])
+                .map(|u| (u["sessionUpdate"].as_str(), u["content"]["text"].as_str()))
+                .collect();
+            assert_eq!(
+                shown,
+                [
+                    (Some("user_message_chunk"), Some("the heron is blue")),
+                    (Some("agent_message_chunk"), Some("heard the heron is blue")),
+                ]
+            );
+            let id = editor.prompt("what colour is it?");
+            let (_, updates) = editor.until(id);
+            assert_eq!(
+                texts(&updates).concat(),
+                "heard the heron is blue, what colour is it?"
+            );
+        });
+    }
+
+    #[test]
+    fn a_loaded_chat_that_was_waiting_for_an_approval_goes_on_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let session = with_editor(&wired_in(dir.path(), Strict, &ran), |editor| {
+            editor.prompt(r#"/tool wire_money {"amount":5}"#);
+            while editor.recv()["method"] != "session/request_permission" {}
+            editor.session.clone()
+        });
+        let later = wired_in(dir.path(), Strict, &ran);
+        with_editor(&later, |editor| {
+            let (reply, _) = load(&later, editor, &session);
+            assert!(reply.get("error").is_none(), "{reply}");
+            let id = editor.prompt("never mind");
+            let (_, updates) = editor.until(id);
+            assert_eq!(texts(&updates).concat(), "synthetic reply: never mind");
+        });
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_loaded_chat_clears_an_approval_that_expired_unanswered() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let clock = Arc::new(ouro_core::exec::ManualClock::new(1_000));
+        let at = |driver: AcpDriver| {
+            let daemon = Daemon::open(driver.daemon.bundle().root()).unwrap();
+            AcpDriver {
+                daemon: Arc::new(daemon.with_clock(clock.clone())),
+                ..driver
+            }
+        };
+        let session = with_editor(&at(wired_in(dir.path(), Strict, &ran)), |editor| {
+            editor.prompt(r#"/tool wire_money {"amount":5}"#);
+            while editor.recv()["method"] != "session/request_permission" {}
+            editor.session.clone()
+        });
+        clock.advance(24 * 60 * 60 * 1_000);
+        let later = at(wired_in(dir.path(), SyntheticModel, &ran));
+        let left = || {
+            let store = later.daemon.arc_store().unwrap();
+            store.list_approvals(None).unwrap().len()
+        };
+        assert_eq!(left(), 1);
+        with_editor(&later, |editor| {
+            let (reply, _) = load(&later, editor, &session);
+            assert!(reply.get("error").is_none(), "{reply}");
+            let id = editor.prompt("never mind");
+            let (_, updates) = editor.until(id);
+            assert_eq!(texts(&updates).concat(), "synthetic reply: never mind");
+        });
+        assert_eq!(left(), 0);
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_loaded_chat_leaves_a_call_that_was_already_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let driver = wired_in(dir.path(), Strict, &ran);
+        let session = with_editor(&driver, |editor| {
+            editor.prompt(r#"/tool wire_money {"amount":5}"#);
+            while editor.recv()["method"] != "session/request_permission" {}
+            editor.session.clone()
+        });
+        let waiting = || {
+            let saved = driver
+                .daemon
+                .saved_chat(&AcpDriver::session(&session), driver.trust);
+            saved.unwrap().unwrap().waiting.len()
+        };
+        assert_eq!(waiting(), 1);
+        let store = driver.daemon.arc_store().unwrap();
+        let id = store.list_approvals(None).unwrap()[0].id.clone();
+        let mut stored = store.get_approval_with_generation(&id).unwrap().unwrap();
+        stored.checkpoint.stage = ApprovalStage::Executing {
+            approved: true,
+            owner_pid: 0,
+            owner_host: String::new(),
+            claim_id: String::new(),
+            lease_expires_at_ms: 0,
+        };
+        let update = [(stored.generation, &stored.checkpoint)];
+        assert!(
+            store
+                .retire_and_update_approvals_atomic(&[], &update)
+                .unwrap()
+        );
+        assert_eq!(waiting(), 0);
+    }
+
+    #[test]
+    fn an_open_chat_is_refused_once_a_server_of_higher_trust_went_on_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lower = driver_in(dir.path(), Recall);
+        lower.trust = Trust::Own;
+        let higher = driver_in(dir.path(), Recall);
+        with_editor(&lower, |editor| {
+            let id = editor.prompt("the heron is blue");
+            editor.until(id);
+            let session = editor.session.clone();
+            with_editor(&higher, |editor| {
+                let (reply, _) = load(&higher, editor, &session);
+                assert!(reply.get("error").is_none(), "{reply}");
+                let id = editor.prompt("the key is under the mat");
+                editor.until(id);
+            });
+            let id = editor.prompt("what do you know?");
+            let (done, updates) = editor.until(id);
+            assert_eq!(done["result"]["stopReason"], "refusal", "{done}");
+            let said = texts(&updates).concat();
+            assert!(said.contains("`--trust family`"), "{said}");
+            assert!(!said.contains("mat"), "{said}");
+        });
     }
 
     #[test]

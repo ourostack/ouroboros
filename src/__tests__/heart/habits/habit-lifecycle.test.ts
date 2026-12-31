@@ -993,7 +993,7 @@ describe("habit lifecycle filesystem protocol", () => {
     } finally {
       coordination.close()
     }
-  }, 20_000)
+  })
 
   it("revalidates a stale owner immediately before removal and preserves an injected successor", async () => {
     const agentRoot = makeRoot("habit-lifecycle-recovery-revalidation-")
@@ -1132,7 +1132,7 @@ describe("habit lifecycle filesystem protocol", () => {
     })
     expect(recovered.status).toBe("acquired")
     if (recovered.status === "acquired") expect(releaseHabitLifecycleLock(recovered.lease)).toBe(true)
-  }, 45_000)
+  })
 
   it("retries a real-process release across transient coordination contention", async () => {
     const agentRoot = makeRoot("habit-lifecycle-process-release-contention-")
@@ -1182,7 +1182,7 @@ describe("habit lifecycle filesystem protocol", () => {
 
     await expectChildExitedCleanly("coordination contender", contention.completion)
     await expectChildExitedCleanly("lock holder", holder.completion)
-  }, 20_000)
+  })
 
   it("writes journal and definition bytes in temp-fsync-rename-directory-fsync order", async () => {
     const agentRoot = makeRoot()
@@ -1582,7 +1582,7 @@ describe("habit lifecycle filesystem protocol", () => {
       evidenceKeyHash: collisionHash,
     }))
     expect(releaseHabitLifecycleLock(collisionLock.lease, fixedDeps())).toBe(true)
-  }, 45_000)
+  })
 
   it("uses one cross-process no-clobber boundary for concurrent habit creators", async () => {
     const agentRoot = makeRoot("habit-definition-process-race-")
@@ -1620,7 +1620,7 @@ describe("habit lifecycle filesystem protocol", () => {
       path.join(agentRoot, "habits", `${habitId}.md`),
       "utf8",
     ))
-  }, 45_000)
+  })
 
   it("preserves cancelled definition and journal state for operation-owned recovery and idempotent retry", async () => {
     const agentRoot = makeRoot("habit-lifecycle-reconcile-")

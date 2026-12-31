@@ -273,7 +273,7 @@ describe("compact independent attention entry", () => {
     expect((await overflow.json()).error).toContain("message limit")
     expect((await (await api("/state")).json()).messages).toHaveLength(40)
     expect(request.mock.calls.filter(([method]) => method === "turn.start")).toHaveLength(2_000)
-  }, 30_000)
+  })
 
   it("closes an invalid binding and rejects a second close explicitly", async () => {
     const actual = await vi.importActual<typeof import("node:http")>("node:http")
