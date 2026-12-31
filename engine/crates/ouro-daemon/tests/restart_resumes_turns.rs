@@ -3642,12 +3642,13 @@ fn the_fourth_start_in_one_place_is_clean_and_is_told_what_failed() {
 }
 
 /// A provider that can't be reached until `up`, and rejects what says POISON, or everything while
-/// `broken`. It refuses what says TOUCHY. Keeps what each request it took ended with. A wake it
+/// `broken`. It refuses what says TOUCHY. While `rambling` it never gets to the end of a reply. Keeps what each request it took ended with. A wake it
 /// answers waits for `go` when `held`.
 #[derive(Default)]
 struct Outage {
     up: AtomicBool,
     broken: AtomicBool,
+    rambling: AtomicBool,
     held: AtomicBool,
     go: AtomicBool,
     answered: Mutex<Vec<String>>,
@@ -3673,10 +3674,11 @@ impl ModelExecutor for Outage {
         if refuses {
             return Err(ModelError::Refused("safety".into()));
         }
-        let events = [
-            ModelEvent::TextDelta(REPLY.into()),
-            ModelEvent::Stop(StopReason::EndTurn),
-        ];
+        let stop = match self.rambling.load(Ordering::SeqCst) {
+            true => StopReason::MaxTokens,
+            false => StopReason::EndTurn,
+        };
+        let events = [ModelEvent::TextDelta(REPLY.into()), ModelEvent::Stop(stop)];
         Ok(Box::new(events.into_iter().map(Ok)))
     }
 }
@@ -3789,6 +3791,36 @@ fn a_senders_next_message_brings_along_those_that_failed_and_nobody_is_woken_for
     world.wait_and_tick();
     assert_eq!(world.answered().len(), 3, "{:?}", world.answered());
     assert_eq!(world.wakes()[0].status, "completed");
+}
+
+#[test]
+fn a_turn_stopped_before_its_answer_leaves_the_failed_messages_it_was_shown_owed() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    assert!(
+        post(
+            &server,
+            "desk",
+            "permit",
+            "Please renew the parking permit."
+        )
+        .is_err()
+    );
+    world.model.up.store(true, Ordering::SeqCst);
+    world.model.rambling.store(true, Ordering::SeqCst);
+    let stopped = post(&server, "desk", "lunch", "What is for lunch?").unwrap();
+    assert_eq!(stopped["status"], "loop_broken", "{stopped}");
+    assert!(world.answered()[0].contains("parking permit"));
+    assert_eq!(world.status("lunch"), TurnStatus::Completed);
+    assert_eq!(world.status("permit"), TurnStatus::Pending);
+
+    world.model.rambling.store(false, Ordering::SeqCst);
+    world.wait_and_tick();
+    let lists = world.lists();
+    assert_eq!(lists.len(), 1, "{lists:?}");
+    assert!(lists[0].contains("`permit`: "), "{lists:?}");
+    assert_eq!(world.status("permit"), TurnStatus::Abandoned);
 }
 
 #[test]
@@ -4039,6 +4071,30 @@ fn a_job_that_goes_on_after_its_question_is_not_told_as_failed() {
     assert!(lists[0].contains("`permit`: "), "{lists:?}");
     assert!(!lists[0].contains("asks_owed"), "{lists:?}");
     assert_eq!(world.status(job), TurnStatus::Pending);
+}
+
+/// A restart leaves such a job to the scheduler while it is owed. With nobody to go on with it, the
+/// agent is told.
+#[test]
+fn a_restart_tells_of_a_job_after_its_question_only_when_nobody_goes_on_with_it() {
+    for owed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, _, store) = quiet(&bundle(dir.path()));
+        let job = "asks_owed:cp-1:0";
+        cut_off(&store, "scheduled:bins", job, 1, false);
+        store.fail_turn(job, "no route", 3).unwrap();
+        if owed {
+            store.incr_counter("asks_owed:cp-1", 1).unwrap();
+        }
+        assert!(daemon.interrupted_turns().unwrap().is_empty());
+        let status = store.turn_attempt(job).unwrap().unwrap().status;
+        let (left, notices) = match owed {
+            true => (TurnStatus::Pending, 0),
+            false => (TurnStatus::Abandoned, 1),
+        };
+        assert_eq!(status, left, "owed: {owed}");
+        assert_eq!(told(&store).len(), notices, "owed: {owed}");
+    }
 }
 
 #[test]

@@ -4293,6 +4293,7 @@ impl Daemon {
         let untold = RefCell::new(Vec::new());
         let owner_boot = hands::tools::child_registry::owner()["boot"].clone();
         let wakes = Self::unanswered_wake_waits(&arc)?;
+        let owed_jobs = heart::asks::owed(&arc)?;
         arc.recover_incomplete_where(0, |t| {
             let Some(why) = &t.last_error else {
                 return false;
@@ -4307,6 +4308,10 @@ impl Daemon {
             let known = waiting::sender_sees_to_it(&t.payload, why);
             // Another machine tells of its own.
             let theirs = elsewhere(t.machine_id.as_deref());
+            // The scheduler goes on with that job after its question.
+            if !theirs && heart::asks::still_goes_on(&t.inbound_key, &owed_jobs) {
+                return false;
+            }
             // The task that waits to tell of it still does, unless its sender gets through first.
             if wakes && !known && !theirs {
                 return false;
@@ -7715,6 +7720,10 @@ impl Daemon {
         }
         let outcome = outcome
             .map_err(|e| self.name_refused_item(&req.session, e, &looped, before, on_disk.get()))?;
+        if show_failed && !answered_or_waits(&outcome) {
+            // It was stopped before it dealt with the failed messages it was shown.
+            shared.arc.note_failed_turns(key, &[])?;
+        }
         let dropped = trim.messages_dropped + looped.dropped();
         let mut saved = stored(looped.saved(&history), dropped);
         looped.keep_untold(&history, &mut saved, key);
