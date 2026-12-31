@@ -25,6 +25,9 @@ use serde_json::{Value, json};
 mod unfinished;
 use unfinished::Unfinished;
 
+#[cfg(test)]
+mod lock_reproduction;
+
 const EVERY: Duration = Duration::from_secs(15 * 60);
 /// After a failed try, so a dropped network doesn't cost a quarter of an hour.
 const RETRY: Duration = Duration::from_secs(3 * 60);
