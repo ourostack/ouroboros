@@ -25,11 +25,12 @@ mod outbox;
 pub mod realtime;
 pub mod server;
 pub mod speech;
+mod talk;
 pub mod twilio;
 
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
-use ouro_sense_sdk::{Capabilities, ClientConfig, HealthStatus, SenseClient, now_ms};
+use ouro_sense_sdk::{ActionName, Capabilities, ClientConfig, HealthStatus, SenseClient, now_ms};
 use ouro_voice_sense::auth::PendingCallRegistry;
 use ouro_voice_sense::control::voice_action_capabilities;
 use ouro_voice_sense::reconnect::ReconnectConfig;
@@ -70,6 +71,15 @@ pub fn capabilities(media_live: bool) -> Capabilities {
             Vec::new()
         },
     }
+}
+
+/// [`capabilities`], with following a call when the model behind `control` may hold one by itself.
+pub(crate) fn capabilities_of(control: &dyn CallControlSink) -> Capabilities {
+    let mut can = capabilities(control.media_actuator().is_some());
+    if control.talks() {
+        can.actions.push(ActionName::VoiceFollow.as_str().into());
+    }
+    can
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +134,7 @@ impl VoiceSense {
         telemetry: Arc<dyn TelemetrySink>,
     ) -> std::io::Result<Self> {
         let media_live = control.media_actuator().is_some();
+        let can = capabilities_of(&*control);
         let pending = Arc::new(PendingCallRegistry::new(512));
         let shutdown = Arc::new(ShutdownSignal::default());
         let handler = Arc::new(VoiceHandler::new(
@@ -134,11 +145,12 @@ impl VoiceSense {
             Arc::clone(&shutdown),
         ));
         let client = Arc::new(SenseClient::start(
-            ClientConfig::new(SENSE_ID, sense_token, capabilities(media_live)),
+            ClientConfig::new(SENSE_ID, sense_token, can),
             host,
             Arc::clone(&handler) as Arc<dyn ouro_sense_sdk::SenseHandler>,
             Arc::clone(&telemetry),
         ));
+        handler.belongs_to(&cfg.agent_id);
         if let Some(greeting) = &cfg.greeting {
             handler.get_ready(greeting);
         }

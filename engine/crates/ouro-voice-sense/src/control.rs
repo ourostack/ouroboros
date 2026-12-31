@@ -14,12 +14,20 @@ pub enum VoiceControlCommand {
     /// Dial `to` (E.164) and, once answered, hold the call on the same media path an incoming
     /// call takes. `purpose` is why the agent is calling, handed to the turn the answer starts;
     /// `opening` is said as soon as they've said hello, before any turn; `key` makes a retried
-    /// request reuse the call it already placed.
+    /// request reuse the call it already placed; with `follow` the caller will send
+    /// [`Self::VoiceFollow`], so the voice may hold the call by itself.
     VoicePlaceCall {
         to: String,
         purpose: Option<String>,
         opening: Option<String>,
         key: Option<String>,
+        follow: bool,
+    },
+    /// Give the voice the agent's `answer` (which question it is to, and its words), then wait for
+    /// the next question or the end of the call.
+    VoiceFollow {
+        call_id: String,
+        answer: Option<(String, String)>,
     },
     /// Hand the live call off to a human destination (consequential: requires host authorization).
     VoicePass {
@@ -159,6 +167,17 @@ pub fn decode_control_request(req: &ActionRequest) -> Result<VoiceControlCommand
             purpose: optional_str(&req.args, "purpose"),
             opening: optional_str(&req.args, "opening"),
             key: optional_str(&req.args, "key"),
+            follow: req.args["follow"].as_bool().unwrap_or(false),
+        }),
+        ActionName::VoiceFollow => Ok(VoiceControlCommand::VoiceFollow {
+            call_id: require_str(&req.args, "call_id")?.to_string(),
+            answer: match &req.args["answer"] {
+                Value::Null => None,
+                answer => Some((
+                    require_str(answer, "id")?.to_string(),
+                    require_str(answer, "text")?.to_string(),
+                )),
+            },
         }),
         ActionName::VoicePass => {
             let call_id = require_str(&req.args, "call_id")?.to_string();
@@ -204,7 +223,8 @@ pub fn decode_control_request(req: &ActionRequest) -> Result<VoiceControlCommand
     }
 }
 
-/// Capabilities list every voice sense plugin declares for host-to-plugin call control.
+/// Capabilities list every voice sense plugin declares for host-to-plugin call control. One whose
+/// model may hold a call by itself adds [`ActionName::VoiceFollow`].
 pub fn voice_action_capabilities() -> Vec<String> {
     vec![
         ActionName::VoicePlaceCall.as_str().into(),

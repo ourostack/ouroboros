@@ -42,6 +42,18 @@ pub fn session_update(voice: &str, transcription_model: &str) -> Value {
     })
 }
 
+/// Puts what a call's own conversation needs into its [`session_update`], object by object.
+pub(crate) fn add_to_session(into: &mut Value, from: Value) {
+    match (into, from) {
+        (Value::Object(into), Value::Object(from)) => {
+            for (field, value) in from {
+                add_to_session(into.entry(field).or_insert(Value::Null), value);
+            }
+        }
+        (into, from) => *into = from,
+    }
+}
+
 /// Asks the model to speak `text` verbatim as the sense's reply `response_id`, outside the
 /// conversation. This is a request, not a guarantee. `response_id` comes back in the
 /// response's metadata, and as the `event_id` of an error if the model refuses it.
@@ -168,6 +180,9 @@ pub fn handle_realtime_event(
     client: Option<&Arc<SenseClient>>,
     now_ms: u64,
 ) -> RealtimeEventOutcome {
+    if handler.talk_hears(call_id, event) {
+        return RealtimeEventOutcome::Noop;
+    }
     let ty = event.get("type").and_then(Value::as_str).unwrap_or("");
     let item_id = event
         .get("item_id")

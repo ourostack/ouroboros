@@ -63,6 +63,16 @@ impl ModelEvents for CallEvents {
             handler.on_realtime_reconnected(call_id);
         }
     }
+
+    fn on_link_lost(&self, call_id: &str) {
+        if let Some(handler) = self.handler.upgrade() {
+            handler.talk_lost(call_id);
+        }
+    }
+
+    fn talk_session(&self, call_id: &str) -> Option<Value> {
+        self.handler.upgrade()?.talk_session(call_id)
+    }
 }
 
 /// Upgrades the connection and runs the call's media stream until Twilio stops it or the socket
@@ -99,6 +109,7 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
     loop {
         if let Some(call_id) = &attached {
             st.handler.open_when_due(&st.client, call_id);
+            st.handler.talk_when_due(call_id);
         }
         if !drain(&mut ws, &outbox) {
             break;
@@ -153,6 +164,7 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
                         .attr("call_id", call_id.as_str())
                         .attr("error", e.message.as_str()),
                     );
+                    st.handler.talk_lost(&call_id);
                     break;
                 }
                 attached = Some(call_id.clone());

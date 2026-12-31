@@ -12,7 +12,7 @@ use ouro_voice_sense::floor::{
 use ouro_voice_sense::media::{AudioArtifactClaims, MediaError, handle_audio, mint_audio_token};
 use ouro_voice_sense::reconnect::{LinkState, RealtimeSessionManager, ReconnectConfig};
 use ouro_voice_sense::trust::{PSTN_CALLER_ID_MAX_TRUST, VoiceTrustLevel};
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[test]
 fn caller_speech_over_a_reply_dispatches_response_cancel() {
@@ -342,8 +342,27 @@ fn single_use_call_tokens_and_control_actions() {
             purpose: None,
             opening: Some("Hi, it's me.".into()),
             key: Some("k".into()),
+            follow: false,
         }
     );
+    // Following one takes the call, and an answer that names its question.
+    let follow = |args: Value| {
+        decode_control_request(&ActionRequest {
+            action: ActionName::VoiceFollow,
+            args,
+            ..req.clone()
+        })
+    };
+    let waits = |answer| VoiceControlCommand::VoiceFollow {
+        call_id: "CA1".into(),
+        answer,
+    };
+    assert_eq!(follow(json!({"call_id": "CA1"})).unwrap(), waits(None));
+    assert_eq!(
+        follow(json!({"call_id": "CA1", "answer": {"id": "q1", "text": " Yes. "}})).unwrap(),
+        waits(Some(("q1".into(), "Yes.".into())))
+    );
+    assert!(follow(json!({"call_id": "CA1", "answer": {"text": "Yes."}})).is_err());
     for bad in [
         "15550142",
         "+0155501",
