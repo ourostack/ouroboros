@@ -364,8 +364,19 @@ impl Decisions<'_> {
     /// Records what the turn `turn_key` decided. The first record stands, so every replay of
     /// the turn reads the same.
     pub fn decide(&self, turn_key: &str, decided: &Decided) -> Result<()> {
+        let mut record = serde_json::to_value(decided)?;
+        record["machine"] = self.0.machine().into();
         self.0
-            .save_side_effect_payload(&fact("turn", turn_key), &serde_json::to_value(decided)?)
+            .save_side_effect_payload(&fact("turn", turn_key), &record)
+    }
+
+    /// Whether the turn `turn_key` decided a card on this machine. A database copied to another
+    /// one takes the record along.
+    pub fn decided_here(&self, turn_key: &str) -> Result<bool> {
+        let record = self.0.side_effect_payload(&fact("turn", turn_key))?;
+        Ok(record.is_some_and(|raw| {
+            raw["kind"] != "choice" && !self.0.elsewhere()(raw["machine"].as_str())
+        }))
     }
 
     /// What the turn `turn_key` decided on an earlier attempt, when it answered a card.
