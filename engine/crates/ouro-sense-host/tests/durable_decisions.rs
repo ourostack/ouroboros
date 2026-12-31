@@ -21,8 +21,9 @@ use ouro_core::turn::{
     HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps, TurnError, TurnObserver,
     TurnOutcome, resume_turn_durable, resume_turn_observed, run_turn_observed,
 };
+use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::friends::StaticFriends;
-use ouro_sense_host::host::{Host, HostParts};
+use ouro_sense_host::host::{Copies, Host, HostParts, Say};
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, ResumeReply, TurnReply, TurnRequest, TurnRunner,
 };
@@ -69,6 +70,55 @@ fn host_on(dir: &Path, clock: &Arc<ManualClock>, runner: Arc<dyn TurnRunner>) ->
         store,
         sink,
     }
+}
+
+fn imessage_host_on(dir: &Path, clock: &Arc<ManualClock>, runner: Arc<dyn TurnRunner>) -> Rig {
+    std::fs::create_dir_all(dir.join("staging")).unwrap();
+    let store = ArcStore::open_bundle(dir).unwrap();
+    let mut cfg = config(dir);
+    cfg.outage_replay.tick = None;
+    cfg.senses.push(SenseBinding::new(
+        "imessage",
+        "tok-imessage",
+        vec![TransportBinding {
+            transport: "imessage".into(),
+            trust_ceiling: Trust::Family,
+        }],
+        false,
+    ));
+    let sink = Arc::new(MemorySink::default());
+    let probe = Arc::new(Probe::new());
+    let host = Host::new(HostParts {
+        config: cfg,
+        store: store.clone(),
+        friends: Arc::new(StaticFriends(vec![owner_friend(
+            "alice",
+            Trust::Family,
+            "imessage",
+            "alice-ext",
+        )])),
+        runner: probed(runner, &probe),
+        clock: clock.clone(),
+        telemetry: sink.clone(),
+    });
+    watch(&sink, probe);
+    Rig {
+        dir: tempfile::tempdir().unwrap(),
+        host,
+        store,
+        sink,
+    }
+}
+
+fn imessage_dm(key: &str, text: &str) -> InboundParams {
+    inbound("imessage", "c1", "alice-ext", key, text)
+}
+
+fn connected_imessage(rig: &Rig) -> (SenseClient, Arc<Recorder>) {
+    let (client, rec) = connect(&rig.host, "imessage", "tok-imessage", text_caps());
+    assert!(client.wait_connected(T));
+    watch_sense(rig, &rec);
+    (client, rec)
 }
 
 fn connected_with(rig: &Rig, caps: Capabilities) -> (SenseClient, Arc<Recorder>) {
@@ -306,6 +356,15 @@ fn turn_key(key: &str) -> String {
 
 fn turn(rig: &Rig, key: &str) -> (TurnStatus, u32) {
     let t = rig.store.turn_attempt(&turn_key(key)).unwrap().unwrap();
+    (t.status, t.attempts)
+}
+
+fn imessage_turn(rig: &Rig, key: &str) -> (TurnStatus, u32) {
+    let t = rig
+        .store
+        .turn_attempt(&format!("imessage:imessage:{key}"))
+        .unwrap()
+        .unwrap();
     (t.status, t.attempts)
 }
 
@@ -2307,6 +2366,94 @@ fn a_crash_before_tool_execution_resumes_and_executes_approved_tool_once() {
     assert_eq!(keys(&rec), vec![format!("out:{}:1", turn_key("m2"))]);
     assert_eq!(turn(&second, "m2"), (TurnStatus::Completed, 2));
     stop(second, client);
+}
+
+struct AnsweredByOtherCopy;
+
+impl Copies for AnsweredByOtherCopy {
+    fn alone(&self) -> bool {
+        false
+    }
+
+    fn done(&self, _: &str) -> bool {
+        true
+    }
+
+    fn given(&self, _: &str) -> Say {
+        Say::Done
+    }
+
+    fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        Say::Done
+    }
+
+    fn nobody_on(&self, _: &str, _: u64) -> bool {
+        true
+    }
+}
+
+#[test]
+fn an_approved_call_replays_when_another_copy_answers_the_same_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let tool = Arc::new(DeployTool::default());
+
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner = DiskCoreRunner::new(
+        store,
+        sessions.clone(),
+        tool.clone(),
+        clock.clone(),
+        ResumeCrash::BeforeTool,
+    );
+    let first = imessage_host_on(dir.path(), &clock, runner);
+    let (client, _) = connected_imessage(&first);
+    client.send_inbound(&imessage_dm("m1", "ship v7")).unwrap();
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    client.send_inbound(&imessage_dm("m2", "1")).unwrap();
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
+    assert_eq!(imessage_turn(&first, "m2"), (TurnStatus::Pending, 1));
+    stop(first, client);
+
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = imessage_host_on(other_dir.path(), &clock, echo_runner());
+    let (other_client, other_rec) = connected_imessage(&other);
+    other_client.send_inbound(&imessage_dm("m2", "1")).unwrap();
+    assert!(other.host.wait_idle(T), "{}", idle_report(&other));
+    other_client
+        .send_inbound(&imessage_dm("m3", "ordinary message"))
+        .unwrap();
+    assert!(other.host.wait_idle(T), "{}", idle_report(&other));
+    assert_eq!(other_rec.texts(), ["echo: 1", "echo: ordinary message"]);
+
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner = DiskCoreRunner::new(
+        store,
+        sessions,
+        tool.clone(),
+        clock.clone(),
+        ResumeCrash::None,
+    );
+    let recovered = imessage_host_on(dir.path(), &clock, runner.clone());
+    recovered.host.set_copies(Arc::new(AnsweredByOtherCopy));
+    let (client, rec) = connected_imessage(&recovered);
+    client
+        .send_inbound(&imessage_dm("m3", "ordinary message"))
+        .unwrap();
+    wait_for("recovered approval", || {
+        imessage_turn(&recovered, "m2").0 == TurnStatus::Completed
+    });
+    assert!(recovered.host.wait_idle(T), "{}", idle_report(&recovered));
+
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(runner.resumes(), 1);
+    assert_eq!(rec.texts(), ["Shipped: deployed v7, run 1"]);
+    assert_eq!(imessage_turn(&recovered, "m2"), (TurnStatus::Completed, 2));
+    assert_eq!(imessage_turn(&recovered, "m3"), (TurnStatus::Completed, 0));
+    stop(recovered, client);
+    stop(other, other_client);
 }
 
 fn host_on_with_attempts(

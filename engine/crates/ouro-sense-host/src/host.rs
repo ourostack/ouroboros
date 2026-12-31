@@ -6266,7 +6266,7 @@ impl Host {
                     !(already_sent || split || decided || overheard || ctx.job.tells_refused())
                         && stream_id.is_none()
                         && !["a2a", "voice"].contains(&ctx.job.sense_id.as_str())
-                        && !self.answered_elsewhere(ctx.job);
+                        && self.answered_elsewhere(ctx.job) == Say::Act;
                 let tell = tells.then(|| self.tell_refused(ctx, &reason)).transpose();
                 let tell = tell.unwrap_or_else(|e| {
                     self.alert("refusal_not_told", &key, &e);
@@ -6414,8 +6414,12 @@ impl Host {
                     .is_ok()
             }
             TurnReply::NeedsApproval(prompt) => {
-                if ctx.sent == 0 && self.answered_elsewhere(ctx.job) {
-                    return true;
+                if ctx.sent == 0 {
+                    match self.answered_elsewhere(ctx.job) {
+                        Say::Done => return true,
+                        Say::Wait => return false,
+                        Say::Act => {}
+                    }
                 }
                 let (before, arguments) = self.asked_arguments(&prompt);
                 let p = &ctx.job.params;
@@ -8665,13 +8669,19 @@ impl Host {
         text: &str,
         type_in: Option<&InboundParams>,
     ) -> bool {
-        ctx.sent += 1;
-        if ctx.sent == 1 {
+        if ctx.sent == 0 {
             let elsewhere = self.answered_elsewhere(ctx.job);
-            if self.need_not_tell(ctx, elsewhere, stream_id.as_deref()) || elsewhere {
+            if elsewhere == Say::Wait {
+                return false;
+            }
+            if self.need_not_tell(ctx, elsewhere == Say::Done, stream_id.as_deref())
+                || elsewhere == Say::Done
+            {
+                ctx.sent += 1;
                 return true;
             }
         }
+        ctx.sent += 1;
         let key = answer_key(&ctx.job.key, ctx.sent);
         if let Some(p) = type_in {
             self.typing(ctx.link, p, TypingState::Start);
