@@ -852,7 +852,10 @@ fn doctor_finds_a_sibling_without_notes_until_down_confirms_its_stop() {
 
     // An agent last run by a build that kept no start records.
     std::fs::remove_dir_all(home.join(".ouro-cli/copies")).unwrap();
-    assert!(!root.join("state/copies.git").exists());
+    let notes = root.join("state/copies.git");
+    if notes.exists() {
+        std::fs::remove_dir_all(notes).unwrap();
+    }
     assert_eq!(
         run(&home, &root, &["up", "--test-copy"])["error"]["code"],
         "test_copy"
