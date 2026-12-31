@@ -886,7 +886,7 @@ fn a_refusal_names_the_trust_that_would_let_the_call_through() {
         (
             "track_promise",
             json!({"action": "open"}),
-            "`track_promise` needs Own or Family trust",
+            "`track_promise` needs Own or Family trust, and Family trust for `list`",
         ),
         (
             "schedule_task",
