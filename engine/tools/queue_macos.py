@@ -370,8 +370,10 @@ def clean(commit):
     """The checkout as a new Mac would have it, apart from what's compiled."""
     for left in (os.path.join(os.getcwd(), "engine/target/"), SCRATCH):
         subprocess.run(["pkill", "-9", "-f", left], capture_output=True)
+    # A test that was stopped halfway can leave a folder nobody may write in.
+    subprocess.run(["chmod", "-R", "u+rwX", SCRATCH], capture_output=True)
     shutil.rmtree(SCRATCH, ignore_errors=True)
-    os.makedirs(SCRATCH)
+    os.makedirs(SCRATCH, exist_ok=True)
     run("git", "checkout", "--quiet", "--force", "--detach", commit)
     run("git", "clean", "-ffdxq", "-e", "/engine/target")
 
@@ -419,7 +421,7 @@ def test(commit, command, log, piece):
 def share(builds, awake):
     """What this Mac tests next, or None, and whether it's worth staying. The Macs with nothing to test each take the first piece left,
     longest here first, so those that look at the same moment don't take the same one. One that has just finished (`awake`) also takes
-    a piece meant for one that may be asleep. No Mac tries again what it failed itself, so two failures are never one bad Mac's."""
+    a piece meant for one that may be asleep, and so does one that has waited a full look for it to be taken. No Mac tries again what it failed itself, so two failures are never one bad Mac's."""
     me = os.environ["GITHUB_RUN_ID"]
     going = {run_of(c) for b in builds for c in b["mac"] if c["status"] != "COMPLETED"}
     idle = sorted({str(r["id"]) for r in macs("in_progress")} - going | {me}, key=int)
@@ -445,16 +447,23 @@ def insist(what, *args, **more):
             time.sleep(LOOK_ANYWAY)
 
 
+def look(awake):
+    builds = read()
+    reconcile(builds)
+    return builds, *share(builds, awake)
+
+
 def wait(builds):
-    """Until the queue changes, or it's time for a full look."""
+    """Until the queue changes, or it's time for a full look. Answers whether that time passed with nothing new."""
     places, until = [b["commit"] for b in builds], time.monotonic() + LOOK_ANYWAY
     while time.monotonic() < until:
         time.sleep(WAIT)
         try:
             if [b["commit"] for b in commits(just_places=True)] != places:
-                return
+                return False
         except Exception as error:
             print(f"couldn't look at the queue: {error}", file=sys.stderr)
+    return True
 
 
 def work(minutes, command):
@@ -462,18 +471,16 @@ def work(minutes, command):
     log = os.path.join(os.environ["RUNNER_TEMP"], "tests.log")
     awake = False
     while True:
-        builds = insist(read)
-        insist(reconcile, builds)
+        builds, found, stay = insist(look, awake)
         if time.monotonic() > end:
             print("This Mac's time is up. Another takes the rest.")
             return
-        found, stay = insist(share, builds, awake)
         awake = False
         if not found:
             if not stay:
                 print("Nothing needs this Mac now.")
                 return
-            wait(builds)
+            awake = wait(builds)
             continue
         show(builds)
         if shutil.disk_usage(".").free < 10 * 2**30:
@@ -483,7 +490,15 @@ def work(minutes, command):
         job = insist(this_job)
         check = insist(post, b["commit"], MAC, "in_progress", title=f"Piece {part} is on a Mac now", job=job, piece=f":{part}")
         print(f"::group::{name}, {b['commit']}, piece {part}", flush=True)
-        insist(clean, b["commit"])
+        for left in (3, 2, 1, 0):
+            try:
+                clean(b["commit"])
+                break
+            except (OSError, subprocess.CalledProcessError) as error:
+                print(f"couldn't get this Mac ready: {getattr(error, 'stderr', '') or error}", file=sys.stderr)
+                if not left:  # this run ends, so its piece is free for another
+                    raise
+                time.sleep(20)
         passed = test(b["commit"], command, log, part)
         awake = True
         print(f"::endgroup::\n{name}, {b['commit'][:9]}, piece {part}: {'left the queue' if passed is None else 'passed' if passed else 'failed'}", flush=True)
@@ -513,7 +528,7 @@ def ask(builds, commit):
     needed = picks(builds, IN_LINE)
     without = needed[idle + in_line:]  # the Macs that are here or on their way take the first
     more = sum(commit in (None, builds[place]["commit"]) for place, _ in without)
-    if commit is None or len(builds) > 1 and builds[1]["commit"] == commit:
+    if len(builds) > 1 and commit in (None, builds[1]["commit"]):
         more = max(more, more + PIECES - len(without) - in_line - sum(minutes_here(r) < STAYS - 90 for r in here))
     return max(min(more, IN_LINE - in_line), 0), in_line
 
@@ -538,7 +553,10 @@ def main():
         more, in_line = ask(builds, args.commit)
         print(f"{in_line} in line for a Mac, {more} more asked for.")
         for _ in range(more):
-            run("gh", "workflow", "run", "rust-v2-macos.yml", "--repo", os.environ["GITHUB_REPOSITORY"], "--ref", os.environ["ASK_FROM"])
+            try:
+                run("gh", "workflow", "run", "rust-v2-macos.yml", "--repo", os.environ["GITHUB_REPOSITORY"], "--ref", os.environ["ASK_FROM"])
+            except subprocess.CalledProcessError as error:
+                print(f"couldn't ask for one: {error.stderr}", file=sys.stderr)
 
 
 if __name__ == "__main__":
