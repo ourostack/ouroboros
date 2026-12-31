@@ -17,8 +17,8 @@ use ouro_core::{
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
-    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
-    report_at, turn_of,
+    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health,
+    left_lock, report, report_at, turn_of,
 };
 use ouro_daemon::sense_bridge::{DaemonTurnRunner, host_config_from_daemon};
 use ouro_daemon::senses::peers;
@@ -943,6 +943,91 @@ fn peer_warnings_share_one_reminder_per_line_and_a_green_read_ends_the_streak() 
     check_peer(&a, &["mail"]);
     w.pass(3 * MINUTE, &[&a, &b]);
     assert_eq!(total(&[&a, &b], "mail: down"), 2);
+}
+
+/// A git that dies holding a ref leaves a lock that fails every later fetch of that ref.
+mod left_lock {
+    use super::*;
+    use ouro_sense_host::host::Say;
+    use std::time::SystemTime;
+
+    /// Leaves a lock of `age` on `machine`'s own ref in its own notes' repository.
+    fn leave(w: &World, machine: &str, age: Duration) -> PathBuf {
+        let refs = w.root(machine).join("state/copies.git/refs/ouro/copies");
+        std::fs::create_dir_all(&refs).unwrap();
+        let lock = refs.join(format!("{machine}.lock"));
+        let file = std::fs::File::create(&lock).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+        lock
+    }
+
+    #[test]
+    fn an_old_one_on_its_own_note_is_removed_and_the_due_task_starts() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        a.remind("bins", T0 + 10 * MINUTE);
+        w.pass(2 * MINUTE, &[&a, &b]);
+        let lock = leave(&w, "mini", Duration::from_secs(60 * 60));
+        // What doctor names until the daemon reads the notes again.
+        let named = "state/copies.git/refs/ouro/copies/mini.lock";
+        assert_eq!(left_lock(&w.root("mini")).as_deref(), Some(named));
+        w.pass(9 * MINUTE, &[&a, &b]);
+        assert!(!lock.exists());
+        assert_eq!(left_lock(&w.root("mini")), None);
+        assert!(a.copies.observing(), "the notes are read again");
+        assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 0));
+    }
+
+    #[test]
+    fn a_fresh_one_is_left_alone_and_the_due_task_still_starts_once() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        a.remind("bins", T0 + 10 * MINUTE);
+        w.pass(2 * MINUTE, &[&a, &b]);
+        // As a git still at work would hold it.
+        let lock = leave(&w, "mini", Duration::ZERO);
+        w.pass(9 * MINUTE, &[&a, &b]);
+        assert!(lock.exists());
+        assert_eq!(left_lock(&w.root("mini")), None);
+        assert!(!a.copies.observing(), "every read of the notes fails");
+        assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 0));
+    }
+
+    /// Of the two, the one later in line has to tell the other before it answers.
+    #[test]
+    fn a_message_only_one_copy_heard_is_answered_while_a_fresh_one_stands() {
+        for hears in ["mini", "studio"] {
+            let w = World::new();
+            let (a, b) = (w.start("mini"), w.start("studio"));
+            w.pass(2 * MINUTE, &[&a, &b]);
+            let lock = leave(&w, hears, Duration::ZERO);
+            let copy = if hears == "mini" { &a } else { &b };
+            let message = w.message("one");
+            let chat = format!("{}:{}", message.transport, message.conversation_id);
+            let acts = (0..8 * 4).any(|_| {
+                w.pass(15 * SECOND, &[&a, &b]);
+                copy.copies.say("bb:msg:one", &chat, "imessage", None) == Say::Act
+            });
+            assert!(lock.exists());
+            assert!(acts, "{hears} never answers");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn none_is_removed_through_a_link_to_another_repository() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        w.pass(2 * MINUTE, &[&a, &b]);
+        let repo = w.root("mini").join("state/copies.git");
+        let other = w.root("mini").join("state/other.git");
+        std::fs::rename(&repo, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &repo).unwrap();
+        let lock = leave(&w, "mini", Duration::from_secs(60 * 60));
+        assert_eq!(left_lock(&w.root("mini")), None);
+        w.pass(2 * MINUTE, &[&a, &b]);
+        assert!(lock.exists());
+    }
 }
 
 #[test]

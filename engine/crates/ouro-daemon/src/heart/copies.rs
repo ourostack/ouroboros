@@ -89,6 +89,10 @@ const NOTE_TURNS: u32 = 300;
 /// The cut-off runs this copy gave up ([`Copies::give_up_old_runs`]).
 const KIND_GIVEN_UP: &str = "given_up_runs";
 const GIT_LIMIT: Duration = Duration::from_secs(20);
+/// How many git limits old a lock in the notes' repository is before it counts as left by a git
+/// that died: 100 s here, well past the limit and its 5 s of grace, and sooner than [`SILENT`].
+/// Chosen on 2026-12-31 by the agent fixing #5729; a judgement, not a measurement.
+const LEFT_LOCK_AGE: u32 = 5;
 /// How long the vault may take, first sign-in included. Shorter than [`SILENT`], since no note
 /// goes out meanwhile.
 const VAULT_LIMIT: Duration = Duration::from_secs(120);
@@ -433,8 +437,9 @@ impl State {
             }
         });
         // A copy that can read the notes but not write its own acts late rather than never.
-        let mute = now.saturating_sub(claim.began_ms) >= SETTLE && self.read_ms >= claim.began_ms;
-        claim.stage == Stage::Heard || mute
+        let (began, heard) = (claim.began_ms, claim.stage == Stage::Heard);
+        let mute = now.saturating_sub(began) >= SETTLE && self.looked_ms(now) >= began;
+        heard || mute
     }
 
     /// Whether this copy claimed other work in `chat` that it is still on.
@@ -523,6 +528,17 @@ impl State {
         told.is_some_and(|told| self.read_ms >= heard_ms.max(*told))
     }
 
+    /// When this copy last looked at the notes. A fetch that fails for one note still brings the
+    /// others, so their copies are heard, but it never moves `read_ms`. Once this copy acts without
+    /// a whole read, as [`Self::unsure`] says, a try counts too.
+    fn looked_ms(&self, now: u64) -> u64 {
+        if self.misses_word(now) && !self.unsure(now) {
+            self.tried_ms
+        } else {
+            self.read_ms
+        }
+    }
+
     /// Whether there are others, and what they did lately isn't known here.
     fn misses_word(&self, now: u64) -> bool {
         self.heard_within(now, FORGOTTEN) && now.saturating_sub(self.read_ms) >= SILENT
@@ -568,6 +584,8 @@ struct State {
     peers: BTreeMap<String, Peer>,
     /// When the other notes were last read.
     read_ms: u64,
+    /// When the last read of them began, whether or not it got them.
+    tried_ms: u64,
     /// When this copy's own note last reached the remote.
     noted_ms: u64,
     notes: u32,
@@ -864,6 +882,35 @@ fn unseal_bytes(line: &str, key: &XChaCha20Poly1305) -> Option<Vec<u8>> {
     key.decrypt(XNonce::from_slice(nonce), bytes).ok()
 }
 
+/// The git locks under `repo` last written over `age` ago, by this machine's clock.
+fn locks_older_than(repo: &Path, age: Duration) -> Vec<PathBuf> {
+    let mut old = Vec::new();
+    // Nor is one followed in place of `repo`, which could point at another repository.
+    let real = std::fs::symlink_metadata(repo).is_ok_and(|m| m.is_dir());
+    let mut dirs: Vec<_> = real.then(|| repo.to_path_buf()).into_iter().collect();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            // A link is neither followed nor removed, so nothing outside `repo` is touched.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file()
+                && path.extension().is_some_and(|e| e == "lock")
+                && entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|since| since > age))
+            {
+                old.push(path);
+            }
+        }
+    }
+    old
+}
+
 /// Machines whose note can't be read, with when each wrote it.
 type Unread = Vec<(String, u64)>;
 
@@ -961,6 +1008,36 @@ impl Copies {
         c.args(["-c", "core.bare=true", "--git-dir=."]);
         c.args(args);
         run_until(c, stdin, limit, stop).map(|s| s.trim().to_string())
+    }
+
+    /// Runs a git that takes locks, and once more if it failed with an old lock in the way, which is
+    /// removed first. A git that is killed leaves its lock, and every later one then fails on
+    /// it. The caller holds the repository: only this daemon writes it, one git at a time, so
+    /// no git of its own has the lock now.
+    fn git_past_left_locks(&self, args: &[&str]) -> Result<String, String> {
+        let first = self.git(args, None);
+        if first.is_ok() || self.stop.load(Ordering::SeqCst) {
+            return first;
+        }
+        let repo = self.place.repo();
+        let mut removed = false;
+        for lock in locks_older_than(&repo, self.git_limit * LEFT_LOCK_AGE) {
+            // Windows keeps one that a process still has open.
+            if std::fs::remove_file(&lock).is_ok() {
+                removed = true;
+                let name = lock.strip_prefix(&repo).unwrap_or(&lock);
+                self.log.emit(
+                    TelemetryEvent::new(
+                        "copies",
+                        "old_lock_removed",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("lock", name.display().to_string()),
+                );
+            }
+        }
+        if removed { self.git(args, None) } else { first }
     }
 
     /// Makes the notes' repository.
@@ -1274,7 +1351,7 @@ impl Copies {
         let tree = self.git(&["mktree"], Some(""))?;
         let commit = self.git(&["commit-tree", &tree, "-F", "-"], Some(&text))?;
         let to = format!("+{commit}:{REFS}{}", self.place.machine);
-        self.git(&["push", "-q", &self.place.remote, &to], None)?;
+        self.git_past_left_locks(&["push", "-q", &self.place.remote, &to])?;
         let tidy = {
             let mut state = lock(&self.state);
             state.noted_ms = now;
@@ -1304,7 +1381,7 @@ impl Copies {
                 let _ = std::fs::remove_file(file.path());
             }
         }
-        let _ = self.git(&["gc", "-q", "--prune=now"], None);
+        let _ = self.git_past_left_locks(&["gc", "-q", "--prune=now"]);
     }
 
     /// Reads the other copies' notes, and takes in the runs they tell of.
@@ -1313,19 +1390,16 @@ impl Copies {
         let from = self.clock.now_ms();
         let told = lock(&self.state).claims_at(Stage::Told);
         let refs = format!("+{REFS}*:{REFS}*");
-        let fetched = self.git(
-            &[
-                "fetch",
-                "-q",
-                "--prune",
-                "--no-tags",
-                // Else a bundle that is a partial clone has git keep every note for good.
-                "--no-filter",
-                &self.place.remote,
-                &refs,
-            ],
-            None,
-        );
+        let fetched = self.git_past_left_locks(&[
+            "fetch",
+            "-q",
+            "--prune",
+            "--no-tags",
+            // Else a bundle that is a partial clone has git keep every note for good.
+            "--no-filter",
+            &self.place.remote,
+            &refs,
+        ]);
         // Offline, what was last read still says who is around.
         let read = read_notes(&self.place);
         let fetched = fetched.and_then(|_| match read {
@@ -1427,12 +1501,14 @@ impl Copies {
                 state.settle_until = now + SETTLE;
             }
             state.read_ms = from;
+            state.tried_ms = from;
             state.move_claims(told, Stage::Heard);
             state.blind_since = None;
             state.acts_blind = false;
         } else if !self.stop.load(Ordering::SeqCst) {
             // A read cut off because this copy stops says nothing of the remote.
             state.blind_since = state.blind_since.or(Some(now));
+            state.tried_ms = from;
         }
         // Only a read started with the sense back can release it. Time asleep alone
         // isn't an outage, and a failed push mustn't strand a returning listener.
@@ -1967,7 +2043,7 @@ impl Copies {
                 return None;
             }
             state.claimed.insert(key.into());
-        } else if look && asks != Asks::Now && state.read_ms < first + ahead * TURN_TO_ACT {
+        } else if look && asks != Asks::Now && state.looked_ms(now) < first + ahead * TURN_TO_ACT {
             drop(state);
             self.kick();
             return Some(Say::Wait);
@@ -2435,6 +2511,20 @@ pub fn end_left_to_another(
     let mut live = others.iter().filter(|copy| copy["alive"] == true);
     live.any(|copy| place(copy).is_some_and(|theirs| theirs < own))
         .then_some(peers::HELD)
+}
+
+/// A lock that is in the way of the notes of the agent in `bundle`, as a path there: one on a ref,
+/// old enough that the daemon would remove it.
+pub fn left_lock(bundle: &Path) -> Option<String> {
+    let repo = Place::of(bundle)?.repo();
+    let locks = locks_older_than(&repo, GIT_LIMIT * LEFT_LOCK_AGE).into_iter();
+    let mut in_the_way = locks.filter(|lock| {
+        let name = lock.strip_prefix(&repo).unwrap_or(lock);
+        name.starts_with("refs") || name == Path::new("packed-refs.lock")
+    });
+    let lock = in_the_way.next()?;
+    let lock = lock.strip_prefix(bundle).unwrap_or(&lock);
+    Some(lock.display().to_string().replace('\\', "/"))
 }
 
 /// The machines the agent in `bundle` is known to run on, by id and name, this one first.
