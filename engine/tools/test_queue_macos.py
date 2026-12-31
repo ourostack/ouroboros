@@ -188,7 +188,7 @@ class Pieces(unittest.TestCase):
         self.assertEqual(q.pick(self.queue(*["." * 8] * 4, "gg......")), (5, 2))
         self.assertEqual(q.pick(self.queue(*["." * 8] * 4, "gggggggg")), None)
         self.assertEqual(q.pick(self.queue(*["." * 8] * 4, "gggggggg", *["." * 8] * 5)), (10, 0))
-        self.assertEqual(q.wanted(self.queue(*["." * 8] * 4, "gggPPP..")), 2)
+        self.assertEqual(len(q.picks(self.queue(*["." * 8] * 4, "gggPPP.."), 24)), 2)
 
     def test_what_has_begun_is_finished_before_a_new_one_joins(self):
         """The fifth was tested halfway when the first landed and a sixth came."""
@@ -212,8 +212,46 @@ class Pieces(unittest.TestCase):
         self.assertEqual(q.pick(self.queue("." * 8, "..P.....", "PPFPPPPP"))[0], 2)
 
     def test_a_piece_of_another_number_of_pieces_says_nothing(self):
-        checks = [{"externalId": e} for e in ("7:1/3", f"8:1/{q.PIECES}", "9", f"10:2/{q.PIECES}")]
-        self.assertEqual([c["externalId"][0] for c in q.of_piece(checks, 0)], ["8", "9"])
+        checks = [{"externalId": e} for e in ("7:1/3", f"8:1/{q.PIECES}", None, "9", f"10:2/{q.PIECES}")]
+        self.assertEqual([c["externalId"][0] for c in q.of_piece(checks, 0)], ["8"])
+
+    def test_a_failure_a_later_build_passed_holds_nothing_up(self):
+        """The first failed a piece twice, and meanwhile the second passed it."""
+        builds = self.queue("FPPPPPPP", "PP......")
+        self.assertEqual(q.pick(builds), (2, 2))
+        self.assertEqual(len(q.picks(builds, 24)), 6)
+
+    def test_macs_that_look_together_take_different_pieces(self):
+        builds, env = self.queue(*["." * 8] * 5), {"GITHUB_RUN_ID": "12"}
+        builds[5]["mac"], builds[5]["pieces"][0]["going"] = [{"externalId": "11:1/8", "status": "IN_PROGRESS"}], True
+        for b in builds[:5]:
+            b["mac"] = []
+        with mock.patch.object(q, "macs", lambda *_: [{"id": i} for i in (14, 12, 13, 11)]), mock.patch.dict(os.environ, env):
+            self.assertEqual(q.turn(builds), (0, 3))
+            os.environ["GITHUB_RUN_ID"] = "14"
+            self.assertEqual(q.turn(builds), (2, 3))
+        self.assertEqual(q.picks(builds, 3), [(5, 1), (5, 2), (5, 3)])
+
+    def asked(self, builds, here=(), in_line=0):
+        """How many Macs all of a queue's builds ask for, when they ask at the same moment."""
+        runs = {"in_progress": [{"id": i, "minutes": m} for i, m in enumerate(here)], "queued": [{"id": 90 + i} for i in range(in_line)], "pending": []}
+        with mock.patch.multiple(q, macs=lambda status, *_: runs[status], minutes_here=lambda r: r["minutes"]):
+            return sum(q.ask(builds, b["commit"])[0] for b in builds[1:]), q.ask(builds, None)[0]
+
+    def test_builds_that_ask_together_dont_ask_twice(self):
+        fifteen = self.queue(*["." * 8] * 15)
+        self.assertEqual(self.asked(fifteen), (q.IN_LINE, q.IN_LINE))
+        self.assertEqual(self.asked(fifteen, in_line=q.IN_LINE), (0, 0))
+        self.assertEqual(self.asked(self.queue(*["." * 8] * 5), here=[5] * 8), (0, 0))
+
+    def test_one_builds_worth_of_macs_is_kept_and_replaced_in_time(self):
+        nothing = self.queue("PPPPPPPP")
+        self.assertEqual(self.asked(nothing), (q.PIECES, q.PIECES))
+        self.assertEqual(self.asked(nothing, here=[5] * 8), (0, 0))
+        self.assertEqual(self.asked(nothing, here=[5] * 5 + [170] * 3), (3, 3))
+
+    def test_a_piece_isnt_taken_for_the_whole_by_an_older_mac(self):
+        self.assertNotEqual(q.MAC.removesuffix(" (trial)"), "rust-v2 on macOS")
 
     def play(self, seed, flaky=.02, out=0.0):
         """Eight Macs on a made-up queue, each piece five minutes: (landed, blamed, broken, builds, minutes until that's known)."""
@@ -370,9 +408,9 @@ class Say(unittest.TestCase):
 
     def test_what_the_checks_on_a_build_mean(self):
         def look(state="AWAITING_CHECKS", mac=(), others=(), whole=()):
-            made = lambda found: [{"databaseId": i, "status": "COMPLETED", "conclusion": c, "completedAt": f"2026-12-31T0{i}:00:00Z", "title": t, "externalId": ""} for i, (c, t) in enumerate(found)]
+            made = lambda found: [{"databaseId": i, "status": "COMPLETED", "conclusion": c, "completedAt": f"2026-12-31T0{i}:00:00Z", "startedAt": f"2026-12-31T0{i}:00:00Z", "title": t, "externalId": f"7:1/{q.PIECES}"} for i, (c, t) in enumerate(found)]
             queue = [{"number": 0, "state": "", "commit": "c0", "mac": [], "others": [], "whole": []}, {"number": 1, "state": state, "commit": "c1", "mac": made(mac), "others": made(others), "whole": made(whole)}]
-            with mock.patch.multiple(q, commits=lambda: queue, fetch=lambda *_: None, tested=lambda commit: commit):
+            with mock.patch.multiple(q, macs=lambda *_: [], commits=lambda: queue, fetch=lambda *_: None, tested=lambda commit: commit):
                 return q.read()[1]
         self.assertTrue(look(mac=[("SUCCESS", "")])["pieces"][0]["mac_passed_at"])
         for conclusion in "NEUTRAL", "CANCELLED", "FAILURE", "TIMED_OUT":
@@ -392,9 +430,9 @@ class Say(unittest.TestCase):
         said = {}
         for passed in True, False, None:
             posted, places = [], iter([(1, 0), None])
-            with mock.patch.multiple(q, read=lambda: [build(0, "e0", "P"), build(1, "e1")], show=lambda *_: None, reconcile=lambda *_: None, pick=lambda *_: next(places), stays=lambda: False, this_job=lambda: 7,
+            with mock.patch.multiple(q, read=lambda: [build(0, "e0", "P"), build(1, "e1")], show=lambda *_: None, reconcile=lambda *_: None, picks=lambda *_: [one] if (one := next(places)) else [], turn=lambda _: (0, q.PIECES + 1), this_job=lambda: 7,
                                      test=lambda *_: passed, post=lambda commit, name, status, conclusion=None, *more, **also: posted.append((commit, name, conclusion))), \
-                    mock.patch("shutil.disk_usage", lambda *_: mock.Mock(free=2**40)), tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, RUNNER_TEMP=temp):
+                    mock.patch("shutil.disk_usage", lambda *_: mock.Mock(free=2**40)), tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, RUNNER_TEMP=temp, GITHUB_RUN_ID="7"):
                 open(os.path.join(temp, "tests.log"), "w").close()
                 q.work(1, ["tests"])
             said[passed] = posted[-1]

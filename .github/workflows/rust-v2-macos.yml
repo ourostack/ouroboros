@@ -2,7 +2,7 @@ name: rust-v2-macos
 
 # The macOS half of rust-v2, for the merge queue. Each queue build asks for a Mac, and a Mac that comes tests whichever build
 # would land the most by then, which is often not the one that asked: engine/tools/queue_macos.py says why and how (#5604).
-# Several Macs share one build, a piece each. Their answers are the checks `rust-v2 on macOS` on the commit they tested. A Mac with
+# Several Macs share one build, a piece each. Their answers are the checks `rust-v2 on macOS, in pieces` on the commit they tested. A Mac with
 # nothing to test waits for the next build, so that one doesn't wait an hour for a Mac.
 
 on:
