@@ -22,6 +22,7 @@ use std::time::Duration;
 
 const RECEIPT: &str = "old-asks-on-cards";
 const TRACK: &str = "earlier-asks";
+const CAME_OF_IT: &str = "What came of it";
 const HEADER: &str = "| Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n";
 /// Desk's row names go up to this.
 const NAME_CHARS: usize = 40;
@@ -113,11 +114,6 @@ fn run(
         }
     }
     cards.sort_by_key(|card| card.archived);
-    // What Git would commit on each desk, before this writes anything.
-    let mut edits = BTreeMap::new();
-    for (_, desk) in &desks.roots {
-        edits.insert(desk, changes(desk)?.unwrap_or_default());
-    }
 
     let friends = FriendRoster::load(bundle);
     // Each file's text before and after.
@@ -177,11 +173,22 @@ fn run(
         arc.put_migration_receipt(RECEIPT, &body)
             .map_err(|e| e.to_string())
     };
-    for (file, (_, after)) in &pages {
+    // What Git would commit on each desk this writes to, before it does.
+    let desks: BTreeSet<PathBuf> = desk_of.values().cloned().collect();
+    let edits: BTreeMap<_, _> = desks
+        .into_iter()
+        .map(|d| (d.clone(), changes(&d)))
+        .collect();
+    for (file, (before, after)) in &pages {
         if let Some(desk) = desk_of.remove(file)
             && let Ok(path) = file.strip_prefix(&desk)
-            // A card with someone's edits in it is theirs to commit, with this in it.
-            && !edits.get(&desk).is_some_and(|e| e.contains(&slashed(path)))
+            // A card with someone's edits in it, or one Git can't tell about, is theirs to commit
+            // with this in it.
+            && (before.is_empty()
+                || match &edits[&desk] {
+                    Ok(edits) => !edits.as_ref().is_some_and(|e| e.contains(&slashed(path))),
+                    Err(_) => false,
+                })
         {
             let path = path.to_path_buf();
             written.insert((desk, path, hash(after)));
@@ -198,9 +205,11 @@ fn run(
             by_desk.entry(desk).or_default().insert(path);
         }
     }
-    for (desk, paths) in by_desk {
-        commit(desk, &paths, agent)?;
-    }
+    let commits = by_desk.into_iter();
+    let commits: Vec<_> = commits
+        .map(|(desk, paths)| commit(desk, &paths, agent))
+        .collect();
+    commits.into_iter().collect::<Result<(), _>>()?;
     keep(json!({"done": true, "at": format_iso8601_utc(now_ms), "asks": asks}))?;
     Ok(Some(asks))
 }
@@ -210,17 +219,32 @@ fn hash(text: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Whether `card` says `words`. Cards wrap and punctuate them anew, so only the letters and digits
-/// count.
-fn says(card: &str, words: &str) -> bool {
-    let bare = |text: &str| {
-        let kept = text.chars().filter(|c| c.is_alphanumeric());
-        kept.flat_map(char::to_lowercase).collect::<String>()
-    };
-    match bare(words) {
-        none if none.is_empty() => flat(card).contains(&flat(words)),
-        words => bare(card).contains(&words),
+/// The letters and digits of `text`, and where in them a word starts or ends.
+fn bare(text: &str) -> (String, BTreeSet<usize>) {
+    let (mut kept, mut edges) = (String::new(), BTreeSet::from([0]));
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            kept.extend(c.to_lowercase());
+        } else {
+            edges.insert(kept.len());
+        }
     }
+    edges.insert(kept.len());
+    (kept, edges)
+}
+
+/// Whether `card` says `words`, as whole words below its frontmatter. Cards wrap and punctuate them
+/// anew, so only the letters and digits count.
+fn says(card: &str, words: &str) -> bool {
+    let below = card.strip_prefix("---").and_then(|c| c.split_once("\n---"));
+    let card = below.map_or(card, |(_, body)| body);
+    let (wanted, _) = bare(words);
+    if wanted.is_empty() {
+        return flat(card).contains(&flat(words));
+    }
+    let (said, edges) = bare(card);
+    let mut starts = edges.iter().filter(|at| said[**at..].starts_with(&wanted));
+    starts.any(|at| edges.contains(&(at + wanted.len())))
 }
 
 /// Whether `card` has `id` as a whole word. A short id can be an ordinary word, so one with no
@@ -243,6 +267,12 @@ struct Part {
     evidence: String,
     /// The row of another card that has this part.
     elsewhere: Option<String>,
+}
+
+impl Part {
+    fn is_on(&self, card: &str) -> bool {
+        says(card, &self.words) && (self.state != "delivered" || says(card, &self.evidence))
+    }
 }
 
 /// An old record, as a card says it.
@@ -299,7 +329,7 @@ impl Ask {
             ("Kept by", "keptBy"),
             ("Last note", "latestNote"),
             ("Notes", "notes"),
-            ("What came of it", "resolution"),
+            (CAME_OF_IT, "resolution"),
             ("Told them", "told"),
         ] {
             let what = match &body[key] {
@@ -367,14 +397,17 @@ impl Ask {
         }
     }
 
-    /// Whether `card` has its words and every part.
+    /// Whether `card` has its words, every part and what came of it.
     fn is_on(&self, card: &str) -> bool {
-        says(card, &self.words) && self.parts.iter().all(|part| says(card, &part.words))
+        let mut came = self.more.iter().filter(|(label, _)| *label == CAME_OF_IT);
+        says(card, &self.words)
+            && self.parts.iter().all(|part| part.is_on(card))
+            && came.all(|(_, what)| says(card, what))
     }
 
     fn leave_out_what_is_on(&mut self, card: &str) {
         self.told = says(card, &self.words);
-        self.parts.retain(|part| !says(card, &part.words));
+        self.parts.retain(|part| !part.is_on(card));
     }
 
     /// A card of its own.
@@ -896,7 +929,7 @@ mod tests {
         let there = nora.path().join("_archive/trips/boat");
         std::fs::create_dir_all(&there).unwrap();
         let card = "From 1764579600123-aa11bb, `boat`.\n\n> Can you book the boat,\n> and sort \
-                    Nora’s lunch\n\n1. book the boat\n2. sort\n   lunch\n";
+                    Nora’s lunch\n\n1. book the boat (booked: ref B2)\n2. sort\n   lunch\n";
         std::fs::write(there.join("task.md"), card).unwrap();
         agent.ask("1764579600123-aa11bb", open_ask());
         agent.ask("1764579600123-aa11", open_ask());
@@ -918,7 +951,7 @@ mod tests {
             &format!("\nAfter {}.\n", ids[0]),
         );
         let half = format!(
-            "\n{}: can you book the boat and sort Nora's lunch? Book the boat.\n",
+            "\n{}: can you book the boat and sort Nora's lunch? Book the boat.\nBooked, ref B2.\n",
             ids[1]
         );
         agent.put_card("trips/half", "processing", &half);
@@ -954,6 +987,63 @@ mod tests {
         let own = std::fs::read_dir(agent.desk().join("earlier-asks")).unwrap();
         assert_eq!(own.count(), 2, "track.md and one card");
         assert_eq!(agent.git(&["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn a_card_has_an_ask_only_with_its_whole_words_and_what_came_of_it() {
+        let agent = Agent::with_desk(true);
+        let ids = ["1764579600001-aa", "1764579600002-bb", "1764579600003-cc"];
+        let says = [
+            "Ship the latest list for the test. Use the latest ownership list.",
+            "Can you book the boat and sort Nora's lunch? Book the boat. Sort lunch.",
+            "Find a plumber: ring two plumbers.",
+        ];
+        for (n, words) in says.iter().enumerate() {
+            let text = format!("\n{}: {words}\n", ids[n]);
+            agent.put_card(&format!("trips/card-{n}"), "processing", &text);
+        }
+        agent.git(&["add", "."]);
+        agent.git(&["commit", "-qm", "cards"]);
+        let mut short = open_ask();
+        short["words"] = "Ship the latest list for the test".into();
+        short["steps"] = json!([{"step": "Owner"}]);
+        agent.ask(ids[0], short);
+        agent.ask(ids[1], open_ask());
+        agent.ask(ids[2], finished_ask());
+        assert_eq!(agent.run(), Ok(Some(3)));
+        let lacked = ["`owner`: Owner", "Booked | ref B2", "Found one"];
+        for (n, lacked) in lacked.iter().enumerate() {
+            let file = agent.desk().join(format!("trips/card-{n}/task.md"));
+            let card = std::fs::read_to_string(file).unwrap();
+            assert!(card.contains(lacked), "{card}");
+        }
+    }
+
+    #[test]
+    fn a_desk_git_cant_read_holds_up_only_its_commit() {
+        let agent = Agent::with_desk(true);
+        let nora = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(nora.path().join(".git")).unwrap();
+        let desks = json!({"desks": {"nora": nora.path()}}).to_string();
+        std::fs::write(agent.dir.path().join("agent.json"), desks).unwrap();
+        let mut kept = open_ask();
+        kept["keptBy"] = "trips/boat".into();
+        agent.ask("1764579600123-aa11bb", kept);
+        agent.ask("1761987600000-cc22dd", finished_ask());
+        let config = agent.desk().join(".git/config");
+        let good = std::fs::read(&config).unwrap();
+        std::fs::write(&config, "[").unwrap();
+        assert!(agent.run().is_err());
+        assert_eq!(agent.card("1764579600123-aa11bb").0, "trips/boat/task.md");
+        agent.card("1761987600000-cc22dd");
+
+        std::fs::write(&config, good).unwrap();
+        assert_eq!(agent.run(), Ok(Some(0)));
+        // Nobody could tell whether that card had someone's edits in it.
+        assert_eq!(
+            agent.git(&["status", "--porcelain"]),
+            " M trips/boat/task.md\n"
+        );
     }
 
     #[test]
