@@ -277,12 +277,17 @@ pub(super) fn report_with(
             "lane": p.lane, "provider": p.provider, "model": p.model, "fallback": p.fallback,
             "answered_ms": p.answered.as_ref().ok(),
         })).collect::<Vec<_>>()});
+        let next = |id: &str, so_far: &Value| {
+            checking(&format!("that its {id} sense answers"), so_far);
+        };
         if let Some((_, client)) = crate::live_client_for(daemon.bundle().root()) {
             let word = agent_word(daemon.bundle().root());
-            let next = |id: &str, so_far: &Value| {
-                checking(&format!("that its {id} sense answers"), so_far);
-            };
             probe_senses(&mut data, &word, next, |id| client.ask_sense(id, "probe"));
+        } else {
+            // Said even so: a look that finds the daemon and one that doesn't take as many steps.
+            for s in data["senses"].as_array().into_iter().flatten() {
+                next(&text(&s["sense"]), &data);
+            }
         }
     }
     let here = ouro_core::turn::read_local_machine_id();

@@ -604,7 +604,8 @@ fn progress_says_each_check_with_what_was_found_before_it() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join("AgentBundles/here.ouro");
     let lane = json!({"provider": "synthetic", "model": "m1"});
-    let agent = json!({"name": "here", "outward": lane, "inner": lane});
+    let agent = json!({"name": "here", "outward": lane, "inner": lane,
+        "senses": {"teams": {"enabled": true}}});
     write(&root.join("agent.json"), &agent.to_string());
     let bundle = root.to_str().unwrap();
     let progress = |args: &[&str]| -> Vec<Value> {
@@ -619,6 +620,10 @@ fn progress_says_each_check_with_what_was_found_before_it() {
     assert_eq!(said[0]["checking"], "whether its bundle opens");
     let last = said.last().unwrap();
     assert_eq!(last["found"]["lanes"]["inner"]["model"], "m1", "{last}");
+    // No daemon runs here to ask Teams, and its step is said all the same.
+    let said = progress(&["--progress", "--probe"]);
+    let teams = |v: &Value| v["checking"] == "that its teams sense answers";
+    assert!(said.iter().any(teams), "{said:?}");
 }
 
 #[test]
