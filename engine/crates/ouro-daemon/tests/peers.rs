@@ -940,6 +940,26 @@ fn a_peer_whose_program_is_gone_is_left_to_its_machines_owner() {
 }
 
 #[test]
+fn what_ssh_said_before_the_program_was_lost_is_not_told_after() {
+    let mut seen = Seen::default();
+    let mut look = |runs: Option<bool>, gone: bool| {
+        (seen.sense_alone, seen.program_gone) = (true, gone);
+        let line = observe(&mut seen, &mini(), false, &|| runs, &idle);
+        (line.unwrap_or_default(), seen.daemon_down)
+    };
+    assert!((0..10).any(|_| look(Some(true), false).0.contains("link-broken")));
+    look(Some(false), false);
+    look(Some(false), false);
+    assert!(look(None, true).0.contains(" dark "));
+    let back = (0..10)
+        .map(|_| look(None, false))
+        .find(|(line, _)| !line.is_empty());
+    let (line, daemon_down) = back.expect("the file is back");
+    assert!(line.contains("program-back"), "{line}");
+    assert!(!daemon_down, "ssh last said so before the loss");
+}
+
+#[test]
 fn only_a_program_name_from_a_card_reaches_the_wake() {
     for bad in ["x`. Run `rm -rf ~", "", &"a".repeat(65)] {
         let ouro =

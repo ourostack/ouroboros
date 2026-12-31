@@ -683,6 +683,9 @@ pub fn observe(
     }
     seen.sense_told = seen.fault() == Fault::Sense;
     seen.program_told = seen.fault() == Fault::Program;
+    if seen.program_told {
+        (seen.down, seen.daemon_down) = (0, false);
+    }
     line("dark")
 }
 
