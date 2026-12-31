@@ -5905,7 +5905,6 @@ fn drive(
     let mut emitted_prior_step = false;
     // Once the model is blocked, who answers the rest of the turn, and where its readers were told.
     let mut fallback: Option<(crate::exec::ModelFallback, String)> = None;
-    let mut fallback_answered = false;
     let mut labelled_step = false;
     // How long the person this turn answers (`cfg.waiting`) has waited.
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
@@ -6006,7 +6005,7 @@ fn drive(
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             let sent = match deps.model.complete(&request, deps.cancel) {
                 // The older model gets the blocked request as it is or not at all.
-                Err(ModelError::InvalidRequest(why)) if fallback.is_none() || fallback_answered => {
+                Err(ModelError::InvalidRequest(why)) if !request.is_handed_over() => {
                     deps.telemetry.emit(
                         event(deps, cfg, "invalid_request_repaired", Level::Warn)
                             .attr("step", breaker.steps())
@@ -6035,7 +6034,8 @@ fn drive(
                         return Err(fence.lost_error());
                     }
                     // The older model can't be asked after all, so what stands is the block.
-                    if let (Some((_, category)), false) = (&fallback, fallback_answered)
+                    if let Some((_, category)) = &fallback
+                        && request.is_handed_over()
                         && matches!(
                             err,
                             ModelError::UnsupportedModel(_)
@@ -6131,7 +6131,9 @@ fn drive(
             fence.verify_still_owner()?;
         }
         usage.add(&response.usage);
-        fallback_answered = fallback.is_some();
+        if let Some((to, _)) = &mut fallback {
+            to.answered = true;
+        }
         deps.telemetry.emit(
             event(deps, cfg, "model_step", Level::Debug)
                 .attr("step", breaker.steps())
@@ -6441,7 +6443,8 @@ fn label_sends(message: &mut Message, turn: &[Message], label: &str) {
         };
         let said = input["text"].as_str().unwrap_or_default();
         // One that says nothing is turned away, and stays that way.
-        let says = !said.trim().is_empty() || !input["attachments"].is_null();
+        let files = (input["attachments"].as_array()).is_some_and(|files| !files.is_empty());
+        let says = !said.trim().is_empty() || (files && input["text"].is_null());
         if name == "send_message" && says && !told.contains(&chat(input)) {
             told.insert(chat(input));
             input["text"] = format!("{said}\n\n{label}").trim_start().into();

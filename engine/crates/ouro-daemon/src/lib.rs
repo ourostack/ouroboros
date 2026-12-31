@@ -1958,7 +1958,9 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
         loop {
             let answer = self.inner.complete(&request, cancel);
             match answer.and_then(until_first_output) {
-                Err(error) if sent > 0 && is_context_overflow(&error) => {
+                Err(error)
+                    if sent > 0 && !request.is_handed_over() && is_context_overflow(&error) =>
+                {
                     self.sink.emit(
                         TelemetryEvent::new(
                             "daemon",
@@ -2450,8 +2452,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let history = heard.map_or(Cow::Borrowed(&*guarded), Cow::Owned);
         let session = (state.dropped > 0 || state.outputs_before > 0 || differs)
             .then(|| without_cache_marks(self.trimmed(&state, &history)));
-        // An older model gets a blocked turn's request whole, and never costs the chat its history.
-        let may_trim = request.fallback.is_none();
+        let may_trim = !request.is_handed_over();
         let mut overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
             Err(error) if may_trim && is_context_overflow(&error) => error,
             other => {
