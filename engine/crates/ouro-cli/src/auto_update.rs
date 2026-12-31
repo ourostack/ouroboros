@@ -408,7 +408,10 @@ fn restart_onto(
     let mut checked = Vec::new();
     for (done, (agent, before)) in agents.iter().enumerate() {
         match restart_one(host, agent, before, commit, cut, watch) {
-            Ok(true) => checked.push(agent.name.clone()),
+            Ok(true) => {
+                watch.well.insert((agent.name.clone(), commit.to_string()));
+                checked.push(agent.name.clone());
+            }
             Ok(false) => {}
             Err(halt) => {
                 return Err(Halt {
@@ -620,16 +623,19 @@ struct Watch {
     back: BTreeMap<String, u32>,
     /// What it couldn't install, and when it may try again.
     tries: State,
+    /// Each agent seen running well on a build, with that build's commit.
+    well: BTreeSet<(String, String)>,
 }
 
 impl Watch {
-    /// `late` are the agents the job has waited out already.
-    fn new(failed: Option<Failure>, late: &[Agent]) -> Self {
+    /// `back` counts the looks at the agents the job has waited out already.
+    fn new(failed: Option<Failure>, back: BTreeMap<String, u32>) -> Self {
         Self {
             priority: Priority::new(),
             failed,
-            back: late.iter().map(|a| (a.name.clone(), BACK_LOOKS)).collect(),
+            back,
             tries: State::default(),
+            well: BTreeSet::new(),
         }
     }
 
@@ -809,7 +815,11 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
                     break 'look Done::Waiting(format!("{tag} waits for a lull: {why}"));
                 }
             };
-            let done = move_onto(host, state, &tag, priority_commit, &agents, ready, cut);
+            let watch = Watch::new(state.failed.clone(), back.clone());
+            let done = match begin(host, &tag, priority_commit, &agents, ready, cut) {
+                Ok(next) => move_onto(host, state, next, watch),
+                Err(done) => done,
+            };
             if matches!(
                 done,
                 Done::Installed { .. } | Done::RolledBack { .. } | Done::Stuck { .. }
@@ -852,31 +862,22 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
     }
 }
 
-/// Installs `tag`, restarts the agents that are running or late and checks them, and puts the old
-/// build back when one fails. An urgent release that appears while it waits for a turn is installed
-/// over `tag`, and every agent is moved onto that one instead. `agents` are all those here.
-fn move_onto(
-    host: &dyn Host,
-    mut state: State,
-    tag: &str,
-    priority_commit: Option<&str>,
-    agents: &[Agent],
-    ready: (Vec<Agent>, Vec<Agent>),
-    cut: bool,
-) -> Done {
-    let mut watch = Watch::new(state.failed.clone(), &ready.1);
-    let mut next = match begin(host, tag, priority_commit, agents, ready, cut) {
-        Ok(next) => next,
-        Err(done) => return done,
-    };
+/// Restarts the agents that are running or late onto the build `next` installed and checks them,
+/// and puts the old build back when one fails. An urgent release that appears while it waits for a
+/// turn is installed over that build, and every agent is moved onto that one instead.
+fn move_onto(host: &dyn Host, mut state: State, mut next: Move, mut watch: Watch) -> Done {
     loop {
         match finish(host, state, &next, &mut watch) {
             Ok(done) => return done,
             Err(over) => {
                 let last = std::mem::replace(&mut next, *over);
-                // What was green before the first install: the build that waited may be at fault for
-                // what is red now.
+                // What was green before the first install, for an agent not seen running well since:
+                // the build that waited may be at fault for what is red now.
                 for (agent, before) in &mut next.running {
+                    let seen = (agent.name.clone(), next.from.1.clone());
+                    if watch.well.contains(&seen) {
+                        continue;
+                    }
                     if let Some((_, first)) =
                         last.running.iter().find(|(a, _)| a.name == agent.name)
                     {
@@ -1081,6 +1082,13 @@ fn finish(
                 if at >= halt.restarted {
                     match needs(host, agent, from_commit) {
                         Some(true) => {}
+                        // One that came onto this build by itself was never checked on it.
+                        Some(false)
+                            if proven.is_some()
+                                && !late
+                                && !watch
+                                    .well
+                                    .contains(&(agent.name.clone(), from_commit.clone())) => {}
                         Some(false) => continue,
                         None if !halt.busy => {}
                         None => {
@@ -1246,7 +1254,10 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
                     "the automatic update to {} failed at {when}, and {}, which was put back, doesn't run well either: {}. {} is the last build that did",
                     failed.tag, failed.on, failed.why, failed.from
                 ),
-                format!("run {}", recovery(failed)),
+                format!(
+                    "run {}. Automatic updates, urgent ones too, then wait 7 days or until `{TOOL_NAME} update`",
+                    recovery(failed)
+                ),
             )
         } else {
             (
@@ -1727,6 +1738,8 @@ mod tests {
         bad: Option<&'static str>,
         /// Whether the second agent does badly on every build but the old one.
         unwell_neighbour: bool,
+        /// Whether the first agent's mail works, by the minute and the installed build.
+        mail: fn(u64, &str) -> bool,
         /// The one release that can't be downloaded.
         no_download_of: Option<&'static str>,
         /// The minute of the last install.
@@ -1798,6 +1811,7 @@ mod tests {
                 good,
                 bad: None,
                 unwell_neighbour: false,
+                mail: |_, _| true,
                 no_download_of: None,
                 installed_at: Cell::new(0),
                 twin_stays_down: false,
@@ -1894,7 +1908,7 @@ mod tests {
                     "last_inbound_ms": null, "engine": {"commit": commit(stays)},
                     "installed_engine": {"commit": self.installed().unwrap().1},
                     "senses": {"senses": [{"id": "teams", "connected": true,
-                        "health": {"commit": commit(then == Some("sense"))}}]}}));
+                        "health": {"commit": commit(stays || then == Some("sense"))}}]}}));
             }
             let twin_at = self.twin_at.get().filter(|_| agent.name == "twin");
             if twin_at.is_some_and(|at| self.now.get() < at) {
@@ -1911,14 +1925,14 @@ mod tests {
             Live::Up(status)
         }
         fn newer(&self) -> Result<Option<String>, String> {
-            let mut release = self.release;
+            let mut release = Ok(self.release);
             for (from, next) in &self.looks {
                 if self.minute() >= *from {
-                    release = next.clone()?;
+                    release = next.clone();
                 }
             }
             let newer = |tag: &&str| updater::is_newer(*self.installed.borrow(), tag);
-            Ok(release.filter(newer).map(str::to_string))
+            Ok(release?.filter(newer).map(str::to_string))
         }
         fn priority(&self, base: &str, tag: &str) -> Result<Option<String>, String> {
             self.asked.borrow_mut().push((self.minute(), tag.into()));
@@ -2051,6 +2065,11 @@ mod tests {
                 ("lanes".into(), !bad),
                 ("teams".into(), !senses_down),
                 ("copies".into(), false),
+                (
+                    "mail".into(),
+                    agent.name == "neighbour"
+                        || (self.mail)(self.minute(), *self.installed.borrow()),
+                ),
                 // BlueBubbles updated itself at the same moment, which is no fault of the build.
                 (crate::doctor_bluebubbles::AREA.into(), !new),
             ];
@@ -2288,8 +2307,45 @@ mod tests {
             assert!(!red.ok);
             let fix = red.fix.unwrap();
             assert!(fix.contains(&format!("update --version {OLD}`")), "{fix}");
+            assert!(fix.contains("wait 7 days"), "{fix}");
             assert!(line(true, Some(OLD), &state, None).ok);
         }
+    }
+
+    #[test]
+    fn an_urgent_release_answers_for_what_it_breaks_and_nothing_else() {
+        let outcome = |mail: fn(u64, &str) -> bool| {
+            let mut world = World::new(true);
+            world.busy_neighbour = true;
+            world.may_cut = true;
+            world.mail = mail;
+            world.looks = vec![(0, Ok(Some(NEW))), (40, Ok(Some(NEWER)))];
+            world.urgent = Some(NEWER);
+            run(&world)
+        };
+        // Its sign-in ran out while the job waited for the other agent.
+        let done = outcome(|minute, _| minute < 30);
+        assert!(
+            matches!(&done, Done::Installed { tag, .. } if tag == NEWER),
+            "{done:?}"
+        );
+        // The release before had mended it.
+        let done = outcome(|_, on| on == NEW);
+        assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
+    }
+
+    #[test]
+    fn an_agent_that_came_onto_the_waiting_build_by_itself_is_checked_on_it() {
+        let mut world = World::new(true);
+        world.busy_neighbour = true;
+        world.may_cut = true;
+        world.unwell_neighbour = true;
+        world.bad = Some(NEWER);
+        world.then = Some("on the new build");
+        world.looks = vec![(0, Ok(Some(NEW))), (5, Ok(Some(NEWER)))];
+        world.urgent = Some(NEWER);
+        let done = run(&world);
+        assert!(matches!(done, Done::Stuck { .. }), "{done:?}");
     }
 
     #[test]
@@ -2324,21 +2380,27 @@ mod tests {
 
     #[test]
     fn an_agent_already_waited_out_does_not_hold_an_urgent_release_again() {
-        let mut world = World::new(true);
-        world.busy_neighbour = true;
-        world.may_cut = true;
-        world.twin_at.set(Some(u64::MAX));
-        world.looks = vec![(0, Ok(Some(NEW))), (17, Ok(Some(NEWER)))];
-        world.urgent = Some(NEWER);
-        world.twin_stays_down = true;
-        let at = Cell::new(0);
-        let done = run(&world);
-        at.set(world.installed_at.get());
-        assert!(
-            matches!(&done, Done::Installed { tag, .. } if tag == NEWER),
-            "{done:?}"
-        );
-        assert!((17..19).contains(&at.get()), "{}", at.get());
+        for down in [true, false] {
+            let mut world = World::new(true);
+            world.busy_neighbour = true;
+            world.may_cut = true;
+            if down {
+                world.twin_at.set(Some(u64::MAX));
+                world.twin_stays_down = true;
+            } else {
+                // Up, with a restart that never ends.
+                world.job_done_at.set(u64::MAX);
+            }
+            world.looks = vec![(0, Ok(Some(NEW))), (17, Ok(Some(NEWER)))];
+            world.urgent = Some(NEWER);
+            let done = run(&world);
+            assert!(
+                matches!(&done, Done::Installed { tag, .. } if tag == NEWER),
+                "{done:?}"
+            );
+            let at = world.installed_at.get();
+            assert!((17..19).contains(&at), "{at}");
+        }
     }
 
     #[test]
