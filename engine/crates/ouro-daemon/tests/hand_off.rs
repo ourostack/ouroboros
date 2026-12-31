@@ -2253,6 +2253,42 @@ fn recovery_of_an_older_blank_completion_does_not_promote_progress_to_a_result()
     assert_eq!(follow_ups(&w), 1);
 }
 
+/// A message the job sent came back to a later turn in its session. How that turn ended isn't how
+/// the job did.
+#[test]
+fn a_job_an_older_build_settled_tells_of_its_own_turn_only() {
+    let w = world(model(|prompt, _| {
+        Ok(say(if prompt.contains("was not sent") {
+            "It no longer matters."
+        } else {
+            "Tram A it is."
+        }))
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let before = w.sent().len();
+    let session = format!("scheduled:{id}");
+    let mut back = TurnRequest::new(&session, "A message was not sent.");
+    back.trust = Trust::Family;
+    back.transport = Some("scheduler".into());
+    back.inbound_key = Some(format!("scheduled:moved-on-1:{}", w.clock.now_ms()));
+    let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    w.daemon.run_turn_arc(&back, model).unwrap();
+    let arc = w.arc();
+    let rec = arc.get_record("hand_offs", &id).unwrap().unwrap();
+    let mut job = rec.body;
+    job.as_object_mut().unwrap().remove("ended");
+    job["done"] = json!(false);
+    arc.cas_update("hand_offs", &id, rec.generation, &job)
+        .unwrap();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), before + 1, "{sent:#?}");
+    let told = &sent[before];
+    assert!(told.contains("says:\nTram A it is."), "{told}");
+    assert!(!told.contains("no longer matters"), "{told}");
+}
+
 #[test]
 fn what_it_was_told_is_not_lost_with_a_turn_cut_off_after_its_last_step() {
     let w = world(model(|prompt, _| {

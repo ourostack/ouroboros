@@ -2231,11 +2231,21 @@ pub(crate) fn job_in(session: &str) -> Option<&str> {
     session.strip_prefix("scheduled:")?.split("/sub-").next()
 }
 
+/// What the job that runs in `session` did there. A turn that had a message of the job's back runs
+/// there too, and what it wrote and did isn't the job's.
 fn saved_history(arc: &ArcStore, session: &str) -> Vec<Message> {
     let saved = arc.session_history_blob(session).ok().flatten();
-    saved
+    let mut history: Vec<Message> = saved
         .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let mut own = true;
+    history.retain(|m| {
+        if let Some(turn) = crate::resume::turn_key(m) {
+            own = crate::hands::held::task_of(turn).is_none();
+        }
+        own
+    });
+    history
 }
 
 /// How long the commands the last step still waits for may take by their own time limits. They

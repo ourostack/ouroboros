@@ -4178,9 +4178,11 @@ impl Host {
             .map_err(unread)?
             .unwrap_or_default();
         let mut wrote = Vec::new();
+        // How the second row starts of a message a side turn handed back.
+        let again = side::back_key("");
         for key in keys.as_array().into_iter().flatten() {
             let key = key.as_str().unwrap_or_default();
-            if side::is_back(key) || owed::is_owed_replay(key) {
+            if key.starts_with(&again) || owed::is_owed_replay(key) {
                 continue;
             }
             let one = "SELECT json_extract(payload, '$.params') FROM inbound_journal \

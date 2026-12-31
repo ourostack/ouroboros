@@ -896,6 +896,7 @@ impl DaemonTools {
         );
         // The reason can tell what is said in that chat, which only Family reads elsewhere.
         if ctx.trust == Trust::Family {
+            let why = ouro_core::redact::hide_link_keys(why);
             guidance.push_str(&format!("\n\nIts reason: {why}"));
         }
         let told = self.tell_writer(&handed, &guidance, ctx, cancel);

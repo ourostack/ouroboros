@@ -1209,11 +1209,13 @@ const SINCE_LIMIT: usize = 8_000;
 fn newest(since: &[NewerMessage]) -> String {
     let (mut left, mut shown, mut cut) = (SINCE_LIMIT, Vec::new(), false);
     for w in since.iter().rev() {
-        let text: String = w.text.trim().chars().take(left).collect();
+        // Hidden first: what a cut leaves of a link's key can be too short to know.
+        let whole = ouro_core::redact::hide_link_keys(w.text.trim());
+        let text: String = whole.chars().take(left).collect();
         if text.is_empty() {
             break;
         }
-        cut |= text.len() < w.text.trim().len();
+        cut |= text.len() < whole.len();
         left -= text.chars().count();
         shown.push(format!("{}:\n> {}", w.who, text.replace('\n', "\n> ")));
     }

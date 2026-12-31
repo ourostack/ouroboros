@@ -10980,17 +10980,6 @@ impl Daemon {
             Ok(checkpoint) => checkpoint,
             Err(error) => return early_err(TurnError::Approval(error).into()),
         };
-        // Whoever approved the call, the turn is still the asker's and sees what they may.
-        let asker = checkpoint.as_ref().map(|cp| cp.asker_trust);
-        let req = &TurnRequest {
-            trust: req.trust.min(asker.unwrap_or(req.trust)),
-            expects_result: req.expects_result
-                || req
-                    .session
-                    .strip_prefix("scheduled:")
-                    .is_some_and(|id| heart::hand_off::of(&shared.arc, id).is_some()),
-            ..req.clone()
-        };
         let origin = checkpoint
             .as_ref()
             .and_then(|cp| cp.assistant_message_id.as_deref())
@@ -11001,11 +10990,21 @@ impl Daemon {
             });
         let opened = resume::opened(origin.map_or(&history[..], |i| &history[..=i]));
         let asked = history.get(opened).and_then(resume::turn_key);
-        let (habit_origin, friend) =
-            match self.resumed_habit_origin(&shared.arc, &req.session, asked) {
-                Ok(origin) => origin,
-                Err(err) => return early_err(err.into()),
-            };
+        // A turn that has a message of the job's back runs in its session too, and owes no result.
+        let owes_result = asked.and_then(hands::held::task_of).is_none()
+            && (req.session.strip_prefix("scheduled:"))
+                .is_some_and(|id| heart::hand_off::of(&shared.arc, id).is_some());
+        // Whoever approved the call, the turn is still the asker's and sees what they may.
+        let asker = checkpoint.as_ref().map(|cp| cp.asker_trust);
+        let req = &TurnRequest {
+            trust: req.trust.min(asker.unwrap_or(req.trust)),
+            expects_result: req.expects_result || owes_result,
+            ..req.clone()
+        };
+        let (habit_origin, friend) = match self.resumed_habit_origin(&shared.arc, &req.session, asked) {
+            Ok(origin) => origin,
+            Err(err) => return early_err(err.into()),
+        };
         let original_key = history
             .get(opened)
             .and_then(resume::turn_key)
@@ -11048,6 +11047,13 @@ impl Daemon {
         // A message that came back to this turn is its own to judge again.
         if let Some(task) = original_key.as_deref().and_then(hands::held::task_of) {
             let now = self.clock().now_ms();
+            // Kept first: once the approval is used, nothing else says whose it was. When the step
+            // that asked is gone from the history, the turn found is a guess, and the job must go on.
+            if origin.is_some()
+                && let Err(e) = hands::held::asked_by(&shared.arc, &answer.checkpoint_id, task, now)
+            {
+                return early_err(e.into());
+            }
             match (self.held_messages()).begin(&shared.arc, task, &req.session, true, now) {
                 Ok(run) => {
                     let mut returned = returned.lock().unwrap_or_else(PoisonError::into_inner);
