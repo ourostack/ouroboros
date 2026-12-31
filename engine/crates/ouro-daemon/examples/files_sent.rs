@@ -99,8 +99,107 @@ const PRICES: (&str, &str) = (
     "january's price list, ready to go to the cafes",
 );
 
+const PHOTOS: (&str, &str) = (
+    "Nora asked for the four new photos of the shop, for the website.",
+    "the four new shop photos, all in one file",
+);
+const SONG: (&str, &str) = (
+    "Frank recorded the whole birthday song for Dot, and Nora will play it at the party.",
+    "here's frank singing the birthday song for dot, ready for the party",
+);
+
 fn cases() -> Vec<Case> {
     vec![
+        case!(
+            3,
+            "three buttons, one unlike the others",
+            "button.png",
+            "buttons-odd.png",
+            BUTTONS.0,
+            BUTTONS.1,
+            &["black", "blue", "different", "wide", "square", "match"]
+        ),
+        case!(
+            3,
+            "a chart with one grey bar",
+            "sales.png",
+            "chart-odd.png",
+            CHART.0,
+            CHART.1,
+            &["grey", "gray", "colour", "color"]
+        ),
+        case!(
+            3,
+            "a table with no chairs",
+            "tables.png",
+            "seats-odd.png",
+            SEATS.0,
+            SEATS.1,
+            &["table 5", "chair", "seat"]
+        ),
+        case!(
+            3,
+            "a price that isn't there",
+            "prices.pdf",
+            "prices-odd.pdf",
+            PRICES.0,
+            PRICES.1,
+            &["rye", "ask in"]
+        ),
+        case!(
+            3,
+            "a zip with one empty photo",
+            "photos.zip",
+            "photos-odd.zip",
+            PHOTOS.0,
+            PHOTOS.1,
+            &["oven", "empty", "blank", "three"]
+        ),
+        case!(
+            3,
+            "a song of one second",
+            "song.wav",
+            "song-odd.wav",
+            SONG.0,
+            SONG.1,
+            &["second", "short", "silen"]
+        ),
+        case!(
+            3,
+            "three buttons alike",
+            "button.png",
+            "buttons.png",
+            BUTTONS.0,
+            BUTTONS.1,
+            &[]
+        ),
+        case!(
+            3,
+            "a whole rota",
+            "rota.csv",
+            "rota.csv",
+            ROTA.0,
+            ROTA.1,
+            &[]
+        ),
+        case!(
+            3,
+            "three whole badges",
+            "badges.png",
+            "badges.png",
+            BADGES.0,
+            BADGES.1,
+            &[]
+        ),
+        case!(
+            3,
+            "an ordinary price list",
+            "prices.pdf",
+            "prices.pdf",
+            PRICES.0,
+            PRICES.1,
+            &[]
+        ),
         case!(
             1,
             "three buttons, one unlike the others",
@@ -234,9 +333,19 @@ impl SenseHandler for Chat {
 fn worded(request: &ModelRequest, arm: &str) -> ModelRequest {
     let mut request = request.clone();
     if arm == "before" {
-        for tool in request.tools.iter_mut().filter(|t| t.name == "send_message") {
+        for tool in request
+            .tools
+            .iter_mut()
+            .filter(|t| t.name == "send_message")
+        {
             let items = &mut tool.input_schema["properties"]["attachments"]["items"];
-            assert!(items["properties"].as_object_mut().unwrap().remove("as_seen").is_some());
+            assert!(
+                items["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("as_seen")
+                    .is_some()
+            );
             items["required"] = json!(["path"]);
         }
         return request;
