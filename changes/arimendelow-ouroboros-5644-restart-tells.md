@@ -1,0 +1,1 @@
+On ouro-v2, when a restart or a dropped connection cuts off a message an agent sent with `send_message`, the agent is told how it ended, so it doesn't send people the same thing twice. Telegram and Teams remember which parts went, so they are asked about that message again and send only what's missing.
