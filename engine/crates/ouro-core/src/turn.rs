@@ -5996,7 +5996,9 @@ fn drive(
                             .attr("step", breaker.steps())
                             .attr("error", why),
                     );
-                    deps.model.complete(&request.repaired(), deps.cancel)
+                    // Blocked next, it is this one the older model gets.
+                    request = request.repaired();
+                    deps.model.complete(&request, deps.cancel)
                 }
                 other => other,
             };
@@ -6020,7 +6022,9 @@ fn drive(
                     if let (Some((_, category)), false) = (&fallback, fallback_answered)
                         && matches!(
                             err,
-                            ModelError::UnsupportedModel(_) | ModelError::InvalidRequest(_)
+                            ModelError::UnsupportedModel(_)
+                                | ModelError::InvalidRequest(_)
+                                | ModelError::ContextOverflow(_)
                         )
                     {
                         return Err(ModelError::Refused(category.clone()).into());
@@ -6075,7 +6079,10 @@ fn drive(
                         match &resp {
                             Ok(_) => emitted_prior_step = true,
                             // What it had begun to say may be on screen already.
-                            Err(ModelError::RefusedForNow { .. }) => separate = true,
+                            Err(ModelError::RefusedForNow { .. }) => {
+                                separate = true;
+                                emitted_prior_step = true;
+                            }
                             Err(_) => {}
                         }
                     }
@@ -6391,7 +6398,10 @@ fn take_over(
 fn label_sends(message: &mut Message, turn: &[Message], label: &str) {
     let chat = |input: &serde_json::Value| {
         let part = |key: &str| input[key].as_str().unwrap_or_default().trim().to_string();
-        (part("sense"), part("conversation_id"))
+        let (sense, id) = (part("sense"), part("conversation_id"));
+        // A chat also goes by its session's name, `<sense>:<conversation>`.
+        let bare = id.strip_prefix(&sense).and_then(|id| id.strip_prefix(':'));
+        (bare.unwrap_or(&id).trim().to_string(), sense)
     };
     let failed = |call: &str| {
         turn.iter().flat_map(|m| &m.content).any(|b| {
@@ -6399,7 +6409,7 @@ fn label_sends(message: &mut Message, turn: &[Message], label: &str) {
                 if tool_use_id == call)
         })
     };
-    let told: Vec<_> = turn
+    let mut told: std::collections::HashSet<_> = turn
         .iter()
         .flat_map(Message::tool_uses)
         .filter(|(id, name, input)| {
@@ -6410,17 +6420,15 @@ fn label_sends(message: &mut Message, turn: &[Message], label: &str) {
         .map(|(_, _, input)| chat(input))
         .collect();
     for block in &mut message.content {
-        if let ContentBlock::ToolUse { name, input, .. } = block
-            && name == "send_message"
-            && !told.contains(&chat(input))
-            && let Some(sent) = input.as_object_mut()
-        {
-            let said = sent
-                .get("text")
-                .and_then(|t| t.as_str())
-                .unwrap_or_default();
-            let said = format!("{said}\n\n{label}");
-            sent.insert("text".into(), said.trim_start().into());
+        let ContentBlock::ToolUse { name, input, .. } = block else {
+            continue;
+        };
+        let said = input["text"].as_str().unwrap_or_default();
+        // One that says nothing is turned away, and stays that way.
+        let says = !said.trim().is_empty() || !input["attachments"].is_null();
+        if name == "send_message" && says && !told.contains(&chat(input)) {
+            told.insert(chat(input));
+            input["text"] = format!("{said}\n\n{label}").trim_start().into();
         }
     }
 }

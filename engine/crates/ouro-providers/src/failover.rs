@@ -117,6 +117,14 @@ impl FailoverState {
     }
 }
 
+impl FailoverState {
+    /// The next entry after `index` that `request` may go to.
+    fn after(&self, index: usize, request: &ModelRequest) -> Option<&FailoverEntry> {
+        let mut rest = self.entries.iter().skip(index + 1);
+        rest.find(|entry| request.may_ask(&entry.model).is_ok())
+    }
+}
+
 /// Ordered providers for ONE lane. Built only from explicit `providerFallback` configuration;
 /// it fails over on outage-class errors, a refused sign-in and a model the provider does not offer
 /// (before and during streaming), and never crosses lanes.
@@ -196,7 +204,7 @@ impl FailoverStream {
         let failed_entry = &self.state.entries[self.index];
         self.state.record(
             failed_entry,
-            self.state.entries.get(self.index + 1),
+            self.state.after(self.index, &self.original_request),
             &initial_err,
             true,
             None,
@@ -206,10 +214,13 @@ impl FailoverStream {
             let entry = &self.state.entries[next_idx];
             let mut req = continuation_request(&self.original_request, &self.emitted_text);
             req.model.clone_from(&entry.model);
+            if req.may_ask(&entry.model).is_err() {
+                continue;
+            }
             let asked = Some(self.state.clock.now_ms());
-            match req
-                .may_ask(&entry.model)
-                .and_then(|()| entry.executor.complete(&req, &self.cancel))
+            match entry
+                .executor
+                .complete(&req, &self.cancel)
                 .and_then(prime_stream)
             {
                 Ok(stream) => {
@@ -219,7 +230,7 @@ impl FailoverStream {
                 }
                 Err(e) if e.fails_over() => {
                     self.state
-                        .record(entry, self.state.entries.get(next_idx + 1), &e, true, asked);
+                        .record(entry, self.state.after(next_idx, &req), &e, true, asked);
                     last = e;
                 }
                 Err(other) => return Err(other),
@@ -297,12 +308,11 @@ impl ModelExecutor for FailoverChain {
         for (i, entry) in self.state.entries.iter().enumerate() {
             let mut req = request.clone();
             req.model = entry.model.clone();
+            if req.may_ask(&entry.model).is_err() {
+                continue;
+            }
             let asked = Some(self.state.clock.now_ms());
-            match req
-                .may_ask(&entry.model)
-                .and_then(|()| entry.executor.complete(&req, cancel))
-                .and_then(prime_stream)
-            {
+            match entry.executor.complete(&req, cancel).and_then(prime_stream) {
                 Ok(stream) => {
                     return Ok(Box::new(FailoverStream {
                         state: Arc::clone(&self.state),
@@ -320,7 +330,7 @@ impl ModelExecutor for FailoverChain {
                         provider.get_or_insert_with(|| entry.provider.clone());
                     }
                     self.state
-                        .record(entry, self.state.entries.get(i + 1), &e, false, asked);
+                        .record(entry, self.state.after(i, &req), &e, false, asked);
                     // A turn waits for a sign-in as long as it takes, asking the others meanwhile.
                     // Else the model that can be tried again soonest decides whether waiting helps.
                     let refused = |e: &ModelError| matches!(e, ModelError::SignInRefused { .. });
