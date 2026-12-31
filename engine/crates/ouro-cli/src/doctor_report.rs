@@ -15,7 +15,7 @@ use ouro_daemon::heart::launchd;
 use ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS;
 use ouro_daemon::providers::{LaneProbe, Silence, lane_probe_diagnostics};
 use ouro_daemon::senses::peers::SIGN_IN_ENDS;
-use ouro_daemon::{Daemon, HABIT_CANNOT_RUN, nerves::imessage_health};
+use ouro_daemon::{Daemon, HABIT_CANNOT_RUN, HABIT_LATE, nerves::imessage_health};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -387,7 +387,7 @@ fn bundle_report(
     };
     let has = status.filter(waits).and_then(|s| s["plugins"].as_array());
     let has = has.into_iter().flatten().filter_map(Value::as_str);
-    daemon.doctor_beside(&has.collect::<Vec<_>>())
+    daemon.doctor_beside(status, &has.collect::<Vec<_>>())
 }
 
 const DATABASE_LOCK_LOST: &str = "database_lock_lost";
@@ -2762,14 +2762,21 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     if let Some(says) = data["heartbeat"].as_str() {
         out.push(Line::green(HABITS, says));
     }
-    let cannot_run = |d: &&Value| d["code"] == HABIT_CANNOT_RUN;
+    let cannot_run = |d: &&Value| d["code"] == HABIT_CANNOT_RUN || d["code"] == HABIT_LATE;
     let cannot = diagnostics.iter().filter(cannot_run);
     out.extend(cannot.map(|d| {
         // Its habit and setting: another bad value there is the same problem.
         let says = text(&d["message"]);
+        if d["severity"] == "info" {
+            return Line::green(HABITS, says);
+        }
         let mut quoted = says.split('`').skip(1).step_by(2);
         let habit = quoted.next().unwrap_or_default();
-        let setting = quoted.next().and_then(|line| line.split(':').next());
+        let setting = if d["code"] == HABIT_LATE {
+            Some("late")
+        } else {
+            quoted.next().and_then(|line| line.split(':').next())
+        };
         Line {
             problem: Some(format!("{habit} {}", setting.unwrap_or_default())),
             ..Line::red(HABITS, d)
@@ -3331,6 +3338,45 @@ mod tests {
         );
         let beat = lines.iter().find(|l| l.ok && l.area == HABITS).unwrap();
         assert_eq!(beat.says, "the heartbeat is paused");
+    }
+
+    #[test]
+    fn late_habits_are_red_and_keep_their_own_identity_as_they_get_later() {
+        let mut data = data();
+        data["checks"] = json!([{"check": "habits_can_run", "ok": false}]);
+        let red = |data: &Value| {
+            lines(data)
+                .into_iter()
+                .filter(|l| l.area == HABITS && !l.ok)
+                .collect::<Vec<_>>()
+        };
+        let diagnostic = |id: &str, minutes: u64| {
+            json!({
+                "severity": "error", "code": HABIT_LATE, "actor": "agent-runnable",
+                "message": format!("the habit `{id}` is {minutes} min late, and has not started: waiting for scheduler dispatch"),
+                "repair": "read `ouro-v2 status --json`"
+            })
+        };
+        data["diagnostics"] = json!([diagnostic("heartbeat", 60), diagnostic("standup", 30)]);
+        let first = red(&data);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].problem.as_deref(), Some("heartbeat late"));
+        assert_eq!(first[1].problem.as_deref(), Some("standup late"));
+        assert!(first[0].says.contains("60 min late"));
+        assert_eq!(
+            first[0].fix.as_deref(),
+            Some("read `ouro-v2 status --json`")
+        );
+        data["diagnostics"] = json!([diagnostic("heartbeat", 90), diagnostic("standup", 60)]);
+        let later = red(&data);
+        assert_eq!(later[0].problem, first[0].problem);
+        assert_eq!(later[1].problem, first[1].problem);
+        // One that waits on purpose is said, and turns nothing red.
+        data["checks"] = json!([{"check": "habits_can_run", "ok": true}]);
+        data["diagnostics"][0]["severity"] = json!("info");
+        data["diagnostics"][1]["severity"] = json!("info");
+        assert!(red(&data).is_empty());
+        assert!(lines(&data).iter().any(|l| l.says.contains("90 min late")));
     }
 
     #[test]
