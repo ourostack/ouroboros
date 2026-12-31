@@ -225,6 +225,6 @@ impl Sandbox {
         log: &Path,
     ) -> Result<Detached, SandboxError> {
         let (launch, fell_back) = self.launch(spec, cmd)?;
-        exec::spawn_detached(launch, fell_back, log)
+        exec::spawn_detached(launch, fell_back, log, cmd.held)
     }
 }
