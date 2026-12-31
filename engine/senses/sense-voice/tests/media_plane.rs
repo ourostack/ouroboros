@@ -3006,7 +3006,11 @@ impl FakeCloud {
     fn told(&self, count: usize) -> Vec<Value> {
         let items = || self.frames_of("conversation.item.create");
         assert!(wait_until(WAIT, || items().len() >= count), "{:?}", items());
-        items().iter().map(|f| f["item"].clone()).collect()
+        let mut told: Vec<Value> = items().iter().map(|f| f["item"].clone()).collect();
+        for item in &mut told {
+            item.as_object_mut().unwrap().remove("id");
+        }
+        told
     }
 }
 
