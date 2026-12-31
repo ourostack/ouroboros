@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod escaped_workers;
 mod family_reach;
 #[cfg(unix)]
 mod live_database;

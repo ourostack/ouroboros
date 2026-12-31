@@ -15,9 +15,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod descendants;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerHandle {
     pub runtime: ContainerRuntime,
@@ -185,20 +182,24 @@ fn clip(text: &str, max_chars: usize) -> (String, bool) {
 
 /// Terminates the whole process tree (and the named container, when there is one).
 pub fn kill_tree(pid: u32, container: Option<&ContainerHandle>) {
-    procinfo::kill_group(pid);
-    if let Some(c) = container {
-        remove_container(c);
-    }
+    let _ = try_kill_tree(pid, container);
+}
+
+fn stop_tree(pid: u32) -> std::io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return ouro_core::process_tree::Workers::stop(pid).finish_tree();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    procinfo::try_kill_group(pid)
 }
 
 /// Unlike best-effort cleanup, a job stop needs to know whether anything was signalled.
 pub fn try_kill_tree(pid: u32, container: Option<&ContainerHandle>) -> std::io::Result<bool> {
-    let stopped = procinfo::try_kill_group(pid)?;
+    let stopped = stop_tree(pid);
     if let Some(c) = container {
         try_remove_container(c)?;
         return Ok(true);
     }
-    Ok(stopped)
+    stopped
 }
 
 pub(crate) fn remove_container(c: &ContainerHandle) {
@@ -291,7 +292,7 @@ pub fn run(
     let output_open = || [&out, &err].into_iter().flatten().any(|r| !r.is_finished());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let workers = (interrupted && !matches!(launch.backend, BackendKind::Container { .. }))
-        .then(|| descendants::Workers::stop(child.id()));
+        .then(|| ouro_core::process_tree::Workers::stop(child.id()));
     let stopped = foreground.end(interrupted, output_open, || {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(workers) = workers {
