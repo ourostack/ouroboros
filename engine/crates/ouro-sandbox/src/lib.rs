@@ -68,7 +68,8 @@ pub use seccomp::{
 };
 pub use spec::*;
 pub use stop::{
-    note_foreground, stop_foreground, stop_if_told, stop_left_behind, stop_self, watch_for_stop,
+    note_foreground, stop_foreground, stop_if_told, stop_left_behind, stop_self, told_to_stop,
+    watch_for_stop,
 };
 #[cfg(windows)]
 pub use winfile::{

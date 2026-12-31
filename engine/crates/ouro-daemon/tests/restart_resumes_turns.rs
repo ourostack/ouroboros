@@ -357,7 +357,8 @@ impl GatedNote {
 fn in_call(gate: &(Mutex<(usize, bool)>, Condvar), calls: usize) {
     let (state, changed) = gate;
     let state = state.lock().unwrap();
-    drop(changed.wait_while(state, |s| s.0 < calls).unwrap());
+    let waited = changed.wait_timeout_while(state, PATIENCE, |s| s.0 < calls);
+    assert!(!waited.unwrap().1.timed_out(), "the calls never began");
 }
 
 /// Lets the calls return.
@@ -386,6 +387,8 @@ impl ToolExecutor for GatedNote {
 /// What a daemon that lets go prints before what it answered.
 const LET_GO_SAID: &str = "let go: ";
 const LATE: &str = "mcp-v1:late:1";
+/// Long enough for the other call to be saved on a busy machine. The test waits it out.
+const LET_GO_WITHIN: Duration = Duration::from_secs(15);
 
 /// Runs the helper `named` on `root` until it ends, and answers what it said when it let go.
 fn let_go_by(named: &str, root: &Path) -> Value {
@@ -433,14 +436,14 @@ fn daemon_that_lets_go() {
         }
         in_call(&gate, 2);
         let asked = Instant::now();
-        let letting = s.spawn(|| server.client().let_go(Duration::from_secs(5)).unwrap());
+        let letting = s.spawn(|| server.client().let_go(LET_GO_WITHIN).unwrap());
         while !server.is_letting_go() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!letting.is_finished(), "it waits for the call");
         open(&gate);
         let mut said = letting.join().unwrap();
-        assert!(asked.elapsed() >= Duration::from_secs(5), "one never ends");
+        assert!(asked.elapsed() >= LET_GO_WITHIN, "one never ends");
         let before = model.1.lock().unwrap().len();
         said["late"] = ask(&server, LATE).unwrap()["status"].clone();
         said["asked_since"] = json!(model.1.lock().unwrap().len() - before);
@@ -527,6 +530,17 @@ fn daemon_that_lets_go_of_a_chat() {
         assert!(!letting.is_finished(), "it waits for the call");
         // Another message comes while it does. It is taken in, and nothing answers it here.
         say(&sense, "m2", "and the red one", NOON + MIN);
+        // This process ends once the first turn has left, so the message has to be saved by then.
+        let store = ArcStore::open_bundle(root).unwrap();
+        let give_up = Instant::now() + PATIENCE;
+        while store
+            .turn_attempt("imessage:imessage:m2")
+            .unwrap()
+            .is_none()
+        {
+            assert!(Instant::now() < give_up, "the message was never taken in");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         open(&gate);
         let mut said = letting.join().unwrap();
         said["sent"] = json!(outbox.0.lock().unwrap().len());

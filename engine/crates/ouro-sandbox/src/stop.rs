@@ -421,6 +421,11 @@ pub fn stop_self() {
     }
 }
 
+/// Whether SIGTERM or SIGINT came, so that [`stop_if_told`] ends this process at its next look.
+pub fn told_to_stop() -> bool {
+    TOLD.load(Ordering::SeqCst) != 0
+}
+
 /// Once SIGTERM or SIGINT came: stops the foreground commands, does `last`, then ends the process
 /// by that signal, so whoever sent it sees what it asked for.
 pub fn stop_if_told(last: impl FnOnce()) {

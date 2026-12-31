@@ -1724,11 +1724,7 @@ const LEFT_OVER_AFTER: Duration = Duration::from_secs(30);
 /// answer ends by itself ([`ControlServer::is_left_over`]).
 fn let_go(state: &ServerState, within: Duration, ends_in: Duration) -> Value {
     let asked = Instant::now();
-    let running = || {
-        let chats = state.daemon.turns_unsettled(state.sense_host.as_ref());
-        // An approved call that goes on by itself is listed only here.
-        chats.max(state.turns.count())
-    };
+    let running = || state.daemon.turns_unsettled(state.sense_host.as_ref());
     let ran = running();
     // Before anything is let go, so that whatever happens below this daemon ends. A restart that
     // asks again gets its whole time.

@@ -80,11 +80,6 @@ impl ApiTurns {
         lock(&self.running).clone()
     }
 
-    /// How many turns are listed.
-    pub(super) fn count(&self) -> usize {
-        lock(&self.running).len()
-    }
-
     #[cfg(test)]
     pub(super) fn steps(&self, session: &str) -> Option<u64> {
         let running = self.running();

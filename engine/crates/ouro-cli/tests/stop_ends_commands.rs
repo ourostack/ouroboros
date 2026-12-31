@@ -555,6 +555,35 @@ fn a_daemon_that_let_go_ends_by_itself_and_the_next_one_repeats_no_command() {
 
 #[cfg(unix)]
 #[test]
+fn a_command_the_stop_ends_after_letting_go_is_told_as_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (mut daemon, client) = start(&root);
+    let asked = ask(&root, "touch began; sleep 300");
+    wait_for("the command runs", || {
+        root.join("began").exists().then_some(())
+    });
+    let body = json!({"within_ms": 100});
+    let (_, said) = client.post("/v1/actions/let_go", &body).unwrap();
+    assert_eq!((&said["ran"], &said["still"]), (&json!(1), &json!(1)));
+    assert!(signal("-TERM", &daemon.0.id().to_string()));
+    daemon.0.wait().unwrap();
+    // Whether the turn got to save the end of its command depends on how fast the daemon ended.
+    drop(asked.join().unwrap());
+
+    let (_next, _) = start(&root);
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    wait_for("the next daemon ends the turn", || {
+        let turn = store.poll_turn_attempt("k").unwrap()?;
+        (turn.status == ouro_arc::TurnStatus::Completed).then_some(())
+    });
+    let told = store.session_history_blob("desk").unwrap().unwrap();
+    assert!(told.contains("You were cut off"), "{told}");
+    assert!(!told.contains("cut nothing off"), "{told}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_daemon_told_to_stop_writes_its_last_changes_first() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
