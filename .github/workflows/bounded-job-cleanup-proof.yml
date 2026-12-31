@@ -2,6 +2,15 @@ name: Bounded job cleanup proof
 
 on:
   workflow_dispatch:
+  push:
+    branches: [lane/bounded-job-cleanup-5578]
+  pull_request:
+    paths:
+      - "engine/crates/ouro-sandbox/**"
+      - "engine/crates/ouro-core/src/hooks.rs"
+      - "engine/crates/ouro-core/src/ouro_cli.rs"
+      - "engine/crates/ouro-core/src/macos_keychain.rs"
+      - ".github/workflows/bounded-job-cleanup-proof.yml"
 
 permissions:
   contents: read
