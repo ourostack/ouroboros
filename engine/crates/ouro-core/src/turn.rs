@@ -214,6 +214,9 @@ pub struct TurnObserver<'a> {
     /// What its `turn_start` and `turn_end` records carry, for a host whose own records point to
     /// them. `None` for a new one.
     pub turn_id: Option<i64>,
+    /// Kept at the label of the older model that wrote the turn's latest words, or `None` when
+    /// the turn's own model did. A finished reply says it by itself; one cut short doesn't.
+    pub taken_over: Option<&'a mut Option<String>>,
 }
 
 impl TurnObserver<'_> {
@@ -6081,6 +6084,8 @@ fn drive(
                                 | ModelError::ContextOverflow(_)
                         )
                     {
+                        // For the log: a prompt too long for the older model is worth knowing.
+                        model_failed(deps, cfg, &request, err);
                         return Err(ModelError::Refused(category.clone()).into());
                     }
                     return Err(model_failed(deps, cfg, &request, err));
@@ -6211,6 +6216,11 @@ fn drive(
         }
         if let Some((to, _)) = &fallback {
             label_sends(&mut message, &history[dctx.turn_start..], &to.label());
+        }
+        if !text.trim().is_empty()
+            && let Some(by) = dctx.observer.taken_over.as_deref_mut()
+        {
+            *by = fallback.as_ref().map(|(to, _)| to.label());
         }
         let calls = message_tool_calls(&message).unwrap_or_default();
         if calls.is_empty() {

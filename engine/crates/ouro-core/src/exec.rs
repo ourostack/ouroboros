@@ -1448,8 +1448,9 @@ impl ModelRequest {
     }
 
     fn largest_parts(&self, sent: &[Message]) -> Vec<String> {
-        let called: HashMap<&str, &str> = sent
-            .iter()
+        // One marked removed stays in the history but never goes out.
+        let sent = || sent.iter().filter(|m| m.removed.is_none());
+        let called: HashMap<&str, &str> = sent()
             .flat_map(Message::tool_uses)
             .map(|(id, name, _)| (id, name))
             .collect();
@@ -1462,7 +1463,7 @@ impl ModelRequest {
                 tool.name.len() + tool.description.len() + tool.input_schema.to_string().len();
             add("tool definitions".into(), bytes);
         }
-        for block in sent.iter().flat_map(|m| &m.content) {
+        for block in sent().flat_map(|m| &m.content) {
             let bytes = estimate_block_bytes(block);
             match block {
                 ContentBlock::ToolResult {

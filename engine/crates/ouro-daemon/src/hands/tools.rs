@@ -3557,6 +3557,7 @@ fn run_child(
     let mut history: Vec<Message> = spec.context_slice.clone();
     let own_jobs = OwnJobs::of_turn(&rt.store, &rt.redactor, &cfg.session_id, rt.clock.now_ms());
     let mut usage = Usage::default();
+    let mut taken_over = None;
     let result = run_turn_counted(
         &deps,
         &cfg,
@@ -3564,6 +3565,7 @@ fn run_child(
         Message::user_text(spec.task.clone()),
         TurnObserver {
             news: Some(&mut |history| Ok(own_jobs.news(history))),
+            taken_over: Some(&mut taken_over),
             ..TurnObserver::default()
         },
         &mut usage,
@@ -3571,7 +3573,7 @@ fn run_child(
     // A sub-agent can't wait for an approval: only a finished one has dealt with its jobs.
     let finished = matches!(result, Ok(TurnOutcome::Completed { .. }));
     own_jobs.end(&history, finished);
-    child_result(result, &history, usage, cancel.is_cancelled())
+    child_result(result, &history, taken_over, usage, cancel.is_cancelled())
 }
 
 impl SubagentSpawner for DaemonSubagentSpawner {

@@ -2335,6 +2335,36 @@ fn a_child_that_goes_blank_after_working_says_what_it_had_done() {
 }
 
 #[test]
+fn a_failed_child_says_which_model_wrote_the_words_it_quotes() {
+    let looks = |said: &str, tag: &str| {
+        let mut events = vec![ModelEvent::TextDelta(said.into())];
+        events.extend(calls(&[(tag, "read", json!({"tag": tag}))]));
+        Ok(events)
+    };
+    let gone = || Err(ModelError::Invalid("gone".into()));
+    let (older, _) = child_of(vec![blocked(), looks("Reading a.", "a"), gone()]);
+    assert_eq!(older.status, SubagentStatus::Failed);
+    let quoted = format!("The last thing it said:\n\nReading a.\n\n{LABEL}");
+    assert!(older.summary.ends_with(&quoted), "{}", older.summary);
+
+    // Its own model said this, before the older one took over and said nothing.
+    let silent = Ok(calls(&[("b", "read", json!({"tag": "b"}))]));
+    let (own, _) = child_of(vec![looks("Reading a.", "a"), blocked(), silent, gone()]);
+    assert!(own.summary.ends_with("Reading a."), "{}", own.summary);
+}
+
+#[test]
+fn a_prompt_too_long_for_the_older_model_is_explained_in_the_log() {
+    let too_long = Err(ModelError::ContextOverflow("too long".into()));
+    let rig = Rig::new(Scripted::with_replies(vec![blocked(), too_long]));
+    let user = Message::user_text("How long is this?");
+    let error = run_turn(&rig.deps(), &cfg(), &mut Vec::new(), user).unwrap_err();
+    assert!(matches!(error, TurnError::Model(ModelError::Refused(_))));
+    let logged = format!("{:?}", rig.events("context_overflow"));
+    assert!(logged.contains("messages ~5 tokens"), "{logged}");
+}
+
+#[test]
 fn a_prompt_that_was_too_long_names_its_largest_parts_and_none_of_their_words() {
     let too_long = || {
         Err(ModelError::ContextOverflow(
@@ -2390,6 +2420,11 @@ fn an_overflow_is_explained_once_and_counts_images_by_their_tool() {
                 signature: None,
             },
         ]),
+        // Never sent, so never counted.
+        Message {
+            removed: Some("too big".into()),
+            ..Message::user_text("x".repeat(90_000))
+        },
     ];
     let mut request = ModelRequest::new("outward", "m", Vec::new());
     request.tools = vec![ToolDescriptor::new("screenshot", "look", json!({}))];

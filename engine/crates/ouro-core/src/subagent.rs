@@ -223,25 +223,32 @@ fn run_child(
     };
     let mut history: Vec<Message> = spec.context_slice.clone();
     let mut usage = Usage::default();
+    let mut taken_over = None;
     let result = run_turn_counted(
         &deps,
         &cfg,
         &mut history,
         Message::user_text(spec.task.clone()),
-        TurnObserver::default(),
+        TurnObserver {
+            taken_over: Some(&mut taken_over),
+            ..TurnObserver::default()
+        },
         &mut usage,
     );
-    child_result(result, &history, usage, cancel.is_cancelled())
+    child_result(result, &history, taken_over, usage, cancel.is_cancelled())
 }
 
-/// What a child's parent is told of the turn it ran: `history` is the child's own, `usage` what
-/// it spent, and `cancelled` says its parent stopped it.
+/// What a child's parent is told of the turn it ran: `history` is the child's own,
+/// `taken_over` what its [`TurnObserver`] was told, `usage` what it spent, and `cancelled` says
+/// its parent stopped it.
 pub fn child_result(
     ran: Result<TurnOutcome, TurnError>,
     history: &[Message],
+    taken_over: Option<String>,
     usage: Usage,
     cancelled: bool,
 ) -> SubagentResult {
+    let stopped_short = |why: &str| stopped_short(why, history, taken_over.as_deref());
     let (status, summary) = match ran {
         Ok(TurnOutcome::Completed { text, .. }) => (SubagentStatus::Completed, text),
         Ok(TurnOutcome::AwaitingApproval(cp)) => (
@@ -253,23 +260,17 @@ pub fn child_result(
         ),
         Ok(TurnOutcome::LoopBroken { reason, .. }) => (
             SubagentStatus::BudgetExceeded,
-            stopped_short(&format!("stopped: {reason}"), history),
+            stopped_short(&format!("stopped: {reason}")),
         ),
         Ok(TurnOutcome::BudgetExceeded { .. }) => (
             SubagentStatus::BudgetExceeded,
-            stopped_short("step or token budget exhausted", history),
+            stopped_short("step or token budget exhausted"),
         ),
-        Ok(TurnOutcome::TimedOut { .. }) => (
-            SubagentStatus::TimedOut,
-            stopped_short("timed out", history),
-        ),
+        Ok(TurnOutcome::TimedOut { .. }) => (SubagentStatus::TimedOut, stopped_short("timed out")),
         Ok(TurnOutcome::Cancelled) => (SubagentStatus::Cancelled, "cancelled".into()),
         // A provider call cut short by this child's own cancel is a cancellation, not a fault.
         Err(_) if cancelled => (SubagentStatus::Cancelled, "cancelled".into()),
-        Err(e) => (
-            SubagentStatus::Failed,
-            stopped_short(&e.to_string(), history),
-        ),
+        Err(e) => (SubagentStatus::Failed, stopped_short(&e.to_string())),
     };
     SubagentResult {
         status,
@@ -281,8 +282,10 @@ pub fn child_result(
 }
 
 /// `why` a child stopped before its answer, the tools that had worked for it, in the order it
-/// first used them, and the reply it was in the middle of or else the last thing it said.
-fn stopped_short(why: &str, history: &[Message]) -> String {
+/// first used them, and the reply it was in the middle of or else the last thing it said, with
+/// the label of the older model that wrote it if one did.
+fn stopped_short(why: &str, history: &[Message], taken_over: Option<&str>) -> String {
+    let label = taken_over.map_or_else(String::new, |label| format!("\n\n{label}"));
     let worked = successful_tool_ids(history);
     let mut used: Vec<(&str, usize)> = Vec::new();
     for (id, name, _) in history.iter().flat_map(Message::tool_uses) {
@@ -306,12 +309,12 @@ fn stopped_short(why: &str, history: &[Message]) -> String {
         told += &format!(", after using {}", used.join(", "));
     }
     if let Some(said) = crate::turn::mid_reply(history).0 {
-        return told + &format!(", in the middle of this reply:\n\n{said}");
+        return told + &format!(", in the middle of this reply:\n\n{said}{label}");
     }
     let said = history.iter().filter(|m| m.role == Role::Assistant);
     let mut said = said.map(Message::text).filter(|t| !t.trim().is_empty());
     match said.next_back() {
-        Some(said) => told + &format!(". The last thing it said:\n\n{said}"),
+        Some(said) => told + &format!(". The last thing it said:\n\n{said}{label}"),
         None => told,
     }
 }
