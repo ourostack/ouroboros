@@ -1111,7 +1111,7 @@ describe("rest tool in runAgent", () => {
   })
 
   /** A turn asked for private work that looks at the same thing until only its last step is left, then answers as given. */
-  const outOfSteps = async (next: any[], callbacks: Record<string, any> = {}) => {
+  const outOfSteps = async (next: any[], callbacks: Record<string, any> = {}, options: Record<string, any> = {}) => {
     const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
     for (let step = 1; step < MAX_PROVIDER_ITERATIONS; step += 1) mockCreate.mockReturnValueOnce(sameStep(`look_${step}`, "probe", { value: "same" }))
     for (const stream of next) mockCreate.mockReturnValueOnce(stream)
@@ -1119,7 +1119,7 @@ describe("rest tool in runAgent", () => {
     mockCreate.mockImplementation(() => { throw Object.assign(new Error("past the script"), { status: 400 }) })
     const execTool = vi.fn(async () => "ok")
     const result = await runAgent([{ role: "user", content: "think about this privately and come back to me" }], makeCallbacks({ settleOutputMode: "retractable_buffer", ...callbacks }), "telegram", undefined, {
-      tools: [named("probe", ["value"]), messageTool], execTool,
+      tools: [named("probe", ["value"]), messageTool], execTool, ...options,
     } as any)
     return { result, execTool }
   }
@@ -1157,12 +1157,30 @@ describe("rest tool in runAgent", () => {
     expect(heard).toBe(answer)
   })
 
+  it.each(["settle", "plain text"])("asks about private work by %s even when the answer first went back for something else", async (how) => {
+    const claim = "The private pass is queued."
+    const say = (text: string) => how === "settle" ? makeStream(settleChunks(text)) : plain(text)
+    let heard = ""
+    const { result } = await outOfSteps(
+      [toSelf(), say(`${claim} The total is 12.`), say(claim), say(claim)],
+      { onTextChunk: (text: string) => { heard += text }, onClearText: () => { heard = "" } },
+      { requiredToolCalls: { names: [], retryMessage: "unused", validateTerminalAnswer: (answer: string) => answer.includes("12") ? "The total isn't 12." : undefined } },
+    )
+
+    expect(requestAt(-2)).toContain("The total isn't 12.")
+    expect(requestAt(-2)).not.toContain("because it speaks of private work")
+    expect(requestAt(-1)).toContain("because it speaks of private work")
+    expect(result.outcome).toBe("settled")
+    expect(heard).toBe(claim)
+  })
+
   it("asks about private work on a last report's third try without costing the person the answer", async () => {
     const answer = "Sam's call is booked for Tuesday at 3, and the private pass from this morning is still queued."
     const { result } = await outOfSteps([
       toSelf(),
       makeStream([makeChunk(undefined, [{ index: 0, id: "torn_1", function: { name: "settle", arguments: '{"answer":' } }])]),
       makeStream([makeChunk(undefined, [{ index: 0, id: "torn_2", function: { name: "settle", arguments: '{"answer":' } }])]),
+      makeStream([makeChunk(undefined, [{ index: 0, id: "torn_3", function: { name: "settle", arguments: '{"answer":' } }])]),
       makeStream(settleChunks(answer)),
       makeStream(settleChunks(answer)),
     ])

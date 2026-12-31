@@ -3103,9 +3103,6 @@ async function runCountedTurn(
         && typeof result.content === "string"
         && stripThinkBlocksForViolationCheck(result.content).length === 0
         && result.content.length > 0;
-      const privateReturnTextAckRetryError = !result.toolCalls.length && !forcingHistoricalEffect
-        ? privateReturnNudge(stripThinkBlocksForViolationCheck(result.content))
-        : null;
 
       if (!result.toolCalls.length) {
         if (forcingHistoricalEffect) {
@@ -3179,6 +3176,8 @@ async function runCountedTurn(
           emitNervesEvent({ level: "warn", component: "engine", event: "engine.required_tool_answer_rejected", message: "unsupported terminal answer rejected after required reads", meta: { answerLength: String(msg.content ?? "").length } })
           continue
         }
+        // Last of these checks: it asks once, so only an answer the agent is asked about may use that up.
+        const privateReturnTextAckRetryError = privateReturnNudge(stripThinkBlocksForViolationCheck(result.content))
         if (privateReturnTextAckRetryError) {
           streamCallbackBuffer?.discard();
           callbacks.onClearText?.();
