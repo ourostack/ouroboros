@@ -2037,11 +2037,22 @@ fn text_from_nora(sense: &str, trust: Trust, text: &str) -> TurnRequest {
 fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
     let w = world(model(|_, _| Ok(say("Hi."))));
     let holds = |sense: &str, trust: Trust| {
+        // The same words in the same chat at the same moment are one message, and run once.
+        w.clock.advance(1_000);
         let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
         let req = text_from_nora(sense, trust, "hello");
+        let asked = w.model.requests().len();
         w.daemon.run_turn_arc(&req, model).unwrap();
+        assert!(
+            w.model.requests().len() > asked,
+            "{sense} {trust:?} never ran"
+        );
         let request = w.model.requests().pop().unwrap();
-        let told = newest_prompt(&request).contains("start it with hand_off");
+        let prompt = newest_prompt(&request);
+        let told = prompt.contains("start it with hand_off");
+        // Only a Family turn's job can write the psyche.
+        let its_own = prompt.contains("hand off the edit to your psyche");
+        assert_eq!(its_own, told && trust == Trust::Family, "{sense} {trust:?}");
         let tools: Vec<String> = request.tools.into_iter().map(|t| t.name).collect();
         (tools, told)
     };
