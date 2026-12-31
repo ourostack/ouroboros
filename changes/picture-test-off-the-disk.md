@@ -1,0 +1,1 @@
+- For people who work on this repository: the iMessage picture test keeps its agent's folder in memory in CI, so a busy disk no longer runs it past its time limit.

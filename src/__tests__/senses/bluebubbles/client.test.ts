@@ -1,4 +1,6 @@
 import { createServer } from "node:http"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import sharp from "sharp"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -15,8 +17,9 @@ vi.mock("../../../heart/identity", () => ({
     agentFacing: { provider: "anthropic", model: "claude-opus-5-5" },
   })),
   getAgentName: () => "slugger",
-  getAgentRoot: () => "/tmp/AgentBundles/slugger.ouro",
-  getAgentToolsRoot: () => "/tmp/AgentBundles/slugger.ouro/state/tools",
+  // Pictures are saved here and flushed. A coverage shard keeps the temporary folder in memory, so a busy disk can't hold a test up.
+  getAgentRoot: () => join(tmpdir(), "slugger.ouro"),
+  getAgentToolsRoot: () => join(tmpdir(), "slugger.ouro", "state", "tools"),
 }))
 
 // The server-account check has its own tests (client-host-account.test.ts);
