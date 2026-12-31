@@ -279,17 +279,20 @@ jobs:
         # Mac that the queue is waiting for. gh workflow run rust-v2-by-hand.yml --ref <branch> -f system=macos
         os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || inputs.system == 'linux' && '["ubuntu-latest"]' || inputs.system == 'windows' && '["windows-latest"]' || inputs.system == 'macos' && '["macos-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         # ouro-daemon's tests run git thousands of times. On macOS and Windows, where starting a
-        # process is slow, they take longest, so Windows gives them three jobs of their own: the tests named
-        # `copies::a_...`, the other `copies::` tests, and the rest. With those other `copies::` tests in it, the
-        # last took 26 minutes on average and was often stopped at its 30 (#3908). Linux and macOS run
+        # process is slow, they take longest, so Windows gives them four jobs of their own: the tests named
+        # `copies::a_...`, those in `copies::one_of_them_was_away`, the other `copies::` tests, and the rest.
+        # Two jobs for all the `copies::` tests took 28 and over 30 of their 30 minutes (#5841), and with the
+        # other `copies::` tests in the last one, that was often stopped at its 30 (#3908). Linux and macOS run
         # everything in one job, with no part: Macs are scarce, and 12 tests at once fit on one (#3074).
-        part: ['', daemon-copies, daemon-more-copies, daemon, rest]
+        part: ['', daemon-copies, daemon-away-copies, daemon-more-copies, daemon, rest]
         exclude:
           - { os: ubuntu-latest, part: daemon-copies }
+          - { os: ubuntu-latest, part: daemon-away-copies }
           - { os: ubuntu-latest, part: daemon-more-copies }
           - { os: ubuntu-latest, part: daemon }
           - { os: ubuntu-latest, part: rest }
           - { os: macos-latest, part: daemon-copies }
+          - { os: macos-latest, part: daemon-away-copies }
           - { os: macos-latest, part: daemon-more-copies }
           - { os: macos-latest, part: daemon }
           - { os: macos-latest, part: rest }
@@ -354,7 +357,8 @@ jobs:
           cargo test --locked ${{ fromJSON('{
             "all": "--workspace",
             "daemon-copies": "-p ouro-daemon -- copies::a_",
-            "daemon-more-copies": "-p ouro-daemon -- copies:: --skip copies::a_",
+            "daemon-away-copies": "-p ouro-daemon -- copies::one_of_them_was_away",
+            "daemon-more-copies": "-p ouro-daemon -- copies:: --skip copies::a_ --skip copies::one_of_them_was_away",
             "daemon": "-p ouro-daemon -- --skip copies::",
             "rest": "--workspace --exclude ouro-daemon"
           }')[matrix.part || 'all'] }} ${{ matrix.os == 'ubuntu-latest' && '-- --test-threads=16' || '' }}
