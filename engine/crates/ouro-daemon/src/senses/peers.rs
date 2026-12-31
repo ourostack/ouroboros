@@ -35,11 +35,13 @@
 //! The peer watch is on whenever the bundle has an A2A peers file; there is nothing to set.
 
 use crate::Daemon;
+use crate::nerves::plugin_health;
 use crate::senses::events::{TAILNET, append, remember, remembered};
 use ouro_arc::{PeerDoctorWake, PeerWarning};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -198,7 +200,7 @@ pub struct Doctor {
     said_ms: Option<u64>,
     #[serde(default)]
     notices: BTreeMap<String, Notice>,
-    /// Last complete read of each area missing from the latest report.
+    /// Last complete read of each part missing from the latest report ([`unread_scope`]).
     #[serde(default)]
     unread: BTreeMap<String, Option<u64>>,
 }
@@ -234,6 +236,61 @@ pub fn problem(area: &str, problem: Option<&str>, says: &str) -> String {
         "{area}: {}",
         problem.map_or_else(|| steady(says), str::to_string)
     )
+}
+
+pub fn plugin_fault(area: &str, problem: Option<&str>) -> bool {
+    area == "bundle" && problem.and_then(|p| p.split(':').next()) == Some(crate::PLUGIN_CHECK)
+}
+
+/// Missing plugin details leave just that check unread, not every fault in the bundle.
+pub fn unread_prefix(area: &str, problem: Option<&str>) -> String {
+    if plugin_fault(area, problem) {
+        format!("bundle: {}:", crate::PLUGIN_CHECK)
+    } else {
+        format!("{area}:")
+    }
+}
+
+/// What an unread line leaves unknown: its area, just the plugin check, or the one plugin that is
+/// on its way.
+pub fn unread_scope(area: &str, id: Option<&str>, ok: bool) -> String {
+    match id {
+        Some(id) if plugin_fault(area, Some(id)) => {
+            problem(area, Some(if ok { id } else { crate::PLUGIN_CHECK }), "")
+        }
+        _ => area.to_string(),
+    }
+}
+
+/// When `what`, a problem or a scope, was last read in full: `read_ms` unless some of it is `unread`.
+fn last_read(
+    unread: &BTreeMap<String, Option<u64>>,
+    what: &str,
+    read_ms: Option<u64>,
+) -> Option<u64> {
+    let within = |part: &str, whole: &str| {
+        part.strip_prefix(whole)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+    };
+    unread
+        .iter()
+        .filter(|(scope, _)| within(what, scope) || within(scope, what))
+        .map(|(_, at)| *at)
+        .min()
+        .unwrap_or(read_ms)
+}
+
+/// A check without names isn't another failure on top of the ones already reported.
+pub fn plugins_already_named<'a>(
+    key: &str,
+    problem: Option<&str>,
+    mut known: impl Iterator<Item = &'a String>,
+) -> bool {
+    if problem != Some(crate::PLUGIN_CHECK) {
+        return false;
+    }
+    let prefix = format!("{key}:");
+    known.any(|k| k.starts_with(&prefix))
 }
 
 /// Whether a peer's red line is news to this agent. Its failed turns are its own to report, and
@@ -369,15 +426,127 @@ pub fn daemon_answers(report: &Value, agent: &str) -> Option<bool> {
 /// Runs `agent`'s own doctor on `host` over ssh and answers its lines.
 pub fn read_doctor(host: &str, agent: &str) -> Result<Vec<Value>, String> {
     let report = ask_there(host, agent, "doctor", READ_TIMEOUT)?;
-    let lines = report["data"]["lines"].as_array();
-    lines
-        .cloned()
-        .ok_or_else(|| format!("the doctor on {host} listed no lines"))
+    let data = &report["data"];
+    let lines = data["lines"]
+        .as_array()
+        .ok_or_else(|| format!("the doctor on {host} listed no lines"))?;
+    Ok(peer_lines(data, lines).into_owned())
+}
+
+/// Old peers send either raw loader errors or just the failed check. Rebuild those lines
+/// with the same explanations as the fleet doctor.
+fn peer_lines<'a>(data: &Value, lines: &'a [Value]) -> Cow<'a, [Value]> {
+    let failed = data["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| c["check"] == crate::PLUGIN_CHECK && c["ok"] == false);
+    if lines.iter().any(|l| {
+        plugin_fault(
+            l["area"].as_str().unwrap_or_default(),
+            l["problem"].as_str(),
+        )
+    }) {
+        return Cow::Borrowed(lines);
+    }
+    let rebuild = failed || plugin_health::messages(data, failed).next().is_some();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut old = Vec::new();
+    let mut check = failed;
+    for (index, line) in lines.iter().enumerate() {
+        if line["area"] != "bundle" || line["ok"] != false {
+            continue;
+        }
+        let message = line["says"].as_str().unwrap_or_default();
+        let mut other = None;
+        if line["problem"].is_string() {
+            continue;
+        } else if let Some(rest) = plugin_health::other_checks(message) {
+            check = true;
+            if !rest.is_empty() {
+                let mut remaining = line.clone();
+                remaining["says"] = Value::String(format!("failing check(s): {rest}"));
+                other = Some(remaining);
+            }
+        } else if plugin_health::legacy(message)
+            || plugin_health::messages(data, failed).any(|m| m == &line["says"])
+        {
+            check = true;
+            old.push(message);
+        } else {
+            continue;
+        }
+        out.extend_from_slice(&lines[start..index]);
+        out.extend(other);
+        start = index + 1;
+    }
+    if start == 0 && !rebuild {
+        return Cow::Borrowed(lines);
+    }
+    out.extend_from_slice(&lines[start..]);
+    out.extend(
+        plugin_health::findings(data, check, old)
+            .into_iter()
+            .map(|f| {
+                serde_json::json!({
+                    "area":"bundle", "ok":f.ok, "problem":f.problem, "says":f.says,
+                    "fix":f.fix, "actor":"agent-runnable", "unread":f.unread
+                })
+            }),
+    );
+    Cow::Owned(out)
 }
 
 /// Whether what was said `at` and is still red is to be said again.
 pub fn say_again(at: u64, now_ms: u64) -> bool {
     now_ms.saturating_sub(at) >= SAY_AGAIN.as_millis() as u64
+}
+
+// The old watch saved only steady(says), not the original line.
+fn migrate_plugin_notices(seen: &mut Doctor, agent: &str) {
+    let mut renamed = Vec::new();
+    seen.red.retain(|key| {
+        let mut recovered = Vec::new();
+        let Some(message) = key.strip_prefix("bundle: ") else {
+            return true;
+        };
+        if let Some(other) = plugin_health::other_checks(message) {
+            if !other.is_empty() {
+                recovered.push(problem(
+                    "bundle",
+                    None,
+                    &format!("failing check(s): {other}"),
+                ));
+            }
+            recovered.push(problem("bundle", Some(crate::PLUGIN_CHECK), ""));
+        } else if plugin_health::legacy(message) {
+            let found = plugin_health::findings(&Value::Null, true, [message]);
+            recovered.extend(
+                found
+                    .iter()
+                    .map(|f| problem("bundle", Some(&f.problem), "")),
+            );
+        } else {
+            return true;
+        }
+        renamed.push((key.clone(), recovered));
+        false
+    });
+    for (old, keys) in renamed {
+        let notice = seen.notices.remove(&old);
+        for key in keys {
+            if let Some(notice) = &notice {
+                // Its queued task knows only the old name, so its queue time stands for the delivery.
+                seen.notices.entry(key.clone()).or_insert_with(|| Notice {
+                    id: warning_id(agent, &key),
+                    pending: None,
+                    ..notice.clone()
+                });
+            }
+            seen.red.insert(key);
+        }
+    }
 }
 
 /// The lines in `lines` that turned red since `seen`, which then holds those red now. Once
@@ -396,6 +565,8 @@ fn red_notices(
     agent: &str,
     heard: &BTreeMap<String, u64>,
 ) -> Vec<PeerWarning> {
+    let lines = peer_lines(&Value::Null, lines);
+    migrate_plugin_notices(seen, agent);
     let mut fresh = Vec::new();
     let mut red = BTreeSet::new();
     let mut sent: BTreeMap<String, (usize, bool)> = BTreeMap::new();
@@ -410,13 +581,16 @@ fn red_notices(
             continue;
         }
         let key = problem(area, text("problem"), says);
+        if plugins_already_named(&key, text("problem"), seen.red.iter()) {
+            continue;
+        }
         let id = warning_id(agent, &key);
         let previous = seen.notices.get(&key);
         let was = seen.red.contains(&key) && previous.is_none_or(|n| n.id == id);
         let after_ms = if was {
             previous.and_then(|n| n.after_ms)
         } else {
-            seen.unread.get(area).copied().unwrap_or(seen.read_ms)
+            last_read(&seen.unread, &key, seen.read_ms)
         };
         let local = if was {
             previous.map_or_else(|| Some(seen.said_ms.unwrap_or(now_ms)), |n| n.local_ms)
@@ -464,12 +638,18 @@ fn red_notices(
     // An area that couldn't be read in full may still hold what was red in it.
     let mut unread = BTreeMap::new();
     for line in lines.iter().filter(|l| l["unread"] == true) {
-        let area = line["area"].as_str().unwrap_or_default();
-        unread.insert(
-            area.to_string(),
-            seen.unread.get(area).copied().unwrap_or(seen.read_ms),
+        let (area, id) = (
+            line["area"].as_str().unwrap_or_default(),
+            line["problem"].as_str(),
         );
-        let prefix = format!("{area}:");
+        let scope = unread_scope(area, id, line["ok"] == true);
+        let at = last_read(&seen.unread, &scope, seen.read_ms);
+        unread.insert(scope, at);
+        if line["ok"] == true && plugin_fault(area, id) {
+            red.extend(seen.red.get(&problem(area, id, "")).cloned());
+            continue;
+        }
+        let prefix = unread_prefix(area, id);
         red.extend(seen.red.iter().filter(|k| k.starts_with(&prefix)).cloned());
     }
     seen.unread = unread;
@@ -1218,6 +1398,238 @@ pub fn report(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn old_peer_loader_lines_and_aggregated_checks_become_individual_notices() {
+        let raw = ["fake-1", "fake-2"].map(|name| {
+            json!({"area":"bundle","ok":false,
+            "says":format!("plugin `{name}`: invalid skill /PRIVATE"), "fix":"GENERIC"})
+        });
+        let mut seen = Doctor::default();
+        let first = turned_red(&mut seen, &raw, 0);
+        assert_eq!(first.len(), 2);
+        assert!(first[0].contains("fake-1") && first[1].contains("fake-2"));
+        assert!(first[0].contains("invalid skill: /PRIVATE") && !first[0].contains("GENERIC"));
+        assert!(!serde_json::to_string(&seen).unwrap().contains("PRIVATE"));
+        let data = json!({"plugin_diagnostics":[raw[1]["says"],raw[0]["says"]],
+            "lines":[{"area":"bundle","ok":false,"says":"failing check(s): plugins_and_skills_valid, hooks_load"}]});
+        let rebuilt = peer_lines(&data, data["lines"].as_array().unwrap());
+        assert_eq!(
+            turned_red(&mut seen, &rebuilt, 1),
+            ["- bundle: failing check(s): hooks_load."]
+        );
+        assert_eq!(seen.red.len(), 3);
+    }
+
+    #[test]
+    fn a_bad_pin_does_not_clear_an_unchecked_plugin_and_a_conflict_names_both_sources() {
+        use std::fs;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        fs::write(
+            root.join("agent.json"),
+            r#"{"name":"scratch","desk":false}"#,
+        )
+        .unwrap();
+        let mut lock = json!({"version":1, "plugins":{}});
+        for name in ["fake-1", "fake-2"] {
+            let dir = root.join("plugins").join(name);
+            fs::create_dir_all(dir.join("skills/shared")).unwrap();
+            fs::write(
+                dir.join("plugin.json"),
+                json!({"name":name,"version":"1","description":"test"}).to_string(),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("skills/shared/SKILL.md"),
+                "---\nname: shared\ndescription: test\n---\nbody\n",
+            )
+            .unwrap();
+            lock["plugins"][name] = json!({"source":"test","commit":"1".repeat(40),
+                "sha256":ouro_hands::plugins::tree_digest(&dir).unwrap()});
+        }
+        let read = |lock: &Value| {
+            fs::write(root.join("plugins.lock.json"), lock.to_string()).unwrap();
+            let data = Daemon::open(root).unwrap().doctor();
+            peer_lines(&data, &[]).into_owned()
+        };
+        let conflict = turned_red(&mut Doctor::default(), &read(&lock), 0);
+        assert_eq!(conflict.len(), 2);
+        for (notice, name) in conflict.iter().zip(["fake-1", "fake-2"]) {
+            assert!(
+                notice.contains(&format!(
+                    "plugin `{name}` has a skill whose name is already taken"
+                )) && notice.contains("Plugin(\"fake-1\") and Plugin(\"fake-2\")"),
+                "{notice}"
+            );
+        }
+        for name in ["fake-1", "fake-2"] {
+            lock["plugins"][name]["sha256"] = json!("2".repeat(64));
+        }
+        let mut seen = Doctor::default();
+        let both = read(&lock);
+        let told = turned_red(&mut seen, &both, 0);
+        assert_eq!(told.len(), 2);
+        // The running agent picks each repair up by itself.
+        assert!(!told.iter().chain(&conflict).any(|n| n.contains("restart")));
+        lock["plugins"]["fake-1"]["commit"] = json!("invalid");
+        assert!(turned_red(&mut seen, &read(&lock), 1).is_empty());
+        assert_eq!(seen.red.len(), 2);
+        assert!(turned_red(&mut seen, &both, 2).is_empty());
+    }
+
+    #[test]
+    fn an_unnamed_plugin_conflict_keeps_both_peer_reminder_times() {
+        let line = |says: &str| json!({"area":"bundle","ok":false,"says":says});
+        let mut seen = Doctor::default();
+        let due = SAY_AGAIN.as_millis() as u64;
+        let first = [line("plugin `one`: invalid skill /PRIVATE")];
+        let both = [line(
+            r#"plugin skills conflict: skill `shared` is provided by both Plugin("one") and Plugin("two")"#,
+        )];
+        assert_eq!(turned_red(&mut seen, &first, 0).len(), 1);
+        assert_eq!(turned_red(&mut seen, &both, due / 2).len(), 1);
+        let unclear = [line(
+            "plugin skills conflict: duplicate skill name `PRIVATE`",
+        )];
+        assert!(turned_red(&mut seen, &unclear, due - 1).is_empty());
+        let mut seen: Doctor = serde_json::from_value(serde_json::to_value(seen).unwrap()).unwrap();
+        for (time, name) in [(due, "one"), (due + due / 2, "two")] {
+            let wake = turned_red(&mut seen, &both, time);
+            assert_eq!(wake.len(), 1);
+            assert!(wake[0].contains(&format!("still red, plugin `{name}`")));
+        }
+    }
+
+    #[test]
+    fn a_saved_peer_plugin_error_keeps_its_identity_and_reminder_on_upgrade() {
+        let mut seen: Doctor = serde_json::from_value(json!({
+            "red":["bundle: plugin `calendar`: invalid skill /PRIVATE",
+                   "bundle: failing check(s): plugins_and_skills_valid, hooks_load"],
+            "said_ms": 0
+        }))
+        .unwrap();
+        let due = SAY_AGAIN.as_millis() as u64;
+        let line = |says: &str| json!({"area":"bundle","ok":false,"says":says});
+        let same = [
+            line("plugin `calendar`: different wording"),
+            line("failing check(s): hooks_load"),
+        ];
+        assert!(turned_red(&mut seen, &same, due - 1).is_empty());
+        let saved = serde_json::to_string(&seen).unwrap();
+        assert!(!saved.contains("PRIVATE"));
+        let mut seen: Doctor = serde_json::from_str(&saved).unwrap();
+        let current = [
+            line("plugin `calendar`: invalid skill /PRIVATE"),
+            line("plugin `mail`: invalid skill /PRIVATE"),
+        ];
+        let wake = turned_red(&mut seen, &current, due);
+        assert_eq!(wake.len(), 2);
+        assert!(wake[0].contains("still red, plugin `calendar`"));
+        assert!(wake[1].contains("plugin `mail`") && !wake[1].contains("still red"));
+        assert!(wake[1].contains("invalid skill: /PRIVATE"));
+    }
+
+    #[test]
+    fn a_notice_saved_under_the_loaders_words_keeps_its_time_under_the_plugins_name() {
+        let says = "plugin `calendar`: invalid skill /PRIVATE";
+        let old = format!("bundle: {says}");
+        let mut seen: Doctor = serde_json::from_value(json!({
+            "red":[old], "notices":{(old.as_str()):{"id":warning_id("other", &old),
+                "local_ms":5, "pending":"peer-doctor-5", "after_ms":null}}
+        }))
+        .unwrap();
+        let lines = [json!({"area":"bundle","ok":false,"says":says})];
+        let due = 5 + SAY_AGAIN.as_millis() as u64;
+        let none = BTreeMap::new();
+        assert!(red_notices(&mut seen, &lines, due - 1, "other", &none).is_empty());
+        let again = red_notices(&mut seen, &lines, due, "other", &none);
+        assert_eq!(again.len(), 1);
+        assert!(again[0].text.contains("still red, plugin `calendar`"));
+        let key = "bundle: plugins_and_skills_valid:calendar";
+        assert_eq!(again[0].id, warning_id("other", key));
+    }
+
+    #[test]
+    fn an_unread_plugin_check_leaves_the_rest_of_the_bundle_read() {
+        let hooks = "bundle: failing check(s): hooks_load";
+        let plugin = "bundle: plugins_and_skills_valid:fake-1";
+        let heard = BTreeMap::from([hooks, plugin].map(|key| (warning_id("other", key), 10)));
+        let mut seen = Doctor::default();
+        let unread = [
+            json!({"area":"bundle","ok":false,"unread":true,"says":"unknown",
+            "problem":"plugins_and_skills_valid"}),
+        ];
+        assert_eq!(
+            red_notices(&mut seen, &unread, 20, "other", &heard).len(),
+            1
+        );
+        seen.read_ms = Some(20);
+        let both = [
+            json!({"area":"bundle","ok":false,"says":"failing check(s): hooks_load"}),
+            json!({"area":"bundle","ok":false,"says":"fake-1",
+                "problem":"plugins_and_skills_valid:fake-1"}),
+        ];
+        // The other copy's note on hooks is from before they were last read as fine.
+        let fresh = red_notices(&mut seen, &both, 30, "other", &heard);
+        assert_eq!(fresh.len(), 1);
+        assert!(fresh[0].text.contains("hooks_load"));
+    }
+
+    #[test]
+    fn a_peers_download_on_its_way_keeps_only_its_own_plugin_told() {
+        let line = |name: &str, ok: bool| {
+            json!({"area":"bundle","ok":ok,"unread":ok,"says":name,
+                "problem":format!("plugins_and_skills_valid:{name}")})
+        };
+        let mut seen = Doctor::default();
+        let both = [line("fake-1", false), line("fake-10", false)];
+        assert_eq!(turned_red(&mut seen, &both, 0).len(), 2);
+        assert!(turned_red(&mut seen, &[line("fake-1", true)], 1).is_empty());
+        // fake-1 was still told of; fake-10 had recovered, so its failure is news.
+        assert_eq!(turned_red(&mut seen, &both, 2), ["- bundle: fake-10."]);
+    }
+
+    #[test]
+    fn a_plugin_that_runs_without_its_hooks_is_not_told_on_every_read() {
+        let line = json!({"area":"bundle","ok":false,"fix":"reinstall it",
+            "says":"plugin `fake-1` is on, but turns run without its hooks: invalid"});
+        let mut seen = Doctor::default();
+        assert_eq!(
+            turned_red(&mut seen, std::slice::from_ref(&line), 0).len(),
+            1
+        );
+        assert!(turned_red(&mut seen, &[line], 1).is_empty());
+    }
+
+    #[test]
+    fn later_plugin_notices_do_not_inherit_the_peer_reminder_deadline() {
+        let plugin = |name| {
+            json!({"area":"bundle","ok":false,
+            "problem":format!("plugins_and_skills_valid:{name}"),"says":name})
+        };
+        let mail = json!({"area":"mail","ok":false,"says":"off"});
+        let mut seen = Doctor::default();
+        let due = SAY_AGAIN.as_millis() as u64;
+        assert_eq!(
+            turned_red(&mut seen, &[mail.clone(), plugin("fake-1")], 0).len(),
+            2
+        );
+        let both = [mail, plugin("fake-1"), plugin("fake-2")];
+        let late = due - 60_000;
+        assert_eq!(turned_red(&mut seen, &both, late), ["- bundle: fake-2."]);
+        let mut seen: Doctor = serde_json::from_value(serde_json::to_value(seen).unwrap()).unwrap();
+        assert_eq!(
+            turned_red(&mut seen, &both, due),
+            ["- mail: still red, off.", "- bundle: still red, fake-1."]
+        );
+        assert_eq!(
+            turned_red(&mut seen, &both, due + late),
+            ["- bundle: still red, fake-2."]
+        );
+        assert!(turned_red(&mut seen, &[], due * 2).is_empty());
+        assert!(seen.notices.is_empty());
+    }
 
     #[test]
     fn peer_reminders_keep_the_first_notice_but_skip_fixes_that_need_a_person()

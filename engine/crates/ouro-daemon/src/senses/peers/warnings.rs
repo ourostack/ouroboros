@@ -1,7 +1,9 @@
 //! Only finished warnings go into a copy's note. The fleet doctor writes before posting a
 //! turn, and the watch queues a task that may not run until after another copy has finished.
 
-use super::{Doctor, SAY_AGAIN, doctor_said, red_prompt, remember, remembered, say_again};
+use super::{
+    Doctor, SAY_AGAIN, doctor_said, last_read, red_prompt, remember, remembered, say_again,
+};
 use crate::Daemon;
 use crate::heart::copies::SILENT;
 use ouro_arc::{ArcStore, ScheduledTask};
@@ -113,8 +115,8 @@ struct FleetRead {
 }
 
 impl FleetRead {
-    fn last_read(&self, area: &str) -> Option<u64> {
-        self.unread.get(area).copied().unwrap_or(Some(self.at_ms))
+    fn last_read(&self, what: &str) -> Option<u64> {
+        last_read(&self.unread, what, Some(self.at_ms))
     }
 }
 
@@ -127,12 +129,12 @@ impl FleetReads {
 
     pub fn last_clear(&self, agent: &str, id: &str) -> Option<u64> {
         let previous = self.0.get(&agent.to_lowercase())?;
-        let area = id.split_once(' ')?.1.split_once(':')?.0;
+        let problem = id.split_once(' ')?.1;
         previous
             .red
             .get(id)
             .copied()
-            .unwrap_or_else(|| previous.last_read(area))
+            .unwrap_or_else(|| previous.last_read(problem))
     }
 
     pub fn observe(
@@ -162,9 +164,9 @@ impl FleetReads {
         }
         let previous = self.0.get(&agent);
         let unread = missing
-            .map(|area| {
-                let at = previous.and_then(|read| read.last_read(&area));
-                (area, at)
+            .map(|scope| {
+                let at = previous.and_then(|read| read.last_read(&scope));
+                (scope, at)
             })
             .collect();
         self.0.insert(agent, FleetRead { at_ms, red, unread });

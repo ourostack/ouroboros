@@ -736,8 +736,10 @@ fn skipped_manual(scan: &Scan, report: &Value, lines: &[Line]) -> Vec<Value> {
         .iter()
         .any(|d| d["code"] == "sense_sends_unconfirmed");
     for d in findings {
-        // The same send, as in plain doctor's lines.
-        if sends_on_a_sense && d["code"] == "outbound_send_unresolved" {
+        // The per-plugin lines below say it, each with its own fix.
+        if ouro_daemon::nerves::plugin_health::plugin_error(d)
+            || (sends_on_a_sense && d["code"] == "outbound_send_unresolved")
+        {
             continue;
         }
         let severity = d["severity"].as_str().unwrap_or_default();
@@ -762,10 +764,13 @@ fn skipped_manual(scan: &Scan, report: &Value, lines: &[Line]) -> Vec<Value> {
             message == l.says || message.strip_prefix(&format!("{}: ", l.area)) == Some(&l.says)
         })
     };
-    for l in lines.iter().filter(|l| !l.ok && !found(l)) {
+    for l in lines
+        .iter()
+        .filter(|l| !l.ok && (l.plugin_fault() || !found(l)))
+    {
         let actor = l.actor.as_deref().unwrap_or("agent-runnable");
         out.push(json!({
-            "code": l.area,
+            "code": if l.plugin_fault() { "plugin_not_loaded" } else { &l.area },
             "severity": "error",
             "actor": actor,
             "message": l.says,
@@ -1238,6 +1243,27 @@ mod tests {
         );
         assert_eq!(past_this_command(ask_first), Some("check its service"));
         assert_eq!(past_this_command("sign in"), None);
+    }
+
+    #[test]
+    fn a_plugin_left_for_the_agent_has_one_explanation_and_repair() {
+        let mut data = serde_json::json!({
+            "checks": [{"check": "plugins_and_skills_valid", "ok": false}],
+            "plugin_diagnostics": ["plugin `test`: invalid skill /x/SKILL.md: missing `name`"],
+            "diagnostics": [{"severity": "error", "code": "plugin_not_loaded",
+                "message": "plugin `test`: invalid skill /x/SKILL.md: missing `name`", "repair": "GENERIC"}],
+        });
+        let lines = super::judge(&mut data);
+        let left = skipped_manual(&Scan::default(), &data, &lines);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0]["code"], "plugin_not_loaded");
+        let printed = super::skipped_lines(&left).join("\n");
+        assert!(
+            printed.contains("plugin `test` has an invalid skill: /x/SKILL.md: missing `name`")
+                && printed.contains("restore its pinned copy"),
+            "{printed}"
+        );
+        assert!(!printed.contains("GENERIC"));
     }
 
     /// A sense off the daemon is restarted; a connected one is asked to repair itself, and
