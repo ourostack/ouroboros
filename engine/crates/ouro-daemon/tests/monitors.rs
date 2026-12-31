@@ -2083,10 +2083,11 @@ fn a_job_the_machines_restart_ended_is_started_again_and_any_other_end_is_told()
         assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
         let job_id = w.record(&id).job_id;
         if before_boot {
-            let exit = w.root.join("state/jobs").join(job_id).join("exit");
-            let exit = std::fs::File::options().write(true).open(exit).unwrap();
-            exit.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
-                .unwrap();
+            let dir = w.root.join("state/jobs").join(job_id);
+            ended_long_ago(&dir);
+            if cfg!(unix) {
+                std::fs::write(dir.join("boot"), "00000000-0000-0000-0000-000000000000").unwrap();
+            }
         }
         Some(id)
     };
@@ -2106,6 +2107,37 @@ fn a_job_the_machines_restart_ended_is_started_again_and_any_other_end_is_told()
     let monitor = w.record(&shut_down);
     assert_eq!(monitor.relaunches, 1);
     assert_ne!(monitor.job_id, first_job);
+}
+
+fn ended_long_ago(job_dir: &std::path::Path) {
+    let exit = std::fs::File::options()
+        .write(true)
+        .open(job_dir.join("exit"))
+        .unwrap();
+    exit.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_clock_step_is_no_restart_and_a_job_with_no_boot_recorded_goes_by_the_times() {
+    let w = world();
+    let ended = |keep_boot: bool| {
+        let id = w.monitor("kill -TERM $$", json!({"wake_on": "exit"}))?;
+        assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+        let dir = w.root.join("state/jobs").join(w.record(&id).job_id);
+        ended_long_ago(&dir);
+        if !keep_boot {
+            std::fs::remove_file(dir.join("boot")).unwrap();
+        }
+        Some(id)
+    };
+    let Some(stepped) = ended(true) else {
+        return;
+    };
+    let older = ended(false).unwrap();
+    assert_eq!(w.scheduler.tick().monitors_fired, [stepped]);
+    assert_eq!(w.record(&older).relaunches, 1);
 }
 
 /// macOS killed the watch's command and left the job's shell, so the watch ended as if it had finished.
