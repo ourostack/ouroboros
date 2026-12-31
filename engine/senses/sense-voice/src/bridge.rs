@@ -356,6 +356,8 @@ struct Replies {
     /// The responses the model is making by itself, by its own ids, and whether any of each has
     /// been played.
     own: HashMap<String, bool>,
+    /// Those of them that were called off, which nobody hears.
+    called_off: HashSet<String>,
 }
 
 impl Replies {
@@ -364,6 +366,13 @@ impl Replies {
             .values()
             .map(|reply| &reply.id)
             .chain(self.requested.keys())
+    }
+
+    /// Whether `frame` asks for a reply that the drop of an earlier socket already ended.
+    fn has_ended(&self, frame: &Value) -> bool {
+        let ours = frame["response"]["metadata"]["ouro_response_id"].as_str();
+        frame["type"] == "response.create"
+            && ours.is_some_and(|id| !self.requested.contains_key(id))
     }
 }
 
@@ -459,13 +468,17 @@ impl Leg {
     /// of yet. No more of its sound goes out.
     fn call_off(&self, all: bool) {
         let mut off = vec![];
-        lock(&self.replies).own.retain(|id, played| {
-            let stays = *played && !all;
-            if !stays {
-                off.push(id.clone());
-            }
-            stays
-        });
+        {
+            let mut replies = lock(&self.replies);
+            replies.own.retain(|id, played| {
+                let stays = *played && !all;
+                if !stays {
+                    off.push(id.clone());
+                }
+                stays
+            });
+            replies.called_off.extend(off.iter().cloned());
+        }
         for id in off {
             let _ = self.send_model(json!({"type": "response.cancel", "response_id": id}));
         }
@@ -1256,12 +1269,17 @@ fn run_leg(
                 emit(inner, leg, "model_link_restored", Level::Info, None);
                 if leg.talks {
                     // What was meant for the last session means nothing to this one, which is
-                    // told all of it anew. The caller's words still count, after that.
-                    let words: Vec<Value> = from_sense
+                    // told all of it anew. The caller's words still count, after that, and so do
+                    // the agent's, which it was given to say.
+                    let counts = |frame: &Value| {
+                        let gives = &frame["response"]["metadata"]["ouro_response_id"];
+                        frame["type"] == "input_audio_buffer.append" || gives.is_string()
+                    };
+                    let still: Vec<Value> = from_sense
                         .try_iter()
-                        .filter(|frame| frame["type"] == "input_audio_buffer.append")
+                        .filter(|frame| counts(frame) && !lock(&leg.replies).has_ended(frame))
                         .collect();
-                    for frame in events.catch_up(&leg.call_id).iter().chain(&words) {
+                    for frame in events.catch_up(&leg.call_id).iter().chain(&still) {
                         let _ = ws.write(Message::text(frame.to_string()));
                     }
                     let _ = ws.flush();
@@ -1300,12 +1318,7 @@ fn pump(
         loop {
             match from_sense.try_recv() {
                 Ok(frame) => {
-                    // The last socket's drop already ended this reply: it is not said now.
-                    if frame["type"] == "response.create"
-                        && let Some(ours) =
-                            frame["response"]["metadata"]["ouro_response_id"].as_str()
-                        && !lock(&leg.replies).requested.contains_key(ours)
-                    {
+                    if lock(&leg.replies).has_ended(&frame) {
                         continue;
                     }
                     if ws.write(Message::text(frame.to_string())).is_err() {
@@ -1337,6 +1350,11 @@ fn pump(
 /// sense.
 fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEvents) {
     let ty = event.get("type").and_then(Value::as_str).unwrap_or("");
+    // Neither its words nor the tools it called count.
+    let part_of = event["response_id"].as_str();
+    if part_of.is_some_and(|id| lock(&leg.replies).called_off.contains(id)) {
+        return;
+    }
     match ty {
         "response.created" => {
             let response = event.get("response");
@@ -1442,7 +1460,11 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
                     .filter(|reply| !replies.cancelled.remove(&reply.id))
             };
             let status = response["status"].as_str().unwrap_or("");
-            let own = lock(&leg.replies).own.remove(model_id);
+            let own = {
+                let mut replies = lock(&leg.replies);
+                replies.called_off.remove(model_id);
+                replies.own.remove(model_id)
+            };
             if own == Some(true) {
                 let cut = if status == "completed" { "" } else { CUT_SHORT };
                 leg.mark(&format!("{cut}{}", own_id(model_id)));

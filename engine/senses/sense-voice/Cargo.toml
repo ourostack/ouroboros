@@ -17,6 +17,7 @@ name = "sense-voice"
 path = "src/main.rs"
 
 [dependencies]
+ouro-sandbox.workspace = true
 ouro-sense-sdk.workspace = true
 ouro-voice-sense.workspace = true
 base64 = "0.22"

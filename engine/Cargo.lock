@@ -1842,6 +1842,7 @@ dependencies = [
  "base64 0.22.1",
  "httparse",
  "icu_normalizer",
+ "ouro-sandbox",
  "ouro-sense-sdk",
  "ouro-voice-sense",
  "rustfft",

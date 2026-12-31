@@ -510,7 +510,7 @@ impl VoiceHandler {
             let (id, question, said) = talk.question(now)?;
             let key = format!("voice:ask:{call_id}:{id}");
             let text = format!(
-                "[your voice asks: \"{question}\" What you write next goes to it as the answer, so look first if you need to. Said on the call since you last heard:]"
+                "[your voice asks: \"{question}\" It is telling them that you're checking, so look first if you need to. What you write at the end of your turn goes to it as the answer: write it here, not with send_message. Said on the call since you last heard:]"
             );
             let mut asks = voice_says(call_id, talk.caller()?, key, text, &said, now_ms());
             // In a turn of its own, so that the reply's key names it: see [`asked_in`].
@@ -535,7 +535,11 @@ impl VoiceHandler {
             theirs.map(|(id, _)| id.clone()).collect()
         };
         for call_id in &held {
+            self.hear_the_rest(call_id);
             self.talk_lost(call_id);
+        }
+        for call_id in &held {
+            self.wait_written(call_id);
             self.tell_the_end(client, call_id);
         }
         if !held.is_empty() {
@@ -635,7 +639,16 @@ impl VoiceHandler {
         }
     }
 
-    /// Waits for what they said last to be written down, if they hung up before it was. It can
+    /// The call ends while they may be in the middle of saying something. The model's own ear waits
+    /// for a pause that no longer comes.
+    fn hear_the_rest(&self, call_id: &str) {
+        if self.talk(call_id, |talk| talk.broke_off()) == Some(true) {
+            let heard = json!({"type": "input_audio_buffer.commit"});
+            let _ = self.control.tell_model(call_id, heard);
+        }
+    }
+
+    /// Waits for what they said last to be written down, if the call ended before it was. It can
     /// only be while the model is still there.
     pub(crate) fn wait_written(&self, call_id: &str) {
         let unwritten = |talks: &mut HashMap<String, Talk>| {
@@ -797,7 +810,8 @@ impl VoiceHandler {
     }
 
     /// Lets the model talk to a caller once the host has let them in. One it doesn't is a call
-    /// without the model from then on: the host hears all they say, and ends it.
+    /// without the model from then on: the host hears all they say, and ends it. So is one it failed
+    /// on before it let them in. Failing on a later question says nothing about who they are.
     fn hear_from_host(&self, client: &Arc<SenseClient>, call_id: &str) {
         let answer = {
             let mut calls = lock(&self.calls);
@@ -807,8 +821,10 @@ impl VoiceHandler {
             };
             answer
         };
+        let known = || lock(&self.talks).get(call_id).is_some_and(Talk::is_let_in);
         match answer {
             Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) if known() => {}
             Ok(true) => {
                 self.talk(call_id, |talk| talk.let_in(Instant::now()));
             }
@@ -934,6 +950,11 @@ impl VoiceHandler {
             let Some(opening) = &mut call.opening else {
                 return;
             };
+            // Kept until the host has said whether they are let in: if the model loses the call, it
+            // is how the agent hears of it.
+            if talks && call.let_in.is_some() && opening.is_over().is_some() {
+                return;
+            }
             let due = opening.due();
             if talks && let Some(said) = opening.is_over() {
                 call.opening = None;
@@ -1277,11 +1298,8 @@ impl VoiceHandler {
             STREAM_CLOSED => THEM,
             _ => "you",
         };
-        // Its own ear waits for a pause that no longer comes.
-        let broke_off = self.talk(call_id, |talk| talk.broke_off());
-        if who == THEM && broke_off == Some(true) {
-            let heard = json!({"type": "input_audio_buffer.commit"});
-            let _ = self.control.tell_model(call_id, heard);
+        if who == THEM {
+            self.hear_the_rest(call_id);
         }
         self.talk(call_id, |talk| talk.ended(who, Instant::now()));
         let teardown = call.floor.request_hangup();
@@ -1609,13 +1627,14 @@ impl SenseHandler for VoiceHandler {
         let asked = asked_in(&p.idempotency_key, &p.conversation_id);
         // On a call the model holds, it is told: they hear what it makes of it.
         let told = self.talk(&p.conversation_id, |talk| {
-            if p.composed_ui.is_some() && talk.takes_no_card() {
+            let now = Instant::now();
+            if p.composed_ui.is_some() && talk.turns_down_card(asked, now) {
                 return Err(RpcError::new(
                     code::TERMINAL,
                     "Nobody saw this card: the voice is holding the call by itself, and whoever is on it can't approve anything there",
                 ));
             }
-            Ok(talk.reply(asked, &p.idempotency_key, &text, Instant::now()))
+            Ok(talk.reply(asked, &p.idempotency_key, &text, now))
         });
         let told = told.transpose()?;
         let done = match told.flatten() {

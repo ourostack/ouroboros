@@ -212,6 +212,23 @@ impl VoiceSense {
         self.shutdown.wait(for_up_to)
     }
 
+    /// Runs until the host shuts the sense down, or whatever started this process ends it with a
+    /// signal, as a restart does. Either way it stops as [`Self::stop`] does.
+    pub fn run(self) {
+        ouro_sandbox::watch_for_stop();
+        let shutdown = Arc::clone(&self.shutdown);
+        let mut sense = Some(self);
+        let mut stop = || {
+            if let Some(sense) = sense.take() {
+                sense.stop();
+            }
+        };
+        while !shutdown.wait(Duration::from_millis(100)) {
+            ouro_sandbox::stop_if_told(&mut stop);
+        }
+        stop();
+    }
+
     pub fn stop(mut self) {
         if let Some(s) = self.server.take() {
             s.stop();
