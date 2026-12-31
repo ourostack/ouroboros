@@ -806,7 +806,7 @@ fn a_held_send_holds_up_its_own_chat_and_no_other() {
 }
 
 #[test]
-fn a_send_whose_turn_comes_too_late_is_refused_and_never_made() {
+fn a_send_whose_turn_comes_too_late_is_refused_and_goes_once_when_asked_again() {
     let c = Chats::start();
     c.send(1, "held", "first", Some(60_000));
     c.started.recv_timeout(T).unwrap();
@@ -820,6 +820,11 @@ fn a_send_whose_turn_comes_too_late_is_refused_and_never_made() {
     let late = c.host.recv_response(2, T).unwrap().unwrap_err();
     assert_eq!(late.data, Some(json!({"nothing_sent": true})));
     assert_eq!(c.began(), ["first", "other"]);
+    // Asked again under the same key, it goes out, and only then.
+    c.send(4, "held", "late", None);
+    c.go.send(()).unwrap();
+    assert!(matches!(c.host.recv_response(4, T), Some(Ok(_))));
+    assert_eq!(c.began(), ["first", "other", "late"]);
 }
 
 #[test]
