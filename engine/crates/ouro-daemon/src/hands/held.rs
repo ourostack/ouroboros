@@ -22,6 +22,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 /// Kept when the turn that has a message back stops for an approval ([`ArcStore::record_held`]):
 /// the session it runs in.
 const WAITS: &str = "waits";
+/// Kept of such an approval, by its own id, before it is used: the task that brought the message.
+const ASKED_BY: &str = "asked-by";
 /// Kept once it is on record that nobody answered that approval.
 const UNANSWERED: &str = "unanswered";
 /// Kept when that turn ended without a sure send and the message's writer is on another machine:
@@ -198,6 +200,23 @@ pub(crate) fn waits(
         Some(id) => store.record_held(id, WAITS, &json!(session), now_ms),
         None => Ok(()),
     }
+}
+
+/// Keeps that the approval `checkpoint` is one that the turn asked for which task `task` gave its
+/// message back.
+pub(crate) fn asked_by(
+    store: &ArcStore,
+    checkpoint: &str,
+    task: &str,
+    now_ms: u64,
+) -> ouro_arc::Result<()> {
+    store.record_held(checkpoint, ASKED_BY, &json!(task), now_ms)
+}
+
+/// Whether a turn that had a message back asked for the approval `checkpoint`, once one was
+/// decided or ran out.
+pub(crate) fn is_asked(store: &ArcStore, checkpoint: &str) -> ouro_arc::Result<bool> {
+    Ok(store.held(checkpoint, ASKED_BY)?.is_some())
 }
 
 /// The id and name of the machine the message `id` was written on, when it is known here now.
@@ -436,6 +455,8 @@ impl HeldMessages {
         let back = store.held(id, HELD_BACK)?.unwrap_or_default();
         let field = |name: &str| back[name].as_str().unwrap_or_default();
         if let Some(writer) = at_home(field("from")) {
+            // The reason can quote the chat, and the writer is another session.
+            let why = ouro_core::redact::hide_link_keys(why);
             let guidance = format!(
                 "Your message for `{}` {became}. Someone wrote there first, so a turn on this \
                  machine judged it again.\n\n> {}\n\nWhat that turn said: {why}",
@@ -625,6 +646,7 @@ mod tests {
 
     const TASK: &str = "moved-on-ab12";
     const WRITER: &str = "cli:here";
+    const LINK: &str = "https://plans.example/s/Zk3vQ9xLw2RtY7uBn5Hd8KpC/week";
 
     /// A store with message `ab12` back from chat `c1`.
     fn with_one_back(dir: &std::path::Path) -> ArcStore {
@@ -665,7 +687,15 @@ mod tests {
 
     fn outcome(held: &HeldMessages, store: &ArcStore) -> Value {
         let run = lock(&held.back)[WRITER].last().unwrap().run;
-        (held.end(store, TASK, WRITER, run, Some("no use now"), 90)).unwrap();
+        (held.end(
+            store,
+            TASK,
+            WRITER,
+            run,
+            Some(&format!("no use now: {LINK}")),
+            90,
+        ))
+        .unwrap();
         store.held("ab12", HELD_END).unwrap().unwrap()["outcome"].clone()
     }
 
@@ -920,6 +950,7 @@ mod tests {
                 let said = tell["guidance"].as_str().unwrap();
                 assert!(said.contains("Which train?") && said.contains("no use now"));
                 assert_eq!(said.contains("wasn't sent"), sent.is_none(), "{said}");
+                assert!(!said.contains(LINK), "{said}");
             }
         }
     }
