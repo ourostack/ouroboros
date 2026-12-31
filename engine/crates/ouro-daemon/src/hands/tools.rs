@@ -192,6 +192,13 @@ fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
 
 const ALREADY_HANDED: &str = "already handed over by this same call; don't resend it";
 
+/// Why a job's message to a chat went nowhere.
+fn nobody_to_tell(sense: &str, conversation_id: &str) -> String {
+    format!(
+        "nothing was sent: nobody you know has written in {conversation_id} on {sense}, and it isn't named after anyone in your friends. Give what you have to the chat that asked for this job, or use a chat where the person has written"
+    )
+}
+
 /// What `send_message` says of a message the turn running in that chat was given to say.
 fn handed_over(sense: &str, conversation_id: &str, note: &str) -> String {
     json!({
@@ -1368,14 +1375,16 @@ impl DaemonTools {
             && sense != receipts::PEERS
             && crate::heart::hand_off::of_job(host.store(), &ctx.session_id)
             && unsent().map_err(|e| e.to_string())?
-            && let Some(mut asked) = crate::heart::hand_off::asked_in(
+        {
+            let asked = crate::heart::hand_off::asked_in(
                 host.store(),
                 &ctx.session_id,
                 sense,
                 conversation_id,
-            )
-            .or_else(|| host.person_in(sense, conversation_id))
-        {
+            );
+            let mut asked = asked
+                .or_else(|| host.person_in(sense, conversation_id))
+                .ok_or_else(|| nobody_to_tell(sense, conversation_id))?;
             if let Some(id) = to.in_reply_to {
                 asked.transport_meta["reply_to"] = json!({"message_id": id});
             }

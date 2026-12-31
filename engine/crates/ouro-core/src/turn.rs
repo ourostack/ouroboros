@@ -6086,6 +6086,10 @@ fn drive(
         deps.cancel.set_ready(true);
         // A continuation streams straight on from the cut-off text, with no step separator.
         let mut separate = emitted_prior_step && !continuing;
+        // What answers only news is shown once no person has written meanwhile. A continuation
+        // belongs to words already saved, so it is finished.
+        let held = deps.cancel.only_news() && !continuing && steps_left;
+        let mut overtaken;
         let mut response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             let sent = match deps.model.complete(&request, deps.cancel) {
@@ -6157,14 +6161,15 @@ fn drive(
                         cb(chunk);
                     };
                     // Every step may be silent, even after the chat has seen a progress update.
-                    let mut checking = cfg.rest_enabled || continuing;
+                    let mut checking = held || cfg.rest_enabled || continuing;
                     let resp = collect_response_streaming(stream, |chunk| {
                         if checking {
                             pending.push_str(chunk);
-                            checking = match &so_far {
-                                Some(so_far) => may_restart(so_far, &pending),
-                                None => crate::may_become_silent(&pending),
-                            };
+                            checking = held
+                                || match &so_far {
+                                    Some(so_far) => may_restart(so_far, &pending),
+                                    None => crate::may_become_silent(&pending),
+                                };
                             if !checking {
                                 emit(without_restart(so_far.as_deref(), &pending));
                             }
@@ -6172,7 +6177,11 @@ fn drive(
                             emit(chunk);
                         }
                     });
-                    if checking && resp.is_ok() && (continuing || !crate::is_silent_reply(&pending))
+                    overtaken = held && deps.cancel.person_before_news();
+                    if checking
+                        && !overtaken
+                        && resp.is_ok()
+                        && (continuing || !crate::is_silent_reply(&pending))
                     {
                         emit(without_restart(so_far.as_deref(), &pending));
                     }
@@ -6189,7 +6198,11 @@ fn drive(
                     }
                     resp
                 }
-                None => collect_response(stream),
+                None => {
+                    let resp = collect_response(stream);
+                    overtaken = held && deps.cancel.person_before_news();
+                    resp
+                }
             };
             match response_res {
                 Ok(resp) => break resp,
@@ -6224,6 +6237,11 @@ fn drive(
                 .attr("step", breaker.steps())
                 .attr("output_tokens", response.usage.output_tokens),
         );
+        if overtaken {
+            deps.telemetry
+                .emit(event(deps, cfg, "news_reply_overtaken", Level::Info));
+            continue;
+        }
         crate::message::keep_only_said(&mut response.blocks, continuing);
         let first = response.blocks.iter_mut().find_map(|b| match b {
             ContentBlock::Text { text, .. } => Some(text),

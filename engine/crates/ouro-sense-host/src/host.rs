@@ -591,6 +591,8 @@ struct Turn {
     /// ([`Host::turn_spoke`]).
     spoken_through: usize,
     notes: ouro_core::SteerNotes,
+    /// Whether it was refused what it read together, news among it (see [`Host::read_alone`]).
+    mixed: bool,
     /// The message it opened with, without the rest of its quick burst (see [`Host::gather`]).
     opening: Job,
     /// Where what it answers was asked, when that was another message: it goes on after an approval.
@@ -700,6 +702,7 @@ impl Turn {
             waits: false,
             stopped: false,
             notes: Default::default(),
+            mixed: false,
             opening: job.clone(),
             asked_in: None,
             tell: None,
@@ -743,10 +746,16 @@ impl Turn {
 
     /// Whether `job` comes from the person this turn answers, through the same sense, in the
     /// same session. A handed message the turn may not read is no one's: it holds nothing up. News
-    /// joins only a turn that runs at the trust it would get in one of its own.
+    /// joins only a turn that runs at the trust it would get in one of its own. A message read
+    /// again alone joins only what it was sent in one burst with, and no news joins it.
     fn same_voice(&self, job: &Job, ck: &str) -> bool {
+        let joins = match job.key.ends_with(ALONE) {
+            true => job.burst.as_ref() == Some(&self.key),
+            false => !job.is_news() || !self.key.ends_with(ALONE),
+        };
         let trust = |(bound, effective)| Handed::trust_of(&job.params).min(bound) == effective;
-        (!job.is_news() || self.trust.is_none_or(trust))
+        joins
+            && (!job.is_news() || self.trust.is_none_or(trust))
             && (job.steer.is_some() || !job.is_handed())
             && job.sense_id == self.sense_id
             && job.params.sender_external_id == self.sender
@@ -799,8 +808,12 @@ impl Mailbox {
             let lines: Vec<String> = lines.collect();
             let pictures = job.read().filter_map(|file| file.picture.as_ref());
             let pictures = pictures.map(|(_, block)| block.clone()).collect();
-            let sent_ms = job.params.sent_at;
-            self.token.steer_said(lines.join("\n"), pictures, sent_ms);
+            if job.is_news() {
+                self.token.steer_with(lines.join("\n"), pictures);
+            } else {
+                let sent_ms = job.params.sent_at;
+                self.token.steer_said(lines.join("\n"), pictures, sent_ms);
+            }
         }
         self.steers.push(Some(job));
     }
@@ -942,6 +955,10 @@ impl Conv {
             // With no mailbox, what waits runs next as its own turns.
             token.cancel();
             return 0;
+        }
+        let mut opened = std::iter::once(&self.turn.opening).chain(&self.turn.absorbed);
+        if opened.all(Job::is_news) {
+            token.opens_with_news();
         }
         self.turn.mailbox = Some(Mailbox {
             token,
@@ -1399,6 +1416,9 @@ fn under(line: Option<&str>, words: String) -> String {
         None => words,
     }
 }
+
+/// Ends the key of a message that is read again, once, without what it was refused together with.
+const ALONE: &str = "#alone";
 
 fn inbound_key(sense_id: &str, p: &InboundParams) -> String {
     format!("{sense_id}:{}:{}", p.transport, p.idempotency_key)
@@ -2066,13 +2086,17 @@ impl Host {
 
     /// Whether what is trusted at `at` can wait in a chat of `sense` for `person` to be told.
     fn may_hear(&self, sense: &str, person: &InboundParams, at: Trust) -> bool {
+        !["voice", "ahp", "cli", "mcp"].contains(&sense) && self.knows(sense, person, at)
+    }
+
+    /// Whether `person`, writing in a chat of `sense`, is trusted at `at` or above.
+    fn knows(&self, sense: &str, person: &InboundParams, at: Trust) -> bool {
         let Some(binding) = self.inner.config.binding(sense) else {
             return false;
         };
         let vouched = || self.sense_vouches(sense, person).unwrap_or(false);
-        !["voice", "ahp", "cli", "mcp"].contains(&sense)
-            && identity::bind_inbound(binding, &self.inner.friends, person, vouched)
-                .is_ok_and(|bound| bound.effective >= at)
+        identity::bind_inbound(binding, &self.inner.friends, person, vouched)
+            .is_ok_and(|bound| bound.effective >= at)
     }
 
     /// Whether `sense` is set up here, connected or not.
@@ -2085,11 +2109,33 @@ impl Host {
         self.chat_person(&transport, &self.address_now(&transport, chat))
     }
 
-    /// The last to write in a chat of `sense`, when the agent knows them, as [`relay::asked`] has
-    /// them.
+    /// Who to tell in a chat of `sense`, when the agent knows them, as [`relay::asked`] has them:
+    /// the last to write there, or whoever the chat is named after when nobody has. A call or a
+    /// terminal hears only while its turn runs.
     pub fn person_in(&self, sense: &str, chat: &str) -> Option<InboundParams> {
-        let person = self.last_in(sense, chat)?;
-        (self.may_hear(sense, &person, Trust::Acquaintance)).then(|| relay::asked(&person))
+        let transport = self.unprompted_transport(sense);
+        let chat = self.address_now(&transport, chat);
+        let named = || {
+            let sender = chat.rsplit(";-;").next()?;
+            self.inner.friends.lookup(&transport, sender)?;
+            Some(InboundParams {
+                idempotency_key: String::new(),
+                transport: transport.clone(),
+                conversation_id: chat.clone(),
+                thread_id: None,
+                sender_external_id: sender.into(),
+                sent_at: 0,
+                content_blocks: Vec::new(),
+                attachments: Vec::new(),
+                transport_meta: json!({}),
+            })
+        };
+        let person = self.chat_person(&transport, &chat).or_else(named)?;
+        let ck = conv_key(&transport, &chat);
+        let running = lock(&self.inner.convs).running.contains_key(&ck);
+        let hears = self.may_hear(sense, &person, Trust::Acquaintance)
+            || running && self.knows(sense, &person, Trust::Acquaintance);
+        hears.then(|| relay::asked(&person))
     }
 
     /// Puts what another of the agent's sessions has for a chat into it, as a message to whoever
@@ -2648,6 +2694,7 @@ impl Host {
              AND json_extract(payload, '$.params.conversation_id') = ?2 \
              AND json_extract(payload, '$.params.transport_meta.{meta}') IS NULL \
              AND (?3 = '' OR json_extract(payload, '$.params.thread_id') = ?3) \
+             AND idempotency_key NOT LIKE '%{ALONE}' \
              ORDER BY seq DESC LIMIT 1",
             meta = relay::RELAY_META,
         );
@@ -4917,12 +4964,22 @@ impl Host {
                 let store = &self.inner.store;
                 let key = ctx.origin.key.clone();
                 let now = self.now();
+                // An answer to an approval is used up, so it isn't read again.
+                let decided = ctx.job.key != key;
+                let again = match self.read_alone(ck, !already_sent && !decided) {
+                    Ok(again) => again,
+                    Err(e) => {
+                        self.alert("refusal_not_recorded", &key, &e);
+                        return false;
+                    }
+                };
+                let split = !again.is_empty() && !decided;
                 // A2A carries replies as plain text. Only once the provider has explicitly
                 // refused, don't answer another agent's identical receipt with one of our own.
                 let receipt = ctx.job.sense_id == "a2a"
                     && ctx.job.params.attachments.is_empty()
                     && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if crate::runner::is_refusal_reply(text));
-                let notice = (!receipt)
+                let notice = (!receipt && !split)
                     .then(|| {
                         crate::runner::refusal_notice(
                             store,
@@ -4961,8 +5018,10 @@ impl Host {
                     return false;
                 }
                 ctx.refusal_settled = true;
+                self.queue_first(ck, again);
                 // A send already confirmed in this chat must not acquire a second answer.
                 if already_sent
+                    || split
                     || receipt
                     || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true)
                 {
@@ -6538,6 +6597,66 @@ impl Host {
         })
     }
 
+    /// Journals again what the refused turn in `ck` read together with news and hasn't answered,
+    /// each message to be read alone: the refusal may be of what somebody else said. `opening`
+    /// says whether the one it opened with is still to be answered. News it read later is back in
+    /// the queue already.
+    fn read_alone(&self, ck: &str, opening: bool) -> Result<Vec<Job>, String> {
+        let read = self.on_conv(ck, |conv| {
+            let turn = &conv.turn;
+            let later = turn.absorbed.iter().skip(turn.written_through);
+            let first = opening.then_some(&turn.opening);
+            let read = first.into_iter().chain(later).filter(|_| turn.mixed);
+            read.cloned().collect::<Vec<_>>()
+        });
+        let mut read = read.unwrap_or_default();
+        read.retain(|job| !job.is_handed() && !job.key.ends_with(ALONE));
+        let mut first = None;
+        for job in &mut read {
+            let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+            let payload = self.recall_payload(sql, &[&job.key]);
+            let mut payload = payload.ok_or("its message can't be read")?;
+            let was = job.key.clone();
+            job.params.idempotency_key += ALONE;
+            job.key = inbound_key(&job.sense_id, &job.params);
+            payload["key"] = json!(job.key);
+            payload["params"]["idempotency_key"] = json!(job.params.idempotency_key);
+            (job.saved, job.told) = (false, false);
+            // A photo and its question stay together.
+            let (opened, burst) = first.get_or_insert_with(|| (was, job.key.clone()));
+            if job.burst.is_some() {
+                let together = job.key == *burst || job.burst.as_ref() == Some(opened);
+                job.burst = Some(if together {
+                    burst.clone()
+                } else {
+                    String::new()
+                });
+            }
+            let event = InboundEvent {
+                transport: &job.params.transport,
+                idempotency_key: &job.key,
+                payload: &payload,
+            };
+            let recorded = self.inner.store.record_inbound(&event, self.now());
+            recorded.map_err(|e| e.to_string())?;
+        }
+        Ok(read)
+    }
+
+    /// Puts `jobs` at the front of the queue of `ck`, in order, behind no newer message.
+    fn queue_first(&self, ck: &str, jobs: Vec<Job>) {
+        let mut convs = lock(&self.inner.convs);
+        let Some(conv) = convs.running.get_mut(ck) else {
+            return;
+        };
+        for job in jobs.into_iter().rev() {
+            lock(&self.inner.active_keys).insert(job.key.clone());
+            self.inner.queued.fetch_add(1, Ordering::SeqCst);
+            conv.queue.push_front(job);
+        }
+        conv.people_first();
+    }
+
     /// Opens the conversation's mailbox for a turn whose model loop is about to run with
     /// `token`, taking in steering messages that arrived while it was starting.
     fn open_mailbox(&self, ck: &str, session_id: &str, token: &CancelToken) {
@@ -6579,6 +6698,8 @@ impl Host {
             // sent while the card waits does. The burst it opened with is part of what it asks
             // about.
             let said = written.max(conv.turn.spoken_through);
+            let mut news = std::iter::once(&conv.turn.opening).chain(&conv.turn.absorbed);
+            conv.turn.mixed = refused && !conv.turn.absorbed.is_empty() && news.any(Job::is_news);
             let absorbed = conv.turn.absorbed.iter().enumerate();
             let wrote = absorbed.filter(|(at, job)| job.is_handed() && (answers || *at < said));
             let mut joined: Vec<_> = wrote.map(|(_, job)| job.key.clone()).collect();
@@ -9090,6 +9211,13 @@ impl Host {
         // One a side turn took goes on under the key it comes in again with.
         if let Ok(Some(_)) = self.inner.store.turn_attempt(&side::back_key(&job.key)) {
             let _ = self.inner.store.complete_turn(&job.key);
+            return false;
+        }
+        // So does one to be read again alone, when the refusal itself wasn't recorded.
+        if let Ok(Some(_)) = self.inner.store.turn_attempt(&(job.key.clone() + ALONE)) {
+            let notes = ouro_core::SteerNotes::default();
+            let now = self.now();
+            let _ = (self.inner.store).refuse_turn(&job.key, "refusal", None, &[], &notes, now);
             return false;
         }
         // A message that joined a turn was answered by that turn's answer. A handed one is

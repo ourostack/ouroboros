@@ -300,6 +300,8 @@ struct Guidance {
 struct Steering {
     queued: Vec<Guidance>,
     read: Vec<String>,
+    /// Whether the turn has read only what another session brought, and no person's words yet.
+    only_news: bool,
 }
 
 impl Steering {
@@ -312,6 +314,7 @@ impl Steering {
     }
 
     fn take(&mut self, count: usize) -> impl Iterator<Item = (String, Vec<ContentBlock>)> + '_ {
+        self.only_news &= self.queued[..count].iter().all(|g| g.sent_ms.is_none());
         let read = &mut self.read;
         self.queued.drain(..count).filter_map(move |piece| {
             if let Some(id) = piece.note_id {
@@ -1014,6 +1017,23 @@ impl CancelToken {
         self.queue(text.into(), pictures, true, None, Some(sent_ms));
     }
 
+    /// Says that the turn opened with only what another of the agent's sessions brought.
+    pub fn opens_with_news(&self) {
+        self.steering().only_news = true;
+    }
+
+    /// Whether what the turn is about to say answers only news.
+    pub(crate) fn only_news(&self) -> bool {
+        self.steering().only_news
+    }
+
+    /// Whether a person's words wait in a turn that has read only news: they may change what it
+    /// is about to say or do.
+    pub(crate) fn person_before_news(&self) -> bool {
+        let steering = self.steering();
+        steering.only_news && steering.queued.iter().any(|g| g.sent_ms.is_some())
+    }
+
     /// Queues a note, which skips the calls that haven't started only when `urgent`. False when
     /// the pending-file reader or another push already took this ID.
     pub fn steer_note(&self, text: &str, id: Option<&str>, urgent: bool) -> bool {
@@ -1211,7 +1231,9 @@ impl CancelToken {
 
     /// Closes a mailbox without treating its remaining guidance as read.
     pub fn take_unread(&self) -> (usize, SteerNotes) {
-        let Steering { queued: left, read } = std::mem::take(&mut *self.steering());
+        let Steering {
+            queued: left, read, ..
+        } = std::mem::take(&mut *self.steering());
         (
             left.len(),
             SteerNotes {
