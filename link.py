@@ -55,10 +55,10 @@ try:
     for i in range(N):
         link.say(i+1, f'gate {i:03d}?')
         wait('the held question', lambda: w.model.requests_where(L.when_user_says(f'gate {i:03d}?'))); time.sleep(.15)
-        # From 30 ms before the new connection is asked for to 30 ms after.
-        off = (i % 41 - 20) * .0015
+        # From 20 ms before the sense comes back to 60 ms after.
+        off = (i % 41 - 10) * .002
         threading.Timer(.1 + off, goes[i].set).start(); time.sleep(.1)
-        link.dead = True; new = Link(f'link-{i+1:03d}'); link.replaced = True; began[i] = new.name
+        link.dead = True; link.s.shutdown(socket.SHUT_RDWR); new = Link(f'link-{i+1:03d}'); link.replaced = True; began[i] = new.name
         end = time.time()+3
         while time.time() < end and not any(f'Gate {i:03d}' in t for *_, t in sent): time.sleep(.01)
         if not any(f'Gate {i:03d}' in t for *_, t in sent): late[i] = round(off*1000, 1)
