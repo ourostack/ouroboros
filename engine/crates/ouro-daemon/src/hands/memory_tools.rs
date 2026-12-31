@@ -1297,7 +1297,7 @@ impl ToolExecutor for MemoryTools {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": MAX_MEMORY_LIMIT,
-                            "description": "Most hits to return (default 10, at most 30)."
+                            "description": "Most hits to return (default 10, at most 201)."
                         }
                     }
                 }),

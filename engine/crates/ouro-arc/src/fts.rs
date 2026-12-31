@@ -36,9 +36,8 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 pub const DEFAULT_MEMORY_LIMIT: usize = 10;
-/// 30 hits: slugger 12-27, the first thirty are what ourostack/ouroboros#4118 counts; guess, the reply's
-/// length was not measured.
-pub const MAX_MEMORY_LIMIT: usize = 30;
+/// 201 hits: Copilot 12-30, one beyond the review's 200-promise list to detect more; derived.
+pub const MAX_MEMORY_LIMIT: usize = 201;
 
 pub const KIND_DIARY: &str = "diary";
 pub const KIND_NOTES: &str = "notes";
