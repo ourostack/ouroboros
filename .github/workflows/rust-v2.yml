@@ -324,6 +324,16 @@ jobs:
           key: rust-v2-${{ matrix.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}${{ matrix.part && format('-{0}', matrix.part) }}
           restore-keys: rust-v2-${{ matrix.os }}-
 
+      # The tests keep their databases and git folders in the temporary folder, and wait for them to be on disk. Windows puts
+      # it on the system drive, which is the slower one: Ouroboros 12-31, #5909, 283 daemon tests, two runs on each drive of
+      # each of two machines, 270 to 314 s there and 109 to 187 s on this one; measured.
+      - name: Keep the tests' files on the faster drive
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - name: Format
         if: ${{ !startsWith(matrix.part, 'daemon') }}
         run: cargo fmt --all --check
