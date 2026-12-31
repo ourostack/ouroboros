@@ -612,7 +612,8 @@ pub fn update_log(bundle: &Path) -> PathBuf {
 
 /// Starts the job that waits for a lull and then installs a newer release
 /// (`ouro-v2 update --at-lull`), with the program `agent`'s LaunchAgent starts, unless the job
-/// is under way. Answers whether it started one. The job removes itself when it is done.
+/// is under way. Answers whether it started one. launchd starts the job again each time it ends,
+/// until the job removes itself because updates are off or on hold.
 pub fn submit_update(
     run: Runner<'_>,
     agents_dir: &Path,

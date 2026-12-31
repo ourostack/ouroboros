@@ -4,6 +4,7 @@ use super::{
     DEFAULT_REPO, HttpsReleaseTransport, MAX_API_BYTES, PAGE, ReleaseTransport, validate_tag,
 };
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::process::Command;
@@ -60,12 +61,16 @@ fn added(transport: &dyn ReleaseTransport, base: &str, tag: &str) -> Result<Vec<
 }
 
 /// Only commits added after `base` can make the candidate urgent. An incomplete comparison or
-/// connection is unknown, never evidence that a release may interrupt work.
+/// connection is unknown, never evidence that a release may interrupt work. `ordinary` keeps the
+/// commits found to be no priority fix, which aren't asked about again: a repeat costs only what
+/// failed, and the next release only what it adds. A label added to one of them later is missed
+/// until the job's next run.
 pub(super) fn check(
     transport: &dyn ReleaseTransport,
     query: &dyn Fn(&str) -> Result<Value, String>,
     base: &str,
     tag: &str,
+    ordinary: &RefCell<BTreeSet<String>>,
 ) -> Result<Option<String>, String> {
     sha(&json!(base))?;
     validate_tag(tag)?;
@@ -83,8 +88,12 @@ pub(super) fn check(
     };
     // #4858 worker, 2026-12-29: ten commits per query keeps nested GitHub connections below
     // its node budget. Conservative fan-out estimate; a truncated connection stays unknown.
-    let commits: Vec<&str> = commits.into_iter().collect();
-    for batch in commits.chunks(10) {
+    let unread: Vec<&str> = {
+        let ordinary = ordinary.borrow();
+        let unread = commits.iter().filter(|c| !ordinary.contains(**c));
+        unread.copied().collect()
+    };
+    for batch in unread.chunks(10) {
         let fields: String = batch
             .iter()
             .enumerate()
@@ -112,7 +121,7 @@ pub(super) fn check(
                 if pr["merged"] != true
                     || pr["baseRefName"] != "main"
                     || pr["repository"]["nameWithOwner"] != DEFAULT_REPO
-                    || !commits.contains(&sha(&pr["mergeCommit"]["oid"])?)
+                    || !commits.contains(sha(&pr["mergeCommit"]["oid"])?)
                 {
                     continue;
                 }
@@ -128,15 +137,56 @@ pub(super) fn check(
                 }
             }
         }
+        ordinary
+            .borrow_mut()
+            .extend(batch.iter().map(ToString::to_string));
     }
     Ok(None)
 }
 
+/// GitHub's API with a sign-in or not at all: the labels can't be read without one, so asking
+/// anonymously would only use up the 60 requests an hour that installs share.
+pub(super) struct SignedIn<'a>(pub(super) &'a HttpsReleaseTransport);
+
+impl ReleaseTransport for SignedIn<'_> {
+    fn get_json(&self, url: &str) -> Result<Value, String> {
+        if self.0.github_token.is_some() {
+            return self.0.ask_github(url);
+        }
+        match self.0.gh_release(url) {
+            Some(Ok(answer)) if answer["status"] == "404" => Err(super::missing(url)),
+            Some(answer) => answer.map_err(unavailable),
+            None => Err(INCOMPLETE.into()),
+        }
+    }
+
+    fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        self.0.get_bytes(url, max_bytes)
+    }
+}
+
+fn unavailable(e: super::GhFailure) -> String {
+    format!(
+        "GitHub priority metadata is unavailable: {}{}",
+        e.why, e.advice
+    )
+}
+
 /// Reuse the updater's credential custody and bounded JSON reads. A machine without GitHub
 /// access still gets ordinary quiet updates and the existing daily fallback.
-pub(crate) fn released(base: &str, tag: &str) -> Result<Option<String>, String> {
+pub(crate) fn released(
+    base: &str,
+    tag: &str,
+    ordinary: &RefCell<BTreeSet<String>>,
+) -> Result<Option<String>, String> {
     let transport = HttpsReleaseTransport::new(crate::cli_version());
-    check(&transport, &|query| graphql(&transport, query), base, tag)
+    check(
+        &SignedIn(&transport),
+        &|query| graphql(&transport, query),
+        base,
+        tag,
+        ordinary,
+    )
 }
 
 fn graphql(transport: &HttpsReleaseTransport, query: &str) -> Result<Value, String> {
@@ -160,16 +210,26 @@ fn graphql(transport: &HttpsReleaseTransport, query: &str) -> Result<Value, Stri
         .env_remove("GH_HOST")
         .env_remove("GITHUB_TOKEN")
         .env_remove("GH_TOKEN")
+        .env_remove("GH_DEBUG")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1");
     ouro_core::exec::find_program(&mut command);
-    HttpsReleaseTransport::gh_json(command, super::GH_LIMIT)
-        .ok_or_else(|| "GitHub priority metadata is unavailable; check `gh auth status`".into())
+    HttpsReleaseTransport::gh_json(command, super::GH_LIMIT).map_err(unavailable)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The check of a job that hasn't looked before.
+    fn check(
+        transport: &dyn ReleaseTransport,
+        query: &dyn Fn(&str) -> Result<Value, String>,
+        base: &str,
+        tag: &str,
+    ) -> Result<Option<String>, String> {
+        super::check(transport, query, base, tag, &RefCell::default())
+    }
 
     const OLD: &str = "1111111111111111111111111111111111111111";
     const NEW: &str = "2222222222222222222222222222222222222222";
@@ -293,6 +353,43 @@ mod tests {
             check(&Metadata(range), &metadata, OLD, TAG),
             Ok(Some(shas[338].clone()))
         );
+    }
+
+    #[test]
+    fn a_repeated_check_asks_only_about_what_it_could_not_read() {
+        let shas: Vec<String> = (0..289).map(|n| format!("{n:040x}")).collect();
+        let mut range = comparison();
+        range["total_commits"] = json!(shas.len());
+        range["commits"] = shas.iter().map(|sha| json!({"sha": sha})).collect();
+        let asked = std::cell::Cell::new(0);
+        let late = &shas[285];
+        let metadata = |text: &str| {
+            asked.set(asked.get() + 1);
+            let objects: serde_json::Map<String, Value> = text
+                .split("oid:\"")
+                .skip(1)
+                .map(|rest| &rest[..40])
+                .enumerate()
+                .map(|(i, sha)| {
+                    let mut prs = connection(vec![]);
+                    prs["pageInfo"]["hasNextPage"] = json!(sha == late);
+                    (
+                        format!("c{i}"),
+                        json!({"oid": sha, "associatedPullRequests": prs}),
+                    )
+                })
+                .collect();
+            Ok(json!({"data": {"repository": objects}}))
+        };
+        let range = Metadata(range);
+        let ordinary = RefCell::default();
+        let look = || super::check(&range, &metadata, OLD, TAG, &ordinary);
+        assert!(look().is_err());
+        assert_eq!(asked.replace(0), 29);
+        for _ in 0..30 {
+            assert!(look().is_err());
+        }
+        assert_eq!(asked.get(), 30);
     }
 
     #[test]
