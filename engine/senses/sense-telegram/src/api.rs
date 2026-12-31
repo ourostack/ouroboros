@@ -2,8 +2,9 @@
 
 use ouro_sense_sdk::{RpcError, code};
 use serde_json::{Value, json};
-use std::io::Read;
-use std::time::Duration;
+use std::cell::Cell;
+use std::io::{self, Read};
+use std::time::{Duration, Instant};
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -35,6 +36,41 @@ pub struct Upload<'a> {
 pub enum UploadAs {
     Photo,
     Document,
+}
+
+// 15 s: #5533 2026-12-30, how long an upload may make no progress at all; a guess, not measured
+const STALLED: Duration = Duration::from_secs(15);
+
+/// How much of a request's body was handed over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handed {
+    Some,
+    All,
+    /// Its time ran out first.
+    Late,
+}
+
+/// A request's body, which stops when its time is up.
+struct Body<'a> {
+    inner: Box<dyn Read + 'a>,
+    left: usize,
+    by: Instant,
+    handed: &'a Cell<Handed>,
+}
+
+impl Read for Body<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left > 0 && Instant::now() >= self.by {
+            self.handed.set(Handed::Late);
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let n = self.inner.read(buf)?;
+        self.left = self.left.saturating_sub(n);
+        if self.left == 0 {
+            self.handed.set(Handed::All);
+        }
+        Ok(n)
+    }
 }
 
 pub struct TelegramApi {
@@ -117,33 +153,45 @@ impl TelegramApi {
         reply_to: Option<&str>,
         inline_keyboard: Option<Value>,
     ) -> Result<String, RpcError> {
-        let mut payload = json!({
-            "chat_id": parse_chat_id(chat_id),
-            "text": text,
-        });
-        if let Some(obj) = payload.as_object_mut() {
-            if let Some(topic) = thread.and_then(|s| s.parse::<i64>().ok()) {
-                obj.insert("message_thread_id".into(), json!(topic));
-            }
-            if let Some(reply) = reply_to.and_then(|s| s.parse::<i64>().ok()) {
-                obj.insert("reply_parameters".into(), json!({"message_id": reply}));
-            }
-            if let Some(kb) = inline_keyboard {
-                obj.insert("reply_markup".into(), json!({"inline_keyboard": kb}));
-            }
-        }
-        let res = self.call("sendMessage", &payload)?;
+        let place = Place {
+            chat_id,
+            thread,
+            reply_to,
+        };
+        let res = self.call("sendMessage", &text_payload(place, text, inline_keyboard))?;
         Ok(message_id(&res))
+    }
+
+    /// [`TelegramApi::send_message`] in at most `within`, with errors that mean what
+    /// [`TelegramApi::send_file`]'s do.
+    pub fn send_text(
+        &self,
+        place: Place<'_>,
+        text: &str,
+        inline_keyboard: Option<Value>,
+        within: Duration,
+    ) -> Result<String, RpcError> {
+        let body = text_payload(place, text, inline_keyboard).to_string();
+        self.post(
+            "sendMessage",
+            "application/json",
+            Box::new(body.as_bytes()),
+            body.len(),
+            within,
+            within,
+        )
     }
 
     /// Uploads `file` as a message of its own and returns that message's id. `TERMINAL` and
     /// `RETRYABLE` mean it isn't there; `UNCONFIRMED` that it may be, so it must not be sent again.
+    /// The file has `hand_over` to go up, and Telegram then has `answer` to say it has it.
     pub fn send_file(
         &self,
         place: Place<'_>,
         file: Upload<'_>,
         shown_as: UploadAs,
-        timeout: Duration,
+        hand_over: Duration,
+        answer: Duration,
     ) -> Result<String, RpcError> {
         let (method_name, field) = match shown_as {
             UploadAs::Photo => ("sendPhoto", "photo"),
@@ -173,16 +221,49 @@ impl TelegramApi {
         ));
         let tail = format!("\r\n--{boundary}--\r\n");
         let length = head.len() + file.bytes.len() + tail.len();
-        let resp = self
-            .agent
+        self.post(
+            method_name,
+            &format!("multipart/form-data; boundary={boundary}"),
+            Box::new(head.as_bytes().chain(file.bytes).chain(tail.as_bytes())),
+            length,
+            hand_over,
+            answer,
+        )
+    }
+
+    /// Posts something that must not arrive twice, and says which side of arriving it failed on.
+    ///
+    /// Each gets a connection of its own: on a reused one `ureq` puts no limit on a write, and an
+    /// idle one Telegram has closed would look like a lost answer.
+    fn post(
+        &self,
+        method_name: &str,
+        content_type: &str,
+        body: Box<dyn Read + '_>,
+        length: usize,
+        hand_over: Duration,
+        answer: Duration,
+    ) -> Result<String, RpcError> {
+        // Zero means no limit to a socket.
+        let answer = answer.max(Duration::from_millis(1));
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(hand_over.min(answer))
+            .timeout_read(answer)
+            .timeout_write(answer.min(STALLED))
+            .max_idle_connections(0)
+            .redirects(0)
+            .build();
+        let handed = Cell::new(Handed::Some);
+        let resp = agent
             .post(self.method_url(method_name).as_str())
-            .timeout(timeout)
-            .set(
-                "Content-Type",
-                &format!("multipart/form-data; boundary={boundary}"),
-            )
+            .set("Content-Type", content_type)
             .set("Content-Length", &length.to_string())
-            .send(head.as_bytes().chain(file.bytes).chain(tail.as_bytes()));
+            .send(Body {
+                inner: body,
+                left: length,
+                by: Instant::now() + hand_over,
+                handed: &handed,
+            });
         let (c, why) = match resp {
             Ok(r) => {
                 let raw = r.into_string().unwrap_or_default();
@@ -209,7 +290,24 @@ impl TelegramApi {
                 | ureq::ErrorKind::ProxyConnect => {
                     (code::RETRYABLE, "couldn't connect to Telegram".into())
                 }
-                _ => (code::UNCONFIRMED, "the connection was lost".into()),
+                // Telegram does nothing with a request it has only part of.
+                _ => match handed.get() {
+                    Handed::Late => (
+                        code::RETRYABLE,
+                        format!(
+                            "the connection was too slow to send it in {} s",
+                            hand_over.as_secs()
+                        ),
+                    ),
+                    Handed::Some => (
+                        code::RETRYABLE,
+                        "the connection was lost before all of it was sent".into(),
+                    ),
+                    Handed::All => (
+                        code::UNCONFIRMED,
+                        "all of it was sent, but Telegram's answer didn't come".into(),
+                    ),
+                },
             },
         };
         Err(RpcError::new(c, format!("telegram {method_name}: {why}")))
@@ -300,6 +398,25 @@ impl TelegramApi {
         let res = self.call("getUpdates", &payload)?;
         Ok(res.as_array().cloned().unwrap_or_default())
     }
+}
+
+fn text_payload(place: Place<'_>, text: &str, inline_keyboard: Option<Value>) -> Value {
+    let mut payload = json!({
+        "chat_id": parse_chat_id(place.chat_id),
+        "text": text,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(topic) = place.thread.and_then(|s| s.parse::<i64>().ok()) {
+            obj.insert("message_thread_id".into(), json!(topic));
+        }
+        if let Some(reply) = place.reply_to.and_then(|s| s.parse::<i64>().ok()) {
+            obj.insert("reply_parameters".into(), json!({"message_id": reply}));
+        }
+        if let Some(kb) = inline_keyboard {
+            obj.insert("reply_markup".into(), json!({"inline_keyboard": kb}));
+        }
+    }
+    payload
 }
 
 fn message_id(result: &Value) -> String {
