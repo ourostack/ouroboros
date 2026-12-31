@@ -2152,8 +2152,11 @@ fn a_stopping_sense_tells_its_callers_so_before_it_goes() {
     assert_eq!(inbound_text(&host), "[call connected]");
     let on = || cloud.sessions.load(Ordering::SeqCst) == 1;
     assert!(wait_until(WAIT, on));
+    let reply = outbound(&host, "CA-OPEN", "speak-1", "Let me look.");
+    assert!(host.push(method::OUTBOUND, &reply, Some(1)));
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:speak-1")));
+    // They interrupt it, and the sense tells the host so.
     cloud.starts_talking("i1");
-    // The sense tells the host so once it knows.
     assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
     // As it is told to stop: they finish their sentence first.
     sense.shutdown_signal().trigger();
