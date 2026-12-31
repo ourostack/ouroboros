@@ -267,14 +267,12 @@ fn a_note_left_between_a_turns_attempts_waits_for_the_next_turn() {
         assert!(rig.host.wait_idle(T));
     }
     let answers = rec.texts().split_off(1);
-    assert_eq!(
-        answers,
-        [
-            "answer: are you there?",
-            "answer: [a note]\nthanks",
-            "answer: bye"
-        ]
-    );
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert_eq!(answers[0], "answer: are you there?");
+    // It also hears of the line that went out in its name during the outage.
+    assert!(answers[1].contains("this went out here in your name"));
+    assert!(answers[1].ends_with("\n[a note]\nthanks"), "{answers:?}");
+    assert_eq!(answers[2], "answer: bye");
     client.shutdown();
 }
 
@@ -446,7 +444,10 @@ fn a_pause_holds_a_failed_turn_through_a_reconnect_and_not_a_new_question() {
     let (client, rec) = connected(&rig, text_caps());
     client.send_inbound(&dm("m2", "what now?")).unwrap();
     assert!(rig.host.wait_idle(T));
-    assert_eq!(rec.texts(), ["answer: what now?"]);
+    // It also hears of the line that went out in its name during the outage.
+    let texts = rec.texts();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].ends_with("\nwhat now?"), "{texts:?}");
     assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
 
     rig.host.notices().set_paused(false, START_MS + 1).unwrap();
@@ -677,10 +678,10 @@ fn a_follow_up_the_failed_turn_took_in_is_replayed_after_it() {
     assert_eq!(rig.host.poll_outage_replays(), 2);
     assert!(rig.host.wait_idle(T));
     // Each runs as its own turn, in the order they arrived.
-    assert_eq!(
-        rec.texts()[1..],
-        ["answer: first", "answer: and a second thing"]
-    );
+    let texts = rec.texts();
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert_eq!(texts[1], "answer: first");
+    assert!(texts[2].ends_with("and a second thing"), "{texts:?}");
     assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed);
     assert_eq!(turn(&rig, KEY2).0, TurnStatus::Completed);
     client.shutdown();
@@ -1000,7 +1001,9 @@ fn stopping_a_turn_that_waits_ends_it_and_no_other() {
     assert_eq!(turn(&rig, KEY2).0, TurnStatus::Completed);
     let answers = rec.texts();
     let answers: Vec<_> = answers.iter().filter(|t| t.starts_with("answer")).collect();
-    assert_eq!(answers, ["answer: and later?"]);
+    // Above the message it reads that the outage line went out in its name.
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(answers[0].ends_with("and later?"), "{answers:?}");
     client.shutdown();
 }
 

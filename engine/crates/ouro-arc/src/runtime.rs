@@ -604,6 +604,11 @@ impl ArcStore {
         })
     }
 
+    /// Leaves the notes `turn` read for the next turn in their chat.
+    pub fn give_back_chat_notes(&self, turn: &str) -> Result<()> {
+        self.transaction(|tx| unread_chat_notes(tx.conn(), turn))
+    }
+
     /// The notes `turn` reads in `chat`, oldest first. A note goes once a turn that read it has
     /// completed, so one that stops first leaves it for the next. A turn run `again` gets only
     /// what it read before: it may go on from its saved steps and never see a newer note.

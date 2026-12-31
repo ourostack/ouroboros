@@ -368,12 +368,14 @@ fn a_chat_turn_waits_too() {
         Arc::clone(&w.model),
         LaneName::Outward,
     );
+    // Reading a credential can take long, so `is_ready` goes by the last look, and none was taken.
+    assert!(runner.is_ready());
     std::thread::scope(|s| {
         let ready = s.spawn(|| runner.wait_ready());
         waiting(&w.daemon, 1);
-        assert!(!ready.is_finished());
+        assert!(!ready.is_finished() && !runner.is_ready());
         w.vault.open.store(true, Ordering::SeqCst);
-        assert!(ready.join().unwrap());
+        assert!(ready.join().unwrap() && runner.is_ready());
     });
 }
 

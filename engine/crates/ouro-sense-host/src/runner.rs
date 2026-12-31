@@ -418,6 +418,11 @@ pub trait TurnRunner: Send + Sync {
         false
     }
 
+    /// False when a turn started now is known to have to wait. Answers at once.
+    fn is_ready(&self) -> bool {
+        true
+    }
+
     /// A durable runner can confirm a prior send when a restart separated the turn's
     /// last model step from delivery of its receipt.
     fn already_sent(&self, _session: &str, _key: &str, _to: &ReplyTo) -> Result<bool, String> {

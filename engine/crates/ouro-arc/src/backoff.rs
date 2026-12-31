@@ -117,6 +117,13 @@ impl ArcStore {
         self.transaction(|tx| set_flag(tx, name, value, now_ms))
     }
 
+    /// Sets each of `flags`, or none of them.
+    pub fn set_flags(&self, flags: &[(&str, bool)], now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            (flags.iter()).try_for_each(|(name, value)| set_flag(tx, name, *value, now_ms))
+        })
+    }
+
     /// An in-flight request must not replace a choice saved since it was sent. On a tie
     /// keep the saved choice. The immediate transaction excludes even another process's write.
     /// A pause or resume saved beside the database counts as saved.

@@ -12,14 +12,16 @@ use ouro_core::telemetry::Level;
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 impl Host {
     /// Runs `turn`, showing with `show` each piece it writes before it writes the next. An error
-    /// is a turn that died: how long it had stood still.
+    /// is a turn that died: how long it had stood still. One with `patience` is left as soon as it
+    /// has stood still or only waited that long with no command or helper at work.
     pub(super) fn watched<T: Send + 'static>(
         &self,
         cancel: &CancelToken,
+        patience: Option<Duration>,
         turn: impl FnOnce(&dyn TurnRunner, &mut dyn FnMut(&str)) -> T + Send + 'static,
         mut show: impl FnMut(&str),
     ) -> Result<T, Duration> {
@@ -40,6 +42,8 @@ impl Host {
                 })
             })
         });
+        // A turn that waits for a sign-in beats each time it looks for one.
+        let mut waits_since = None::<Instant>;
         loop {
             match said.recv_timeout(look) {
                 Ok((words, shown)) => {
@@ -54,10 +58,15 @@ impl Host {
                     } else {
                         limit
                     };
-                    let dead = cancel.alive_inside() == Alive::Nothing;
+                    let alive = cancel.alive_inside();
                     let still = cancel.still();
-                    if dead && still >= limit {
-                        return Err(still);
+                    let working = matches!(alive, Alive::Command | Alive::Helper);
+                    waits_since =
+                        (cancel.waits()).then(|| waits_since.unwrap_or_else(Instant::now));
+                    let idle = waits_since.map_or(still, |since| still.max(since.elapsed()));
+                    let waited = patience.is_some_and(|most| !working && idle >= most);
+                    if waited || alive == Alive::Nothing && still >= limit {
+                        return Err(idle);
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => break,

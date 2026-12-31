@@ -7044,6 +7044,12 @@ impl Daemon {
         unread
     }
 
+    /// Whether a turn on `lane` needn't expect to wait for its model. Tells the status nothing.
+    pub(crate) fn worth_asking(&self, lane: LaneName, model: &dyn ModelExecutor) -> bool {
+        let pinned = self.pin_lane(lane).ok().and_then(|(_, pinned)| pinned);
+        pinned.as_deref().unwrap_or(model).worth_asking()
+    }
+
     /// Waits while `lane`'s model can't be asked yet, however long that takes, and looks again at
     /// an edited `agent.json` too. Called before a turn starts, so the wait uses none of its
     /// attempts and a restart takes it up as new. Over at once when the turn is stopped. False when
