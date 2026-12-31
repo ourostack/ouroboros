@@ -1264,7 +1264,8 @@ mod tests {
                 .with_backup_timeout(Duration::from_secs(5));
         let worker = thread::spawn(move || {
             let (mut peer, _) = listener.accept().unwrap();
-            peer.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
             let mut request = String::new();
             io::BufReader::new(&mut peer)
                 .read_line(&mut request)
