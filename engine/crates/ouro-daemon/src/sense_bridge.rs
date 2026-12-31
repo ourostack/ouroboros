@@ -31,7 +31,7 @@ use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{HELD_BACK, Handed, IN_DOUBT, IN_DOUBT_AGAIN, LEFT_OUT_AGAIN};
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, OmissionBatcher, ReplyTo,
-    ResumeReply, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner, Wrote,
+    ResumeReply, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
 };
 pub use ouro_sense_host::transcribe::{Transcriber, Whisper};
 use serde_json::{Value, json};
@@ -775,7 +775,7 @@ impl TurnRunner for DaemonTurnRunner {
         conversation_id: &str,
         handed: &Handed<'_>,
         trust: Trust,
-        since: &[Wrote],
+        since: &[ouro_sense_host::runner::Wrote],
     ) -> Result<(), String> {
         let quoted = |text: &str| format!("> {}", text.trim().replace('\n', "\n> "));
         let abroad = at_home(handed.from).is_some();
@@ -860,14 +860,16 @@ impl TurnRunner for DaemonTurnRunner {
 const SINCE_LIMIT: usize = 8_000;
 
 /// What people wrote since, the newest whole as far as it fits, and what was left out.
-fn newest(since: &[Wrote]) -> String {
+fn newest(since: &[ouro_sense_host::runner::Wrote]) -> String {
     let (mut left, mut shown, mut cut) = (SINCE_LIMIT, Vec::new(), false);
     for w in since.iter().rev() {
-        let text: String = w.text.trim().chars().take(left).collect();
+        // Hidden first: what a cut leaves of a link's key can be too short to know.
+        let whole = ouro_core::redact::hide_link_keys(w.text.trim());
+        let text: String = whole.chars().take(left).collect();
         if text.is_empty() {
             break;
         }
-        cut |= text.len() < w.text.trim().len();
+        cut |= text.len() < whole.len();
         left -= text.chars().count();
         shown.push(format!("{}:\n> {}", w.who, text.replace('\n', "\n> ")));
     }

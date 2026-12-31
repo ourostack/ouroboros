@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 const ASK: &str = "Which train are you on?";
 const ANSWER: &str = "I'm on the 9:14";
 const BUSY: &str = "find a table";
+const JOB: &str = "Compare tram A and tram B.";
 /// What the turn that has a message back is told.
 const BACK: &str = "was not sent";
 
@@ -75,6 +76,10 @@ impl Held {
                     false => to_sam("ask", ASK),
                 });
             }
+            // A job's turn reads on its board what Sam wrote, too.
+            if now.contains(JOB) {
+                return Ok(says("Tram A it is."));
+            }
             if now.contains(BUSY) {
                 gate.pass();
                 return Ok(says("There's a table at 8."));
@@ -93,6 +98,20 @@ impl Held {
         };
         held.sam_is_busy(1);
         held
+    }
+
+    /// Has the session `from` hand off [`JOB`], which ends. Returns the session it ran in.
+    fn a_job_from(&self, from: &str) -> String {
+        let job = json!({"job": JOB, "done_when": "The fares are in."});
+        let mut hands_off = TurnRequest::new(from, &format!("/tool hand_off {job}"));
+        hands_off.trust = Trust::Family;
+        let model = Arc::new(ouro_daemon::SyntheticModel);
+        self.w.daemon.run_turn_arc(&hands_off, model).unwrap();
+        for _ in 0..4 {
+            self.tick();
+        }
+        let store = self.w.daemon.arc_store().unwrap();
+        format!("scheduled:{}", store.list("hand_offs").unwrap()[0].id)
     }
 
     /// Sam asks for something the `nth` time that keeps a turn in his chat.
@@ -270,6 +289,101 @@ fn a_returned_message_is_still_judged_by_a_turn_that_waited_for_an_approval() {
     assert_eq!(got.iter().filter(|text| *text == new).count(), 1, "{got:?}");
 }
 
+/// The turn runs in the session of the job that wrote the message, and isn't that job's: once it
+/// has sent what still holds, it may end without a word.
+#[test]
+fn a_jobs_returned_message_owes_no_result_after_an_approval() {
+    let new = "Which platform?";
+    let blank = || Ok(says(" \n "));
+    let held = Held::busy(vec![
+        Ok(uses("p", "pay", json!({}))),
+        Ok(to_sam("again", new)),
+        blank(),
+        blank(),
+    ]);
+    let (daemon, store) = (&held.w.daemon, held.w.daemon.arc_store().unwrap());
+    let writer = held.a_job_from("cli");
+    let handed = Handed {
+        from: &writer,
+        text: ASK,
+        in_reply_to: None,
+        key: "train",
+    };
+    let relayed = (held.w.host).relay("imessage", SAM_CHAT, &handed, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    held.sam_writes("answer", ANSWER);
+    held.sam_is_free();
+    held.tick();
+    let waiting = store.list_approvals(None).unwrap();
+    let [cp] = &waiting[..] else {
+        panic!("one approval expected, got {waiting:?}");
+    };
+    assert_eq!(cp.session_id, writer);
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let mut req = TurnRequest::new(&writer, "");
+    req.trust = Trust::Family;
+    let went_on = daemon.resume(&req, &answer, held.w.model.as_ref());
+    assert_eq!(went_on.map(|report| report.status).unwrap(), "completed");
+    let end = store.held(&handed.id(), HELD_END).unwrap().unwrap();
+    assert_eq!(end["outcome"], "sent");
+    assert!(!held.is_reported());
+    let got = held.sam_got();
+    assert_eq!(got.iter().filter(|text| *text == new).count(), 1, "{got:?}");
+}
+
+/// Nobody answers it, and the job whose session the turn ran in has nothing to do with that: it
+/// isn't told to go on, and the message is reported.
+#[test]
+fn a_job_does_not_go_on_for_its_returned_message() {
+    let held = Held::busy(vec![Ok(uses("p", "pay", json!({})))]);
+    let writer = held.a_job_from("imessage:chat-iris");
+    let handed = Handed {
+        from: &writer,
+        text: ASK,
+        in_reply_to: None,
+        key: "train",
+    };
+    let relayed = (held.w.host).relay("imessage", SAM_CHAT, &handed, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    held.sam_writes("answer", ANSWER);
+    held.sam_is_free();
+    held.tick();
+    let store = held.w.daemon.arc_store().unwrap();
+    let waiting = store.list_approvals(None).unwrap();
+    let [cp] = &waiting[..] else {
+        panic!("one approval expected, got {waiting:?}");
+    };
+    assert_eq!(cp.session_id, writer);
+    // Its question goes to the chat the job came from.
+    held.tick();
+    let got = held.sam_got();
+    assert!(got.iter().any(|text| text.contains("pay")), "{got:?}");
+    let asked = held.w.model.requests().len();
+    let left = cp.expires_at_ms - held.clock.now_ms();
+    held.clock.advance(left);
+    for _ in 0..3 {
+        held.tick();
+        held.clock.advance(3_600_000);
+    }
+    assert_eq!(store.list_approvals(None).unwrap(), []);
+    // Others run then too: the chat hears how its job ended.
+    for later in &held.w.model.requests()[asked..] {
+        let told = serde_json::to_string(&later.messages).unwrap();
+        assert!(
+            !told.contains(BACK) && !told.contains("didn't run"),
+            "{told}"
+        );
+    }
+    let owed = store.counters_with_prefix("asks_owed:").unwrap();
+    assert!(owed.is_empty(), "{owed:?}");
+    assert!(held.is_reported());
+}
+
 /// Nobody answers the approval it stopped for. Once that is no longer open the message is
 /// reported, since no turn goes on to judge it.
 #[test]
@@ -403,6 +517,35 @@ fn a_returned_message_shows_only_the_newest_of_very_much() {
     assert!(!prompt.contains("the oldest"));
 }
 
+/// What was written there is another chat's, so a private link's key stays out, also where the text
+/// is cut in the middle of one.
+#[test]
+fn a_returned_message_shows_no_links_key() {
+    let link = "https://plans.example/s/Zk3vQ9xLw2RtY7uBn5Hd8KpC/week";
+    let shown = "https://plans.example/s/[REDACTED:link-key]/week";
+    let handed = Handed {
+        from: "imessage:chat-iris",
+        text: ASK,
+        in_reply_to: None,
+        key: "train",
+    };
+    for before in [0, 7_970] {
+        let since = [Wrote {
+            who: "Sam Rivera".into(),
+            text: format!("{} {link}", "a".repeat(before)),
+        }];
+        let chat = Conversation::new(&[]);
+        (chat.runner)
+            .moved_on("imessage", SAM_CHAT, &handed, Trust::Family, &since)
+            .unwrap();
+        let tasks = (chat.daemon.arc_store().unwrap()).list_scheduled_tasks();
+        let prompt = &tasks.unwrap()[0].prompt;
+        assert!(prompt.contains("https://plans.example/"), "{prompt}");
+        assert!(!prompt.contains("Zk3"), "{prompt}");
+        assert_eq!(prompt.contains(shown), before == 0, "{prompt}");
+    }
+}
+
 /// A turn whose model is gone settles nothing. It is tried again, and once no try is left the
 /// message stays open and is reported.
 #[test]
@@ -471,7 +614,7 @@ fn a_returned_message_shows_what_its_writer_may_see() {
 /// session that wrote it is told, with the reason only when that turn is Family's.
 #[test]
 fn the_turn_in_the_chat_drops_a_message_it_read_and_its_writer_is_told() {
-    let why = "he is home already";
+    let why = "he is home already: https://plans.example/s/Zk3vQ9xLw2RtY7uBn5Hd8KpC/week";
     let model = ScriptedModel::new(Box::new(move |request, call| {
         Ok(match call {
             0 => uses("t1", "lookup", json!({})),
@@ -507,7 +650,8 @@ fn the_turn_in_the_chat_drops_a_message_it_read_and_its_writer_is_told() {
         (&json!("dropped"), &json!(why))
     );
     let told = store.session_history_blob(&writer).unwrap().unwrap();
-    for part in [TRAIN, "won't go out", why] {
+    for part in [TRAIN, "won't go out", "he is home already"] {
         assert!(told.contains(part), "{part}: {told}");
     }
+    assert!(!told.contains("Zk3"), "{told}");
 }
