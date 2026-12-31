@@ -129,6 +129,7 @@ impl VoiceSense {
             Arc::clone(&telemetry),
             Arc::clone(&shutdown),
         ));
+        handler.answer_strangers();
         let client = Arc::new(SenseClient::start(
             ClientConfig::new(SENSE_ID, sense_token, capabilities(media_live)),
             host,

@@ -67,7 +67,8 @@ pub fn bind_in_tenant(
 ///   the agent placed, a program on this machine) or `peer` (a DID in the A2A peers file);
 /// - they call from a number a known friend has. Caller ID can be faked, so the call is answered
 ///   but not bound to that friend;
-/// - `vouched`, asked only of someone who would otherwise stay a stranger, says so.
+/// - `vouched`, asked only of someone who would otherwise stay a stranger, says so: the agent
+///   phoned them lately, or the sense knows them.
 ///
 /// A friend record that was revoked is never raised.
 pub fn bind_inbound(
@@ -79,6 +80,15 @@ pub fn bind_inbound(
     let (from, tenant) = (p.sender_external_id.as_str(), crate::host::tenant_of(p));
     let mut sender = bind_in_tenant(binding, directory, &p.transport, from, tenant)?;
     let known = |f: crate::friends::FriendRecord| f.trust_level > Trust::Stranger && !f.revoked();
+    // The records of a phone's number, which a call doesn't bind to.
+    let by_number: Vec<_> = match p.transport.as_str() {
+        "voice_pstn" => ["voice", "imessage"]
+            .iter()
+            .filter_map(|t| directory.lookup(t, from))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let shut_out = by_number.iter().any(|f| f.revoked());
     let says = |key: &str| p.transport_meta.get(key) == Some(&true.into());
     if sender.friend_trust == Trust::Stranger
         && !directory
@@ -86,11 +96,8 @@ pub fn bind_inbound(
             .is_some_and(|f| f.revoked())
         && (says("admitted")
             || says("peer")
-            || (p.transport == "voice_pstn"
-                && ["voice", "imessage"]
-                    .iter()
-                    .any(|t| directory.lookup(t, from).is_some_and(known)))
-            || vouched())
+            || by_number.into_iter().any(known)
+            || (!shut_out && vouched()))
     {
         sender.friend_trust = Trust::Acquaintance;
         sender.effective = effective_trust(sender.friend_trust, sender.ceiling);
@@ -111,7 +118,7 @@ pub fn let_in(sense_id: &str, vouches: bool) -> String {
     let known = "people the agent has a friend record for, at acquaintance or above";
     let also = match sense_id {
         "voice" => {
-            "and, as an acquaintance at most, whoever answers a call the agent placed or calls from a known friend's number. Caller ID can be faked"
+            "and, as an acquaintance at most, whoever answers a call the agent placed, or calls from a number it phoned in the last week or a known friend's number. Caller ID can be faked. Anybody else who rings hears who this is and that the agent can't take their call, then the line ends"
         }
         "a2a" => {
             "those not in its peers file as a friend at most; and, as an acquaintance at most, agents in its peers file"

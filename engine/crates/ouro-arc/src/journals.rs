@@ -309,6 +309,17 @@ pub enum AttemptOutcome {
     Existing(SideEffectRecord),
 }
 
+/// A phone call the agent made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallMade {
+    /// Why it called, or empty.
+    pub purpose: String,
+    /// How it went, as the voice sense said it; `None` when nobody knows.
+    pub outcome: Option<String>,
+    pub call_id: Option<String>,
+    pub at_ms: u64,
+}
+
 /// Outcome of atomically persisting a write-once `side_effect_payloads` row and beginning its
 /// `side_effect_journal` row in one SQLite `IMMEDIATE` transaction.
 #[derive(Debug, Clone, PartialEq)]
@@ -2212,11 +2223,66 @@ impl ArcStore {
         self.record_local("rest", &format!("rest:{inbound}"), choice, now_ms)
     }
 
-    /// A stranger's message no turn answered, in the timeline as a rest under `stranger:<inbound>`.
-    /// It answers nothing the chat still owes.
-    pub fn hold_stranger(&self, inbound: &str, note: &Value, now_ms: u64) -> Result<()> {
+    /// A stranger's message no turn answered, in the timeline as a rest under `stranger:<under>`.
+    /// It answers nothing the chat still owes. The first note under a name stands, so a phone call
+    /// whose every sentence is held under the call is noted once.
+    pub fn hold_stranger(
+        &self,
+        inbound: &str,
+        under: &str,
+        note: &Value,
+        now_ms: u64,
+    ) -> Result<()> {
         self.mark_unanswered(inbound, now_ms)?;
-        self.record_local("rest", &format!("stranger:{inbound}"), note, now_ms)
+        let key = format!("stranger:{under}");
+        if self.get_side_effect(&key)?.is_some() {
+            return Ok(());
+        }
+        self.record_local("rest", &key, note, now_ms)
+    }
+
+    /// How many calls from the number `from` are noted under `stranger:call:<call>`.
+    pub fn stranger_calls(&self, from: &str) -> Result<u64> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT count(*) FROM side_effect_journal
+                 WHERE idempotency_key > 'stranger:call:' AND idempotency_key < 'stranger:call;'
+                   AND json_extract(receipt, '$.from') = ?1",
+                [from],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// The newest call the agent made to the number `to` since `since_ms`. One that never rang is
+    /// cleared from the journal, so it isn't one.
+    pub fn last_call_to(&self, to: &str, since_ms: u64) -> Result<Option<CallMade>> {
+        self.read_transaction(|tx| {
+            Ok(tx
+                .conn()
+                .query_row(
+                    "SELECT coalesce(json_extract(p.payload, '$.purpose'), ''),
+                       json_extract(j.receipt, '$.outcome'), json_extract(j.receipt, '$.call_id'),
+                       j.attempted_at_ms
+                     FROM side_effect_journal j
+                     LEFT JOIN side_effect_payloads p USING (idempotency_key)
+                     WHERE j.action = 'voice_call' AND j.status <> 'cleared'
+                       AND j.attempted_at_ms >= ?2
+                       AND coalesce(json_extract(p.payload, '$.to'),
+                         json_extract(j.receipt, '$.to')) = ?1
+                     ORDER BY j.attempted_at_ms DESC LIMIT 1",
+                    params![to, to_i64(since_ms, "since_ms")?],
+                    |r| {
+                        Ok(CallMade {
+                            purpose: r.get(0)?,
+                            outcome: r.get(1)?,
+                            call_id: r.get(2)?,
+                            at_ms: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
     }
 
     /// Guidance one of the agent's sessions left for another, listed in the other's timeline

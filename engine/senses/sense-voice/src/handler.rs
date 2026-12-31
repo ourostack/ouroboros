@@ -13,7 +13,7 @@ use crate::outbox::Outbox;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
     ActionRequest, ActionResult, DeliveryReceipt, HealthStatus, InboundParams, OutboundParams,
-    RpcError, SenseClient, SenseHandler, code, now_ms, random_token_hex,
+    RpcError, SenseClient, SenseHandler, UNKNOWN_CALLER, code, now_ms, random_token_hex,
 };
 use ouro_voice_sense::control::{VoiceControlCommand, decode_control_request};
 use ouro_voice_sense::floor::{
@@ -213,6 +213,8 @@ pub struct ActiveCallState {
     caller_audio_failing: bool,
     /// The agent placed this call.
     placed: bool,
+    /// The host runs no turn for this caller, so the media stream is to close.
+    turned_away: bool,
 }
 
 /// How the prompt asking the caller to repeat themselves fared.
@@ -267,6 +269,8 @@ pub struct VoiceHandler {
     speech_over: Condvar,
     // A turn can outlive its call. Keep only recent call IDs, never the audio.
     ended: Mutex<VecDeque<String>>,
+    /// Recent calls turned away. Their stream closes, and Twilio asks what to tell them.
+    turned_away: Mutex<VecDeque<String>>,
     /// Recent receipts. A repeated reply gets its own back instead of playing twice, so
     /// `call_ended` means no attempt at that reply was ever spoken.
     receipts: Mutex<VecDeque<DeliveryReceipt>>,
@@ -295,6 +299,7 @@ impl VoiceHandler {
             calls: Mutex::new(HashMap::new()),
             speech_over: Condvar::new(),
             ended: Mutex::new(VecDeque::new()),
+            turned_away: Mutex::new(VecDeque::new()),
             receipts: Mutex::new(VecDeque::new()),
             outbox: Arc::new(outbox),
         }
@@ -393,6 +398,49 @@ impl VoiceHandler {
         self.outbox.send(client, params);
     }
 
+    /// From now on, a caller the host takes no turn for is turned away as soon as it says so.
+    pub(crate) fn answer_strangers(self: &Arc<Self>) {
+        let handler = Arc::downgrade(self);
+        self.outbox.when_turned_down(move |call_id| {
+            if let Some(handler) = handler.upgrade() {
+                handler.turn_away(call_id);
+            }
+        });
+    }
+
+    /// Turns away someone who rang the agent: closes the call's media stream, upon which Twilio
+    /// asks `/stream-ended` and tells them who they reached. Twilio says it, so it needs no model
+    /// and nothing they say stops it. `false` for a call that isn't theirs to be turned away from:
+    /// one the agent placed, or one already over.
+    fn turn_away(&self, call_id: &str) -> bool {
+        let mut calls = lock(&self.calls);
+        let Some(call) = calls.get_mut(call_id).filter(|c| !c.placed) else {
+            return false;
+        };
+        if !std::mem::replace(&mut call.turned_away, true) {
+            let mut turned_away = lock(&self.turned_away);
+            turned_away.push_front(call_id.into());
+            turned_away.truncate(512);
+            self.telemetry.emit(
+                TelemetryEvent::new("sense_voice", "caller_turned_away", Level::Info, now_ms())
+                    .attr("call_id", call_id),
+            );
+        }
+        true
+    }
+
+    /// Whether the call's media stream is to close so that Twilio can turn the caller away.
+    pub(crate) fn is_leaving(&self, call_id: &str) -> bool {
+        lock(&self.calls)
+            .get(call_id)
+            .is_some_and(|c| c.turned_away)
+    }
+
+    /// Whether the caller on `call_id` was turned away, now or on a call since over.
+    pub(crate) fn was_turned_away(&self, call_id: &str) -> bool {
+        lock(&self.turned_away).iter().any(|id| id == call_id)
+    }
+
     /// Waits until everything given to [`Self::deliver`] was taken by the host or logged.
     pub(crate) fn wait_delivered(&self) {
         self.outbox.wait_settled();
@@ -436,6 +484,7 @@ impl VoiceHandler {
             speech_turn: Arc::new(Mutex::new(())),
             caller_audio_failing: false,
             placed: false,
+            turned_away: false,
         };
         lock(&self.calls).insert(call_id.into(), state);
     }
@@ -762,11 +811,13 @@ impl VoiceHandler {
                 call_id,
                 last_words,
                 reason,
-            } => self.hang_up(
-                &call_id,
-                last_words.as_deref(),
-                reason.as_deref().unwrap_or("voice_end_call"),
-            ),
+            } => {
+                let why = reason.as_deref().unwrap_or("voice_end_call");
+                if why == UNKNOWN_CALLER && self.turn_away(&call_id) {
+                    return Ok(json!({"ended": true}));
+                }
+                self.hang_up(&call_id, last_words.as_deref(), why)
+            }
         }
     }
 

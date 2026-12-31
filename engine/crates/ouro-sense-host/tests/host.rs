@@ -172,7 +172,163 @@ fn a_call_from_a_stranger_is_hung_up() {
     wait_for("the hang-up", || rec.executed.lock().unwrap().len() == 1);
     assert!(rig.host.wait_idle(T));
     assert!(rec.texts().is_empty());
-    assert!(held(&rig, "voice:phone:ring").is_some());
+    assert!(held(&rig, "call:CA1").is_some());
+    client.shutdown();
+}
+
+/// A voice sense on the phone, whose host knows a caller it shut out, and the turns it ran.
+fn on_the_phone(
+    clock: Arc<ouro_core::exec::ManualClock>,
+) -> (Rig, SenseClient, Arc<Recorder>, Arc<Mutex<Vec<String>>>) {
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let seen = turns.clone();
+    let runner = FnRunner::new(move |req, _| {
+        let trust = req.sender.effective;
+        seen.lock()
+            .unwrap()
+            .push(format!("{trust:?}: {}", req.text));
+        TurnReply::Text("hello".into())
+    });
+    let mut records = friends();
+    let mut shut_out = friend("mallory", Trust::Stranger, "voice", "+15550149");
+    shut_out.admission_state = Some("revoked".into());
+    records.push(shut_out);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("staging")).unwrap();
+    let tweak = |c: &mut HostConfig| {
+        let voice = c.senses.iter_mut().find(|s| s.sense_id == "voice");
+        voice.unwrap().transports.push(TransportBinding {
+            transport: "voice_pstn".into(),
+            trust_ceiling: Trust::Friend,
+        });
+    };
+    let rig = rig_in(dir, runner, tweak, records, clock);
+    let caps = Capabilities {
+        actions: vec![ActionName::VoiceEndCall.as_str().into()],
+        ..text_caps()
+    };
+    let (client, rec) = connect(&rig.host, "voice", "tok-voice", caps);
+    assert!(client.wait_connected(T));
+    (rig, client, rec, turns)
+}
+
+fn ring(call: &str, from: &str) -> InboundParams {
+    let mut p = inbound("voice_pstn", call, from, call, "[call connected]");
+    p.transport_meta = json!({"direction": "inbound"});
+    p
+}
+
+#[test]
+fn a_number_the_agent_phoned_lately_may_ring_back_and_the_turn_hears_about_that_call() {
+    const HOUR: u64 = 60 * 60 * 1000;
+    let now = 100 * 24 * HOUR;
+    let (rig, client, _rec, turns) = on_the_phone(Arc::new(ouro_core::exec::ManualClock::new(now)));
+    let phoned = |key: &str, to: &str, ago: u64, receipt: Option<serde_json::Value>| {
+        let attempt = ouro_arc::SideEffectAttempt {
+            idempotency_key: key,
+            action: "voice_call",
+            digest: key,
+            supports_idempotency: false,
+            can_reconcile: false,
+        };
+        let call = json!({"to": to, "purpose": format!("ask about {key}")});
+        let at = now - ago;
+        let store = &rig.store;
+        store
+            .begin_side_effect_with_payload(&attempt, &call, None, at)
+            .unwrap();
+        if let Some(receipt) = receipt {
+            store.record_receipt(key, &receipt, at).unwrap();
+        }
+    };
+    let went = |outcome: &str| Some(json!({"outcome": outcome, "call_id": "CA-OUT"}));
+    phoned("an older table", "+15550142", 5 * HOUR, went("answered"));
+    phoned("the table", "+15550142", HOUR, went("no-answer"));
+    phoned("the order", "+15550143", 3 * HOUR, went("answered"));
+    phoned("the keys", "+15550144", 2 * HOUR, None);
+    phoned("the lamp", "+15550145", 2 * HOUR, went("hung-up"));
+    phoned("last month", "+15550146", 30 * 24 * HOUR, went("answered"));
+    phoned("what never rang", "+15550147", HOUR, None);
+    rig.store.clear_side_effect("what never rang", now).unwrap();
+    phoned("a friend no more", "+15550149", HOUR, went("answered"));
+
+    for (from, told) in [
+        (
+            "+15550142",
+            "you phoned this number 60 min ago. You called to: ask about the table. They didn't pick up.",
+        ),
+        ("+15550143", "session `voice_pstn:CA-OUT`"),
+        ("+15550144", "Nothing says whether they picked up."),
+        ("+15550145", "hung up before anything was said"),
+    ] {
+        let ack = client
+            .send_inbound(&ring(&format!("CA{from}"), from))
+            .unwrap();
+        assert!(ack.accepted, "{from}");
+        assert!(rig.host.wait_idle(T));
+        let turn = turns.lock().unwrap().pop().unwrap();
+        assert!(
+            turn.starts_with("Acquaintance: [They are ringing you back"),
+            "{turn}"
+        );
+        assert!(
+            turn.contains(told) && turn.contains("[call connected]"),
+            "{turn}"
+        );
+    }
+    // What they say next is theirs alone: the call was named once.
+    let next = inbound("voice_pstn", "CA+15550142", "+15550142", "words", "Hi");
+    assert!(client.send_inbound(&next).unwrap().accepted);
+    assert!(rig.host.wait_idle(T));
+    assert!(
+        !turns
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .contains("ringing you back")
+    );
+
+    // Too long ago, a call that never rang, and somebody the agent shut out.
+    for from in ["+15550146", "+15550147", "+15550149"] {
+        let ack = client
+            .send_inbound(&ring(&format!("CA{from}"), from))
+            .unwrap();
+        assert!(!ack.accepted, "{from}");
+    }
+    assert!(rig.host.wait_idle(T));
+    assert!(turns.lock().unwrap().is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn a_strangers_call_is_noted_once_with_how_often_that_number_rang() {
+    let (rig, client, rec, turns) =
+        on_the_phone(Arc::new(ouro_core::exec::ManualClock::new(1_000)));
+    client.send_inbound(&ring("CA1", "+15550142")).unwrap();
+    let words = inbound("voice_pstn", "CA1", "+15550142", "words", "Hello? Anyone?");
+    client.send_inbound(&words).unwrap();
+    client.send_inbound(&ring("CA2", "+15550142")).unwrap();
+    client.send_inbound(&ring("CA3", "+15550143")).unwrap();
+    client.send_inbound(&ring("CA4", "anonymous")).unwrap();
+    client.send_inbound(&ring("CA5", "anonymous")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let note = |call: &str| {
+        let note = held(&rig, &format!("call:{call}")).unwrap();
+        note["reason"].as_str().unwrap().to_string()
+    };
+    assert!(
+        note("CA1").contains("a stranger, +15550142, rang. "),
+        "{}",
+        note("CA1")
+    );
+    assert!(note("CA2").contains("rang (2 calls from this number so far)"));
+    // Another number, and callers who hide theirs, aren't counted together.
+    for call in ["CA3", "CA4", "CA5"] {
+        assert!(note(call).contains("rang. "), "{}", note(call));
+    }
+    assert_eq!(held(&rig, "voice:voice_pstn:words"), None);
+    assert!(turns.lock().unwrap().is_empty() && rec.texts().is_empty());
     client.shutdown();
 }
 

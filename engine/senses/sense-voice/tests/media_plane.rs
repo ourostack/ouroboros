@@ -830,6 +830,56 @@ fn says_in_health(control: UnconfiguredCallControl, status: &str, reason: &str) 
     sense.stop();
 }
 
+/// The host runs no turn for these callers. It says so when it takes the call in; an older word
+/// of it, the hang-up it asks for, does the same.
+#[test]
+fn a_caller_who_gets_no_turn_hears_who_they_reached_before_the_line_ends() {
+    let (cloud, addr) = FakeCloud::start();
+    let telemetry = Arc::new(MemorySink::default());
+    let bridge = TwilioRealtimeBridge::new(bridge_config(addr), Arc::clone(&telemetry) as _);
+    let (host, sense, _audio) = start_sense(Arc::new(bridge), Arc::clone(&telemetry));
+    let listen = sense.local_addr().unwrap();
+    let after = |call_sid: &str| {
+        let ended = [("CallSid", call_sid), ("CallStatus", "in-progress")];
+        webhook(listen, "/stream-ended", &ended)
+    };
+    let refusal = "<Response><Say>Hi, this is Assistant. I&apos;m sorry, I can&apos;t take your \
+                   call. Goodbye.</Say><Hangup/></Response>";
+
+    // They are talking already, which doesn't keep the line open in silence.
+    host.accepts.store(false, Ordering::SeqCst);
+    let mut stranger = dial_in(listen, "CA-WHO");
+    for frame in &voiced_frames(5, 2_000.0) {
+        stranger.media(frame);
+    }
+    assert!(stranger.closed());
+    let said = after("CA-WHO");
+    assert!(said.ends_with(refusal), "{said}");
+
+    host.accepts.store(true, Ordering::SeqCst);
+    let mut asked = dial_in(listen, "CA-ASKED");
+    let args = json!({"call_id": "CA-ASKED", "reason": ouro_sense_sdk::UNKNOWN_CALLER});
+    let end = act(&host, "end", ActionName::VoiceEndCall, args);
+    assert_eq!(end["result"], json!({"ended": true}), "{end}");
+    assert!(asked.closed());
+    assert!(after("CA-ASKED").ends_with(refusal));
+
+    assert!(wait_until(WAIT, || sense.handler().active_calls() == 0));
+    let names = telemetry.names();
+    assert_eq!(
+        names.iter().filter(|n| *n == "caller_turned_away").count(),
+        2
+    );
+    // Neither was hung up on before those words.
+    assert!(
+        !cloud
+            .rest_calls()
+            .iter()
+            .any(|(_, path, _)| path.contains("/Calls/CA-"))
+    );
+    sense.stop();
+}
+
 #[test]
 fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() {
     let (cloud, cloud_addr) = FakeCloud::start();

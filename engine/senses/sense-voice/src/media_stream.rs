@@ -100,6 +100,12 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
         if !drain(&mut ws, &outbox) {
             break;
         }
+        if active
+            .as_deref()
+            .is_some_and(|id| st.handler.is_leaving(id))
+        {
+            break;
+        }
         let text = match ws.read() {
             Ok(Message::Text(text)) => text,
             Ok(Message::Close(_)) => break,

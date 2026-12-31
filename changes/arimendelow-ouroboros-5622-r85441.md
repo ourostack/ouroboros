@@ -1,0 +1,3 @@
+- Someone the agent has no friend record for who rings it now hears "Hi, this is <the agent's name>. I'm sorry, I can't take your call. Goodbye." and then the line ends. Before, they could hear silence until they hung up.
+- A number the agent phoned in the last week can ring it back and talk to it. The agent is told which call they are ringing about, why it called and whether they picked up.
+- The agent can see afterwards that a stranger rang and how often that number has. Each call is one note, however much they said.
