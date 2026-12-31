@@ -234,10 +234,10 @@ fn what_a_given_up_turn_had_read_is_not_tried_again_once_its_recovery_is_done() 
     }
 }
 
-/// "On it" can't answer what the turn read after it said so. If that turn then fails, and nothing
-/// recovers it, what it read later is still owed. What it had read by then is not.
+/// "On it" answers nothing the turn read, before or after it said so. If that turn then fails, and
+/// nothing recovers it, all of it is still owed.
 #[test]
-fn what_a_turn_read_after_it_last_wrote_is_still_owed_when_it_fails() {
+fn all_a_turn_read_is_still_owed_when_it_fails_after_a_note() {
     for (outage, retryable) in [(true, true), (false, true), (false, false)] {
         for wrote_after in [false, true] {
             let gate = Arc::new(Gate::default());
@@ -291,12 +291,8 @@ fn what_a_turn_read_after_it_last_wrote_is_still_owed_when_it_fails() {
                 .flat_map(|chat| &chat.messages)
                 .map(|m| m.inbound_key.clone())
                 .collect();
-            let left: &[&str] = if wrote_after {
-                &[]
-            } else {
-                &["chat:chat-dm:k2"]
-            };
-            assert_eq!(owed, left, "outage {outage}, retryable {retryable}");
+            let both = ["chat:chat-dm:k1", "chat:chat-dm:k2"];
+            assert_eq!(owed, both, "outage {outage}, retryable {retryable}");
             client.shutdown();
         }
     }

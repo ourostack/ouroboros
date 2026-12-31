@@ -134,6 +134,17 @@ pub(crate) fn is_refusal_reply(text: &str) -> bool {
     text == REFUSAL_REPLY || text == OLD_REFUSAL_REPLY
 }
 
+/// One message a turn sent to its chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wrote {
+    /// The inbound key of the turn that sent it.
+    pub by: String,
+    /// Its words, empty when it was only files.
+    pub text: String,
+    /// False when its service hasn't said it arrived.
+    pub confirmed: bool,
+}
+
 /// A task's prompt is visible in listings. Only name the local journal sequence and
 /// a safe label from a bound identity, never a session key or provider explanation.
 pub fn refusal_notice(
@@ -332,6 +343,12 @@ pub trait TurnRunner: Send + Sync {
     /// last model step from delivery of its receipt.
     fn already_sent(&self, _session: &str, _key: &str, _to: &ReplyTo) -> Result<bool, String> {
         Ok(false)
+    }
+
+    /// What every try at the message `message` of `session` sent to the chat `to` with
+    /// `send_message`, whichever build ran it, oldest first.
+    fn wrote(&self, _session: &str, _message: &str, _to: &ReplyTo) -> Vec<Wrote> {
+        Vec::new()
     }
 
     /// `on_delta` receives text as it is produced; a runner that cannot stream just returns

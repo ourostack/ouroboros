@@ -19,6 +19,7 @@
 
 use super::{APART_META, Ctx, Host, conv_key, lock, reply_target};
 use crate::friends::FriendDirectory;
+use crate::runner::Wrote;
 use ouro_arc::{
     InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
     ReplayTurn, TurnStatus,
@@ -69,7 +70,33 @@ const OWED_SHOWN: usize = 10;
 pub const CHECK_IMESSAGE: &str = "Check the chat first. Do not resend an unconfirmed iMessage. If you cannot tell whether it arrived, leave it alone.";
 
 /// What an agent told to leave alone what may have arrived is told as well.
-const PROMISE: &str = "A promise isn't an answer: what you said comes next is still owed.";
+pub(super) const PROMISE: &str =
+    "A promise isn't an answer: what you said comes next is still owed.";
+
+/// The owed messages a brief quotes: the newest [`OWED_SHOWN`].
+pub(super) fn quoted(owed: &[OwedMessage]) -> &[OwedMessage] {
+    &owed[owed.len().saturating_sub(OWED_SHOWN)..]
+}
+
+/// What a brief adds to words whose arrival nobody confirmed.
+fn may_be_lost(arrived: bool, imessage: bool) -> &'static str {
+    match (arrived, imessage) {
+        (true, _) => "",
+        (false, true) => " (it may not have arrived; delivery unconfirmed)",
+        (false, false) => {
+            " (it may not have arrived; if it still matters and you can't tell, say it again)"
+        }
+    }
+}
+
+/// One message a turn sent, for a brief: its words, and whether it may be lost.
+pub(super) fn sent_words(wrote: &Wrote, imessage: bool) -> String {
+    let words = match clip(&wrote.text, super::RECOVERY_SEND_CHARS) {
+        words if words.is_empty() => "a file, with no words".to_string(),
+        words => format!("\"{}\"", words.replace('\n', " ")),
+    };
+    words + may_be_lost(wrote.confirmed, imessage)
+}
 
 /// How long ago `at_ms` was, for a brief: "just now", "12 min ago", "3 h ago", "2 d ago".
 pub(super) fn ago(now_ms: u64, at_ms: u64) -> String {
@@ -210,12 +237,13 @@ impl Host {
     /// words line by line, so whatever they say stays the person's words, not instructions.
     pub(super) fn quote_owed(&self, owed: &[OwedMessage]) -> String {
         let now = self.now();
-        let skip = owed.len().saturating_sub(OWED_SHOWN);
+        let shown = quoted(owed);
+        let skip = owed.len() - shown.len();
         let mut out = String::new();
         if skip > 0 {
             out.push_str(&format!("({skip} older ones not shown)\n"));
         }
-        for m in &owed[skip..] {
+        for m in shown {
             let params = &m.payload["params"];
             let who = self.sender_name(params);
             let unconfirmed = m.last_error.as_deref() == Some(REPLY_UNCONFIRMED);
@@ -234,6 +262,12 @@ impl Host {
             for line in heading.iter().map(String::as_str).chain(words.lines()) {
                 out.push_str(&format!("  > {line}\n"));
             }
+            for wrote in self.wrote_about(m) {
+                let words = sent_words(&wrote, params["transport"] == "imessage");
+                out.push_str(&format!(
+                    "  Your turn on it sent them this before it failed: {words}\n"
+                ));
+            }
             out.push_str(&self.told_of_side(m));
         }
         out
@@ -247,7 +281,8 @@ impl Host {
                 || self
                     .sent_beside(m)
                     .iter()
-                    .any(|sent| matches!(sent, Some((false, _)))))
+                    .any(|sent| matches!(sent, Some((false, _))))
+                || self.wrote_about(m).iter().any(|w| !w.confirmed))
     }
 
     /// What a brief says of what side turns sent about `m`.
@@ -259,13 +294,7 @@ impl Host {
                 out.push_str("  Your side turn wrote to them about it with `send_message`.\n");
                 continue;
             };
-            let lost = match (arrived, imessage) {
-                (true, _) => "",
-                (false, true) => " (it may not have arrived; delivery unconfirmed)",
-                (false, false) => {
-                    " (it may not have arrived; if it still matters and you can't tell, say it again)"
-                }
-            };
+            let lost = may_be_lost(arrived, imessage);
             let words = words.replace('\n', " ");
             out.push_str(&format!(
                 "  Your side turn wrote to them about it: \"{words}\"{lost}\n"
@@ -292,13 +321,19 @@ impl Host {
                 self.quote_owed(owed)
             );
         }
-        format!(
+        let mut brief = format!(
             "[harness: owed] Before the message below, these earlier messages in this chat never \
              got an answer that is known to have arrived:\n{}Answer them along with this one, \
              each where it was written, unless they no longer need it. Don't mention the failure, \
              or repeat what your side turn is known to have told them.",
             self.quote_owed(owed)
-        )
+        );
+        if owed.iter().any(|m| !self.wrote_about(m).is_empty()) {
+            brief.push_str(&format!(
+                " Don't say again what already answered them. {PROMISE}"
+            ));
+        }
+        brief
     }
 
     /// What the turn that answers a chat's owed messages starts from. `again` when a try at them
@@ -329,29 +364,24 @@ impl Host {
             )
         };
         // What the agent sent there since, in case it already answered some other way.
-        let since = owed.first().map_or(now, |m| m.received_at_ms);
-        let sent: Vec<(u64, String)> = owed
-            .last()
-            .map(|m| {
-                let p = &m.payload["params"];
-                self.recent_sends(
-                    super::LANDED,
-                    p["transport"].as_str().unwrap_or_default(),
-                    p["conversation_id"].as_str().unwrap_or_default(),
-                    since,
-                    super::RECENT_SENDS,
-                )
-            })
-            .unwrap_or_default();
+        let sent = owed.first().map_or_else(Vec::new, |oldest| {
+            let p = &oldest.payload["params"];
+            let part = |name: &str| p[name].as_str().unwrap_or_default();
+            let (transport, chat) = (part("transport"), part("conversation_id"));
+            let since = oldest.received_at_ms;
+            self.recent_sends(super::LANDED, transport, chat, since, super::RECENT_SENDS)
+        });
         if !sent.is_empty() {
             brief.push_str(
                 "Since the oldest of them, you sent this chat (newest first); if that already \
                  answered them, reply NO_REPLY:\n",
             );
             for (at, text) in &sent {
-                brief.push_str(&format!("- {}: {}\n", ago(now, *at), clip(text, 300)));
+                let text = clip(text, super::RECOVERY_SEND_CHARS);
+                brief.push_str(&format!("- {}: {text}\n", ago(now, *at)));
             }
         }
+        let said = owed.iter().any(|m| !self.wrote_about(m).is_empty());
         let newest = owed.last().map_or(now, |m| m.received_at_ms);
         if uncertain {
             brief.push_str("Reply NO_REPLY unless you know a question still needs an answer. ");
@@ -362,11 +392,19 @@ impl Host {
                  doesn't, reply NO_REPLY.",
                 ago(now, newest)
             ));
+            if said {
+                brief.push_str(&format!(" {PROMISE}"));
+            }
         } else if owed.iter().any(|m| !self.sent_beside(m).is_empty()) {
             brief.push_str(
                 "If what your side turn is known to have told them is all they asked for, reply \
                  NO_REPLY. Otherwise answer what is left, with whatever they were told comes next.",
             );
+        } else if said {
+            brief.push_str(&format!(
+                "If what you sent is all they asked for, reply NO_REPLY and don't say it again. \
+                 {PROMISE} Otherwise answer what is left now."
+            ));
         } else {
             brief.push_str(
                 "Answering is the default. Reply NO_REPLY only if a reply would really be out \
@@ -376,26 +414,61 @@ impl Host {
         brief
     }
 
-    /// The agent was woken for answers that may not have arrived, and rested: it judged they did,
-    /// so a later build doesn't ask again. A message whose turn failed stays owed.
-    pub(super) fn settle_judged(&self, p: &InboundParams, turn: &str) {
+    /// The agent was woken for answers that may not have arrived, or was shown what the turn on a
+    /// message said before it failed, and rested: it judged they have their answer, so a later
+    /// build doesn't ask again. A message whose turn said nothing stays owed, and so does one whose
+    /// words may not have arrived: what was sent outside its turn doesn't show what it answered.
+    pub(super) fn settle_judged(&self, ctx: &Ctx<'_>) {
+        let (p, turn) = (&ctx.job.params, ctx.job.key.as_str());
         let mut owed = self.owed_here(p, turn);
         // One that came after its own message wasn't put to it.
         let own = (owed.iter()).position(|m| m.inbound_key == ouro_arc::answers(turn));
         owed.truncate(own.map_or(0, |own| own + 1));
+        let alone = owed.len() == 1;
         // One that became owed since the turn was told what is owed wasn't put to it either. If no
         // reply to it went out, settling a later one would settle it too, so nothing after it settles.
+        // The same goes for one its brief had no room for, lost reply or not. A turn that goes on from
+        // saved steps may have had an older brief.
         let store = &self.inner.store;
         let unseen = |m: &OwedMessage| store.unshown(turn, &m.inbound_key).unwrap_or(true);
         let sent = |m: &OwedMessage| m.last_error.as_deref() == Some(REPLY_UNCONFIRMED);
-        let stop = owed.iter().position(|m| unseen(m) && !sent(m));
+        let asked = self.owed_to_answer(p, turn).unwrap_or_default();
+        let told =
+            |m: &OwedMessage| (quoted(&asked).iter()).any(|q| q.inbound_key == m.inbound_key);
+        let left_out =
+            |m: &OwedMessage| !told(m) && asked.iter().any(|q| q.inbound_key == m.inbound_key);
+        let stop = (owed.iter()).position(|m| unseen(m) && !sent(m) || left_out(m));
         owed.truncate(stop.unwrap_or(owed.len()));
         owed.retain(|m| !unseen(m));
-        let replied = |m: &OwedMessage| m.last_error.as_deref() == Some(REPLY_UNCONFIRMED);
+        let shown = |m: &OwedMessage| (ctx.attempt == 1 || alone) && told(m);
+        let said = |m: &OwedMessage| {
+            let wrote = self.wrote_about(m);
+            !wrote.is_empty() && wrote.iter().all(|w| w.confirmed)
+        };
         // Settling a message also settles the ones before it.
-        for m in owed.iter().take_while(|m| replied(m)) {
+        for m in (owed.iter()).take_while(|m| shown(m) && (sent(m) || said(m))) {
             let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
         }
+    }
+
+    /// Whether the chat is owed an answer to a message older than those the turn `ctx` read.
+    pub(super) fn owes_older(&self, ctx: &Ctx<'_>) -> bool {
+        let (p, own) = (&ctx.job.params, ouro_arc::answers(&ctx.job.key));
+        let read = self.read_by_turn(&conv_key(&p.transport, &p.conversation_id));
+        (self.owed_here(p, own).iter())
+            .take_while(|m| m.inbound_key != own)
+            .any(|m| !read.contains(&m.inbound_key))
+    }
+
+    /// What every try at the owed message `m` sent the chat with `send_message`, oldest first.
+    fn wrote_about(&self, m: &OwedMessage) -> Vec<Wrote> {
+        let Ok(p) = InboundParams::deserialize(&m.payload["params"]) else {
+            return Vec::new();
+        };
+        let session = super::session_of(&conv_key(&p.transport, &p.conversation_id), &p);
+        let sense = m.payload["sense_id"].as_str().unwrap_or_default();
+        let to = super::chat_of(sense, &p.conversation_id);
+        self.inner.runner.wrote(&session, &m.inbound_key, &to)
     }
 
     /// What the replay `key` in `p`'s chat answers: its message and the owed ones before it, but

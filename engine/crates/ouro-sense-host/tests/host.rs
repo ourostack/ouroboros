@@ -598,9 +598,10 @@ fn a_refusal_after_approval_names_the_original_sender_even_across_restart() {
 }
 
 /// After an approval, what the turn sends is kept under the turn that asked. A failure after that
-/// finds it there, so nobody is told that there was no answer, and none is owed.
+/// finds it there, so nobody is told that there was no answer. It may have been only a note, so the
+/// answer is still owed.
 #[test]
-fn a_turn_that_wrote_after_an_approval_and_then_failed_is_not_owed() {
+fn a_turn_that_wrote_after_an_approval_and_then_failed_is_never_called_unanswered() {
     let failed = || TurnReply::Failed {
         retryable: false,
         outage: false,
@@ -624,8 +625,11 @@ fn a_turn_that_wrote_after_an_approval_and_then_failed_is_not_owed() {
     client.send_inbound(&dm("approval", "1")).unwrap();
     assert!(rig.host.wait_idle(T));
     let owed = rig.store.owed_inbound(0).unwrap();
-    assert!(owed.is_empty(), "{owed:?}");
-    let told = rec.texts().iter().any(|text| text.contains("answer"));
+    assert_eq!(owed.len(), 1, "{owed:?}");
+    let told = rec
+        .texts()
+        .iter()
+        .any(|text| text.contains("haven't answered"));
     assert!(!told, "{:?}", rec.texts());
     client.shutdown();
 }
