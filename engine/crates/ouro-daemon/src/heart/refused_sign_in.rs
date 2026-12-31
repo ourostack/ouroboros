@@ -530,9 +530,7 @@ where
                 tell("sign_in_refused", Level::Warn, &why);
                 // Restarts while it waits are not attempts that failed.
                 if let Some(waiter) = &self.waiter
-                    && let Err(e) = waiter
-                        .arc
-                        .note_turn_step(&waiter.key, crate::ENGINE_VERSION)
+                    && let Err(e) = waiter.arc.note_turn_waits(&waiter.key)
                 {
                     tell("sign_in_wait_unnoted", Level::Warn, &e.to_string());
                 }

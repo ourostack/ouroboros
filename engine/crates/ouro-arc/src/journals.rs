@@ -1126,7 +1126,7 @@ impl ArcStore {
             let asked = |row: &str| {
                 format!(
                     "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
-                     '$.stepped', '$.alive_ms', '$.let_go', '$.stepped_on')"
+                     '$.stepped', '$.alive_ms', '$.let_go', '$.ran_on')"
                 )
             };
             let sql = format!(
@@ -1332,30 +1332,63 @@ impl ArcStore {
     }
 
     /// Notes that a turn's running attempt finished a step, as `stepped` in its inbound payload,
-    /// and the `version` it finished it on ([`Self::turn_stepped_on`]).
+    /// and that it did so on `version` ([`Self::turn_ran_on`]).
     pub fn note_turn_step(&self, inbound_key: &str, version: &str) -> Result<()> {
         self.transaction(|tx| {
             tx.conn().execute(
                 "UPDATE inbound_journal SET payload = json_set(payload, '$.stepped', t.attempts, \
-                 '$.stepped_on', ?2) \
+                 '$.ran_on', json_object('version', ?2, 'attempt', t.attempts)) \
                  FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1 \
                  AND (json_extract(payload, '$.stepped') IS NOT t.attempts \
-                 OR json_extract(payload, '$.stepped_on') IS NOT ?2)",
+                 OR json_extract(payload, '$.ran_on.version') IS NOT ?2 \
+                 OR json_extract(payload, '$.ran_on.attempt') IS NOT t.attempts)",
                 params![inbound_key, version],
             )?;
             Ok(())
         })
     }
 
-    /// The version turn `inbound_key` finished its last step on. `None` before its first, and when
-    /// that version was one that didn't say.
-    pub fn turn_stepped_on(&self, inbound_key: &str) -> Result<Option<String>> {
+    /// Notes that a turn's running attempt waits for something outside it, so that restarts
+    /// meanwhile aren't attempts that failed. It counts as `stepped`, and leaves which version the
+    /// turn ran on as it was: the agent hasn't acted on this one yet.
+    pub fn note_turn_waits(&self, inbound_key: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.stepped', t.attempts, \
+                 '$.ran_on.attempt', t.attempts) \
+                 FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1 \
+                 AND json_extract(payload, '$.stepped') IS NOT t.attempts",
+                params![inbound_key],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Notes that the running attempt of turn `inbound_key` starts it from its message, on
+    /// `version`, so that one cut off in its first step is known to have run on it.
+    pub fn note_turn_starts(&self, inbound_key: &str, version: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, \
+                 '$.ran_on', json_object('version', ?2, 'attempt', t.attempts)) \
+                 FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1",
+                params![inbound_key, version],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The version turn `inbound_key` last ran on, as far as the agent acted on it: where it
+    /// finished its last step, or where it started before its first. `None` when that isn't known,
+    /// as when a version that doesn't note it finished a step since.
+    pub fn turn_ran_on(&self, inbound_key: &str) -> Result<Option<String>> {
         self.read_transaction(|tx| {
             let version = tx
                 .conn()
                 .query_row(
-                    "SELECT json_extract(payload, '$.stepped_on') FROM inbound_journal \
-                     WHERE idempotency_key = ?1",
+                    "SELECT json_extract(payload, '$.ran_on.version') FROM inbound_journal \
+                     WHERE idempotency_key = ?1 AND json_extract(payload, '$.ran_on.attempt') \
+                     >= coalesce(json_extract(payload, '$.stepped'), 0)",
                     params![inbound_key],
                     |r| r.get::<_, Option<String>>(0),
                 )

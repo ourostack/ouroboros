@@ -248,9 +248,10 @@ fn patched(patch: &str) -> Vec<&str> {
         .collect()
 }
 
-/// What a turn that goes on is told when it finished its last step on another version than `now_on`.
-fn moved(stepped_on: Option<&str>, now_on: &str) -> Option<String> {
-    let before = stepped_on.filter(|before| *before != now_on)?;
+/// What a turn that goes on is told when it last ran on another version than `now_on`. It stays
+/// true when a turn that was cut off once more reads it again.
+fn moved(ran_on: Option<&str>, now_on: &str) -> Option<String> {
+    let before = ran_on.filter(|before| *before != now_on)?;
     // Only a release has a tag, and with it a page that lists what changed.
     let release = |tag: &str| {
         let version = semver::Version::parse(tag.strip_prefix("v2-")?).ok()?;
@@ -268,7 +269,7 @@ fn moved(stepped_on: Option<&str>, now_on: &str) -> Option<String> {
         _ => String::new(),
     };
     Some(format!(
-        "[Since your last step you moved from ouro-v2 {before} to {now_on}, so your tools may work differently from here on.{changes}]"
+        "[You moved from ouro-v2 {before} to {now_on} while this turn was under way. Your tools may work differently from how they did earlier in it.{changes}]"
     ))
 }
 
@@ -393,8 +394,8 @@ pub(crate) fn find(
     let whole = let_go && added.is_none();
     let mut ask = String::from(if whole { LET_GO } else { GO_ON });
     // Only this line depends on it, so a turn goes on without it when it can't be read.
-    let stepped_on = store.turn_stepped_on(key).ok().flatten();
-    if let Some(said) = moved(stepped_on.as_deref(), crate::ENGINE_VERSION) {
+    let ran_on = store.turn_ran_on(key).ok().flatten();
+    if let Some(said) = moved(ran_on.as_deref(), crate::ENGINE_VERSION) {
         ask = format!("{ask}\n\n{said}");
     }
     // The host left the turn what it was handed before it last wrote, and settles the rest itself.
@@ -434,10 +435,10 @@ mod tests {
         assert_eq!(moved(None, "v2-2.0.10"), None, "nobody said");
         assert_eq!(moved(Some("v2-2.0.10"), "v2-2.0.10"), None);
         let said = moved(Some("v2-2.0.9"), "v2-2.0.10").unwrap();
-        assert!(said.contains("from ouro-v2 v2-2.0.9 to v2-2.0.10,"));
+        assert!(said.contains("from ouro-v2 v2-2.0.9 to v2-2.0.10 while"));
         assert!(said.contains("What changed: ") && said.contains("/v2-2.0.9...v2-2.0.10]"));
         let back = moved(Some("v2-2.0.10"), "v2-2.0.9").unwrap();
-        assert!(back.contains("from ouro-v2 v2-2.0.10 to v2-2.0.9,"));
+        assert!(back.contains("from ouro-v2 v2-2.0.10 to v2-2.0.9 while"));
         assert!(back.contains("no longer have: ") && back.contains("/v2-2.0.9...v2-2.0.10]"));
         for own in ["0.1.0", "v2-2.0.9-dev"] {
             assert!(
@@ -472,7 +473,7 @@ mod tests {
                 store.note_turn_step("k", version).unwrap();
             }
             store.fail_turn("k", "cut", 9).unwrap();
-            ask.contains("you moved from ouro-v2 v2-0.0.1 to ")
+            ask.contains("You moved from ouro-v2 v2-0.0.1 to ")
         };
         assert!(!told(Some("v2-0.0.1")), "nobody had said what it was on");
         assert!(told(None), "this one dies before it has done anything");

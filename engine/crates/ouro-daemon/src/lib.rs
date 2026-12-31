@@ -7296,7 +7296,22 @@ impl Daemon {
         // The results a restart just added are in no saved history yet.
         let mut unsaved = None;
         let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
-            Found::Nothing => None,
+            Found::Nothing => {
+                if let Err(error) = shared.arc.note_turn_starts(key, crate::ENGINE_VERSION) {
+                    // Only what a turn hears of an upgrade in its first step depends on it.
+                    self.sink.emit(
+                        TelemetryEvent::new(
+                            "daemon",
+                            "turn_start_not_noted",
+                            Level::Warn,
+                            self.clock.now_ms(),
+                        )
+                        .attr("inbound_key", key)
+                        .attr("error", error.to_string()),
+                    );
+                }
+                None
+            }
             Found::Steps { start, ask, added } => {
                 unsaved = added;
                 Some((start, ask))

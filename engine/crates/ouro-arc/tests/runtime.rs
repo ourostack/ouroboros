@@ -234,6 +234,42 @@ fn recover_incomplete_replays_under_bound_and_abandons_at_bound() {
 }
 
 #[test]
+fn a_turn_knows_the_version_it_last_acted_on() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.record_inbound(&inbound("k", &json!({"k": "k"})), 1)
+        .unwrap();
+    let ran_on = || s.turn_ran_on("k").unwrap();
+    let ran = |version: &str| Some(version.to_string());
+    let next = || {
+        s.recover_incomplete(9).unwrap();
+        s.begin_turn("k", 9, 10).unwrap();
+    };
+    assert_eq!(ran_on(), None);
+    next();
+    s.note_turn_starts("k", "v2-0.0.1").unwrap();
+    assert_eq!(ran_on(), ran("v2-0.0.1"), "before its first step ends");
+    // It goes on in another version, and is cut off or waits there before it does anything.
+    next();
+    assert_eq!(ran_on(), ran("v2-0.0.1"));
+    s.note_turn_waits("k").unwrap();
+    next();
+    assert_eq!(ran_on(), ran("v2-0.0.1"), "a wait is no step");
+    s.note_turn_step("k", "v2-0.0.2").unwrap();
+    assert_eq!(ran_on(), ran("v2-0.0.2"));
+    // A version from before this was noted finishes a step, and says only that.
+    next();
+    let old = "UPDATE inbound_journal SET payload = json_set(payload, '$.stepped', 4)";
+    rusqlite::Connection::open(bundle_db_path(b.path()))
+        .unwrap()
+        .execute(old, [])
+        .unwrap();
+    assert_eq!(ran_on(), None);
+    s.note_turn_step("k", "v2-0.0.2").unwrap();
+    assert_eq!(ran_on(), ran("v2-0.0.2"));
+}
+
+#[test]
 fn only_starts_since_the_last_finished_step_count_toward_the_bound() {
     let b = bundle();
     let s = store_in(b.path());
