@@ -273,6 +273,57 @@ fn a_hand_off_the_turn_ends_without_saying_is_sent_once_as_written() {
 }
 
 #[test]
+fn an_accepted_hand_off_is_delivered_after_the_runner_stops_taking_new_turns() {
+    use ouro_core::CancelToken;
+    use ouro_sense_host::runner::{ApprovalDecision, TurnRunner};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Finishing {
+        stopping: AtomicBool,
+        hold: Hold,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl TurnRunner for Finishing {
+        fn wait_ready(&self) -> bool {
+            !self.stopping.load(Ordering::SeqCst)
+        }
+
+        fn run(&self, req: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
+            self.asked.lock().unwrap().push(req.text.clone());
+            if req.text == "is it done?" {
+                self.hold.arrive_and_wait();
+                TurnReply::Text("done".into())
+            } else {
+                TurnReply::Text(format!("echo: {}", req.text))
+            }
+        }
+
+        fn resume(&self, _: &str, _: &ApprovalDecision, _: &CancelToken) -> TurnReply {
+            TurnReply::Silent
+        }
+    }
+
+    let runner = Arc::new(Finishing {
+        stopping: AtomicBool::new(false),
+        hold: Hold::default(),
+        asked: Mutex::new(Vec::new()),
+    });
+    let rig = rig_with(runner.clone(), |_| {});
+    let (client, rec) = chat_with_alice(&rig);
+    client.send_inbound(&dm("k2", "is it done?")).unwrap();
+    runner.hold.wait_arrived();
+    assert_eq!(relay(&rig, LINK, "before-stop"), Relayed::Handed);
+    runner.stopping.store(true, Ordering::SeqCst);
+    runner.hold.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["echo: hi", "done", LINK]);
+    assert_eq!(*runner.asked.lock().unwrap(), ["hi", "is it done?"]);
+    assert_eq!(relay(&rig, LINK, "before-stop"), Relayed::AlreadyHanded);
+    client.shutdown();
+}
+
+#[test]
 fn a_refusal_after_a_completed_hand_off_neither_reopens_nor_resends_it() {
     let chat = Chat::running(
         true,

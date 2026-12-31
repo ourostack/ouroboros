@@ -2891,7 +2891,10 @@ fn messages_read_together_stay_so_through_restarts_and_resends() {
     // The daemon stopped there. The next one adds what else waits, and says each age once.
     let (daemon, model, server) = start(&root, Arc::new(Stuck(None)));
     until_over(&store, &["one", "two", "three"]);
-    drop(server);
+    // One that has been told to stop answers nobody, so those below ask the next one.
+    drop((server, daemon));
+    let tool = NoteTool(root.join("notes.txt"), Arc::new(Stuck(None)));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_tools(Box::new(tool)));
     let asks = asks(&model);
     assert_eq!(asks.len(), 2, "a call and the reply: {asks:#?}");
     for text in [

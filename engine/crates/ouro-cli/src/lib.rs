@@ -61,7 +61,7 @@ use ax::{
 use ouro_arc::{ArcStore, ExportOptions, bundle_db_path};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
-use ouro_daemon::control_api::{Startup, TurnStream};
+use ouro_daemon::control_api::{DaemonPhase, Startup, TurnStream};
 use ouro_daemon::credentials::{
     CredentialError, CredentialLookup, CredentialManager, CredentialSource, SECOND_COPILOT,
 };
@@ -2137,7 +2137,7 @@ type Reach = (ouro_daemon::DaemonDescriptor, ControlClient);
 /// The daemon a bundle's `state/daemon.json` names.
 pub(crate) enum Reached {
     Live(ouro_daemon::DaemonDescriptor, ControlClient),
-    /// It runs and didn't answer in time, and why.
+    /// It runs but couldn't serve the request, and why.
     Silent(ouro_daemon::DaemonDescriptor, String),
     /// None runs.
     Gone,
@@ -2146,24 +2146,42 @@ pub(crate) enum Reached {
 impl Reached {
     /// The daemon of the bundle at `root`, given `wait` to answer.
     pub(crate) fn look(root: &Path, wait: Duration) -> Self {
-        let Some(desc) = read_descriptor(root) else {
-            return Self::Gone;
-        };
-        #[cfg(windows)]
-        if !desc.may_contact(root) {
-            return Self::Gone;
-        }
-        let client = ControlClient::from_descriptor(&desc);
-        match client.clone().with_read_timeout(wait).health() {
-            Ok(_) => Self::Live(desc, client),
-            Err(_) if !still_runs(&desc) => Self::Gone,
-            Err(why) => {
-                let pid = desc.pid;
-                Self::Silent(
-                    desc,
-                    format!("the daemon is running (pid {pid}) but didn't answer: {why}"),
-                )
+        Self::probe(root, wait).unwrap_or_else(|stopping| {
+            let why = format!("the daemon is stopping (pid {})", stopping.pid);
+            Self::Silent(*stopping, why)
+        })
+    }
+
+    /// `status` distinguishes a daemon that explicitly refused new work during shutdown.
+    /// Other callers treat it like any daemon that still runs but can't take their request.
+    fn probe(root: &Path, wait: Duration) -> Result<Self, Box<ouro_daemon::DaemonDescriptor>> {
+        loop {
+            let Some(desc) = read_descriptor(root) else {
+                return Ok(Self::Gone);
+            };
+            #[cfg(windows)]
+            if !desc.may_contact(root) {
+                return Ok(Self::Gone);
+            };
+            let client = ControlClient::from_descriptor(&desc);
+            let stopping = client.clone().with_read_timeout(wait).is_stopping();
+            let gone = stopping.is_err() && !still_runs(&desc);
+            // A probe belongs to the record it read, not the daemon that replaced it meanwhile.
+            if read_descriptor(root).as_ref() != Some(&desc) {
+                continue;
             }
+            return match stopping {
+                Ok(false) => Ok(Self::Live(desc, client)),
+                Ok(true) => Err(Box::new(desc)),
+                Err(_) if gone => Ok(Self::Gone),
+                Err(why) => {
+                    let pid = desc.pid;
+                    Ok(Self::Silent(
+                        desc,
+                        format!("the daemon is running (pid {pid}) but isn't ready: {why}"),
+                    ))
+                }
+            };
         }
     }
 
@@ -2171,6 +2189,13 @@ impl Reached {
         match self {
             Self::Live(desc, client) => Some((desc, client)),
             _ => None,
+        }
+    }
+
+    fn available(self) -> Result<Option<Reach>, String> {
+        match self {
+            Self::Silent(_, why) => Err(why),
+            reached => Ok(reached.live()),
         }
     }
 }
@@ -2210,14 +2235,20 @@ pub(crate) fn daemon_for(
     p: &Parsed,
     root: &Path,
 ) -> std::result::Result<Option<(ouro_daemon::DaemonDescriptor, ControlClient)>, Box<ExecResult>> {
-    wait_for_daemon(root, ANSWERS_WITHIN).map_err(|problem| {
-        let fix = format!(
-            "nothing was done; try again once `{TOOL_NAME} status --bundle {}` answers",
-            root.display()
-        );
-        let failed = failure(&p.command, "daemon_not_answering", problem, fix);
-        Box::new(backup_cli::reply(failed, String::new()))
-    })
+    wait_for_daemon(root, ANSWERS_WITHIN).map_err(|problem| unavailable(p, root, problem))
+}
+
+fn unavailable(p: &Parsed, root: &Path, problem: String) -> Box<ExecResult> {
+    let fix = format!(
+        "try again when `{TOOL_NAME} status {} --json` shows `data.daemon_running` is false or `data.ready` is true",
+        shortest_name(root)
+    );
+    Box::new(refused(Box::new(failure(
+        &p.command,
+        "daemon_not_answering",
+        problem,
+        fix,
+    ))))
 }
 
 fn wait_for_daemon(
@@ -2229,9 +2260,13 @@ fn wait_for_daemon(
     loop {
         let left = give_up.saturating_duration_since(Instant::now());
         // Looked for each time: a restart puts another daemon in its place.
-        let silent = match Reached::look(root, left.max(Duration::from_secs(1))) {
-            Reached::Silent(_, why) => why,
-            reached => return Ok(reached.live()),
+        let silent = match Reached::look(root, left.max(Duration::from_secs(1))).available() {
+            Err(why) => why,
+            Ok(None) => match owning_daemon(root) {
+                Some(why) => why,
+                None => return Ok(None),
+            },
+            Ok(running) => return Ok(running),
         };
         if Instant::now() >= give_up {
             return Err(silent);
@@ -2254,14 +2289,17 @@ pub(crate) fn nobody_listens(addr: &str) -> bool {
 }
 
 fn live_status(client: &ControlClient) -> Result<Value, String> {
-    let mut status = client.status()?;
+    Ok(status_with_commit(client, client.status()?))
+}
+
+fn status_with_commit(client: &ControlClient, mut status: Value) -> Value {
     // Earlier daemons carried their commit only on /health.
     if status["engine"]["commit"].is_null()
         && let Ok(health) = client.health()
     {
         status["engine"]["commit"] = health["engine"]["commit"].clone();
     }
-    Ok(status)
+    status
 }
 
 /// `doctor --all`, `doctor --tell <agent>`, or `doctor --agent <name>` for an agent `fleet.json`
@@ -2534,12 +2572,36 @@ fn interruption_line(data: &Value) -> Option<String> {
         .map(|summary| format!("  last interruption: {summary}"))
 }
 
-fn starting_status(daemon: &Daemon, agent: String) -> ExecResult {
-    let mut text = format!("agent {agent}: daemon is starting");
+fn owning_daemon(root: &Path) -> Option<String> {
+    Startup::active(root).map(|(pid, phase)| {
+        let state = match phase {
+            DaemonPhase::Starting => "starting",
+            DaemonPhase::Running => "still running",
+            DaemonPhase::Stopping => "stopping",
+        };
+        format!("the daemon is {state} (pid {pid})")
+    })
+}
+
+fn transition_status(
+    daemon: &Daemon,
+    agent: String,
+    state: &str,
+    pid: Option<u32>,
+    socket: Option<&str>,
+) -> ExecResult {
+    let root = daemon.bundle().root();
+    let mut text = format!("agent {agent}: daemon is {state}");
     let mut out = OutcomeBuilder::done("status", &text);
     let mut data = json!({
-        "agent": agent, "status": "starting", "ready": false, "daemon_running": false,
+        "agent": agent, "status": state, "ready": false, "daemon_running": state != "starting",
     });
+    if let Some(pid) = pid {
+        data["pid"] = json!(pid);
+    }
+    if let Some(sock) = socket {
+        data["sense_socket"] = json!(sock);
+    }
     daemon.add_last_interruption(&mut data);
     if let Some(line) = interruption_line(&data) {
         text.push('\n');
@@ -2552,8 +2614,12 @@ fn starting_status(daemon: &Daemon, agent: String) -> ExecResult {
         name: None,
     });
     out.next.push(next_step(
-        format!("{TOOL_NAME} status --json"),
-        "check whether the daemon is ready",
+        format!("{TOOL_NAME} status {} --json", shortest_name(root)),
+        if state == "stopping" {
+            "check whether the daemon has stopped"
+        } else {
+            "check whether the daemon is ready"
+        },
     ));
     if let Some(data) = &mut out.data {
         can_answer::settle(data);
@@ -2562,6 +2628,25 @@ fn starting_status(daemon: &Daemon, agent: String) -> ExecResult {
         outcome: Box::new(out),
         text,
     }
+}
+
+fn owning_status(daemon: &Daemon, agent: &str) -> Option<ExecResult> {
+    let root = daemon.bundle().root();
+    let (pid, phase) = Startup::active(root)?;
+    let desc = read_descriptor(root);
+    let state = match phase {
+        DaemonPhase::Starting => "starting",
+        DaemonPhase::Stopping => "stopping",
+        DaemonPhase::Running if desc.is_none() => "not_answering",
+        DaemonPhase::Running => return None,
+    };
+    Some(transition_status(
+        daemon,
+        agent.to_string(),
+        state,
+        Some(pid),
+        desc.as_ref().and_then(|d| d.sense_socket.as_deref()),
+    ))
 }
 
 fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> ExecResult {
@@ -2625,26 +2710,54 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             String::new()
         }
     };
-    // Never a second daemon beside one that is only slow.
-    let running = if previous_daemon_exited(&root) {
-        None
-    } else if has(p, "foreground") {
-        match Reached::look(&root, SOON) {
-            Reached::Silent(_, why) => {
+    let mut starting = None;
+    let give_up = Instant::now() + SOON;
+    // A daemon that won the race runs before we see its record, or while we take the lock.
+    let won = || {
+        let runs = matches!(Startup::active(&root), Some((_, DaemonPhase::Running)));
+        let look_again = runs && Instant::now() < give_up;
+        if look_again {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        look_again
+    };
+    let running = loop {
+        let running = if previous_daemon_exited(&root) {
+            None
+        } else if has(p, "foreground") {
+            match Reached::look(&root, SOON).available() {
+                Ok(running) => running,
+                Err(why) => return *unavailable(p, &root, why),
+            }
+        } else {
+            match daemon_for(p, &root) {
+                Ok(running) => running,
+                Err(silent) => return *silent,
+            }
+        };
+        if running.is_some() || !has(p, "foreground") || starting.is_some() {
+            break running;
+        }
+        if won() {
+            continue;
+        }
+        if let Some(why) = owning_daemon(&root) {
+            return *unavailable(p, &root, why);
+        }
+        // Another start could have published its descriptor since our first look. Check
+        // again with the startup lock held before touching the bundle or the sense socket.
+        starting = Some(match Startup::begin(&root) {
+            Ok(starting) => starting,
+            Err(_) if won() => continue,
+            Err(e) => {
                 return refused(Box::new(failure(
                     "up",
-                    "daemon_not_answering",
-                    why,
-                    format!("check `{TOOL_NAME} status` before starting another daemon"),
+                    "control_api_error",
+                    early_end::no_lock(&root, &e),
+                    format!("check `{TOOL_NAME} status` and that state/ is writable"),
                 )));
             }
-            reached => reached.live(),
-        }
-    } else {
-        match daemon_for(p, &root) {
-            Ok(running) => running,
-            Err(silent) => return *silent,
-        }
+        });
     };
     if running.is_none()
         && let Some(o) = socket_path_refusal(p, &root)
@@ -2716,18 +2829,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         };
     }
 
-    if has(p, "foreground") {
-        let starting = match Startup::begin(&root) {
-            Ok(starting) => starting,
-            Err(e) => {
-                return refused(Box::new(failure(
-                    "up",
-                    "control_api_error",
-                    early_end::no_lock(&root, &e),
-                    format!("check `{TOOL_NAME} status` and that state/ is writable"),
-                )));
-            }
-        };
+    if let Some(mut starting) = starting {
         let mut daemon = daemon;
         daemon.watch_for_exit();
         if !uses_synthetic {
@@ -2886,9 +2988,26 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         if !minder.is_empty() {
             eprintln!("{TOOL_NAME}: {}", minder.trim());
         }
-        drop(starting);
+        if let Err(e) = starting.set_phase(DaemonPhase::Running) {
+            daemon.finish_run();
+            return refused(Box::new(failure(
+                "up",
+                "control_api_error",
+                format!("cannot record the running daemon: {e}"),
+                format!("check `{TOOL_NAME} status` and that state/ is writable"),
+            )));
+        }
         let syncing = sync::start(daemon.bundle().root());
+        let mut marked_stopping = false;
+        let mut phase_error = None;
         while !server.is_stopped() {
+            if !marked_stopping && server.is_stopping() {
+                marked_stopping = true;
+                // It was asked to stop, so however long its last turns take, this isn't an
+                // interruption.
+                daemon.finish_run();
+                phase_error = starting.set_phase(DaemonPhase::Stopping).err();
+            }
             std::thread::sleep(Duration::from_millis(50));
             ouro_daemon::stop_if_told(|| {
                 daemon.finish_run();
@@ -2897,8 +3016,9 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             let _ = daemon.flush_snapshots_if_due();
             daemon.seen_running();
         }
-        // It was asked to stop, so however long the rest takes, this isn't an interruption, and
-        // a next daemon needn't wait for it.
+        if !marked_stopping {
+            phase_error = starting.set_phase(DaemonPhase::Stopping).err();
+        }
         daemon.finish_run();
         if let Some(mut srv) = sense_socket_server {
             srv.stop();
@@ -2910,6 +3030,14 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         syncing.stop();
         drop(beating);
         let _stopped = ouro_daemon::stop_foreground();
+        if let Some(e) = phase_error {
+            return refused(Box::new(failure(
+                "up",
+                "control_api_error",
+                format!("the daemon stopped but could not record its stopping state: {e}"),
+                "check that the bundle's state/ is writable before starting it again".into(),
+            )));
+        }
         let mut out = OutcomeBuilder::done("up", format!("Daemon for `{agent}` stopped cleanly."));
         out.data = Some(json!({"agent": agent, "stopped": true}));
         return ExecResult::Outcome {
@@ -3401,6 +3529,15 @@ fn after(sentence: &str) -> String {
     format!("{stop}{sentence}")
 }
 
+fn still_running_outcome(agent: &str, root: &Path, pid: u32, stays: &str) -> ExecResult {
+    let fix = format!(
+        "wait until `{TOOL_NAME} status {} --json` shows `data.daemon_running` is false before starting another daemon",
+        shortest_name(root)
+    );
+    let problem = format!("the daemon for `{agent}` is still running (pid {pid}).{stays}");
+    refused(Box::new(failure("down", "still_running", problem, fix)))
+}
+
 fn run_down(daemon: &Daemon) -> ExecResult {
     let root = daemon.bundle().root();
     undo::stays_down(root);
@@ -3455,6 +3592,9 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         String::new()
     };
     let Some(desc) = read_descriptor(root) else {
+        if let Some((pid, _)) = Startup::active(root) {
+            return still_running_outcome(agent, root, pid, &stays);
+        }
         let mut out = OutcomeBuilder::done(
             "down",
             format!("Daemon for `{agent}` is not running.{stays}"),
@@ -3490,18 +3630,17 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     // It can stop before its reply gets here.
     let was_running = shut_ok || answered;
     let deadline = Instant::now() + Duration::from_secs(3);
-    while (shut_ok || !by_service) && Instant::now() < deadline && read_descriptor(root).is_some() {
+    while (shut_ok || !by_service)
+        && Instant::now() < deadline
+        && (read_descriptor(root).is_some() || Startup::active(root).is_some())
+    {
         std::thread::sleep(Duration::from_millis(25));
     }
     // Without its record, nothing could find a daemon that still runs.
-    if read_descriptor(root).is_some_and(|now| now.pid == desc.pid) && still_runs(&desc) {
-        let pid = desc.pid;
-        let fix = format!(
-            "it was asked to stop and may do so once it catches up; check with `{TOOL_NAME} status --bundle {}`. If it never does, end process {pid}",
-            root.display()
-        );
-        let problem = format!("the daemon for `{agent}` is still running (pid {pid}).{stays}");
-        return refused(Box::new(failure("down", "still_running", problem, fix)));
+    if Startup::active(root).is_some_and(|(pid, _)| pid == desc.pid)
+        || (read_descriptor(root).is_some_and(|now| now.pid == desc.pid) && still_runs(&desc))
+    {
+        return still_running_outcome(agent, root, desc.pid, &stays);
     }
     // A copied record can point to another bundle. Only use the path we can derive here.
     #[cfg(windows)]
@@ -5192,8 +5331,10 @@ fn execute_for_bundle(
     let lane = parse_lane(p);
     let trust = parse_trust(p);
     let agent = daemon.bundle().agent.name.clone();
-    if p.command == "status" && Startup::in_progress(daemon.bundle().root()) {
-        return Ok(starting_status(&daemon, agent));
+    if p.command == "status"
+        && let Some(status) = owning_status(&daemon, &agent)
+    {
+        return Ok(status);
     }
     let offline = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
@@ -5209,13 +5350,36 @@ fn execute_for_bundle(
             let mut reached = if previous_daemon_exited(root) {
                 Reached::Gone
             } else {
-                Reached::look(root, SOON)
+                match Reached::probe(root, SOON) {
+                    Ok(reached) => reached,
+                    Err(stopping) => {
+                        return Ok(transition_status(
+                            &daemon,
+                            agent,
+                            "stopping",
+                            Some(stopping.pid),
+                            stopping.sense_socket.as_deref(),
+                        ));
+                    }
+                }
             };
             let mut answer = None;
             if let Reached::Live(desc, client) = &reached {
-                match live_status(&client.clone().with_read_timeout(SOON)) {
-                    Ok(status) if status["ready"].is_boolean() && status["agent"] == agent => {
-                        answer = Some(Ok(status));
+                let client = client.clone().with_read_timeout(SOON);
+                match client.status_unless_stopping() {
+                    Ok(None) => {
+                        return Ok(transition_status(
+                            &daemon,
+                            agent,
+                            "stopping",
+                            Some(desc.pid),
+                            desc.sense_socket.as_deref(),
+                        ));
+                    }
+                    Ok(Some(status))
+                        if status["ready"].is_boolean() && status["agent"] == agent =>
+                    {
+                        answer = Some(Ok(status_with_commit(&client, status)));
                     }
                     Ok(_) => {
                         answer = Some(Err(DaemonError::ControlApi(
@@ -5233,6 +5397,9 @@ fn execute_for_bundle(
             }
             match answer.unwrap_or_else(|| daemon.status()) {
                 Ok(mut data) => {
+                    if let Some(status) = owning_status(&daemon, &agent) {
+                        return Ok(status);
+                    }
                     let lanes = [
                         chat::LaneView::of(&daemon, LaneName::Outward),
                         chat::LaneView::of(&daemon, LaneName::Inner),
