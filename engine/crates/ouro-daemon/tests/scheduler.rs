@@ -2631,9 +2631,9 @@ struct SamsChat {
 }
 
 impl SamsChat {
-    /// Sam writes, and his turn starts.
-    fn writes(&self, now: u64) -> CancelToken {
-        let message = json!({"idempotency_key": "k1", "transport": "chat", "conversation_id": "sam",
+    /// Sam writes in `chat`, and his turn starts.
+    fn writes(&self, chat: &str, now: u64) -> CancelToken {
+        let message = json!({"idempotency_key": chat, "transport": "chat", "conversation_id": chat,
             "sender_external_id": "sam-1", "sent_at": now, "transport_meta": {},
             "content_blocks": [{"kind": "text", "text": "are you there?"}], "attachments": []});
         let message = serde_json::from_value(message).unwrap();
@@ -2642,7 +2642,7 @@ impl SamsChat {
     }
 
     fn ends(self) {
-        self.let_go.send(()).unwrap();
+        drop(self.let_go);
         assert!(self.host.wait_idle(Duration::from_secs(30)));
         self.sense.shutdown();
     }
@@ -2709,13 +2709,13 @@ fn sams_chat(daemon: &Arc<Daemon>, clock: Arc<ManualClock>) -> SamsChat {
     }
 }
 
-/// Starting beside a person's turn slows it down. What is late, or writes to someone, goes anyway.
+/// Starting beside a person's turn slows it down. A reminder that writes to someone goes anyway.
 #[test]
 fn background_turns_let_a_persons_turn_get_ready_first() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "first", json!({}));
     let now = parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap();
-    let clock = Arc::new(ManualClock::new(now - 5 * 60_000));
+    let clock = Arc::new(ManualClock::new(now));
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
     let store = daemon.arc_store().unwrap();
     let scheduler = BackgroundScheduler::new(
@@ -2723,11 +2723,6 @@ fn background_turns_let_a_persons_turn_get_ready_first() {
         Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
         SchedulerConfig::default(),
     );
-    // It has looked all along, so what is late waited for that long.
-    for ms in [4 * 60_000, 60_000] {
-        scheduler.tick();
-        clock.advance(ms);
-    }
     let habit = "---\ntitle: Look\ncadence: 1h\nstatus: active\nlastRun: 2026-12-10T11:00:00Z\n---\nLook around.\n";
     write_file(&root, "habits/look.md", habit);
     let habit = "---\ntitle: New\ncadence: 1h\nstatus: active\n---\nLook around.\n";
@@ -2744,18 +2739,21 @@ fn background_turns_let_a_persons_turn_get_ready_first() {
     store.create_scheduled_task(&told).unwrap();
 
     let sam = sams_chat(&daemon, clock.clone());
-    let turn = sam.writes(now);
+    let turn = sam.writes("sam", now);
 
     let status = |id: &str| store.get_scheduled_task(id).unwrap().unwrap().body.status;
     let beside = scheduler.tick();
-    assert_eq!(beside.tasks_ran, ["late", "told"], "{beside:?}");
+    assert_eq!(beside.tasks_ran, ["told"], "{beside:?}");
     assert_eq!(beside.habits_ran, ["new"], "{beside:?}");
-    assert_eq!(status("soon"), "active");
+    assert_eq!(
+        (status("soon"), status("late")),
+        ("active".into(), "active".into())
+    );
 
     // `look`, due at noon, waits on purpose. Doctor says it is late only once it would have
     // started all the same, in this process or in one that reads this one's status.
     let live = daemon.status().unwrap();
-    assert_eq!(live["habits_after_person"], json!(["look"]));
+    assert_eq!(live["habits_held_since_ms"], json!({"look": now}));
     for (after_ms, late) in [(5 * 60_000 + 30_000, false), (5 * 60_000 + 30_001, true)] {
         let at = Arc::new(ManualClock::new(now + after_ms));
         let other = Daemon::open(&root).unwrap().with_clock(at);
@@ -2777,10 +2775,10 @@ fn background_turns_let_a_persons_turn_get_ready_first() {
     // It has asked its model, so nothing more is held back though it still runs. The task that
     // waited starts then, long before the next tick.
     drop(scheduler);
-    // Late, so it runs at the first look, which is also the one that holds back `soon`.
-    store
-        .create_scheduled_task(&due_task("mark", now - 5 * 60_000, true))
-        .unwrap();
+    // It writes to someone, so it runs at the first look, which also holds back `soon`.
+    let mut mark = told;
+    (mark.id, mark.next_run_ms) = ("mark".into(), Some(clock.now_ms()));
+    store.create_scheduled_task(&mark).unwrap();
     let finishes = |id: &str| {
         let asked = Instant::now();
         while status(id) != "completed" {
@@ -2816,7 +2814,15 @@ fn background_turns_let_a_persons_turn_get_ready_first() {
         },
     )
     .spawn();
-    finishes("mark");
+    let asked = Instant::now();
+    let taken_up = || {
+        let task = store.get_scheduled_task("mark").unwrap().unwrap().body;
+        task.status != "active" || task.next_run_ms != mark.next_run_ms
+    };
+    while !taken_up() {
+        assert!(asked.elapsed() < Duration::from_secs(60), "mark never ran");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(status("soon"), "active", "the turn still gets ready");
     turn.set_ready(true);
     finishes("soon");
@@ -2860,8 +2866,15 @@ fn after_an_outage_a_persons_turn_still_gets_ready_first() {
             .create_scheduled_task(&due_task(id, due, true))
             .unwrap();
     }
+    // A reminder whose time has passed, and news of a job, both for a chat.
+    for (id, due) in [("told-late", now - 3_600_000), ("wake-handoff-1", now)] {
+        let mut told = due_task(id, due, true);
+        told.target_sense = Some("chat".into());
+        told.target_conversation_id = Some("sam".into());
+        store.create_scheduled_task(&told).unwrap();
+    }
     let sam = sams_chat(&daemon, clock.clone());
-    let turn = sam.writes(now);
+    let turn = sam.writes("sam", now);
     let scheduler = BackgroundScheduler::new(
         Arc::clone(&daemon),
         Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
@@ -2875,7 +2888,7 @@ fn after_an_outage_a_persons_turn_still_gets_ready_first() {
     }
     // Held back on purpose, so doctor doesn't call it late.
     let live = daemon.status().unwrap();
-    assert_eq!(live["habits_after_person"], json!(["look"]));
+    assert_eq!(live["habits_held_since_ms"], json!({"look": now}));
     for report in [daemon.doctor(), daemon.doctor_with_status(Some(&live))] {
         let diagnostics = report["diagnostics"].as_array().unwrap();
         assert!(
@@ -2889,12 +2902,59 @@ fn after_an_outage_a_persons_turn_still_gets_ready_first() {
     while ran.len() < ids.len() {
         let report = scheduler.tick();
         assert!(!report.tasks_ran.is_empty(), "{report:?}");
-        ran.extend(report.tasks_ran);
+        ran.extend(report.tasks_ran.into_iter().filter(|id| ids.contains(id)));
         clock.advance(1_000);
     }
     assert_eq!(ran, ids, "in the order they were due");
     all_ran_once(&store, &ids);
     assert_eq!(store.list_habit_receipts(Some("look")).unwrap().len(), 1);
+    sam.ends();
+}
+
+/// People who write one after another hold work back for five minutes in all, however late it is.
+/// Once nobody waits, the next person comes first again, though a backlog is left.
+#[test]
+fn a_run_of_people_holds_background_turns_back_for_five_minutes_at_most() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "busy", json!({}));
+    let mut now = parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let store = daemon.arc_store().unwrap();
+    for n in 0..40 {
+        let task = due_task(&format!("job-{n:03}"), now - 4 * 3_600_000, true);
+        store.create_scheduled_task(&task).unwrap();
+    }
+    let sam = sams_chat(&daemon, clock.clone());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    let mut ran_at = |chats: &[&str], minutes: u64, after_ms: u64| {
+        let mut ran = Vec::new();
+        let mut waits = Vec::new();
+        for minute in 0..minutes {
+            if let Some(chat) = chats.get(minute as usize) {
+                waits.push(sam.writes(chat, now));
+            }
+            ran.push(scheduler.tick().tasks_ran.len());
+            clock.advance(60_000);
+            now += 60_000;
+        }
+        waits.iter().for_each(|turn| turn.set_ready(true));
+        clock.advance(after_ms);
+        now += after_ms;
+        ran
+    };
+    assert_eq!(
+        ran_at(&["a", "b", "c", "d", "e", "f"], 6, 0),
+        [0, 0, 0, 0, 0, 8]
+    );
+    assert_eq!(ran_at(&[], 1, 0), [8], "nobody waits");
+    // Then the computer sleeps for an hour, with someone waiting before and after.
+    assert_eq!(ran_at(&["g"], 1, 3_600_000), [0]);
+    assert_eq!(ran_at(&["h"], 1, 0), [0]);
     sam.ends();
 }
 
@@ -2953,7 +3013,7 @@ fn a_person_gets_a_turn_while_scheduled_turns_outnumber_the_places() {
         assert!(asked.elapsed() < Duration::from_secs(90), "not all started");
         std::thread::sleep(Duration::from_millis(20));
     }
-    sam.writes(now);
+    sam.writes("sam", now);
     for id in &ids {
         let task = store.get_scheduled_task(id).unwrap().unwrap();
         assert_eq!(task.body.status, "running", "{id} ended first");

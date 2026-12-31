@@ -439,6 +439,11 @@ struct Outside {
     returning: usize,
 }
 
+/// How long a line handed to a chat lets waiting people have the free places first, so a steady
+/// stream of them never strands it. Chosen on 31 December 2026 by the agent that fixed
+/// ourostack/ouroboros#5891, to match the scheduler's two minutes for a person; nobody measured it.
+const HANDED_GIVES_WAY_MS: u64 = 2 * 60 * 1000;
+
 impl Conversations {
     fn full(&self, limit: usize) -> bool {
         self.running.len() >= limit
@@ -461,9 +466,20 @@ impl Conversations {
         self.waiting.insert(ck, conv);
     }
 
-    /// The chat that takes a slot just given back.
+    /// The chat that takes a slot just given back: the oldest, but one where only the agent's own
+    /// sessions have left something to say lets people go first for a while, unless its turn
+    /// isn't over.
     fn next(&mut self, now: u64) -> Option<(String, Job)> {
-        let Some(ck) = self.order.pop_front() else {
+        let goes_first = |ck: &String| {
+            (self.waiting.get(ck)).is_none_or(|conv| {
+                let mut jobs = std::iter::once(&conv.turn.opening).chain(&conv.queue);
+                conv.turn.carries_on
+                    || jobs.any(|job| !job.is_handed())
+                    || now.saturating_sub(conv.turn.started_ms) >= HANDED_GIVES_WAY_MS
+            })
+        };
+        let at = self.order.iter().position(goes_first).unwrap_or(0);
+        let Some(ck) = self.order.remove(at) else {
             self.full_since_ms = None;
             self.refused.retain(|(_, chat), refused| {
                 refused.also_busy = 0;

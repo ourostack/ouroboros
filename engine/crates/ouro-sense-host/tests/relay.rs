@@ -219,6 +219,48 @@ impl Chat {
     }
 }
 
+/// A scheduled turn's line, left over when Alice's turn ended, waits in `c1` for a free place.
+#[test]
+fn the_next_free_place_goes_to_a_person_before_a_line_handed_to_a_chat() {
+    let (started, starts) = std::sync::mpsc::channel();
+    let (let_go, waits) = std::sync::mpsc::channel::<()>();
+    let waits = Mutex::new(waits);
+    let runner = FnRunner::new(move |req: &TurnRequest, _: &mut dyn FnMut(&str)| {
+        started.send(req.text.clone()).unwrap();
+        waits.lock().unwrap().recv_timeout(T).unwrap();
+        TurnReply::Text(format!("echo: {}", req.text))
+    });
+    let rig = rig_with(runner, |cfg| {
+        (cfg.max_queued_turns, cfg.settle_ms) = (1, 0);
+    });
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    let send = |chat: &str, who: &str, key: &str, text: &str| {
+        let sent = client.send_inbound(&inbound("chat-dm", chat, who, key, text));
+        assert!(sent.unwrap().accepted);
+    };
+    send("c1", "alice-ext", "k1", "one");
+    assert_eq!(starts.recv_timeout(T).unwrap(), "one");
+    assert_eq!(relay(&rig, LINK, "h1"), Relayed::Handed);
+    send("c2", "bob-ext", "k2", "two");
+    let_go.send(()).unwrap();
+    assert_eq!(starts.recv_timeout(T).unwrap(), "two");
+    send("c3", "erin-ext", "k3", "three");
+    let_go.send(()).unwrap();
+    assert_eq!(starts.recv_timeout(T).unwrap(), "three");
+    assert_eq!(rec.texts(), ["echo: one", "echo: two"]);
+    let_go.send(()).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let texts = rec.texts();
+    assert_eq!(texts[2], "echo: three", "{texts:?}");
+    assert_eq!(
+        texts[3..].iter().filter(|t| t.contains(LINK)).count(),
+        1,
+        "{texts:?}"
+    );
+    client.shutdown();
+}
+
 #[test]
 fn a_hand_off_joins_the_running_turn_and_goes_out_in_its_one_reply() {
     let chat = Chat::running(
