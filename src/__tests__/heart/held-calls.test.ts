@@ -46,6 +46,21 @@ describe("held calls that never ran", () => {
     expect(heldCallsNotRun([...held, ...batch(["read_file", '{"path":"a"}', FLOW_TOOL_REFUSALS.newerMessageFirst])]).map(({ overtaken }) => overtaken)).toEqual([false])
   })
 
+  it("counts a report a newer message came before, but not one held until the agent spoke", () => {
+    const report = (result: string) => batch(["report_failure", '{"error":"x"}', result])
+    expect(names(report(FLOW_TOOL_REFUSALS.newerMessageFirst))).toEqual(['report_failure {"error":"x"}'])
+    expect(names([...report(FLOW_TOOL_REFUSALS.newerMessageFirst), ...report("filed")])).toEqual([])
+    expect(names(report(HELD))).toEqual([])
+  })
+
+  it("words each reminder for the calls it lists, not for one already asked about", () => {
+    const asked = new WeakSet<object>()
+    const messages = batch(["set_priority", '{"tv":1}', FLOW_TOOL_REFUSALS.newerMessageFirst])
+    expect(heldCallsReminder(heldCallsNotRun(messages), asked)!.overtaken).toBe(true)
+    messages.push(...batch(["set_volume", '{"to":2}', HELD]))
+    expect(heldCallsReminder(heldCallsNotRun(messages), asked)).toEqual({ calls: '- set_volume {"to":2}', overtaken: false })
+  })
+
   it("drops a call the person said no to, and never shows it as something that ran", () => {
     const held = batch(["restart", '{"name":"a"}', HELD], ["restart", '{"name":"b"}', HELD])
     const owed = heldCallsNotRun([...held, ...batch(["restart", '{"name":"a"}', APPROVAL_TERMINAL_TEXT.denied!])])
@@ -68,7 +83,7 @@ describe("held calls that never ran", () => {
     const long = JSON.stringify({ text: "x".repeat(400) })
     const messages = [...batch(["send_message", long, HELD]), ...batch(["send_message", '{"text":"hi"}', "sent"])]
     const asked = new WeakSet<object>()
-    const reminder = heldCallsReminder(heldCallsNotRun(messages), asked)!
+    const reminder = heldCallsReminder(heldCallsNotRun(messages), asked)!.calls
     expect(reminder).toContain("x…")
     expect(reminder).not.toContain(long)
     expect(reminder).toContain('since then you ran: send_message {"text":"hi"}')

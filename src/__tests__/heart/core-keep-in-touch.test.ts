@@ -413,11 +413,14 @@ describe("nobody is left on read (keep in touch)", () => {
       }
     }
 
-    it("goes back when a newer message came before the change and the answer says it was made", async () => {
+    it.each([
+      ["file", "write_file", CHANGE, "/tmp/priority.txt"],
+      ["setting changed by a command", "shell", { command: PUT }, "connections=1"],
+    ])("goes back when a newer message came before the change and the answer says it was made: a %s", async (_what, name, args, shown) => {
       script(
-        [2_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, [call("change_1", name, args)]],
         [2_000, settle("settle_2", FALSE_DONE)],
-        [2_000, [call("write_3", "write_file", CHANGE)]],
+        [2_000, [call("change_3", name, args)]],
         [2_000, settle("settle_4", TRUE_DONE)],
       )
       const { work, callbacks, run } = harness({ toolMs: 1_000, run: writesDuringFirstCall("and which port does it use?") })
@@ -426,10 +429,26 @@ describe("nobody is left on read (keep in touch)", () => {
 
       expect(lastSent(2)).toContain("held-call-not-run")
       expect(lastSent(2)).toContain("a newer message came before these calls")
-      expect(lastSent(2)).toContain("/tmp/priority.txt")
-      expect(work.map(({ name }) => name)).toEqual(["write_file"])
+      expect(lastSent(2)).toContain(shown)
+      expect(work.map((ran) => ran.name)).toEqual([name])
       expect(nudges()).toBe(1)
       expect(answered(callbacks)).toBe(TRUE_DONE)
+    })
+
+    it("asks once before a silent end when a newer message came before the change", async () => {
+      script(
+        [2_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, [call("speak_2", "speak", { message: FALSE_DONE })]],
+        [2_000, [call("observe_3", "observe", { reason: "nothing to add" })]],
+        [2_000, [call("observe_4", "observe", { reason: "nothing to add" })]],
+      )
+      const { run } = harness({ run: writesDuringFirstCall("and which port does it use?") })
+
+      expect((await run()).outcome).toBe("observed")
+
+      expect(lastSent(3)).toContain("a newer message came before these calls")
+      expect(lastSent(3)).toContain("the turn isn't over yet")
+      expect(nudges()).toBe(1)
     })
 
     it("lets the answer go after one look when the newer message called the change off", async () => {

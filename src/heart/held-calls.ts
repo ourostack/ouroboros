@@ -20,6 +20,9 @@ const HELD_UNTIL_SPOKEN = `${NEVER_RAN} held:`
 /** How the answer to a call that a newer message came before starts, as in FLOW_TOOL_REFUSALS.newerMessageFirst. */
 const NEWER_MESSAGE_FIRST = `${NEVER_RAN} they sent you a newer message`
 
+/** Not work a hold keeps back, but an agent that says it filed a report a newer message stopped is as wrong as one that says a change is made. */
+const REPORT = "report_failure"
+
 /** How much of a call's arguments the agent is shown. The held batch above it in history has them in full, so this only has to say which call it is. */
 const SHOWN_ARGUMENTS = 300
 
@@ -71,13 +74,13 @@ export function heldCallsNotRun(messages: readonly OpenAI.ChatCompletionMessageP
     }
     if (message.role !== "tool" || typeof message.content !== "string") continue
     const call = calls.get(message.tool_call_id)
-    if (!call || !isHeldWork(call.name)) continue
+    if (!call || !(isHeldWork(call.name) || call.name === REPORT)) continue
     const args = parsedArguments(call.arguments)
     const { expectedVersion: _version, ...compared } = args
     const key = digestJson({ name: call.name, args: compared })
     const shown = `${call.name} ${call.arguments.length > SHOWN_ARGUMENTS ? `${call.arguments.slice(0, SHOWN_ARGUMENTS)}…` : call.arguments}`
-    const overtaken = message.content.startsWith(NEWER_MESSAGE_FIRST) && bringsChange(call.name, args)
-    if (overtaken || message.content.startsWith(HELD_UNTIL_SPOKEN)) {
+    const overtaken = message.content.startsWith(NEWER_MESSAGE_FIRST) && (call.name === REPORT || bringsChange(call.name, args))
+    if (overtaken || (call.name !== REPORT && message.content.startsWith(HELD_UNTIL_SPOKEN))) {
       owed = [...owed.filter((entry) => entry.key !== key), { name: call.name, key, shown, answer: message, ranSince: [], overtaken }]
       continue
     }
@@ -103,10 +106,10 @@ export function listHeldCalls(owed: readonly OwedCall[]): string {
  * model), and one whose call a newer message came before can say it's done too (#5387). It hears this once for each hold; after that it has decided. `asked` remembers which holds it has heard about, and starts
  * empty when a turn goes on after an approval, so it can hear about one again then.
  */
-export function heldCallsReminder(owed: readonly OwedCall[], asked: WeakSet<object>): string | null {
+export function heldCallsReminder(owed: readonly OwedCall[], asked: WeakSet<object>): { calls: string; overtaken: boolean } | null {
   const unasked = owed.filter((entry) => !asked.has(entry.answer))
   if (unasked.length === 0) return null
   for (const entry of unasked) asked.add(entry.answer)
   emitNervesEvent({ level: "warn", component: "engine", event: "engine.turn_end_skips_held_calls", message: "turn about to end with held calls that never ran; telling the agent once", meta: { held: unasked.length, tools: unasked.map((entry) => entry.name) } })
-  return listHeldCalls(unasked)
+  return { calls: listHeldCalls(unasked), overtaken: unasked.some((entry) => entry.overtaken) }
 }
