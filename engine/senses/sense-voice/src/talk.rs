@@ -255,6 +255,12 @@ pub(crate) struct Talk {
     playing: Vec<Playing>,
     /// What waits to go to the model.
     tell: VecDeque<Value>,
+    /// What is for them to hear, such as an answer. It goes right before the model is asked to speak,
+    /// and never while they talk: told of an answer just before "I'll hang on", the model took that as
+    /// being asked to wait, and never gave it.
+    for_them: VecDeque<Value>,
+    /// They stopped talking then, and the model hasn't begun to answer it.
+    they_stopped: Option<Instant>,
     press: VecDeque<String>,
     /// There is no session to tell, until [`Self::restored`].
     away: bool,
@@ -306,6 +312,8 @@ impl Talk {
             taken: vec![],
             playing: vec![],
             tell: VecDeque::new(),
+            for_them: VecDeque::new(),
+            they_stopped: None,
             press: VecDeque::new(),
             away: false,
             running: None,
@@ -415,15 +423,12 @@ impl Talk {
 
     /// Tells the model something nobody on the line said, and has it answer.
     fn note(&mut self, text: &str, now: Instant) {
-        self.tell.push_back(system(text));
+        self.for_them.push_back(system(text));
         self.wanted = Some(now);
     }
 
     fn output(&mut self, call: &str, output: &str) {
-        self.tell
-            .push_back(json!({"type": "conversation.item.create", "item": {
-                "type": "function_call_output", "call_id": call, "output": output,
-            }}));
+        self.tell.push_back(output_of(call, output));
     }
 
     fn line(&mut self, who: Who, item: &str) -> &mut Line {
@@ -476,6 +481,7 @@ impl Talk {
         }
         self.quiet_since = now;
         self.they_last_spoke = now;
+        self.they_stopped = Some(now);
     }
 
     /// What they said as `item` was written down, or can't be.
@@ -509,7 +515,10 @@ impl Talk {
             "response.created" => {
                 self.running = event["response"]["id"].as_str().map(str::to_string);
                 self.asked_for = None;
-                self.wanted = None;
+                self.they_stopped = None;
+                if self.for_them.is_empty() {
+                    self.wanted = None;
+                }
             }
             "response.output_audio.delta" => {
                 let item = named("item_id");
@@ -550,6 +559,7 @@ impl Talk {
     }
 
     fn tool(&mut self, name: &str, call: &str, args: &Value, now: Instant) {
+        let asks = self.open_question().map(|q| q.text.clone());
         match name {
             "ask" => {
                 let text = args["question"].as_str().unwrap_or_default().trim();
@@ -583,15 +593,20 @@ impl Talk {
                 call,
                 "They're talking, so the line is still open. Hear them out, and answer them.",
             ),
-            // It tends to leave without a word: no message on a voicemail, no goodbye to a person.
-            // It hears so once a call, and then it's the model's to decide: people who answer every
-            // goodbye would never be let go.
-            "hang_up" if self.has_not_answered() && !self.wordless => {
+            // It tends to leave without a word: no message on a voicemail, no goodbye to a person, and
+            // nothing to somebody it has just told that it's checking. It hears so once a call, and
+            // then it's the model's to decide: people who answer every goodbye would never be let go.
+            "hang_up" if !self.wordless && (asks.is_some() || self.has_not_answered()) => {
                 self.wordless = true;
-                self.output(
-                    call,
-                    "The line is still open: you've said nothing since they last spoke. If this is voicemail, they have no message from you yet, so say it all now: what you're asking of them, and the number to ring back. If it's a person, answer them and say goodbye. If you've both said goodbye already, call hang_up again.",
-                );
+                let why = match asks {
+                    Some(asks) => &format!(
+                        "The line is still open: they've heard that you're checking, and nothing since about \"{asks}\". If they still want to know, wait for it: it comes by itself. If they want to go, tell them it's been asked and say goodbye, and then call hang_up."
+                    ),
+                    None => {
+                        "The line is still open: you've said nothing since they last spoke. If this is voicemail, they have no message from you yet, so say it all now: what you're asking of them, and the number to ring back. If it's a person, say something before you go: what came of what they asked, if they haven't heard it, and goodbye. Then call hang_up. Only if they've heard goodbye from you before, call it again without a word."
+                    }
+                };
+                self.output(call, why);
                 self.wanted = Some(now);
             }
             "hang_up" => {
@@ -645,7 +660,7 @@ impl Talk {
         let question = &mut self.questions[at];
         match question.call.take() {
             Some(call) => {
-                self.output(&call, what);
+                self.for_them.push_back(output_of(&call, what));
                 self.wanted = Some(now);
             }
             None => {
@@ -712,7 +727,7 @@ impl Talk {
         );
         match question.call.take() {
             Some(call) => {
-                self.output(&call, text);
+                self.for_them.push_back(output_of(&call, text));
                 self.wanted = Some(now);
             }
             None => self.note(&told, now),
@@ -939,6 +954,9 @@ impl Talk {
     pub fn restored(&mut self, now: Instant) -> Vec<Value> {
         self.away = false;
         self.tell.clear();
+        // What was learned has it.
+        self.for_them.clear();
+        self.they_stopped = None;
         // Its session was asked for before the opening ended, if that happened meanwhile.
         self.tell.push_back(self.listening());
         for line in self.lines.iter().filter(|line| line.show().is_some()) {
@@ -1022,11 +1040,17 @@ impl Talk {
             let go = !std::mem::replace(&mut leaving.going, true);
             return go.then_some(Act::HangUp);
         }
+        // The model answers what they said first, if it is going to.
+        let answers = |at: Instant| now < at + AGAIN;
+        if !self.for_them.is_empty() && self.they_stopped.is_some_and(answers) {
+            return None;
+        }
         self.wanted.take_if(|from| *from <= now)?;
         self.asked_for = Some(now);
-        Some(Act::Tell(
-            json!({"type": "response.create", "event_id": ASKED}),
-        ))
+        self.tell.append(&mut self.for_them);
+        self.tell
+            .push_back(json!({"type": "response.create", "event_id": ASKED}));
+        self.tell.pop_front().map(Act::Tell)
     }
 
     fn look_at_the_time(&mut self, now: Instant) {
@@ -1135,6 +1159,13 @@ pub(crate) fn strings(list: &Value) -> Vec<String> {
     let list = list.as_array().into_iter().flatten();
     list.filter_map(|s| s.as_str().map(str::to_string))
         .collect()
+}
+
+/// What came of the model's own `call`.
+fn output_of(call: &str, output: &str) -> Value {
+    json!({"type": "conversation.item.create", "item": {
+        "type": "function_call_output", "call_id": call, "output": output,
+    }})
 }
 
 fn system(text: &str) -> Value {
@@ -1311,6 +1342,21 @@ mod tests {
         }
     }
 
+    /// They leave a message and say goodbye, and all they'd have heard is that it's checking.
+    #[test]
+    fn leaving_in_the_middle_of_checking_is_said_to_be_so_once() {
+        let (mut talk, now) = rang();
+        asks(&mut talk, "Tell Sam I'm late.", now);
+        replies(&mut talk, "r1", now);
+        calls(&mut talk, "hang_up", "{}", now);
+        let (why, answers) = told(&mut talk, now);
+        assert!(why.contains("Tell Sam") && why.contains("say goodbye") && answers);
+        assert!(!talk.is_leaving());
+        replies(&mut talk, "r2", now);
+        calls(&mut talk, "hang_up", "{}", now);
+        assert!(all(&mut talk, now).contains(&Act::HangUp));
+    }
+
     #[test]
     fn a_new_session_knows_every_answer_so_far() {
         let (mut talk, now) = talking();
@@ -1415,14 +1461,15 @@ mod tests {
         talk.opened(false, now);
         for _ in 0..2 {
             let told = anew(&mut talk, now);
-            assert!(told.contains("didn't hear all") && told.contains("Say them again"));
-            assert!(!all(&mut talk, now).is_empty(), "it says them now");
+            assert!(told.contains("didn't hear all"));
+            assert!(all_told(&mut talk, now).contains("Say them again"));
             talk.asked_for = None;
         }
         // Once something else has been said, there is nothing to say again.
         replies(&mut talk, "r1", now);
         let told = anew(&mut talk, now);
-        assert!(told.contains("didn't hear all") && !told.contains("Say them again"));
+        assert!(told.contains("didn't hear all"));
+        assert!(!all_told(&mut talk, now).contains("Say them again"));
 
         let (mut talk, now) = talking();
         assert!(!anew(&mut talk, now).contains("didn't hear all"));
@@ -1592,7 +1639,39 @@ mod tests {
         replies(&mut talk, "r1", now + 8 * SECOND);
         talk.they_start("so", 0, now + 8 * SECOND);
         talk.note("Four", now + 8 * SECOND);
-        assert_eq!(told(&mut talk, now + 8 * SECOND), ("Four".into(), false));
+        assert_eq!(told(&mut talk, now + 8 * SECOND), (String::new(), false));
+        talk.they_stop(now + 9 * SECOND);
+        replies(&mut talk, "r2", now + 9 * SECOND);
+        assert_eq!(told(&mut talk, now + 9 * SECOND), ("Four".into(), true));
+    }
+
+    /// "I'll hang on", said just after the answer came, has the model wait in silence with it.
+    #[test]
+    fn an_answer_waits_until_they_have_been_answered() {
+        let (mut talk, now) = rang();
+        asks(&mut talk, "When?", now);
+        talk.they_start("wait", 0, now);
+        assert_eq!(talk.reply(Some("q1"), "a", "At eight.", now), Some(true));
+        assert_eq!(all(&mut talk, now), []);
+        talk.they_stop(now + SECOND);
+        assert_eq!(all(&mut talk, now + SECOND), []);
+        // The model answers that by itself first, and here it does so by saying nothing.
+        let later = now + SECOND;
+        let quiet = json!({"type": "response.created", "response": {"id": "quiet"}});
+        talk.model(&quiet, later);
+        assert_eq!(all(&mut talk, later + SECOND), []);
+        talk.model(&json!({"type": "response.done"}), later);
+        let (said, answers) = told(&mut talk, later + SECOND);
+        assert!(said.contains("At eight.") && answers, "{said}");
+
+        // Or it doesn't, and they aren't left waiting for it.
+        let (mut talk, now) = rang();
+        asks(&mut talk, "When?", now);
+        talk.they_start("hm", 0, now);
+        talk.they_stop(now);
+        assert_eq!(talk.reply(Some("q1"), "a", "At eight.", now), Some(true));
+        assert_eq!(all(&mut talk, now), []);
+        assert!(told(&mut talk, now + SECOND).1);
     }
 
     #[test]
@@ -1650,7 +1729,8 @@ mod tests {
         // The turn it began with is still writing.
         assert_eq!(talk.reply(None, "a2", "They're a friend.", now), Some(true));
         assert_eq!(talk.reply(Some("q1"), "b", "At eight.", now), Some(true));
-        assert!(all_told(&mut talk, now).contains("\"output\": String(\"At eight.\")"));
+        let later = now + SECOND;
+        assert!(all_told(&mut talk, later).contains("\"output\": String(\"At eight.\")"));
         // A new session knows both.
         let told = anew(&mut talk, now);
         assert!(told.contains("This is Sam.") && told.contains("At eight."));
@@ -1941,6 +2021,7 @@ mod tests {
         let (said, answers) = told(&mut talk, now);
         assert!(said.contains("\"When?\"") && said.contains("At eight.") && answers);
         assert!(talk.open_question().is_some_and(|q| q.text == "Who?"));
+        replies(&mut talk, "r3", now);
         // More of it is a note.
         assert_eq!(talk.reply(Some("q1"), "b", "Pasta.", now), Some(true));
         assert!(told(&mut talk, now).0.contains("Pasta."));
