@@ -86,7 +86,7 @@ On a computer without Rust, download one release and let it install the newest i
 
 ```bash
 TARGET=aarch64-apple-darwin
-TAG=v2-2.0.33
+TAG=v2-2.0.53
 DIR=$(mktemp -d) &&
   curl -fsSL -o "$DIR/release.tar.gz" "https://github.com/ourostack/ouroboros/releases/download/$TAG/ouro-v2-$TAG-$TARGET.tar.gz" &&
   tar -xz --strip-components=1 -C "$DIR" -f "$DIR/release.tar.gz" &&
@@ -94,26 +94,24 @@ DIR=$(mktemp -d) &&
   rm -rf "$DIR"
 ```
 
-`TAG` is only the copy that does the installing, so it doesn't need to be the newest.
+`TAG` is only the copy that does the installing, so it doesn't need to be the newest. If GitHub won't say which release is newest, that copy is what a first install gets, and an install you already have stays as it is.
 
 If your shell doesn't find `ouro-v2` after that, use `~/.local/bin/ouro-v2`.
 
-On Windows, run this in PowerShell instead, and use `~\.local\bin\ouro-v2.exe` if the shell doesn't find `ouro-v2`:
+On Windows, run this in PowerShell instead, and use `~\.local\bin\ouro-v2.exe` if the shell doesn't find `ouro-v2`. As above, `$tag` is only the copy that does the installing:
 
 ```powershell
-$ErrorActionPreference = "Stop"
-$releases = Invoke-RestMethod "https://api.github.com/repos/ourostack/ouroboros/releases?per_page=100"
-$url = $releases.assets.browser_download_url |
-  Where-Object { $_ -like "*/ouro-v2-v2-*-x86_64-pc-windows-msvc.zip" } | Select-Object -First 1
-$zip = "$env:TEMP\ouro-v2.zip"
-$unpacked = "$env:TEMP\ouro-v2-unpacked"
-$bin = "$HOME\.local\bin"
-Invoke-WebRequest $url -OutFile $zip
-if (Test-Path $unpacked) { Remove-Item $unpacked -Recurse -Force }
-Expand-Archive $zip $unpacked
-New-Item -ItemType Directory -Force $bin | Out-Null
-Get-ChildItem $unpacked -Recurse -Filter *.exe | Copy-Item -Destination $bin -Force
-& "$bin\ouro-v2.exe" --version
+& {
+  $ErrorActionPreference = "Stop"
+  $tag = "v2-2.0.53"
+  $dir = Join-Path $env:TEMP "ouro-v2-$([guid]::NewGuid())"
+  New-Item -ItemType Directory $dir | Out-Null
+  Invoke-WebRequest "https://github.com/ourostack/ouroboros/releases/download/$tag/ouro-v2-$tag-x86_64-pc-windows-msvc.zip" -OutFile "$dir\release.zip"
+  Expand-Archive "$dir\release.zip" $dir
+  & (Get-ChildItem $dir -Recurse -Filter ouro-v2.exe).FullName update --install-dir "$HOME\.local\bin"
+  if ($LASTEXITCODE -ne 0) { throw "ouro-v2 update failed. The reason is above." }
+  Remove-Item $dir -Recurse -Force
+}
 ```
 
 ### Install a shared binary
