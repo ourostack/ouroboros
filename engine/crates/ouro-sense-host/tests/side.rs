@@ -5,7 +5,7 @@ use crate::common::*;
 use ouro_arc::InboundEvent;
 use ouro_core::exec::{ManualClock, Trust};
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
-use ouro_sense_host::runner::{REFUSAL_REPLY, TurnReply, TurnRequest};
+use ouro_sense_host::runner::{TurnReply, TurnRequest};
 use ouro_sense_sdk::{Capabilities, InboundParams, RpcError, SenseClient, code};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -316,7 +316,7 @@ fn only_the_agents_words_are_told_as_arrived() {
         chat.nora(key, text);
         assert!(chat.rig.host.wait_idle(T));
     }
-    assert_eq!(chat.rec.texts(), [REFUSAL_REPLY, "At two."]);
+    assert_eq!(chat.rec.texts(), ["At two."]);
     assert_eq!(chat.arrived(), ["At two."]);
     chat.end(&Gate::default());
 }

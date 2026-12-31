@@ -158,6 +158,7 @@ impl World {
             one_shot: schedule == "once",
             target_sense: None,
             target_conversation_id: None,
+            target_in_reply_to: None,
             created_by_session: None,
             status: "active".into(),
             claim_token: None,

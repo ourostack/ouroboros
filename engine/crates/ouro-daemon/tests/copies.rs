@@ -1295,7 +1295,8 @@ fn genuine_loss_takes_over_at_the_same_time_but_unstarted_work_has_no_takeover_n
         w.clock.advance(1);
         a.copies.beat();
         b.copies.beat();
-        b.copies.take_in_tasks().unwrap();
+        // Its own list is empty, and its look takes in the other's all the same.
+        assert!(b.scheduler.tick().tasks_ran.is_empty());
         drop(a);
         for _ in 0..11 {
             w.clock.advance(15 * SECOND);
