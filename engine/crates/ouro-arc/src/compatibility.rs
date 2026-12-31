@@ -278,10 +278,15 @@ impl Installation {
     }
 
     fn replacing_within(&self, supported: u32, budget: Duration) -> Result<Guard> {
-        let mut guard = OpenWait::new(budget).retry(|phase| {
+        // Each try lets go of the lock, so a database that stays busy keeps no agent from opening.
+        OpenWait::new(budget).retry(|phase| {
             *phase = OpenPhase::CompatibilityLock;
-            self.lock()
-        })?;
+            self.replacing_now(supported)
+        })
+    }
+
+    fn replacing_now(&self, supported: u32) -> Result<Guard> {
+        let mut guard = self.lock()?;
         let installed = self
             .program
             .try_exists()
@@ -317,11 +322,18 @@ impl Installation {
             if !path.try_exists().map_err(|e| io_err(path, e))? {
                 continue;
             }
-            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|e| invalid(format!("cannot check {}: {e}; retry after database access is restored; nothing was replaced", path.display())))?;
-            conn.busy_timeout(Duration::ZERO)?;
-            let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))
-                .map_err(|e| invalid(format!("cannot check {}: {e}; retry after database access is restored; nothing was replaced", path.display())))?;
+            let read = || -> Result<i64> {
+                let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                conn.busy_timeout(Duration::ZERO)?;
+                Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
+            };
+            let version = read().map_err(|e| {
+                if e.is_busy() {
+                    // As while its last user closes it.
+                    return ArcError::CompatibilityBusy;
+                }
+                invalid(format!("cannot check {}: {e}; retry after database access is restored; nothing was replaced", path.display()))
+            })?;
             let version = u32::try_from(version).map_err(|_| invalid(format!(
                 "{} has an invalid schema version; nothing was replaced; report this database error without downgrading or repairing its data",
                 path.display()
@@ -480,6 +492,28 @@ mod tests {
         let why = installation.opening(&path).err().unwrap().to_string();
         assert!(why.contains("restart onto the installed engine"), "{why}");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_replacement_waits_for_a_database_that_is_locked_and_never_calls_it_incompatible() {
+        let (dir, installation) = setup();
+        let path = dir.path().join("ouro.db");
+        drop(installation.opening(&path).unwrap());
+        let user = Connection::open(&path).unwrap();
+        user.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .unwrap();
+        user.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(matches!(
+            installation.replacing_within(SCHEMA_VERSION, Duration::ZERO),
+            Err(ArcError::CompatibilityBusy)
+        ));
+        std::thread::scope(|scope| {
+            let replacing = scope.spawn(|| installation.replacing(SCHEMA_VERSION).map(drop));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!replacing.is_finished(), "it waits for the database");
+            user.execute_batch("COMMIT").unwrap();
+            replacing.join().unwrap().unwrap();
+        });
     }
 
     #[test]

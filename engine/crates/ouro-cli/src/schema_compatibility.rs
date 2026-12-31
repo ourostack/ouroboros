@@ -7,6 +7,11 @@ use std::path::Path;
 const WHY: &str = "database compatibility";
 pub(crate) const REPAIR: &str = "keep both builds and data. Install a fixed release supporting the required schema: `ouro-v2 update --version <compatible-tag>`. If none exists, report this error and wait; do not retry the downgrade";
 
+/// Whether `why` is a database in use for longer than a replacement waits. It passes by itself.
+pub(crate) fn busy(why: &str) -> bool {
+    why.contains(&ouro_arc::ArcError::CompatibilityBusy.to_string())
+}
+
 pub(crate) fn refused(why: &str) -> bool {
     why.contains(WHY)
 }

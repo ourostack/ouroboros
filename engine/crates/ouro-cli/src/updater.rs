@@ -1169,6 +1169,10 @@ fn move_files(from: &Path, to: &Path) -> std::io::Result<()> {
     let all = std::fs::read_dir(from)?.try_for_each(|entry| {
         let entry = entry?;
         let new = to.join(entry.file_name());
+        // Renaming would replace it, and it may be the only copy of a build.
+        if new.try_exists()? {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
         std::fs::rename(entry.path(), &new)?;
         moved.push((entry.path(), new));
         Ok(())
@@ -1203,13 +1207,18 @@ fn restore_kept_folder(kept: &Path, aside: Option<&Path>) -> Vec<String> {
     let Some(aside) = aside else {
         return Vec::new();
     };
-    let restored = std::fs::remove_dir(kept).and_then(|()| std::fs::rename(aside, kept));
-    #[cfg(windows)]
-    let restored = restored.or_else(|_| {
-        std::fs::create_dir_all(kept)?;
-        move_files(aside, kept)?;
-        std::fs::remove_dir(aside)
-    });
+    let put_back = || {
+        let moved = std::fs::rename(aside, kept);
+        #[cfg(windows)]
+        let moved = moved.or_else(|_| {
+            std::fs::create_dir(kept)?;
+            move_files(aside, kept)?;
+            std::fs::remove_dir(aside)
+        });
+        moved
+    };
+    // Refuses a folder that still holds the build being replaced.
+    let restored = std::fs::remove_dir(kept).and_then(|()| put_back());
     match restored {
         Ok(()) => Vec::new(),
         Err(e) => vec![format!(
