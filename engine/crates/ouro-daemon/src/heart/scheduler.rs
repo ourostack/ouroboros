@@ -760,6 +760,11 @@ pub(crate) fn writing_for(
     ]))
 }
 
+const TOOL_GAP_BRIEF: &str = "If one of your own tools failed, or left out something this needed, \
+    report it with report_friction even if you found a way round, and mention the report in your \
+    result. An ordinary empty answer, a wrong request, or a refusal because of who is asking \
+    isn't a broken tool.";
+
 fn build_habit_prompt(
     rec: &Record,
     cadence: Option<&str>,
@@ -776,7 +781,7 @@ fn build_habit_prompt(
         "[Habit: {title} (id: {habit_id})]\n\
          {cadence_line}\
          Triggered at (UTC): {}\n\n\
-         {}",
+         {}\n\n{TOOL_GAP_BRIEF}",
         format_iso8601_utc(now_ms),
         body.trim()
     );
@@ -916,7 +921,7 @@ fn build_scheduled_task_prompt(
         "[Scheduled Task: {} (id: {})]\n\
          Triggered at (UTC): {}\n\
          {written}{monitor}{target_line}{recent_lines}\n\
-         {}",
+         {}\n\n{TOOL_GAP_BRIEF}",
         task.title,
         task.id,
         format_iso8601_utc(now_ms),
