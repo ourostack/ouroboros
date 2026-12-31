@@ -341,9 +341,18 @@ pub fn switch_lanes(
     Ok(moved)
 }
 
+/// Replaces the file at `path` whole, with the permissions it had.
 pub(crate) fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text)
+    let write = || {
+        let mut file = std::fs::File::create(&tmp)?;
+        if let Ok(kept) = std::fs::metadata(path) {
+            std::fs::set_permissions(&tmp, kept.permissions())?;
+        }
+        file.write_all(text.as_bytes())
+    };
+    write()
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);

@@ -32,15 +32,17 @@
 //! A peer can also answer and still be half alive: a sense down, a lane without its credential. So
 //! each peer's own doctor is read too, on its machine over ssh, by the agent and machine its card
 //! names ([`READ_EVERY`]). A line that turned red wakes the agent, with its fix, and what is still
-//! red after [`SAY_AGAIN`] is said again unless it needs a person. Copies share the time each
-//! warning was given only after its turn finishes. A machine this one can't ssh into is only
-//! not read, which doctor's `peers` line says.
+//! red after [`SAY_AGAIN`] is said again unless it needs a person or this machine's fleet file says
+//! it is in hand ([`doctor_owners`]). When that time passes, the next read says it again. Copies
+//! share the time each warning was given only after its turn finishes. A machine this one can't ssh
+//! into is only not read, which doctor's `peers` line says.
 //!
 //! The agent's own doctor on this machine is run too, peers or none ([`watch_own`]).
 //!
 //! The peer watch is on whenever the bundle has an A2A peers file; there is nothing to set.
 
 use crate::Daemon;
+use crate::senses::doctor_owners::{self, Owner, Red};
 use crate::senses::events::{TAILNET, append, remember, remembered};
 use ouro_arc::{PeerDoctorWake, PeerWarning};
 use ouro_core::exec::Trust;
@@ -388,6 +390,10 @@ pub struct Doctor {
     /// Last complete read of each area missing from the latest report.
     #[serde(default)]
     unread: BTreeMap<String, Option<u64>>,
+    /// Those of `red` that are in hand here, and when each was last found so, so one that no
+    /// longer is gets said.
+    #[serde(default)]
+    in_hand: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -579,6 +585,7 @@ pub fn tell_red(
         seen,
         lines,
         now_ms,
+        &Value::Null,
         (agent, &BTreeMap::new()),
         &|fresh, wake| {
             let text: Vec<_> = fresh.iter().map(|line| line.text.clone()).collect();
@@ -592,6 +599,7 @@ fn tell_notices(
     seen: &mut Doctor,
     lines: &[Value],
     now_ms: u64,
+    owners: &Value,
     (agent, heard): (&str, &BTreeMap<String, u64>),
     send: &(impl Fn(&[PeerWarning], Option<&str>) -> Result<(), String> + ?Sized),
 ) -> std::io::Result<()> {
@@ -610,7 +618,7 @@ fn tell_notices(
             .cloned()
             .collect();
         let mut next = seen.clone();
-        let fresh = red_notices(&mut next, &other, now_ms, agent, heard);
+        let fresh = red_notices(&mut next, &other, owners, now_ms, agent, heard);
         if !fresh.is_empty() {
             send(&fresh, None).map_err(std::io::Error::other)?;
         }
@@ -750,7 +758,7 @@ fn tell_notices(
     {
         receipt["wake"] = serde_json::json!(wake);
     }
-    let fresh = red_notices(&mut next, lines, now_ms, agent, heard);
+    let fresh = red_notices(&mut next, lines, owners, now_ms, agent, heard);
     if !receipts.is_empty() || migrated {
         told.extend(receipts.clone());
         if let Err(error) = write_doctor_said(root, &serde_json::to_vec_pretty(&told)?, modified) {
@@ -925,9 +933,11 @@ pub fn say_again(at: u64, now_ms: u64) -> bool {
 }
 
 /// The lines in `lines` that turned red since `seen`, which then holds those red now. Once
-/// [`SAY_AGAIN`] has passed, those that don't need a person.
-pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String> {
-    red_notices(seen, lines, now_ms, "", &BTreeMap::new())
+/// [`SAY_AGAIN`] has passed, those that neither need a person nor are in hand by `owners`, this
+/// machine's own [`doctor_owners`]. When one stops being in hand, the next read says it once, even
+/// when it needs a person.
+pub fn turned_red(seen: &mut Doctor, lines: &[Value], owners: &Value, now_ms: u64) -> Vec<String> {
+    red_notices(seen, lines, owners, now_ms, "", &BTreeMap::new())
         .into_iter()
         .map(|line| line.text)
         .collect()
@@ -936,6 +946,7 @@ pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String
 fn red_notices(
     seen: &mut Doctor,
     lines: &[Value],
+    owners: &Value,
     now_ms: u64,
     agent: &str,
     heard: &BTreeMap<String, u64>,
@@ -953,7 +964,18 @@ fn red_notices(
     let mut fresh = Vec::new();
     let mut red = BTreeSet::new();
     let mut sent: BTreeMap<String, (usize, bool)> = BTreeMap::new();
-    for line in lines.iter().filter(|l| l["ok"] == false) {
+    let failing: Vec<&Value> = lines.iter().filter(|l| l["ok"] == false).collect();
+    let reds: Vec<Red<'_>> = failing
+        .iter()
+        .map(|l| Red {
+            area: l["area"].as_str().unwrap_or_default(),
+            problem: l["problem"].as_str(),
+            says: l["says"].as_str().unwrap_or_default(),
+        })
+        .collect();
+    let owned = doctor_owners::owners_of(&reds, owners, now_ms);
+    let (mut held, mut loose) = (BTreeMap::new(), BTreeSet::new());
+    for (line, owner) in failing.into_iter().zip(owned) {
         let text = |key: &str| line[key].as_str();
         let (area, says) = (
             text("area").unwrap_or_default(),
@@ -968,7 +990,21 @@ fn red_notices(
         let id = warning_id(agent, &key);
         let previous = seen.notices.get(&key);
         let was = seen.red.contains(&key) && previous.is_none_or(|n| n.id == id);
-        let after_ms = if was {
+        let in_hand = !gap && owner.as_ref().is_some_and(Owner::open);
+        if in_hand {
+            held.insert(key.clone(), now_ms);
+        } else {
+            loose.insert(key.clone());
+        }
+        // A notice still waiting to run will say it. Otherwise only one from after the last read
+        // that found it in hand counts, whoever gave it.
+        let last_in_hand = seen.in_hand.get(&key).copied();
+        let last_in_hand =
+            last_in_hand.filter(|_| !in_hand && previous.is_none_or(|n| n.pending.is_none()));
+        let lapsed = last_in_hand.is_some();
+        let after_ms = if lapsed {
+            last_in_hand
+        } else if was {
             previous.and_then(|n| n.after_ms)
         } else {
             seen.unread.get(area).copied().unwrap_or(seen.read_ms)
@@ -977,16 +1013,28 @@ fn red_notices(
             previous.map_or_else(|| Some(seen.said_ms.unwrap_or(now_ms)), |n| n.local_ms)
         } else {
             None
-        };
+        }
+        .filter(|at| !lapsed || Some(*at) > after_ms);
         let other = heard.get(&id).copied().filter(|at| Some(*at) > after_ms);
         let at = local.max(other);
         let human = needs_person(text("actor"));
-        if (!gap || !was) && at.is_none_or(|at| !human && !gap && say_again(at, now_ms)) {
+        // A missed-events gap is said once and never repeated, in hand or not.
+        let due = match at {
+            None if gap => !was,
+            // The record of who heard it can be lost while it's in hand.
+            None => !(was && in_hand),
+            Some(at) => !gap && !human && !in_hand && say_again(at, now_ms),
+        };
+        if due {
             let fix = text("fix").map_or_else(String::new, |fix| {
                 let actor = text("actor").map_or_else(String::new, |a| format!(" ({a})"));
                 format!(" Fix{actor}: {fix}")
             });
-            let still = if at.is_some() { "still red, " } else { "" };
+            let still = if at.is_some() || lapsed {
+                "still red, "
+            } else {
+                ""
+            };
             let notice = PeerWarning {
                 id: id.clone(),
                 after_ms,
@@ -1004,7 +1052,8 @@ fn red_notices(
                 _ => {}
             }
         }
-        if red.insert(key.clone()) && (!was || previous.is_none()) {
+        let first = red.insert(key.clone());
+        if lapsed || (first && (!was || previous.is_none())) {
             seen.notices.insert(
                 key,
                 Notice {
@@ -1043,6 +1092,11 @@ fn red_notices(
         );
         let prefix = format!("{area}:");
         red.extend(seen.red.iter().filter(|k| k.starts_with(&prefix)).cloned());
+        for (key, at) in &seen.in_hand {
+            if key.starts_with(&prefix) {
+                held.entry(key.clone()).or_insert(*at);
+            }
+        }
     }
     seen.unread = unread;
     seen.notices.retain(|k, _| red.contains(k));
@@ -1052,12 +1106,16 @@ fn red_notices(
         }
     }
     seen.red = red;
+    // Two lines can share a key; both must be in hand.
+    held.retain(|k, _| !loose.contains(k));
+    seen.in_hand = held;
+    seen.read_ms = Some(now_ms);
     fresh
 }
 
 /// A machine's own name from a hostname or URL host: a tailnet or LAN name is shortened, an
 /// address is kept. Agents are told to run commands with it, so nothing else passes.
-fn machine_name(host: &str) -> Option<String> {
+pub(crate) fn machine_name(host: &str) -> Option<String> {
     if host.parse::<std::net::IpAddr>().is_ok() {
         return Some(host.into());
     }
@@ -1434,7 +1492,7 @@ fn plain(name: &str) -> Option<String> {
 /// Checks every peer once with `probe` (`Ok` when its card answered), writes the lines for
 /// those that flipped, wakes the agent for each that went dark or whose link broke (`runs` is
 /// [`daemon_there`], `commands` as in [`observe`], `kvm` as in [`recovery`]), cancels that wake if
-/// the peer is back, or turns out to have the other fault, before it starts, wakes it for each whose own `doctor`, by its machine and agent, has a line that turned red, and keeps
+/// the peer is back, or turns out to have the other fault, before it starts, wakes it for each whose own `doctor`, by its machine and agent, has a line that turned red (`fleet` is this machine's [`doctor_owners::fleet_path`]), and keeps
 /// what it saw. Returns the lines written.
 #[allow(clippy::too_many_arguments)]
 pub fn check(
@@ -1445,6 +1503,7 @@ pub fn check(
     kvm: &dyn Fn(&str) -> bool,
     doctor: ReadDoctor<'_>,
     local: LocalTailscale<'_>,
+    fleet: &Path,
 ) -> std::io::Result<Vec<String>> {
     let lock = daemon.session_lock("sense:a2a-peer-watch");
     let _guard = lock
@@ -1560,12 +1619,14 @@ pub fn check(
                                 .map_err(std::io::Error::other)?;
                         }
                         let heard = warnings::known_warnings(daemon);
+                        let owners = doctor_owners::declared(fleet, agent, &host);
                         let pending = std::cell::RefCell::new(BTreeMap::new());
                         let result = tell_notices(
                             root,
                             &mut seen.doctor,
                             &lines,
                             now_ms,
+                            &owners,
                             (agent, &heard),
                             &|fresh, wake_id| {
                                 let mut fresh = fresh.to_vec();
@@ -1698,7 +1759,10 @@ fn red_prompt(wake: &PeerDoctorWake) -> String {
         "{name}'s own doctor on {host} has {} line(s) that turned red:\n{}\n{name} may not have \
          noticed. Ask it whether it is on this, and help where you can. Reminders after {} \
          hours skip fixes that need a person. Now: \
-         `ssh {host} {}`.",
+         `ssh {host} {}`. If it is in hand and has to wait for a day, stop the reminders until \
+         then: `ouro-v2 doctor --agent {} --on {host} --in-hand <area> \
+         --owner <track/task or org/repo#123> --until <YYYY-MM-DDTHH:MMZ>`. This quiets only \
+         this machine's reminders; run it on each of your machines that watches this peer.",
         lines.len(),
         lines
             .iter()
@@ -1707,6 +1771,7 @@ fn red_prompt(wake: &PeerDoctorWake) -> String {
             .join("\n"),
         SAY_AGAIN.as_secs() / 3600,
         ouro_core::ouro_cli::shell_word(&look),
+        ouro_core::ouro_cli::shell_word(agent),
     )
 }
 
@@ -1921,6 +1986,8 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
     let _ = std::thread::Builder::new()
         .name("ouro-peer-watch".into())
         .spawn(move || {
+            let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+            let fleet = doctor_owners::fleet_path(Path::new(&home.unwrap_or_default()));
             while !crate::senses::events::wait_stopped(&stop, CHECK_EVERY) {
                 if let Err(error) = check(
                     &daemon,
@@ -1930,6 +1997,7 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
                     &kvm_here,
                     &read_doctor,
                     &local_tailscale,
+                    &fleet,
                 ) {
                     let now_ms = daemon.clock().now_ms();
                     daemon.telemetry_sink().emit(
@@ -2004,14 +2072,21 @@ mod tests {
             "owner":{"status":"open"}});
         let lines = [required.clone(), other];
         let mut seen = Doctor::default();
-        let first = turned_red(&mut seen, &lines, 0);
+        let first = turned_red(&mut seen, &lines, &Value::Null, 0);
         assert_eq!(first.len(), 2);
         assert!(first[0].contains("login unverified"));
         let prompt = red_prompt(&PeerDoctorWake {
             name: "Peer".into(),
             host: "box".into(),
             agent: "peer".into(),
-            lines: red_notices(&mut Doctor::default(), &lines, 0, "peer", &BTreeMap::new()),
+            lines: red_notices(
+                &mut Doctor::default(),
+                &lines,
+                &Value::Null,
+                0,
+                "peer",
+                &BTreeMap::new(),
+            ),
         });
         assert!(prompt.contains("need a person"), "{prompt}");
 
@@ -2020,12 +2095,12 @@ mod tests {
         saved["notices"] = json!({});
         saved["said_ms"] = Value::Null;
         let mut legacy: Doctor = serde_json::from_value(saved)?;
-        assert!(turned_red(&mut legacy, &lines, 1).is_empty());
+        assert!(turned_red(&mut legacy, &lines, &Value::Null, 1).is_empty());
         let due = SAY_AGAIN.as_millis() as u64;
-        assert!(turned_red(&mut seen, &lines, due - 1).is_empty());
-        let again = turned_red(&mut seen, &lines, due);
+        assert!(turned_red(&mut seen, &lines, &Value::Null, due - 1).is_empty());
+        let again = turned_red(&mut seen, &lines, &Value::Null, due);
         assert_eq!(again, ["- mail: still red, mail is off."]);
-        assert!(turned_red(&mut seen, &lines, due + 1).is_empty());
+        assert!(turned_red(&mut seen, &lines, &Value::Null, due + 1).is_empty());
         let twin = json!({"area":"custody","ok":false,"actor":"agent-runnable",
             "says":"retry login","problem":"login"});
         for pair in [[&required, &twin], [&twin, &required]] {
@@ -2036,15 +2111,15 @@ mod tests {
                 "ok":false,"says":"needs approval","actor":"human-required"}),
             ];
             assert_eq!(
-                turned_red(&mut Doctor::default(), &lines, 0),
+                turned_red(&mut Doctor::default(), &lines, &Value::Null, 0),
                 ["- custody: retry login.", "- other: needs approval."]
             );
         }
-        let again = turned_red(&mut seen, &[required.clone(), twin], due * 2);
+        let again = turned_red(&mut seen, &[required.clone(), twin], &Value::Null, due * 2);
         assert_eq!(again, ["- custody: still red, retry login."]);
-        assert!(turned_red(&mut seen, &[], due * 2).is_empty());
+        assert!(turned_red(&mut seen, &[], &Value::Null, due * 2).is_empty());
         assert_eq!(
-            turned_red(&mut seen, &[required], due * 2),
+            turned_red(&mut seen, &[required], &Value::Null, due * 2),
             [first[0].clone()]
         );
         Ok(())
@@ -2056,9 +2131,9 @@ mod tests {
             "says": "the token ends", "problem": format!("{SIGN_IN_ENDS}github-copilot"),
             "ends_ms": 9});
         let mut seen = Doctor::default();
-        assert!(turned_red(&mut seen, std::slice::from_ref(&line), 0).is_empty());
+        assert!(turned_red(&mut seen, std::slice::from_ref(&line), &Value::Null, 0).is_empty());
         line["ends_ms"] = Value::Null;
-        assert_eq!(turned_red(&mut seen, &[line], 1).len(), 1);
+        assert_eq!(turned_red(&mut seen, &[line], &Value::Null, 1).len(), 1);
     }
 
     #[test]
@@ -2067,11 +2142,11 @@ mod tests {
         let heard = BTreeMap::from([(warning_id("Other", "mail: no reply for"), 0)]);
         let mut seen = Doctor::default();
         let due = SAY_AGAIN.as_millis() as u64;
-        let first = red_notices(&mut seen, &lines, due - 1, "other", &heard);
+        let first = red_notices(&mut seen, &lines, &Value::Null, due - 1, "other", &heard);
         assert!(first.is_empty());
-        let again = red_notices(&mut seen, &lines, due, "other", &heard);
+        let again = red_notices(&mut seen, &lines, &Value::Null, due, "other", &heard);
         assert_eq!(again[0].text, "- mail: still red, no reply for 2 h.");
-        let different = red_notices(&mut seen, &lines, due, "another", &heard);
+        let different = red_notices(&mut seen, &lines, &Value::Null, due, "another", &heard);
         assert_eq!(different[0].text, "- mail: no reply for 2 h.");
     }
 
@@ -2081,11 +2156,10 @@ mod tests {
         let mut seen = Doctor::default();
         for at in [20, 30] {
             let unread = [json!({"area":"mail","ok":true,"unread":true})];
-            assert!(red_notices(&mut seen, &unread, at, "other", &heard).is_empty());
-            seen.read_ms = Some(at);
+            assert!(red_notices(&mut seen, &unread, &Value::Null, at, "other", &heard).is_empty());
         }
         let red = [json!({"area":"mail","ok":false,"says":"offline"})];
-        assert!(red_notices(&mut seen, &red, 40, "other", &heard).is_empty());
+        assert!(red_notices(&mut seen, &red, &Value::Null, 40, "other", &heard).is_empty());
     }
 
     #[test]
@@ -2095,18 +2169,18 @@ mod tests {
         let sense = |unread: bool| json!({"area": "imessage", "ok": true, "says": "connected", "unread": unread});
         let mut seen = Doctor::default();
         assert_eq!(
-            turned_red(&mut seen, std::slice::from_ref(&failing), 0).len(),
+            turned_red(&mut seen, std::slice::from_ref(&failing), &Value::Null, 0).len(),
             1
         );
-        assert!(turned_red(&mut seen, &[sense(true)], 0).is_empty());
+        assert!(turned_red(&mut seen, &[sense(true)], &Value::Null, 0).is_empty());
         let still = [sense(false), failing.clone()];
         assert!(
-            turned_red(&mut seen, &still, 0).is_empty(),
+            turned_red(&mut seen, &still, &Value::Null, 0).is_empty(),
             "it never cleared"
         );
-        assert!(turned_red(&mut seen, &[sense(false)], 0).is_empty());
+        assert!(turned_red(&mut seen, &[sense(false)], &Value::Null, 0).is_empty());
         assert_eq!(
-            turned_red(&mut seen, &[failing], 0).len(),
+            turned_red(&mut seen, &[failing], &Value::Null, 0).len(),
             1,
             "it had cleared"
         );
@@ -2324,7 +2398,12 @@ mod tests {
             "red":["events: missed relayed events"], "said_ms": 2
         }))
         .unwrap();
-        turned_red(&mut legacy, std::slice::from_ref(&mail), due * 6);
+        turned_red(
+            &mut legacy,
+            std::slice::from_ref(&mail),
+            &Value::Null,
+            due * 6,
+        );
         tell_red(root, "earlier", &mut legacy, &[gap(3)], due, &send).unwrap();
         assert_eq!(
             sent.borrow()
@@ -2488,5 +2567,160 @@ mod tests {
         assert!(error.is_err());
         assert_eq!(sent.borrow().len(), 1);
         assert!(sent.borrow()[0].contains("- mail:"));
+    }
+
+    #[test]
+    fn a_line_in_hand_here_waits_for_its_day_and_then_is_said_at_the_next_read() {
+        let hour = 60 * 60 * 1000;
+        let line = |problem: &str| {
+            json!({"area": "copies", "ok": false, "says": "1 copy alive", "problem": problem,
+                "actor": "agent-runnable", "owner": {"status": "open"}})
+        };
+        let owners = json!([{"area": "copies", "problem": "copies_too_few", "ref": "ops/second",
+            "status": "open", "until": ouro_arc::format_iso8601_utc(24 * hour)}]);
+        let few = [line("copies_too_few")];
+        let mut seen = Doctor::default();
+        let mut wakes = |lines: &[Value], owners: &Value, hours: std::ops::RangeInclusive<u64>| {
+            hours
+                .filter(|h| !turned_red(&mut seen, lines, owners, h * hour).is_empty())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(wakes(&few, &Value::Null, 0..=0), [0]);
+        assert!(wakes(&few, &owners, 1..=18).is_empty());
+        // Another problem in the same area is news, and the first stays quiet.
+        let both = [line("copies_too_few"), line("copy_unreadable")];
+        assert_eq!(wakes(&both, &owners, 19..=19), [19]);
+        assert!(wakes(&few, &owners, 20..=23).is_empty());
+        // Its day comes: said at once, then every six hours as before.
+        assert_eq!(wakes(&few, &owners, 24..=36), [24, 30, 36]);
+        // A new day quiets it again, and closing it early brings it back.
+        let mut later = owners.clone();
+        later[0]["until"] = json!(ouro_arc::format_iso8601_utc(90 * hour));
+        assert!(wakes(&few, &later, 37..=50).is_empty());
+        later[0]["status"] = json!("closed");
+        assert_eq!(wakes(&few, &later, 51..=52), [51]);
+    }
+
+    #[test]
+    fn a_line_in_hand_stays_quiet_when_the_note_of_who_heard_it_is_lost() {
+        let (lines, owners, heard) = in_hand_until(100);
+        let lost = BTreeMap::new();
+        let mut seen = Doctor::default();
+        let mut say = |owners: &Value, heard, now: u64| {
+            !red_notices(&mut seen, &lines, owners, now * 1000, "other", heard).is_empty()
+        };
+        assert!(!say(&Value::Null, &heard, 20));
+        assert!(!say(&owners, &heard, 30) && !say(&owners, &lost, 40));
+        assert!(say(&owners, &lost, 100));
+    }
+
+    #[test]
+    fn only_a_warning_given_since_a_line_was_last_in_hand_counts_when_its_time_is_over() {
+        let (lines, owners, mut heard) = in_hand_until(100);
+        let mut seen = Doctor::default();
+        for at in [20_000, 90_000] {
+            assert!(red_notices(&mut seen, &lines, &owners, at, "other", &heard).is_empty());
+        }
+        let mut copy = seen.clone();
+        let said = red_notices(&mut seen, &lines, &owners, 110_000, "other", &heard);
+        assert_eq!(said[0].text, "- mail: still red, offline.");
+        assert_eq!(
+            said[0].after_ms,
+            Some(90_000),
+            "one from the hold doesn't stop its turn"
+        );
+
+        // Another copy has said so by now.
+        heard.insert(warning_id("other", "mail: offline"), 110_000);
+        assert!(red_notices(&mut copy, &lines, &owners, 120_000, "other", &heard).is_empty());
+    }
+
+    #[test]
+    fn a_missed_events_gap_is_never_said_twice_for_having_been_in_hand() {
+        let gap = [
+            json!({"area": "events", "ok": false, "says": "dropped events",
+            "problem": "missed relayed events at 7"}),
+        ];
+        let owners = json!([{"area": "events", "problem": "missed relayed events at 7",
+            "ref": "ops/relay", "status": "open", "until": ouro_arc::format_iso8601_utc(100_000)}]);
+        let mut seen = Doctor::default();
+        let due = SAY_AGAIN.as_millis() as u64;
+        let said = [1, 50_000, 110_000, due + 110_000]
+            .map(|at| !turned_red(&mut seen, &gap, &owners, at).is_empty());
+        assert_eq!(said, [true, false, false, false]);
+    }
+
+    #[test]
+    fn a_line_for_a_person_is_said_once_more_when_its_time_is_over() {
+        let (mut lines, owners, _) = in_hand_until(100);
+        lines[0]["actor"] = json!("human-required");
+        let mut seen = Doctor::default();
+        let due = SAY_AGAIN.as_millis() as u64;
+        let said: Vec<bool> = [1, 50_000, 100_000, due + 100_000]
+            .map(|at| !turned_red(&mut seen, &lines, &owners, at).is_empty())
+            .into();
+        assert_eq!(said, [true, false, true, false]);
+    }
+
+    #[test]
+    fn a_line_beside_one_that_could_not_be_read_is_said_when_its_time_is_over() {
+        let ([line], owners, heard) = in_hand_until(100);
+        let lines = [line, json!({"area": "mail", "ok": true, "unread": true})];
+        let mut seen = Doctor::default();
+        let mut say = |lines: &[Value], owners: &Value, now| {
+            red_notices(&mut seen, lines, owners, now, "other", &heard)
+        };
+        assert!(say(&[], &Value::Null, 5_000).is_empty());
+        assert!(say(&lines, &Value::Null, 20_000).is_empty());
+        assert!(say(&lines, &owners, 90_000).is_empty());
+        // This read missed the line, so it doesn't count as finding it in hand.
+        assert!(say(&lines[1..], &owners, 95_000).is_empty());
+        assert_eq!(say(&lines, &owners, 110_000)[0].after_ms, Some(90_000));
+    }
+
+    #[test]
+    fn a_line_whose_time_is_over_starts_afresh_beside_one_still_in_hand() {
+        let line = |host: &str| json!({"area": "mail", "ok": false, "says": format!("{host} off")});
+        let owner = |host: &str, seconds: u64| {
+            json!({"area": "mail", "problem": format!("{host} off"), "ref": "ops/mail",
+                "status": "open", "until": ouro_arc::format_iso8601_utc(seconds * 1000)})
+        };
+        let lines = [line("host1"), line("host2")];
+        let owners = json!([owner("host1", 900), owner("host2", 100)]);
+        let mut seen = Doctor::default();
+        assert_eq!(turned_red(&mut seen, &lines, &Value::Null, 10_000).len(), 1);
+        assert!(turned_red(&mut seen, &lines, &owners, 90_000).is_empty());
+        assert_eq!(
+            turned_red(&mut seen, &lines, &owners, 110_000),
+            ["- mail: still red, host2 off."]
+        );
+        assert_eq!(seen.notices["mail: off"].after_ms, Some(90_000));
+    }
+
+    /// A red line, who has it in hand and until when, and a warning another copy gave at ten seconds.
+    fn in_hand_until(seconds: u64) -> ([Value; 1], Value, BTreeMap<String, u64>) {
+        let until = ouro_arc::format_iso8601_utc(seconds * 1000);
+        (
+            [json!({"area": "mail", "ok": false, "says": "offline"})],
+            json!([{"area": "mail", "problem": "offline", "ref": "ops/mail", "status": "open",
+                "until": until}]),
+            BTreeMap::from([(warning_id("other", "mail: offline"), 10_000)]),
+        )
+    }
+
+    #[test]
+    fn a_line_in_hand_that_could_not_be_read_is_still_in_hand() {
+        let red = json!({"area": "mail", "ok": false, "says": "off", "problem": "mail_off"});
+        let unread = json!({"area": "mail", "ok": true, "says": "on", "unread": true});
+        let owners = json!([{"area": "mail", "problem": "mail_off", "ref": "ops/mail",
+            "status": "open", "until": ouro_arc::format_iso8601_utc(10_000)}]);
+        let mut seen = Doctor::default();
+        let mut say = |line: &Value, now| {
+            !turned_red(&mut seen, std::slice::from_ref(line), &owners, now).is_empty()
+        };
+        assert!(say(&red, 1));
+        assert!(!say(&red, 2) && !say(&unread, 3) && !say(&red, 4));
+        assert!(!say(&unread, 10_001), "nothing red was read");
+        assert!(say(&red, 10_002));
     }
 }
