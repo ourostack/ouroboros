@@ -591,7 +591,7 @@ pub(crate) fn check_habits(
                 format!("waiting for {stage}")
             } else if let Some(wait) = copy_waits[&rec.id].as_str() {
                 wait.to_string()
-            } else if unread("habit_process_waits") || unread("habit_copy_waits") {
+            } else if unread("habit_copy_waits") {
                 "the running agent had no time to read what it waits for".to_string()
             } else {
                 "waiting for scheduler dispatch; no running turn is recorded".to_string()
@@ -4032,7 +4032,8 @@ mod tests {
 
             // A daemon that had no time to read what the habit waits for.
             let mut partly = live.clone();
-            partly["habit_process_waits"] = Value::Null;
+            partly["habit_process_waits"] = json!([]);
+            partly["habit_copy_waits"] = Value::Null;
             let (faults, _) =
                 check_habits(&observer, &arc, Some(&partly), daemon.clock.now_ms()).unwrap();
             let fault = (faults.iter())
@@ -4045,7 +4046,9 @@ mod tests {
             let mut rec = arc.get_record(KIND_HABITS, held_id).unwrap().unwrap();
             let as_written = rec.body.clone();
             rec.body["frontmatter"]["machine"] = json!("studio");
-            arc.put_record(KIND_HABITS, held_id, &rec.body).unwrap();
+            let written = arc
+                .cas_update(KIND_HABITS, held_id, rec.generation, &rec.body)
+                .unwrap();
             partly["waiting_for_home"] = Value::Null;
             let (faults, _) =
                 check_habits(&observer, &arc, Some(&partly), daemon.clock.now_ms()).unwrap();
@@ -4053,7 +4056,8 @@ mod tests {
                 .find(|fault| fault.message.contains(&format!("`{held_id}`")))
                 .unwrap();
             assert_eq!(fault.severity, Severity::Info);
-            arc.put_record(KIND_HABITS, held_id, &as_written).unwrap();
+            arc.cas_update(KIND_HABITS, held_id, written, &as_written)
+                .unwrap();
 
             assert!(daemon.recover_turns(|_| true).unwrap().is_empty());
             assert!(!daemon.is_session_taken(&session));
