@@ -424,21 +424,18 @@ impl Host {
     }
 
     /// The words the chat shows from the agent after `after_ms`, whichever machine sent them,
-    /// oldest first. None when the sense can't tell.
+    /// oldest first. `None` when the sense can't tell, or takes longer than `limit`.
     pub fn said_in_chat(
         &self,
         sense_id: &str,
         conversation_id: &str,
         after_ms: u64,
-    ) -> Vec<String> {
-        let Ok(link) = self.link_for(sense_id) else {
-            return Vec::new();
-        };
+        limit: Duration,
+    ) -> Option<Vec<String>> {
         let asked = json!({ "conversation_id": conversation_id, "after_ms": after_ms });
-        let said = link.request(method::ANSWERED, &asked, PROBE_TIMEOUT);
-        said.ok()
-            .and_then(|mut v| serde_json::from_value(v["said"].take()).ok())
-            .unwrap_or_default()
+        let link = self.link_for(sense_id).ok()?;
+        let mut said = link.request(method::ANSWERED, &asked, limit).ok()?;
+        serde_json::from_value(said["said"].take()).ok()
     }
 
     /// Whether the chat shows a message from the agent after `after_ms`; `false` when the sense

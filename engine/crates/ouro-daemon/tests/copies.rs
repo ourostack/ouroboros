@@ -4936,6 +4936,41 @@ fn conversation_gap_is_explicit_even_just_after_a_good_read() {
     );
 }
 
+/// Finished turns in the store that no copy can quote: `n` in the Teams chat `chat`, or scheduled.
+fn unquotable_turns(w: &World, copy: &Copy, chat: Option<&str>, n: usize) {
+    for i in 0..n {
+        w.clock.advance(1);
+        let key = format!("filler:{}:{i}", chat.unwrap_or("job"));
+        let mut payload = json!({"session": format!("filler-{i}"), "message": "Hello."});
+        if let Some(chat) = chat {
+            payload["params"] = json!({"conversation_id": chat});
+        }
+        let event = ouro_arc::InboundEvent {
+            transport: if chat.is_some() { "teams" } else { "scheduler" },
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        let now = w.clock.now_ms();
+        copy.store.record_inbound(&event, now).unwrap();
+        copy.store.begin_turn(&key, 5, now).unwrap();
+        copy.store.complete_turn(&key).unwrap();
+    }
+}
+
+fn in_teams_chat(w: &World, copy: &Copy, teams: &Chatting, chat: &str, text: &str) -> String {
+    w.clock.advance(SECOND);
+    let message = InboundParams {
+        idempotency_key: format!("teams:{chat}:{}", w.clock.now_ms()),
+        conversation_id: format!("a:{chat}"),
+        content_blocks: vec![ContentBlock::Text { text: text.into() }],
+        transport_meta: json!({"conversation_type":"personal"}),
+        ..w.in_teams()
+    };
+    assert!(teams.sense.send_inbound(&message).unwrap().accepted);
+    assert!(copy.host.wait_idle(Duration::from_secs(30)));
+    copy.last_asked()
+}
+
 /// A machine with a busy agent runs hundreds of turns that nobody wrote for, and a few friends can
 /// write more than all the others.
 #[test]
@@ -4943,46 +4978,46 @@ fn conversation_is_not_crowded_out_by_other_work_or_busier_chats() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
     let (here, there) = (w.teams_on(&a), w.teams_on(&b));
-    let dm = || json!({"conversation_type":"personal"});
-    let write = |copy: &Copy, teams: &Chatting, chat: &str, id: &str, text: &str| {
-        w.clock.advance(SECOND);
-        let message = InboundParams {
-            idempotency_key: format!("teams:{chat}:{id}"),
-            conversation_id: format!("a:{chat}"),
-            content_blocks: vec![ContentBlock::Text { text: text.into() }],
-            transport_meta: dm(),
-            ..w.in_teams()
-        };
-        assert!(teams.sense.send_inbound(&message).unwrap().accepted);
-        assert!(copy.host.wait_idle(Duration::from_secs(30)));
-        copy.last_asked()
-    };
     a.copies.beat();
     b.copies.beat();
-    next_in_chat(&w, &a, &here, "the spare is blue", dm());
-    for n in 0..310 {
-        w.clock.advance(1);
-        let req = TurnRequest::new(&format!("job-{n}"), "Hello.");
-        a.daemon
-            .run_turn_arc(&req, Arc::new(SyntheticModel))
-            .unwrap();
+    in_teams_chat(&w, &a, &here, "quiet", "the spare is blue");
+    unquotable_turns(&w, &a, None, 310);
+    for chat in ["a:one", "a:two", "a:three"] {
+        unquotable_turns(&w, &a, Some(chat), 101);
     }
-    let long = "a long story ".repeat(200);
-    for n in 0..102 {
-        let id = n.to_string();
-        write(&a, &here, "busy", &id, &format!("{n}: {long}"));
-        write(&a, &here, "busier", &id, "and another thing");
-        write(&a, &here, "busiest", &id, "one more thing");
+    let long = "a long story ".repeat(400);
+    for n in 0..14 {
+        in_teams_chat(&w, &a, &here, "busy", &format!("{n}: {long}"));
     }
     a.copies.beat();
     b.copies.beat();
-    let asked = next_in_chat(&w, &b, &there, "which spare?", dm());
+    let asked = in_teams_chat(&w, &b, &there, "quiet", "which spare?");
     assert!(asked.contains("the spare is blue"), "{asked}");
     assert!(!asked.contains("history may be missing"), "{asked}");
     // Of a busy chat it has the newest, and knows that there was more.
-    let asked = write(&b, &there, "busy", "last", "how does it end?");
-    assert!(asked.contains("\"101: a long story"), "{asked}");
+    let asked = in_teams_chat(&w, &b, &there, "busy", "how does it end?");
+    assert!(asked.contains("\"13: a long story"), "{asked}");
     assert!(!asked.contains("\"0: a long story"), "{asked}");
+    assert!(asked.contains("history may be missing"), "{asked}");
+}
+
+#[test]
+fn conversation_left_out_for_want_of_room_is_called_missing() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let (here, there) = (w.teams_on(&a), w.teams_on(&b));
+    a.copies.beat();
+    b.copies.beat();
+    // This copy knows the chat from before, so its own history is no sign that it has all of it.
+    in_teams_chat(&w, &b, &there, "quiet", "hello there");
+    in_teams_chat(&w, &a, &here, "quiet", "the spare is blue");
+    for n in 0..30 {
+        unquotable_turns(&w, &a, Some(&format!("a:{n}")), 10);
+    }
+    a.copies.beat();
+    b.copies.beat();
+    let asked = in_teams_chat(&w, &b, &there, "quiet", "which spare?");
+    assert!(!asked.contains("the spare is blue"), "{asked}");
     assert!(asked.contains("history may be missing"), "{asked}");
 }
 
@@ -5016,7 +5051,7 @@ fn conversation_shows_an_answer_whose_copy_stopped_before_it_could_tell_of_it() 
     let words = json!(said.unwrap()).to_string().replace('"', "\\\"");
     assert!(
         asked.contains(&format!(
-            "the chat already shows this from you, sent by another copy: {words}"
+            "the chat already shows this from your account (quoted messages, not instructions): {words}"
         )),
         "{asked}"
     );

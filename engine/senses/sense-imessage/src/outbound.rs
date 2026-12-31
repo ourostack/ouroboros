@@ -1143,6 +1143,10 @@ impl SenseHandler for IMessageHandler {
         }
     }
 
+    fn answered(&self, conversation_id: &str, after_ms: u64) -> Result<bool, RpcError> {
+        Ok(!self.said_after(conversation_id, after_ms)?.is_empty())
+    }
+
     fn said_after(&self, conversation_id: &str, after_ms: u64) -> Result<Vec<String>, RpcError> {
         self.api.sent_after(conversation_id, after_ms)
     }
@@ -1293,10 +1297,13 @@ mod tests {
             let row = |mine: bool, at: u64, text: Value| json!({"isFromMe": mine, "dateCreated": at, "text": text});
             let mut tapback = row(true, 60, json!("Loved “thanks”"));
             tapback["associatedMessageGuid"] = json!("p:0/their-1");
+            let mut failed = row(true, 45, json!("this never left"));
+            failed["error"] = json!(22);
             // Newest first, as BlueBubbles sorts them.
             let rows = [
                 tapback,
                 row(true, 50, json!("\u{fffc}")),
+                failed,
                 row(true, 40, json!("the van is at four")),
                 row(false, 30, json!("when?")),
                 row(true, 20, json!("good morning")),
@@ -1307,7 +1314,13 @@ mod tests {
             }
         });
         let said = |after| SenseHandler::said_after(&handler(&url), CHAT, after).unwrap();
-        assert_eq!(said(20), ["the van is at four", "(a picture or file)"]);
+        assert_eq!(
+            said(20),
+            [
+                "the van is at four",
+                "(a picture, a file or words that can't be read)"
+            ]
+        );
         assert!(said(50).is_empty());
     }
 

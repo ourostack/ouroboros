@@ -791,11 +791,12 @@ impl BlueBubblesApi {
             self.endpoint(&path)?
         );
         let body = handle_json_response(&path, self.agent.get(&url).call(), &self.password)?;
-        // A tapback names the message it is on: it is no answer.
+        // A tapback names the message it is on: it is no answer. Nor is one that never went out.
         let sent = body["data"].as_array().into_iter().flatten().filter(|m| {
             m["isFromMe"] == true
                 && m["associatedMessageGuid"].is_null()
                 && m["dateCreated"].as_u64().is_some_and(|at| at > after_ms)
+                && !matches!(verdict_of(m), Some(Err(_)))
         });
         let words = |m: &Value| {
             // Messages puts this character where a picture or file is.
@@ -804,7 +805,7 @@ impl BlueBubblesApi {
                 .unwrap_or_default()
                 .replace('\u{fffc}', "");
             match text.trim() {
-                "" => "(a picture or file)".to_string(),
+                "" => "(a picture, a file or words that can't be read)".to_string(),
                 text => text.to_string(),
             }
         };
