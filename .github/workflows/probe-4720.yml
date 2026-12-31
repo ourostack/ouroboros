@@ -37,8 +37,8 @@ jobs:
           tui-tools corrected plain-settle
           L
           done
-          npx vitest run --coverage --coverage.include=src/senses/cli/tui-store.ts --coverage.include=src/heart/core.ts > /tmp/g.txt 2>&1; echo "RESULT tests $?"; grep -E "FAIL|Tests |AssertionError|tui-store.ts|core.ts|threshold" /tmp/g.txt | head -40
-          npx eslint src/heart/core.ts src/senses/cli/tui-store.ts src/__tests__/heart/core-tool-loop.test.ts src/__tests__/senses/cli/tui-store-edge-cases.test.ts; echo "RESULT eslint $?"; npx tsc --noEmit; echo "RESULT tsc $?"
-          cp /tmp/base/src/heart/core.ts src/heart/core.ts; cp /tmp/base/src/senses/cli/tui-store.ts src/senses/cli/tui-store.ts
-          npx vitest run src/__tests__/heart/core-tool-loop.test.ts src/__tests__/senses/cli/tui-store-edge-cases.test.ts > /tmp/r.txt 2>&1; echo "RESULT new-tests-on-old-code $?"; grep -E "FAIL|Tests |AssertionError" /tmp/r.txt | head -30
+          npx vitest run --coverage --coverage.include=src/senses/cli/tui-store.ts --coverage.include=src/heart/core.ts --coverage.include=src/senses/cli.ts > /tmp/g.txt 2>&1; echo "RESULT tests $?"; grep -E "FAIL|Tests |AssertionError|tui-store.ts|core.ts|cli.ts|threshold" /tmp/g.txt | head -40
+          npx eslint src/senses/cli.ts src/__tests__/senses/cli-main.test.ts src/heart/core.ts src/senses/cli/tui-store.ts src/__tests__/heart/core-tool-loop.test.ts src/__tests__/senses/cli/tui-store-edge-cases.test.ts; echo "RESULT eslint $?"; npx tsc --noEmit; echo "RESULT tsc $?"
+          cp /tmp/base/src/senses/cli.ts src/senses/cli.ts; cp /tmp/base/src/heart/core.ts src/heart/core.ts; cp /tmp/base/src/senses/cli/tui-store.ts src/senses/cli/tui-store.ts
+          npx vitest run src/__tests__/senses/cli-main.test.ts src/__tests__/heart/core-tool-loop.test.ts src/__tests__/senses/cli/tui-store-edge-cases.test.ts > /tmp/r.txt 2>&1; echo "RESULT new-tests-on-old-code $?"; grep -E "FAIL|Tests |AssertionError" /tmp/r.txt | head -30
           exit 0

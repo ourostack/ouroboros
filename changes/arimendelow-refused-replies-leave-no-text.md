@@ -2,4 +2,4 @@ When a turn runs out of steps on a call that was turned down, the text it had be
 
 In the terminal app, what an agent says while it works stays in the chat when it goes on to its next step.
 
-In the terminal app, the error a turn ended with stays on screen until your next message, where some errors used to vanish at once.
+In the terminal app, the error a turn ended with stays on screen until your next message, where it used to vanish at once. A question about switching to another provider stays in the chat too.
