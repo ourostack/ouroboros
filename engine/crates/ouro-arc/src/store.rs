@@ -763,7 +763,7 @@ impl ArcStore {
         }
         let conn = open_readonly_connection(path)?;
         conn.busy_timeout(Duration::ZERO)?;
-        let found = schema::supported_version(&conn)?;
+        let found = schema::supported_version(&conn).map_err(crate::read_budget::explain)?;
         if found < schema::SCHEMA_VERSION {
             return Err(ArcError::SchemaTooOld {
                 found,
@@ -860,6 +860,19 @@ impl ArcStore {
     /// exact same SQLite WAL snapshot. It has a connection to itself, so however long it takes,
     /// no write and no other read waits for it.
     pub(crate) fn read_transaction<T>(&self, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+        if crate::read_budget::ReadBudget::active() {
+            let mut conn = open_readonly_connection(&self.path)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let out = f(&Tx {
+                conn: &tx,
+                custody: Default::default(),
+            })
+            .map_err(crate::read_budget::explain)?;
+            tx.commit()
+                .map_err(ArcError::from)
+                .map_err(crate::read_budget::explain)?;
+            return Ok(out);
+        }
         let idle = self.readers().pop();
         let mut conn = idle.map_or_else(|| open_readonly_connection(&self.path), Ok)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;

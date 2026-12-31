@@ -1436,10 +1436,10 @@ public sealed partial class MainWindow : Window
         ContinuityLoading.Visibility = Vis(StillLoading(model));
         foreach (var badge in new OuroBadge[] { ObligationsCountBadge, HabitsCountBadge, ScheduledCountBadge, EpisodesCountBadge })
             badge.Visibility = Vis(loaded);
-        ObligationsCountBadge.Text = $"Obligations {model.ObligationsCount}";
-        HabitsCountBadge.Text = $"Habits {model.HabitsCount}";
-        ScheduledCountBadge.Text = $"Scheduled {model.ScheduledTasksCount}";
-        EpisodesCountBadge.Text = $"Episodes {model.EpisodesCount}";
+        ObligationsCountBadge.Text = $"Obligations {CountOrUnknown(model.ObligationsCount)}";
+        HabitsCountBadge.Text = $"Habits {CountOrUnknown(model.HabitsCount)}";
+        ScheduledCountBadge.Text = $"Scheduled {CountOrUnknown(model.ScheduledTasksCount)}";
+        EpisodesCountBadge.Text = $"Episodes {CountOrUnknown(model.EpisodesCount)}";
 
         var tab = ContinuityTabs.Value;
         ContinuityTabs.Visibility = Vis(loaded);
@@ -1450,7 +1450,7 @@ public sealed partial class MainWindow : Window
 
         var obligations = model.Obligations;
         ObligationsEmpty.Visibility = Vis(model.ObligationsCount == 0);
-        ObligationsTable.Visibility = Vis(model.ObligationsCount > 0);
+        ObligationsTable.Visibility = Vis(model.ObligationsCount is not 0);
         var empty = obligations.Count == 0 ? Unlisted(model.ObligationsCount, "obligation") : "No obligations";
         if (ObligationsTable.Empty != empty) ObligationsTable.Empty = empty;
         var rows = string.Join(";", obligations.Select(obligation => string.Join("|",
@@ -1472,10 +1472,10 @@ public sealed partial class MainWindow : Window
         RenderContinuityGroup(EpisodesGroup, EpisodesNote, model.Episodes, model.EpisodesCount, "episode");
     }
 
-    private void RenderContinuityGroup(OuroItemGroup group, TextBlock note, IReadOnlyList<OuroContinuityItem> items, int total, string singular)
+    private void RenderContinuityGroup(OuroItemGroup group, TextBlock note, IReadOnlyList<OuroContinuityItem> items, int? total, string singular)
     {
-        // Ouro counted records it doesn't list: say so, rather than show an empty list.
-        var unlisted = items.Count == 0 && total > 0;
+        // Ouro has records it doesn't list, or couldn't count them: say so, rather than show an empty list.
+        var unlisted = items.Count == 0 && total is not 0;
         note.Visibility = Vis(unlisted);
         note.Text = unlisted ? Unlisted(total, singular) : "";
         group.Visibility = Vis(!unlisted);
@@ -1488,8 +1488,11 @@ public sealed partial class MainWindow : Window
         }).ToArray();
     }
 
-    private static string Unlisted(int total, string singular) =>
-        $"Ouro has {OuroCompanionText.Count(total, singular)} recorded. This version of Ouro doesn't list them over its API yet.";
+    private static string CountOrUnknown(int? count) => count?.ToString(CultureInfo.CurrentCulture) ?? "unknown";
+
+    private static string Unlisted(int? total, string singular) => total is { } count
+        ? $"Ouro has {OuroCompanionText.Count(count, singular)} recorded. This version of Ouro doesn't list them over its API yet."
+        : $"Ouro couldn't read its {singular}s. Refresh to try again.";
 
     private static string ContinuityDescription(OuroContinuityItem item)
     {

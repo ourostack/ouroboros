@@ -458,9 +458,11 @@ pub(crate) fn check_habits(
         Some(waits) => waits.clone(),
         None => json!(daemon.copies().map(|c| c.waiting()).transpose()?),
     };
-    let home_unheard = |id: &str| {
-        (unheard.as_array())
-            .is_some_and(|all| all.iter().any(|w| w["what"] == "habit" && w["title"] == id))
+    // Null is a list the daemon had no time to read.
+    let unread = |key: &str| live.is_some_and(|s| s.get(key) == Some(&Value::Null));
+    let home_unheard = |rec: &Record| match unheard.as_array() {
+        Some(all) => (all.iter()).any(|w| w["what"] == "habit" && w["title"] == rec.id.as_str()),
+        None => unread("waiting_for_home") && rec.body["frontmatter"]["machine"].is_string(),
     };
     let paused = live
         .and_then(|s| s["paused"].as_bool())
@@ -584,6 +586,8 @@ pub(crate) fn check_habits(
                 format!("waiting for {stage}")
             } else if let Some(wait) = copy_waits[&rec.id].as_str() {
                 wait.to_string()
+            } else if unread("habit_process_waits") || unread("habit_copy_waits") {
+                "the running agent had no time to read what it waits for".to_string()
             } else {
                 "waiting for scheduler dispatch; no running turn is recorded".to_string()
             };
@@ -597,7 +601,7 @@ pub(crate) fn check_habits(
             };
             // A pause is somebody's choice. A model that doesn't answer and a machine that can't be
             // heard each have a line of their own.
-            let severity = if paused || wait.is_some() || home_unheard(&rec.id) {
+            let severity = if paused || wait.is_some() || home_unheard(&rec) {
                 Severity::Info
             } else {
                 Severity::Error
@@ -3847,6 +3851,31 @@ mod tests {
                     "{report}"
                 );
             }
+
+            // A daemon that had no time to read what the habit waits for.
+            let mut partly = live.clone();
+            partly["habit_process_waits"] = Value::Null;
+            let (faults, _) =
+                check_habits(&observer, &arc, Some(&partly), daemon.clock.now_ms()).unwrap();
+            let fault = (faults.iter())
+                .find(|fault| fault.message.contains(&format!("`{held_id}`")))
+                .unwrap();
+            assert!(fault.message.contains("had no time to read"), "{fault:?}");
+            assert_eq!(fault.severity, Severity::Error);
+
+            // Nor whether it waits for its home machine, which has a line of its own.
+            let mut rec = arc.get_record(KIND_HABITS, held_id).unwrap().unwrap();
+            let as_written = rec.body.clone();
+            rec.body["frontmatter"]["machine"] = json!("studio");
+            arc.put_record(KIND_HABITS, held_id, &rec.body).unwrap();
+            partly["waiting_for_home"] = Value::Null;
+            let (faults, _) =
+                check_habits(&observer, &arc, Some(&partly), daemon.clock.now_ms()).unwrap();
+            let fault = (faults.iter())
+                .find(|fault| fault.message.contains(&format!("`{held_id}`")))
+                .unwrap();
+            assert_eq!(fault.severity, Severity::Info);
+            arc.put_record(KIND_HABITS, held_id, &as_written).unwrap();
 
             assert!(daemon.recover_turns(|_| true).unwrap().is_empty());
             assert!(!daemon.is_session_taken(&session));

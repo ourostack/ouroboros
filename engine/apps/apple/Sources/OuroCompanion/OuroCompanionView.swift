@@ -139,7 +139,7 @@ public struct OuroCompanionView: View {
                     sidebarItem(.conversations, badge: unreadCount > 0 ? "\(unreadCount)" : nil),
                     sidebarItem(.approvals, badge: state.approvals.isEmpty ? nil : "\(state.approvals.count)"),
                     sidebarItem(.senses, badge: state.sensesNeedingAttention > 0 ? "\(state.sensesNeedingAttention)" : nil),
-                    sidebarItem(.continuity, badge: state.continuityTotalCount > 0 ? "\(state.continuityTotalCount)" : nil),
+                    sidebarItem(.continuity, badge: state.continuityTotalCount.flatMap { $0 > 0 ? "\($0)" : nil }),
                     sidebarItem(.search),
                 ]),
                 OuroSidebarSection("Tools", items: [
@@ -601,10 +601,10 @@ public struct OuroCompanionView: View {
                 }
 
                 HStack(spacing: 8) {
-                    OuroBadge("Obligations \(state.obligationsCount)", tone: .primary, variant: .soft)
-                    OuroBadge("Habits \(state.habitsCount)", tone: .secondary, variant: .soft)
-                    OuroBadge("Scheduled \(state.scheduledTasksCount)", tone: .secondary, variant: .soft)
-                    OuroBadge("Episodes \(state.episodesCount)", tone: .secondary, variant: .soft)
+                    OuroBadge("Obligations \(countOrUnknown(state.obligationsCount))", tone: .primary, variant: .soft)
+                    OuroBadge("Habits \(countOrUnknown(state.habitsCount))", tone: .secondary, variant: .soft)
+                    OuroBadge("Scheduled \(countOrUnknown(state.scheduledTasksCount))", tone: .secondary, variant: .soft)
+                    OuroBadge("Episodes \(countOrUnknown(state.episodesCount))", tone: .secondary, variant: .soft)
                 }
 
                 OuroTabs("Continuity sections", selection: $continuityTab, tabs: [
@@ -614,7 +614,9 @@ public struct OuroCompanionView: View {
                 ]) { tab in
                     switch tab {
                     case .obligations:
-                        if state.obligations.isEmpty {
+                        if state.obligationsCount == nil {
+                            unreadNote("obligation")
+                        } else if state.obligations.isEmpty {
                             OuroEmptyState("No older promises", systemImage: "checkmark.circle", description: "Promises kept by older versions of Ouro appear here. What people ask for now is on Ouro's desk cards.")
                         } else {
                             OuroTable("Tracked obligations", columns: [
@@ -674,11 +676,19 @@ public struct OuroCompanionView: View {
         }
     }
 
+    private func countOrUnknown(_ count: Int?) -> String { count.map(String.init) ?? "unknown" }
+
+    private func unreadNote(_ singular: String) -> some View {
+        Text(state.status == nil ? "Ouro hasn't sent its \(singular)s yet." : "Ouro couldn't read its \(singular)s. Refresh to try again.")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+    }
+
     private func continuityCard(
         title: String,
         description: String,
         items: [OuroContinuityItem],
-        totalCount: Int,
+        totalCount: Int?,
         emptyTitle: String,
         emptyImage: String,
         unavailableSingular: String
@@ -690,7 +700,9 @@ public struct OuroCompanionView: View {
                         OuroItem(item.title, description: continuityItemDescription(item))
                     }
                 }
-            } else if totalCount > 0 {
+            } else if totalCount == nil {
+                unreadNote(unavailableSingular)
+            } else if let totalCount, totalCount > 0 {
                 Text("Ouro has \(totalCount) \(unavailableSingular)\(totalCount == 1 ? "" : "s") recorded. This version of Ouro doesn't list them over its API yet.")
                     .font(.callout)
                     .foregroundStyle(.secondary)

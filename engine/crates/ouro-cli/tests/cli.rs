@@ -1041,6 +1041,298 @@ fn status_reads_committed_work_beside_a_writer_without_upgrading_the_store() {
     );
 }
 
+fn slow_status_store(root: &Path) -> rusqlite::Connection {
+    let store = ouro_arc::ArcStore::open_bundle(root).unwrap();
+    store.put_record("cares", "synthetic", &json!({})).unwrap();
+    let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(root)).unwrap();
+    writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint=0;
+         ALTER TABLE cares RENAME TO synthetic_cares;
+         CREATE VIEW cares AS
+         WITH RECURSIVE slow(n) AS (
+           SELECT 1 FROM synthetic_cares
+           UNION ALL SELECT n+1 FROM slow WHERE n<100000000
+         ) SELECT n AS id FROM slow;",
+        )
+        .unwrap();
+    drop(store);
+    writer
+}
+
+fn checkpoint(writer: &rusqlite::Connection) -> i64 {
+    writer
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn status_slow_read_names_the_missing_result_and_releases_its_wal_snapshot() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let writer = slow_status_store(&root);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stopped = std::thread::spawn({
+        let root = root.clone();
+        let cancel = cancel.clone();
+        move || {
+            let _budget = ouro_arc::ReadBudget::enter(Duration::from_secs(3), move || {
+                cancel.load(Ordering::SeqCst)
+            });
+            call(&["status", "--bundle", root.to_str().unwrap(), "--json"])
+        }
+    });
+    let start = Instant::now();
+    loop {
+        writer
+            .execute("UPDATE synthetic_cares SET generation=generation+1", [])
+            .unwrap();
+        if checkpoint(&writer) == 1 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "control: status never pinned WAL"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cancel.store(true, Ordering::SeqCst);
+    let out = stopped.join().unwrap();
+    let result = json_of(&out);
+    assert_eq!(out.exit, EXIT_REFUSED);
+    assert_eq!(result["state"], "uncertain");
+    assert_eq!(result["data"]["status"], "partial", "{result}");
+    assert!(
+        result["data"]["state"]["read_error"]
+            .as_str()
+            .unwrap()
+            .contains("caller exited"),
+        "{result}"
+    );
+    assert!(
+        result["data"]["state"]["unread"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("records"))
+    );
+    assert!(result["data"]["running_jobs"].is_null(), "{result}");
+    assert_eq!(
+        checkpoint(&writer),
+        0,
+        "cancelled status released every read transaction"
+    );
+    eprintln!("synthetic status: pinned checkpoint=1; cancellation named; final checkpoint=0");
+}
+
+#[test]
+fn a_real_database_error_in_the_work_counts_does_not_fail_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    drop(ouro_arc::ArcStore::open_bundle(&root).unwrap());
+    rusqlite::Connection::open(ouro_arc::bundle_db_path(&root))
+        .unwrap()
+        .execute_batch("DROP TABLE turn_attempts; CREATE TABLE turn_attempts(x);")
+        .unwrap();
+    let out = call(&["status", "--bundle", root.to_str().unwrap(), "--json"]);
+    let data = &json_of(&out)["data"];
+    assert_eq!(out.exit, EXIT_DONE, "{data}");
+    assert_eq!(data["ready"], true, "{data}");
+    for part in ["self_healing", "recent_turn_failures"] {
+        let why = data[part]["error"].as_str().unwrap();
+        assert!(why.contains("no such column"), "{part}: {data}");
+    }
+}
+
+#[test]
+fn status_that_ran_out_of_time_keeps_what_memory_knows_and_names_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    drop(ouro_arc::ArcStore::open_bundle(&root).unwrap());
+    let daemon = ouro_daemon::Daemon::open(&root).unwrap();
+    let full = daemon.status().unwrap();
+    let partial = {
+        let _budget = ouro_arc::ReadBudget::enter(std::time::Duration::ZERO, || false);
+        daemon.status().unwrap()
+    };
+    assert_eq!(partial["status"], "partial", "{partial}");
+    assert_eq!(partial["ready"], false);
+    let unread = partial["state"]["unread"].as_array().unwrap();
+    for (key, value) in full.as_object().unwrap() {
+        let named = unread.contains(&json!(key));
+        assert!(
+            named || partial.get(key).is_some(),
+            "{key} is lost: {partial}"
+        );
+        assert!(
+            named || !partial[key].is_null() || value.is_null(),
+            "{key} is null and not named: {partial}"
+        );
+    }
+    for key in ["pending_approvals", "running_jobs", "paused"] {
+        assert!(
+            partial[key].is_null() && unread.contains(&json!(key)),
+            "{partial}"
+        );
+    }
+    // Null here would say that nobody ever wrote, and let an update restart the agent.
+    assert!(partial.get("last_inbound_ms").is_none(), "{partial}");
+    assert_eq!(partial["active_turns"], full["active_turns"]);
+    let sense = &partial["senses"]["senses"][0];
+    assert_eq!(sense["name"], "cli", "{partial}");
+    assert!(sense["paused"].is_null(), "{partial}");
+    assert_eq!(partial["can_answer"], full["can_answer"]);
+}
+
+#[test]
+fn a_running_agent_gives_a_partial_status_instead_of_reading_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let _writer = slow_status_store(&root);
+    let daemon = ouro_daemon::Daemon::open(&root).unwrap();
+    let status = daemon.status().unwrap();
+    assert_eq!(status["status"], "partial", "{status}");
+    let answer = daemon
+        .execute_action(
+            "get_status",
+            &json!({}),
+            None,
+            &ouro_daemon::SyntheticModel,
+            ouro_mind::LaneName::Outward,
+        )
+        .unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["outcome"]["state"], "uncertain", "{answer}");
+    assert_eq!(answer["outcome"]["postcondition"]["holds"], false);
+    assert!(answer["structuredContent"].is_null(), "{answer}");
+}
+
+#[test]
+fn status_query_deadline_is_visible_in_text_and_json() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let writer = slow_status_store(&root);
+    // A daemon that was killed: its run is still recorded and nothing holds its lock.
+    std::fs::write(root.join("state/daemon-running.lock"), "").unwrap();
+    std::fs::write(
+        root.join("state/daemon-run.json"),
+        json!({"active": {"id": 1, "pid": 1, "started_at_ms": 1_700_000_000_000_u64}}).to_string(),
+    )
+    .unwrap();
+    for json in [false, true] {
+        let started = Instant::now();
+        let out = {
+            let _budget = ouro_arc::ReadBudget::enter(Duration::from_millis(50), || false);
+            let mut args = vec!["status", "--bundle", root.to_str().unwrap()];
+            if json {
+                args.push("--json");
+            }
+            call(&args)
+        };
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let text = if out.stdout.is_empty() {
+            &out.stderr
+        } else {
+            &out.stdout
+        };
+        assert!(text.contains("deadline expired"), "{text}");
+        assert!(
+            text.contains("The daemon stopped without a clean exit"),
+            "{text}"
+        );
+        assert_eq!(out.exit, EXIT_REFUSED);
+        assert!(
+            !text.contains("0 approval(s) waiting; 0 job(s) running"),
+            "{text}"
+        );
+        assert!(!text.contains("senses: none configured"), "{text}");
+        assert!(json || text.contains("pause unknown"), "{text}");
+        assert!(json || text.contains("not read: "), "{text}");
+        if json {
+            let data = &json_of(&out)["data"];
+            assert_eq!(data["self_healing"]["state_db"], "unreadable");
+            assert!(
+                data["self_healing"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("deadline expired")
+            );
+            assert!(data["self_healing"]["failed_turns"].is_null());
+        }
+        assert_eq!(checkpoint(&writer), 0);
+        eprintln!(
+            "synthetic status deadline: json={json}, elapsed={:?}, checkpoint=0\n{}",
+            started.elapsed(),
+            text
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn status_exits_when_its_real_caller_exits_and_releases_the_wal() {
+    use std::io::BufRead;
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let writer = slow_status_store(&root);
+    let result_file = dir.path().join("synthetic-status.json");
+    let mut caller = Command::new("sh")
+        .args([
+            "-c",
+            "\"$1\" status --bundle \"$2\" --json > \"$3\" & echo $!; wait",
+            "synthetic-caller",
+        ])
+        .arg(env!("CARGO_BIN_EXE_ouro-v2"))
+        .arg(&root)
+        .arg(&result_file)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(caller.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let pid: u32 = line.trim().parse().unwrap();
+    let start = Instant::now();
+    loop {
+        writer
+            .execute("UPDATE synthetic_cares SET generation=generation+1", [])
+            .unwrap();
+        if checkpoint(&writer) == 1 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "status never held a snapshot"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    caller.kill().unwrap();
+    caller.wait().unwrap();
+    while ouro_sandbox::is_alive(pid) {
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "orphan status reader {pid}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let result = std::fs::read_to_string(result_file).unwrap();
+    assert!(result.contains("caller exited"), "{result}");
+    assert_eq!(checkpoint(&writer), 0);
+    eprintln!(
+        "synthetic real caller exit: status exited in {:?}; checkpoint=0; {result}",
+        start.elapsed()
+    );
+}
+
 #[test]
 fn status_counts_jobs_on_v7_without_adding_a_machine_column() {
     let dir = tempfile::tempdir().unwrap();

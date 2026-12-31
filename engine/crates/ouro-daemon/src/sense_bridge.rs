@@ -1626,16 +1626,17 @@ pub(crate) fn once_free<T>(
 /// Renders the unified senses status payload combining `agent.json` declarations, live
 /// `ouro-sense-host` connections/health, and the durable non-LLM pause switch.
 pub fn senses_snapshot(daemon: &Daemon, host: Option<&Host>) -> Value {
-    senses_with_pauses(daemon, host, daemon.is_paused(), |name| {
-        daemon.is_sense_paused(name)
+    senses_with_pauses(daemon, host, Some(daemon.is_paused()), |name| {
+        Some(daemon.is_sense_paused(name))
     })
 }
 
+/// The same, with the pauses given: `None` is one that couldn't be read.
 pub(crate) fn senses_with_pauses(
     daemon: &Daemon,
     host: Option<&Host>,
-    paused: bool,
-    is_sense_paused: impl Fn(&str) -> bool,
+    paused: Option<bool>,
+    is_sense_paused: impl Fn(&str) -> Option<bool>,
 ) -> Value {
     let refused = host.is_some_and(Host::model_refused);
     let mut entries = Vec::new();
@@ -1671,7 +1672,12 @@ pub(crate) fn senses_with_pauses(
         } else {
             "disabled".into()
         };
-        let sense_paused = paused || is_sense_paused(name);
+        // Not paused only when both the overall pause and its own were read as off.
+        let sense_paused = match paused {
+            Some(true) => Some(true),
+            Some(false) => is_sense_paused(name),
+            None => is_sense_paused(name).filter(|own| *own),
+        };
         entries.push(json!({
             "id": name,
             "name": name,

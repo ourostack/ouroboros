@@ -429,6 +429,16 @@ fn a_turn_that_does_not_end_is_never_called_stopped() {
     let (_, v) = cancel(&root, "cli");
     assert_eq!(v["error"]["code"], "control_api_error");
 
+    // Nor is a status that doesn't say which turns run one that says none do.
+    let partial = (200, json!({"status": "partial"}));
+    stand_in(&root, (200, no.clone()), partial.clone());
+    let (_, v) = cancel(&root, "cli");
+    assert_eq!(v["error"]["code"], "control_api_error", "{v}");
+    let yes = json!({"session": "cli", "cancelled": true, "summary": "Stopping it"});
+    stand_in(&root, (200, yes), partial);
+    let (_, v) = cancel(&root, "cli");
+    assert_ne!(v["postcondition"]["holds"], true, "{v}");
+
     // It can't be told whether the sense's turn runs, so nothing is called stopped.
     for unknown in [broken, (200, json!({}))] {
         stand_in(&root, (200, no.clone()), unknown);

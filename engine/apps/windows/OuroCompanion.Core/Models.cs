@@ -50,11 +50,12 @@ public sealed record OuroLanes(
     [property: JsonPropertyName("inner")] OuroLaneConfig? Inner = null);
 
 public sealed record OuroRuntimeState(
-    [property: JsonPropertyName("db_present")] bool DbPresent = false,
+    [property: JsonPropertyName("db_present")] bool? DbPresent = null,
     [property: JsonPropertyName("records")] IReadOnlyDictionary<string, int>? Records = null)
 {
-    public int RecordCount(string kind) =>
-        Records is not null && Records.TryGetValue(kind, out var count) ? count : 0;
+    /// <summary>Null when Ouro couldn't read its records.</summary>
+    public int? RecordCount(string kind) =>
+        Records is null ? null : Records.TryGetValue(kind, out var count) ? count : 0;
 }
 
 public sealed record OuroMcpServerStatus(

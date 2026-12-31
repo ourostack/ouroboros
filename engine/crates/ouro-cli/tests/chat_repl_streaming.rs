@@ -1213,6 +1213,48 @@ fn status_beside_a_daemon_shows_cache_use_and_the_work_running() {
 }
 
 #[test]
+fn status_beside_a_daemon_that_read_only_part_shows_no_zero_nobody_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let daemon = Daemon::open(&root).unwrap();
+    let mock = Mock::start(|seen| match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/v1/status") => (
+            200,
+            json!({"status": "partial", "paused": null, "pending_approvals": null,
+                "running_jobs": null, "active_turns": [],
+                "state": {"read_error": "too slow", "unread": ["paused", "running_jobs"]}}),
+        ),
+        ("GET", "/v1/approvals") => (200, json!({"approvals": []})),
+        _ => not_found(seen),
+    });
+    let backend = live(&daemon, &mock);
+    let mut out: Vec<u8> = Vec::new();
+    let opts = ChatOptions {
+        interactive: false,
+        ..terminal_opts("desk")
+    };
+    let mut script = Cursor::new(b"/status\n".to_vec());
+    let summary = run_chat(&backend, opts, &mut script, Some(&mut out));
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("unknown approval(s) waiting; unknown job(s) running; 0 turn(s) running"),
+        "{text}"
+    );
+    assert!(text.contains("pause unknown"), "{text}");
+    assert!(
+        text.contains("partial status: too slow; not read: paused, running_jobs"),
+        "{text}"
+    );
+    let status = summary
+        .transcript
+        .iter()
+        .find(|t| t["command"] == "/status")
+        .unwrap();
+    assert!(status["work"]["jobs"].is_null(), "{status}");
+    assert!(status["work"]["paused"].is_null(), "{status}");
+}
+
+#[test]
 fn doctor_fits_the_bundle_check_on_a_few_lines() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

@@ -300,12 +300,14 @@ pub fn preview_flight_events(
 
 /// Opens a dedicated SQLite connection strictly locked to read-only queries.
 pub(crate) fn open_readonly_connection(db_path: &Path) -> Result<Connection> {
+    crate::read_budget::check()?;
     let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
     conn.busy_timeout(crate::store::SQLITE_BUSY_TIMEOUT)?;
+    crate::read_budget::configure(&conn)?;
     conn.execute_batch("PRAGMA query_only = ON;")?;
     Ok(conn)
 }
@@ -861,7 +863,7 @@ pub fn query_readonly_sql(
 ) -> Result<ReadOnlyQueryResult> {
     let validated = validate_readonly_sql(sql)?;
     let conn = open_readonly_connection(db_path)?;
-    execute_by_name(&conn, &validated, &[], opts, false)
+    execute_by_name(&conn, &validated, &[], opts, false).map_err(crate::read_budget::explain)
 }
 
 /// Runs a structured, parameterized read-only table lookup against `db_path`.
