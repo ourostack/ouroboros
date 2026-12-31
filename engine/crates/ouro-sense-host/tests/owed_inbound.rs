@@ -681,6 +681,38 @@ fn recovery_of_a_failed_full_retry_does_not_repeat_the_answer() {
 }
 
 #[test]
+fn a_silent_recovery_of_a_failed_retry_does_not_leave_its_cut_quote_unanswered() {
+    let (runner, _) = model(|req| {
+        if req.clean_context {
+            TurnReply::Silent
+        } else {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let key = "chat:chat-dm:silent-retry";
+    let params = in_group("silent-retry", "juno-ext", &"paste ".repeat(500));
+    let payload = json!({"sense_id": "chat", "key": key, "params": params});
+    let event = InboundEvent {
+        transport: "chat-dm",
+        idempotency_key: key,
+        payload: &payload,
+    };
+    d.rig.store.record_inbound(&event, T15).unwrap();
+    d.rig.store.begin_turn(key, 1, T15).unwrap();
+    d.rig.store.fail_turn(key, "failed", 1).unwrap();
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    assert!(!d.rig.store.left_unanswered("v1", key).unwrap());
+    stop(d, client);
+}
+
+#[test]
 fn answering_the_newest_ten_does_not_settle_an_older_unshown_message() {
     let (runner, seen) = model(|_| TurnReply::Text("Here are the answers.".into()));
     let d = start(None, "v1", runner, T15);

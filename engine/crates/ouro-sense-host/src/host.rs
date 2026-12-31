@@ -4281,7 +4281,10 @@ impl Host {
                 }
             }
         } else if finished && !ctx.recovery_failed && ctx.sent == 0 && ctx.rested {
-            shown.iter().for_each(|key| self.note_left_unanswered(key));
+            shown
+                .iter()
+                .filter(|key| *key != &ctx.job.key || recovery_quote_is_whole(&asked))
+                .for_each(|key| self.note_left_unanswered(key));
             for (key, _, read) in &later {
                 if recovery_quote_is_whole(read) {
                     self.note_left_unanswered(key);
