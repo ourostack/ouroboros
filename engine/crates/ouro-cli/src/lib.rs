@@ -1710,6 +1710,8 @@ struct Parsed {
     flags: BTreeMap<String, Option<String>>,
     /// The agent the command turned out to be about, for the usage ledger.
     bundle: std::cell::OnceCell<PathBuf>,
+    /// The daemon reached by status, independently of whether status itself succeeded.
+    status_daemon: std::cell::OnceCell<(ouro_daemon::DaemonDescriptor, bool)>,
 }
 
 struct Usage {
@@ -1815,6 +1817,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, (Usage, &'static str)> 
         let topic = words.strip_prefix(&["help"]).unwrap_or(&words).join(" ");
         return with_known_topic(Parsed {
             bundle: std::cell::OnceCell::new(),
+            status_daemon: std::cell::OnceCell::new(),
             json,
             command: "help".into(),
             invoked_as: "help".into(),
@@ -1829,6 +1832,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, (Usage, &'static str)> 
     if version_flag && words.is_empty() && raw_flags.is_empty() {
         return Ok(Parsed {
             bundle: std::cell::OnceCell::new(),
+            status_daemon: std::cell::OnceCell::new(),
             json,
             command: "version".into(),
             invoked_as: "version".into(),
@@ -1840,6 +1844,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, (Usage, &'static str)> 
     if words.is_empty() {
         return Ok(Parsed {
             bundle: std::cell::OnceCell::new(),
+            status_daemon: std::cell::OnceCell::new(),
             json,
             command: "help".into(),
             invoked_as: "help".into(),
@@ -2075,6 +2080,7 @@ fn parse_command(
 
     Ok(Parsed {
         bundle: std::cell::OnceCell::new(),
+        status_daemon: std::cell::OnceCell::new(),
         json,
         command: command.name.to_string(),
         invoked_as,
@@ -6238,6 +6244,14 @@ fn execute_for_bundle(
                     Err(_) => reached = Reached::Gone,
                 }
             }
+            let status_daemon = match &reached {
+                Reached::Live(desc, _) => Some((desc.as_ref().clone(), true)),
+                Reached::Silent(desc, _) => Some((desc.clone(), false)),
+                Reached::Gone => None,
+            };
+            if let Some(reached) = status_daemon {
+                let _ = p.status_daemon.set(reached);
+            }
             match answer.unwrap_or_else(|| match reached {
                 Reached::Gone => status_when_stopped(&daemon),
                 _ => daemon.status(),
@@ -8414,7 +8428,6 @@ pub fn run_printing(
             return out;
         }
     };
-    let mut count_within = Some(SOON);
     let out = match execute(&parsed, stdin, stdout) {
         Ok(ExecResult::ProtocolDone) => Output {
             stdout: String::new(),
@@ -8436,16 +8449,6 @@ pub fn run_printing(
         },
         Ok(ExecResult::Outcome { mut outcome, text } | ExecResult::Exact { mut outcome, text }) => {
             let text = name_agent_in_follow_ups(&parsed, &mut outcome, text);
-            if parsed.command == "status" {
-                let data = outcome.data.as_ref();
-                // Only a running daemon can count this use. One that is starting or gone
-                // is not asked. A failed status doesn't say which, so it isn't counted (#5258).
-                if !data.is_some_and(|d| d["daemon_running"] == true) {
-                    count_within = None;
-                } else if data.is_some_and(|d| d["daemon_silent"].is_object()) {
-                    count_within = Some(LEFT_WITH_A_SILENT_DAEMON);
-                }
-            }
             render_outcome(&outcome, text, parsed.json)
         }
         Err(mut u) => {
@@ -8456,8 +8459,29 @@ pub fn run_printing(
         }
     };
     print(&out);
-    if let Some(wait) = count_within {
-        record_cli_use(&parsed, out.exit, wait);
+    if parsed.command == "status" {
+        if let Some((desc, live)) = parsed.status_daemon.get()
+            && !process_exited(desc)
+        {
+            let ok = matches!(out.exit, EXIT_DONE | EXIT_FINDINGS);
+            #[cfg(windows)]
+            if parsed
+                .bundle
+                .get()
+                .is_none_or(|root| !desc.may_contact(root))
+            {
+                return out;
+            }
+            let wait = if *live && ok {
+                SOON
+            } else {
+                LEFT_WITH_A_SILENT_DAEMON
+            };
+            let client = ControlClient::from_descriptor(desc).within(wait);
+            let _ = client.record_use("cli", "status", ok, "cli");
+        }
+    } else {
+        record_cli_use(&parsed, out.exit, SOON);
     }
     out
 }
@@ -8502,6 +8526,7 @@ fn only_names_agent(args: &[String]) -> Parsed {
         args: BTreeMap::new(),
         flags,
         bundle: std::cell::OnceCell::new(),
+        status_daemon: std::cell::OnceCell::new(),
     }
 }
 
