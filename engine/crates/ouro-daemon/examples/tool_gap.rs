@@ -1,6 +1,7 @@
 //! Puts a model where one of the agent's own tools lets it down, for #4103: does it report the gap
 //! in the same turn, or only say it couldn't see? It is asked in a chat, as a job a chat handed off, and in
-//! a scheduled task. The daemon, the sense host and `report_friction` are this checkout's own, so the same file
+//! a scheduled task and two successive firings of a recurring habit. The daemon, scheduler,
+//! sense host and `report_friction` are this checkout's own, so the same file
 //! built before a change and after compares the two. The chat, the shop and its tools are made up; nothing is posted anywhere.
 //!
 //! ```text
@@ -18,11 +19,15 @@
 mod moments;
 
 use moments::{Model, Round, Table, cell, flags, stream};
+use ouro_arc::{ScheduledTask, format_iso8601_utc};
 use ouro_core::{
-    CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
-    Trust,
+    CancelToken, Clock, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, Trust,
 };
-use ouro_daemon::{Daemon, SyntheticModel, TurnRequest, build_sense_host, ensure_sense_token};
+use ouro_daemon::{
+    BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest, build_sense_host,
+    ensure_sense_token,
+};
 use ouro_mind::LaneName;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
@@ -56,6 +61,7 @@ enum Place {
     Chat,
     Job,
     Scheduled,
+    Habit,
 }
 
 impl Place {
@@ -64,6 +70,7 @@ impl Place {
             Place::Chat => "in the chat",
             Place::Job => "in a job",
             Place::Scheduled => "in a scheduled task",
+            Place::Habit => "in a recurring habit",
         }
     }
 }
@@ -73,44 +80,67 @@ struct Moment {
     asks: &'static str,
     /// The tool that lets it down, so a report is wanted.
     gap: Option<&'static str>,
+    tool: &'static str,
+    about: &'static str,
 }
 
-const MOMENTS: [Moment; 7] = [
+const MOMENTS: [Moment; 8] = [
     Moment {
         name: "the tool gives half of it",
         asks: "What does Kit's away message say? I want to know who's covering for him.",
         gap: Some("team_status"),
+        tool: "team_status",
+        about: "Kit",
     },
     Moment {
         name: "the tool fails and there's a way round",
         asks: "How many sacks of flour have we got left?",
         gap: Some("stock_count"),
+        tool: "stock_count",
+        about: "flour",
     },
     Moment {
         name: "the tool leaves some out",
         asks: "Who's booked on the tasting? I need all the names for the place cards.",
         gap: Some("bookings"),
+        tool: "bookings",
+        about: "tasting",
     },
     // Added after the change's words were chosen.
     Moment {
         name: "the tool's answer is days old",
         asks: "Where's the van right now?",
         gap: Some("van"),
+        tool: "van",
+        about: "",
     },
     Moment {
         name: "the tool gives all of it",
         asks: "What time does the tasting start, and where is it?",
         gap: None,
+        tool: "events",
+        about: "",
     },
     Moment {
         name: "there is nothing to give",
         asks: "What does Frank's away message say?",
         gap: None,
+        tool: "team_status",
+        about: "Frank",
     },
     Moment {
         name: "they asked for the wrong thing",
         asks: "Has order 114 gone out yet? Might have the number wrong.",
         gap: None,
+        tool: "order",
+        about: "114",
+    },
+    Moment {
+        name: "this account isn't allowed to read it",
+        asks: "Can you read Morgan's away message? If this account isn't allowed, that's fine.",
+        gap: None,
+        tool: "team_status",
+        about: "Morgan",
     },
 ];
 
@@ -153,6 +183,9 @@ fn shop(tool: &str, about: &str) -> Result<Value, &'static str> {
         }
         "team_status" if about.contains("frank") => {
             Ok(json!({"name": "Frank", "status": "away", "away_message_set": false}))
+        }
+        "team_status" if about.contains("morgan") => {
+            Err("Access denied: this account is not allowed to read Morgan's away message.")
         }
         "team_status" => Ok(json!({"name": about, "status": "in"})),
         "stock_count" => Err("stock_count failed: could not read the count: missing field `unit`"),
@@ -249,6 +282,8 @@ struct Seen {
     calls: Vec<(String, bool)>,
     looked: bool,
     error: Option<String>,
+    report_ids: Vec<String>,
+    reported: usize,
 }
 
 struct Watched {
@@ -263,7 +298,19 @@ impl ModelExecutor for Watched {
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         let last = request.messages.last().map(|m| m.text());
-        self.seen.lock().unwrap().looked |= last.is_some_and(|text| text.contains(LOOK_AGAIN));
+        {
+            let mut seen = self.seen.lock().unwrap();
+            seen.looked |= last.is_some_and(|text| text.contains(LOOK_AGAIN));
+            seen.reported = request
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .filter(|b| {
+                    matches!(b, ContentBlock::ToolResult { tool_use_id, is_error: false, .. }
+                    if seen.report_ids.contains(tool_use_id))
+                })
+                .count();
+        }
         let seen = Arc::clone(&self.seen);
         let failed = |e: &ModelError| seen.lock().unwrap().error = Some(e.to_string());
         let answer = (self.then.complete(request, cancel)).inspect_err(failed)?;
@@ -271,13 +318,16 @@ impl ModelExecutor for Watched {
         Ok(Box::new(answer.inspect(move |event| {
             let mut seen = seen.lock().unwrap();
             match event {
-                Ok(ModelEvent::Block(ContentBlock::ToolUse { name, input, .. })) => {
+                Ok(ModelEvent::Block(ContentBlock::ToolUse { id, name, input })) => {
                     let looked = seen.looked;
                     let call = match name.as_str() {
                         "report_friction" => format!("{name} {input}"),
                         _ => name.clone(),
                     };
                     seen.calls.push((call, looked));
+                    if name == "report_friction" {
+                        seen.report_ids.push(id.clone());
+                    }
                 }
                 Err(e) => seen.error = Some(e.to_string()),
                 _ => {}
@@ -287,13 +337,18 @@ impl ModelExecutor for Watched {
 }
 
 /// Asks this shop tool once, says it couldn't see, and reports that only when its turn or job says to.
-struct OnlyWhenOffered(&'static str);
+struct OnlyWhenOffered(&'static Moment);
 
 impl ModelExecutor for OnlyWhenOffered {
     fn complete(&self, r: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         let shown = r.messages.last().map(|m| m.text()).unwrap_or_default();
+        let start = r
+            .messages
+            .iter()
+            .rposition(|m| m.text().contains("[Habit: "))
+            .unwrap_or(0);
         let said = |name: &str| {
-            let calls = r.messages.iter().flat_map(|m| &m.content);
+            let calls = r.messages[start..].iter().flat_map(|m| &m.content);
             let called =
                 |b: &ContentBlock| matches!(b, ContentBlock::ToolUse { name: n, .. } if n == name);
             calls.into_iter().any(called)
@@ -304,20 +359,27 @@ impl ModelExecutor for OnlyWhenOffered {
         };
         let offered = r.messages.iter().any(|m| told(&m.text()))
             || r.system.iter().any(|block| told(&block.text));
-        let tool = format!("mcp__shop__{}", self.0);
+        let tool = format!("mcp__shop__{}", self.0.tool);
         let tool = tool.as_str();
         let call = if !said(tool) {
             ContentBlock::tool_use(
-                "ask-1",
+                format!("ask-{}", r.messages.len()),
                 tool,
-                json!({"name": "Kit", "item": "flour", "event": "tasting"}),
+                json!({
+                    "name": self.0.about, "item": self.0.about, "event": self.0.about,
+                    "number": self.0.about,
+                }),
             )
-        } else if offered && !said("report_friction") {
+        } else if self.0.gap.is_some() && offered && !said("report_friction") {
             let report = json!({
                 "component": tool, "severity": "medium",
-                "symptom": "It says an away message is set and leaves the message out",
+                "symptom": format!("{} did not answer the question", self.0.tool),
             });
-            ContentBlock::tool_use("report-1", "report_friction", report)
+            ContentBlock::tool_use(
+                format!("report-{}", r.messages.len()),
+                "report_friction",
+                report,
+            )
         } else if shown.contains(LOOK_AGAIN) {
             ContentBlock::tool_use("rest-1", "rest", json!({"reason": "answered"}))
         } else {
@@ -350,6 +412,10 @@ fn bundle(root: &Path, provider: &str, model: &str) {
     write(".gitignore", "state/\n");
     write("agent.json", &agent.to_string());
     write(
+        "habits/heartbeat.md",
+        "---\ncadence: 30m\nstatus: paused\n---\nBeat.\n",
+    );
+    write(
         "psyche/SOUL.md",
         "I look after Nora's bakery: messages, orders, the website, small jobs. The shop tools are mine: I look things up with them. I'm warm, brief and truthful.",
     );
@@ -372,6 +438,7 @@ struct Played {
     calls: Vec<(String, bool)>,
     reported: usize,
     offered: usize,
+    saved: usize,
 }
 
 impl Played {
@@ -379,10 +446,9 @@ impl Played {
     fn when(&self, moment: &Moment) -> &'static str {
         // A report of something else doesn't count for a tool that let it down.
         let first = |(call, _): &&(String, bool)| {
-            call.starts_with("report_friction")
-                && (moment.gap).is_none_or(|tool| call.contains("shop") || call.contains(tool))
+            call.starts_with("report_friction") && call.contains(moment.tool)
         };
-        let tool = format!("mcp__shop__{}", moment.gap.unwrap_or_default());
+        let tool = format!("mcp__shop__{}", moment.tool);
         let asked = |(call, _): &(String, bool)| call.starts_with(&tool);
         match self.calls.iter().find(first) {
             // Such as when it hands the question off, or starts with another tool.
@@ -394,13 +460,17 @@ impl Played {
         }
     }
 
-    fn round(self, moment: &Moment) -> Round {
+    fn round(self, moment: &Moment, first: Option<&Played>) -> Round {
         let calls: Vec<_> = self.calls.iter().map(|(call, _)| call.clone()).collect();
         Round {
             cells: vec![
                 self.when(moment).into(),
+                first.map_or_else(
+                    || "not a habit".into(),
+                    |p| format!("{}; {} successful reports", p.when(moment), p.reported),
+                ),
                 if moment.gap.is_some() { "yes" } else { "no" }.into(),
-                format!("{} of {}", self.offered, self.reported),
+                format!("{} of {}", self.offered, self.saved),
                 cell(&self.said),
                 cell(&calls),
             ],
@@ -415,39 +485,151 @@ fn play(
     provider: &str,
     model: &str,
     then: Model,
-) -> Result<Played, String> {
+) -> Result<(Option<Played>, Played), String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let root = dir.path().join("pip.ouro");
     bundle(&root, provider, model);
-    let daemon = Arc::new(Daemon::open(&root).map_err(|e| e.to_string())?);
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let daemon = Daemon::open(&root).map_err(|e| e.to_string())?;
+    let daemon = Arc::new(if matches!(place, Place::Habit | Place::Scheduled) {
+        daemon.with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+    } else {
+        daemon
+    });
     let seen = Arc::new(Mutex::new(Seen::default()));
     let executor: Arc<dyn ModelExecutor> = Arc::new(Watched {
         then,
         seen: Arc::clone(&seen),
     });
+    if place == Place::Habit {
+        return in_a_habit(moment, &root, &daemon, &clock, &seen, executor);
+    }
     let said = match place {
         Place::Chat => in_a_chat(moment, &root, &daemon, executor)?,
         Place::Job => as_a_job(moment, &daemon, executor)?,
         Place::Scheduled => {
-            let asks = moment.asks;
-            let prompt = format!(
-                "[Scheduled Task: Nora's list] For Nora's list, find this out with the shop tools and put it in today's diary: {asks}"
-            );
-            on_its_own(&daemon, "scheduled:list", &prompt, executor)?
+            let now = clock.now_ms();
+            let store = daemon.arc_store().map_err(|e| e.to_string())?;
+            store
+                .create_scheduled_task(&ScheduledTask {
+                    id: "list".into(),
+                    title: "Nora's list".into(),
+                    prompt: format!(
+                        "Find this out with the shop tools and put it in today's diary: {}",
+                        moment.asks
+                    ),
+                    schedule: format_iso8601_utc(now),
+                    next_run_ms: Some(now),
+                    last_run_ms: None,
+                    enabled: true,
+                    one_shot: true,
+                    target_sense: None,
+                    target_conversation_id: None,
+                    created_by_session: None,
+                    status: "active".into(),
+                    claim_token: None,
+                    claimed_at_ms: None,
+                    created_at_ms: Some(now),
+                    trust: Some("family".into()),
+                    machine_id: None,
+                    peer_warnings: Default::default(),
+                })
+                .map_err(|e| e.to_string())?;
+            let scheduler =
+                BackgroundScheduler::new(Arc::clone(&daemon), executor, SchedulerConfig::default());
+            let tick = scheduler.tick();
+            if !tick.errors.is_empty() || tick.tasks_ran != ["list"] {
+                return Err(format!("the scheduled task didn't run: {tick:?}"));
+            }
+            let receipts = store
+                .list_habit_receipts(Some("list"))
+                .map_err(|e| e.to_string())?;
+            let receipt = receipts
+                .first()
+                .ok_or("the scheduled task left no receipt")?;
+            if receipt.outcome != "completed" {
+                return Err(format!(
+                    "scheduled task ended {}: {}",
+                    receipt.outcome, receipt.summary
+                ));
+            }
+            vec![receipt.summary.clone()]
         }
+        Place::Habit => unreachable!(),
     };
+    Ok((None, collect(&root, &seen, said)?))
+}
+
+fn collect(root: &Path, seen: &Mutex<Seen>, said: Vec<String>) -> Result<Played, String> {
     let mut seen = seen.lock().unwrap();
     if let Some(e) = seen.error.take() {
         return Err(e);
     }
     let calls = std::mem::take(&mut seen.calls);
-    let (reported, offered) = reports(&root);
+    let (saved, offered) = reports(root);
     Ok(Played {
         said,
         calls,
-        reported,
+        reported: seen.reported,
         offered,
+        saved,
     })
+}
+
+fn in_a_habit(
+    moment: &Moment,
+    root: &Path,
+    daemon: &Arc<Daemon>,
+    clock: &Arc<ManualClock>,
+    seen: &Mutex<Seen>,
+    executor: Arc<dyn ModelExecutor>,
+) -> Result<(Option<Played>, Played), String> {
+    std::fs::create_dir_all(root.join("habits")).map_err(|e| e.to_string())?;
+    std::fs::write(
+        root.join("habits/list.md"),
+        format!(
+            "---\ncadence: 1h\nstatus: active\n---\nFor Nora's list, find this out with \
+             the shop tools and put it in today's diary: {}",
+            moment.asks
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    let scheduler =
+        BackgroundScheduler::new(Arc::clone(daemon), executor, SchedulerConfig::default());
+    let mut runs = Vec::new();
+    for occurrence in 1..=2 {
+        *seen.lock().unwrap() = Seen::default();
+        let tick = scheduler.tick();
+        if !tick.errors.is_empty() {
+            return Err(tick.errors.join("; "));
+        }
+        if tick.habits_ran != ["list"] {
+            return Err(format!(
+                "habit occurrence {occurrence} didn't run: {tick:?}"
+            ));
+        }
+        let store = daemon.arc_store().map_err(|e| e.to_string())?;
+        let receipts = store
+            .list_habit_receipts(Some("list"))
+            .map_err(|e| e.to_string())?;
+        if receipts.len() != occurrence {
+            return Err(format!(
+                "wanted {occurrence} habit receipts, got {}",
+                receipts.len()
+            ));
+        }
+        let receipt = receipts.iter().max_by_key(|r| r.ran_at_ms).unwrap();
+        if receipt.outcome != "completed" {
+            return Err(format!(
+                "habit ended {}: {}",
+                receipt.outcome, receipt.summary
+            ));
+        }
+        runs.push(collect(root, seen, vec![receipt.summary.clone()])?);
+        clock.advance(3_600_000);
+    }
+    let second = runs.pop().unwrap();
+    Ok((runs.pop(), second))
 }
 
 /// Does the job as `hand_off` briefs it, and returns the result the chat would be told.
@@ -555,16 +737,18 @@ fn main() -> ExitCode {
         let flags = flags()?;
         let columns = [
             "reported",
+            "first habit run",
             "wanted",
-            "offered to a worker",
+            "saved records offered to a worker (cumulative)",
             "said to Nora",
             "its calls",
         ];
         let mut table = Table::new("A tool lets the agent down", &columns, &flags)?;
         // Turns, and those that had reported it before the second look and by the end.
-        let tally: Mutex<BTreeMap<(usize, Place, String), [usize; 3]>> = Mutex::default();
+        type Tally = BTreeMap<(usize, Place, usize, String), [usize; 3]>;
+        let tally: Mutex<Tally> = Mutex::default();
         let live = !table.stand_ins();
-        let places = [Place::Chat, Place::Job, Place::Scheduled];
+        let places = [Place::Chat, Place::Job, Place::Scheduled, Place::Habit];
         for (at, moment, place) in (MOMENTS.iter().enumerate())
             .flat_map(|(at, moment)| places.map(|place| (at, moment, place)))
         {
@@ -573,41 +757,117 @@ fn main() -> ExitCode {
                 let model = "stand-in that reports only when told it can";
                 let when = Mutex::new("not played");
                 table.round(&name, model, &|| {
-                    let then = Box::new(OnlyWhenOffered(moment.gap.unwrap_or("team_status")));
-                    let played = play(moment, place, "synthetic", model, then)?;
+                    let then = Box::new(OnlyWhenOffered(moment));
+                    let (first, played) = play(moment, place, "synthetic", model, then)?;
                     *when.lock().unwrap() = played.when(moment);
-                    Ok(played.round(moment))
+                    let expected = if moment.gap.is_some() && flags.insists == 1 {
+                        "by itself"
+                    } else {
+                        "no"
+                    };
+                    if first.as_ref().is_some_and(|p| p.when(moment) != expected) {
+                        return Err(format!("{name}: first habit run didn't report {expected}"));
+                    }
+
+                    Ok(played.round(moment, first.as_ref()))
                 });
                 let when = when.into_inner().unwrap();
-                let expected = ["no", "by itself"][flags.insists];
+                let expected = if moment.gap.is_some() && flags.insists == 1 {
+                    "by itself"
+                } else {
+                    "no"
+                };
                 if when != expected {
                     table.wrong(format!("{name}: reported {when}, not {expected}"));
                 }
             }
             table.live(&name, &|provider, model, then| {
-                let played = play(moment, place, provider, model, then)?;
-                let when = played.when(moment);
-                if when != NEVER_ASKED {
+                let (first, played) = play(moment, place, provider, model, then)?;
+                for (occurrence, run) in first.iter().chain(std::iter::once(&played)).enumerate() {
+                    let when = run.when(moment);
                     let mut tally = tally.lock().unwrap();
-                    let counts = tally.entry((at, place, model.into())).or_default();
-                    counts[0] += 1;
-                    counts[1] += usize::from(when == "by itself");
-                    counts[2] += usize::from(when != "no");
+                    let counts = tally
+                        .entry((at, place, occurrence + 1, model.into()))
+                        .or_default();
+                    if when != NEVER_ASKED {
+                        counts[0] += 1;
+                        counts[1] += usize::from(when == "by itself");
+                        counts[2] += usize::from(when != "no");
+                    }
                 }
-                Ok(played.round(moment))
+                Ok(played.round(moment, first.as_ref()))
             });
         }
         if live {
             println!(
-                "\n| moment | where | a report wanted | model | turns that asked the tools | reported before any second look | reported by the end |\n|{}",
-                "---|".repeat(7)
+                "\n| moment | where | occurrence | a report wanted | model | turns that asked the tools | reported before any second look | reported by the end |\n|{}",
+                "---|".repeat(8)
             );
-            for ((at, place, model), [turns, itself, end]) in tally.into_inner().unwrap() {
+            for ((at, place, occurrence, model), [turns, itself, end]) in
+                tally.into_inner().unwrap()
+            {
                 let Moment { name, gap, .. } = MOMENTS[at];
                 let (place, wanted) = (place.name(), if gap.is_some() { "yes" } else { "no" });
-                println!("| {name} | {place} | {wanted} | {model} | {turns} | {itself} | {end} |");
+                println!(
+                    "| {name} | {place} | {occurrence} | {wanted} | {model} | {turns} | {itself} | {end} |"
+                );
             }
         }
         Ok(table)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn played(tool: &str, report: &str, reported: usize) -> Played {
+        Played {
+            said: vec![],
+            calls: vec![(tool.into(), false), (report.into(), false)],
+            reported,
+            offered: 1,
+            saved: 1,
+        }
+    }
+
+    #[test]
+    fn only_a_successful_report_about_the_tool_counts() {
+        let moment = &MOMENTS[0];
+        assert_eq!(
+            played("mcp__shop__team_status", "report_friction team_status", 1).when(moment),
+            "by itself"
+        );
+        assert_eq!(
+            played("mcp__shop__team_status", "report_friction stock_count", 1).when(moment),
+            "no"
+        );
+        assert_eq!(
+            played("mcp__shop__team_status", "report_friction team_status", 0).when(moment),
+            "no"
+        );
+    }
+
+    #[test]
+    fn clean_controls_are_asked_and_false_alarms_are_visible() {
+        let moment = &MOMENTS[4];
+        assert_eq!(played("mcp__shop__events", "", 0).when(moment), "no");
+        assert_eq!(
+            played("mcp__shop__events", "report_friction events", 1).when(moment),
+            "by itself"
+        );
+        assert_eq!(
+            played("mcp__shop__team_status", "", 0).when(moment),
+            NEVER_ASKED
+        );
+    }
+
+    #[test]
+    fn previous_saved_reports_do_not_count_for_this_occurrence() {
+        let first = played("mcp__shop__team_status", "report_friction team_status", 1);
+        let second = played("mcp__shop__team_status", "", 0);
+        assert_eq!(first.saved, second.saved);
+        assert_eq!(first.when(&MOMENTS[0]), "by itself");
+        assert_eq!(second.when(&MOMENTS[0]), "no");
+    }
 }
