@@ -192,7 +192,7 @@ pub fn run(
     }
     // The tool call is over: nothing it started may keep running.
     let interrupted = cancelled || timed_out;
-    let ended = if interrupted {
+    let left = if interrupted {
         Vec::new()
     } else {
         foreground.left_running()
@@ -207,7 +207,7 @@ pub fn run(
         return Err(SandboxError::Cleanup(format!("process {pid}: {e}")));
     }
     #[cfg(unix)]
-    let ended = foreground.keep_only_ended(ended);
+    let left = foreground.keep_only_ended(left);
     let status = child.wait().ok();
     #[cfg(windows)]
     foreground.finish()?;
@@ -231,7 +231,7 @@ pub fn run(
         stderr_truncated,
         timed_out,
         cancelled,
-        ended,
+        ended: left,
         backend: launch.backend.name(),
         fell_back,
         overflow_artifact,
