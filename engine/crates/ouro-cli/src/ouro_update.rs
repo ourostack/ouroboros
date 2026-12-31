@@ -419,9 +419,7 @@ fn says(kept: Option<&Kept>, installed_ms: u64, now_ms: u64) -> Line {
                 "{problem} ({streak} slow passes in a row); last pass at {when}: {}",
                 kept.says
             ),
-            ..red(format!(
-                "the hourly job will retry; `{TOOL_NAME} update --at-lull` tries now"
-            ))
+            ..red("the hourly job will retry; `ouro update` tries now".into())
         };
     }
     let fix = if Some(kept.says.as_str()) == ouro_cli::no_node(b"ouro needs Node ") {
@@ -796,7 +794,11 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
             lines.each_ref().map(|line| line.ok),
             [true, true, false, false]
         );
-        assert!(lines[2].fix.as_ref().unwrap().contains("--at-lull"));
+        assert!(lines[2]
+            .fix
+            .as_ref()
+            .unwrap()
+            .contains("`ouro update` tries now"));
         home.install("echo 'self-update: updated: a -> b'");
         assert!(pass().ok);
         home.install(slow);
