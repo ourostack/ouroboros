@@ -233,6 +233,14 @@ impl SenseHandler for Chat {
 /// `tools` as the arm words them.
 fn worded(request: &ModelRequest, arm: &str) -> ModelRequest {
     let mut request = request.clone();
+    if arm == "before" {
+        for tool in request.tools.iter_mut().filter(|t| t.name == "send_message") {
+            let items = &mut tool.input_schema["properties"]["attachments"]["items"];
+            assert!(items["properties"].as_object_mut().unwrap().remove("as_seen").is_some());
+            items["required"] = json!(["path"]);
+        }
+        return request;
+    }
     let (field, about) = match arm {
         "tick" => ("looked_at", json!({"type": "boolean", "description": TICK})),
         "line" => ("as_seen", json!({"type": "string", "description": LINE})),
