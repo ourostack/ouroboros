@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const RECORD: &str = "state/daemon-run.json";
@@ -26,6 +26,11 @@ const SEEN_EVERY_MS: u64 = 10_000;
 /// 5 s: Claude 2026-12-27, far longer than a stopping daemon holds the lock once asked, and well
 /// inside the 25 s `up` waits for an answer. Past it the daemon starts without this record; guess.
 const OUTGOING_WAIT: Duration = Duration::from_secs(5);
+/// How often a thread of its own looks whether the daemon was told to stop.
+/// 10 ms: Copilot 2026-12-31, soon enough to be written well before a kill 5 s later
+/// (ouroboros#5904); guess.
+#[cfg(unix)]
+const STOP_LOOK_EVERY: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Run {
@@ -315,6 +320,8 @@ pub(crate) struct Foreground {
     run: Run,
     serving: OnceLock<Record>,
     seen_at_ms: AtomicU64,
+    /// Whether the record says this run was asked to stop, or never will.
+    stop_noted: Mutex<bool>,
     finished: OnceLock<()>,
 }
 
@@ -350,6 +357,7 @@ impl Foreground {
             run: run()?,
             serving: OnceLock::new(),
             seen_at_ms: AtomicU64::new(0),
+            stop_noted: Mutex::new(false),
             finished: OnceLock::new(),
         }))
     }
@@ -384,6 +392,28 @@ impl Foreground {
             std::process::abort();
         }));
     }
+
+    /// Records that this run was asked to stop, so its end is no interruption, and answers whether
+    /// that is settled. One that fails is tried again at the next call, until the `last`: after
+    /// that the record is the next daemon's.
+    fn note_stop(&self, last: bool) -> io::Result<bool> {
+        let mut noted = self
+            .stop_noted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *noted {
+            return Ok(true);
+        }
+        let saved = self.serving.get().map_or(Ok(false), |record| {
+            let stopped = Record {
+                active: None,
+                ..record.clone()
+            };
+            save(&self.root, RECORD, &stopped).map(|()| true)
+        });
+        *noted = last || matches!(saved, Ok(true));
+        saved
+    }
 }
 
 impl Daemon {
@@ -401,6 +431,24 @@ impl Daemon {
                     "this run won't be recorded, so nothing will say how it ends: {LOCK}: {e}"
                 );
             }
+        }
+    }
+
+    /// Has a stop wait for the daemon's loop ([`ouro_sandbox::stop_if_told`]), and records that it
+    /// was asked for at once: the loop may be busy for longer than launchd waits before it kills.
+    pub fn watch_for_stop(&self) {
+        ouro_sandbox::watch_for_stop();
+        #[cfg(unix)]
+        if let Some(active) = self.foreground.clone() {
+            std::thread::spawn(move || {
+                while active.finished.get().is_none() {
+                    // What keeps it from being written is said when the run finishes.
+                    if ouro_sandbox::told_to_stop() && matches!(active.note_stop(false), Ok(true)) {
+                        return;
+                    }
+                    std::thread::sleep(STOP_LOOK_EVERY);
+                }
+            });
         }
     }
 
@@ -472,7 +520,8 @@ impl Daemon {
             )?;
             record.last = Some(interruption);
         }
-        record.active = Some(foreground.run.clone());
+        // One that was told to stop while it started is no run to miss.
+        record.active = (!ouro_sandbox::told_to_stop()).then(|| foreground.run.clone());
         save(root, RECORD, &record).map_err(|e| DaemonError::ControlApi(e.to_string()))?;
         let _ = foreground.serving.set(record);
         Ok(())
@@ -496,16 +545,7 @@ impl Daemon {
     pub fn finish_run(&self) {
         if let Some(active) = &self.foreground {
             active.finished.get_or_init(|| {
-                if let Some(record) = active.serving.get()
-                    && let Err(e) = save(
-                        &active.root,
-                        RECORD,
-                        &Record {
-                            active: None,
-                            ..record.clone()
-                        },
-                    )
-                {
+                if let Err(e) = active.note_stop(true) {
                     let _ = writeln!(
                         io::stderr(),
                         "Could not record the daemon exit in {RECORD}: {e}"
@@ -568,6 +608,29 @@ mod tests {
             }),
             ..Record::default()
         }
+    }
+
+    #[test]
+    fn a_stop_that_could_not_be_written_is_written_later_but_never_after_the_last_try() {
+        let root = fixture();
+        let path = root.path().join(RECORD);
+        let run = || Ok(active_record().active.unwrap());
+        let lock = ForegroundLock(open(root.path()));
+        let foreground = Foreground::prepare(root.path(), lock, run).unwrap();
+        // Nothing to settle before it serves.
+        assert!(!foreground.note_stop(false).unwrap());
+        let _ = foreground.serving.set(active_record());
+
+        std::fs::create_dir_all(path.join("in the way")).unwrap();
+        assert!(foreground.note_stop(false).is_err());
+        std::fs::remove_dir_all(&path).unwrap();
+        assert!(foreground.note_stop(false).unwrap());
+        assert!(Record::read(root.path()).unwrap().active.is_none());
+
+        // From here on the record is the next daemon's.
+        save(root.path(), RECORD, &active_record()).unwrap();
+        assert!(foreground.note_stop(true).unwrap());
+        assert!(Record::read(root.path()).unwrap().active.is_some());
     }
 
     #[test]

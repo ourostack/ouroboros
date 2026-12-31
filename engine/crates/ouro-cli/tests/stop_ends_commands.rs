@@ -692,13 +692,44 @@ fn bundle(dir: &Path) -> PathBuf {
 }
 
 fn ask(root: &Path, command: &str) -> std::thread::JoinHandle<Result<serde_json::Value, String>> {
+    ask_in("desk".into(), "k", root, command)
+}
+
+fn ask_in(
+    session: String,
+    key: &str,
+    root: &Path,
+    command: &str,
+) -> std::thread::JoinHandle<Result<serde_json::Value, String>> {
     let call = json!({"command": command, "cwd": root});
     let message =
-        json!({"message": format!("/tool shell {call}"), "inbound_key": "k", "trust": "family"});
+        json!({"message": format!("/tool shell {call}"), "inbound_key": key, "trust": "family"});
     std::thread::spawn({
         let desc = read_descriptor(root).unwrap();
-        move || ControlClient::from_descriptor(&desc).post_message("desk", &message)
+        move || ControlClient::from_descriptor(&desc).post_message(&session, &message)
     })
+}
+
+/// Puts a pipe where the daemon's loop reads a file each time it writes its snapshots, unless one
+/// is there. Answers whether it had to.
+#[cfg(unix)]
+fn put_pipe(root: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let path = root.join("arc/SUMMARY.md");
+    if std::fs::metadata(&path).is_ok_and(|m| m.file_type().is_fifo()) {
+        return false;
+    }
+    std::fs::create_dir_all(root.join("arc")).unwrap();
+    let pipe = root.join("state/pipe");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::rename(&pipe, &path).unwrap();
+    true
 }
 
 /// Stops a daemon with `stop` while a turn's command runs. Answers the signal that ended it.
@@ -966,6 +997,76 @@ exec git "$@"
             // That one asks too, but waits only 250 ms, which a busy machine can miss.
             assert!(root.join("state/tidy-asked").exists(), "{stop}");
         }
+    }
+}
+
+/// launchd kills a daemon 5 s after it asked it to stop, and the loop may be busy for longer.
+#[cfg(unix)]
+#[test]
+fn a_stop_is_recorded_while_the_loop_is_held_up() {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    for killed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let (mut daemon, client) = start(&root);
+        // One after another, so that a slow machine has to start only one at a time.
+        let mut asked = Vec::new();
+        let mut pids = Vec::new();
+        for n in 0..20 {
+            let command = format!("echo $$ > {n}.tmp; mv {n}.tmp {n}.pid; sleep 300");
+            let turn = ask_in(format!("desk-{n}"), &format!("k{n}"), &root, &command);
+            pids.push(wait_for("the command runs", || {
+                assert!(!turn.is_finished(), "turn {n} ended without running it");
+                std::fs::read_to_string(root.join(format!("{n}.pid"))).ok()
+            }));
+            asked.push(turn);
+        }
+        // It opens only once the loop reads the other end, which then waits until this is dropped.
+        let mut puts = 0;
+        let held = wait_for("the loop is held up", || {
+            // A write that was under way can replace the pipe, so each pipe gets a change to write.
+            if put_pipe(&root) {
+                puts += 1;
+                let task = json!({"title": "ferns", "prompt": "water the ferns", "run_at": "2099-01-01T09:00:00Z"});
+                let message = json!({"message": format!("/tool schedule_task {task}"), "inbound_key": format!("p{puts}"), "trust": "family"});
+                client.post_message("desk", &message).unwrap();
+            }
+            std::fs::File::options()
+                .write(true)
+                .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+                .open(root.join("arc/SUMMARY.md"))
+                .ok()
+                // An ordinary file opens too, and holds nothing up.
+                .filter(|file| file.metadata().unwrap().file_type().is_fifo())
+        });
+        let active = || {
+            let record = std::fs::read(root.join("state/daemon-run.json")).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&record).unwrap()["active"].is_object()
+        };
+        assert!(active());
+
+        let id = daemon.0.id().to_string();
+        assert!(signal("-TERM", &id));
+        wait_for("the stop is recorded", || (!active()).then_some(()));
+        assert!(daemon.0.try_wait().unwrap().is_none(), "its loop goes on");
+        if killed {
+            assert!(signal("-KILL", &id));
+        }
+        drop(held);
+        let ended = wait_for("it ends", || daemon.0.try_wait().unwrap());
+        assert_eq!(ended.signal(), Some(if killed { 9 } else { 15 }));
+        drop((client, asked));
+        let _ = std::fs::remove_file(root.join("arc/SUMMARY.md"));
+
+        let (mut next, client) = start(&root);
+        let status = client.status().unwrap();
+        assert!(status.get("last_interruption").is_none(), "{status}");
+        client.shutdown().unwrap();
+        wait_for("the next one ends", || next.0.try_wait().unwrap());
+        wait_for("no command is left", || {
+            let left = pids.iter().any(|pid| signal("-0", pid.trim()));
+            (!left).then_some(())
+        });
     }
 }
 

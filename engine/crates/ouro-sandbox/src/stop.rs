@@ -1,6 +1,6 @@
 //! Stopping foreground commands when their owner ends, before another process resumes its turns.
 
-use crate::exec::{ContainerHandle, Launch, remove_container};
+use crate::exec::{ContainerHandle, Launch, container_removal, remove_container};
 use crate::procinfo;
 use crate::spec::SandboxError;
 #[cfg(windows)]
@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Child;
+use std::process::Command;
 #[cfg(unix)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-#[cfg(unix)]
 use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows_spawn::Job;
@@ -23,6 +23,12 @@ use windows_spawn::Job;
 /// short handler without making a cancelled turn wait (an estimate).
 #[cfg(unix)]
 const GRACE: Duration = Duration::from_millis(250);
+
+/// How long a process that stops waits for its commands' containers to go. They are removed by
+/// processes of their own, which go on after it, and the next start tries again.
+/// 2 s: Claude 2027-01-01, under half of the 5 s launchd gives a job it stops, so the last changes
+/// still get written (ouroboros#5904); guess.
+const CONTAINERS_GO_WITHIN: Duration = Duration::from_secs(2);
 
 /// The foreground commands running now. Held while one is let run, so none is missed.
 static RUNNING: Mutex<Vec<Arc<Running>>> = Mutex::new(Vec::new());
@@ -35,7 +41,7 @@ struct Running {
 }
 
 impl Running {
-    fn stop(&self) {
+    fn kill(&self) {
         #[cfg(windows)]
         drop(
             self.job
@@ -45,6 +51,10 @@ impl Running {
         );
         #[cfg(unix)]
         procinfo::kill_group(self.pid);
+    }
+
+    fn stop(&self) {
+        self.kill();
         if let Some(container) = &self.container {
             remove_container(container);
         }
@@ -446,9 +456,26 @@ pub fn stop_foreground() -> impl Sized {
         ask_to_end(&plain.map(|c| c.pid).collect::<Vec<_>>());
     }
     for command in running.iter() {
-        command.stop();
+        command.kill();
     }
+    let containers = running.iter().filter_map(|c| c.container.as_ref());
+    run_together(containers.map(container_removal), CONTAINERS_GO_WITHIN);
     Stopping(running)
+}
+
+/// Starts all of `commands` before it waits for any, and waits no longer than `within`.
+fn run_together(commands: impl Iterator<Item = Command>, within: Duration) {
+    let mut left: Vec<_> = commands
+        .filter_map(|mut command| crate::exec::start(&mut command).ok())
+        .collect();
+    let give_up = Instant::now() + within;
+    loop {
+        left.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        if left.is_empty() || Instant::now() >= give_up {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Has SIGTERM and SIGINT wait for [`stop_if_told`], which a loop must then call. One sent again
@@ -519,6 +546,7 @@ pub fn stop_if_told(last: impl FnOnce()) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
 
     fn touch(marker: &Path) -> Launch {
         let marker = marker.to_str().unwrap();
@@ -527,6 +555,36 @@ mod tests {
             &["-c", "touch \"$0\"", marker],
             "/",
         ))
+    }
+
+    #[test]
+    fn containers_are_removed_together_and_one_that_hangs_holds_nothing_up() {
+        let dir = tempfile::tempdir().unwrap();
+        // Ends once `done` holds, and also once this test's folder or process is gone.
+        let waits_for = |n: usize, done: &str| {
+            let script = format!(
+                "touch said-{n}; until [ {done} ] || [ ! -d \"$1\" ] || ! kill -0 \"$0\"; do sleep 0.05; done; touch done-{n}"
+            );
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", &script, &std::process::id().to_string()]);
+            command.arg(dir.path());
+            command.current_dir(dir.path());
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+            command
+        };
+        // Each ends only once all three have started.
+        let all = "-e said-0 ] && [ -e said-1 ] && [ -e said-2";
+        run_together((0..3).map(|n| waits_for(n, all)), Duration::from_secs(60));
+        for n in 0..3 {
+            assert!(dir.path().join(format!("done-{n}")).exists(), "{n}");
+        }
+        // This one can't end before the answer. It has ended before this test does.
+        run_together([waits_for(3, "-e go")].into_iter(), Duration::ZERO);
+        let done = dir.path().join("done-3");
+        let waited = done.exists();
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        crate::patience::until("the one that hung ends", || done.exists());
+        assert!(!waited);
     }
 
     #[test]

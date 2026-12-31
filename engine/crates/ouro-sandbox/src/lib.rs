@@ -22,6 +22,10 @@ mod container;
 mod exec;
 mod landlock;
 mod paths;
+#[cfg(test)]
+#[cfg(unix)]
+#[path = "../../../test-support/patience.rs"]
+mod patience;
 #[cfg(unix)]
 mod peer;
 mod priority;
