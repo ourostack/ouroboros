@@ -85,6 +85,9 @@ pub use owed::{
 mod side;
 pub use side::{BRIEF, HANDED_BACK};
 
+#[path = "telling.rs"]
+mod telling;
+
 #[path = "watch.rs"]
 mod watch;
 
@@ -277,6 +280,12 @@ impl Job {
         let one = self.params.content_blocks.as_slice();
         matches!(one, [ContentBlock::Text { text }] if control::classify(text).is_some())
             && self.params.attachments.is_empty()
+    }
+
+    /// Whether it can't start before the model can be asked. What has a fixed line to fall back on
+    /// can.
+    fn waits_for_model(&self) -> bool {
+        !self.is_control() && telling::line_of(&self.params).is_none()
     }
 
     /// Whether the running turn can take it now: it steers, and its files are read.
@@ -1646,22 +1655,9 @@ impl Host {
         } else {
             steer::STEER_MODE
         };
-        let mut transport_meta = json!({relay::RELAY_META: handed.meta(trust), "mode": mode});
-        for field in [
-            "tenant_id",
-            "tenantId",
-            "is_group",
-            "participants",
-            "chat_name",
-            "peer",
-            "admitted",
-            "conversation_type",
-            "member_id",
-        ] {
-            if let Some(v) = person.transport_meta.get(field) {
-                transport_meta[field] = v.clone();
-            }
-        }
+        let mut transport_meta = place_of(&person);
+        transport_meta[relay::RELAY_META] = handed.meta(trust);
+        transport_meta["mode"] = json!(mode);
         let params = InboundParams {
             idempotency_key: handed.journal_key(),
             transport: transport.clone(),
@@ -3088,7 +3084,7 @@ impl Host {
             {
                 return false;
             }
-            if !job.is_control() && !runner.wait_ready() {
+            if job.waits_for_model() && !runner.wait_ready() {
                 return false;
             }
             // The sense can disconnect while this conversation waits. Its next
@@ -3107,7 +3103,7 @@ impl Host {
         // waits; a failed attempt books the next replay.
         self.inner.replays.remove(&job.key);
         #[cfg(not(windows))]
-        if !job.is_control() && !self.inner.runner.wait_ready() {
+        if job.waits_for_model() && !self.inner.runner.wait_ready() {
             return false;
         }
         let attempt = match self.inner.store.begin_turn(&job.key, max, self.now()) {
@@ -3214,6 +3210,8 @@ impl Host {
             stalled: false,
             again: self.tried_again(&job.key),
             preface: None,
+            telling: None,
+            flagged: false,
         };
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
@@ -3337,6 +3335,9 @@ impl Host {
             return self.send_handed(ctx, &handed);
         }
         let ck = conv_key(&p.transport, &p.conversation_id);
+        if let Some(line) = telling::line_of(p) {
+            return self.tell_queued(ctx, &ck, line);
+        }
         if owed::is_owed_replay(&ctx.job.key) {
             // The turn that answers the chat's owed messages: nothing of its own to classify.
             let owed = match self.owed_to_answer(p, &ctx.job.key) {
@@ -3417,7 +3418,7 @@ impl Host {
         let media_notes = ctx.job.file_notes();
 
         if let Some((request_id, digest, decision)) = answer {
-            return self.handle_answer(ctx, &ck, &request_id, &digest, decision);
+            return self.handle_answer(ctx, &ck, text, &request_id, &digest, decision);
         }
         if has_words {
             let one_text = p.content_blocks.len() == 1 && p.attachments.is_empty();
@@ -3425,7 +3426,7 @@ impl Host {
                 && let Some(intent) = control::classify(&text)
                 && ctx.sender.effective >= CONTROL_MIN_TRUST
             {
-                return self.handle_control(ctx, intent);
+                return self.handle_control(ctx, &ck, text, intent);
             }
             // What answers a job's question, or could be one, never answers the chat's own card.
             let active_approval =
@@ -3447,6 +3448,7 @@ impl Host {
                 return self.handle_answer(
                     ctx,
                     &ck,
+                    text,
                     &pending.prompt.checkpoint_id,
                     &pending.prompt.digest,
                     decision,
@@ -3460,7 +3462,7 @@ impl Host {
                     }
                     drop(approvals);
                     self.settle_cards(&[pending.id], "expired");
-                    return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_EXPIRED, None);
+                    return self.say_unusable(ctx, &ck, text, APPROVAL_EXPIRED, Some(&pending));
                 }
                 // The message matches a typed approval reply for the active card, but either
                 // the card was never confirmed delivered, the journal entry lacked an
@@ -3489,20 +3491,33 @@ impl Host {
                 } else {
                     APPROVAL_NEWER
                 };
-                return self.deliver(ctx, OutboundKind::Message, None, refusal, None);
+                return self.say_unusable(ctx, &ck, text, refusal, Some(&pending));
             }
             if active_approval.is_none()
                 && ctx.job.ask.is_none()
                 && matches!(ctx.job.bound_approval, IngressApprovalContext::Open(_))
                 && is_typed_approval_reply(&text)
             {
-                return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
+                return self.say_unusable(ctx, &ck, text, APPROVAL_NOT_CURRENT, None);
             }
         }
         if !has_words && media_notes.is_empty() {
             // A bare reaction is evidence, not a reason to wake the model.
             return true;
         }
+        self.run_message(ctx, &ck, text, None)
+    }
+
+    /// Runs the model on the message `text`, with where it was written, its files, what the chat is
+    /// owed and what was left for the agent there. `fact` is what the host adds above it.
+    fn run_message(
+        &self,
+        ctx: &mut Ctx<'_>,
+        ck: &str,
+        mut text: String,
+        fact: Option<&str>,
+    ) -> bool {
+        let p = &ctx.job.params;
         // After control and approval matching, so an inline `/pause` or `1` still works.
         // One a burst gave it already may go on to say its address.
         if let Some(heading) = self.heading(p, false)
@@ -3517,12 +3532,15 @@ impl Host {
         if let Some(waited) = &ctx.job.waited {
             text = format!("{waited}\n{text}");
         }
-        for note in &media_notes {
+        if let Some(fact) = fact {
+            text = format!("{fact}\n{text}");
+        }
+        for note in ctx.job.file_notes() {
             text.push('\n');
-            text.push_str(note);
+            text.push_str(&note);
         }
         let owed = self.owed_here(p, &ctx.job.key);
-        text.insert_str(0, &self.take_notes(ctx, &ck, &owed));
+        text.insert_str(0, &self.take_notes(ctx, ck, &owed));
         if !owed.is_empty() {
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
             ctx.preface = Some(self.owed_preface(&owed));
@@ -3530,7 +3548,7 @@ impl Host {
         let session_id = ctx.session_id.clone();
         let pictures = ctx.job.read().filter_map(|file| file.picture.as_ref());
         let pictures = pictures.map(|(staged, _)| staged.clone()).collect();
-        self.run_model(ctx, &ck, &session_id, text, pictures)
+        self.run_model(ctx, ck, &session_id, text, pictures)
     }
 
     /// The group `job` was sent in, if it was one.
@@ -3567,6 +3585,8 @@ impl Host {
         };
         let cancel = CancelToken::new();
         self.open_mailbox(ck, session_id, &cancel);
+        let patience = (ctx.telling.is_some())
+            .then(|| Duration::from_millis(self.inner.config.tell_within_ms.max(1)));
         let req = TurnRequest {
             session_id: session_id.to_string(),
             text,
@@ -3600,6 +3620,7 @@ impl Host {
             || {
                 self.watched(
                     &cancel,
+                    patience,
                     move |runner, show| runner.run_inbound(&req, &key, show),
                     |d| {
                         // Once a barge-in cancels the turn, nothing more of it is shown.
@@ -3778,6 +3799,9 @@ impl Host {
         reply: TurnReply,
         stream: Option<StreamState>,
     ) -> bool {
+        if let Some(ended) = self.line_instead(ctx, ck, &reply, stream.as_ref()) {
+            return ended;
+        }
         let stream_id = stream.as_ref().and_then(|s| s.id.clone());
         // A tool error does not count as a successful reply. It must not make
         // the same turn's final text a second copy of an uncertain caption.
@@ -4310,7 +4334,7 @@ impl Host {
             evidence: format!("chat {failing}; last error: {detail}"),
         });
         let reason = short_reason(detail, false);
-        self.tell_owner(ctx, owner, detail, |own_chat, label| {
+        ctx.flagged = self.tell_owner(ctx, owner, detail, true, |own_chat, label| {
             let whose = if own_chat {
                 "My turns in our chat have".to_string()
             } else {
@@ -4321,6 +4345,13 @@ impl Host {
                 format!(
                     "{whose} failed {streak} times in a row (last: {reason}); something in its \
                      history may keep breaking them."
+                ),
+                format!(
+                    "Your last {streak} turns in {} failed, one after the other. The last error, \
+                     as reported: {}. Something in that chat's stored history may keep breaking \
+                     them. You will keep trying there.",
+                    telling::named(label),
+                    telling::named(&reason),
                 ),
             )
         });
@@ -4397,6 +4428,9 @@ impl Host {
             }
             return;
         }
+        if ctx.flagged {
+            return;
+        }
         if owed::is_owed_replay(&ctx.job.key) {
             let told = |key: &str| {
                 let turn = self.inner.store.turn_attempt(key).ok().flatten();
@@ -4413,7 +4447,7 @@ impl Host {
         let reason = short_reason(detail, outage);
         let (recovering, key) = (ctx.recovering, ctx.job.key.clone());
         let beside = self.told_beside(&failing, &key, &ctx.job.sense_id, &p.conversation_id);
-        self.tell_owner(ctx, owner, detail, |own_chat, label| {
+        self.tell_owner(ctx, owner, detail, !outage, |own_chat, label| {
             // In the owner's own chat the notice speaks of "my answer"; elsewhere it names the chat.
             let (what, there) = if own_chat {
                 ("My answer".to_string(), "")
@@ -4434,6 +4468,22 @@ impl Host {
                         .into()
                 }
             };
+            let since = match &beside {
+                None => "Whoever wrote there has had no answer yet. You will keep trying.",
+                Some((true, _)) => {
+                    "You had written there about it before that, so they may have their answer."
+                }
+                Some((false, _)) => {
+                    "You had written something there about it before that, but it isn't known if it \
+                     arrived."
+                }
+            };
+            let fact = format!(
+                "Your turn in {} failed, and so did the turn that was to recover it. The error, as \
+                 reported: {}. {since}",
+                telling::named(label),
+                telling::named(&reason),
+            );
             // One outage notice covers every chat it holds up; giving up is told once per turn;
             // a failed recovery once per chat while the ladder holds.
             if will_retry {
@@ -4442,16 +4492,19 @@ impl Host {
                     format!(
                         "{what} couldn't reach my model ({reason}){yet}; I'll retry when it's back."
                     ),
+                    fact,
                 )
             } else if outage && !recovering {
                 (
                     format!("turn-abandoned:{key}"),
                     format!("{what} still couldn't reach my model ({reason}){yet}."),
+                    fact,
                 )
             } else {
                 (
                     format!("away-failure:{failing}"),
                     format!("{what} failed ({reason}) and I couldn't recover{yet}."),
+                    fact,
                 )
             }
         });
@@ -4459,15 +4512,18 @@ impl Host {
 
     /// Sends the owner one notice about the chat `ctx` is in, in their own 1:1 on the same
     /// sense: `notice` gets whether that is the owner's own chat and the chat's name, and
-    /// returns the notice's dedupe key and text. With no owner chat known an alert carrying
-    /// `detail` is raised instead.
+    /// returns the notice's dedupe key, its text and what the agent is told. The agent says it in
+    /// a turn of its own there when it `can_say` and that isn't the chat that failed. Otherwise the
+    /// text goes out, and the agent's next turn there hears of it. With no owner chat known an
+    /// alert carrying `detail` is raised instead. Returns whether the owner is told.
     fn tell_owner(
         &self,
         ctx: &mut Ctx<'_>,
         owner: Option<&FriendRecord>,
         detail: &str,
-        notice: impl FnOnce(bool, &str) -> (String, String),
-    ) {
+        can_say: bool,
+        notice: impl FnOnce(bool, &str) -> (String, String, String),
+    ) -> bool {
         let p = &ctx.job.params;
         let owner_conversation =
             owner.and_then(|o| self.owner_chat(&ctx.job.sense_id, &p.transport, &o.id));
@@ -4490,21 +4546,17 @@ impl Host {
                     ),
                 );
             }
-            return;
+            return false;
         };
         // In the owner's own chat a first attempt's notice answers them, so a pause lets it
         // through; anything else is the agent speaking unprompted.
         let own_chat = owner_conversation == p.conversation_id;
         let answering = own_chat && ctx.attempt == 1;
         if !answering && let Err(why) = self.check_unprompted(&ctx.job.sense_id) {
-            self.emit(
-                "failure_notice_withheld",
-                Level::Info,
-                &[("key", json!(ctx.job.key)), ("reason", json!(why))],
-            );
-            return;
+            self.withheld(&ctx.job.key, &why);
+            return false;
         }
-        let (dedupe_key, text) = notice(own_chat, &self.chat_label(ctx));
+        let (dedupe_key, text, fact) = notice(own_chat, &self.chat_label(ctx));
         let notice = Notice {
             channel: conv_key(&p.transport, &owner_conversation),
             dedupe_key,
@@ -4516,17 +4568,27 @@ impl Host {
             self.inner.notices.admit(&notice, self.now())
         };
         let Ok(NoticeOutcome::Sent { text, .. }) = admitted else {
-            self.emit(
-                "failure_notice_withheld",
-                Level::Info,
-                &[("key", json!(ctx.job.key)), ("reason", json!("deduped"))],
-            );
-            return;
+            self.withheld(&ctx.job.key, "deduped");
+            return false;
         };
         ctx.notices += 1;
+        let key = notice_key(&ctx.job.key, ctx.attempt, ctx.notices);
+        if can_say
+            && !own_chat
+            && self.queue_telling(
+                ctx,
+                &owner_conversation,
+                (&key, &notice.dedupe_key),
+                &text,
+                &fact,
+            )
+        {
+            return true;
+        }
+        let chat = conv_key(&p.transport, &owner_conversation);
         let params = OutboundParams {
             meta: SenseLink::blank_meta(),
-            idempotency_key: notice_key(&ctx.job.key, ctx.attempt, ctx.notices),
+            idempotency_key: key.clone(),
             transport: p.transport.clone(),
             conversation_id: owner_conversation,
             // Where an ordinary answer to the message would go.
@@ -4539,11 +4601,15 @@ impl Host {
             attachments: Vec::new(),
         };
         let delivered = self.deliver_params(ctx.link, &params, None, !answering);
+        if delivered {
+            self.note_line(&chat, &key, &params.text);
+        }
         self.emit(
             "failure_notice_to_owner",
             Level::Info,
             &[("key", json!(ctx.job.key)), ("delivered", json!(delivered))],
         );
+        delivered
     }
 
     /// How a notice to the owner names the chat a turn failed in.
@@ -4696,24 +4762,38 @@ impl Host {
             (1u32..)
                 .map_while(|n| {
                     let key = notice_key(turn_key, earlier, n);
-                    let rec = store.get_side_effect(&key).ok().flatten()?;
-                    Some((key, rec))
+                    let by_agent = self.told_by_agent(&key);
+                    let rec = store.get_side_effect(&key).ok().flatten();
+                    (by_agent || rec.is_some()).then_some((key, by_agent, rec))
                 })
-                .any(|(key, rec)| {
-                    rec.receipt.is_some()
-                        && store
-                            .side_effect_payload(&key)
-                            .ok()
-                            .flatten()
-                            .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok())
-                            .is_some_and(|out| out.kind == OutboundKind::Message)
+                .any(|(key, by_agent, rec)| {
+                    by_agent
+                        || rec.is_some_and(|rec| rec.receipt.is_some())
+                            && store
+                                .side_effect_payload(&key)
+                                .ok()
+                                .flatten()
+                                .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok())
+                                .is_some_and(|out| out.kind == OutboundKind::Message)
                 })
         })
     }
 
-    fn handle_control(&self, ctx: &mut Ctx<'_>, intent: ControlIntent) -> bool {
+    fn handle_control(
+        &self,
+        ctx: &mut Ctx<'_>,
+        ck: &str,
+        text: String,
+        intent: ControlIntent,
+    ) -> bool {
         let paused = intent == ControlIntent::Pause;
-        if self.inner.notices.set_paused(paused, self.now()).is_err() {
+        // Thrown once: a turn that goes on after a restart must not undo a later choice.
+        let (store, thrown) = (&self.inner.store, format!("switched:{}", ctx.job.key));
+        if !store.flag(&thrown).unwrap_or(false)
+            && (self.inner.notices.set_paused(paused, self.now()))
+                .and_then(|()| store.set_flag(&thrown, true, self.now()))
+                .is_err()
+        {
             return false;
         }
         // A later choice saved beside the database meanwhile stands.
@@ -4728,41 +4808,37 @@ impl Host {
             l.tell_pause(paused);
         }
         self.emit("control", Level::Info, &[("paused", json!(paused))]);
-        self.deliver(
-            ctx,
-            OutboundKind::Message,
-            None,
-            control::acknowledgement(intent),
-            None,
-        )
+        let line = control::acknowledgement(intent);
+        self.have_agent_say(ctx, ck, text, telling::switched(intent), line)
     }
 
     fn handle_answer(
         &self,
         ctx: &mut Ctx<'_>,
         ck: &str,
+        text: String,
         request_id: &str,
         digest: &str,
         decision: Decision,
     ) -> bool {
         let pending = lock(&self.inner.approvals).get(ck).cloned();
         let Some(pending) = pending else {
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
+            return self.say_unusable(ctx, ck, text, APPROVAL_NOT_CURRENT, None);
         };
         if pending.prompt.expires_at_ms <= self.now() {
             lock(&self.inner.approvals).remove(ck);
             self.settle_cards(&[pending.id], "expired");
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_EXPIRED, None);
+            return self.say_unusable(ctx, ck, text, APPROVAL_EXPIRED, Some(&pending));
         }
         let id_matches = request_id == pending.prompt.checkpoint_id
             || pending.ui.actions.iter().any(|a| a.id == request_id)
             || request_id == format!("approval-{}", pending.out_key);
         let digest_matches = ct_eq_bytes(pending.prompt.digest.as_bytes(), digest.as_bytes());
         if !id_matches || !digest_matches {
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
+            return self.say_unusable(ctx, ck, text, APPROVAL_NOT_CURRENT, Some(&pending));
         }
         if ctx.sender.effective < pending.prompt.min_trust {
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_ABOVE_THEM, None);
+            return self.say_unusable(ctx, ck, text, APPROVAL_ABOVE_THEM, Some(&pending));
         }
         let approved = Approved {
             origin: pending.origin.or_else(|| {
@@ -4875,6 +4951,7 @@ impl Host {
         let (session, token) = (approved.session_id.clone(), cancel.clone());
         let ran = self.watched(
             &cancel,
+            None,
             move |runner, _| runner.resume_with_disposition(&session, &decision, &token),
             |_| {},
         );
@@ -6245,6 +6322,9 @@ impl Host {
         let Some(p): Option<InboundParams> = row else {
             return;
         };
+        if telling::line_of(&p) == Some(params.text.as_str()) {
+            return;
+        }
         let session = session_of(&conv_key(&p.transport, &p.conversation_id), &p);
         if let Some(to) = self.address(sense_id, &p, &session) {
             let read = self.read_by(turn, answered);
@@ -8198,6 +8278,10 @@ struct Ctx<'a> {
     /// What the model is told before the turn's message (the chat's owed messages); never
     /// part of what a recovery turn quotes as the message.
     preface: Option<String>,
+    /// The fixed line that goes out if the turn, which has to tell somebody what happened, doesn't.
+    telling: Option<String>,
+    /// Whether the owner was told that this chat keeps failing, which covers this failure too.
+    flagged: bool,
 }
 
 #[derive(Default)]
@@ -8238,6 +8322,27 @@ fn hosts_words(text: &str) -> bool {
     ]
     .contains(&text)
         || crate::runner::is_refusal_reply(text)
+}
+
+/// What a message the agent queues in a chat keeps of the one `person` wrote there: which chat it
+/// is and who they are to its sense.
+fn place_of(person: &InboundParams) -> Value {
+    let kept = [
+        "tenant_id",
+        "tenantId",
+        "is_group",
+        "participants",
+        "chat_name",
+        "peer",
+        "admitted",
+        "conversation_type",
+        "member_id",
+    ];
+    let kept = kept.into_iter().filter_map(|field| {
+        let value = person.transport_meta.get(field)?;
+        Some((field.to_string(), value.clone()))
+    });
+    Value::Object(kept.collect())
 }
 
 /// The turn whose own words went out as `key`, and the message it answers.

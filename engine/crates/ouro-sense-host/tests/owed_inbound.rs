@@ -1069,8 +1069,8 @@ fn tries_thin_out_and_the_owner_hears_of_the_failure_once() {
     let next_day = over(&d, 24 * HOUR);
     assert!((22..=25).contains(&next_day), "{next_day} in a day");
     let told = sent_to(&rec, OWNER_CHAT);
-    assert_eq!(told.len(), 2, "its answer, and one notice: {told:?}");
-    assert!(told[1].contains("I'll keep trying."), "{}", told[1]);
+    assert_eq!(told.len(), 2, "its answer, and one word about it: {told:?}");
+    assert_eq!(told[1], "ok", "the agent told them itself");
     assert!(sent_to(&rec, GROUP).is_empty());
 
     *well.lock().unwrap() = true;

@@ -237,14 +237,12 @@ fn a_note_left_between_a_turns_attempts_waits_for_the_next_turn() {
         assert!(rig.host.wait_idle(T));
     }
     let answers = rec.texts().split_off(1);
-    assert_eq!(
-        answers,
-        [
-            "answer: are you there?",
-            "answer: [a note]\nthanks",
-            "answer: bye"
-        ]
-    );
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert_eq!(answers[0], "answer: are you there?");
+    // It also hears of the line that went out in its name during the outage.
+    assert!(answers[1].contains("this went out here in your name"));
+    assert!(answers[1].ends_with("\n[a note]\nthanks"), "{answers:?}");
+    assert_eq!(answers[2], "answer: bye");
     client.shutdown();
 }
 
@@ -582,10 +580,10 @@ fn a_follow_up_the_failed_turn_took_in_is_replayed_after_it() {
     assert_eq!(rig.host.poll_outage_replays(), 2);
     assert!(rig.host.wait_idle(T));
     // Each runs as its own turn, in the order they arrived.
-    assert_eq!(
-        rec.texts()[1..],
-        ["answer: first", "answer: and a second thing"]
-    );
+    let texts = rec.texts();
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert_eq!(texts[1], "answer: first");
+    assert!(texts[2].ends_with("and a second thing"), "{texts:?}");
     assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed);
     assert_eq!(turn(&rig, KEY2).0, TurnStatus::Completed);
     client.shutdown();

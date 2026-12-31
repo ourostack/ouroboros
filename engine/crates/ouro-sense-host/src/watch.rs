@@ -16,10 +16,12 @@ use std::time::Duration;
 
 impl Host {
     /// Runs `turn`, showing with `show` each piece it writes before it writes the next. An error
-    /// is a turn that died: how long it had stood still.
+    /// is a turn that died: how long it had stood still. One with `patience` is left as soon as it
+    /// has stood still that long with no command or helper at work, whatever it waits for.
     pub(super) fn watched<T: Send + 'static>(
         &self,
         cancel: &CancelToken,
+        patience: Option<Duration>,
         turn: impl FnOnce(&dyn TurnRunner, &mut dyn FnMut(&str)) -> T + Send + 'static,
         mut show: impl FnMut(&str),
     ) -> Result<T, Duration> {
@@ -54,9 +56,11 @@ impl Host {
                     } else {
                         limit
                     };
-                    let dead = cancel.alive_inside() == Alive::Nothing;
+                    let alive = cancel.alive_inside();
                     let still = cancel.still();
-                    if dead && still >= limit {
+                    let working = matches!(alive, Alive::Command | Alive::Helper);
+                    let waited = patience.is_some_and(|most| !working && still >= most);
+                    if waited || alive == Alive::Nothing && still >= limit {
                         return Err(still);
                     }
                 }

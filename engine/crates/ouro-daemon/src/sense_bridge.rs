@@ -503,6 +503,11 @@ impl TurnRunner for DaemonTurnRunner {
         self.daemon.wait_for_model(self.lane, self.model.as_ref())
     }
 
+    fn is_ready(&self) -> bool {
+        let model = self.model.as_ref();
+        model.stopped() || self.daemon.not_yet(self.lane, model).is_none()
+    }
+
     fn abandon(&self, session: &str) {
         self.daemon.leave_turn_behind(session);
     }
