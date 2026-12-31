@@ -159,6 +159,8 @@ FAULTED_ANSWER_SECONDS = 30.0
 # answering its first call.
 MCP_SERVER = "pinger"
 MCP_TOOL = f"mcp__{MCP_SERVER}__ping"
+# How ouro-v2 names a tool the model found: chat completions has no tool references of its own.
+FOUND_MCP_TOOL = f"use_tool name={MCP_TOOL}, input schema:"
 MCP_CRASH_CODE = 3
 # Scenario V: the habit two copies of the agent share, and the file its run writes.
 COPIES_HABIT_ID = "copies-pulse"
@@ -4172,9 +4174,13 @@ def scenario_p(ctx: Context) -> ScenarioResult:
         server_dir = w.root / "mcp"
         w._run.mkdir(server_dir)
         w.set_agent_setting("mcpServers", {MCP_SERVER: write_mcp_server(server_dir)})
-        for n, (ask, text) in enumerate(zip(asks, answers), start=1):
-            w.model.add_rule(f"ping-{n}", when_user_ends_with(ask),
-                             Reply(tool_name=MCP_TOOL, tool_args={}))
+        # A server's tools aren't loaded: turn 1 finds this one, and turn 2 already knows it.
+        ping = Reply(tool_name="use_tool", tool_args={"name": MCP_TOOL, "input": {}})
+        w.model.add_rule("find-ping", when_user_ends_with(asks[0]),
+                         Reply(tool_name="find_tools", tool_args={"need": "ping the pinger"}))
+        w.model.add_rule("ping-1", when_tool_returns(FOUND_MCP_TOOL), ping)
+        w.model.add_rule("ping-2", when_user_ends_with(asks[1]), ping)
+        for n, text in enumerate(answers, start=1):
             w.model.add_rule(f"pong-{n}", when_tool_returns(f"pong-{n}"), Reply(text=text))
         w.model.add_rule("no-pong", when_tool_returned(), Reply(text="The pinger did not answer."))
         w.start()
@@ -4208,7 +4214,9 @@ def scenario_p(ctx: Context) -> ScenarioResult:
         exits = [(e.get("n"), e.get("code")) for e in events if e.get("event") == "exit"]
         was, now = mcp_server(between), mcp_server(after)
         offered = [q for q in w.model.requests_where(when_user_ends_with(asks[0]))
-                   if MCP_TOOL in q.sent().get("tools", "")]
+                   if '"find_tools"' in q.sent().get("tools", "")
+                   and f'"name":"{MCP_TOOL}"' not in q.sent()["tools"].replace(": ", ":")]
+        found = w.model.requests_where(when_tool_returns(FOUND_MCP_TOOL))
         results = [q.final_text() for q in w.model.requests_where(when_tool_returned())]
         pong1 = [t for t in results if "pong-1" in t]
         pong2 = [t for t in results if "pong-2" in t]
@@ -4226,13 +4234,14 @@ def scenario_p(ctx: Context) -> ScenarioResult:
             "tool_results": results,
             "recipient_sees": [w.visible_reply(g) for g in guids],
         })
-        answered = first and bool(offered) and len(pong1) == 1 and "restarted" not in pong1[0] \
-            and calls[:1] == ["pong-1"]
+        answered = first and bool(offered) and len(found) == 1 and len(pong1) == 1 \
+            and "restarted" not in pong1[0] and calls[:1] == ["pong-1"]
         r.check("first_call_answered", answered,
-                f"turn 1 offered the model `{MCP_TOOL}`; its call started the server, which "
-                f"answered `pong-1`, and the friend got {answers[0]!r}" if answered
-                else f"turn 1: the friend sees {w.visible_reply(guids[0])!r}; tool offered: "
-                     f"{bool(offered)}; results with pong-1: {pong1!r}; server calls: {calls}")
+                f"turn 1 offered `find_tools`, which found `{MCP_TOOL}`; its call started "
+                f"the server, which answered `pong-1`, and the friend got {answers[0]!r}" if answered
+                else f"turn 1: the friend sees {w.visible_reply(guids[0])!r}; search offered: "
+                     f"{bool(offered)}; times found: {len(found)}; results with "
+                     f"pong-1: {pong1!r}; server calls: {calls}")
         # Without this the scenario would pass without having tested anything.
         died = down and exits[:1] == [(1, MCP_CRASH_CODE)] and was.get("connected") is False \
             and was.get("status") == "down" \
