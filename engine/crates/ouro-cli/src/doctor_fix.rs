@@ -875,7 +875,7 @@ fn repair_senses(daemon: &Daemon) -> Vec<Value> {
     let Some((_, client)) = crate::live_client_for(root) else {
         return Vec::new();
     };
-    let live = client.senses().ok();
+    let live = client.status().ok();
     repairs(
         &ouro_daemon::nerves::sense_checks::check_senses(daemon, live.as_ref()),
         |id| client.ask_sense(id, "repair"),

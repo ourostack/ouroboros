@@ -1520,7 +1520,7 @@ fn run_self_healing(
     let bundle = daemon.bundle();
     let now_ms = daemon.clock().now_ms();
     let thresholds = SelfHealingThresholds::default();
-    let senses = check_senses(daemon, live.map(|status| &status["senses"]));
+    let senses = check_senses(daemon, live);
     // Its `/health` is on the other machine, so no answer here says nothing.
     let moved = |s: &SenseVerdict| s.sense == "imessage" && s.ok() && s.runs_on.is_some();
     if senses.iter().any(moved) {

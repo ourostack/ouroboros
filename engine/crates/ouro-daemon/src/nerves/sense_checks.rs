@@ -3,8 +3,8 @@
 //!
 //! One source per fact, and no address to guess:
 //!
-//! - **Live, from the running daemon** (`GET /v1/senses`): whether the sense is connected, and
-//!   the health it reported over the Sense Protocol. A sense's own checks (sends failing in a
+//! - **Live, from the running daemon** (`GET /v1/status`): whether the sense is connected, how
+//!   its running turns get on, and the health it reported over the Sense Protocol. A sense's own checks (sends failing in a
 //!   row, refused deliveries, failed mailbox reads) reach the daemon as `error` with a sentence
 //!   saying why ([`ouro_sense_sdk::HealthPublisher`]).
 //! - **Recorded, from `state/ouro.db`** (read-only): when messages came in on the sense,
@@ -19,11 +19,14 @@
 //! A sense is red when the daemon isn't running or is paused, when the sense isn't connected,
 //! when it reports `error` or `needs_config`, when its replies went out with no receipt (on Voice,
 //! only while the call could still be up), or, on
-//! a chat sense, when the latest message has waited [`UNANSWERED_AFTER_MS`] with no reply.
+//! a chat sense, when the latest message has waited [`UNANSWERED_AFTER_MS`] with no reply and no
+//! running turn that has read it is still making progress.
 
 use crate::Daemon;
+use crate::nerves::imessage_health::SelfHealingThresholds;
 use ouro_arc::{QueryOptions, bundle_db_path, query_readonly_sql};
 use ouro_core::redact::SecretRedactor;
+use ouro_core::waiting::BESIDE;
 use ouro_mind::{Bundle, Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -73,7 +76,8 @@ const QUIET_MULTIPLE: u64 = 3;
 /// What `state/ouro.db` records about one sense.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SenseActivity {
-    /// When the latest message that wants an answer (not a reaction) came in.
+    /// When the latest message that wants an answer came in: not a reaction, nor what another of
+    /// the agent's sessions handed to this chat.
     pub last_inbound_ms: Option<u64>,
     /// Time since the last external arrival. A journaled relay or transcript isn't a new one.
     pub incoming_gap_ms: Option<u64>,
@@ -90,6 +94,77 @@ pub struct SenseActivity {
     /// joined: `pending`, `running`, `completed`, `abandoned`,
     /// or `failed` (it completed with an error, so nothing was said).
     pub latest_turn: Option<String>,
+    /// The transport and conversation the latest message came in on.
+    pub latest_chat: Option<(String, String)>,
+    /// Whether a running turn has read the latest message: it opened with it, or took it in.
+    pub turn_read_it: bool,
+    /// Whether a side turn, which older versions ran beside a busy one, read it and rested.
+    pub side_rested: bool,
+    /// When the agent last wrote in that conversation, from any session, with a receipt.
+    pub last_wrote_there_ms: Option<u64>,
+}
+
+/// How the turn running in one conversation gets on, as the daemon reports it.
+#[derive(Debug, Clone, Copy)]
+struct TurnProgress {
+    since_ms: u64,
+    stuck: bool,
+    /// It only waits for something outside it.
+    waits: bool,
+}
+
+impl TurnProgress {
+    fn at_work(self) -> bool {
+        !self.stuck && !self.waits
+    }
+}
+
+/// What to do about a late message while a turn runs in its chat, `read` by it or not. The line
+/// itself says only that the turn is still running: its words are what identify a problem, so a
+/// change here is not told as a new one.
+fn running_fix(read: bool, progress: Option<TurnProgress>) -> String {
+    let unread = if read { "" } else { " and hasn't read it" };
+    let Some(p) = progress else {
+        let what = if read {
+            "is starting or has stopped"
+        } else {
+            "is starting or has stopped, and hasn't read it"
+        };
+        return format!("the turn in its chat {what}: {MEND}");
+    };
+    if p.waits {
+        return format!(
+            "its turn only waits for something outside it, such as a sign-in{unread}. `ouro-v2 status` shows what. It goes on by itself once that works again, so put that right; if the person can't wait, answer them with `send_message`"
+        );
+    }
+    if p.stuck {
+        return format!(
+            "the turn has made no progress for {}{unread}: {MEND}",
+            age(p.since_ms)
+        );
+    }
+    "nothing has stopped: the turn at work in its chat hasn't read it, and it or the one after it takes the message. `ouro-v2 status` shows what's running; if the person can't wait, answer them with `send_message`".into()
+}
+
+const MEND: &str = "read the turn in the daemon's log (`ouro-v2 status` shows what's running), fix what stopped it, and answer the person";
+
+/// The turn whose model loop runs in the latest message's conversation, if `turns` (the status's
+/// `active_turns`) lists one. One still starting, or told to stop, isn't at work on it.
+fn turn_progress(turns: &Value, activity: &SenseActivity) -> Option<TurnProgress> {
+    let (transport, conversation) = activity.latest_chat.as_ref()?;
+    let turn = turns.as_array()?.iter().find(|t| {
+        t["transport"] == transport.as_str()
+            && t["conversation_id"] == conversation.as_str()
+            && t["steerable"] == true
+    })?;
+    let limit = SelfHealingThresholds::default().stuck_turn_after_ms;
+    let still = turn["still_ms"].as_u64()?;
+    Some(TurnProgress {
+        // A daemon from before this field says only how long it has stood still.
+        since_ms: turn["since_progress_ms"].as_u64().unwrap_or(still),
+        stuck: still >= limit,
+        waits: turn["waits"] == true,
+    })
 }
 
 impl SenseActivity {
@@ -163,11 +238,12 @@ impl SenseVerdict {
 }
 
 /// Checks every enabled sense of `daemon`'s bundle. `live` is the running daemon's
-/// `GET /v1/senses` answer, `None` when no daemon is running.
+/// `GET /v1/status` answer, `None` when no daemon is running.
 pub fn check_senses(daemon: &Daemon, live: Option<&Value>) -> Vec<SenseVerdict> {
     check(
         daemon.bundle(),
-        live,
+        live.map(|status| &status["senses"]),
+        live.map_or(&Value::Null, |status| &status["active_turns"]),
         &bundle_db_path(daemon.bundle().root()),
         daemon.clock().now_ms(),
         &daemon.redactor(),
@@ -189,10 +265,12 @@ pub fn copy_with(copies: &Value, id: &str) -> Option<(String, bool)> {
     Some((found["name"].as_str()?.into(), found["alive"] == true))
 }
 
-/// [`check_senses`] on its parts. `copies` reads the agent's copies, when a sense isn't here.
+/// [`check_senses`] on its parts: `live` is the status's `senses` and `turns` its
+/// `active_turns`. `copies` reads the agent's copies, when a sense isn't here.
 pub fn check(
     bundle: &Bundle,
     live: Option<&Value>,
+    turns: &Value,
     db: &Path,
     now_ms: u64,
     redactor: &SecretRedactor,
@@ -208,7 +286,8 @@ pub fn check(
     enabled
         .map(|(id, _)| {
             let activity = read_activity(db, id, now_ms);
-            let found = verdict(id, live, &restart, activity, now_ms, redactor);
+            let progress = turn_progress(turns, &activity);
+            let found = verdict(id, live, &restart, activity, progress, now_ms, redactor);
             // One connected here gets the messages that come here, even paused.
             let off_here = live.is_some_and(|live| {
                 let entry = live_entry(live, id).unwrap_or(&Value::Null);
@@ -328,6 +407,7 @@ fn verdict(
     live: Option<&Value>,
     restart: &str,
     activity: SenseActivity,
+    progress: Option<TurnProgress>,
     now_ms: u64,
     redactor: &SecretRedactor,
 ) -> SenseVerdict {
@@ -464,6 +544,12 @@ fn verdict(
         .last_inbound_ms
         .filter(|&t| activity.last_reply_ms.is_none_or(|r| r < t))
         .map(|t| now_ms.saturating_sub(t));
+    // A side turn's silence leaves the message with its own turn, unless that one is over.
+    let own_over = matches!(
+        activity.latest_turn.as_deref(),
+        Some("failed" | "abandoned")
+    );
+    let read = activity.turn_read_it || (activity.side_rested && !own_over);
     // A completed turn is an answer, even a deliberately silent one (`NO_REPLY`); one that
     // completed with an error is not.
     let turn = match activity.latest_turn.as_deref() {
@@ -474,22 +560,32 @@ fn verdict(
         Some("abandoned") => Some("its turn failed and was given up on"),
         _ => Some("no turn started for it"),
     };
+    let late =
+        waited.filter(|&w| w >= UNANSWERED_AFTER_MS && turn.is_some() && CHAT_SENSES.contains(&id));
+    let working = progress.filter(|p| read && p.at_work());
     if let Some(turn) = turn
-        && CHAT_SENSES.contains(&id)
-        && waited.is_some_and(|w| w >= UNANSWERED_AFTER_MS)
+        && let Some(late) = late
+        && working.is_none()
     {
         return red(
             format!(
                 "the latest message came in {} ago and has no reply; {turn}{running}{}",
-                age(waited.unwrap_or(0)),
+                age(late),
                 (full.or(crowded).map(|why| format!("; {why}"))).unwrap_or_default()
             ),
             codes::SENSE_MESSAGE_UNANSWERED,
-            "read the turn in the daemon's log (`ouro-v2 status` shows what's running), fix what stopped it, and answer the person".into(),
+            if activity.latest_turn.as_deref() == Some("running") {
+                running_fix(read, progress)
+            } else {
+                MEND.into()
+            },
             RepairActor::AgentRunnable,
         );
     }
-    let mut says = connected_says(&activity, now_ms);
+    let mut says = match (late, working) {
+        (Some(late), Some(p)) => working_says(&activity, late, p, now_ms),
+        _ => connected_says(&activity, now_ms),
+    };
     says += &running;
     if let Some(detail) = entry["health"]["detail"].as_str() {
         says += &format!("; {}", redactor.redact(detail));
@@ -502,6 +598,40 @@ fn verdict(
         runs_on: None,
     }
 }
+
+/// A late message its turn has read and is at work on: no fault, but whoever reads the line sees
+/// that someone waits.
+fn working_says(a: &SenseActivity, late: u64, turn: TurnProgress, now_ms: u64) -> String {
+    let wrote = a.last_wrote_there_ms.map_or_else(
+        || "nothing written to them yet".into(),
+        |t| format!("last wrote to them {} ago", age(now_ms.saturating_sub(t))),
+    );
+    let read = if a.turn_read_it {
+        "its turn has read it and is working"
+    } else {
+        "a side turn read it and said nothing; the running turn is working"
+    };
+    let mut says = format!(
+        "connected; the latest message came in {} ago and has no reply yet; {read}, last progress {} ago; {wrote}",
+        age(late),
+        age(turn.since_ms)
+    );
+    if let (Some(true), Some(gap), Some(usual)) =
+        (a.unusually_quiet(), a.incoming_gap_ms, a.usual_gap_ms)
+    {
+        says += &format!(
+            "; unusually quiet: {} since a message last came in here on its own, usually {} or less. Check incoming delivery",
+            age(gap),
+            age(usual)
+        );
+    }
+    if a.usual_gap_ms.is_none() {
+        says += TOO_LITTLE_HISTORY;
+    }
+    says
+}
+
+const TOO_LITTLE_HISTORY: &str = "; too little history to tell how often messages arrive";
 
 fn connected_says(a: &SenseActivity, now_ms: u64) -> String {
     let reply = a.last_reply_ms.map_or_else(
@@ -525,7 +655,7 @@ fn connected_says(a: &SenseActivity, now_ms: u64) -> String {
         (None, _) => "connected; nothing in or out yet".into(),
     };
     if a.usual_gap_ms.is_none() {
-        says += "; too little history to tell how often messages arrive";
+        says += TOO_LITTLE_HISTORY;
     }
     match a.call_ended_replies {
         0 => says,
@@ -560,14 +690,19 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
     let day_ago = now_ms.saturating_sub(DAY_MS);
     // Keys carry the sense id (`<id>:<transport>:...` in, `out:<id>:...` out); a payload's
     // `transport` need not be the id (sense-voice says `voice_pstn`). A `send_message` key names
-    // the session that called it: one the latest message's own chat sent to itself answers it.
+    // the session that called it: one the latest message's own chat sent to itself answers it. So does
+    // one from the side turn an older version ran beside a busy one there. Either way that turn
+    // answers only the messages it was given (`beside:<message>\n<side turn>`), not one that came
+    // while it ran. Which those were is forgotten after a week, and unknown from an older version. Then they
+    // answer whatever came before they were sent.
     let call_over = match id {
         "voice" => now_ms.saturating_sub(CALL_OVER_AFTER_MS),
         _ => 0,
     };
     let ours = format!("action = 'sense.outbound' AND idempotency_key GLOB 'out:{id}:*'");
-    // A relay, a late transcript, a text another machine handed over and a call the agent placed
-    // can have a turn to check, but none shows that messages still arrive here.
+    // A late transcript, a text another machine handed over and a call the agent placed can have a
+    // turn to check, but none shows that messages still arrive here. A relay is neither: another of
+    // the agent's sessions wrote it.
     // The usual silence is the second longest, so one earlier outage doesn't make the next look
     // normal. It is looked for over weeks: a busy chat's last messages are all from one evening.
     let sql = format!(
@@ -579,7 +714,9 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
          ), latest AS ( \
            SELECT k, at, json_extract(payload, '$.params.transport') AS tr, \
                   json_extract(payload, '$.params.conversation_id') AS conv \
-           FROM messages ORDER BY seq DESC LIMIT 1 \
+           FROM messages \
+           WHERE COALESCE(json_extract(payload, '$.params.transport_meta.relay'), 0) = 0 \
+           ORDER BY seq DESC LIMIT 1 \
          ), arrivals AS NOT MATERIALIZED ( \
            SELECT seq, at FROM messages \
            WHERE COALESCE(json_extract(payload, '$.params.transport_meta.relay'), 0) = 0 \
@@ -600,12 +737,28 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
          ), reply AS ( \
            SELECT MAX(COALESCE(resolved_at_ms, attempted_at_ms)) AS at FROM side_effect_journal \
            WHERE {ours} AND status = 'receipt' \
-         ), told AS ( \
-           SELECT MAX(COALESCE(j.resolved_at_ms, j.attempted_at_ms)) AS at \
+         ), wrote AS ( \
+           SELECT j.idempotency_key AS sent, COALESCE(j.resolved_at_ms, j.attempted_at_ms) AS at \
            FROM latest JOIN side_effect_journal j JOIN side_effect_payloads p USING (idempotency_key) \
            WHERE j.action = 'sense.outbound' AND j.status = 'receipt' \
              AND json_extract(p.payload, '$.conversation_id') = conv \
-             AND instr(j.idempotency_key, 'tool:send_message:' || tr || ':' || conv || ':') = 1 \
+         ), own AS ( \
+           SELECT k AS key FROM latest UNION ALL SELECT 'back:' || k FROM latest \
+         ), told AS ( \
+           SELECT MAX(wrote.at) AS at FROM wrote, latest \
+           WHERE instr(sent, 'tool:send_message:' || tr || ':' || conv || ':') = 1 \
+             OR (instr(sent, 'tool:send_message:' || tr || ':' || conv || '{BESIDE}:') = 1 \
+               AND (EXISTS (SELECT 1 FROM own JOIN control_flags f \
+                   ON f.name > 'beside:' || key || char(10) AND f.name < 'beside:' || key || char(11) \
+                   AND f.value = 1 AND f.changed_at_ms <= wrote.at) \
+                 OR NOT EXISTS (SELECT 1 FROM control_flags f \
+                   WHERE f.name > 'beside:' AND f.name < 'beside;' AND f.changed_at_ms <= wrote.at))) \
+             OR ((instr(sent, 'side:{id}:') = 1 OR instr(sent, 'side:back:{id}:') = 1) \
+               AND (EXISTS (SELECT 1 FROM own JOIN control_flags f \
+                   ON f.name = 'beside:' || key || char(10) || sent AND f.value = 1) \
+                 OR NOT EXISTS (SELECT 1 FROM control_flags f \
+                   WHERE f.name > 'beside:' AND f.name < 'beside;' \
+                     AND substr(f.name, instr(f.name, char(10)) + 1) = sent))) \
          ), missed AS ( \
            SELECT status, attempted_at_ms AS at, resolved_at_ms AS settled FROM side_effect_journal \
            WHERE {ours} AND status <> 'receipt' AND attempted_at_ms > COALESCE((SELECT at FROM reply), 0) \
@@ -626,6 +779,19 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
                     AND json_extract(i.payload, '$.params.conversation_id') = conv) THEN 'running' \
                   ELSE status END FROM turn_attempts WHERE inbound_key = (SELECT k FROM latest)) \
                   AS latest_turn, \
+                (SELECT tr FROM latest) AS transport, (SELECT conv FROM latest) AS conversation, \
+                (SELECT MAX(at) FROM wrote) AS last_wrote_there_ms, \
+                EXISTS (SELECT 1 FROM turn_attempts r, own WHERE r.status = 'running' \
+                  AND (r.inbound_key = key OR EXISTS (SELECT 1 FROM control_flags f WHERE f.value = 1 \
+                    AND f.name IN ('joined:' || key || char(10) || r.inbound_key, \
+                                   'waited:' || key || char(10) || r.inbound_key)))) \
+                  AS turn_read_it, \
+                EXISTS (SELECT 1 FROM side_effect_journal, latest WHERE idempotency_key IN ( \
+                  'rest:side:' || k, 'rest:' || (SELECT json_extract(payload, '$.side_turn') \
+                    FROM inbound_journal WHERE idempotency_key = 'back:' || k))) \
+                OR EXISTS (SELECT 1 FROM side_effect_journal, own \
+                  WHERE idempotency_key > 'rest:side:' || key || '@' \
+                    AND idempotency_key < 'rest:side:' || key || 'A') AS side_rested, \
                 (SELECT COUNT(*) FROM missed WHERE at > {call_over} \
                   AND ((status = 'unknown' AND settled >= {day_ago}) OR (status = 'attempted' AND at <= {cutoff}))) \
                   AS unconfirmed_sends, \
@@ -651,6 +817,11 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         unconfirmed_sends: ms("unconfirmed_sends").unwrap_or(0),
         call_ended_replies: ms("call_ended_replies").unwrap_or(0),
         latest_turn: row["latest_turn"].as_str().map(str::to_string),
+        latest_chat: (row["transport"].as_str().map(str::to_string))
+            .zip(row["conversation"].as_str().map(str::to_string)),
+        turn_read_it: ms("turn_read_it") == Some(1),
+        side_rested: ms("side_rested") == Some(1),
+        last_wrote_there_ms: ms("last_wrote_there_ms"),
     }
 }
 
@@ -740,8 +911,14 @@ mod tests {
                "health": {"status": "running", "detail": null}})
     }
 
+    fn check_with(b: &Bundle, l: Option<&Value>, turns: &Value, db: &Path) -> Vec<SenseVerdict> {
+        check(b, l, turns, db, NOW, &SecretRedactor::new(), &|| {
+            Value::Null
+        })
+    }
+
     fn run(b: &Bundle, db: &Path, l: Option<&Value>) -> Vec<SenseVerdict> {
-        check(b, l, db, NOW, &SecretRedactor::new(), &|| Value::Null)
+        check_with(b, l, &Value::Null, db)
     }
 
     #[test]
@@ -982,6 +1159,7 @@ mod tests {
         let moved = check(
             &b,
             Some(&off),
+            &Value::Null,
             &db,
             NOW,
             &SecretRedactor::new(),
@@ -1163,12 +1341,12 @@ mod tests {
     }
 
     #[test]
-    fn a_message_a_running_turn_answered_with_send_message_is_not_a_fault() {
+    fn a_message_answered_while_its_turn_runs_is_not_a_fault() {
         let dir = tempfile::tempdir().unwrap();
         let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
         let (arc, db) = store(&b);
         let chat = "any;-;ari";
-        for (key, at) in [("1", NOW - 23 * MIN), ("2", NOW - 11 * MIN)] {
+        let came = |key: &str, at: u64| {
             let payload = json!({"sense_id": "imessage", "params": {"transport": "imessage",
                 "conversation_id": chat, "content_blocks": [{"kind": "text", "text": "hi"}]}});
             arc.record_inbound(
@@ -1180,7 +1358,9 @@ mod tests {
                 at,
             )
             .unwrap();
-        }
+        };
+        came("1", NOW - 23 * MIN);
+        came("2", NOW - 11 * MIN);
         arc.begin_turn("imessage:imessage:1", 3, NOW - 23 * MIN)
             .unwrap();
         let l = live(json!([connected("imessage")]), false);
@@ -1202,13 +1382,376 @@ mod tests {
         );
         assert!(!unanswered.ok());
 
-        send("imessage:any;-;ari", chat, NOW - 10 * MIN);
+        send("imessage:any;-;ari", chat, NOW - 10 * MIN - 30_000);
         let answered = &run(&b, &db, Some(&l))[0];
         assert!(answered.ok(), "{}", answered.says);
         assert_eq!(
             answered.says,
             "connected; last message 11 min ago, last reply 10 min ago; too little history to tell how often messages arrive"
         );
+
+        // What a side turn of another chat wrote answers nobody here.
+        came("3", NOW - 10 * MIN - 20_000);
+        let side = |to: &str, answers: &str, at: u64| {
+            let key = format!("side:imessage:imessage:{to}@{at}");
+            arc.answer_beside(&key, &format!("imessage:imessage:{answers}"), at)
+                .unwrap();
+            arc.save_side_effect_payload(&key, &json!({"conversation_id": to}))
+                .unwrap();
+            reply(&arc, &key, at, true);
+        };
+        side("any;-;jordan", "9", NOW - 9 * MIN);
+        assert!(!run(&b, &db, Some(&l))[0].ok());
+
+        // 2026-12-28: a side turn had answered in this one, and doctor still called it unanswered.
+        // One that was already running when this came in was answering an earlier message.
+        side(chat, "2", NOW - 10 * MIN - 15_000);
+        assert!(!run(&b, &db, Some(&l))[0].ok());
+        side(chat, "3", NOW - 10 * MIN - 10_000);
+        let answered = &run(&b, &db, Some(&l))[0];
+        assert!(answered.ok(), "{}", answered.says);
+
+        // One can also answer with `send_message`, from its own session.
+        came("4", NOW - 10 * MIN);
+        assert!(!run(&b, &db, Some(&l))[0].ok());
+        send("imessage:any;-;ari#side", chat, NOW - 8 * MIN);
+        // It was writing about an earlier message when this one came.
+        assert!(!run(&b, &db, Some(&l))[0].ok());
+        arc.answer_beside(
+            "side:imessage:imessage:4",
+            "imessage:imessage:4",
+            NOW - 7 * MIN,
+        )
+        .unwrap();
+        assert!(!run(&b, &db, Some(&l))[0].ok(), "given it after it wrote");
+        arc.answer_beside(
+            "side:imessage:imessage:3",
+            "imessage:imessage:4",
+            NOW - 9 * MIN,
+        )
+        .unwrap();
+        let answered = &run(&b, &db, Some(&l))[0];
+        assert!(answered.ok(), "{}", answered.says);
+
+        // One that follows up on a message a side turn gave back has a key of its own.
+        came("5", NOW - 11 * MIN);
+        let back = |key: &str, to: &str, received: bool| {
+            let back = format!("back:imessage:imessage:{key}");
+            let key = format!("side:{back}@7");
+            arc.answer_beside(&key, &back, NOW - 7 * MIN).unwrap();
+            arc.save_side_effect_payload(&key, &json!({"conversation_id": to}))
+                .unwrap();
+            reply(&arc, &key, NOW - 7 * MIN, received);
+        };
+        // The earlier replies are newer than this message, so look at the last of them only.
+        let last = |a: &SenseActivity| a.last_reply_ms;
+        let before = last(&run(&b, &db, Some(&l))[0].activity);
+        back("3", "any;-;jordan", true);
+        back("4", chat, true);
+        assert_eq!(last(&run(&b, &db, Some(&l))[0].activity), before);
+        back("5", chat, true);
+        let answered = last(&run(&b, &db, Some(&l))[0].activity);
+        assert_eq!(answered, Some(NOW - 7 * MIN));
+    }
+
+    /// 2026-12-27: three emoji a long turn had already read turned the chat red, and the fix said
+    /// to mend what had stopped it.
+    #[test]
+    fn a_late_message_is_red_unless_a_turn_that_read_it_still_makes_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        let chat = "any;-;ari";
+        let (opening, latest) = ("imessage:imessage:1", "imessage:imessage:2");
+        for (key, at) in [(opening, NOW - 40 * MIN), (latest, NOW - 19 * MIN)] {
+            let payload = json!({"sense_id": "imessage", "params": {"transport": "imessage",
+                "conversation_id": chat, "content_blocks": [{"kind": "text", "text": "🎉"}]}});
+            let event = InboundEvent {
+                transport: "imessage",
+                idempotency_key: key,
+                payload: &payload,
+            };
+            arc.record_inbound(&event, at).unwrap();
+        }
+        arc.begin_turn(opening, 3, NOW - 40 * MIN).unwrap();
+        let wrote = "tool:send_message:imessage:any;-;ari:call-1:digest";
+        arc.save_side_effect_payload(wrote, &json!({"conversation_id": chat}))
+            .unwrap();
+        reply(&arc, wrote, NOW - 21 * MIN, true);
+        let l = live(json!([connected("imessage")]), false);
+        let turn = |conversation: &str, still_ms: u64, since_ms: u64, steerable: bool| {
+            json!([{"transport": "imessage", "conversation_id": conversation,
+                "still_ms": still_ms, "since_progress_ms": since_ms, "steerable": steerable}])
+        };
+        let check = |turns: &Value| check_with(&b, Some(&l), turns, &db).remove(0);
+        let moving = turn(chat, 12_000, 12_000, true);
+
+        // The turn is at work but never got the message.
+        let unread = check(&moving);
+        assert_eq!(
+            unread.says,
+            "the latest message came in 19 min ago and has no reply; its turn is still running"
+        );
+        assert!(!unread.ok());
+        let fix = unread.problem.unwrap().fix;
+        assert!(fix.starts_with("nothing has stopped"), "{fix}");
+        let stopped = check(&turn(chat, 16 * MIN, 16 * MIN, true));
+        assert_eq!(
+            stopped.says,
+            "the latest message came in 19 min ago and has no reply; its turn is still running"
+        );
+        let fix = stopped.problem.unwrap().fix;
+        assert!(
+            fix.starts_with("the turn has made no progress for 16 min and hasn't read it: read"),
+            "{fix}"
+        );
+
+        // Nor has it when a side turn took the message, until that one says what it made of it.
+        let taken = json!({"side_turn": "side:imessage:imessage:0"});
+        let event = InboundEvent {
+            transport: "imessage",
+            idempotency_key: "back:imessage:imessage:2",
+            payload: &taken,
+        };
+        arc.record_inbound(&event, NOW - 18 * MIN).unwrap();
+        assert!(!check(&moving).ok());
+        // Silence answers nobody, so it is no fault only while the running turn is at work.
+        arc.record_rest("side:imessage:imessage:0", &json!({}), NOW - 17 * MIN)
+            .unwrap();
+        let rested = check(&moving);
+        assert!(rested.ok(), "{}", rested.says);
+        assert!(
+            rested.says.contains(
+                "has no reply yet; a side turn read it and said nothing; the running turn is working, last progress 12 s ago"
+            ),
+            "{}",
+            rested.says
+        );
+        assert!(!check(&turn(chat, 16 * MIN, 16 * MIN, true)).ok());
+        // Nor is a turn on something else at work on one whose own turn is over.
+        for over in ["failed", "abandoned"] {
+            let activity = SenseActivity {
+                latest_turn: Some(over.into()),
+                ..rested.activity.clone()
+            };
+            let progress = turn_progress(&moving, &activity);
+            assert!(progress.is_some_and(TurnProgress::at_work));
+            let found = verdict(
+                "imessage",
+                Some(&l),
+                "",
+                activity,
+                progress,
+                NOW,
+                &SecretRedactor::new(),
+            );
+            assert!(!found.ok(), "{}", found.says);
+        }
+
+        // It read it, and is still at work: the line shows the wait and wakes nobody.
+        arc.join_turn(opening, latest, NOW - 18 * MIN).unwrap();
+        let working = check(&moving);
+        assert_eq!(
+            working.says,
+            "connected; the latest message came in 19 min ago and has no reply yet; its turn has read it and is working, last progress 12 s ago; last wrote to them 21 min ago; too little history to tell how often messages arrive"
+        );
+        assert!(working.ok() && working.diagnostic().is_none());
+        assert_eq!(working.to_json()["incoming"], "unproven");
+        // A message another machine handed over doesn't hide that none come in here.
+        let quiet = SenseActivity {
+            incoming_gap_ms: Some(7 * DAY),
+            usual_gap_ms: Some(DAY),
+            ..SenseActivity::default()
+        };
+        let progress = TurnProgress {
+            since_ms: 12_000,
+            stuck: false,
+            waits: false,
+        };
+        let says = working_says(&quiet, 19 * MIN, progress, NOW);
+        assert!(
+            says.ends_with("unusually quiet: 7 d since a message last came in here on its own, usually 24 h or less. Check incoming delivery"),
+            "{says}"
+        );
+        // So is one inside a tool call that said it may be silent for this long.
+        let long_call = check(&turn(chat, 0, 17 * MIN, true));
+        assert!(long_call.ok(), "{}", long_call.says);
+        assert!(long_call.says.contains("last progress 17 min ago"));
+
+        // One that only waits for a sign-in beats all the while, and gets nowhere.
+        let mut signed_out = moving.clone();
+        signed_out[0]["waits"] = json!(true);
+        let waits = check(&signed_out);
+        assert_eq!(
+            waits.says,
+            "the latest message came in 19 min ago and has no reply; its turn is still running"
+        );
+        assert!(waits.problem.unwrap().fix.contains("put that right"));
+        // A daemon from before `since_progress_ms` still says that it is at work.
+        let mut older = moving.clone();
+        older[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("since_progress_ms");
+        assert!(check(&older).ok());
+
+        // It read it, and stopped getting anywhere.
+        let stopped = check(&turn(chat, 16 * MIN, 16 * MIN, true));
+        assert_eq!(
+            stopped.says,
+            "the latest message came in 19 min ago and has no reply; its turn is still running"
+        );
+        let fix = stopped.problem.unwrap().fix;
+        assert!(
+            fix.starts_with("the turn has made no progress for 16 min: read"),
+            "{fix}"
+        );
+        // Nor is it at work when the daemon runs no such turn, or was told to stop it.
+        for turns in [
+            json!([]),
+            turn("any;-;jordan", 0, 0, true),
+            turn(chat, 0, 0, false),
+        ] {
+            assert!(!check(&turns).ok(), "{turns}");
+        }
+
+        // What another session handed to the chat is no message of theirs.
+        let relay = json!({"params": {"transport": "imessage", "conversation_id": chat,
+            "transport_meta": {"relay": {"from": "cli"}},
+            "content_blocks": [{"kind": "text", "text": "tell them"}]}});
+        let event = InboundEvent {
+            transport: "imessage",
+            idempotency_key: "imessage:imessage:relay:1",
+            payload: &relay,
+        };
+        arc.record_inbound(&event, NOW - 11 * MIN).unwrap();
+        let handed = check(&moving);
+        assert!(handed.ok(), "{}", handed.says);
+        assert_eq!(handed.activity.last_inbound_ms, Some(NOW - 19 * MIN));
+    }
+
+    /// Another session's note isn't a person waiting, and sending it answers no person.
+    #[test]
+    fn another_sessions_note_is_neither_a_waiting_person_nor_their_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        let came = |key: &str, meta: Value, at: u64| {
+            let payload = json!({"sense_id": "imessage", "params": {"transport": "imessage",
+                "conversation_id": "any;-;jordan", "transport_meta": meta,
+                "content_blocks": [{"kind": "text", "text": "hi"}]}});
+            let event = InboundEvent {
+                transport: "imessage",
+                idempotency_key: key,
+                payload: &payload,
+            };
+            arc.record_inbound(&event, at).unwrap();
+        };
+        let l = live(json!([connected("imessage")]), false);
+        let look = || run(&b, &db, Some(&l)).remove(0);
+        let relayed = || json!({"relay": {"from": "mcp:desk"}});
+
+        // Their text was answered, and a note then waits its turn.
+        came("imessage:imessage:1", json!({}), NOW - 60 * MIN);
+        arc.begin_turn("imessage:imessage:1", 3, NOW - 60 * MIN)
+            .unwrap();
+        reply(&arc, "out:imessage:imessage:1:0", NOW - 59 * MIN, true);
+        arc.complete_turn("imessage:imessage:1").unwrap();
+        came("imessage:imessage:relay:a", relayed(), NOW - 58 * MIN);
+        let waiting = look();
+        assert!(waiting.ok(), "{}", waiting.says);
+
+        // Their next text is given up on. A later note is sent, under the key of the session that
+        // wrote it, and its turn completes.
+        came("imessage:imessage:2", json!({}), NOW - 40 * MIN);
+        arc.begin_turn("imessage:imessage:2", 1, NOW - 40 * MIN)
+            .unwrap();
+        arc.fail_turn("imessage:imessage:2", "it stood still", 1)
+            .unwrap();
+        let sent = "tool:send_message:mcp:desk:b";
+        let note = format!("imessage:imessage:relay:{sent}");
+        came(&note, relayed(), NOW - 30 * MIN);
+        arc.begin_turn(&note, 3, NOW - 30 * MIN).unwrap();
+        arc.save_side_effect_payload(sent, &json!({"conversation_id": "any;-;jordan"}))
+            .unwrap();
+        reply(&arc, sent, NOW - 29 * MIN, true);
+        arc.complete_turn(&note).unwrap();
+        assert_eq!(
+            look().says,
+            "the latest message came in 40 min ago and has no reply; its turn failed and was given up on"
+        );
+    }
+
+    /// A side turn took a message and failed. What came back is that message, whoever reads it.
+    #[test]
+    fn a_message_a_side_turn_gave_back_is_read_when_the_one_that_came_back_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        let (opening, latest) = ("imessage:imessage:1", "imessage:imessage:2");
+        for (key, ago) in [(opening, 40), (latest, 19)] {
+            inbound(&arc, "imessage", key, "text", NOW - ago * MIN);
+        }
+        arc.begin_turn(opening, 3, NOW - 40 * MIN).unwrap();
+        let read = || {
+            let found = read_activity(&db, "imessage", NOW);
+            (found.turn_read_it, found.side_rested)
+        };
+        assert_eq!(read(), (false, false));
+        arc.record_rest("side:imessage:imessage:20@7", &json!({}), NOW)
+            .unwrap();
+        assert_eq!(read(), (false, false), "that one was on another message");
+        arc.record_rest("side:back:imessage:imessage:2@7", &json!({}), NOW)
+            .unwrap();
+        assert_eq!(read(), (false, true));
+        arc.join_turn(opening, "back:imessage:imessage:2", NOW)
+            .unwrap();
+        assert_eq!(read(), (true, true));
+    }
+
+    /// 2026-12-30: a side turn's answer was delivered, then the chat's own turn was given up on,
+    /// and doctor still said that the message had no reply.
+    #[test]
+    fn a_message_a_side_turn_answered_is_no_fault_when_its_own_turn_is_given_up_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        let (chat, key) = ("any;-;jordan", "imessage:imessage:1");
+        let payload = json!({"sense_id": "imessage", "params": {"transport": "imessage",
+            "conversation_id": chat, "content_blocks": [{"kind": "text", "text": "hi"}]}});
+        let event = InboundEvent {
+            transport: "imessage",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        arc.record_inbound(&event, NOW - 40 * MIN).unwrap();
+        arc.begin_turn(key, 1, NOW - 40 * MIN).unwrap();
+        arc.fail_turn(key, "it stood still", 1).unwrap();
+        let l = live(json!([connected("imessage")]), false);
+        let look = || run(&b, &db, Some(&l)).remove(0);
+
+        // Written but never delivered, it answers nobody.
+        let side = format!("side:{key}");
+        arc.answer_beside(&side, key, NOW - 39 * MIN).unwrap();
+        arc.save_side_effect_payload(&side, &json!({"conversation_id": chat}))
+            .unwrap();
+        reply(&arc, &side, NOW - 35 * MIN, false);
+        let unanswered = look();
+        assert!(!unanswered.ok());
+        assert_eq!(
+            unanswered.activity.latest_turn.as_deref(),
+            Some("abandoned")
+        );
+
+        arc.record_receipt(&side, &json!({}), NOW - 35 * MIN)
+            .unwrap();
+        let answered = look();
+        assert!(answered.ok(), "{}", answered.says);
+        assert_eq!(answered.activity.latest_turn.as_deref(), Some("abandoned"));
+
+        // Nor does it go red once nobody remembers which messages that side turn had.
+        arc.forget_answers(NOW).unwrap();
+        assert!(look().ok());
     }
 
     #[test]
@@ -1418,9 +1961,15 @@ mod tests {
         let (arc, db) = store(&b);
         let l = live(json!([connected("voice")]), false);
         let check_at = |now| {
-            check(&b, Some(&l), &db, now, &SecretRedactor::new(), &|| {
-                Value::Null
-            })
+            check(
+                &b,
+                Some(&l),
+                &Value::Null,
+                &db,
+                now,
+                &SecretRedactor::new(),
+                &|| Value::Null,
+            )
             .remove(0)
         };
         reply(&arc, "out:voice:ok", NOW - 40 * MIN, true);
@@ -1467,8 +2016,9 @@ mod tests {
         let redactor = SecretRedactor::new();
         redactor.add_vault_value("vault-secret-77");
 
-        let check =
-            |live: Option<&Value>| super::check(&b, live, &db, NOW, &redactor, &|| Value::Null);
+        let check = |live: Option<&Value>| {
+            super::check(&b, live, &Value::Null, &db, NOW, &redactor, &|| Value::Null)
+        };
         let down = check(None);
         assert!(
             down.iter()
@@ -1531,9 +2081,15 @@ mod tests {
                 {"name": "old-mac", "here": true, "alive": true, "senses": []},
                 {"name": "new-mac", "here": here, "alive": alive, "stopped": !alive, "senses": senses},
             ]);
-            check(&b, live, &db, NOW, &SecretRedactor::new(), &|| {
-                copies.clone()
-            })
+            check(
+                &b,
+                live,
+                &Value::Null,
+                &db,
+                NOW,
+                &SecretRedactor::new(),
+                &|| copies.clone(),
+            )
             .remove(0)
         };
         let moved = run(Some(&off), false, true, json!(["mail", "imessage"]));
@@ -1566,9 +2122,15 @@ mod tests {
         // Unheard of, it is red, and still not this machine's to start.
         let copies = json!([{"name": "new-mac", "here": false, "alive": false, "stopped": false,
                              "senses": ["imessage"]}]);
-        let unheard = check(&b, Some(&off), &db, NOW, &SecretRedactor::new(), &|| {
-            copies.clone()
-        });
+        let unheard = check(
+            &b,
+            Some(&off),
+            &Value::Null,
+            &db,
+            NOW,
+            &SecretRedactor::new(),
+            &|| copies.clone(),
+        );
         assert!(!unheard[0].ok());
         assert_eq!(unheard[0].runs_on.as_deref(), Some("new-mac"));
 

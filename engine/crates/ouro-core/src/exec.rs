@@ -725,9 +725,14 @@ impl CancelToken {
     pub fn still(&self) -> Duration {
         // The limit first: a call that ends beats before it takes its limit away.
         let limit = self.progress().limit;
+        self.since_beat().saturating_sub(limit)
+    }
+
+    /// How long ago the turn last beat, or began.
+    pub fn since_beat(&self) -> Duration {
         let at = &self.0.root().beat_at.0;
         let beat_at = *at.lock().unwrap_or_else(PoisonError::into_inner);
-        beat_at.elapsed().saturating_sub(limit)
+        beat_at.elapsed()
     }
 
     /// Queues guidance for the running turn. Blank text is ignored.
