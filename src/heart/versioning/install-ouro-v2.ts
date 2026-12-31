@@ -4,7 +4,6 @@
 // --install-dir` fetches the newest release and checks it, and where GitHub won't say which is newest it installs itself.
 import { createHash } from "crypto"
 import * as fs from "fs"
-import * as os from "os"
 import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { removeTree } from "../daemon/portable-git-install"
@@ -29,9 +28,20 @@ export interface InstallOuroV2Deps {
   run: (program: string, args: string[], timeoutMs: number) => Promise<void>
 }
 
-/** Whether there is an ouro-v2 this can install here. Windows has one, which its own steps install. */
-export function canInstallOuroV2(platform: NodeJS.Platform = process.platform, arch: string = process.arch): boolean {
-  return `${platform}-${arch}` in FILES
+// What the Linux programs ask of the system, read from the version tables of v2-2.0.467.
+const GLIBC: Readonly<Record<string, number>> = { arm64: 39, x64: 34 }
+
+/** The glibc 2.x this Node runs on, as x; undefined on a system without it, such as Alpine. */
+function glibcHere(): number | undefined {
+  const { header } = process.report.getReport() as { header: { glibcVersionRuntime?: string } }
+  const minor = /^2\.(\d+)/.exec(header.glibcVersionRuntime ?? "")?.[1]
+  return minor === undefined ? undefined : Number(minor)
+}
+
+/** Whether there is an ouro-v2 this can install and that runs here. Windows has one, which its own steps install. */
+export function canInstallOuroV2(platform: NodeJS.Platform = process.platform, arch: string = process.arch, glibc = glibcHere): boolean {
+  if (!(`${platform}-${arch}` in FILES)) return false
+  return platform !== "linux" || (glibc() ?? 0) >= GLIBC[arch]!
 }
 
 /** Where the steps are for doing it by hand. */
@@ -50,7 +60,10 @@ export async function installOuroV2(deps: InstallOuroV2Deps): Promise<void> {
   const name = `ouro-v2-${RELEASE}-${target}`
   const url = `https://github.com/ourostack/ouroboros/releases/download/${RELEASE}/${name}.tar.gz`
   emitNervesEvent({ component: "daemon", event: "daemon.ouro_v2_install_start", message: "installing ouro-v2", meta: { url } })
-  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-v2-install-"))
+  // Not the system's temporary folder: some computers let no program run from it.
+  const home = path.join(deps.homeDir, ".ouro-cli")
+  fs.mkdirSync(home, { recursive: true })
+  const folder = fs.mkdtempSync(path.join(home, "ouro-v2-install-"))
   try {
     const archive = path.join(folder, "release.tar.gz")
     await deps.download(url, archive, WITHIN_MS)

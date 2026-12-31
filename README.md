@@ -47,7 +47,9 @@ Then make your first agent. The guide asks who it is and which model it uses:
 npx ouro.bot@latest
 ```
 
-On a computer with no agents yet, this first installs `ouro-v2`, the program that runs them, in `~/.local/bin`. (If this machine already runs v1 agents, a new one is made on v1 too, until you [move them](docs/migrations/v1-to-v2-cutover.md).) From then on you type `ouro`: open a new terminal, or run `source ~/.zshrc`, so your shell finds it.
+On a computer with no agents yet, this first installs `ouro-v2`, the program that runs them, in `~/.local/bin`. (If this machine already runs v1 agents, a new one is made on v1 too, until you [move them](docs/migrations/v1-to-v2-cutover.md).) From then on you type `ouro`, in a new terminal, so your shell finds it.
+
+On Linux and in WSL2 this needs glibc 2.34, or 2.39 on Arm: Ubuntu 24.04 has both. On an older or different one, the agent is made on v1.
 
 On Windows, do this inside WSL2, because the guide doesn't run on Windows itself. To make an agent on Windows itself, [install `ouro-v2` there](engine/README.md#install-a-release) and [give it a file of answers](engine/README.md#set-up-an-agent-for-somebody).
 
