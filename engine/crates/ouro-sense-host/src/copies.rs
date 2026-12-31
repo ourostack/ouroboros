@@ -201,14 +201,30 @@ impl Host {
     }
 
     fn judge(&self, copies: &dyn Copies, job: &Job, chat: &str) -> Say {
-        if self.owed_elsewhere(copies, job) {
-            return Say::Done;
-        }
-        let home = job.came_from.as_deref();
-        if job.ask_again {
-            copies.say_again(&job.key, chat, &job.sense_id, home)
+        let say = if self.owed_elsewhere(copies, job) {
+            Say::Done
         } else {
-            copies.say(&job.key, chat, &job.sense_id, home)
+            let home = job.came_from.as_deref();
+            if job.ask_again {
+                copies.say_again(&job.key, chat, &job.sense_id, home)
+            } else {
+                copies.say(&job.key, chat, &job.sense_id, home)
+            }
+        };
+        self.preserve_approval_decision(&job.key, say)
+    }
+
+    fn preserve_approval_decision(&self, key: &str, say: Say) -> Say {
+        if say != Say::Done {
+            return say;
+        }
+        match self.decisions().decided(ouro_arc::answers(key)) {
+            Ok(Some(Decided::Approval(_))) => Say::Act,
+            Ok(_) => Say::Done,
+            Err(e) => {
+                self.decision_store_failed("copy_replay", &e);
+                Say::Wait
+            }
         }
     }
 
@@ -234,7 +250,8 @@ impl Host {
             .owed_in_chat(&p.transport, &p.conversation_id, since);
         owed.is_ok_and(|mut owed| {
             owed.retain(|m| {
-                let done = copies.done(&m.inbound_key);
+                let done = copies.done(&m.inbound_key)
+                    && self.preserve_approval_decision(&m.inbound_key, Say::Done) == Say::Done;
                 if done {
                     let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
                     self.heard_elsewhere(&m.inbound_key);
@@ -298,7 +315,7 @@ impl Host {
 
     fn may_take(&self, copies: &dyn Copies, job: &Job, chat: &str) -> Say {
         if self.owed_elsewhere(copies, job) || copies.done(&job.key) {
-            return Say::Done;
+            return self.preserve_approval_decision(&job.key, Say::Done);
         }
         if job.came_from.is_none() && copies.alone_for(&job.sense_id) {
             return Say::Act;
@@ -308,7 +325,7 @@ impl Host {
             let look = looking.begin();
             let home = job.came_from.as_deref();
             if let Some(say) = copies.take(&job.key, chat, &job.sense_id, home) {
-                return say;
+                return self.preserve_approval_decision(&job.key, say);
             }
             if self.inner.closed.load(Ordering::SeqCst) {
                 return Say::Wait;
@@ -397,7 +414,7 @@ impl Host {
         let (Some(turn), Some(copies)) = (turn, self.inner.copies.get()) else {
             return Say::Act;
         };
-        let say = copies.given(turn);
+        let say = self.preserve_approval_decision(turn, copies.given(turn));
         if say == Say::Done {
             let store = &self.inner.store;
             if let Some(attempt) = attempt {
@@ -423,16 +440,20 @@ impl Host {
     /// from the agent in the chat may be the answer, sent moments ago, or something else: the
     /// answer is held until the others have said, and no longer than [`HELD_BACK`]. A wrong guess
     /// makes an answer late or double, never lost.
-    pub(super) fn answered_elsewhere(&self, job: &Job) -> bool {
+    pub(super) fn answered_elsewhere(&self, job: &Job) -> Say {
         let Some(copies) = self.inner.copies.get().filter(|copies| {
             (job.is_heard_by_all() || owed::is_owed_replay(&job.key)) && !copies.alone()
         }) else {
-            return false;
+            return Say::Act;
         };
         // What came after an owed message is no answer to it, so nothing holds this one back.
         if owed::is_owed_replay(&job.key) {
-            let done = copies.done(&job.key);
-            if done {
+            let say = if copies.done(&job.key) {
+                self.preserve_approval_decision(&job.key, Say::Done)
+            } else {
+                Say::Act
+            };
+            if say == Say::Done {
                 let message = ouro_arc::answers(&job.key);
                 let _ = self.inner.store.settle_owed(message, self.now());
                 self.heard_elsewhere(message);
@@ -442,7 +463,7 @@ impl Host {
                     &[("key", json!(job.key))],
                 );
             }
-            return done;
+            return say;
         }
         let p = &job.params;
         let own = self.inner.store.last_sent(&p.conversation_id, p.sent_at);
@@ -453,20 +474,23 @@ impl Host {
         loop {
             let look = looking.begin();
             if copies.done(&job.key) {
-                self.heard_elsewhere(&job.key);
-                self.emit(
-                    "answered_by_another_copy",
-                    Level::Info,
-                    &[("key", json!(job.key))],
-                );
-                return true;
+                let say = self.preserve_approval_decision(&job.key, Say::Done);
+                if say == Say::Done {
+                    self.heard_elsewhere(&job.key);
+                    self.emit(
+                        "answered_by_another_copy",
+                        Level::Info,
+                        &[("key", json!(job.key))],
+                    );
+                }
+                return say;
             }
             if self.now().saturating_sub(began) >= HELD_BACK
                 || self.inner.closed.load(Ordering::SeqCst)
                 || copies.nobody_on(&job.key, began)
                 || !self.answered_in_chat(&job.sense_id, &p.conversation_id, after)
             {
-                return false;
+                return Say::Act;
             }
             looking.end(look);
             std::thread::sleep(JUDGE_EVERY);
