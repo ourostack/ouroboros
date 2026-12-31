@@ -3711,21 +3711,24 @@ fn jobs_made_in(
     clock: &Arc<ouro_core::ManualClock>,
     fails: Arc<AtomicUsize>,
 ) -> ouro_daemon::BackgroundScheduler {
-    let store = world.daemon.arc_store().unwrap();
+    jobs_run_by(Arc::new(Booker(fails)), made_by, ids, world, clock)
+}
+
+/// [`jobs_made_in`], with `model` in place of [`Booker`].
+fn jobs_run_by(
+    model: Arc<dyn ModelExecutor>,
+    made_by: &str,
+    ids: &[&str],
+    world: &World,
+    clock: &Arc<ouro_core::ManualClock>,
+) -> ouro_daemon::BackgroundScheduler {
     let due = ouro_core::Clock::now_ms(clock.as_ref()) - 1_000;
     for id in ids {
-        let task: ouro_arc::ScheduledTask = serde_json::from_value(json!({
-            "id": id, "title": format!("Book {id}"), "prompt": "Book the table.",
-            "schedule": ouro_arc::format_iso8601_utc(due), "next_run_ms": due,
-            "enabled": true, "one_shot": true, "status": "active", "trust": "family",
-            "created_by_session": made_by, "created_at_ms": due,
-        }))
-        .unwrap();
-        store.create_scheduled_task(&task).unwrap();
+        world.makes_job(id, made_by, due, None);
     }
     let scheduler = ouro_daemon::BackgroundScheduler::new(
         Arc::clone(&world.daemon),
-        Arc::new(Booker(fails)),
+        model,
         ouro_daemon::SchedulerConfig::default(),
     );
     scheduler.tick();
@@ -3733,6 +3736,20 @@ fn jobs_made_in(
 }
 
 impl World {
+    /// Makes the job `id` in the session `made_by`, due at `due` and then `every` so often.
+    fn makes_job(&self, id: &str, made_by: &str, due: u64, every: Option<&str>) {
+        let once = ouro_arc::format_iso8601_utc(due);
+        let task: ouro_arc::ScheduledTask = serde_json::from_value(json!({
+            "id": id, "title": format!("Book {id}"), "prompt": TASK,
+            "schedule": every.unwrap_or(&once), "next_run_ms": due,
+            "enabled": true, "one_shot": every.is_none(), "status": "active", "trust": "family",
+            "created_by_session": made_by, "created_at_ms": due,
+        }))
+        .unwrap();
+        let store = self.daemon.arc_store().unwrap();
+        store.create_scheduled_task(&task).unwrap();
+    }
+
     /// Ari writes `text`, and the turn that answers it ends. Returns what the model was shown.
     fn ari_says(&self, text: &str) -> String {
         let before = self.outbox.sent().len();
@@ -5330,3 +5347,547 @@ fn a_review_that_breaks_once_it_settled_its_request_leaves_no_turn_to_run_again(
 }
 
 mod handed_sends;
+
+/// What each job is told to do.
+const TASK: &str = "Book the table.";
+
+/// Books a table unless it sees what came of that, then says it is done, and keeps every request.
+/// Told "Only look.", it only looks.
+#[derive(Default)]
+struct Recorder {
+    /// What going on with the job meets instead of an answer.
+    error: Mutex<Option<ModelError>>,
+    /// The size it reports for each request it answers.
+    tokens: u64,
+    /// How often it asks again after it was told that nobody answered.
+    insists: AtomicUsize,
+    /// How many tables it books after the first.
+    more: usize,
+    /// Its turn stops once, after a first step and before it books.
+    cut_off: bool,
+    asked: Mutex<Vec<ModelRequest>>,
+}
+
+impl Recorder {
+    fn that_fails(error: ModelError) -> Arc<Self> {
+        Arc::new(Self {
+            error: Mutex::new(Some(error)),
+            ..Self::default()
+        })
+    }
+
+    fn that_reports(tokens: u64) -> Arc<Self> {
+        Arc::new(Self {
+            tokens,
+            ..Self::default()
+        })
+    }
+
+    fn times_asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+
+    /// Whether each request from the `first` on holds `words`.
+    fn saw(&self, first: usize, words: &str) -> bool {
+        let asked = self.asked.lock().unwrap();
+        assert!(asked.len() > first, "it went on");
+        let holds = |m: &ouro_core::Message| m.text().contains(words);
+        asked[first..].iter().all(|r| r.messages.iter().any(holds))
+    }
+
+    /// How many tables the newest request says were booked.
+    fn times_booked(&self) -> usize {
+        let asked = self.asked.lock().unwrap();
+        let blocks = asked.last().unwrap().messages.iter();
+        let booked = blocks.flat_map(|m| &m.content).filter(|b| {
+            matches!(b, ouro_core::ContentBlock::ToolResult { .. })
+                && serde_json::to_string(b).unwrap().contains("booked")
+        });
+        booked.count()
+    }
+
+    fn knew_its_task(&self) -> bool {
+        self.saw(1, TASK)
+    }
+}
+
+impl ModelExecutor for Recorder {
+    fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        use ouro_core::{ContentBlock as Block, ModelEvent, StopReason, Usage};
+        let nth = {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(request.clone());
+            asked.len()
+        };
+        let told = request.messages.last().unwrap().text();
+        let blocks = request.messages.iter().flat_map(|m| &m.content);
+        let booked = blocks.filter(|b| match b {
+            Block::ToolResult { tool_use_id, .. } => tool_use_id.starts_with("book-"),
+            _ => false,
+        });
+        let ran = booked.count() > self.more;
+        let look = told.contains("Only look.");
+        let didnt = told.contains("didn't run");
+        let left = |n: usize| n.checked_sub(1);
+        let again = didnt
+            && (self.insists)
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, left)
+                .is_ok();
+        let books = !look && (again || !(ran || didnt));
+        if !look
+            && !books
+            && let Some(error) = &*self.error.lock().unwrap()
+        {
+            return Err(error.clone());
+        }
+        if self.cut_off && nth == 2 {
+            return Err(ModelError::Invalid("cut off".into()));
+        }
+        let usage = ModelEvent::Usage(Usage {
+            input_tokens: self.tokens,
+            ..Usage::default()
+        });
+        let (block, stop) = match books {
+            true if self.cut_off && nth == 1 => (
+                Block::tool_use("step-1", "cancel_scheduled_task", json!({"id": "none"})),
+                StopReason::ToolUse,
+            ),
+            true => (
+                Block::tool_use(format!("book-{nth}"), "book", json!({"for": "two"})),
+                StopReason::ToolUse,
+            ),
+            false => (Block::text("Done with the table."), StopReason::EndTurn),
+        };
+        let events = [usage, ModelEvent::Block(block), ModelEvent::Stop(stop)];
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+impl World {
+    /// Ari's chat, where the job `dinner` was made and now waits for a yes to book.
+    fn with_dinner(
+        model: &Arc<Recorder>,
+    ) -> (
+        Self,
+        Arc<ouro_core::ManualClock>,
+        ouro_daemon::BackgroundScheduler,
+    ) {
+        let (world, clock) = Self::at_send_time();
+        world.pauses_heartbeat();
+        world.ari_says("Book a table for dinner.");
+        let scheduler = jobs_run_by(model.clone(), "imessage:ari", &["dinner"], &world, &clock);
+        world.outbox.wait_for(2);
+        (world, clock, scheduler)
+    }
+
+    /// The heartbeat runs on the same model, and would be counted as the job.
+    fn pauses_heartbeat(&self) {
+        write_file(
+            &self.root,
+            "habits/heartbeat.md",
+            "---\ncadence: 30m\nstatus: paused\n---\nBeat.\n",
+        );
+    }
+
+    /// Ari answers, or lets the question's time run out.
+    fn answers(&self, clock: &ouro_core::ManualClock, answer: Option<&str>) {
+        match answer {
+            Some(answer) => {
+                self.ari_says(answer);
+            }
+            None => clock.advance(16 * 60 * 1000),
+        }
+    }
+
+    /// Each word to the chat that its job stopped.
+    fn told_it_stopped(&self) -> Vec<String> {
+        let sent = self.outbox.sent().into_iter().map(|(_, text)| text);
+        let mut notices: Vec<_> = sent
+            .filter(|text| text.contains("stopped before it was done"))
+            .collect();
+        let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&self.root)).unwrap();
+        let mut rows = db
+            .prepare("SELECT payload FROM inbound_journal WHERE idempotency_key LIKE '%:refused:%'")
+            .unwrap();
+        let refused = rows.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        notices.extend(refused.map(|row| row.unwrap()));
+        notices
+    }
+
+    fn sql(&self, sql: &str) {
+        rusqlite::Connection::open(ouro_arc::bundle_db_path(&self.root))
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    }
+
+    /// The scheduler of a daemon that starts again.
+    fn restarts(&self, model: &Arc<Recorder>) -> ouro_daemon::BackgroundScheduler {
+        ouro_daemon::BackgroundScheduler::new(
+            Arc::clone(&self.daemon),
+            model.clone(),
+            ouro_daemon::SchedulerConfig::default(),
+        )
+    }
+
+    /// Another run of the job `dinner`, which only looks.
+    fn looks(&self, model: &Arc<Recorder>) {
+        let mut req = TurnRequest::new("scheduled:dinner", "Only look.");
+        req.lane = LaneName::Inner;
+        req.trust = Trust::Family;
+        req.transport = Some("scheduler".into());
+        req.inbound_key = Some("scheduled:dinner:look".into());
+        let ran = self.daemon.try_run_scheduled_turn_arc(&req, model.clone());
+        assert_eq!(ran.unwrap().unwrap().status, "completed");
+    }
+}
+
+#[test]
+fn a_job_whose_model_refuses_says_so_in_its_chat_once() {
+    for answer in [Some("approve 101"), Some("deny 101"), None] {
+        let model = Recorder::that_fails(ModelError::Refused("safety".into()));
+        let (world, clock, scheduler) = World::with_dinner(&model);
+        world.answers(&clock, answer);
+        for _ in 0..3 {
+            scheduler.tick();
+            clock.advance(60 * 60 * 1000);
+        }
+        let told = world.told_it_stopped();
+        assert_eq!(told.len(), 1, "after {answer:?}: {told:?}");
+        assert!(told[0].contains("was refused"), "{told:?}");
+        let may_have_run = told[0].contains("may already have run");
+        assert_eq!(may_have_run, answer == Some("approve 101"), "{told:?}");
+        assert_eq!(model.times_asked(), 2, "refused once, after {answer:?}");
+    }
+}
+
+#[test]
+fn a_refused_job_isnt_asked_to_go_on_after_a_restart() {
+    for answer in [Some("approve 101"), None] {
+        let model = Recorder::that_fails(ModelError::Refused("safety".into()));
+        let (world, clock, scheduler) = World::with_dinner(&model);
+        let store = world.daemon.arc_store().unwrap();
+        let id = store.list_approvals(None).unwrap()[0].id.clone();
+        world.answers(&clock, answer);
+        // The daemon stops once the refusal is saved, before anyone is told of it.
+        world.sql(
+            "CREATE TRIGGER stop BEFORE INSERT ON inbound_journal \
+             WHEN NEW.idempotency_key LIKE '%:refused:%' \
+             BEGIN SELECT RAISE(ABORT, 'the daemon stopped'); END",
+        );
+        scheduler.tick();
+        assert_eq!(model.times_asked(), 2);
+        world.sql("DROP TRIGGER stop");
+        store.incr_counter(&format!("asks_owed:{id}"), 1).unwrap();
+        *model.error.lock().unwrap() = None;
+        let scheduler = world.restarts(&model);
+        for _ in 0..3 {
+            scheduler.tick();
+            clock.advance(60 * 60 * 1000);
+        }
+        assert_eq!(model.times_asked(), 2, "asked again after {answer:?}");
+        assert_eq!(world.told_it_stopped().len(), 1, "after {answer:?}");
+    }
+}
+
+#[test]
+fn a_refusal_that_couldnt_be_saved_is_never_asked_again() {
+    let approved = (
+        Some("approve 101"),
+        "side_effect_payloads",
+        "idempotency_key LIKE 'approval_refusal:%'",
+    );
+    let silent = (None, "control_flags", "name LIKE 'turn-refused:%'");
+    for ((answer, table, saved), restarts) in [
+        (approved, false),
+        (silent, false),
+        (approved, true),
+        (silent, true),
+    ] {
+        let after = format!("after {answer:?}, restarts: {restarts}");
+        let model = Recorder::that_fails(ModelError::Refused("safety".into()));
+        let (world, clock, mut scheduler) = World::with_dinner(&model);
+        world.answers(&clock, answer);
+        world.sql(&format!(
+            "CREATE TRIGGER disk_full BEFORE INSERT ON {table} WHEN NEW.{saved} \
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END"
+        ));
+        scheduler.tick();
+        assert_eq!(model.times_asked(), 2);
+        world.sql("DROP TRIGGER disk_full");
+        *model.error.lock().unwrap() = None;
+        if restarts {
+            scheduler = world.restarts(&model);
+        }
+        for _ in 0..3 {
+            clock.advance(60 * 60 * 1000);
+            scheduler.tick();
+        }
+        assert_eq!(model.times_asked(), 2, "asked again {after}");
+        assert_eq!(world.told_it_stopped().len(), 1, "{after}");
+        assert_eq!(world.waiting(), 0);
+        // A later run of the job isn't sent what the model refused.
+        world.looks(&model);
+        let refused = answer.map_or("Nobody answered in time", |_| TASK);
+        assert!(!model.saw(2, refused), "{after}");
+    }
+}
+
+#[test]
+fn a_job_refused_after_an_earlier_yes_says_that_call_may_have_run() {
+    for last in [Some("deny 102"), None] {
+        let model = Arc::new(Recorder {
+            error: Mutex::new(Some(ModelError::Refused("safety".into()))),
+            more: 1,
+            ..Recorder::default()
+        });
+        let (world, clock, scheduler) = World::with_dinner(&model);
+        world.answers(&clock, Some("approve 101"));
+        scheduler.tick();
+        scheduler.tick();
+        assert_eq!(world.waiting(), 1, "it asked for a second table");
+        world.outbox.wait_for(3);
+        world.answers(&clock, last);
+        scheduler.tick();
+        let told = world.told_it_stopped();
+        assert_eq!(told.len(), 1, "after {last:?}: {told:?}");
+        assert!(told[0].contains("request 102"), "{told:?}");
+        assert!(told[0].contains("may already have run"), "{told:?}");
+    }
+}
+
+#[test]
+fn a_recovered_job_refusal_keeps_its_consumed_guidance_private() {
+    for answer in [Some("approve 101"), None] {
+        let model = Recorder::that_fails(ModelError::Refused("safety".into()));
+        let (world, clock, scheduler) = World::with_dinner(&model);
+        let (note, _, _) = world.daemon.outbound_recorder("steer_session").note(
+            "scheduled:dinner",
+            "helper",
+            "private-guidance",
+            "PRIVATE_GUIDANCE",
+            ouro_core::Clock::now_ms(clock.as_ref()),
+        );
+        world.answers(&clock, answer);
+        world.sql(
+            "CREATE TRIGGER disk_full BEFORE INSERT ON control_flags \
+             WHEN NEW.name LIKE 'turn-refused:%' \
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END",
+        );
+        scheduler.tick();
+        assert_eq!(model.times_asked(), 2);
+        assert!(model.saw(1, "PRIVATE_GUIDANCE"));
+        world.sql("DROP TRIGGER disk_full");
+        *model.error.lock().unwrap() = None;
+        let scheduler = world.restarts(&model);
+        clock.advance(60 * 60 * 1000);
+        scheduler.tick();
+        let store = world.daemon.arc_store().unwrap();
+        assert_eq!(store.refused_steer_read(&note).unwrap(), Some(true));
+        world.looks(&model);
+        assert!(!model.saw(2, "PRIVATE_GUIDANCE"));
+        assert_eq!(world.told_it_stopped().len(), 1);
+    }
+}
+
+#[test]
+fn a_job_in_a_long_session_goes_on_with_its_task() {
+    // Over the 160,000 tokens a session is trimmed to.
+    let model = Recorder::that_reports(170_000);
+    let (world, clock, scheduler) = World::with_dinner(&model);
+    world.answers(&clock, None);
+    scheduler.tick();
+    assert!(model.knew_its_task());
+    assert!(world.job_said("dinner").contains("Done with the table."));
+}
+
+#[test]
+fn a_job_that_asks_again_still_knows_its_task() {
+    let model = Arc::new(Recorder {
+        tokens: 900_000,
+        insists: AtomicUsize::new(1),
+        ..Recorder::default()
+    });
+    let (world, clock, scheduler) = World::with_dinner(&model);
+    world.answers(&clock, None);
+    scheduler.tick();
+    assert_eq!(world.waiting(), 1, "it asked again");
+    scheduler.tick();
+    world.outbox.wait_for(2);
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    assert!(model.knew_its_task());
+}
+
+#[test]
+fn a_job_cut_off_before_it_asked_still_knows_its_task() {
+    let model = Arc::new(Recorder {
+        tokens: 900_000,
+        cut_off: true,
+        ..Recorder::default()
+    });
+    let (world, clock) = World::at_send_time();
+    world.pauses_heartbeat();
+    let scheduler = jobs_run_by(model.clone(), "imessage:ari", &[], &world, &clock);
+    let due = ouro_core::Clock::now_ms(clock.as_ref()) + 24 * 60 * 60 * 1000;
+    world.makes_job("dinner", "imessage:ari", due, None);
+    let mut req = TurnRequest::new("scheduled:dinner", TASK);
+    req.lane = LaneName::Inner;
+    req.trust = Trust::Family;
+    req.transport = Some("scheduler".into());
+    req.inbound_key = Some("scheduled:dinner:1".into());
+    let run = || world.daemon.try_run_scheduled_turn_arc(&req, model.clone());
+    assert!(run().is_err(), "it is cut off");
+    // As a daemon that starts again leaves a turn it was cut off in.
+    world.sql(
+        "UPDATE turn_attempts SET status = 'pending' WHERE inbound_key = 'scheduled:dinner:1'",
+    );
+    assert_eq!(run().unwrap().unwrap().status, "awaiting_approval");
+    scheduler.tick();
+    world.outbox.wait_for(1);
+    world.answers(&clock, None);
+    scheduler.tick();
+    assert!(model.saw(3, TASK));
+}
+
+#[test]
+fn a_job_asked_before_an_update_still_knows_its_task() {
+    let model = Recorder::that_reports(900_000);
+    let (world, clock, scheduler) = World::with_dinner(&model);
+    // As the version before saved its question.
+    world.sql(
+        "UPDATE side_effect_payloads SET payload = json_remove(payload, '$.step') \
+         WHERE idempotency_key LIKE 'decisions:ask:%'",
+    );
+    world.answers(&clock, None);
+    scheduler.tick();
+    assert!(model.knew_its_task());
+}
+
+#[test]
+fn a_job_with_no_chat_to_ask_keeps_nothing_for_its_question() {
+    let model = Recorder::that_reports(900_000);
+    let (world, clock) = World::at_send_time();
+    world.pauses_heartbeat();
+    jobs_run_by(model.clone(), "cli:main", &["dinner"], &world, &clock);
+    assert_eq!(world.waiting(), 1);
+    let before = model.times_asked();
+    world.looks(&model);
+    assert!(!model.saw(before, TASK), "its session is trimmed as any is");
+}
+
+#[test]
+fn another_run_of_a_job_leaves_it_what_its_approved_call_did() {
+    let model = Recorder::that_reports(900_000);
+    let (world, clock, scheduler) = World::with_dinner(&model);
+    *model.error.lock().unwrap() = Some(ModelError::Invalid("no answer today".into()));
+    world.answers(&clock, Some("approve 101"));
+    scheduler.tick();
+    world.looks(&model);
+    *model.error.lock().unwrap() = None;
+    for _ in 0..3 {
+        clock.advance(60 * 60 * 1000);
+        scheduler.tick();
+    }
+    assert!(model.knew_its_task());
+    assert_eq!(model.times_booked(), 1);
+    let sent = world.outbox.sent();
+    let questions = sent.iter().filter(|(_, t)| t.contains("waiting for a yes"));
+    assert_eq!(questions.count(), 1, "it asked to run it twice: {sent:?}");
+}
+
+#[test]
+fn a_job_that_waits_for_a_yes_isnt_run_again_until_it_has_one() {
+    let model = Arc::new(Recorder::default());
+    let (world, clock) = World::at_send_time();
+    world.pauses_heartbeat();
+    let due = ouro_core::Clock::now_ms(clock.as_ref()) - 1_000;
+    world.makes_job("dinner", "imessage:ari", due, Some("5m"));
+    let scheduler = jobs_run_by(model.clone(), "imessage:ari", &[], &world, &clock);
+    world.outbox.wait_for(1);
+    clock.advance(6 * 60 * 1000);
+    scheduler.tick();
+    assert_eq!(model.times_asked(), 1, "its question is still open");
+    world.answers(&clock, Some("approve 101"));
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    assert_eq!(model.times_booked(), 1);
+    let before = model.times_asked();
+    clock.advance(6 * 60 * 1000);
+    scheduler.tick();
+    assert!(model.times_asked() > before, "then it runs again");
+}
+
+#[test]
+fn a_job_cut_off_in_its_approved_call_goes_on_before_it_runs_again() {
+    let model = Arc::new(Recorder::default());
+    let (world, clock) = World::at_send_time();
+    world.pauses_heartbeat();
+    let due = ouro_core::Clock::now_ms(clock.as_ref()) - 1_000;
+    world.makes_job("dinner", "imessage:ari", due, Some("5m"));
+    jobs_run_by(model.clone(), "imessage:ari", &[], &world, &clock);
+    world.outbox.wait_for(1);
+    world.answers(&clock, Some("approve 101"));
+    let store = world.daemon.arc_store().unwrap();
+    let id = store.list_approvals(None).unwrap()[0].id.clone();
+    // As a daemon that stopped during the call left it, with the next run overdue.
+    store.incr_counter(&format!("asks_owed:{id}"), 1).unwrap();
+    world.sql(
+        r#"UPDATE approvals SET body = json_set(body, '$.stage',
+           json('{"stage":"executing","approved":true}'))"#,
+    );
+    clock.advance(6 * 60 * 1000);
+    let scheduler = world.restarts(&model);
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    assert_eq!(model.times_asked(), 2, "only the job that was cut off ran");
+    assert!(world.job_said("dinner").contains("Done with the table."));
+    clock.advance(6 * 60 * 1000);
+    scheduler.tick();
+    assert!(model.times_asked() > 2, "then it runs again");
+}
+
+#[test]
+fn a_stopped_job_whose_chat_cant_be_told_yet_keeps_no_history() {
+    let model = Arc::new(Recorder {
+        error: Mutex::new(Some(ModelError::Invalid("no answer today".into()))),
+        tokens: 900_000,
+        ..Recorder::default()
+    });
+    let (world, clock, scheduler) = World::with_dinner(&model);
+    world.answers(&clock, Some("approve 101"));
+    world.sql(
+        "CREATE TRIGGER unsent BEFORE INSERT ON side_effect_journal \
+         WHEN NEW.idempotency_key LIKE 'ask_stopped:%' \
+         BEGIN SELECT RAISE(ABORT, 'the sense is off'); END",
+    );
+    for _ in 0..14 {
+        scheduler.tick();
+        clock.advance(60 * 60 * 1000);
+    }
+    assert!(world.told_it_stopped().is_empty());
+    let before = model.times_asked();
+    world.looks(&model);
+    assert!(!model.saw(before, TASK), "its session is trimmed as any is");
+    world.sql("DROP TRIGGER unsent");
+    let scheduler = world.restarts(&model);
+    for _ in 0..3 {
+        scheduler.tick();
+        clock.advance(60 * 60 * 1000);
+    }
+    assert_eq!(world.told_it_stopped().len(), 1);
+    assert_eq!(model.times_asked(), before + 1, "nobody asked it to go on");
+}
+
+#[test]
+fn a_job_too_long_for_its_model_keeps_its_task() {
+    let model = Recorder::that_fails(ModelError::ContextOverflow("too long".into()));
+    let (world, clock, scheduler) = World::with_dinner(&model);
+    world.answers(&clock, Some("approve 101"));
+    for _ in 0..3 {
+        scheduler.tick();
+        clock.advance(60 * 60 * 1000);
+    }
+    assert!(model.knew_its_task());
+}
