@@ -1287,6 +1287,17 @@ pub struct ModelFallback {
     /// all; from then on its requests may be cut to fit like any other.
     #[serde(default)]
     pub answered: bool,
+    /// Request-local outage facts, not conversation history or provider wire data.
+    #[serde(skip)]
+    pub backup_outage: Option<Arc<BackupOutage>>,
+}
+
+/// The outage facts seen by the backup whose older model takes over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupOutage {
+    /// The original backup, as `provider/model`, not the older responding model.
+    pub backup: String,
+    pub out: Vec<(String, ModelError)>,
 }
 
 impl ModelFallback {
@@ -1512,7 +1523,7 @@ pub enum ModelEvent {
     Stop(StopReason),
 }
 
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ModelError {
     /// A terminal content decision. The private reason is never part of a public error.
     #[error("the model refused the turn")]

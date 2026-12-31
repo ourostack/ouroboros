@@ -1,0 +1,1 @@
+When a backup's older model answers during an outage, its request-only notice retains the original outage and names the model actually answering. That answer still does not mark the agent's own model healthy. Provider eligibility, safety decisions and retries are unchanged.

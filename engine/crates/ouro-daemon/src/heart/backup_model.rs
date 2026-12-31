@@ -240,6 +240,87 @@ mod tests {
     }
 
     #[test]
+    fn fabricated_older_responder_hears_the_real_notice_without_marking_main_healthy() {
+        use ouro_core::{
+            BackupOutage, BackupTeller, CancelToken, Message, ModelExecutor, ModelFallback,
+            ModelRequest, ModelStream, collect_response,
+        };
+        use ouro_providers::{FailoverChain, FailoverEntry};
+
+        struct Capture(Mutex<Vec<ModelRequest>>);
+        impl ModelExecutor for Capture {
+            fn complete(
+                &self,
+                request: &ModelRequest,
+                _: &CancelToken,
+            ) -> Result<ModelStream, ModelError> {
+                lock(&self.0).push(request.clone());
+                Ok(Box::new(
+                    [
+                        Ok(ouro_core::ModelEvent::TextDelta("Synthetic answer.".into())),
+                        Ok(ouro_core::ModelEvent::Stop(ouro_core::StopReason::EndTurn)),
+                    ]
+                    .into_iter(),
+                ))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let sink = Arc::new(NullSink);
+        let notice = Arc::new(Notice::new(dir.path(), true, clock.clone(), sink.clone()));
+        notice.answered("primary/main", AnsweredBy::BackupText);
+        notice.answer_ended(Reached::Text);
+        let before = std::fs::read(&notice.path).unwrap();
+        let notice = Arc::new(Notice::new(dir.path(), true, clock.clone(), sink.clone()));
+        let model = Arc::new(Capture(Mutex::default()));
+        let chain = FailoverChain::new(
+            "outward",
+            vec![FailoverEntry::new(
+                "outward",
+                "secondary",
+                "newer",
+                model.clone(),
+            )],
+            sink,
+            clock,
+        )
+        .unwrap();
+        let mut request = ModelRequest::new(
+            "outward",
+            "main",
+            vec![Message::user_text("Synthetic status.")],
+        );
+        request.on_backup = Some(BackupTeller(notice.clone()));
+        request.fallback = Some(ModelFallback {
+            from: "newer".into(),
+            to: "older".into(),
+            answered: false,
+            backup_outage: Some(Arc::new(BackupOutage {
+                backup: "secondary/newer".into(),
+                out: vec![(
+                    "primary/main".into(),
+                    ModelError::Unreachable("private synthetic detail".into()),
+                )],
+            })),
+        });
+        let original = request.clone();
+        let response =
+            collect_response(chain.complete(&request, &CancelToken::new()).unwrap()).unwrap();
+        assert_eq!(response.text(), "Synthetic answer.");
+        let sent = lock(&model.0);
+        let note = sent[0].messages.last().unwrap().text();
+        assert_eq!(
+            note,
+            "Synthetic status.[harness: backup model] secondary/older is answering this step in place of your own model. Out: primary/main (not reachable). No need to bring it up; if someone asks, say so plainly."
+        );
+        assert!(!note.contains("private synthetic detail"));
+        assert_eq!(request, original);
+        notice.answer_ended(Reached::Text);
+        assert_eq!(std::fs::read(&notice.path).unwrap(), before);
+        assert!(!notice.read()["primary/main"].over);
+    }
+
+    #[test]
     fn only_a_backups_own_words_count_as_the_mention() {
         use AnsweredBy::{BackupText, BackupTool, Main};
         use Reached::{Message, Nothing, Text};

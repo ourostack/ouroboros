@@ -948,6 +948,7 @@ fn older(answered: bool) -> ModelFallback {
         from: "synthetic".into(),
         to: "older".into(),
         answered,
+        backup_outage: None,
     }
 }
 
