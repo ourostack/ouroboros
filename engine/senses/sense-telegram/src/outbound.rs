@@ -150,6 +150,8 @@ pub struct TelegramHandler {
     paused: AtomicBool,
     receipts: Mutex<BoundedMap<DeliveryReceipt>>,
     sent: Sent,
+    /// Held by the message with files being sent: one at a time, so a repeat finds the record.
+    files_turn: Mutex<()>,
     callbacks: Mutex<BoundedMap<(Decision, String, String)>>,
     streams: Mutex<HashMap<String, Arc<Mutex<Stream>>>>,
     typing: Mutex<HashMap<String, Typing>>,
@@ -166,6 +168,7 @@ impl TelegramHandler {
         Self {
             api,
             sent,
+            files_turn: Mutex::new(()),
             cfg,
             telemetry,
             shutdown,
@@ -222,10 +225,29 @@ impl TelegramHandler {
         } else {
             parts
         };
+        let times = &self.cfg.times;
+        // Nothing is started that the host may not wait for: it would arrive after the agent was
+        // told that it didn't.
+        let host_waits =
+            Instant::now() + times.whole_message(p.attachments.iter().map(|a| a.bytes));
+        let fits = |words: Duration, files: &[AttachmentRef]| {
+            let needs = words + times.files(files.iter().map(|a| a.bytes)) + times.spare / 2;
+            Instant::now() + needs <= host_waits
+        };
+        let no_time = || RpcError::new(code::RETRYABLE, "there was no time left to send it");
+        let _turn = lock(&self.files_turn);
         let mut at = self.sent.get(key);
         let mut failed = None;
-        let words_by = Instant::now() + self.cfg.times.words;
+        let words_by = Instant::now() + times.words;
+        if at.words.len() < parts.len() && !fits(times.words * 2, &p.attachments) {
+            failed = Some(no_time());
+        }
         while at.unanswered.is_none() && failed.is_none() {
+            let left_to_send = at.words.len() < parts.len() || at.files.len() < p.attachments.len();
+            if left_to_send && self.paused.load(Ordering::SeqCst) {
+                failed = Some(RpcError::new(code::RETRYABLE, "sense is paused"));
+                break;
+            }
             let place = Place {
                 chat_id: &p.conversation_id,
                 thread: p.thread_id.as_deref(),
@@ -235,8 +257,7 @@ impl TelegramHandler {
             if let Some(part) = parts.get(at.words.len()) {
                 let left = words_by.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    let why = "Telegram took too long over the parts before it";
-                    failed = Some(RpcError::new(code::RETRYABLE, why));
+                    failed = Some(no_time());
                     break;
                 }
                 let last = at.words.len() + 1 == parts.len();
@@ -248,6 +269,10 @@ impl TelegramHandler {
                     Err(e) => failed = Some(e),
                 }
             } else if let Some(file) = p.attachments.get(at.files.len()) {
+                if !fits(Duration::ZERO, &p.attachments[at.files.len()..]) {
+                    failed = Some(no_time());
+                    break;
+                }
                 match self.step(key, &mut at, || self.send_file(place, file)) {
                     Ok(id) => at.files.push(Ok(id)),
                     Err(e) if e.code == code::TERMINAL => at.files.push(Err(e.message)),
@@ -268,7 +293,7 @@ impl TelegramHandler {
             let first = ids.remove(0);
             return Ok(self.record_receipts(key, &first, ids));
         }
-        Err(self.not_all_arrived(p, parts.len(), &at, failed))
+        Err(self.not_all_arrived(p, &parts, &at, failed))
     }
 
     /// One post, with the record saying it is on its way for as long as nobody knows its answer.
@@ -289,7 +314,7 @@ impl TelegramHandler {
     fn not_all_arrived(
         &self,
         p: &OutboundParams,
-        parts: usize,
+        parts: &[String],
         at: &Progress,
         failed: Option<RpcError>,
     ) -> RpcError {
@@ -300,10 +325,11 @@ impl TelegramHandler {
         };
         let words = Words {
             arrived: at.words.len(),
-            of: parts,
+            of: parts.len(),
             next: next.clone(),
+            next_text: parts.get(at.words.len()).cloned().unwrap_or_default(),
         };
-        let in_files = words.arrived >= parts;
+        let in_files = words.arrived >= parts.len();
         let files: Vec<(String, FileEnd)> = (p.attachments.iter().enumerate())
             .map(|(i, a)| {
                 let end = match at.files.get(i) {
@@ -327,7 +353,7 @@ impl TelegramHandler {
             .attr("code", code),
         );
         let partial = words.arrived > 0 || at.unanswered.is_some() || missing < files.len();
-        let mut e = RpcError::new(code, report((parts > 0).then_some(&words), &files));
+        let mut e = RpcError::new(code, report((!parts.is_empty()).then_some(&words), &files));
         if partial {
             e.data = Some(json!({"partial": true}));
         }
@@ -1437,11 +1463,11 @@ mod tests {
     /// Times short enough to run out in a test.
     fn short() -> UploadTimes {
         UploadTimes {
-            connect: Duration::from_millis(1_000),
+            connect: Duration::from_secs(4),
             bytes_per_second: 100_000_000,
-            answer: Duration::from_millis(1_000),
-            words: Duration::from_millis(1_000),
-            spare: Duration::from_millis(3_000),
+            answer: Duration::from_secs(4),
+            words: Duration::from_secs(4),
+            spare: Duration::from_secs(20),
         }
     }
 
@@ -1546,12 +1572,12 @@ mod tests {
     fn a_slow_upload_that_keeps_moving_arrives() {
         let dir = tempfile::tempdir().unwrap();
         let (url, _) = raw(|mut s, head| {
-            request_body(&mut s, &head, 256 * 1_024, Duration::from_millis(20));
+            request_body(&mut s, &head, 256 * 1_024, Duration::from_millis(120));
             accept(&mut s, 41);
         });
+        // It takes about eight seconds, more than any time here but what its size earns.
         let slow = UploadTimes {
-            connect: Duration::from_secs(20),
-            answer: Duration::from_secs(20),
+            bytes_per_second: 500_000,
             ..short()
         };
         let (h, _) = handler_with(&url, timed(slow));
@@ -1594,8 +1620,8 @@ mod tests {
         assert_eq!(e.code, code::UNCONFIRMED);
         assert_eq!(
             e.message,
-            "The text didn't get an answer, so it may have arrived: telegram sendMessage: all of \
-             it was sent, but Telegram's answer didn't come. `a.pdf` wasn't tried."
+            "The text didn't get an answer, so it may have arrived: telegram sendMessage: \
+             Telegram's answer didn't come. `a.pdf` wasn't tried."
         );
         assert_eq!(*lock(&methods), ["sendMessage"]);
     }
@@ -1621,7 +1647,8 @@ mod tests {
         assert_eq!(e.data, Some(json!({"partial": true})));
         assert_eq!(
             e.message,
-            "Only the first 1 of the text's 2 parts arrived. Part 2 of the text didn't arrive: \
+            "Only the first 1 of the text's 2 parts arrived. Part 2 of the text, which \
+             starts `word word word word word word`, didn't arrive: \
              telegram sendMessage: Too Many Requests. `a.pdf` wasn't tried. Don't send again \
              what arrived."
         );
@@ -1691,5 +1718,55 @@ mod tests {
              sense stopped before the answer came. Don't send again what arrived."
         );
         assert_eq!(lock(&methods).len(), 2, "nothing is sent again");
+    }
+
+    #[test]
+    fn a_message_that_waited_too_long_for_its_turn_is_never_sent_late() {
+        let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+        // What it needs is more than half of `spare` short of what the host waits.
+        let times = UploadTimes {
+            spare: Duration::from_millis(400),
+            ..short()
+        };
+        let (h, _) = handler_with(&api.url, timed(times));
+        let p = with_files(&dir, "late", "One", &[("a.pdf", PDF)]);
+        let turn = lock(&h.files_turn);
+        let e = std::thread::scope(|s| {
+            let sent = s.spawn(|| h.outbound(p.clone()));
+            std::thread::sleep(Duration::from_secs(1));
+            drop(turn);
+            sent.join().unwrap().unwrap_err()
+        });
+        assert_eq!((e.code, e.data), (code::RETRYABLE, None));
+        assert!(e.message.contains("no time left"), "{}", e.message);
+        assert!(api.methods().is_empty());
+    }
+
+    #[test]
+    fn a_pause_stops_the_files_still_to_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pause, paused) = std::sync::mpsc::channel::<()>();
+        let (going, is_going) = std::sync::mpsc::channel::<()>();
+        let (url, methods) = raw(move |mut s, head| {
+            request_body(&mut s, &head, 1_024, Duration::ZERO);
+            going.send(()).unwrap();
+            paused.recv().unwrap();
+            accept(&mut s, 41);
+        });
+        let (h, _) = handler_with(&url, OutboundConfig::default());
+        let p = with_files(&dir, "hush", "", &[("a.pdf", PDF), ("b.pdf", PDF)]);
+        let e = std::thread::scope(|s| {
+            let sent = s.spawn(|| h.outbound(p.clone()));
+            is_going.recv().unwrap();
+            h.pause(true);
+            pause.send(()).unwrap();
+            sent.join().unwrap().unwrap_err()
+        });
+        assert_eq!(e.code, code::RETRYABLE);
+        assert_eq!(
+            e.message,
+            "`a.pdf` arrived. `b.pdf` didn't arrive: sense is paused. Don't send again what arrived."
+        );
+        assert_eq!(lock(&methods).len(), 1);
     }
 }

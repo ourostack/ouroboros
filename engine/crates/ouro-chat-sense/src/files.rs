@@ -20,8 +20,9 @@ pub struct Words {
     /// The parts that arrived, of how many. A long text goes as several messages.
     pub arrived: usize,
     pub of: usize,
-    /// What became of the part after those, when there is one.
+    /// What became of the part after those, when there is one, and what it says.
     pub next: FileEnd,
+    pub next_text: String,
 }
 
 impl Words {
@@ -39,8 +40,12 @@ impl Words {
         said.push(if self.of == 1 {
             self.next.said("The text")
         } else {
-            self.next
-                .said(&format!("Part {} of the text", self.arrived + 1))
+            let starts = label(Some(&self.next_text), self.arrived);
+            let part = format!(
+                "Part {} of the text, which starts `{starts}`,",
+                self.arrived + 1
+            );
+            self.next.said(&part)
         });
     }
 }
