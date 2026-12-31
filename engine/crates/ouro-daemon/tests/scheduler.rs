@@ -3035,11 +3035,18 @@ fn a_model_outage_uses_up_no_wait_and_hides_no_late_habit() {
         diagnostics.iter().any(|d| d["code"] == "habit_late"),
         "{diagnostics:?}"
     );
-    model.1.store(false, std::sync::atomic::Ordering::SeqCst);
-    let turn = sam.writes("back", now);
-    let beside = scheduler.tick();
-    assert_eq!((beside.tasks_ran, beside.habits_ran), (vec![], vec![]));
-    turn.set_ready(true);
+    // It goes out again for a minute while they wait.
+    let mut turn = None;
+    for minute in 30..=35 {
+        let out = minute == 34;
+        (model.1).store(out, std::sync::atomic::Ordering::SeqCst);
+        turn = (!out).then(|| sam.writes(&format!("chat-{minute}"), now));
+        let beside = scheduler.tick();
+        assert_eq!((beside.tasks_ran, beside.habits_ran), (vec![], vec![]));
+        clock.advance(60_000);
+        now += 60_000;
+    }
+    turn.unwrap().set_ready(true);
     clock.advance(3 * 60_000);
     let after = scheduler.tick();
     assert_eq!(after.tasks_ran, ["late"]);
