@@ -248,8 +248,7 @@ fn patched(patch: &str) -> Vec<&str> {
         .collect()
 }
 
-/// What a turn that goes on is told when it last ran on another version than `now_on`. It stays
-/// true when a turn that was cut off once more reads it again.
+/// What a turn that goes on is told when it last ran on another version than `now_on`.
 fn moved(ran_on: Option<&str>, now_on: &str) -> Option<String> {
     let before = ran_on.filter(|before| *before != now_on)?;
     // Only a release has a tag, and with it a page that lists what changed.
@@ -260,11 +259,13 @@ fn moved(ran_on: Option<&str>, now_on: &str) -> Option<String> {
     let changes = match (release(before), release(now_on)) {
         (Some(was), Some(now)) => {
             let (what, older, newer) = if was < now {
-                ("What changed", before, now_on)
+                ("what changed", before, now_on)
             } else {
-                ("What you no longer have", now_on, before)
+                ("what you no longer have", now_on, before)
             };
-            format!(" {what}: https://github.com/ourostack/ouroboros/compare/{older}...{newer}")
+            format!(
+                " https://github.com/ourostack/ouroboros/compare/{older}...{newer} lists {what}."
+            )
         }
         _ => String::new(),
     };
@@ -436,10 +437,10 @@ mod tests {
         assert_eq!(moved(Some("v2-2.0.10"), "v2-2.0.10"), None);
         let said = moved(Some("v2-2.0.9"), "v2-2.0.10").unwrap();
         assert!(said.contains("from ouro-v2 v2-2.0.9 to v2-2.0.10 while"));
-        assert!(said.contains("What changed: ") && said.contains("/v2-2.0.9...v2-2.0.10]"));
+        assert!(said.contains("/v2-2.0.9...v2-2.0.10 lists what changed.]"));
         let back = moved(Some("v2-2.0.10"), "v2-2.0.9").unwrap();
         assert!(back.contains("from ouro-v2 v2-2.0.10 to v2-2.0.9 while"));
-        assert!(back.contains("no longer have: ") && back.contains("/v2-2.0.9...v2-2.0.10]"));
+        assert!(back.contains("/v2-2.0.9...v2-2.0.10 lists what you no longer have.]"));
         for own in ["0.1.0", "v2-2.0.9-dev"] {
             assert!(
                 !moved(Some(own), "v2-2.0.10").unwrap().contains("http"),

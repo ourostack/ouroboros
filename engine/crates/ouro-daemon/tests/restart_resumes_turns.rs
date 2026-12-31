@@ -489,7 +489,7 @@ fn a_daemon_that_lets_go_finishes_steps_and_the_next_one_goes_on_from_them() {
     // The one cut off in its first step ran on this version too. Have it be an older one.
     let ran_on = store.turn_ran_on(IN_CALL).unwrap();
     assert_eq!(ran_on.as_deref(), Some(ouro_daemon::ENGINE_VERSION));
-    store.note_turn_starts(IN_CALL, "v2-0.0.1").unwrap();
+    store.note_turn_runs(IN_CALL, "v2-0.0.1").unwrap();
 
     let (_daemon, model, _server) = start(&root, Arc::new(Stuck(None)));
     let give_up = Instant::now() + PATIENCE;

@@ -1355,7 +1355,8 @@ impl ArcStore {
         self.transaction(|tx| {
             tx.conn().execute(
                 "UPDATE inbound_journal SET payload = json_set(payload, '$.stepped', t.attempts, \
-                 '$.ran_on.attempt', t.attempts) \
+                 '$.ran_on.attempt', iif(json_extract(payload, '$.ran_on.attempt') \
+                 >= coalesce(json_extract(payload, '$.stepped'), 0), t.attempts, 0)) \
                  FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1 \
                  AND json_extract(payload, '$.stepped') IS NOT t.attempts",
                 params![inbound_key],
@@ -1364,23 +1365,26 @@ impl ArcStore {
         })
     }
 
-    /// Notes that the running attempt of turn `inbound_key` starts it from its message, on
-    /// `version`, so that one cut off in its first step is known to have run on it.
-    pub fn note_turn_starts(&self, inbound_key: &str, version: &str) -> Result<()> {
+    /// Notes that the running attempt of turn `inbound_key` runs on `version`, without counting a
+    /// step: when it starts from its message, and once what it was told or asked for is saved. A
+    /// call cut off after that ran on this version.
+    pub fn note_turn_runs(&self, inbound_key: &str, version: &str) -> Result<()> {
         self.transaction(|tx| {
             tx.conn().execute(
                 "UPDATE inbound_journal SET payload = json_set(payload, \
                  '$.ran_on', json_object('version', ?2, 'attempt', t.attempts)) \
-                 FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1",
+                 FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1 \
+                 AND (json_extract(payload, '$.ran_on.version') IS NOT ?2 \
+                 OR json_extract(payload, '$.ran_on.attempt') IS NOT t.attempts)",
                 params![inbound_key, version],
             )?;
             Ok(())
         })
     }
 
-    /// The version turn `inbound_key` last ran on, as far as the agent acted on it: where it
-    /// finished its last step, or where it started before its first. `None` when that isn't known,
-    /// as when a version that doesn't note it finished a step since.
+    /// The version turn `inbound_key` last ran on, as far as its saved history shows
+    /// ([`Self::note_turn_step`], [`Self::note_turn_runs`]). `None` when that isn't known, as when
+    /// a version that doesn't note it finished a step since.
     pub fn turn_ran_on(&self, inbound_key: &str) -> Result<Option<String>> {
         self.read_transaction(|tx| {
             let version = tx

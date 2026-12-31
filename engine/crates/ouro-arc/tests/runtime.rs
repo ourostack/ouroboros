@@ -247,7 +247,7 @@ fn a_turn_knows_the_version_it_last_acted_on() {
     };
     assert_eq!(ran_on(), None);
     next();
-    s.note_turn_starts("k", "v2-0.0.1").unwrap();
+    s.note_turn_runs("k", "v2-0.0.1").unwrap();
     assert_eq!(ran_on(), ran("v2-0.0.1"), "before its first step ends");
     // It goes on in another version, and is cut off or waits there before it does anything.
     next();
@@ -265,7 +265,11 @@ fn a_turn_knows_the_version_it_last_acted_on() {
         .execute(old, [])
         .unwrap();
     assert_eq!(ran_on(), None);
-    s.note_turn_step("k", "v2-0.0.2").unwrap();
+    // Nor does a wait after that bring back what was noted before it.
+    next();
+    s.note_turn_waits("k").unwrap();
+    assert_eq!(ran_on(), None);
+    s.note_turn_runs("k", "v2-0.0.2").unwrap();
     assert_eq!(ran_on(), ran("v2-0.0.2"));
 }
 
