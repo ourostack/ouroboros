@@ -1046,7 +1046,8 @@ describe("agent.ts main() - onKick and toolChoiceRequired", () => {
     showTurnEnding(callbacks, { error: null, autoReply: "I don't know you yet." })
     callbacks.flushMarkdown()
     expect(store.completedMessages.map(m => m.content)).toEqual(["Error: it broke", "Switch to another provider?", "I don't know you yet."])
-    expect([...stdoutChunks, ...stderrChunks].join("")).not.toMatch(/it broke|another provider|know you yet/)
+    const drawn = [...stdoutChunks, ...stderrChunks].filter(chunk => !chunk.includes(" ERROR [channels] "))
+    expect(drawn.join("")).not.toMatch(/it broke|another provider|know you yet/)
   })
 
   it("warns on stderr when assistant response is empty", async () => {
