@@ -419,6 +419,44 @@ impl StagerConfig {
     }
 }
 
+/// An activity's files, fetched.
+#[derive(Debug, Default)]
+pub struct Staged {
+    pub refs: Vec<AttachmentRef>,
+    pub errors: Vec<Value>,
+    /// Whether an error may be gone at the next try, such as no network just after a start.
+    pub may_pass: bool,
+}
+
+struct NotFetched {
+    reason: String,
+    may_pass: bool,
+}
+
+impl NotFetched {
+    fn for_now(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            may_pass: true,
+        }
+    }
+}
+
+impl From<String> for NotFetched {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            may_pass: false,
+        }
+    }
+}
+
+impl From<&str> for NotFetched {
+    fn from(reason: &str) -> Self {
+        reason.to_string().into()
+    }
+}
+
 pub struct Stager {
     cfg: StagerConfig,
     tokens: Arc<dyn TokenProvider>,
@@ -445,17 +483,20 @@ impl Stager {
     }
 
     /// Downloads each candidate; failures become structured errors rather than disappearing.
-    pub fn stage(&self, act: &Activity) -> (Vec<AttachmentRef>, Vec<Value>) {
+    pub fn stage(&self, act: &Activity) -> Staged {
         let key = sanitize(&activity_key(act), 48);
-        let mut refs = Vec::new();
-        let mut errors = Vec::new();
+        let mut staged = Staged::default();
         for (i, c) in candidates(act).into_iter().enumerate() {
             match self.fetch(&key, i, &c) {
-                Ok(r) => refs.push(r),
-                Err(reason) => errors.push(json!({"name": c.name, "reason": reason})),
+                Ok(r) => staged.refs.push(r),
+                Err(e) => {
+                    let error = json!({"name": c.name, "reason": e.reason});
+                    staged.errors.push(error);
+                    staged.may_pass |= e.may_pass;
+                }
             }
         }
-        (refs, errors)
+        staged
     }
 
     /// The type the bytes show, else the first named one (response, then Teams, then the
@@ -493,7 +534,7 @@ impl Stager {
         Ok(claimed)
     }
 
-    fn fetch(&self, key: &str, index: usize, c: &Candidate) -> Result<AttachmentRef, String> {
+    fn fetch(&self, key: &str, index: usize, c: &Candidate) -> Result<AttachmentRef, NotFetched> {
         use std::net::ToSocketAddrs;
         let declared = normalize_mime(&c.mime);
         if !url_allowed(&c.url, self.cfg.allow_loopback_http) {
@@ -503,7 +544,7 @@ impl Stager {
             host_and_port(&c.url).ok_or_else(|| "attachment url has invalid host".to_string())?;
         let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
             .to_socket_addrs()
-            .map_err(|_| "attachment host resolution failed".to_string())?
+            .map_err(|_| NotFetched::for_now("attachment host resolution failed"))?
             .collect();
         if addrs.is_empty() {
             return Err("attachment host returned no addresses".into());
@@ -527,7 +568,7 @@ impl Stager {
                 let token = self
                     .tokens
                     .token()
-                    .map_err(|e| format!("no bot token: {e}"))?;
+                    .map_err(|e| NotFetched::for_now(format!("no bot token: {e}")))?;
                 req = req.set("Authorization", &format!("Bearer {token}"));
             }
             match req.call() {
@@ -537,10 +578,16 @@ impl Stager {
                     self.tokens.invalidate();
                 }
                 Err(ureq::Error::Status(code, _)) => {
-                    return Err(format!("download answered HTTP {code}"));
+                    return Err(NotFetched {
+                        reason: format!("download answered HTTP {code}"),
+                        may_pass: matches!(code, 408 | 425 | 429 | 500..),
+                    });
                 }
                 Err(ureq::Error::Transport(t)) => {
-                    return Err(format!("download failed: {}", t.kind()));
+                    return Err(NotFetched::for_now(format!(
+                        "download failed: {}",
+                        t.kind()
+                    )));
                 }
             }
         };
@@ -550,23 +597,24 @@ impl Stager {
             .and_then(|v| v.parse::<u64>().ok())
             .is_some_and(|n| n > self.cfg.max_bytes)
         {
-            return Err(format!("larger than {} bytes", self.cfg.max_bytes));
+            return Err(format!("larger than {} bytes", self.cfg.max_bytes).into());
         }
         let mut body = Vec::new();
         resp.into_reader()
             .take(self.cfg.max_bytes.saturating_add(1))
             .read_to_end(&mut body)
-            .map_err(|e| format!("download failed: {}", e.kind()))?;
+            .map_err(|e| NotFetched::for_now(format!("download failed: {}", e.kind())))?;
         let size = u64::try_from(body.len()).unwrap_or(u64::MAX);
         if size > self.cfg.max_bytes {
-            return Err(format!("larger than {} bytes", self.cfg.max_bytes));
+            return Err(format!("larger than {} bytes", self.cfg.max_bytes).into());
         }
         let mime = self.resolve_mime(&declared, response_ct.as_deref(), &c.name, &body)?;
         let staged_name = ensure_extension(&c.name, &mime);
         let dir = self.cfg.dir.join(key);
         let path = dir.join(format!("{index}-{}", sanitize(&staged_name, 80)));
         // Whole or not at all: after a restart the agent may be reading the copy already there.
-        write_atomic(&path, &body).map_err(|e| format!("staging failed: {}", e.kind()))?;
+        write_atomic(&path, &body)
+            .map_err(|e| NotFetched::for_now(format!("staging failed: {}", e.kind())))?;
         Ok(AttachmentRef {
             handle: format!("attachment:teams:{key}-{index}"),
             mime,

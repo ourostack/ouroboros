@@ -88,7 +88,15 @@ impl WebhookServer {
         webhook: Arc<Webhook>,
         health: Arc<HealthSources>,
     ) -> std::io::Result<Self> {
-        Self::listen(TcpListener::bind(listen)?, move |request| {
+        Self::start_on(TcpListener::bind(listen)?, webhook, health)
+    }
+
+    pub(crate) fn start_on(
+        listener: TcpListener,
+        webhook: Arc<Webhook>,
+        health: Arc<HealthSources>,
+    ) -> std::io::Result<Self> {
+        Self::listen(listener, move |request| {
             serve(request, &webhook, &health);
         })
     }

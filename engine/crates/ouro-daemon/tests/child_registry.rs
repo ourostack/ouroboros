@@ -540,8 +540,8 @@ fn a_parent_hears_what_its_cut_off_child_already_did() {
     for part in [
         "`write_file`",
         "synthetic order",
-        "finished",
-        "check",
+        "(finished)",
+        "Check what they did",
         "arc_query",
         &id,
     ] {
