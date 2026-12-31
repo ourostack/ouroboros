@@ -2185,6 +2185,59 @@ fn a_live_lane_probe_reports_an_unreachable_provider() {
     }
 }
 
+/// The findings when `anthropic/x`, the fallback of both lanes' `copilot/m`, answers with `other`.
+fn found_beside_a_timeout(other: Result<u64, ModelError>) -> Vec<ouro_mind::Diagnostic> {
+    use ouro_daemon::providers::{LaneProbe, Unanswered, lane_probe_diagnostics};
+    let probe = |lane, provider: &str, model: &str, answered: Result<u64, ModelError>| LaneProbe {
+        lane,
+        provider: provider.into(),
+        model: model.into(),
+        fallback: provider == "anthropic",
+        answered: answered.map_err(|e| Unanswered {
+            why: e.to_string(),
+            cause: (&e).into(),
+        }),
+    };
+    let timed_out = || Err(ModelError::Unreachable("connection timed out".into()));
+    lane_probe_diagnostics(
+        "probe-agent",
+        &[
+            probe("outward", "copilot", "m", timed_out()),
+            probe("outward", "anthropic", "x", other),
+            probe("inner", "copilot", "m", timed_out()),
+        ],
+    )
+}
+
+#[test]
+fn a_machine_that_reaches_no_provider_is_one_finding_that_lists_the_models() {
+    let found = found_beside_a_timeout(Err(ModelError::Unreachable("connection timed out".into())));
+    let [d] = found.as_slice() else {
+        panic!("{found:?}")
+    };
+    assert_eq!(d.code, ouro_daemon::providers::NONE_REACHED);
+    assert!(d.message.contains("any of the 2 models"), "{d:?}");
+    assert!(d.message.contains("`copilot/m`, `anthropic/x`"), "{d:?}");
+    assert_eq!(d.message.matches("timed out").count(), 1, "{d:?}");
+    assert!(d.repair.contains("network connection"), "{d:?}");
+}
+
+#[test]
+fn a_model_out_of_reach_has_its_own_finding_when_another_provider_was_reached() {
+    let refused = ModelError::Unavailable("down".into());
+    for (other, count) in [(Ok(5), 1), (Err(refused), 2)] {
+        let found = found_beside_a_timeout(other);
+        assert_eq!(found.len(), count, "{found:?}");
+        assert_eq!(found[0].code, "lane_model_unanswered");
+        assert!(
+            found[0].message.starts_with(
+                "the `outward` lane's model and the `inner` lane's model `copilot/m` didn't answer"
+            ),
+            "{found:?}"
+        );
+    }
+}
+
 #[test]
 fn a_live_lane_probe_waits_for_a_provider_that_answers_with_503() {
     let transport = Arc::new(FakeTransport::new());
