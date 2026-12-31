@@ -366,7 +366,7 @@ fn says(kept: Option<&Kept>, installed_ms: u64, now_ms: u64) -> Line {
     } else if kept.says.starts_with("rejected:") || kept.says.starts_with("rolled-back:") {
         "wait for a newer release; `ouro update --check` shows what's available".into()
     } else {
-        format!("it is tried again within the hour; `{TOOL_NAME} update --at-lull` tries now")
+        "it is tried again within the hour, which clears this line; `ouro update` tries now".into()
     };
     Line {
         says: format!("the update at {when} failed: {}", kept.says),
@@ -560,7 +560,7 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         assert_eq!(home.run().unwrap(), "install-failed: npm said no");
         let red = says(kept(home.path()).as_ref(), 0, 2_000);
         assert!(!red.ok && red.says.contains("npm said no"), "{}", red.says);
-        assert!(red.fix.unwrap().contains("ouro-v2 update --at-lull"));
+        assert!(red.fix.unwrap().contains("`ouro update` tries now"));
 
         home.install(OLD_OURO);
         let said = home.run().unwrap();
@@ -623,7 +623,7 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         assert!(recovered.ok);
         let rows = [first, second, third, recovered]
             .map(|line| crate::doctor_report::row(&line, AREA.len()));
-        assert!(rows[2].contains("ouro-v2 update --at-lull"));
+        assert!(rows[2].contains("`ouro update` tries now"));
         assert!(rows[3].contains("green") && !rows[3].contains("Fix"));
         if std::env::var_os("GITHUB_ACTIONS").is_some() {
             use std::io::Write;

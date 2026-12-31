@@ -515,7 +515,20 @@ const NOT_THERE: &str = "(HTTP 404)";
 pub trait ReleaseTransport {
     fn get_json(&self, url: &str) -> Result<Value, String>;
     fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String>;
+    /// git's own list of `repo`'s `v2-*` tags.
+    fn tag_list(&self, repo: &str) -> Result<Vec<u8>, String> {
+        self.get_bytes(&tag_list_url(repo), MAX_API_BYTES)
+    }
 }
+
+fn tag_list_url(repo: &str) -> String {
+    format!("https://github.com/{repo}.git/git-upload-pack")
+}
+
+/// Asks git's protocol version 2 for the refs under `refs/tags/v2-`. The list without that prefix
+/// has every pull request in it: 606 KB against 12 KB (measured 2026-12-31), too much to read
+/// every minute.
+const LIST_V2_TAGS: &[u8] = b"0014command=ls-refs\n0001001dref-prefix refs/tags/v2-\n0000";
 
 /// Why `gh` gave no answer.
 #[derive(Debug)]
@@ -852,6 +865,21 @@ impl ReleaseTransport for HttpsReleaseTransport {
             .call()
             .map_err(|e| format!("download failed for `{url}`: {e}"))?;
         Self::read_capped(resp.into_reader(), max_bytes)
+    }
+
+    fn tag_list(&self, repo: &str) -> Result<Vec<u8>, String> {
+        let url = tag_list_url(repo);
+        self.validate_url(&url)?;
+        let resp = self
+            .agent
+            .post(&url)
+            .set("User-Agent", &self.user_agent)
+            .set("Git-Protocol", "version=2")
+            .set("Content-Type", "application/x-git-upload-pack-request")
+            .set("Accept", "application/x-git-upload-pack-result")
+            .send_bytes(LIST_V2_TAGS)
+            .map_err(|e| format!("could not read the tags at `{url}`: {e}"))?;
+        Self::read_capped(resp.into_reader(), MAX_API_BYTES)
     }
 }
 
@@ -1651,7 +1679,7 @@ fn latest_release(transport: &dyn ReleaseTransport, repo: &str) -> Result<Releas
         });
     match listed {
         Ok(found) => found.ok_or_else(|| NO_RELEASES.into()),
-        Err(refused) => newest_tagged_release(transport, repo)
+        Err(refused) => newest_tagged_release(transport, repo, |_| true)
             .and_then(|found| found.ok_or_else(|| NO_RELEASES.into()))
             .map_err(|e| format!("{refused}; its tag list didn't help either: {e}")),
     }
@@ -1690,21 +1718,45 @@ fn release_for(
     }
 }
 
-/// The newest published `v2-*` release, by the list every `git fetch` reads. GitHub gives anyone 60
-/// API requests an hour per internet address, shared by every program behind it; this list and
-/// release files are outside that count and need no sign-in.
+/// The newest published `v2-*` release that `wanted` accepts, by the list every `git fetch` reads.
+/// GitHub gives anyone 60 API requests an hour per internet address, shared by every program behind
+/// it; this list and release files are outside that count and need no sign-in.
 fn newest_tagged_release(
     transport: &dyn ReleaseTransport,
     repo: &str,
+    wanted: impl Fn(&str) -> bool,
 ) -> Result<Option<ReleaseMeta>, String> {
-    let url = format!("https://github.com/{repo}.git/info/refs?service=git-upload-pack");
-    let refs = transport.get_bytes(&url, MAX_API_BYTES)?;
-    let refs = String::from_utf8_lossy(&refs);
-    let tags = newest_first(
-        refs.lines()
+    let list = transport.tag_list(repo)?;
+    let list = String::from_utf8_lossy(&list);
+    // git ends the list with this, so one without it was cut short or is an error.
+    if !list.ends_with("0000") {
+        return Err("GitHub's tag list was incomplete".into());
+    }
+    let mut tags = newest_first(
+        list.lines()
             .filter_map(|line| line.split_once(' ').map(|(_, name)| name)),
     );
+    tags.retain(|tag| wanted(tag));
     newest_published(&tags, |tag| tagged_release(transport, repo, tag))
+}
+
+/// The newest published release, when it is newer than `installed` and has files for `target`. It
+/// asks GitHub's API nothing, so it can be asked every minute. A build without a release's version
+/// never updates by itself.
+pub(crate) fn newer_release(
+    transport: &dyn ReleaseTransport,
+    installed: Option<&str>,
+    target: ReleaseTarget,
+) -> Result<Option<String>, String> {
+    let Some(installed) = installed.filter(|tag| parse_version(tag).is_some()) else {
+        return Ok(None);
+    };
+    let newer = |tag: &str| is_newer(installed, tag);
+    let Some(release) = newest_tagged_release(transport, DEFAULT_REPO, newer)? else {
+        return Ok(None);
+    };
+    select_assets(&release, target)?;
+    Ok(Some(release.tag_name))
 }
 
 /// `tag`'s release, by the addresses GitHub gives its files. `None` when it has no published
@@ -1911,9 +1963,7 @@ fn run_update_beside(
         },
     };
     if pinned.is_some_and(|(tag, _)| tag != release.tag_name) {
-        return Err(
-            "the waiting release changed; its priority will be checked on the next run".into(),
-        );
+        return Err("the waiting release changed; its priority is checked at the next look".into());
     }
     let (archive_asset, checksums_asset) = match select_assets(&release, opts.target) {
         Ok(assets) => assets,
@@ -2437,22 +2487,17 @@ mod tests {
     /// published release.
     fn tagged_files(tags: &[&str], published: &str, archive: &[u8]) -> BTreeMap<String, Vec<u8>> {
         let sha = "1".repeat(40);
-        let mut refs = format!(
-            "001e# service=git-upload-pack\n00000159{sha} HEAD\0multi_ack agent=git/github\n"
-        );
+        let mut refs = String::new();
         for tag in tags {
-            refs += &format!("0041{sha} refs/tags/{tag}\n0044{sha} refs/tags/{tag}^{{}}\n");
+            refs += &format!("0041{sha} refs/tags/{tag}\n");
         }
-        refs += &format!("0041{sha} refs/tags/v0.1.0-alpha.2437\n0000");
+        refs += "0000";
         let site = format!("https://github.com/{DEFAULT_REPO}");
         let files = format!("{site}/releases/download/{published}");
         let name = current_target().unwrap().archive_name(published);
         let sums = format!("{}  {name}\n", sha256_hex(archive));
         BTreeMap::from([
-            (
-                format!("{site}.git/info/refs?service=git-upload-pack"),
-                refs.into_bytes(),
-            ),
+            (tag_list_url(DEFAULT_REPO), refs.into_bytes()),
             (format!("{files}/{CHECKSUMS_ASSET_NAME}"), sums.into_bytes()),
             (format!("{files}/{name}"), archive.to_vec()),
         ])
@@ -2479,6 +2524,49 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| format!("download failed for `{url}`: {url}: status code {status}"))
         }
+    }
+
+    #[test]
+    fn a_look_reads_only_the_tags_and_the_files_of_newer_ones() {
+        let target = current_target().unwrap();
+        let look = |tags: &[&str], installed: Option<&str>| {
+            let github = Refusing {
+                files: tagged_files(tags, "v2-2.0.10", b"archive"),
+                down: false,
+                asked: Default::default(),
+            };
+            let found = newer_release(&github, installed, target);
+            (found, github.asked.into_inner())
+        };
+        // 2.0.11 is tagged and its files aren't up yet.
+        let tags = ["v2-2.0.9", "v2-2.0.11", "v2-2.0.10"];
+        let (found, asked) = look(&tags, Some("v2-2.0.9"));
+        assert_eq!(found, Ok(Some("v2-2.0.10".into())));
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        let (found, asked) = look(&tags[..1], Some("v2-2.0.9"));
+        assert_eq!((found, asked.len()), (Ok(None), 1));
+        assert_eq!(look(&tags, None), (Ok(None), vec![]));
+
+        let mut files = tagged_files(&tags, "v2-2.0.10", b"archive");
+        let list = files.get_mut(&tag_list_url(DEFAULT_REPO)).unwrap();
+        list.truncate(90);
+        let cut = Refusing {
+            files,
+            down: false,
+            asked: Default::default(),
+        };
+        let err = newer_release(&cut, Some("v2-2.0.9"), target).unwrap_err();
+        assert!(err.contains("incomplete"), "{err}");
+    }
+
+    #[test]
+    #[ignore = "asks GitHub"]
+    fn github_lists_the_v2_tags_to_someone_who_is_not_signed_in() {
+        let transport = HttpsReleaseTransport::new("v2-2.0.0").with_github_token(None);
+        let list = transport.tag_list(DEFAULT_REPO).unwrap();
+        assert!(list.len() < 100_000, "{} bytes", list.len());
+        let found = newer_release(&transport, Some("v2-2.0.0"), current_target().unwrap());
+        assert!(found.unwrap().is_some());
     }
 
     #[test]
