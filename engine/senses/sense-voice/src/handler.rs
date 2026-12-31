@@ -12,7 +12,8 @@ use crate::capabilities_of;
 use crate::dial::{Dialer, OUTCOME_WAIT, PlacedCall};
 use crate::opening::{Called, Due, Opening};
 use crate::outbox::Outbox;
-use crate::talk::{Act, THEM, Talk, WRITTEN, own_id};
+use crate::talk::{Act, THEM, Talk, WRITTEN, own_id, strings};
+use crate::twilio::{their_words, voice_says};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
     ActionRequest, ActionResult, Capabilities, DeliveryReceipt, HealthStatus, InboundParams,
@@ -26,6 +27,7 @@ use ouro_voice_sense::reconnect::{AudioChunk, LinkState, RealtimeSessionManager,
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -243,6 +245,8 @@ pub struct ActiveCallState {
     placed: bool,
     /// Its first words, until they've been said and answered.
     opening: Option<Opening>,
+    /// On a call the model waits to talk on: whether the host lets them in, once it says.
+    let_in: Option<Receiver<bool>>,
     /// How often the agent has been put on the line. 0 at the end means they heard nothing.
     replies: u32,
 }
@@ -332,6 +336,17 @@ impl VoiceHandler {
 
     pub(crate) fn belongs_to(&self, agent_id: &str) {
         let _ = self.agent_id.set(agent_id.into());
+    }
+
+    fn agent(&self) -> &str {
+        self.agent_id.get().map_or("", String::as_str)
+    }
+
+    /// The model is to hold the call `call_id` by itself.
+    fn model_holds(&self, call_id: &str, talk: Talk) {
+        let mut talks = lock(&self.talks);
+        talks.retain(|_, talk| !talk.is_forgotten(Instant::now()));
+        talks.insert(call_id.into(), talk);
     }
 
     /// What the sense can do now.
@@ -460,6 +475,53 @@ impl VoiceHandler {
                 }
             }
         }
+    }
+
+    /// Asks the caller's own session what the model wants to know, on a call to the agent.
+    pub(crate) fn ask_when_due(&self, client: &Arc<SenseClient>, call_id: &str) {
+        let now = Instant::now();
+        // Asked every few milliseconds, so it wakes nobody.
+        let asked = lock(&self.talks).get_mut(call_id).and_then(|talk| {
+            let (id, question, said) = talk.question(now)?;
+            let key = format!("voice:ask:{call_id}:{id}");
+            let text = format!(
+                "[your voice asks: \"{question}\" What you write next goes to it as the answer, so look first if you need to. Said on the call since you last heard:]"
+            );
+            Some(voice_says(call_id, talk.caller()?, key, text, &said, now_ms()))
+        });
+        if let Some(message) = asked {
+            self.outbox.send(client, message);
+        }
+    }
+
+    /// The call is over: on a call to the agent, the caller's session gets all that was said.
+    pub(crate) fn tell_the_end(&self, client: &Arc<SenseClient>, call_id: &str) {
+        let over = {
+            let mut talks = lock(&self.talks);
+            // The words of a call the agent made wait for whoever follows it.
+            let theirs = |talk: &Talk| talk.caller().is_some();
+            match talks.get(call_id).is_some_and(theirs) {
+                true => talks.remove(call_id),
+                false => None,
+            }
+        };
+        let news = over.as_ref().and_then(|talk| talk.news(Instant::now()));
+        let (Some(news), Some(caller)) = (news, over.as_ref().and_then(Talk::caller)) else {
+            return;
+        };
+        let how = match news["ended_by"].as_str() {
+            Some(THEM) => "they hung up",
+            Some("you") => "you hung up",
+            _ => "the connection was lost",
+        };
+        let text = format!(
+            "[the call is over after {} seconds: {how}. Nobody hears a reply here. If something was agreed, or somebody has to know, see to it now. All that was said:]",
+            news["seconds"]
+        );
+        let key = format!("voice:over:{call_id}");
+        let said = strings(&news["said"]);
+        let message = voice_says(call_id, caller, key, text, &said, now_ms());
+        self.outbox.send(client, message);
     }
 
     /// Gives the model the agent's answer, if there is one. Without one, waits until the call has
@@ -616,12 +678,8 @@ impl VoiceHandler {
             )?;
             // Before they can pick up, which is what looks for it.
             if let Some(words) = words.filter(|_| follow && self.control.talks()) {
-                let now = Instant::now();
-                let agent_id = self.agent_id.get().map_or("", String::as_str);
-                let talk = Talk::new(agent_id, to, &words, why, asked_as, now);
-                let mut talks = lock(&self.talks);
-                talks.retain(|_, talk| !talk.is_forgotten(now));
-                talks.insert(placed.call_sid.clone(), talk);
+                let talk = Talk::new(self.agent(), to, &words, why, asked_as, Instant::now());
+                self.model_holds(&placed.call_sid, talk);
             }
             Ok(placed)
         };
@@ -662,6 +720,7 @@ impl VoiceHandler {
                 Some(digit) => talk.pressed(digit),
                 None => talk.connected(Instant::now()),
             }
+            talk.caller().is_some()
         });
         if talks.is_some() && params.transport_meta["dtmf_digit"].is_string() {
             return;
@@ -672,11 +731,48 @@ impl VoiceHandler {
                 params.transport_meta["admitted"] = json!(true);
             }
             if let Some(opening) = &mut call.opening {
+                // The host's answer says whether the model may talk to them, so it isn't held.
+                if talks == Some(true) {
+                    let accepted = self.outbox.send_and_hear(client, params.clone());
+                    call.let_in = Some(accepted);
+                }
                 opening.hold(params);
                 return;
             }
         }
         self.outbox.send(client, params);
+    }
+
+    /// Lets the model talk to a caller once the host has let them in. One it doesn't is a call
+    /// without the model from then on: the host hears all they say, and ends it.
+    fn hear_from_host(&self, client: &Arc<SenseClient>, call_id: &str) {
+        let answer = {
+            let mut calls = lock(&self.calls);
+            let call = calls.get_mut(call_id);
+            let Some(answer) = call.and_then(|c| c.let_in.as_ref().map(Receiver::try_recv)) else {
+                return;
+            };
+            answer
+        };
+        match answer {
+            Err(TryRecvError::Empty) => return,
+            Ok(true) => {
+                self.talk(call_id, |talk| talk.let_in(Instant::now()));
+            }
+            Ok(false) | Err(TryRecvError::Disconnected) => {
+                let talk = lock(&self.talks).remove(call_id);
+                for (item, words) in talk.iter().flat_map(Talk::theirs) {
+                    let caller = talk.as_ref().and_then(Talk::caller).unwrap_or_default();
+                    self.deliver(
+                        client,
+                        &their_words(call_id, caller, &item, words, now_ms()),
+                    );
+                }
+            }
+        }
+        if let Some(call) = lock(&self.calls).get_mut(call_id) {
+            call.let_in = None;
+        }
     }
 
     /// Waits until everything given to [`Self::deliver`] was taken by the host or logged.
@@ -723,6 +819,7 @@ impl VoiceHandler {
             caller_audio_failing: false,
             placed: false,
             opening: None,
+            let_in: None,
             replies: 0,
         };
         lock(&self.calls).insert(call_id.into(), state);
@@ -736,10 +833,18 @@ impl VoiceHandler {
     }
 
     /// Gives a call its first words, to be said without a turn. `called` is who the agent phoned.
-    pub(crate) fn open_with(&self, call_id: &str, text: String, called: Option<Called>) {
+    /// Says whether the model is to talk to a caller after them.
+    pub(crate) fn open_with(&self, call_id: &str, text: String, called: Option<Called>) -> bool {
+        let caller = self.caller_external_id(call_id);
+        let caller = caller.filter(|_| called.is_none() && self.control.talks());
+        if let Some(caller) = &caller {
+            let talk = Talk::from_caller(self.agent(), caller, &text, Instant::now());
+            self.model_holds(call_id, talk);
+        }
         if let Some(call) = lock(&self.calls).get_mut(call_id) {
             call.opening = Some(Opening::new(text, called));
         }
+        caller.is_some()
     }
 
     pub(crate) fn get_ready(&self, text: &str) {
@@ -748,6 +853,7 @@ impl VoiceHandler {
 
     /// Says the opening once it is due, and hands the agent the call once they've answered it.
     pub(crate) fn open_when_due(&self, client: &Arc<SenseClient>, call_id: &str) {
+        self.hear_from_host(client, call_id);
         let talks = lock(&self.talks).contains_key(call_id);
         let (text, waited) = {
             let mut calls = lock(&self.calls);
@@ -1023,15 +1129,23 @@ impl VoiceHandler {
         self.until_heard(call_id)?;
         if let Some(words) = last_words {
             let id = format!("last:{call_id}:{}", now_ms());
-            let said = self.speak_through_floor(call_id, &id, &without_code(words))?;
+            let words = without_code(words);
+            let said = self.speak_through_floor(call_id, &id, &words)?;
             if matches!(said, Speech::Held(_)) {
                 return Err(still_open("they were talking"));
             }
-            self.until_heard(call_id)?;
-            let calls = lock(&self.calls);
-            if calls.get(call_id).and_then(|c| c.cut_short.as_ref()) == Some(&id) {
-                return Err(still_open("the voice model broke off"));
+            self.talk(call_id, |talk| talk.last_words(&id, &words));
+            let heard = self.until_heard(call_id).and_then(|()| {
+                let calls = lock(&self.calls);
+                match calls.get(call_id).and_then(|c| c.cut_short.as_ref()) == Some(&id) {
+                    true => Err(still_open("the voice model broke off")),
+                    false => Ok(()),
+                }
+            });
+            if heard.is_err() {
+                self.talk(call_id, |talk| talk.last_words_cut(&id));
             }
+            heard?;
         }
         let turn = self.speech_turn(call_id)?;
         // A reply that got in first is heard out too, so nothing the caller might talk over is
@@ -1402,7 +1516,19 @@ impl SenseHandler for VoiceHandler {
         {
             return Ok(r.clone());
         }
-        match self.speak_through_floor(&p.conversation_id, &response_id, &without_code(&p.text))? {
+        // On a call the model holds, it is told: they hear what it makes of it.
+        let told = self.talk(&p.conversation_id, |talk| {
+            talk.reply(&p.idempotency_key, &p.text, Instant::now())
+        });
+        let done = match told.flatten() {
+            Some(true) => Speech::Spoken,
+            Some(false) => return Err(RpcError::call_ended()),
+            None => {
+                let text = without_code(&p.text);
+                self.speak_through_floor(&p.conversation_id, &response_id, &text)?
+            }
+        };
+        match done {
             Speech::Spoken => {
                 let receipt = DeliveryReceipt {
                     external_message_id: response_id,
@@ -1433,7 +1559,7 @@ impl SenseHandler for VoiceHandler {
 mod tests {
     use super::*;
     use ouro_sense_sdk::NullSink;
-    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::mpsc::{Sender, channel};
 
     /// Says when somebody talks over a reply, and stops it only when told to.
     struct SlowToStop {

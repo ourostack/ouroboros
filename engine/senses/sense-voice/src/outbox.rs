@@ -3,13 +3,19 @@
 
 use crate::handler::{ShutdownSignal, lock};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_sense_sdk::{ClientError, InboundParams, ReconnectPolicy, SenseClient, now_ms};
+use ouro_sense_sdk::{
+    ClientError, InboundAck, InboundParams, ReconnectPolicy, SenseClient, now_ms,
+};
 use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+
+/// A message, and who waits to hear whether the host accepts it.
+type Waiting = (InboundParams, Option<Sender<bool>>);
 
 pub(crate) struct Outbox {
     /// Words not yet sent, by call. A call is here exactly while a thread is sending for it.
-    waiting: Mutex<HashMap<String, VecDeque<InboundParams>>>,
+    waiting: Mutex<HashMap<String, VecDeque<Waiting>>>,
     /// Woken when a call has nothing left to send.
     settled: Condvar,
     telemetry: Arc<dyn TelemetrySink>,
@@ -27,13 +33,29 @@ impl Outbox {
     }
 
     pub(crate) fn send(self: &Arc<Self>, client: &Arc<SenseClient>, params: InboundParams) {
-        let call_id = params.conversation_id.clone();
+        self.queue(client, (params, None));
+    }
+
+    /// As [`Self::send`]. Brings what the host's acknowledgement says of whoever wrote it, once it
+    /// comes: whether they may talk to the agent. Closes without a word if the host never takes it.
+    pub(crate) fn send_and_hear(
+        self: &Arc<Self>,
+        client: &Arc<SenseClient>,
+        params: InboundParams,
+    ) -> Receiver<bool> {
+        let (accepts, accepted) = channel();
+        self.queue(client, (params, Some(accepts)));
+        accepted
+    }
+
+    fn queue(self: &Arc<Self>, client: &Arc<SenseClient>, message: Waiting) {
+        let call_id = message.0.conversation_id.clone();
         let mut waiting = lock(&self.waiting);
         if let Some(queue) = waiting.get_mut(&call_id) {
-            queue.push_back(params);
+            queue.push_back(message);
             return;
         }
-        waiting.insert(call_id.clone(), VecDeque::from([params]));
+        waiting.insert(call_id.clone(), VecDeque::from([message]));
         let (outbox, client) = (Arc::clone(self), Arc::downgrade(client));
         std::thread::spawn(move || outbox.drain(&client, &call_id));
     }
@@ -57,11 +79,14 @@ impl Outbox {
                 }
                 next
             };
-            let Some(params) = next else {
+            let Some((params, accepts)) = next else {
                 return;
             };
-            if let Err(error) = self.send_until_taken(client, &params) {
-                self.log("inbound_refused", Level::Error, &params, &error);
+            match self.send_until_taken(client, &params) {
+                Ok(ack) => {
+                    let _ = accepts.map(|accepts| accepts.send(ack.accepted));
+                }
+                Err(error) => self.log("inbound_refused", Level::Error, &params, &error),
             }
         }
     }
@@ -72,11 +97,11 @@ impl Outbox {
         &self,
         client: &Weak<SenseClient>,
         params: &InboundParams,
-    ) -> Result<(), ClientError> {
+    ) -> Result<InboundAck, ClientError> {
         let mut told = false;
         loop {
             let error = match client.upgrade().map(|c| c.send_inbound(params)) {
-                Some(Ok(_)) => return Ok(()),
+                Some(Ok(ack)) => return Ok(ack),
                 Some(Err(error)) => error,
                 None => return Err(ClientError::NotConnected),
             };

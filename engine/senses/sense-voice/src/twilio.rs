@@ -301,18 +301,21 @@ pub(crate) fn process_media_stream_frame(
                 Some(call) => call.opening.clone(),
                 None => cfg.greeting.clone(),
             };
+            let mut connected = connected_text(placed.as_ref());
             if let Some(opening) = opening {
                 let called = placed.as_ref().map(|call| Called {
                     to: call.to.clone(),
                     purpose: call.purpose.clone(),
                 });
-                handler.open_with(&rec.call_id, opening, called);
+                if handler.open_with(&rec.call_id, opening.clone(), called) {
+                    connected = voice_talks_text(&opening);
+                }
             }
             inbound(caller_inbound(
                 &rec.call_id,
                 &rec.caller_external_id,
                 format!("voice:connected:{}", rec.call_id),
-                connected_text(placed.as_ref()),
+                connected,
                 now,
                 json!({
                     "call_id": rec.call_id,
@@ -430,6 +433,52 @@ fn connected_text(placed: Option<&Answered>) -> String {
             )
         }
     }
+}
+
+/// What the agent hears when somebody rings and the voice model talks to them by itself.
+fn voice_talks_text(opening: &str) -> String {
+    format!(
+        "[call connected. Your voice is holding this call by itself, and has said: \"{opening}\" What you write here goes to your voice, not to them, and it may tell them any of it. In a sentence or two, tell it who this is and what they may want, or rest. It asks you here for whatever it needs, and once the call is over you get everything that was said.]"
+    )
+}
+
+/// What the caller said as the model's item `item_id`.
+pub(crate) fn their_words(
+    call_id: &str,
+    caller: &str,
+    item_id: &str,
+    words: String,
+    now: u64,
+) -> InboundParams {
+    caller_inbound(
+        call_id,
+        caller,
+        format!("voice:tx:{call_id}:{item_id}"),
+        words,
+        now,
+        json!({
+            "call_id": call_id,
+            "item_id": item_id,
+            "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
+        }),
+    )
+}
+
+/// What the voice has for the agent on a call it holds: `text`, and what was `said`. Those are the
+/// caller's own words too, so they come apart from it.
+pub(crate) fn voice_says(
+    call_id: &str,
+    caller: &str,
+    key: String,
+    text: String,
+    said: &[String],
+    now: u64,
+) -> InboundParams {
+    let meta = json!({"call_id": call_id, "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST});
+    let mut message = caller_inbound(call_id, caller, key, text, now, meta);
+    let text = said.join("\n");
+    message.content_blocks.push(ContentBlock::Text { text });
+    message
 }
 
 /// A `sense.inbound` from the caller on a phone call.
