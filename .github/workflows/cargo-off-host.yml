@@ -32,6 +32,8 @@ permissions:
 jobs:
   cargo:
     runs-on: ${{ inputs.os }}
+    outputs:
+      cargo_exit_code: ${{ steps.cargo.outputs.exit_code }}
     env:
       # The same flags as rust-v2.yml, or its cached build doesn't count.
       RUSTFLAGS: "-C debuginfo=0"
@@ -55,6 +57,7 @@ jobs:
           restore-keys: rust-v2-${{ inputs.os }}-
 
       - name: cargo
+        id: cargo
         shell: bash
         working-directory: ${{ inputs.dir }}
         env:
@@ -69,9 +72,23 @@ jobs:
           [ -z "$SIM_SEEDS" ] || export OURO_SIM_SEEDS="$SIM_SEEDS"
           args=()
           while IFS= read -r -d '' arg; do args+=("${arg//@root@/$GITHUB_WORKSPACE}"); done < <(jq -j '.[] + "\u0000"' <<< "$ARGS")
-          # engine/tools/cargo reads cargo's exit code from the last line. The run itself fails only
-          # when the runner does, because GitHub emails the owner about every failed run.
+          # engine/tools/cargo reads cargo's exit code from the last line.
           echo "@@cargo-begin $GITHUB_WORKSPACE"
           code=0
           cargo "${args[@]}" 2>&1 || code=$?
+          printf 'exit_code=%s\n' "$code" >> "$GITHUB_OUTPUT"
           printf '\n@@cargo-end %s\n' "$code"
+
+  cargo-failed:
+    name: cargo failed
+    needs: cargo
+    if: needs.cargo.outputs.cargo_exit_code != '0'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report cargo failure
+        env:
+          CARGO_EXIT_CODE: ${{ needs.cargo.outputs.cargo_exit_code }}
+        run: |
+          echo "::error::cargo exited with status $CARGO_EXIT_CODE"
+          exit "$CARGO_EXIT_CODE"
