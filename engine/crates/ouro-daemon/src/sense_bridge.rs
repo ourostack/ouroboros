@@ -22,7 +22,7 @@ use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_digest};
 use ouro_sense_host::friends::BundleFriends;
-use ouro_sense_host::host::{CHECK_IMESSAGE, Host, HostParts, Said, Told};
+use ouro_sense_host::host::{CHECK_IMESSAGE, Host, HostParts, Refusal, Said, Told};
 use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::preview::Ffmpeg;
@@ -1426,7 +1426,7 @@ pub(crate) fn senses_with_pauses(
             "disabled".into()
         };
         let sense_paused = paused || is_sense_paused(name);
-        entries.push(json!({
+        let mut entry = json!({
             "id": name,
             "name": name,
             "status": status,
@@ -1434,7 +1434,13 @@ pub(crate) fn senses_with_pauses(
             "enabled": sc.enabled,
             "connected": connected,
             "health": health,
-        }));
+        });
+        match host.and_then(|h| h.refuses(name)) {
+            Some(Refusal::Has(machine)) => entry["moved_to"] = json!(machine),
+            Some(Refusal::Unsure) => entry["may_have_moved"] = json!(true),
+            None => {}
+        }
+        entries.push(entry);
     }
     json!({
         "paused": paused,

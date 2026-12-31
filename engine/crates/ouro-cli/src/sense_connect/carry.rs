@@ -238,6 +238,7 @@ pub(super) fn bring_to(
             what(&Connect {
                 asked: String::new(),
                 bringing: Some(&later),
+                brought: true,
                 ..*here
             });
         });
@@ -442,16 +443,17 @@ impl Connect<'_> {
     /// Sets this channel up from `record`, unless another computer has it.
     fn bring(&self, record: Option<&Value>) -> Brought {
         let channel = self.channel;
+        let stays = |machine: String| {
+            let text = format!(
+                "it stays on {machine}, which has it now. Once `{}` no longer runs there, run `{}` again.",
+                self.agent,
+                command(self.bundle)
+            );
+            Brought::new(channel, "elsewhere", text)
+        };
         match self.elsewhere() {
             Err(stop) => return Brought::stopped(channel, stop),
-            Ok(Some(machine)) => {
-                let text = format!(
-                    "it stays on {machine}, which has it now. Once `{}` no longer runs there, run `{}` again.",
-                    self.agent,
-                    command(self.bundle)
-                );
-                return Brought::new(channel, "elsewhere", text);
-            }
+            Ok(Some(machine)) => return stays(machine),
             Ok(None) => {}
         }
         let Some(record) = record else {
@@ -467,7 +469,12 @@ impl Connect<'_> {
                 ),
             );
         };
-        Brought::of(channel, self.from(record))
+        let did = self.from(record);
+        // Another computer brought it at the same moment, and was first.
+        match self.theirs.take() {
+            Some(machine) => stays(machine),
+            None => Brought::of(channel, did),
+        }
     }
 
     fn from(&self, record: &Value) -> Result<ExecResult, Stop> {

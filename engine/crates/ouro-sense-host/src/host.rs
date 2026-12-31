@@ -65,7 +65,7 @@ use std::time::{Duration, Instant};
 // The host's own store of approvals and the decisions turns made on them.
 #[path = "copies.rs"]
 mod copies;
-pub use copies::{Copies, Say};
+pub use copies::{Copies, Refusal, Say};
 
 #[path = "asks.rs"]
 mod asks;
@@ -797,6 +797,8 @@ struct Inner {
     queued: AtomicUsize,
     /// The agent's other copies, when it may have any.
     copies: OnceLock<Arc<dyn Copies>>,
+    /// Why each sense was last turned away.
+    refused: Mutex<HashMap<String, Refusal>>,
     /// Messages waiting until this copy knows it is the one to answer, with when each came.
     held: Mutex<Vec<Job>>,
     /// Late files being opened, by key.
@@ -1113,6 +1115,7 @@ impl Host {
                 active_keys: Mutex::new(HashSet::new()),
                 queued: AtomicUsize::new(0),
                 copies: OnceLock::new(),
+                refused: Mutex::new(HashMap::new()),
                 held: Mutex::new(Vec::new()),
                 unheard: Mutex::new(HashSet::new()),
                 cannot_open: Mutex::new(String::new()),
@@ -2454,6 +2457,9 @@ impl Host {
         if hello.protocol_version.split('.').next() != Some("1") {
             return reject(&mut out, code::UNSUPPORTED, "unsupported protocol version");
         }
+        if let Some(why) = self.turned_away(&hello.sense_id) {
+            return reject(&mut out, code::FORBIDDEN, &why.to_string());
+        }
         let mut limits = self.inner.config.limits.clone();
         limits.max_inflight = limits.max_inflight.min(hello.max_inflight.max(1));
         let nonce = self.new_nonce(&hello.sense_id);
@@ -2465,7 +2471,12 @@ impl Host {
             paused,
             outbound_recovery: hello.sense_id == "imessage",
         };
-        let link = Arc::new(SenseLink::new(
+        let (inner, sense) = (Arc::downgrade(&self.inner), hello.sense_id.clone());
+        let refused = move || {
+            let inner = inner.upgrade();
+            inner.is_some_and(|i| i.copies.get().is_some_and(|c| c.refuses(&sense).is_some()))
+        };
+        let link = SenseLink::new(
             &hello.sense_id,
             hello.capabilities,
             limits,
@@ -2473,7 +2484,8 @@ impl Host {
             out,
             closer,
             paused,
-        ));
+        );
+        let link = Arc::new(link.refused_when(refused));
         // Snapshot pre-existing crash recovery synchronously BEFORE answering handshake so
         // newly arriving inbound frames can never be double-enqueued by `recover_incomplete`.
         let (retries, replays) = self.plan_recovery(&hello.sense_id);
@@ -2586,6 +2598,10 @@ impl Host {
         std::thread::spawn(move || {
             while link.is_open() {
                 std::thread::sleep(beat.min(Duration::from_secs(1)));
+                if host.turned_away(&link.sense_id).is_some() {
+                    link.close();
+                    return;
+                }
                 let silent = link.silent_for();
                 if silent > limit && link.is_open() {
                     let (stop, cancel) = std::sync::mpsc::channel();
@@ -2626,6 +2642,12 @@ impl Host {
     }
 
     fn on_frame(&self, link: &Arc<SenseLink>, frame: Frame) {
+        // Unanswered, a message stays with its service for the computer that has the channel. What
+        // became of something sent before is still worth knowing.
+        if !matches!(frame, Frame::Response { .. }) && self.turned_away(&link.sense_id).is_some() {
+            link.close();
+            return;
+        }
         match frame {
             Frame::Request {
                 id,

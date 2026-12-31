@@ -30,8 +30,33 @@ pub enum Say {
     Done,
 }
 
+/// Why a sense may not be connected here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The computer with this name has the channel.
+    Has(String),
+    /// This computer was away, and can't tell yet whether another took the channel.
+    Unsure,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Has(name) => write!(f, "{name} has this channel now"),
+            Self::Unsure => write!(
+                f,
+                "this computer was away, and can't tell yet whether another has this channel now"
+            ),
+        }
+    }
+}
+
 /// What a copy of the agent knows of its other copies.
 pub trait Copies: Send + Sync {
+    /// Why `sense` takes no messages here and sends none, when it doesn't.
+    fn refuses(&self, _sense: &str) -> Option<Refusal> {
+        None
+    }
     /// A sense connected here: the other copies are told at once.
     fn connected(&self) {}
     /// Whether no other copy is around, so there is nothing to ask.
@@ -58,6 +83,32 @@ impl Host {
     /// Tells this host about the agent's other copies.
     pub fn set_copies(&self, copies: Arc<dyn Copies>) {
         let _ = self.inner.copies.set(copies);
+    }
+
+    /// Why `sense` may not be connected here, when it may not.
+    pub fn refuses(&self, sense: &str) -> Option<Refusal> {
+        self.inner.copies.get()?.refuses(sense)
+    }
+
+    /// Whether `sense` is turned away, which is logged once for each reason.
+    pub(super) fn turned_away(&self, sense: &str) -> Option<Refusal> {
+        let why = self.refuses(sense);
+        let mut told = lock(&self.inner.refused);
+        let Some(why) = why else {
+            told.remove(sense);
+            return None;
+        };
+        if told.insert(sense.into(), why.clone()).as_ref() != Some(&why) {
+            drop(told);
+            self.emit(
+                "turned_away",
+                Level::Info,
+                &[("sense_id", json!(sense)), ("why", json!(why.to_string()))],
+            );
+        }
+        // Nothing is wrong with it, so nobody needs to bring it back.
+        lock(&self.inner.silent).remove(sense);
+        Some(why)
     }
 
     /// Admits a job now, or holds it while another copy may be the one to answer it.

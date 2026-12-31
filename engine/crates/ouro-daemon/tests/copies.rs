@@ -14,15 +14,15 @@ use ouro_core::{
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
-    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
-    report_at, turn_of,
+    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Claim, Copies, For, Here, Place, Turn, claim,
+    give_back, health, report, report_at, turn_of,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
     TurnRequest, build_sense_host, ensure_sense_token,
 };
 use ouro_mind::LaneName;
-use ouro_sense_host::host::{Copies as _, Host};
+use ouro_sense_host::host::{Copies as _, Host, Refusal};
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
 use ouro_sense_sdk::{
@@ -375,7 +375,9 @@ impl World {
             }),
             Arc::new(NullSink),
         );
-        assert!(sense.wait_connected(Duration::from_secs(30)));
+        if host.refuses("imessage").is_none() {
+            assert!(sense.wait_connected(Duration::from_secs(30)));
+        }
         sense
     }
 
@@ -562,6 +564,8 @@ impl Copy {
     }
 
     fn hear(&self, message: InboundParams) {
+        // A computer that was away connects again only once it has read who has the channel.
+        assert!(self.sense.wait_connected(Duration::from_secs(40)));
         assert!(self.sense.send_inbound(&message).unwrap().accepted);
     }
 
@@ -7264,4 +7268,275 @@ mod only_one_has {
             "{neither}"
         );
     }
+}
+
+impl World {
+    fn claims(&self, machine: &str, sense: &str) -> Claim {
+        let place = self.place(machine, machine, &format!("host-{machine}"));
+        claim(&place, sense, self.clock.now_ms()).unwrap()
+    }
+
+    fn takes(&self, machine: &str) {
+        let claimed = self.claims(machine, "imessage");
+        assert!(matches!(claimed, Claim::Ours(_)), "{claimed:?}");
+    }
+
+    fn cut_off(&self) {
+        move_dir(
+            &self.dir.path().join("remote.git"),
+            &self.dir.path().join("away"),
+        );
+    }
+
+    fn back_online(&self) {
+        move_dir(
+            &self.dir.path().join("away"),
+            &self.dir.path().join("remote.git"),
+        );
+    }
+}
+
+impl Copy {
+    fn refusal(&self) -> Option<Refusal> {
+        self.host.refuses("imessage")
+    }
+
+    /// Whether the sense's message is taken here, as its service would find out.
+    fn takes_in(&self, message: &InboundParams) -> bool {
+        self.sense
+            .send_inbound(message)
+            .is_ok_and(|ack| ack.accepted)
+    }
+}
+
+/// The old computer returns after its channel moved. Without the record both answer the person,
+/// as before there were any; with it only the new one does.
+#[test]
+fn a_computer_that_comes_back_leaves_its_channel_where_it_went() {
+    for recorded in [false, true] {
+        let w = World::new();
+        let old = w.start("mini");
+        if recorded {
+            w.takes("mini");
+        }
+        w.pass(3 * MINUTE, &[&old]);
+        assert_eq!(old.refusal(), None);
+        drop(old);
+        w.clock.advance(25 * MINUTE);
+        if recorded {
+            w.takes("studio");
+        }
+        let new = w.start("studio");
+        w.pass(3 * MINUTE, &[&new]);
+
+        let old = w.start("mini");
+        // It can't know before it has read the records.
+        assert_eq!(old.refusal(), Some(Refusal::Unsure));
+        w.pass(MINUTE, &[&new, &old]);
+        let owner = recorded.then(|| Refusal::Has("studio".into()));
+        assert_eq!(old.refusal(), owner);
+        if !recorded {
+            assert!(old.sense.wait_connected(Duration::from_secs(40)));
+        }
+
+        // The copies' notes keep two from answering one message only while they reach each other.
+        w.cut_off();
+        let message = w.message("one");
+        assert!(new.takes_in(&message));
+        assert_eq!(old.takes_in(&message), !recorded);
+        w.pass_for_chats(6 * MINUTE, &[&new, &old]);
+        assert_eq!((new.sent(), old.sent()), (1, usize::from(!recorded)));
+    }
+}
+
+/// Two computers move one channel at the same moment while both run the agent.
+#[test]
+fn of_two_computers_that_take_a_channel_at_once_one_gets_it() {
+    let w = World::new();
+    let copies = [w.start("mini"), w.start("studio")];
+    let [a, b] = &copies;
+    w.pass(3 * MINUTE, &[a, b]);
+    let mut winner = "";
+    // Several, since which steps of the two meet is chance.
+    for sense in ["mail", "telegram", "voice", "teams", "imessage"] {
+        let start = std::sync::Barrier::new(2);
+        let claims = std::thread::scope(|s| {
+            let claims = ["mini", "studio"].map(|machine| {
+                let (w, start) = (&w, &start);
+                s.spawn(move || {
+                    start.wait();
+                    w.claims(machine, sense)
+                })
+            });
+            claims.map(|c| c.join().unwrap())
+        });
+        winner = match &claims {
+            [Claim::Ours(_), Claim::Theirs(name)] if name == "mini" => "mini",
+            [Claim::Theirs(name), Claim::Ours(_)] if name == "studio" => "studio",
+            _ => panic!("{sense}: {claims:?}"),
+        };
+    }
+    w.pass(MINUTE, &[a, b]);
+    let (has, lost) = if winner == "mini" { (a, b) } else { (b, a) };
+    assert_eq!(has.refusal(), None);
+    assert_eq!(lost.refusal(), Some(Refusal::Has(winner.into())));
+    w.cut_off();
+    let message = w.message("one");
+    assert!(has.takes_in(&message));
+    assert!(!lost.takes_in(&message));
+    w.pass_for_chats(6 * MINUTE, &[a, b]);
+    assert_eq!((has.sent(), lost.sent()), (1, 0));
+}
+
+#[test]
+fn a_computer_that_was_away_waits_until_it_can_read_who_has_its_channel() {
+    let w = World::new();
+    let a = w.start("mini");
+    w.takes("mini");
+    w.pass(3 * MINUTE, &[&a]);
+
+    // Asleep, its sense stays connected and brings a message first of all.
+    w.cut_off();
+    w.clock.advance(25 * MINUTE);
+    assert!(!a.takes_in(&w.message("one")));
+    w.pass(2 * MINUTE, &[&a]);
+    assert_eq!(a.refusal(), Some(Refusal::Unsure));
+    drop(a);
+    // Stopping before it could read doesn't make it sure either.
+    let a = w.start("mini");
+    w.pass(MINUTE, &[&a]);
+    assert_eq!(a.refusal(), Some(Refusal::Unsure));
+
+    w.back_online();
+    w.pass(MINUTE, &[&a]);
+    assert_eq!(a.refusal(), None);
+    assert!(a.sense.wait_connected(Duration::from_secs(40)));
+    assert!(a.takes_in(&w.message("two")));
+}
+
+#[test]
+fn an_outage_or_a_quick_restart_leaves_a_computer_its_channel() {
+    let w = World::new();
+    let a = w.start("mini");
+    w.takes("mini");
+    w.pass(3 * MINUTE, &[&a]);
+    w.cut_off();
+    w.pass(40 * MINUTE, &[&a]);
+    assert!(a.takes_in(&w.message("one")));
+    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    drop(a);
+    w.clock.advance(MINUTE);
+    let a = w.start("mini");
+    assert_eq!(a.refusal(), None);
+    assert!(a.takes_in(&w.message("two")));
+}
+
+/// The others heard it stop, so one of them may take the channel, however soon it is back.
+#[test]
+fn a_computer_the_others_heard_stop_keeps_its_channel_only_once_they_hear_it_is_back() {
+    // How long it can reach them once it is back. A minute is enough to tell them, and too short
+    // to count on their having read it.
+    for online in [0, MINUTE, 5 * MINUTE] {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        w.takes("mini");
+        w.pass(3 * MINUTE, &[&a, &b]);
+        drop(a.copies.start());
+        drop(a);
+        w.pass(MINUTE, &[&b]);
+        if online == 0 {
+            w.cut_off();
+        }
+        let a = w.start("mini");
+        assert_eq!(a.refusal(), None);
+        w.pass(online.max(MINUTE), &[&a, &b]);
+        assert!(a.takes_in(&w.message("one")));
+        if online != 0 {
+            w.cut_off();
+        }
+        w.pass(3 * MINUTE, &[&a, &b]);
+        let sure = online == 5 * MINUTE;
+        assert_eq!(a.refusal(), (!sure).then_some(Refusal::Unsure), "{online}");
+        assert_eq!(a.takes_in(&w.message("two")), sure, "{online}");
+
+        w.back_online();
+        let claimed = w.claims("studio", "imessage");
+        let taken = online == 0;
+        assert_eq!(matches!(claimed, Claim::Ours(_)), taken, "{claimed:?}");
+        w.pass(MINUTE, &[&a, &b]);
+        let owner = taken.then(|| Refusal::Has("studio".into()));
+        assert_eq!(a.refusal(), owner, "{online}");
+    }
+}
+
+/// Its address picks the computer, so another may stand by, and one that was away has lost nothing.
+#[test]
+fn a_channel_with_one_address_is_never_turned_away() {
+    let w = World::new();
+    let a = w.start("mini");
+    w.pass(3 * MINUTE, &[&a]);
+    // Its name comes from the record, for one that never wrote a note.
+    let mut place = w.place("studio", "id-of-studio", "host-studio");
+    place.name = "Ari's  studio".into();
+    for sense in ["teams", "imessage"] {
+        let brought = claim(&place, sense, w.clock.now_ms()).unwrap();
+        assert!(matches!(brought, Claim::Ours(_)));
+    }
+    w.pass(MINUTE, &[&a]);
+    let studio = "Ari's studio".to_string();
+    assert_eq!(a.refusal(), Some(Refusal::Has(studio.clone())));
+    assert_eq!(a.host.refuses("teams"), None);
+    let lost = w.claims("mini", "teams");
+    assert!(
+        matches!(&lost, Claim::Theirs(name) if *name == studio),
+        "{lost:?}"
+    );
+    drop(a);
+    w.cut_off();
+    w.clock.advance(25 * MINUTE);
+    let a = w.start("mini");
+    assert_eq!(a.host.refuses("teams"), None);
+}
+
+/// Both had it before there were records, and it was set up again on one.
+#[test]
+fn of_two_computers_that_both_have_a_channel_the_one_that_claims_it_keeps_it() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!((a.refusal(), b.refusal()), (None, None));
+    w.takes("mini");
+    w.pass(MINUTE, &[&a, &b]);
+    assert_eq!(b.refusal(), Some(Refusal::Has("mini".into())));
+    let copies = report_at(
+        &w.place("studio", "studio", "host-studio"),
+        w.clock.now_ms(),
+    );
+    let copies = copies.as_array().unwrap();
+    let mini = copies.iter().find(|c| c["machine"] == "mini").unwrap();
+    assert_eq!(mini["channels"], json!(["imessage"]));
+    let message = w.message("one");
+    assert!(a.takes_in(&message));
+    assert!(!b.takes_in(&message));
+}
+
+#[test]
+fn a_claim_that_came_to_nothing_leaves_the_channel_as_it_was() {
+    let w = World::new();
+    let Claim::Ours(first) = w.claims("mini", "telegram") else {
+        panic!()
+    };
+    let at = |machine: &str| w.place(machine, machine, &format!("host-{machine}"));
+    give_back(&at("mini"), &first).unwrap();
+    // Free again at once, for another too.
+    let Claim::Ours(second) = w.claims("studio", "telegram") else {
+        panic!()
+    };
+    assert!(matches!(w.claims("mini", "telegram"), Claim::Theirs(_)));
+    // One given back too late takes nothing from whoever has it since.
+    assert!(give_back(&at("mini"), &first).is_err());
+    assert!(matches!(w.claims("mini", "telegram"), Claim::Theirs(_)));
+    w.clock.advance(25 * MINUTE);
+    assert!(matches!(w.claims("mini", "telegram"), Claim::Ours(_)));
+    assert!(give_back(&at("studio"), &second).is_err());
 }
