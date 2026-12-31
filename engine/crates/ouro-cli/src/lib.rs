@@ -3879,21 +3879,26 @@ fn run_auth(
                 );
             }
         }
-        let deleted = creds.delete(provider);
-        // The keychain's own refusal isn't in that answer.
-        let kept = || creds.status(provider, false).configured;
-        let why = deleted.map_or_else(
-            |e| Some(e.to_string()),
-            |()| kept().then(|| "the keychain didn't remove it".into()),
-        );
-        if provider == SECOND_COPILOT
-            && let Some(e) = why
-        {
+        let refused = creds.delete(provider).err();
+        if provider == SECOND_COPILOT {
+            let kept = creds.status(provider, false).configured;
+            let why = refused
+                .map(|e| e.to_string())
+                .or_else(|| kept.then(|| "the keychain didn't remove it".into()));
+            if let Some(e) = why {
+                return auth_refused(
+                    format!("the second Copilot sign-in is still stored: {e}"),
+                    format!(
+                        "fix what that says (a locked vault opens with `ouro vault unlock --agent {agent}`), then run this again"
+                    ),
+                    "agent-runnable",
+                );
+            }
+        } else if let Some(e) = refused {
             return auth_refused(
-                format!("the second Copilot sign-in is still stored: {e}"),
-                format!(
-                    "fix what that says (a locked vault opens with `ouro vault unlock --agent {agent}`), then run this again"
-                ),
+                format!("the credential for `{provider}` wasn't removed: {e}"),
+                "fix what that says (a locked keychain has to be unlocked), then run this again"
+                    .into(),
                 "agent-runnable",
             );
         }

@@ -96,6 +96,88 @@ fn help_json_describes_every_command_with_flags_effects_and_refusals() {
     assert_eq!(json_of(&call(&["--help", "--json"]))["tool"], "ouro-v2");
 }
 
+/// macOS's `security` prints the record of the item it removes.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn removing_a_credential_prints_only_our_own_answer_and_says_when_it_was_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let root = bundle(home, "anthropic");
+    let path = format!("{}/bin:{}", home.display(), std::env::var("PATH").unwrap());
+    let none = if cfg!(target_os = "macos") { 44 } else { 1 };
+    let not_there = format!("exit {none}");
+    let removed = "echo 'keychain: \"login\"'; echo 'password has been deleted.' >&2";
+    let refused = "echo 'made-up refusal' >&2; exit 1";
+    let missing = "missing";
+    for (remove, look) in [
+        (removed, not_there.as_str()),
+        (not_there.as_str(), not_there.as_str()),
+        (refused, refused),
+        ("exit 1", "echo 'label = a locked item'"),
+        ("exit 1", "exit 2"),
+        ("exit 1", "kill -TERM $$"),
+        (missing, missing),
+    ] {
+        for tool in ["security", "secret-tool"] {
+            let rel = format!("bin/{tool}");
+            write(
+                home,
+                &rel,
+                &format!(
+                    "#!/bin/sh\ncase \"$1\" in\n\
+                     delete-generic-password|clear) echo x >> \"$HOME/asked\"; {remove};;\n\
+                     *) {look};;\n\
+                     esac\n"
+                ),
+            );
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(home.join(rel), mode).unwrap();
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["auth", "--provider", "anthropic", "--delete", "--json"])
+            .arg("--bundle")
+            .arg(&root)
+            .env("HOME", home)
+            .env(
+                "PATH",
+                if remove == missing {
+                    home.join("missing").display().to_string()
+                } else {
+                    path.clone()
+                },
+            )
+            .env_remove("OURO_AGENT_HOME")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        if remove == missing {
+            assert!(!home.join("asked").exists());
+        } else {
+            std::fs::remove_file(home.join("asked")).unwrap();
+        }
+        let answer: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+        assert!(out.stderr.is_empty(), "{out:?}");
+        let why = answer["error"]["problem"].as_str().unwrap_or_default();
+        if remove == removed || remove == not_there && look == not_there {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(answer["data"]["deleted"], true, "{answer}");
+        } else {
+            assert!(!out.status.success(), "{out:?}");
+            assert_ne!(answer["data"]["deleted"], true, "{answer}");
+            if remove == refused {
+                assert!(why.contains("made-up refusal"), "{answer}");
+            } else if remove == missing {
+                assert!(why.contains("tool didn't start"), "{answer}");
+            } else {
+                assert!(why.contains("may be locked"), "{answer}");
+            }
+        }
+    }
+}
+
 #[test]
 fn usage_errors_name_the_valid_choices_and_exit_2() {
     let out = call(&["frobnicate", "--json"]);
