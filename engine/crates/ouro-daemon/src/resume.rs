@@ -709,6 +709,121 @@ mod tests {
         ));
     }
 
+    /// `message`, saved for turn `key` after its approval.
+    fn late(message: Message, key: &str) -> Message {
+        Message {
+            turn: Some(key.into()),
+            ..message
+        }
+    }
+
+    fn done(id: &str) -> Message {
+        Message::user(vec![ContentBlock::tool_result(id, "done", false)])
+    }
+
+    /// Turn `asker` waits for a yes while `other` runs, and answers after it.
+    fn crossed(asker: &str, other: &str) -> Vec<Message> {
+        vec![
+            opening("When is dinner?", asker),
+            call("call_0", "sign", json!({})),
+            opening("Who is coming?", other),
+            call("call_1", "note", json!({})),
+            done("call_1"),
+            done("call_0"),
+            late(Message::assistant_text("At six."), asker),
+        ]
+    }
+
+    #[test]
+    fn a_turn_never_answers_with_what_an_approved_one_said_after_it_opened() {
+        let (_dir, store) = store();
+        let mut history = crossed("asker", "k");
+        assert!(!goes_on(&history, "k"), "it is shown its message again");
+        let left = found(&store, &mut history);
+        assert!(matches!(
+            left,
+            Found::Steps { start: 2, added: None, ask } if ask.contains("The message you were answering:")
+        ));
+        assert_eq!(history.len(), 7);
+    }
+
+    #[test]
+    fn an_approved_turn_goes_on_from_its_last_step_whatever_opened_before_it() {
+        let (_dir, store) = store();
+        let mut history = crossed("k", "other");
+        assert!(goes_on(&history, "k"));
+        assert!(matches!(
+            found(&store, &mut history),
+            Found::Reply(text) if text == "At six."
+        ));
+        assert_eq!(history.len(), 7, "no call is answered again");
+
+        history[6] = late(call("call_2", "note", json!({})), "k");
+        assert!(matches!(
+            found(&store, &mut history),
+            Found::Steps {
+                start: 0,
+                added: Some(7),
+                ..
+            }
+        ));
+        assert_eq!(
+            history[7].content,
+            [ContentBlock::tool_result("call_2", OUTCOME_UNKNOWN, true)]
+        );
+    }
+
+    #[test]
+    fn how_long_each_person_waited_is_read_from_their_own_turn() {
+        let wait = |since_ms| ouro_core::waiting::Wait {
+            since_ms,
+            last_word_ms: None,
+            replied: false,
+            joined: false,
+        };
+        let mut history = crossed("asker", "other");
+        history[4].wait = Some(wait(20));
+        history[5].wait = Some(wait(10));
+        assert_eq!(waited(&history, "asker"), Some(wait(10)));
+        assert_eq!(waited(&history, "other"), Some(wait(20)));
+    }
+
+    #[test]
+    fn a_refusal_hides_only_the_steps_of_the_turn_it_refused() {
+        for (refused, left) in [
+            ("asker", vec!["Who is coming?", "", ""]),
+            ("other", vec!["When is dinner?", "", "", "At six."]),
+        ] {
+            let (_dir, store) = store();
+            let event = ouro_arc::InboundEvent {
+                transport: "mcp",
+                idempotency_key: refused,
+                payload: &json!({"session": "desk"}),
+            };
+            store.record_inbound(&event, 1).unwrap();
+            store.begin_turn(refused, 3, 2).unwrap();
+            let notes = Default::default();
+            store
+                .refuse_turn(refused, "no", None, &[], &notes, 3)
+                .unwrap();
+            let mut history = crossed("asker", "other");
+            hide_refused(&store, &mut history).unwrap();
+            let shown = history.iter().filter(|m| m.removed.is_none());
+            assert_eq!(shown.map(Message::text).collect::<Vec<_>>(), left);
+        }
+    }
+
+    /// Some providers number their calls from the start in each turn.
+    #[test]
+    fn a_result_goes_with_the_waiting_call_when_a_later_turn_used_its_id_again() {
+        let mut history = crossed("asker", "other");
+        history[3] = call("call_0", "note", json!({}));
+        history[4] = done("call_0");
+        history.truncate(6);
+        let (asker, other) = (Some("asker"), Some("other"));
+        assert_eq!(owners(&history), [asker, asker, other, other, other, asker]);
+    }
+
     #[test]
     fn a_turn_others_followed_is_told_which_message_it_owes() {
         let (_dir, store) = store();

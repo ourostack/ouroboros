@@ -1144,6 +1144,67 @@ mod tests {
         }
     }
 
+    /// The steps of the turn `asked` that follow its first call are saved after `between`, as when
+    /// it waited for a yes.
+    fn crossed(asked: Vec<Message>, between: Vec<Message>) -> Vec<Message> {
+        let mut asked = asked.into_iter();
+        let mut history: Vec<_> = asked.by_ref().take(2).collect();
+        history[0].id = Some("turn:asker".into());
+        history.extend(between);
+        history[2].id = Some("turn:other".into());
+        history.extend(asked);
+        history.last_mut().unwrap().turn = Some("asker".into());
+        history
+    }
+
+    #[test]
+    fn what_a_turn_did_after_its_approval_is_heard_at_that_turns_trust() {
+        let short = |trust: &str| {
+            let mut turn = turn(trust, "Pears?", None);
+            turn.drain(1..3);
+            turn
+        };
+        let family = turn("Family (saved)", "Apples?", None);
+        let (_, sent) = heard(Trust::Friend, &crossed(family, short("Friend (saved)")));
+        for said in ["Apples?", "Pears?", "and pears?", "LAST WORDS"] {
+            assert!(sent.contains(said), "{said}: {sent}");
+        }
+        for unsaid in ["FOUND", "NEWS", "NOTE", "WAITED"] {
+            assert!(!sent.contains(unsaid), "{unsaid}: {sent}");
+        }
+        // What went out with `send_message` before the yes means its last words reached no one.
+        let family = turn("Family (saved)", "Apples?", Some("Two baskets."));
+        let (_, sent) = heard(Trust::Friend, &crossed(family, short("Friend (saved)")));
+        assert_eq!(sent.matches("LAST WORDS").count(), 1, "{sent}");
+        assert!(sent.contains("Two baskets."), "{sent}");
+
+        let friend = turn("Friend (saved)", "Apples?", None);
+        let (_, sent) = heard(Trust::Friend, &crossed(friend, short("Family (saved)")));
+        assert!(sent.contains("FOUND"), "its own turn's steps: {sent}");
+    }
+
+    #[test]
+    fn a_reply_after_an_approval_carries_the_time_of_what_it_answers() {
+        let hour = 60 * 60_000;
+        let asked = vec![
+            inbound("Sam", t0(), "When is dinner?"),
+            Message::assistant(vec![ContentBlock::tool_use("call_0", "sign", json!({}))]),
+            Message::user(vec![ContentBlock::tool_result("call_0", "done", false)]),
+            Message::assistant_text("At six."),
+        ];
+        let between = vec![
+            inbound("Sam", t0() + hour, "Who is coming?"),
+            Message::assistant_text("Jo is."),
+        ];
+        let text = render_recent_exchange("teams:c", &crossed(asked, between), t0() + 2 * hour);
+        let at = |words: &str| {
+            let line = text.lines().find(|line| line.ends_with(words)).unwrap();
+            line.split_once(')').unwrap().0.to_string()
+        };
+        assert_eq!(at("At six."), at("When is dinner?"), "{text}");
+        assert_eq!(at("Jo is."), at("Who is coming?"), "{text}");
+    }
+
     #[test]
     fn a_send_a_turn_was_handed_is_shown_to_guests_and_in_the_recent_exchange() {
         let mut history = turn("Family (saved)", "Apples?", None);

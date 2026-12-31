@@ -3792,6 +3792,75 @@ fn steps_saved_after_another_turn_stay_with_the_turn_that_made_them() {
     }
 }
 
+/// An outage stops the second question's turn, and the first is approved and answered before that
+/// turn is tried again.
+#[test]
+fn a_turn_that_goes_on_after_an_approved_one_answered_gives_its_own_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Scene::new(vec![
+        Act::Call("sign", json!({})),
+        Act::Call("note", json!({})),
+        Act::Down,
+        Act::Say("At six."),
+        Act::Say("Jo is."),
+    ]);
+    let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_daemon, host, sense, outbox, clock) = connected_with(&root, hands, brain, NOON, None);
+    let said = |words: &str| {
+        let sent = outbox.0.lock().unwrap();
+        sent.iter().filter(|text| *text == words).count()
+    };
+    for (id, text, asked) in [
+        ("m1", "When is dinner?", 1),
+        ("m2", "Who is coming?", 3),
+        ("m3", "approve", 4),
+    ] {
+        say(&sense, id, text, NOON);
+        until(id, &root, || model.asked().len() >= asked);
+        assert!(host.wait_idle(PATIENCE));
+    }
+    assert_eq!((said("At six."), said("Jo is.")), (1, 0));
+    replay(&host, &clock, &root, || {
+        said("Jo is.") > 0 || said("At six.") > 1
+    });
+    assert_eq!((said("At six."), said("Jo is.")), (1, 1));
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// The second yes is for a step saved after another message was answered.
+#[test]
+fn a_turn_approved_twice_keeps_its_effort_when_another_ran_between() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Scene::new(vec![
+        Act::Call("set_effort", json!({"effort": "high", "for": "turn"})),
+        Act::Call("sign", json!({})),
+        Act::Say("Jo is."),
+        Act::Call("sign", json!({"again": true})),
+        Act::Say(REPLY),
+    ]);
+    let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_daemon, host, sense, _outbox, _) = connected_with(&root, hands, brain, NOON, None);
+    for (id, text, asked) in [
+        ("m1", "When is dinner?", 2),
+        ("m2", "Who is coming?", 3),
+        ("m3", "approve", 4),
+        ("m4", "approve", 5),
+    ] {
+        say(&sense, id, text, NOON);
+        until(id, &root, || model.asked().len() >= asked);
+        assert!(host.wait_idle(PATIENCE));
+    }
+    let high = Some(Effort::High);
+    assert_eq!(model.efforts(), [None, high, None, high, high]);
+    sense.shutdown();
+    host.shutdown();
+}
+
 /// A full chat can drop what the approved turn was asked, and the step that asked, before the turn
 /// goes on. The other turn's send is still not its own, and its own next steps still are.
 #[test]

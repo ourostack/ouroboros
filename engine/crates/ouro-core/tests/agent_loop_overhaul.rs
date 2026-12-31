@@ -826,6 +826,33 @@ fn unreadable_waiting_notes_stop_the_step_before_the_model_is_called() {
 }
 
 #[test]
+fn a_note_read_after_an_approval_is_recorded_on_the_turn_that_asked() {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[("s1", "send_money", json!({"amount": 5}))]),
+        say("finished"),
+    ]));
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) = rig.run(&cfg(), &mut history) else {
+        panic!("expected approval");
+    };
+    history[0].id = Some("turn:asker".into());
+    history.push(Message::user_text("Who is coming?").with_id("turn:other"));
+    history.push(Message::assistant_text("Jo is."));
+    rig.cancel
+        .steer_note("keep this", Some("note:helper:1"), true);
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Friend,
+    };
+    resume_turn(&rig.deps(), &cfg(), &mut history, &answer).unwrap();
+    assert_eq!(history[0].read_notes, ["note:helper:1"]);
+    assert_eq!(history[2].id.as_deref(), Some("turn:other"));
+    assert!(history[2].read_notes.is_empty());
+}
+
+#[test]
 fn failed_news_after_approval_retries_from_the_tool_checkpoint_with_guidance_once() {
     let rig = Rig::new(Scripted::new(vec![
         calls(&[("s1", "send_money", json!({"amount": 5}))]),

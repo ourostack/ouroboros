@@ -3715,4 +3715,30 @@ mod web_search_wiring_tests {
                 .contains("gho_test")
         );
     }
+
+    #[test]
+    fn a_send_after_an_approval_is_bound_to_the_turn_that_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let input = json!({"sense": "imessage", "conversation_id": "sam", "text": "At six."});
+        let call = ContentBlock::tool_use("call_2", "send_message", input.clone());
+        let mut step = Message::assistant(vec![call]).with_id("step_2");
+        step.turn = Some("asker".into());
+        let history = [
+            Message::user_text("When is dinner?").with_id("turn:asker"),
+            Message::user_text("Who is coming?").with_id("turn:other"),
+            Message::assistant_text("Jo is."),
+            step,
+        ];
+        let saved = serde_json::to_string(&history).unwrap();
+        let put = store.put_session_history_blob_cas("desk", &saved, 0);
+        put.unwrap().unwrap();
+        bind_imessage_call(&store, "desk", "call_2", &input, "sent").unwrap();
+        let bound = |turn| {
+            let call = send_binding("desk", turn, "step_2", "call_2", &input);
+            store.bound_send(&call).unwrap()
+        };
+        assert_eq!(bound("asker").as_deref(), Some("sent"));
+        assert_eq!(bound("other"), None);
+    }
 }
