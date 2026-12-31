@@ -34,4 +34,4 @@ jobs:
         run: |
           sed -i 's/^            self.tried_ms$/            self.read_ms/' crates/ouro-daemon/src/heart/copies.rs
           git diff --exit-code && exit 1 || true
-      - run: git --version && cargo test --locked -p ouro-daemon --test copies left_lock
+      - run: git --version && cargo test --locked -p ouro-daemon --test ouro-daemon copies::left_lock
