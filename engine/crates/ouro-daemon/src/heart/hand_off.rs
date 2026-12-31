@@ -798,9 +798,6 @@ impl Row {
     }
 }
 
-/// The status of a task whose turn ended to wait for a yes.
-const AWAITING: &str = "awaiting_approval";
-
 /// Starts the jobs that can go on, and wakes the chats that jobs have news for.
 pub(crate) fn scan(
     arc: &ArcStore,
@@ -1074,16 +1071,19 @@ fn step(
         }
         status if job.ended.is_none() => {
             // It waited for a yes and nothing kept how it went on, or a build that doesn't keep
-            // that ran it.
+            // that ran it. The store keeps every one-time task that didn't complete as failed, one
+            // that stopped to ask among them.
             let history = saved_history(arc, &session);
             let turn = own_turn(&history, &row.id, job.began_ms);
             let why = match status {
-                "failed" => Some("its turn failed"),
-                AWAITING if ouro_core::turn::finished_reply(turn).is_some() => None,
-                AWAITING if asks::ran_out(arc, &row.id, job.began_ms, job.asked.as_deref())? => {
+                "failed" if ouro_core::turn::finished_reply(turn).is_some() => None,
+                "failed" if asks::ran_out(arc, &row.id, job.began_ms, job.asked.as_deref())? => {
                     Some("nobody approved what it asked for in time, so that didn't run")
                 }
-                AWAITING => Some("it went on after they had answered, and that turn failed"),
+                "failed" if job.asked.is_some() => {
+                    Some("it went on after they had answered, and that turn failed")
+                }
+                "failed" => Some("its turn failed"),
                 _ => None,
             };
             job.ended = Some(ending(turn, None, why.map(Into::into)));
