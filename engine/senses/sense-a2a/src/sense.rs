@@ -646,7 +646,7 @@ impl SenseHandler for A2AHandler {
         if let Some(r) = lock(&self.receipts).get(&p.idempotency_key).cloned() {
             return Ok(r);
         }
-        if self.paused.load(Ordering::SeqCst) {
+        if p.waits_for_resume() && self.paused.load(Ordering::SeqCst) {
             return Err(RpcError::paused("a2a sense is paused"));
         }
         let asked = &p.conversation_id;

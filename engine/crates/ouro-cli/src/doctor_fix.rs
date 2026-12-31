@@ -1211,11 +1211,11 @@ mod tests {
         let ask_first = "run `ouro-v2 doctor --fix`, which asks the sense to repair its own wiring; if it stays red, check its service";
         let mut data = json!({
             "diagnostics": [{"code": "sense_paused", "severity": "warning", "actor": "human-choice",
-                "message": "sms: paused, so messages wait unanswered", "repair": "resume it"},
+                "message": "sms: paused, so what it starts itself waits", "repair": "resume it"},
                 {"code": "sense_sends_unconfirmed", "severity": "warning", "message": "teams: one send has no receipt"},
                 {"code": "outbound_send_unresolved", "severity": "warning", "message": "a send has no receipt"}],
             "senses": [
-                {"sense": "sms", "ok": false, "says": "paused, so messages wait unanswered",
+                {"sense": "sms", "ok": false, "says": "paused, so what it starts itself waits",
                     "code": "sense_paused", "fix": "resume it", "actor": "human-choice"},
                 {"sense": "mail", "ok": false, "says": "its live round trip failed: refused",
                     "code": "sense_probe_failed", "fix": ask_first, "actor": "agent-runnable"},

@@ -10,8 +10,54 @@ use std::time::{Duration, Instant};
 
 type PostEvent = (&'static str, &'static str);
 
+#[path = "../../paused-tests.rs"]
+mod paused_tests;
 #[path = "../../reset-tests.rs"]
 mod reset_tests;
+
+#[test]
+fn a_paused_agent_still_answers_on_imessage() {
+    let mut ids = 1..;
+    let (bb, calls, _) = mock_with(move |path, _| {
+        (path == "/api/v1/message/text").then(|| {
+            let guid = format!("bb-sent-{}", ids.next().unwrap());
+            json!({"status": 200, "data": {"guid": guid}})
+        })
+    })
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (chat, person) = ("iMessage;-;+15550199", "+15550199");
+    let host = paused_tests::host(dir.path(), "imessage", "imessage", person);
+    let cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{bb}"),
+        "password",
+        "hook",
+        dir.path().join("staging"),
+    );
+    let sense = IMessageSense::start(
+        cfg,
+        paused_tests::TOKEN,
+        Arc::new(paused_tests::connector(&host)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(paused_tests::WAIT));
+    let url = format!("http://{}/webhook", sense.local_addr().unwrap());
+    let say = |id: &str, text: &str| {
+        let body = json!({"type": "new-message", "data": {
+            "guid": id, "isFromMe": false, "chatGuid": chat, "handle": {"address": person},
+            "text": text, "dateCreated": ouro_sense_sdk::now_ms()}});
+        ureq::post(&url)
+            .set("X-BlueBubbles-Secret", "hook")
+            .send_string(&body.to_string())
+            .unwrap();
+    };
+    let sent = || format!("{:?}", calls.lock().unwrap());
+    paused_tests::check(&host, "imessage", chat, say, sent);
+    sense.stop();
+    host.shutdown();
+}
 
 #[test]
 fn resets_leave_imessage_answering() {
@@ -2214,7 +2260,7 @@ fn send_health_never_leaks_passwords_or_tokens_in_last_error() {
 }
 
 #[test]
-fn imessage_typing_keepalive_cleans_up_on_reply_stream_expiry_pause_and_disconnect() {
+fn imessage_typing_keepalive_cleans_up_on_reply_stream_expiry_and_disconnect() {
     use ouro_sense_sdk::{SenseHandler, TypingParams, TypingState};
     use sense_imessage::{
         BlueBubblesApi, BlueBubblesConfig, IMessageHandler, OutboundConfig, ShutdownSignal,
@@ -2318,11 +2364,12 @@ fn imessage_typing_keepalive_cleans_up_on_reply_stream_expiry_pause_and_disconne
     handler.tick(start_ts + 125_000);
     assert_eq!(count_typing("DELETE"), 2, "expired typing must send DELETE");
 
-    // 3. Pause clears active typing with DELETE .../typing.
+    // 3. A paused agent still answers, so it still shows that it is typing.
+    handler.pause(true);
     handler.typing(tp(TypingState::Start));
     assert_eq!(count_typing("POST"), 4);
-    handler.pause(true);
-    assert_eq!(count_typing("DELETE"), 3, "pause must send DELETE");
+    handler.typing(tp(TypingState::Stop));
+    assert_eq!(count_typing("DELETE"), 3);
     handler.pause(false);
 
     // 4. End-to-end disconnect cleanup: dropping the host connection triggers DELETE .../typing via upkeep.

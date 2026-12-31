@@ -500,6 +500,19 @@ pub struct OutboundParams {
     pub attachments: Vec<AttachmentRef>,
 }
 
+impl OutboundParams {
+    /// Whether a pause holds this. A paused agent still answers whoever writes to it, so its
+    /// turns' answers, notices and streamed text go out. What it starts itself waits for the
+    /// resume, and so does its answer to messages owed from before (`owed:`), which nobody is
+    /// waiting at the keyboard for.
+    pub fn waits_for_resume(&self) -> bool {
+        !["out:", "notice:", "stream:"]
+            .iter()
+            .filter_map(|kind| self.idempotency_key.strip_prefix(kind))
+            .any(|turn| !turn.starts_with("owed:"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryReceipt {
     pub external_message_id: String,

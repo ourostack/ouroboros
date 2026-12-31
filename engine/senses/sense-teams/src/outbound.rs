@@ -204,7 +204,7 @@ impl TeamsHandler {
         }
     }
 
-    /// Stops all active typing keepalives (used on pause, disconnect, and shutdown).
+    /// Stops all active typing keepalives (used on disconnect and shutdown).
     pub fn stop_all_typing(&self) {
         let mut typing = lock(&self.typing);
         for t in typing.values_mut() {
@@ -345,7 +345,7 @@ impl TeamsHandler {
         // Release the stream map before locking a stream: upkeep locks them in that order too.
         let stream = match self.known_stream(sid, p, conv) {
             Some(stream) => stream,
-            None if self.hub.is_paused() => {
+            None if p.waits_for_resume() && self.hub.is_paused() => {
                 return Err(RpcError::paused("sense is paused"));
             }
             None => self.add_stream(sid, p, conv, None),
@@ -801,7 +801,7 @@ impl SenseHandler for TeamsHandler {
                 "no known service url for this conversation; the user must message first",
             )
         })?;
-        if p.kind == OutboundKind::Message && self.hub.is_paused() {
+        if p.kind == OutboundKind::Message && p.waits_for_resume() && self.hub.is_paused() {
             return Err(RpcError::paused("sense is paused"));
         }
         match p.kind {
@@ -814,7 +814,7 @@ impl SenseHandler for TeamsHandler {
     fn typing(&self, p: TypingParams) {
         match p.state {
             TypingState::Start => {
-                if self.hub.is_paused() || self.hub.conversation(&p.conversation_id).is_none() {
+                if self.hub.conversation(&p.conversation_id).is_none() {
                     return;
                 }
                 let now = now_ms();
@@ -837,9 +837,6 @@ impl SenseHandler for TeamsHandler {
 
     fn pause(&self, paused: bool) {
         self.hub.set_paused(paused);
-        if paused {
-            self.stop_all_typing();
-        }
     }
 
     fn shutdown(&self, _reason: &str) {

@@ -1874,7 +1874,10 @@ dependencies = [
  "jiff",
  "macos-accessibility-client",
  "miniz_oxide",
+ "ouro-arc",
  "ouro-chat-sense",
+ "ouro-core",
+ "ouro-sense-host",
  "ouro-sense-sdk",
  "rusqlite",
  "serde",
@@ -1937,7 +1940,10 @@ dependencies = [
 name = "sense-telegram"
 version = "0.1.0"
 dependencies = [
+ "ouro-arc",
  "ouro-chat-sense",
+ "ouro-core",
+ "ouro-sense-host",
  "ouro-sense-sdk",
  "serde",
  "serde_json",

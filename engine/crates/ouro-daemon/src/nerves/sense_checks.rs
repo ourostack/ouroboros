@@ -16,8 +16,8 @@
 //! A sense that isn't connected here but is on another live copy of the agent runs there, and is
 //! green: `agent.json` is the same on every machine, so it can't say which one has the sense.
 //!
-//! A sense is red when the daemon isn't running or is paused, when the sense isn't connected,
-//! when it reports `error` or `needs_config`, when its replies went out with no receipt (on Voice,
+//! A sense is red when the daemon isn't running, when the sense isn't connected, when it reports
+//! `error` or `needs_config`, when it or the agent is paused, when its replies went out with no receipt (on Voice,
 //! only while the call could still be up), or, on
 //! a chat sense, when the latest message has waited [`UNANSWERED_AFTER_MS`] with no reply.
 
@@ -212,7 +212,7 @@ pub fn check(
             // One connected here gets the messages that come here, even paused.
             let off_here = live.is_some_and(|live| {
                 let entry = live_entry(live, id).unwrap_or(&Value::Null);
-                live["paused"] != true && entry["connected"] != true
+                entry["connected"] != true
             });
             match off_here.then(|| copy_with(&copies, id)).flatten() {
                 None => found,
@@ -347,14 +347,6 @@ fn verdict(
         );
     };
     let entry = live_entry(live, id).unwrap_or(&Value::Null);
-    if live["paused"] == json!(true) || entry["paused"] == json!(true) {
-        return red(
-            "paused, so messages wait unanswered".into(),
-            codes::SENSE_PAUSED,
-            "run `ouro-v2 senses --resume` when the pause should end".into(),
-            RepairActor::HumanChoice,
-        );
-    }
     if entry["connected"] != json!(true) {
         return red(
             format!("sense-{id} isn't connected to the daemon, so nothing arrives or leaves here"),
@@ -383,6 +375,14 @@ fn verdict(
             codes::SENSE_REPORTS_ERROR,
             fix,
             RepairActor::AgentRunnable,
+        );
+    }
+    if live["paused"] == json!(true) || entry["paused"] == json!(true) {
+        return red(
+            "paused: whoever writes is answered, and what the agent starts itself, such as check-ins and reminders, waits".into(),
+            codes::SENSE_PAUSED,
+            "run `ouro-v2 senses --resume` when the pause should end".into(),
+            RepairActor::HumanChoice,
         );
     }
     let intake = &live["intake"];
@@ -1475,7 +1475,20 @@ mod tests {
                 .all(|v| v.problem.as_ref().unwrap().code == codes::DAEMON_NOT_RUNNING)
         );
 
-        let paused = check(Some(&live(json!([]), true)));
+        // A paused agent still answers, so a sense that is down says so first.
+        let down = check(Some(&live(json!([]), true)));
+        assert_eq!(
+            down[0].problem.as_ref().unwrap().code,
+            codes::SENSE_DISCONNECTED
+        );
+        let every: Vec<_> = (down.iter())
+            .map(|v| json!({"id": v.sense, "connected": true}))
+            .collect();
+        let paused = check(Some(&live(json!(every), true)));
+        assert_eq!(
+            paused[0].problem.as_ref().unwrap().code,
+            codes::SENSE_PAUSED
+        );
         assert_eq!(
             paused[0].problem.as_ref().unwrap().actor,
             RepairActor::HumanChoice
@@ -1558,8 +1571,8 @@ mod tests {
             let sense = json!([{"id": "imessage", "connected": connected, "paused": true}]);
             run(Some(&live(sense, all)), false, true, json!(["imessage"]))
         };
-        assert!(held(false, false).ok());
-        for red in [held(true, false), held(false, true)] {
+        assert!(held(false, false).ok() && held(false, true).ok());
+        for red in [held(true, false), held(true, true)] {
             assert_eq!(red.problem.unwrap().code, codes::SENSE_PAUSED);
         }
 

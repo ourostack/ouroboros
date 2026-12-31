@@ -256,7 +256,7 @@ impl TelegramHandler {
         }
         while at.unanswered.is_none() && failed.is_none() {
             let left_to_send = at.words.len() < parts.len() || at.files.len() < p.attachments.len();
-            if left_to_send && self.paused.load(Ordering::SeqCst) {
+            if left_to_send && p.waits_for_resume() && self.paused.load(Ordering::SeqCst) {
                 failed = Some(RpcError::new(code::RETRYABLE, "sense is paused"));
                 break;
             }
@@ -660,7 +660,7 @@ impl SenseHandler for TelegramHandler {
             return Ok(r);
         }
         let opens_new = matches!(p.kind, OutboundKind::Message | OutboundKind::StreamStart);
-        if opens_new && self.paused.load(Ordering::SeqCst) {
+        if opens_new && p.waits_for_resume() && self.paused.load(Ordering::SeqCst) {
             return Err(RpcError::paused("sense is paused"));
         }
         match p.kind {
@@ -674,9 +674,6 @@ impl SenseHandler for TelegramHandler {
     fn typing(&self, p: TypingParams) {
         match p.state {
             TypingState::Start => {
-                if self.paused.load(Ordering::SeqCst) {
-                    return;
-                }
                 let now = now_ms();
                 let mut keep = TypingKeepalive::new(self.cfg.typing_refresh_ms);
                 keep.tick(now);
@@ -781,9 +778,6 @@ impl SenseHandler for TelegramHandler {
 
     fn pause(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
-        if paused {
-            lock(&self.typing).clear();
-        }
     }
 
     fn shutdown(&self, _reason: &str) {
