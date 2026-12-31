@@ -1,0 +1,1 @@
+On ouro-v2, a file going up in one iMessage or Telegram chat no longer holds up messages to other chats. Messages within one chat still go out in the order they were written. A message that has waited too long is not sent, and the agent is told so. When nobody can tell whether a message arrived, the agent is told that instead of being told it failed.

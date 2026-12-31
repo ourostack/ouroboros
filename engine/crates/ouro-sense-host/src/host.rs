@@ -6657,8 +6657,7 @@ impl Host {
         mut retry: Option<u32>,
     ) -> bool {
         let key = params.idempotency_key.as_str();
-        // An approval card keeps recovery's own budget: the sweep and reconnects resend it.
-        let waits = if !self.idempotent(link) || approval.is_some() {
+        let waits = if !self.idempotent(link) {
             &[]
         } else if link.sense_id == "voice" {
             CALL_RETRY_MS.as_slice()
@@ -6673,9 +6672,9 @@ impl Host {
                 (k.starts_with("voice:") || owed::is_owed_replay(k)) && n.parse::<u32>().is_ok()
             })
             .map(|(k, _)| k);
-        // Whether this is an owed replay's answer that nothing but a pause has refused. An attempt
-        // from before this call may have gone out.
-        let mut only_paused =
+        // Whether this is an owed replay's answer that was only ever refused before it began, for a
+        // pause or as too late. An attempt from before this call may have gone out.
+        let mut still_unsent =
             retry.is_none() && turn.is_some_and(owed::is_owed_replay) && self.plain_answer(key);
         loop {
             let error = match self.send_journaled(link, key, params, approval.clone(), retry) {
@@ -6686,8 +6685,11 @@ impl Host {
                 // Only a receipt can make a spoken approval eligible for an answer.
                 return approval.is_none();
             }
-            only_paused &= matches!(&error, LinkError::Rejected(e) if e.is_paused());
-            if only_paused && turn.is_some_and(|turn| self.take_back_paused(link, key, turn)) {
+            // The start of a streamed answer may be on screen already, so only a whole message
+            // that was too late is known to be unseen.
+            still_unsent &= matches!(&error, LinkError::Rejected(e) if e.is_paused()
+                || (e.is_too_late() && params.kind == OutboundKind::Message));
+            if still_unsent && turn.is_some_and(|turn| self.take_back_paused(link, key, turn)) {
                 return false;
             }
             let refused = match &error {
@@ -6740,7 +6742,13 @@ impl Host {
                 );
                 return true;
             }
-            if retryable && let Some(&wait_ms) = waits.next() {
+            let never_began = retry.is_none() && refused.is_some_and(RpcError::is_too_late);
+            // An approval card keeps recovery's own budget: the sweep and reconnects resend it.
+            // One that never began is asked for again here, since recovery only looks it up.
+            if retryable
+                && (approval.is_none() || never_began)
+                && let Some(&wait_ms) = waits.next()
+            {
                 self.emit(
                     "outbound_retry",
                     Level::Warn,
@@ -6753,15 +6761,17 @@ impl Host {
                 std::thread::sleep(Duration::from_millis(wait_ms));
                 let store = &self.inner.store;
                 if let Ok(attempt) = store.retry_with_same_key(key, self.now()) {
-                    // The sense has no record of a send it refused for a pause, so it is new to it.
-                    retry = (!only_paused).then_some(attempt);
+                    // The sense has no record of a send it refused for a pause or as too late, so
+                    // it is new to it.
+                    retry = (!(still_unsent || never_began)).then_some(attempt);
                     continue;
                 }
                 // A reconnect's recovery settled it during the wait, so there is nothing to tell.
                 if let Ok(Some(rec)) = store.get_side_effect(key)
                     && rec.status != SideEffectStatus::Attempted
                 {
-                    return true;
+                    // Only a card that was delivered may be answered, not one recovery gave up.
+                    return approval.is_none() || rec.status == SideEffectStatus::Receipt;
                 }
             }
             self.emit(
@@ -6982,6 +6992,7 @@ impl Host {
         let misplaced = params.in_reply_to.is_some()
             && !key.ends_with(":whole")
             && (key.starts_with("out:") || key.starts_with("notice:"))
+            && !refusal.is_too_late()
             && refusal
                 .data
                 .as_ref()
@@ -7646,6 +7657,15 @@ impl Host {
                         ("error", json!(e.to_string())),
                     ],
                 );
+                let unsure = match &e {
+                    LinkError::Timeout | LinkError::Disconnected => true,
+                    LinkError::Rejected(r) => r.code == code::UNCONFIRMED,
+                };
+                if unsure {
+                    return Err(format!(
+                        "Delivery unconfirmed: {e}. The message may already be in the chat, or still arrive. Don't send it again before you have checked."
+                    ));
+                }
                 Err(format!("sense `{sense_id}` failed to deliver: {e}"))
             }
         }

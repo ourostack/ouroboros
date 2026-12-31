@@ -4,7 +4,7 @@
 
 use crate::common::*;
 use ouro_arc::{SideEffectAttempt, SideEffectStatus, TurnStatus};
-use ouro_sense_host::runner::TurnReply;
+use ouro_sense_host::runner::{ApprovalPrompt, TurnReply};
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -281,6 +281,82 @@ fn an_answer_whose_thread_is_refused_goes_to_the_main_chat_once() {
         assert!(rig.host.wait_idle(T));
         assert_eq!(turns.lock().unwrap()[1], "thanks");
         client.shutdown();
+    }
+}
+
+/// The sense never began it, so it has no record to look up, and the thread is still there.
+#[test]
+fn an_imessage_reply_or_card_that_came_too_late_is_sent_when_asked_again() {
+    /// Refuses the first `late` sends before they begin, and has no record of any send.
+    struct Behind {
+        late: usize,
+        asked: Mutex<Vec<OutboundParams>>,
+        lookups: AtomicUsize,
+    }
+    impl SenseHandler for Behind {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(p);
+            if asked.len() <= self.late {
+                return Err(RpcError::too_late());
+            }
+            Ok(DeliveryReceipt {
+                external_message_id: "ext-1".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+        fn recover_outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            Err(RpcError::new(code::UNCONFIRMED, "no local record"))
+        }
+    }
+    // It is asked three times at most, so the third reply is late every time.
+    for (late, card) in [(1, false), (2, false), (3, false), (1, true), (2, true)] {
+        let runner = FnRunner::new(move |_, _| match card {
+            true => TurnReply::NeedsApproval(ApprovalPrompt {
+                checkpoint_id: "cp1".into(),
+                digest: "dig1".into(),
+                summary: ANSWER.into(),
+                min_trust: ouro_core::exec::Trust::Friend,
+                expires_at_ms: u64::MAX,
+            }),
+            false => TurnReply::Text(ANSWER.into()),
+        });
+        let rig = rig_with(runner, |cfg| {
+            imessage(cfg);
+            cfg.outbound_retry_ms = vec![0, 0];
+        });
+        let phone = Arc::new(Behind {
+            late,
+            asked: Mutex::default(),
+            lookups: AtomicUsize::new(0),
+        });
+        let client = connect_as(&rig, "imessage", phone.clone());
+        assert!(rig.host.wait_idle(T));
+        let mut question = inbound("imessage", "c1", "dana-ext", "t1", "tell me");
+        question.transport_meta["message_id"] = "m2".into();
+        question.transport_meta["reply_to"] = serde_json::json!({"message_id": "m1"});
+        client.send_inbound(&question).unwrap();
+        assert!(rig.host.wait_idle(T));
+
+        let asked = phone.asked.lock().unwrap().clone();
+        let key = &asked[0].idempotency_key;
+        let same = asked.iter().filter(|p| p.idempotency_key == *key);
+        assert_eq!(same.count(), 3.min(late + 1), "{asked:?}");
+        // A card stays in the main chat.
+        let thread = (!card).then_some("m2");
+        assert!(
+            (asked.iter()).all(|p| p.text.contains(ANSWER) && p.in_reply_to.as_deref() == thread),
+            "{asked:?}"
+        );
+        let delivered = rig.store.side_effect_payload("decisions:delivered:cp1");
+        assert_eq!(delivered.unwrap().is_some(), card);
+        assert_eq!(phone.lookups.load(Ordering::SeqCst), 0);
+        let sent = rig.store.get_side_effect(key).unwrap().unwrap();
+        assert_eq!(sent.status == SideEffectStatus::Receipt, late < 3);
+        client.shutdown();
+        rig.host.shutdown();
     }
 }
 
@@ -1985,4 +2061,37 @@ fn a_resume_noticed_at_a_heartbeat_lets_a_held_reply_go() {
         *sense.sent.lock().unwrap() == [ANSWER]
     });
     client.shutdown();
+}
+
+/// A send nobody can vouch for may still arrive, so the agent isn't told that it failed.
+#[test]
+fn a_send_that_may_still_arrive_is_not_called_failed() {
+    let rig = rig_with(FnRunner::new(|_, _| TurnReply::Silent), |_| {});
+    let sense = Scripted::new(|p, _| {
+        Err(match p.text.as_str() {
+            ANSWER => RpcError::new(code::UNCONFIRMED, "no answer"),
+            "Long" => {
+                let mut e = RpcError::new(code::UNCONFIRMED, "Part 1 of 2 arrived.");
+                e.data = Some(serde_json::json!({"partial": true}));
+                e
+            }
+            _ => RpcError::new(code::RETRYABLE, "refused"),
+        })
+    });
+    let client = connect_as(&rig, "chat", sense);
+    let send = |text: &str, key: &str| {
+        rig.host
+            .send_proactive("chat", "room", text, key)
+            .unwrap_err()
+    };
+    let unsure = send(ANSWER, "tool:send_message:trip:1:d");
+    assert!(unsure.contains("Delivery unconfirmed"), "{unsure}");
+    assert!(!unsure.contains("failed"), "{unsure}");
+    let partly = send("Long", "tool:send_message:trip:3:d");
+    assert!(partly.contains("Delivery unconfirmed"), "{partly}");
+    assert!(partly.contains("Part 1 of 2 arrived"), "{partly}");
+    let refused = send("Another", "tool:send_message:trip:2:d");
+    assert!(refused.contains("failed to deliver"), "{refused}");
+    client.shutdown();
+    rig.host.shutdown();
 }

@@ -121,6 +121,21 @@ impl RpcError {
                 .as_ref()
                 .is_some_and(|data| data["reason"] == "call_ended")
     }
+
+    /// Said instead of starting a send so late that the host would call it failed while it goes.
+    pub fn too_late() -> Self {
+        let mut e = Self::new(
+            code::RETRYABLE,
+            "it waited too long behind an earlier message to this chat, so it wasn't sent",
+        );
+        e.data = Some(serde_json::json!({"nothing_sent": true, "too_late": true}));
+        e
+    }
+
+    /// Whether this is [`Self::too_late`]: the sense never began the send, so it has no record of it.
+    pub fn is_too_late(&self) -> bool {
+        self.data.as_ref().is_some_and(|d| d["too_late"] == true)
+    }
 }
 
 impl std::fmt::Display for RpcError {
@@ -351,6 +366,10 @@ pub struct HealthReport {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub commit: String,
 }
+
+/// Set beside [`HostMeta`] on what starts a send: a send whose turn in its chat's line comes later
+/// than this many ms after it arrived is refused, not started.
+pub const START_WITHIN: &str = "start_within_ms";
 
 /// Replay protection carried by every host-to-plugin frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
