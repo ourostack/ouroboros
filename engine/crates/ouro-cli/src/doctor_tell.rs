@@ -115,6 +115,9 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
                     Some(p) if l.ok => line == peers::problem(&l.area, Some(p), ""),
                     _ => line.starts_with(&format!("{}:", l.area)),
                 })
+            || lines
+                .iter()
+                .any(|l| (l.untried.iter()).any(|p| line == peers::problem(&l.area, Some(p), "")))
     })
 }
 
@@ -1316,6 +1319,23 @@ mod tests {
         assert!(cleared("connected", json!({"web": {"authenticated": false}})).is_empty());
         let renewed = json!({"web": {"authenticated": true, "ends_at": null}});
         assert_eq!(cleared("connected", renewed), [key]);
+    }
+
+    #[test]
+    fn a_server_that_failed_clears_only_once_it_runs_again() {
+        let key = "slugger mcp: mcp_server_failed:web".to_string();
+        let told = BTreeMap::from([(key.clone(), String::from("isn't running"))]);
+        let cleared = |status: &str| {
+            let servers = json!([{"name": "web", "status": status}]);
+            let lines =
+                crate::doctor_report::lines(&json!({"lanes": {}, "mcp": {"servers": servers}}));
+            assert!(lines.iter().all(|l| !l.unproven()), "{lines:?}");
+            news(&[(member("slugger"), lines)], &told).1
+        };
+        for waiting in ["configured", "starting", "down"] {
+            assert!(cleared(waiting).is_empty(), "{waiting}");
+        }
+        assert_eq!(cleared("connected"), [key]);
     }
 
     /// #5395: doctor ran while the daemon was still starting, and told a sign-in about to end as
