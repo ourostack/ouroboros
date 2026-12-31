@@ -2,8 +2,8 @@
 //! here at once and goes out in this copy's notes, which wait on the Git remote, so that machine
 //! stops the watch and its job whenever it reads them again.
 
-use super::{BEAT, Copies, Note, Peer, lock, monitors, task_run};
-use ouro_arc::{ArcError, ArcStore, ScheduledTask, TurnStatus};
+use super::{BEAT, Copies, Note, Peer, lock, monitors};
+use ouro_arc::{ArcError, ArcStore, ScheduledTask};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -86,9 +86,9 @@ impl Copies {
             if task.body.status == "cancelled" || (monitor.done && runs_here) {
                 continue;
             }
+            let cut_off = self.was_cut_off(&task.body)?;
             let (mut was, _) = self.store.cancel_scheduled_task_from(id)?;
-            // Unsure, it gives the lines: twice is better than never.
-            if self.was_cut_off(&was).unwrap_or(true) {
+            if cut_off {
                 was.status = "interrupted".into();
             }
             if let (Some(daemon), Some(jobs), true) = (&daemon, &jobs, runs_here) {
@@ -116,11 +116,7 @@ impl Copies {
         if task.status != "running" || task.claimed_at_ms.is_some_and(|at| at >= self.began_ms) {
             return Ok(false);
         }
-        let Some(due) = task.next_run_ms else {
-            return Ok(true);
-        };
-        let turn = self.store.poll_turn_attempt(&task_run(&task.id, due))?;
-        Ok(turn.is_none_or(|t| t.status != TurnStatus::Completed && !t.has_stepped))
+        monitors::wake_was_cut_off(&self.store, task)
     }
 
     /// Drops each cancel that its machine has carried out: a note it wrote since doesn't list
