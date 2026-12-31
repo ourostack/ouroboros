@@ -1,0 +1,3 @@
+- When your agent's own model is out and a backup from `providerFallback` answers, the agent now knows it, sees which model is out and why, and can tell you once in its own words. (#4108)
+- A backup model now also takes over when a Copilot account is told it isn't licensed. Before, the turn failed. (#4108)
+- `ouro-v2 status` and `ouro-v2 doctor` say so when every backup model signs in to the same provider as the main one, since they would all stop together. (#4108)

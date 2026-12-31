@@ -35,7 +35,7 @@ impl ModelExecutor for Steps {
     }
 }
 
-/// `send_message` (fails when its input says `fail`) and `shell`; logs every call that ran.
+/// `send_message` (fails when its input says `fail`), `shell` and `rest`; logs every call that ran.
 #[derive(Default)]
 struct Tools {
     ran: Mutex<Vec<String>>,
@@ -47,6 +47,7 @@ impl ToolExecutor for Tools {
             ToolDescriptor::new("send_message", "send", json!({}))
                 .with_effect(Effect::Write, false),
             ToolDescriptor::new("shell", "run", json!({})).with_effect(Effect::Write, false),
+            ToolDescriptor::new("rest", "end the turn", json!({})),
         ]
     }
 
@@ -88,12 +89,32 @@ fn run_hearing(
     steps: Vec<(u64, Vec<ModelEvent>)>,
     heard: &[u64],
 ) -> (Vec<Message>, Vec<String>) {
+    let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+    cfg.waiting = waiting;
+    run_with(&cfg, streaming, steps, heard)
+}
+
+fn run_with(
+    cfg: &TurnConfig,
+    streaming: bool,
+    steps: Vec<(u64, Vec<ModelEvent>)>,
+    heard: &[u64],
+) -> (Vec<Message>, Vec<String>) {
     let clock = Arc::new(ManualClock::new(0));
     let model = Steps {
         clock: Arc::clone(&clock),
         heard: Mutex::new(heard.iter().copied().collect()),
         steps: Mutex::new(steps.into()),
     };
+    run_model(cfg, streaming, &clock, &model)
+}
+
+fn run_model(
+    cfg: &TurnConfig,
+    streaming: bool,
+    clock: &ManualClock,
+    model: &dyn ModelExecutor,
+) -> (Vec<Message>, Vec<String>) {
     let tools = Tools::default();
     let (hooks, policy, approvals, sink) = (
         Hooks::empty(),
@@ -103,30 +124,28 @@ fn run_hearing(
     );
     let (redactor, rng, cancel) = (SecretRedactor::new(), SeqRng::default(), CancelToken::new());
     let deps = TurnDeps {
-        model: &model,
+        model,
         tools: &tools,
         hooks: &hooks,
         policy: &policy,
         approvals: &approvals,
         telemetry: &sink,
         redactor: &redactor,
-        clock: clock.as_ref(),
+        clock,
         rng: &rng,
         cancel: &cancel,
     };
-    let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
-    cfg.waiting = waiting;
     let mut history = Vec::new();
     let out = if streaming {
         run_turn_streaming(
             &deps,
-            &cfg,
+            cfg,
             &mut history,
             Message::user_text("go"),
             &mut |_| {},
         )
     } else {
-        run_turn(&deps, &cfg, &mut history, Message::user_text("go"))
+        run_turn(&deps, cfg, &mut history, Message::user_text("go"))
     }
     .unwrap();
     assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
@@ -411,4 +430,97 @@ fn a_cut_off_text_that_goes_nowhere_is_finished_and_then_handed_back() {
     let handed = handed(&history);
     assert!(handed[1].starts_with("[harness: cut off]"), "{handed:?}");
     assert_eq!(handed[2..], ["is at 4.", NOT_SENT, "NO_REPLY"]);
+}
+
+#[derive(Default)]
+struct Ended(Mutex<Vec<Reached>>);
+
+impl OnBackup for Ended {
+    fn standing_in(&self, _: &StandIn) -> Option<String> {
+        None
+    }
+
+    fn answered(&self, _: &str, _: AnsweredBy) {}
+
+    fn answer_ended(&self, reached: Reached) {
+        self.0.lock().unwrap().push(reached);
+    }
+}
+
+/// Each answer says whether it reached them, as soon as it did: text beside a tool call only
+/// where they see it as it is written, and none once `send_message` is the turn's voice.
+#[test]
+fn an_answer_that_ends_says_whether_it_reached_them() {
+    use Reached::{Message, Nothing, Text};
+    let rest = || calls("", &[("r", "rest", json!({"reason": "done"}))]);
+    let cut = || {
+        vec![
+            ModelEvent::TextDelta("The bus ".into()),
+            ModelEvent::Stop(StopReason::MaxTokens),
+        ]
+    };
+    type Case = (Vec<Vec<ModelEvent>>, bool, &'static [Reached]);
+    let cases: [Case; 8] = [
+        (vec![done()], false, &[Text]),
+        (vec![says("NO_REPLY")], false, &[Nothing]),
+        (
+            vec![calls("", &[word("w", false)]), rest()],
+            false,
+            &[Message, Nothing],
+        ),
+        (
+            vec![calls("", &[word("w", false)]), says("")],
+            false,
+            &[Message, Nothing],
+        ),
+        (
+            vec![calls("", &[word("w", true)]), rest()],
+            false,
+            &[Nothing, Nothing],
+        ),
+        (
+            vec![calls("On it.", &[shell("s")]), rest()],
+            false,
+            &[Nothing, Nothing],
+        ),
+        (
+            vec![calls("On it.", &[shell("s")]), rest()],
+            true,
+            &[Text, Nothing, Nothing],
+        ),
+        (vec![cut(), says("is at 4.")], false, &[Text]),
+    ];
+    for (steps, live, ended) in cases {
+        let what = format!("{steps:?}, live: {live}");
+        let teller = Arc::new(Ended::default());
+        let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+        cfg.waiting = Some(ari(live));
+        cfg.rest_enabled = true;
+        cfg.on_backup = Some(BackupTeller(teller.clone()));
+        let steps = steps.into_iter().map(|s| (0, s)).collect();
+        run_with(&cfg, live, steps, &[]);
+        assert_eq!(*teller.0.lock().unwrap(), ended, "{what}");
+    }
+}
+
+/// Its turn is left behind while it answers.
+struct LeftBehind;
+
+impl ModelExecutor for LeftBehind {
+    fn complete(&self, _: &ModelRequest, turn: &CancelToken) -> Result<ModelStream, ModelError> {
+        turn.abandon();
+        Ok(Box::new(done().into_iter().map(Ok)))
+    }
+}
+
+#[test]
+fn a_turn_left_behind_never_says_that_its_answer_reached_them() {
+    for live in [false, true] {
+        let teller = Arc::new(Ended::default());
+        let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+        cfg.waiting = Some(ari(live));
+        cfg.on_backup = Some(BackupTeller(teller.clone()));
+        run_model(&cfg, live, &ManualClock::new(0), &LeftBehind);
+        assert!(teller.0.lock().unwrap().is_empty(), "live: {live}");
+    }
 }

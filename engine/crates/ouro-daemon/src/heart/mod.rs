@@ -3,6 +3,7 @@
 //! `state/` bounded.
 
 mod asks;
+pub(crate) mod backup_model;
 mod cares;
 pub mod copies;
 pub mod git;
