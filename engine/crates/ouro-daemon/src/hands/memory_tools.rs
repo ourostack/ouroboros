@@ -721,8 +721,7 @@ impl MemoryTools {
             Value::Null
         };
         let named = self.name_parts(&id, &mut body, false)?;
-        self.store
-            .cas_update(kind, &id, record.generation, &body)
+        self.save_promise_result(ctx, kind, &id, record.generation, &body)
             .map_err(|e| e.to_string())?;
         self.after_write();
         let mut reply = json!({
@@ -902,6 +901,23 @@ impl MemoryTools {
         })))
     }
 
+    fn save_promise_result(
+        &self,
+        ctx: &ToolContext,
+        kind: &str,
+        id: &str,
+        generation: u64,
+        body: &Value,
+    ) -> ouro_arc::Result<()> {
+        self.store.transaction(|tx| {
+            tx.cas_update(kind, id, generation, body)?;
+            if kind == KIND_OBLIGATIONS && body["status"] == "kept" && body["told"] == false {
+                crate::heart::hand_off::remember_report(tx, &ctx.session_id, id)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Closes a promise with its outcome. Closing a closed one corrects its outcome.
     fn close_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         let what = "how it ended: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown`";
@@ -983,8 +999,7 @@ impl MemoryTools {
             .first()
             .map(|hit| hit.title.clone())
             .unwrap_or_else(|| id.clone());
-        self.store
-            .cas_update(kind, &id, record.generation, &body)
+        self.save_promise_result(ctx, kind, &id, record.generation, &body)
             .map_err(|e| match e {
                 ArcError::Conflict { .. } => {
                     format!("promise `{id}` changed while closing it; call track_promise again")

@@ -1301,6 +1301,21 @@ impl DaemonTools {
         );
         // One made for another machine (see `Daemon::call_for_another`) goes no further.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
+        if made_here
+            && !attachments.is_empty()
+            && let Some(id) = ctx.session_id.strip_prefix("scheduled:")
+            && id.starts_with("wake-handoff-")
+            && let Some(store) = &self.store
+            && let Some(record) = store.get_scheduled_task(id).map_err(|e| e.to_string())?
+            && record.body.status == "running"
+            && crate::heart::scheduler::reminder_target(&record.body)
+                == Some((sense, conversation_id))
+            && let Some(due) = record.body.next_run_ms
+        {
+            store
+                .bind_direct_reminder(&crate::heart::copies::task_run(id, due), &idempotency_key)
+                .map_err(|e| e.to_string())?;
+        }
         if let Some(copies) = self.copies.get().filter(|_| made_here) {
             // One a turn here was given to say is said here, though a restart starts the call over.
             let host = self.host();

@@ -1130,7 +1130,7 @@ pub(crate) fn acknowledge_report(body: &mut Value, sent: Option<u64>) {
     }
 }
 
-/// Freeze the outcome at the job's end, not when the scheduler later tells the chat.
+/// Only a job explicitly assigned every step can report the whole outcome.
 pub(crate) fn finished_reports(
     tx: &ouro_arc::Tx<'_>,
     brief: &str,
@@ -3314,6 +3314,118 @@ mod tests {
         scan(&w.daemon).unwrap();
         scan(&w.daemon).unwrap();
         assert_eq!(w.wakes().len(), 1);
+    }
+
+    #[test]
+    fn a_report_revision_survives_a_correction_before_the_job_turn_finishes() {
+        let w = World::new();
+        let job = w.task("handoff-proof", "running", Some(NOW));
+        w.arc
+            .put_record(
+                ouro_arc::KIND_HAND_OFFS,
+                &job.id,
+                &json!({"job":"Promise-Step: proof#1"}),
+            )
+            .unwrap();
+        let mut ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        ask.body["status"] = json!("kept");
+        ask.body["told"] = json!(false);
+        ask.body["latestNote"] = json!("Locker 23");
+        let saved = w
+            .arc
+            .transaction(|tx| {
+                let saved = tx.cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &ask.body)?;
+                hand_off::remember_report(tx, "scheduled:handoff-proof", "proof")?;
+                Ok(saved)
+            })
+            .unwrap();
+        ask.body["latestNote"] = json!("Locker 42");
+        ask.body["outcomeRevision"] = json!(1);
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", saved, &ask.body)
+            .unwrap();
+        let reopened = ArcStore::open_bundle(w.dir.path()).unwrap();
+        let read = hand_off::of(&reopened, &job.id).unwrap();
+        hand_off::went(
+            &reopened,
+            &job.id,
+            &read,
+            hand_off::Went {
+                key: "scheduled:handoff-proof:1",
+                text: Some("Locker 23"),
+                stopped: None,
+                again: false,
+            },
+        )
+        .unwrap();
+        let kept = reopened
+            .get_record(ouro_arc::KIND_HAND_OFFS, &job.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.body["reports"]["proof"], 0);
+        scan(&w.daemon).unwrap();
+        assert_eq!(
+            reopened
+                .get_record(KIND_OBLIGATIONS, "proof")
+                .unwrap()
+                .unwrap()
+                .body["told"],
+            false
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_file_outlives_the_confirmed_relay_after_restart() {
+        for file_first in [true, false] {
+            let w = World::new();
+            let file = || {
+                w.arc.bind_direct_reminder("run", "file").unwrap();
+                w.arc
+                    .begin_side_effect_with_payload(
+                        &SideEffectAttempt {
+                            idempotency_key: "file",
+                            action: "sense.outbound",
+                            digest: "proof",
+                            supports_idempotency: true,
+                            can_reconcile: false,
+                        },
+                        &json!({}),
+                        None,
+                        NOW,
+                    )
+                    .unwrap();
+                w.arc
+                    .record_receipt("file", &json!({"delivered_at":0}), NOW)
+                    .unwrap();
+            };
+            if file_first {
+                file();
+            }
+            w.arc
+                .record_inbound_for_reminder(
+                    &InboundEvent {
+                        transport: "imessage",
+                        idempotency_key: "relay",
+                        payload: &json!({}),
+                    },
+                    NOW,
+                    Some(("run", "intro")),
+                )
+                .unwrap();
+            w.arc.confirm_relay("relay", NOW).unwrap();
+            if !file_first {
+                file();
+            }
+            let reopened = ArcStore::open_bundle(w.dir.path()).unwrap();
+            assert_eq!(
+                reopened.reminder_handoffs("run").unwrap().outcome,
+                Some(ouro_arc::ReminderRelay::Unconfirmed)
+            );
+        }
     }
 
     #[test]

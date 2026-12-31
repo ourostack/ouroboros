@@ -1534,10 +1534,10 @@ impl Copies {
                 {
                     let mut receipt: Value =
                         serde_json::from_str(&said).map_err(|e| e.to_string())?;
-                    if receipt["session"].is_null()
-                        && let Some(chat) = call.input["conversation_id"].as_str()
-                    {
-                        let (transport, conversation) = host.goes_to(sense, chat);
+                    if receipt["session"].is_null() {
+                        let dest = destination(&call.input)?;
+                        let (transport, conversation) =
+                            host.goes_to(dest.sense, dest.conversation_id);
                         receipt["session"] = json!(format!("{transport}:{conversation}"));
                         return Ok(receipt.to_string());
                     }
@@ -2178,6 +2178,38 @@ mod tests {
             begin(&copy, &call.key),
             SideEffectWithPayloadOutcome::Started { .. }
         ));
+    }
+
+    #[test]
+    fn a_forwarded_reminder_recovers_the_receivers_chat_without_the_call_reply() {
+        for chat in ["test-chat", "teams:test-chat"] {
+            let dir = tempfile::tempdir().unwrap();
+            let copy = copy(dir.path());
+            let mut call = message();
+            let run = "scheduled:wake-handoff-late-1:10";
+            call.input["conversation_id"] = json!(chat);
+            call.session = abroad("scheduled:wake-handoff-late-1");
+            call.reminder = Some(run.into());
+            copy.store
+                .put_record(KIND_CALLS, &call.id, &json!(call))
+                .unwrap();
+            copy.recover_forwarded_reminder(run).unwrap();
+            let pending = copy.store.reminder_handoffs(run).unwrap();
+            let (machine, send, _) = &pending.forwarded[0];
+            let dest = destination(&call.input).unwrap();
+            let target = format!("chat-dm:{}", dest.conversation_id);
+            copy.store
+                .settle_forwarded_reminder_in(
+                    machine,
+                    send,
+                    ouro_arc::ReminderRelay::Delivered,
+                    Some(&target),
+                )
+                .unwrap();
+            let settled = copy.store.reminder_handoffs(run).unwrap();
+            assert_eq!(settled.session.as_deref(), Some("chat-dm:test-chat"));
+            assert_eq!(settled.outcome, Some(ouro_arc::ReminderRelay::Delivered));
+        }
     }
 
     #[test]

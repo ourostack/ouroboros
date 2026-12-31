@@ -147,6 +147,7 @@ impl HandOff {
         if self.news.take().is_some_and(|n| n.kind == Kind::Ended) {
             self.done = true;
             self.ended = None;
+            self.reports.clear();
         }
     }
 
@@ -331,18 +332,40 @@ fn update<T>(
             return Ok(Err(missing()));
         };
         let mut job: HandOff = serde_json::from_value(rec.body)?;
-        let was_ended = job.ended.is_some();
         let done = change(&mut job, &serde_json::from_value(task.body)?);
         if done.is_ok() {
-            if !was_ended && job.ended.is_some() {
-                job.reports = super::obligations::carry::finished_reports(tx, &job.job)?;
-            }
             let body = serde_json::to_value(&job)?;
             tx.cas_update(KIND_HAND_OFFS, id, rec.generation, &body)?;
         }
         Ok(done)
     });
     changed.map_err(|e| e.to_string())?
+}
+
+/// Save the revision this job actually finished in the promise's own transaction.
+/// By the time the scheduler sees the turn end, another turn may have corrected it.
+pub(crate) fn remember_report(
+    tx: &ouro_arc::Tx<'_>,
+    session: &str,
+    ask: &str,
+) -> ouro_arc::Result<()> {
+    let Some(id) = job_in(session).filter(|id| is_job(id)) else {
+        return Ok(());
+    };
+    let Some(record) = tx.get_record(KIND_HAND_OFFS, id)? else {
+        return Ok(());
+    };
+    let mut job: HandOff = serde_json::from_value(record.body)?;
+    if let Some(version) = super::obligations::carry::finished_reports(tx, &job.job)?.get(ask) {
+        job.reports.insert(ask.to_owned(), *version);
+        tx.cas_update(
+            KIND_HAND_OFFS,
+            id,
+            record.generation,
+            &serde_json::to_value(job)?,
+        )?;
+    }
+    Ok(())
 }
 
 /// `input[key]` as it was written, `None` when missing or blank.
@@ -951,7 +974,6 @@ fn step(
             task.next_run_ms = Some(now_ms.max(after_last));
             (job.began_ms, job.moved_ms) = (now_ms.max(1), now_ms);
             (job.quiet, job.stuck, job.ended) = (false, None, None);
-            job.reports.clear();
         }
         TASK_WATCHING => {}
         _ if job.question.is_some() => {
@@ -1010,7 +1032,7 @@ fn save(arc: &ArcStore, rows: &[&Row], wake: Option<&ScheduledTask>) -> ouro_arc
         if let Some(wake) = wake {
             if is_ending(wake) {
                 for row in rows {
-                    super::obligations::carry::bind_reminder(tx, wake, &row.job.reports)?;
+                    super::obligations::carry::bind_reminder(tx, wake, &row.kept.reports)?;
                 }
             }
             tx.put_record(KIND_SCHEDULED_TASKS, &wake.id, &serde_json::to_value(wake)?)?;

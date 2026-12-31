@@ -142,6 +142,8 @@ struct Note {
     holding: HashMap<String, String>,
     #[serde(default)]
     relay_answers: HashMap<String, ouro_arc::ReminderRelay>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    relay_chats: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     promise_carries: Vec<Value>,
     /// Only the home copy can run a handed-off job. Other copies need its assignments,
@@ -1018,6 +1020,7 @@ impl Copies {
             .map(|(_, key, until)| (key.clone(), *until))
             .collect();
         let mut relay_answers = HashMap::new();
+        let mut relay_chats = HashMap::new();
         for (send, start_before) in requested {
             // Sample live dispatch first. Once the deadline has passed, nothing
             // can start between this check and reading the durable result.
@@ -1028,6 +1031,17 @@ impl Copies {
             let relays = store
                 .reminder_handoffs(&format!("forwarded:{send}"))
                 .map_err(err)?;
+            if let Some(chat) = relays.session {
+                relay_chats.insert(send.clone(), chat);
+            } else if let (_, Some(payload)) =
+                store.get_side_effect_and_payload(&send).map_err(err)?
+                && let (Some(transport), Some(chat)) = (
+                    payload.payload["transport"].as_str(),
+                    payload.payload["conversation_id"].as_str(),
+                )
+            {
+                relay_chats.insert(send.clone(), format!("{transport}:{chat}"));
+            }
             let outcome = match relays.outcome {
                 Some(outcome) => outcome,
                 // A caller that stopped before receiving its answer can ask about a
@@ -1138,6 +1152,7 @@ impl Copies {
             handed,
             holding: store.held_reminders().map_err(err)?,
             relay_answers,
+            relay_chats,
             turns_since_ms,
             given_up,
             teams: here.teams,
@@ -1296,7 +1311,12 @@ impl Copies {
             receipts.extend(note.receipts.iter().cloned());
             for (send, status) in &note.relay_answers {
                 if *status != ouro_arc::ReminderRelay::Waiting {
-                    relay_answers.push((note.machine.clone(), send.clone(), *status));
+                    relay_answers.push((
+                        note.machine.clone(),
+                        send.clone(),
+                        *status,
+                        note.relay_chats.get(send).cloned(),
+                    ));
                 }
             }
             let ran = note.turns.iter().filter(|t| t.state == "done");
@@ -1378,9 +1398,9 @@ impl Copies {
         if fetched.is_ok() {
             self.tell_takeovers();
         }
-        for (machine, send, status) in relay_answers {
+        for (machine, send, status, chat) in relay_answers {
             self.store
-                .settle_forwarded_reminder(&machine, &send, status)
+                .settle_forwarded_reminder_in(&machine, &send, status, chat.as_deref())
                 .map_err(|e| e.to_string())?;
         }
         if let Some(at) = last_note.filter(|_| blind) {

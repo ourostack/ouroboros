@@ -577,6 +577,12 @@ impl ArcStore {
         })
     }
 
+    /// A file in the same report as a relayed message goes directly to the chat.
+    /// Keep its send key before dispatch, so recovery checks both receipts.
+    pub fn bind_direct_reminder(&self, run: &str, send: &str) -> Result<()> {
+        self.transaction(|tx| bind_relay(tx, run, &json!({"direct":true,"send":send})))
+    }
+
     /// Only a request without an answer has a last possible start. A confirmed
     /// hand-off can wait in the chat as long as it needs.
     pub fn forward_reminder(
@@ -653,6 +659,16 @@ impl ArcStore {
         send: &str,
         status: ReminderRelay,
     ) -> Result<()> {
+        self.settle_forwarded_reminder_in(machine, send, status, None)
+    }
+
+    pub fn settle_forwarded_reminder_in(
+        &self,
+        machine: &str,
+        send: &str,
+        status: ReminderRelay,
+        session: Option<&str>,
+    ) -> Result<()> {
         if status == ReminderRelay::Waiting {
             return Ok(());
         }
@@ -662,6 +678,12 @@ impl ArcStore {
                  ON CONFLICT(key) DO NOTHING",
                 params![machine, send, serde_json::to_string(&status)?],
             )?;
+            if let Some(session) = session {
+                tx.conn().execute(
+                    "INSERT OR IGNORE INTO runtime_blobs (key, body) VALUES ('relay-chat:' || json_array(?1, ?2), json_quote(?3))",
+                    params![machine, send, session],
+                )?;
+            }
             Ok(())
         })
     }
@@ -675,23 +697,33 @@ impl ArcStore {
                  AND coalesce(json_extract(j.receipt, '$.confirmed'), 1) != 0 \
                  AND json_extract(j.receipt, '$.attachment_error') IS NULL), \
                  json_extract(r.value, '$.machine'), json_extract(r.value, '$.send'), a.body, \
-                 json_extract(r.value, '$.start_before'), json_extract(r.value, '$.session') \
+                 json_extract(r.value, '$.start_before'), coalesce(json_extract(c.body, '$'), json_extract(r.value, '$.session'), \
+                    json_extract(i.payload, '$.params.transport') || ':' || json_extract(i.payload, '$.params.conversation_id')), \
+                 coalesce(json_extract(r.value, '$.direct'), 0) \
                  FROM runtime_blobs b, json_each(b.body) r \
                  LEFT JOIN turn_attempts t ON t.inbound_key = json_extract(r.value, '$.relay') \
+                 LEFT JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
                  LEFT JOIN control_flags f ON f.name = 'relay-sent:' || json_extract(r.value, '$.relay') \
                  LEFT JOIN side_effect_journal j ON j.idempotency_key = json_extract(r.value, '$.send') \
-                   AND j.action = 'sense.outbound' AND j.status = 'receipt' \
+                   AND j.action IN ('sense.outbound', 'sent_elsewhere') AND j.status = 'receipt' \
                  LEFT JOIN runtime_blobs a ON a.key = 'relay-answer:' || \
+                   json_array(json_extract(r.value, '$.machine'), json_extract(r.value, '$.send')) \
+                 LEFT JOIN runtime_blobs c ON c.key = 'relay-chat:' || \
                    json_array(json_extract(r.value, '$.machine'), json_extract(r.value, '$.send')) \
                  WHERE b.key = 'reminder-relay:' || ?1";
             let mut stmt = tx.conn().prepare(sql)?;
             let mut rows = stmt.query([run])?;
             let mut result = ReminderHandoffs::default();
+            let mut uncertain = false;
             while let Some(row) = rows.next()? {
+                if row.get::<_, bool>(7)? {
+                    uncertain |= !row.get::<_, bool>(1)?;
+                    continue;
+                }
+                if let Some(session) = row.get::<_, Option<String>>(6)? {
+                    result.session = Some(session);
+                }
                 if let Some(machine) = row.get::<_, Option<String>>(2)? {
-                    if let Some(session) = row.get::<_, Option<String>>(6)? {
-                        result.session = Some(session);
-                    }
                     if let Some(answer) = row.get::<_, Option<String>>(4)? {
                         result.include(serde_json::from_str(&answer)?);
                     } else {
@@ -707,6 +739,9 @@ impl ArcStore {
                     (_, Some("running" | "pending")) => ReminderRelay::Waiting,
                     _ => ReminderRelay::Unconfirmed,
                 });
+            }
+            if uncertain && result.outcome.is_some() {
+                result.include(ReminderRelay::Unconfirmed);
             }
             Ok(result)
         })
