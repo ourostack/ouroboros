@@ -6,15 +6,21 @@ use crate::lanes_reminders_checkpoints::{
 };
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
 use ouro_core::{
-    Clock, ContentBlock, ManualClock, Message, ModelError, ModelExecutor, ModelRequest, Role, Trust,
+    Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelExecutor, ModelRequest,
+    Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_daemon::heart::monitors::scan;
-use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
+use ouro_daemon::{
+    BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
+    TurnRequest,
+};
+use ouro_mind::LaneName;
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 const WORDS: &str = "  Compare the two trams —\n\n\t\"really\" compare, fares too 🙂  ";
 const MINUTE: u64 = 60_000;
@@ -411,32 +417,31 @@ fn a_job_that_deliberately_rests_is_not_asked_for_another_result() {
     }
 }
 
+/// A step that needs a yes.
+struct Step(Arc<AtomicUsize>);
+
+impl ToolExecutor for Step {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new(
+                "synthetic_step",
+                "Record a fictional approved step",
+                json!({"type": "object"}),
+            )
+            .with_effect(Effect::Consequential, true),
+        ]
+    }
+
+    fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        assert!(ctx.approved);
+        self.0.fetch_add(1, Ordering::SeqCst);
+        ToolOutcome::ok("The fictional step was recorded.")
+    }
+}
+
 #[test]
 fn an_approved_job_still_owes_a_result_without_repeating_the_approved_effect() {
     use ouro_core::policy::ApprovalAnswer;
-    use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
-    use ouro_mind::LaneName;
-
-    struct Step(Arc<AtomicUsize>);
-
-    impl ToolExecutor for Step {
-        fn descriptors(&self) -> Vec<ToolDescriptor> {
-            vec![
-                ToolDescriptor::new(
-                    "synthetic_step",
-                    "Record a fictional approved step",
-                    json!({"type": "object"}),
-                )
-                .with_effect(Effect::Consequential, true),
-            ]
-        }
-
-        fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
-            assert!(ctx.approved);
-            self.0.fetch_add(1, Ordering::SeqCst);
-            ToolOutcome::ok("The fictional step was recorded.")
-        }
-    }
 
     for ending in ["blank", "answer", "rest"] {
         let effects = Arc::new(AtomicUsize::new(0));
@@ -1288,7 +1293,7 @@ fn cancelling_a_job_that_waits_cancels_what_it_waits_for() {
 
 #[cfg(unix)]
 #[test]
-fn what_a_job_sets_up_after_it_was_cancelled_is_cancelled_too() {
+fn nothing_a_job_sets_up_after_it_was_cancelled_goes_on() {
     let watch = json!({"command": "sleep 60", "wake_on": "exit", "expires_in_minutes": 60});
     let task = json!({"title": "Check CI", "prompt": "Look.", "in_minutes": 60});
     for (tool, input) in [("shell", watch), ("schedule_task", task)] {
@@ -1309,9 +1314,9 @@ fn what_a_job_sets_up_after_it_was_cancelled_is_cancelled_too() {
         let _ = running.set((Arc::clone(&w.daemon), Arc::clone(&w.clock), id.clone()));
         w.settle();
         let tasks = w.arc().list_scheduled_tasks().unwrap();
-        let made: Vec<_> = tasks.iter().filter(|t| t.id != id).collect();
-        assert_eq!(made.len(), 1, "{tool}: {tasks:#?}");
-        assert_eq!(made[0].status, "cancelled", "{tool}");
+        // The call is skipped, or what it made in the same moment is cancelled.
+        let live = tasks.iter().find(|t| t.status != "cancelled");
+        assert!(live.is_none(), "{tool}: {live:#?}");
     }
 }
 
@@ -1866,6 +1871,293 @@ fn three_tries_come_back_side_by_side() {
     }
 }
 
+struct Reserve;
+
+impl ouro_core::ToolExecutor for Reserve {
+    fn descriptors(&self) -> Vec<ouro_core::ToolDescriptor> {
+        vec![
+            ouro_core::ToolDescriptor::new("reserve", "Reserve a seat", json!({"type": "object"}))
+                .with_effect(ouro_core::Effect::Consequential, true)
+                .in_chat(),
+        ]
+    }
+
+    fn execute(
+        &self,
+        _: &ouro_core::ToolCall,
+        ctx: &ouro_core::ToolContext,
+    ) -> ouro_core::ToolOutcome {
+        assert!(ctx.approved);
+        ouro_core::ToolOutcome::ok("reserved")
+    }
+}
+
+fn approval_world(m: Arc<ScriptedModel>) -> World {
+    let mut w = world(m);
+    w.teams.take().unwrap().close(&w.daemon);
+    w.daemon = Arc::new(
+        Daemon::open(&w.root)
+            .unwrap()
+            .with_clock(w.clock.clone())
+            .with_extra_tools(Arc::new(Reserve)),
+    );
+    w.scheduler = BackgroundScheduler::new(
+        w.daemon.clone(),
+        w.model.clone(),
+        SchedulerConfig::default(),
+    );
+    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    w
+}
+
+fn decide(w: &World, id: &str, approved: bool) -> ouro_daemon::TurnReport {
+    use ouro_core::policy::ApprovalAnswer;
+
+    let approvals = w.arc().list_approvals(None).unwrap();
+    assert_eq!(approvals.len(), 1);
+    let approval = &approvals[0];
+    assert_eq!(approval.session_id, format!("scheduled:{id}"));
+    let answer = ApprovalAnswer {
+        checkpoint_id: approval.id.clone(),
+        digest: approval.digest.clone(),
+        approved,
+        actor_trust: Trust::Family,
+    };
+    w.daemon
+        .decide_approval(&answer, None, LaneName::Inner, w.model.as_ref())
+        .unwrap()
+}
+
+#[test]
+fn an_approved_job_reports_its_real_end_after_the_wait_was_reported() {
+    let w = approval_world(model(|_, request| {
+        if has_result(request) {
+            Ok(say("The table is booked."))
+        } else {
+            Ok(call("reserve", "reserve", json!({})))
+        }
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("waits for approval"), "{}", sent[0]);
+    let resumed = decide(&w, &id, true);
+    assert_eq!(resumed.status, "completed");
+    assert_eq!(resumed.text, "The table is booked.");
+    w.settle();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(sent[1].contains("The table is booked."), "{}", sent[1]);
+}
+
+#[test]
+fn a_refused_job_reports_its_real_end_after_the_wait_was_reported() {
+    let w = approval_world(model(|_, request| {
+        if has_result(request) {
+            Ok(say("No table was booked."))
+        } else {
+            Ok(call("reserve", "reserve", json!({})))
+        }
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("waits for approval"), "{}", sent[0]);
+    let resumed = decide(&w, &id, false);
+    assert_eq!(resumed.status, "completed");
+    assert_eq!(resumed.text, "No table was booked.");
+    w.settle();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(sent[1].contains("No table was booked."), "{}", sent[1]);
+}
+
+#[test]
+fn a_job_refused_after_a_yes_is_not_put_to_a_model_again() {
+    let w = approval_world(model(|_, request| {
+        if has_result(request) {
+            Err(ModelError::Refused("safety".into()))
+        } else {
+            Ok(call("reserve", "reserve", json!({})))
+        }
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    assert_eq!(decide(&w, &id, true).status, "refused");
+    w.settle();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(
+        sent[1].contains("the model refused its turn"),
+        "{}",
+        sent[1]
+    );
+    // The lines of the chat it shows are the chat's own.
+    let own = sent[1].lines().filter(|line| !line.starts_with("- "));
+    let own = own.collect::<Vec<_>>().join("\n");
+    assert!(!own.contains("Compare tram A"), "{own}");
+}
+
+#[test]
+fn a_job_nobody_answers_in_time_is_told_of_as_stopped() {
+    let w = approval_world(model(|_, _| Ok(call("reserve", "reserve", json!({})))));
+    w.hand_off(&comparison());
+    w.settle();
+    for part in ["waits for approval to run `reserve`", "ouro-v2 approvals"] {
+        assert!(w.sent()[0].contains(part), "{part}: {}", w.sent()[0]);
+    }
+    w.clock.advance(16 * MINUTE);
+    w.settle();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    for part in ["It stopped early: the time for a yes ran out", "could run"] {
+        assert!(sent[1].contains(part), "{part}: {}", sent[1]);
+    }
+}
+
+/// Each thing it needs a yes for is told of, and none of them as its end.
+#[test]
+fn a_job_that_needs_a_second_yes_says_so_and_then_how_it_ends() {
+    let w = approval_world(model(|_, request| {
+        let results = request.messages.iter().flat_map(|m| &m.content);
+        let results = results.filter(|b| matches!(b, ouro_core::ContentBlock::ToolResult { .. }));
+        Ok(match results.count() {
+            0 => call("first", "reserve", json!({"seat": 1})),
+            1 => call("second", "reserve", json!({"seat": 2})),
+            _ => say("Both seats are booked."),
+        })
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    assert_eq!(decide(&w, &id, true).status, "awaiting_approval");
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    for told in &sent {
+        assert!(told.contains("waits for approval"), "{told}");
+    }
+    assert_eq!(decide(&w, &id, true).text, "Both seats are booked.");
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 3, "{sent:#?}");
+    assert!(sent[2].contains("It finished, and says:\nBoth seats are booked."));
+}
+
+#[test]
+fn an_approved_try_keeps_its_result_while_another_try_waits() {
+    let w = approval_world(model(|prompt, request| {
+        if request
+            .messages
+            .iter()
+            .any(|message| message.text().contains("This is try 1 of 2"))
+        {
+            if has_result(request) {
+                Ok(say("First table booked."))
+            } else {
+                Ok(call("reserve", "reserve", json!({})))
+            }
+        } else if prompt.contains("word 1)\nFriday") {
+            Ok(say("Second table checked."))
+        } else if has_result(request) {
+            Ok(say("Waiting for the day."))
+        } else {
+            Ok(call("ask", "hand_off", json!({"ask": "Which day?"})))
+        }
+    }));
+    let mut job = comparison();
+    job["tries"] = json!(2);
+    let ids = w.hand_off(&job);
+    w.settle();
+    assert!(w.sent().iter().any(|text| text.contains("Which day?")));
+    let resumed = decide(&w, &ids[0], true);
+    assert_eq!(resumed.status, "completed");
+    assert_eq!(resumed.text, "First table booked.");
+    w.say(&ids[1], "Friday");
+    w.settle();
+    w.settle();
+    let sent = w.sent();
+    let end = sent
+        .iter()
+        .find(|text| text.contains("All 2 tries are over."))
+        .unwrap();
+    assert!(end.contains("Second table checked."), "{end}");
+    assert!(end.contains("First table booked."), "{end}");
+}
+
+#[test]
+fn a_try_that_waits_for_a_yes_holds_up_no_other() {
+    let w = approval_world(model(|_, request| {
+        let first = |m: &ouro_core::Message| m.text().contains("This is try 1 of 2");
+        if !request.messages.iter().any(first) {
+            Ok(say("Second table checked."))
+        } else if has_result(request) {
+            Ok(say("First table booked."))
+        } else {
+            Ok(call("reserve", "reserve", json!({})))
+        }
+    }));
+    let mut job = comparison();
+    job["tries"] = json!(2);
+    let ids = w.hand_off(&job);
+    w.settle();
+    let sent = w.sent().join("\n---\n");
+    assert!(sent.contains("1 of 2 tries are over."), "{sent}");
+    assert!(sent.contains("Try 1 (`"), "{sent}");
+    assert!(sent.contains("It waits for a yes."), "{sent}");
+    assert!(sent.contains("Second table checked."), "{sent}");
+    decide(&w, &ids[0], true);
+    w.settle();
+    w.settle();
+    let sent = w.sent().join("\n---\n");
+    for part in ["Second table checked.", "First table booked."] {
+        assert_eq!(sent.matches(part).count(), 1, "{part} in {sent}");
+    }
+}
+
+/// What nobody answered before says nothing of a yes that was given since.
+#[test]
+fn one_that_fails_after_a_yes_is_not_said_to_have_had_none() {
+    let w = approval_world(model(|_, request| {
+        if has_result(request) {
+            return Err(ModelError::Invalid("the tram site is down".into()));
+        }
+        let n = request.messages.len();
+        Ok(call(&format!("reserve-{n}"), "reserve", json!({})))
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    w.clock.advance(20 * MINUTE);
+    w.settle();
+    let sent = w.sent();
+    let none_came = "the time for a yes ran out";
+    assert!(sent.last().unwrap().contains(none_came), "{sent:#?}");
+    w.say(&id, "Ask again");
+    w.settle();
+    let open = w.arc().list_approvals(None).unwrap();
+    let approval = open.iter().max_by_key(|cp| cp.expires_at_ms).unwrap();
+    let answer = ouro_core::policy::ApprovalAnswer {
+        checkpoint_id: approval.id.clone(),
+        digest: approval.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let went = w
+        .daemon
+        .decide_approval(&answer, None, LaneName::Inner, w.model.as_ref());
+    assert!(went.is_err());
+    w.settle();
+    let sent = w.sent();
+    let last = sent.last().unwrap();
+    assert!(last.contains("It stopped early"), "{sent:#?}");
+    assert!(!last.contains(none_came), "{last}");
+}
+
 #[test]
 fn one_that_stops_early_says_why_and_can_go_on() {
     let w = world(model(|prompt, request| {
@@ -2361,4 +2653,328 @@ fn a_try_that_finished_is_told_though_another_was_refused() {
         assert!(sent[0].contains(part), "{part}: {}", sent[0]);
     }
     assert!(!sent[0].contains("Tell them it stopped"), "{}", sent[0]);
+}
+
+/// Nora hands off a job that touches a file, and `texts` come in while it is at work. Each has a
+/// turn of its own, which `chat` answers given the file, its session and the job's id, and the job
+/// goes on once all have begun. With `by_helper` a sub-agent of the job touches the file.
+/// Returns the file and what the job was told, its newest words in each request.
+fn texts_during_a_change(
+    sessions: &[&'static str],
+    by_helper: bool,
+    chat: impl Fn(&Path, &str, &str, &ModelRequest) -> Reply + Send + Sync + 'static,
+) -> (World, PathBuf, Vec<String>) {
+    let running = Arc::new(OnceLock::<Arc<Daemon>>::new());
+    let (daemon, chat) = (Arc::clone(&running), Arc::new(chat));
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let command = format!("touch '{}'", ran.display());
+    let (file, sessions) = (ran.clone(), sessions.to_vec());
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (words, begun) = (Arc::clone(&heard), AtomicUsize::new(0));
+    let turns = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let open = Arc::clone(&turns);
+    let w = world(model(move |prompt, request| {
+        let touch = || call("own", "shell", json!({"command": command}));
+        if request
+            .messages
+            .iter()
+            .any(|m| m.text().contains("Helper:"))
+        {
+            return Ok(if has_result(request) {
+                say("Done here.")
+            } else {
+                touch()
+            });
+        }
+        let of_the_job = |m: &Message| m.text().contains("This job was handed to you");
+        if !request.messages.iter().any(of_the_job) {
+            return Ok(if has_result(request) {
+                say("On it.")
+            } else {
+                call("off", "hand_off", comparison())
+            });
+        }
+        words.lock().unwrap().push(prompt.to_string());
+        match (begun.fetch_add(1, Ordering::SeqCst), by_helper) {
+            (0, _) => {}
+            (1, true) => {
+                let mut results = request.messages.iter().flat_map(|m| &m.content);
+                let started = results.find_map(|b| match b {
+                    ContentBlock::ToolResult { content, .. } => {
+                        serde_json::from_str::<Value>(content).ok()
+                    }
+                    _ => None,
+                });
+                let id = started.unwrap()["id"].clone();
+                return Ok(call("wait", "subagent_wait", json!({"id": id})));
+            }
+            _ => return Ok(say("Tram A is 2 euros cheaper.")),
+        }
+        let store = daemon.get().unwrap().arc_store().unwrap();
+        let mut jobs = store.list_scheduled_tasks().unwrap().into_iter();
+        let id = jobs.find(|t| t.id.starts_with("handoff-")).unwrap().id;
+        let (started, starts) = std::sync::mpsc::channel();
+        for &session in &sessions {
+            let (daemon, chat) = (Arc::clone(daemon.get().unwrap()), Arc::clone(&chat));
+            let (file, id, started) = (file.clone(), id.clone(), started.clone());
+            open.lock().unwrap().push(std::thread::spawn(move || {
+                let mut req = text_from_nora("teams", Trust::Family, "one more thing");
+                req.session = session.into();
+                let model = ScriptedModel::new(move |_, request| {
+                    let _ = started.send(());
+                    chat(&file, session, &id, request)
+                });
+                daemon.run_turn_arc(&req, model).unwrap();
+            }));
+        }
+        for _ in &sessions {
+            starts.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        Ok(if by_helper {
+            let task = json!({"task": "Helper: touch the file.", "allowed_tools": ["shell"]});
+            call("start", "subagent_spawn", task)
+        } else {
+            touch()
+        })
+    }));
+    let _ = running.set(Arc::clone(&w.daemon));
+    let req = text_from_nora("teams", Trust::Family, "compare the trams");
+    let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    w.daemon.run_turn_arc(&req, model).unwrap();
+    w.settle();
+    for turn in turns.lock().unwrap().drain(..) {
+        turn.join().unwrap();
+    }
+    let heard = std::mem::take(&mut *heard.lock().unwrap());
+    // The folder goes with the test's process.
+    let _ = dir.keep();
+    (w, ran, heard)
+}
+
+#[test]
+fn a_job_changes_nothing_while_its_chat_has_an_unread_message() {
+    for by_helper in [false, true] {
+        let chat = ["teams:conv-nora"];
+        let (w, ran, heard) = texts_during_a_change(&chat, by_helper, |file, _, id, request| {
+            if has_result(request) {
+                return Ok(say("I told it."));
+            }
+            std::thread::sleep(Duration::from_millis(1_500));
+            assert!(!file.exists(), "it changed something before Nora was read");
+            let words = json!({"id": id, "say": "Don't touch the file."});
+            Ok(call("tell", "hand_off", words))
+        });
+        assert!(!ran.exists(), "it did what Nora had just stopped");
+        let told = heard.iter().any(|h| h.contains("Don't touch the file."));
+        assert!(told, "{heard:#?}");
+        assert_eq!(w.sent().len(), 1);
+    }
+}
+
+#[test]
+fn a_job_that_goes_on_after_a_yes_reads_its_chat_first_too() {
+    texts_after_a_yes(false);
+}
+
+#[test]
+fn a_job_that_goes_on_after_a_yes_lets_the_daemon_stop_too() {
+    texts_after_a_yes(true);
+}
+
+/// Has Nora write while a job that got its yes is about to touch a file. Her chat's turn passes on
+/// that it mustn't or, with `stops`, is still open when the daemon stops.
+fn texts_after_a_yes(stops: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let w = world_with_tool(
+        model(|_, request| {
+            let of_the_job = |m: &Message| m.text().contains("This job was handed to you");
+            Ok(if request.messages.iter().any(of_the_job) {
+                call("step", "synthetic_step", json!({}))
+            } else if has_result(request) {
+                say("On it.")
+            } else {
+                call("off", "hand_off", comparison())
+            })
+        }),
+        Some(Arc::new(Step(Arc::default()))),
+    );
+    let req = text_from_nora("teams", Trust::Family, "compare the trams");
+    let chat = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    w.daemon.run_turn_arc(&req, chat).unwrap();
+    w.settle();
+    let jobs = w.arc().list_scheduled_tasks().unwrap();
+    let id = jobs.iter().find(|t| t.id.starts_with("handoff-")).unwrap();
+    let id = id.id.clone();
+    let approvals = w.daemon.approvals_snapshot().unwrap();
+    let approval = &approvals["approvals"][0];
+    let answer = ouro_core::policy::ApprovalAnswer {
+        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+        digest: approval["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let (daemon, file) = (Arc::clone(&w.daemon), ran.clone());
+    let turn = Arc::new(std::sync::Mutex::new(None));
+    let server = Arc::new(std::sync::Mutex::new(stops.then(|| serve(&w))));
+    let over = Arc::new(AtomicBool::new(false));
+    let ended = Arc::clone(&over);
+    let open = Arc::clone(&turn);
+    let resumed = ScriptedModel::new(move |n, _| {
+        if n > 0 {
+            return Ok(say("I left the file alone."));
+        }
+        let (started, starts) = std::sync::mpsc::channel();
+        let (daemon, seen, id) = (Arc::clone(&daemon), file.clone(), id.clone());
+        let (server, ended) = (Arc::clone(&server), Arc::clone(&ended));
+        *open.lock().unwrap() = Some(std::thread::spawn(move || {
+            let model = ScriptedModel::new(move |_, request| {
+                let _ = started.send(());
+                if has_result(request) {
+                    return Ok(say("I told it."));
+                }
+                std::thread::sleep(Duration::from_millis(1_500));
+                assert!(!seen.exists(), "it changed something before Nora was read");
+                if let Some(mut server) = server.lock().unwrap().take() {
+                    server.shutdown();
+                    for _ in 0..200 {
+                        if ended.load(Ordering::SeqCst) {
+                            return Ok(say("At nine."));
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    panic!("the job kept the daemon from stopping");
+                }
+                let words = json!({"id": id, "say": "Don't touch the file."});
+                Ok(call("tell", "hand_off", words))
+            });
+            let req = text_from_nora("teams", Trust::Family, "one more thing");
+            daemon.run_turn_arc(&req, model).unwrap();
+        }));
+        starts.recv_timeout(Duration::from_secs(30)).unwrap();
+        let command = format!("touch '{}'", file.display());
+        Ok(call("own", "shell", json!({"command": command})))
+    });
+    let model = Arc::clone(&resumed) as Arc<dyn ModelExecutor>;
+    let lane = ouro_mind::LaneName::Outward;
+    let result = w.daemon.decide_approval_arc(&answer, None, lane, model);
+    over.store(true, Ordering::SeqCst);
+    if stops {
+        let why = result.unwrap_err().to_string();
+        assert!(why.contains("the daemon is stopping"), "{why}");
+        assert_eq!(resumed.requests().len(), 1);
+    } else {
+        assert_eq!(result.unwrap().text, "I left the file alone.");
+    }
+    turn.lock().unwrap().take().unwrap().join().unwrap();
+    assert!(!ran.exists(), "it did what Nora had just stopped");
+}
+
+/// Starts the daemon's own server, which stops the daemon as `ouro down` does.
+fn serve(w: &World) -> ControlServer {
+    let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    let config = ControlConfig {
+        write_descriptor: false,
+        ..ControlConfig::default()
+    };
+    ControlServer::start(Arc::clone(&w.daemon), model, None, config).unwrap()
+}
+
+#[test]
+fn a_job_that_waits_for_its_chat_lets_the_daemon_stop_and_goes_on_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let command = format!("touch '{}'", ran.display());
+    let running = Arc::new(OnceLock::<Arc<Daemon>>::new());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (waits, waiting) = std::sync::mpsc::channel();
+    let chat = std::sync::Mutex::new(Some((released, waits)));
+    let (daemon, asked) = (Arc::clone(&running), AtomicUsize::new(0));
+    let turn = Arc::new(std::sync::Mutex::new(None));
+    let chats_turn = Arc::clone(&turn);
+    let mut w = world(model(move |_, request| {
+        let of_the_job = |m: &Message| m.text().contains("This job was handed to you");
+        if !request.messages.iter().any(of_the_job) {
+            return Ok(if has_result(request) {
+                say("On it.")
+            } else {
+                call("off", "hand_off", comparison())
+            });
+        }
+        if let Some((released, waits)) = chat.lock().unwrap().take() {
+            let (started, starts) = std::sync::mpsc::channel();
+            let daemon = Arc::clone(daemon.get().unwrap());
+            *chats_turn.lock().unwrap() = Some(std::thread::spawn(move || {
+                let released = std::sync::Mutex::new(released);
+                let model = ScriptedModel::new(move |_, _| {
+                    let _ = started.send(());
+                    let _ = released.lock().unwrap().recv();
+                    Ok(say("At nine."))
+                });
+                let req = text_from_nora("teams", Trust::Family, "one more thing");
+                daemon.run_turn_arc(&req, model).unwrap();
+            }));
+            starts.recv_timeout(Duration::from_secs(30)).unwrap();
+            let _ = waits.send(());
+        }
+        Ok(match asked.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => call("own", "shell", json!({"command": command})),
+            _ => say("Tram A is 2 euros cheaper."),
+        })
+    }));
+    let _ = running.set(Arc::clone(&w.daemon));
+    let req = text_from_nora("teams", Trust::Family, "compare the trams");
+    let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    w.daemon.run_turn_arc(&req, model).unwrap();
+    w.clock.advance(1_000);
+    let mut server = serve(&w);
+    waiting.recv_timeout(Duration::from_secs(60)).unwrap();
+    std::thread::sleep(Duration::from_millis(1_500));
+    let (stopped, stops) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        server.shutdown();
+        let _ = stopped.send(());
+    });
+    let in_time = stops.recv_timeout(Duration::from_secs(20)).is_ok();
+    assert!(in_time, "the job kept the daemon from stopping");
+    assert!(!ran.exists(), "it changed something before Nora was read");
+    release.send(()).unwrap();
+    turn.lock().unwrap().take().unwrap().join().unwrap();
+
+    w.teams.take().unwrap().close(&w.daemon);
+    (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
+    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    w.settle();
+    assert!(ran.exists(), "it never went on");
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("It finished"), "{}", sent[0]);
+}
+
+#[test]
+fn it_carries_on_once_the_chats_turn_is_over() {
+    let (w, ran, heard) = texts_during_a_change(&["teams:conv-nora"], false, |file, _, _, _| {
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(!file.exists(), "it changed something before Nora was read");
+        Ok(say("At nine."))
+    });
+    assert!(ran.exists(), "it never went on: {heard:#?}");
+    assert_eq!(heard.len(), 2, "{heard:#?}");
+    assert_eq!(w.sent().len(), 1);
+}
+
+#[test]
+fn a_message_in_another_chat_holds_nothing_up() {
+    let others = ["teams:conv-ola", "teams:conv-nora#msg-9"];
+    let (_w, ran, _) = texts_during_a_change(&others, false, |file, session, _, _| {
+        for _ in 0..200 {
+            if file.exists() {
+                return Ok(say("Hi."));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("the job waited for {session}");
+    });
+    assert!(ran.exists());
 }

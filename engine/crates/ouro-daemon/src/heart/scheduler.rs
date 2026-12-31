@@ -2190,19 +2190,18 @@ impl BackgroundScheduler {
                 let (id, claim) = (&claimed.task.id, &claimed.claim_token);
                 let held = waiting_on.is_some();
                 if let Some(job) = &job {
-                    let stopped = match (failed, waiting_on, outcome_str.as_str()) {
+                    let stopped = match (failed, &waiting_on, outcome_str.as_str()) {
                         (Some(why), ..) => Some(why),
-                        (_, Some(tool), _) => Some(format!(
-                            "it waits for approval to run `{tool}`; once that is decided, tell it to go on"
-                        )),
-                        (_, _, "completed") => None,
+                        (_, Some(_), _) | (_, _, "completed") => None,
                         (_, _, other) => Some(format!("its turn ended `{other}`")),
                     };
+                    let waits = stopped.is_none() && waiting_on.is_some();
                     let went = Went {
                         key: &key,
                         text: wrote.as_deref(),
                         stopped,
                         refused: outcome_str == "refused",
+                        waits,
                         again: again.is_some(),
                     };
                     report
@@ -2982,7 +2981,15 @@ impl HabitRunner for LiveHabitRunner {
                 );
             }
         };
-        let handed_off = InTurn::begin(&self.store, &self.redactor, &session, &cancel, trust);
+        let handed_off = InTurn::begin(
+            &self.store,
+            &self.redactor,
+            &session,
+            &cancel,
+            trust,
+            None,
+            false,
+        );
         let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
         let mut news = |history: &[Message]| {
             let news = view.news(self.clock.now_ms());
@@ -3008,10 +3015,7 @@ impl HabitRunner for LiveHabitRunner {
             &history,
             outcome.as_ref().is_ok_and(crate::answered_or_waits),
         );
-        handed_off.end(
-            &history,
-            outcome.as_ref().is_ok_and(crate::answered_or_waits),
-        );
+        handed_off.end(&history, outcome.as_ref(), self.clock.now_ms());
         let outcome = outcome.map_err(|e| e.to_string())?;
         let new_gen = persist_session_history_cas(
             &self.store,

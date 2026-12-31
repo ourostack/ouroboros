@@ -2673,11 +2673,18 @@ struct Booker(Arc<AtomicUsize>);
 impl ModelExecutor for Booker {
     fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         use ouro_core::{ContentBlock as Block, ModelEvent, StopReason};
+        let told = |m: &ouro_core::Message| m.text().contains("[Scheduled Task: A job you");
+        if request.messages.iter().any(told) {
+            let said = ModelEvent::Block(Block::text("Told them."));
+            let events = [said, ModelEvent::Stop(StopReason::EndTurn)];
+            return Ok(Box::new(events.into_iter().map(Ok)));
+        }
         let blocks = request.messages.iter().flat_map(|m| &m.content);
         let results = blocks.filter(|b| matches!(b, Block::ToolResult { .. }));
         let results = results.count();
         let ends_itself = (request.messages.iter()).any(|m| m.text().contains("Book last"));
-        let came_of_it = results > usize::from(ends_itself)
+        let twice = (request.messages.iter()).any(|m| m.text().contains("Book two tables."));
+        let came_of_it = results > usize::from(ends_itself || twice)
             || request
                 .messages
                 .last()
@@ -2707,7 +2714,11 @@ impl ModelExecutor for Booker {
                 ModelEvent::Stop(StopReason::EndTurn),
             ],
             false => [
-                ModelEvent::Block(Block::tool_use("book-1", "book", json!({"for": "two"}))),
+                ModelEvent::Block(Block::tool_use(
+                    format!("book-{}", results + 1),
+                    "book",
+                    json!({"for": "two"}),
+                )),
                 ModelEvent::Stop(StopReason::ToolUse),
             ],
         };
@@ -3119,4 +3130,302 @@ fn an_approval_nobody_answers_tells_its_job() {
             .ari_says("approve 101")
             .contains("approved and denied nothing")
     );
+}
+
+/// A job Ari's chat handed off, which waits for his yes when the scheduler has looked.
+struct HandedOff {
+    world: World,
+    clock: Arc<ouro_core::ManualClock>,
+    scheduler: ouro_daemon::BackgroundScheduler,
+    id: String,
+}
+
+const CHAT: &str = "imessage:ari";
+
+impl HandedOff {
+    fn new(job: &str) -> Self {
+        Self::failing(job, Arc::default())
+    }
+
+    /// One whose model fails that many times after its call.
+    fn failing(job: &str, fails: Arc<AtomicUsize>) -> Self {
+        let (world, clock) = World::at_send_time();
+        let scheduler = jobs_made_in(CHAT, &[], &world, &clock, fails);
+        let id = String::new();
+        let mut this = Self {
+            world,
+            clock,
+            scheduler,
+            id,
+        };
+        this.tool(
+            "hand_off",
+            &json!({"job": job, "done_when": "It is booked."}),
+        );
+        let store = this.world.daemon.arc_store().unwrap();
+        let all = store.list_scheduled_tasks().unwrap();
+        this.id = all[0].id.clone();
+        this
+    }
+
+    /// One whose question reached his chat.
+    fn asked() -> Self {
+        let this = Self::new("Book the table.");
+        this.look(3);
+        assert_eq!(this.questions(), 1);
+        this
+    }
+
+    /// One whose approved call was cut off by a restart.
+    fn cut_off() -> Self {
+        let this = Self::asked();
+        this.world.ari_says("approve 101");
+        let store = this.world.daemon.arc_store().unwrap();
+        let id = store.list_approvals(None).unwrap()[0].id.clone();
+        store.incr_counter(&format!("asks_owed:{id}"), 1).unwrap();
+        let left = rusqlite::Connection::open(ouro_arc::bundle_db_path(&this.world.root))
+            .unwrap()
+            .execute(
+                "UPDATE approvals SET body = json_set(body, '$.stage', json(?1))",
+                [r#"{"stage":"executing","approved":true}"#],
+            );
+        assert_eq!(left.unwrap(), 1);
+        this
+    }
+
+    /// Calls `tool` from a turn of his chat. Returns the start of what it gave back.
+    fn tool(&self, tool: &str, input: &Value) -> String {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let mut req = TurnRequest::new(CHAT, &format!("/tool {tool} {input}"));
+        // The same call again is another message, not the same one twice.
+        let nth = CALLS.fetch_add(1, Ordering::SeqCst);
+        req.inbound_key = Some(format!("tool-{nth}"));
+        req.trust = Trust::Family;
+        let ran = self
+            .world
+            .daemon
+            .run_turn_arc(&req, Arc::new(SyntheticModel));
+        let ran = ran.unwrap();
+        assert_eq!(ran.status, "completed", "{}", ran.text);
+        ran.text
+    }
+
+    /// How often his chat was woken with news of the job that has `text` in it.
+    fn told_of(&self, text: &str) -> usize {
+        let store = self.world.daemon.arc_store().unwrap();
+        let tasks = store.list_scheduled_tasks().unwrap();
+        let wakes = tasks.iter().filter(|t| t.id.starts_with("wake-"));
+        wakes.filter(|t| t.prompt.contains(text)).count()
+    }
+
+    fn look(&self, times: usize) {
+        for _ in 0..times {
+            self.clock.advance(1_000);
+            self.scheduler.tick();
+        }
+    }
+
+    /// How often his chat was asked for a yes.
+    fn questions(&self) -> usize {
+        let sent = self.world.outbox.sent();
+        // The chat's model says back what it reads, the question included.
+        let asked = |t: &str| t.contains("Run `book`") && !t.contains("synthetic reply");
+        sent.iter().filter(|(_, t)| asked(t)).count()
+    }
+
+    fn job_said(&self) -> String {
+        self.world.job_said(&self.id)
+    }
+}
+
+/// What a job is told while it waits for a yes is read, and the yes still runs what it was for.
+#[test]
+fn a_yes_is_used_whatever_the_job_was_told_since_it_asked() {
+    let job = HandedOff::asked();
+    let words = "By the window, if there is one.";
+    job.tool("hand_off", &json!({"id": job.id, "say": words}));
+    job.look(2);
+    job.world.ari_says("approve 101");
+    job.look(4);
+    let said = job.job_said();
+    // What it hears while it works isn't in what a conversation shows.
+    let store = job.world.daemon.arc_store().unwrap();
+    let kept = store.session_history_blob(&format!("scheduled:{}", job.id));
+    let kept = kept.unwrap().unwrap();
+    assert_eq!(kept.matches("\"booked\"").count(), 1, "{kept}");
+    assert!(kept.contains(words), "{said}");
+    assert!(said.contains("Done with the table."), "{said}");
+    assert!(!said.contains("didn't run"), "{said}");
+    assert_eq!(job.world.waiting(), 0);
+    assert_eq!(job.told_of("is over"), 1);
+}
+
+/// A job that asks a second time after it was told something isn't over yet.
+#[test]
+fn a_job_that_asks_again_is_not_told_of_as_finished() {
+    let job = HandedOff::new("Book two tables.");
+    job.look(3);
+    let words = "By the window, if there is one.";
+    job.tool("hand_off", &json!({"id": job.id, "say": words}));
+    job.world.ari_says("approve 101");
+    job.look(4);
+    assert_eq!(job.world.waiting(), 1, "{}", job.job_said());
+    assert_eq!(job.questions(), 2);
+    assert_eq!(job.told_of("It finished"), 0);
+    job.world.ari_says("approve 102");
+    job.look(4);
+    assert_eq!(job.world.waiting(), 0);
+    assert_eq!(job.told_of("It finished"), 1, "{}", job.job_said());
+    assert_eq!(job.told_of("its turn failed"), 0);
+}
+
+/// Nobody answers in time, so the job finishes without the call, having read what it was told.
+#[test]
+fn a_job_that_finishes_after_the_time_to_answer_is_told_of_as_finished() {
+    let job = HandedOff::asked();
+    let words = "By the window, if there is one.";
+    job.tool("hand_off", &json!({"id": job.id, "say": words}));
+    job.clock.advance(16 * 60 * 1000);
+    job.look(4);
+    assert_eq!(job.world.waiting(), 0);
+    assert_eq!(job.told_of("It finished"), 1, "{}", job.job_said());
+    assert_eq!(job.told_of("its turn failed"), 0);
+}
+
+/// A turn started in the job's own session answers what it was told, and its question stays open.
+#[test]
+fn a_turn_beside_an_open_question_does_not_end_the_job() {
+    for (answer, hears) in [
+        ("approve 101", "A person approved request 101"),
+        ("deny 101", "A person denied request 101"),
+    ] {
+        let job = HandedOff::asked();
+        let words = "By the window, if there is one.";
+        job.tool("hand_off", &json!({"id": job.id, "say": words}));
+        let mut req = TurnRequest::new(&format!("scheduled:{}", job.id), "How far are you?");
+        req.inbound_key = Some("asked-beside".into());
+        req.trust = Trust::Family;
+        let ran = job
+            .world
+            .daemon
+            .run_turn_arc(&req, Arc::new(SyntheticModel));
+        assert_eq!(ran.unwrap().status, "completed");
+        job.look(4);
+        assert_eq!(job.world.waiting(), 1);
+        assert_eq!(job.told_of("is over"), 0);
+        job.world.ari_says(answer);
+        job.look(4);
+        // The call it asked about can't run any more. It hears that at once, not when the time is up.
+        let said = job.job_said();
+        assert!(said.contains(hears), "{said}");
+        assert!(!said.contains("too late"), "{said}");
+        assert_eq!(job.world.waiting(), 0);
+        assert_eq!(job.told_of("It finished"), 1, "{}", job.job_said());
+        assert_eq!(job.told_of("is over"), 1);
+    }
+}
+
+/// His chat gets the question itself, so it is woken only for how the job ends.
+#[test]
+fn a_job_asked_about_in_its_chat_is_told_of_once_when_it_ends() {
+    for answer in [Some("approve 101"), Some("deny 101"), None] {
+        let job = HandedOff::asked();
+        job.look(3);
+        assert_eq!(job.told_of("A job you handed off"), 0, "{answer:?}");
+        match answer {
+            Some(answer) => {
+                job.world.ari_says(answer);
+            }
+            None => job.clock.advance(16 * 60 * 1000),
+        }
+        job.look(6);
+        assert_eq!(job.told_of("It finished"), 1, "{answer:?}");
+        assert_eq!(job.told_of("A job you handed off"), 1, "{answer:?}");
+        assert_eq!(job.questions(), 1, "{answer:?}");
+    }
+}
+
+#[test]
+fn a_handed_off_job_that_never_goes_on_is_told_of_once() {
+    let job = HandedOff::failing("Book the table.", Arc::new(AtomicUsize::new(usize::MAX)));
+    job.look(3);
+    assert_eq!(job.questions(), 1);
+    job.world.ari_says("approve 101");
+    for _ in 0..14 {
+        job.look(1);
+        job.clock.advance(60 * 60 * 1000);
+    }
+    job.look(2);
+    assert_eq!(job.told_of("every try to go on after request 101"), 1);
+    assert_eq!(job.told_of("may already have run"), 1);
+    assert_eq!(job.told_of("is over"), 1);
+    let sent = job.world.outbox.sent();
+    let direct = |t: &str| t.starts_with("The job that asked");
+    assert!(!sent.iter().any(|(_, t)| direct(t)), "{sent:#?}");
+}
+
+/// Whoever tells a job something hears all it waits for before it reads that.
+#[test]
+fn telling_a_job_something_says_what_it_waits_for() {
+    for (answer, after) in [
+        ("approve 101", "The call they approved runs"),
+        ("deny 101", "It has the answer it asked for"),
+    ] {
+        let job = HandedOff::asked();
+        let say = json!({"id": job.id, "say": "By the window."});
+        let told = job.tool("hand_off", &say);
+        for part in ["It waits for a yes", "doesn't reflect this"] {
+            assert!(told.contains(part), "{part} in {told}");
+        }
+        job.world.ari_says(answer);
+        let told = job.tool("hand_off", &say);
+        assert!(told.contains(after), "{after} in {told}");
+        assert!(!told.contains("waits for a yes"), "{told}");
+    }
+}
+
+/// A second answer finds the question settled.
+#[test]
+fn a_late_answer_changes_nothing_that_was_told() {
+    for late in ["approve 101", "deny 101"] {
+        let job = HandedOff::asked();
+        job.clock.advance(16 * 60 * 1000);
+        job.look(6);
+        let before = job.job_said();
+        assert_eq!(job.told_of("is over"), 1, "{before}");
+        job.world.ari_says(late);
+        job.look(6);
+        assert_eq!(job.told_of("is over"), 1);
+        assert_eq!(job.job_said(), before);
+    }
+}
+
+#[test]
+fn a_job_whose_approved_call_a_restart_cut_off_is_told_of_once() {
+    let job = HandedOff::cut_off();
+    for _ in 0..4 {
+        job.clock.advance(2 * 60 * 1000);
+        job.look(2);
+    }
+    assert_eq!(job.told_of("is over"), 1, "{}", job.job_said());
+    assert_eq!(job.world.waiting(), 0);
+}
+
+/// The daemon stopped after the job's last turn was kept and before its answer was settled.
+#[test]
+fn a_job_that_finished_just_before_a_restart_is_not_started_again() {
+    let job = HandedOff::asked();
+    let store = job.world.daemon.arc_store().unwrap();
+    let id = store.list_approvals(None).unwrap()[0].id.clone();
+    job.world.ari_says("approve 101");
+    job.look(4);
+    let before = job.job_said();
+    store.incr_counter(&format!("asks_owed:{id}"), 1).unwrap();
+    for _ in 0..3 {
+        job.clock.advance(2 * 60 * 1000);
+        job.look(2);
+    }
+    assert_eq!(job.job_said(), before);
+    assert_eq!(job.told_of("It finished"), 1, "{before}");
+    assert_eq!(job.told_of("is over"), 1);
 }

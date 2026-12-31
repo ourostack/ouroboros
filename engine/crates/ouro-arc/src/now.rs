@@ -3,6 +3,7 @@
 //! write, so nothing has to be copied anywhere for a session to know what another one just did.
 
 use crate::error::Result;
+use crate::places::{Place, Source};
 use crate::store::ArcStore;
 use crate::util::to_i64;
 use rusqlite::{Row, ToSql, params};
@@ -177,6 +178,14 @@ SELECT i.transport, i.payload, t.last_started_ms
 FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key
 WHERE t.status = 'running' AND t.last_started_ms >= ?1
 ORDER BY t.last_started_ms DESC";
+
+/// A message another session handed the chat isn't somebody's, and one replayed to pay what a turn
+/// owed was read when it first came.
+const UNFINISHED_SQL: &str = "\
+SELECT i.payload, t.machine_id
+FROM inbound_journal i CROSS JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+WHERE i.received_at_ms > ?1 AND t.status IN ('pending', 'running')
+AND substr(i.idempotency_key, 1, 5) <> 'owed:'";
 
 const NAMED_SESSIONS_SQL: &str = "\
 SELECT json_extract(i.payload, '$.session') AS session, max(t.last_started_ms)
@@ -492,6 +501,28 @@ impl ArcStore {
                     started_ms: u64::try_from(at).unwrap_or(0),
                 })
                 .collect())
+        })
+    }
+
+    /// Whether a message reached `session` on this machine after `since_ms` whose turn isn't over.
+    pub fn has_unfinished_message(&self, session: &str, since_ms: u64) -> Result<bool> {
+        let since = to_i64(since_ms, "since_ms")?;
+        let elsewhere = self.elsewhere();
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare_cached(UNFINISHED_SQL)?;
+            let mut rows = stmt.query(params![since])?;
+            while let Some(row) = rows.next()? {
+                let payload: String = row.get(0)?;
+                let payload = serde_json::from_str(&payload).unwrap_or(Value::Null);
+                let source = Source::inbound(&payload, 0, None);
+                if payload["params"]["transport_meta"]["relay"].is_null()
+                    && matches!(source.place, Place::Chat(chat) if chat == session)
+                    && !elsewhere(row.get::<_, Option<String>>(1)?.as_deref())
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
     }
 
