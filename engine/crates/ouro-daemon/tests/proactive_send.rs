@@ -3308,6 +3308,10 @@ fn a_turn_beside_an_open_question_does_not_end_the_job() {
     assert_eq!(job.told_of("is over"), 0);
     job.world.ari_says("approve 101");
     job.look(4);
+    // The call it asked about can't run any more. It hears that at once, not when the time is up.
+    let said = job.job_said();
+    assert!(said.contains("A person approved request 101"), "{said}");
+    assert!(said.contains("ask for it again"), "{said}");
     assert_eq!(job.world.waiting(), 0);
     assert_eq!(job.told_of("It finished"), 1, "{}", job.job_said());
     assert_eq!(job.told_of("is over"), 1);

@@ -390,6 +390,12 @@ fn never_ran(arc: &ArcStore, checkpoint_id: &str) -> Result<bool, Again> {
     ))
 }
 
+/// Whether an answer that came in time found its call dropped before it ran.
+fn dropped(arc: &ArcStore, checkpoint_id: &str) -> Result<bool, Again> {
+    let how = arc.approval_disposition(checkpoint_id);
+    Ok(how.map_err(|e| e.to_string())? == Some(ApprovalDisposition::Cancelled))
+}
+
 fn step(
     daemon: &Daemon,
     arc: &ArcStore,
@@ -448,6 +454,26 @@ fn step(
         Err(DaemonError::Turn(TurnError::Approval(ApprovalError::Expired))) => {
             return go_on(daemon, arc, lanes, &host, &cp.id);
         }
+        // Another turn ran in its session since it asked, so the call can't run however often this
+        // is tried.
+        Err(DaemonError::Turn(TurnError::NotResumable(why))) if pending => {
+            let now = arc.get_approval_with_generation(&cp.id);
+            let now = now.map_err(|e| e.to_string())?;
+            let Some(now) = now.filter(|now| {
+                now.checkpoint.stage.is_pending() && now.checkpoint.pending_hold.is_none()
+            }) else {
+                return Err(Again::Slower(daemon.redactor().redact(&why)));
+            };
+            let retired = arc.retire_approval_if_generation_with_disposition(
+                &cp.id,
+                now.generation,
+                ApprovalDisposition::Cancelled,
+            );
+            if !retired.map_err(|e| e.to_string())? {
+                return Err("its approval was just used".into());
+            }
+            return go_on(daemon, arc, lanes, &host, &cp.id);
+        }
         Err(e) => return Err(Again::Slower(daemon.redactor().redact(&e.to_string()))),
     };
     daemon.telemetry_sink().emit(
@@ -499,6 +525,10 @@ fn go_on(
                  again if it ran or may have."
             )
         }
+        Some(answer) if answer.approved && dropped(arc, checkpoint_id)? => format!(
+            "[A person approved {what}, but it didn't run: this session had moved on by then.]\nGo \
+             on with the job from there. If it still needs that, ask for it again."
+        ),
         answer => {
             let why = match (answer, attempted(arc, checkpoint_id)) {
                 (Some(_), _) => "The answer came too late to use",
