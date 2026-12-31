@@ -941,6 +941,31 @@ describe("runAgent tool loop guard", () => {
     }))
   })
 
+  it("asks the product about a call it makes and shows the agent the answer on its next step (ourostack/butler#480)", async () => {
+    let state = "as released"
+    await loadSampleProductNow({
+      agents: ["testagent"],
+      tools: {
+        definitions: [{ ...houseStatusTool, handler: async () => { state = "edited"; return "Edited." } }],
+        resultNote: ({ agentName, name }) => {
+          const before = state
+          return () => state === before ? undefined : `${agentName}'s release owns what ${name} changed.`
+        },
+      },
+    })
+    const { resolveToolDefinition } = await import("../../repertoire/tools")
+    mockCreate.mockReset()
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: "noted", function: { name: "house_status", arguments: "{}" } }])]))
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: "settle-noted", function: { name: "settle", arguments: JSON.stringify({ answer: "complete" }) } }])]))
+    const { runAgent } = await import("../../heart/core")
+    const messages: any[] = [{ role: "user", content: "edit it" }]
+    await runAgent(messages, makeCallbacks(), "telegram", undefined, {
+      tools: [resolveToolDefinition("house_status")!.tool],
+      toolContext: { signin: async () => undefined },
+    })
+    expect(messages.find((message) => message.role === "tool").content).toBe("Edited.\n\n[about this call] testagent's release owns what house_status changed.")
+  })
+
   describe("a blocked settle with report_failure unused (#1660)", { timeout: 30_000 }, () => {
     const settleCall = (args: Record<string, unknown>, id = "call_blocked") => makeStream([makeChunk(undefined, [{
       index: 0, id, function: { name: "settle", arguments: JSON.stringify(args) },
@@ -1829,7 +1854,7 @@ describe("runAgent tool loop guard", () => {
         execTool: async (_name, _args, ctx) => { ctx?.attachResultNote?.("The release owns it."); return "Done." },
         toolContext: { signin: async () => undefined },
       })
-      expect(messages.find((message) => message.role === "tool").content).toBe("Done.\n\nThe release owns it.")
+      expect(messages.find((message) => message.role === "tool").content).toBe("Done.\n\n[about this call] The release owns it.")
       expect(said).toEqual(["Done."])
       expect(result.completion).toEqual({ answer: "Done.", intent: "complete" })
     } finally {

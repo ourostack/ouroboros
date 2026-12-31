@@ -791,6 +791,20 @@ describe("fitRequestBytes", () => {
     expect(bytes(fitted.messages)).toBeLessThanOrEqual(2_000)
   })
 
+  it("cuts the result and keeps the product's note after it", async () => {
+    const { fitRequestBytes } = await import("../../heart/core")
+    const { collectResultNotes } = await import("../../repertoire/result-notes")
+    const notes = collectResultNotes()
+    notes.attach("The release owns this file.")
+    const messages: OpenAI.ChatCompletionMessageParam[] = [
+      { role: "user", content: "now" },
+      { role: "tool", tool_call_id: "t1", content: notes.after("r".repeat(6000)) },
+    ]
+    const fitted = fitRequestBytes(messages, 1_000, 0)
+    expect(fitted.messages[1]!.content).toMatch(/^r+\n\[result cut here: [^\]]+\]\n\n\[about this call\] The release owns this file\.$/)
+    expect(bytes(fitted.messages)).toBeLessThanOrEqual(1_000)
+  })
+
   it("stops when nothing is left to drop, sending what it must", async () => {
     const { fitRequestBytes } = await import("../../heart/core")
     const messages: OpenAI.ChatCompletionMessageParam[] = [

@@ -687,25 +687,6 @@ describe("Telegram approval runtime orchestration", () => {
     }), undefined)
   })
 
-  it("adds the product's note to an approved result only after the tool's own check has read it", async () => {
-    makeRuntime()
-    runtimeMocks.store.read.mockReturnValue({ ...baseRecord, state: "proposed" })
-    const verifyApproved = vi.fn((text: string) => { JSON.parse(text) })
-    const definition = { tool: { type: "function", function: { name: "house_restart" } }, verifyApproved }
-    runtimeMocks.selectToolsForChannel.mockReturnValue({ ordinary: [definition], engine: [] })
-    runtimeMocks.executeTool.mockImplementation(async (_name, _args, context) => {
-      context.attachResultNote("The release owns it.")
-      return success('{"ok":true}')
-    })
-    runtimeMocks.executeApprovalDecision.mockImplementation(async (options) => {
-      await options.resolveTool("house_restart")
-      await expect(options.execute("house_restart", {})).resolves.toEqual({ kind: "handler_succeeded", text: '{"ok":true}\n\nThe release owns it.' })
-      return { ...baseRecord, state: "succeeded" }
-    })
-    await expect(transportOptions().onDecision({ approvalId: "approval-1", decision: "approve" })).resolves.toMatchObject({ accepted: true })
-    expect(verifyApproved).toHaveBeenCalledExactlyOnceWith('{"ok":true}')
-  })
-
   it("A006 refuses an unbound approval rather than stripping a revoked relationship", async () => {
     const authorizeTool = vi.fn(async () => ({ allowed: false as const, reason: "relationship revoked" }))
     makeRuntime(vi.fn(), { agentName: "caretaker", relationshipAuthorization: { authorizedContextScopes: [], advertisedToolNames: [], authorizeTool } })

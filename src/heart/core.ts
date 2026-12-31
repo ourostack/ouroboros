@@ -11,7 +11,7 @@ import { isGuest } from "../repertoire/guest-tools";
 import { findToolsSkillNote } from "../repertoire/skill-search";
 import { declaredTools } from "../repertoire/skill-summaries";
 import { APPROVAL_UNAVAILABLE_REJECTION, approvalPolicyForToolName, classifyApprovalForInvocation, executeTool, preflightToolCall, summarizeArgs, buildToolResultSummary, selectToolsForChannel, reduceToolSelection, ToolSelectionError, riskProfileForToolName, resolveToolDefinition, turnAdmitsTool } from "../repertoire/tools";
-import { collectResultNotes } from "../repertoire/result-notes";
+import { collectResultNotes, splitResultNotes } from "../repertoire/result-notes";
 import { shellCommandLooksUp } from "../repertoire/guardrails";
 import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelection } from "../repertoire/tools-base";
 import { withCode } from "../repertoire/tools-base";
@@ -1744,9 +1744,10 @@ export function fitRequestBytes(
     if (longest === -1) break
     const message = messages[longest] as OpenAI.ChatCompletionToolMessageParam & { content: string }
     const over = bytes - budget
-    const keep = Math.max(0, message.content.length - over - 200)
-    if (keep >= message.content.length) break
-    const content = `${message.content.slice(0, keep)}\n[result cut here: the rest was ${message.content.length - keep} characters, over the provider's request size limit]`
+    const { result, notes } = splitResultNotes(message.content)
+    const keep = Math.max(0, result.length - over - 200)
+    if (keep >= result.length) break
+    const content = `${result.slice(0, keep)}\n[result cut here: the rest was ${result.length - keep} characters, over the provider's request size limit]${notes}`
     if (content.length >= message.content.length) break
     replace(longest, { ...message, content })
     fitted.resultsShortened += 1

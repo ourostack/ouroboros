@@ -383,8 +383,10 @@ export interface ProductTools {
    * concern, or a function that core asks once the call has ended, however it ended: compare what you see then with what you saw
    * before, because a tool can fail after it changed something and can say in plain text that it changed nothing. Core shows the
    * note to the agent after the result, and to nobody else: whatever reads the result, a person included, gets it without the
-   * note. Answer fast. A throw is only logged, and the call goes on without a note. The tools the engine answers itself, such as
-   * `settle` and `speak`, never ask.
+   * note. Answer fast, and not with a promise. A throw is only logged, and the call goes on without a note. The tools the engine
+   * answers itself, such as `settle` and `speak`, never ask, and neither does a call that waited for somebody's approval. A
+   * command left running in the background can also make its change after its call has ended. To tell the agent about those too,
+   * remember what you last saw and compare with that: the note then comes with the next call.
    */
   resultNote?(call: ProductToolCall): (() => string | undefined) | undefined
 }

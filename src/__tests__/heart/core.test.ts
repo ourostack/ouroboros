@@ -2385,7 +2385,7 @@ describe("runAgent", () => {
     })
     const [cut, plain] = messages.filter((message) => message.role === "tool").map((message) => message.content as string)
     expect(cut!.length).toBeLessThan(long.length)
-    expect(cut).toMatch(/\n\nThe release owns it\.$/)
+    expect(cut).toMatch(/\n\n\[about this call\] The release owns it\.$/)
     expect(plain).toBe("notes")
   })
 

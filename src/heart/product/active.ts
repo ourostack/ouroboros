@@ -267,8 +267,14 @@ export function productResultNote(agentName: string, homeOf: () => string, call:
       return undefined
     }
   }
-  const after = quietly(() => product?.tools?.resultNote?.({ agentName, agentRoot: homeOf(), name: call.name, args: { ...call.args } }))
-  return () => after && quietly(after)
+  const only = <T>(kind: "function" | "string", value: T): T => {
+    if (!value || typeof value === kind) return value
+    // It may be a promise, and one that fails with nobody listening would end the process.
+    void Promise.resolve(value).catch(() => undefined)
+    throw new Error(`it gave back something other than a ${kind}`)
+  }
+  const after = quietly(() => only("function", product?.tools?.resultNote?.({ agentName, agentRoot: homeOf(), name: call.name, args: { ...call.args } })))
+  return () => after && quietly(() => only("string", after()))
 }
 
 /** The sections the product adds to `query_active_work` for this agent (J7), or null when it adds none. A rejection fails the call. */

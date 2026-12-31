@@ -450,8 +450,8 @@ describe("OpenAI Realtime utterance outcomes", voiceTestOptions, () => {
     exec.mockImplementationOnce(async (_name, _args, ctx) => { ctx?.attachResultNote?.("The release owns it."); throw new Error("exit 1") })
     ask("two")
     await waitForVoice(() => expect(heard()).toHaveLength(2))
-    expect(heard()[0]).toBe("saved\n\nThe release owns it.")
-    expect(heard()[1]).toContain("exit 1\n\nThe release owns it.")
+    expect(heard()[0]).toBe("saved\n\n[about this call] The release owns it.")
+    expect(heard()[1]).toContain("exit 1\n\n[about this call] The release owns it.")
   })
 
   it("records what the caller said as silent when the call hung up by choice without a spoken reply", async () => {

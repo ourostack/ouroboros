@@ -115,6 +115,13 @@ describe("a product's note on a tool call", () => {
     expect(await failingHook(() => () => { throw "no release here" })).toEqual(failed("no release here"))
   })
 
+  it("gives the real result when the product answers with a promise, even one that fails", async () => {
+    const failed = (kind: string) => [expect.objectContaining({ hook: "tools.resultNote", reason: `it gave back something other than a ${kind}` })]
+    expect(await failingHook((async () => { throw new Error("late") }) as never)).toEqual(failed("function"))
+    fs.writeFileSync(file, "old")
+    expect(await failingHook((() => async () => "noted") as never)).toEqual(failed("string"))
+  })
+
   it("asks nobody when nobody can show the note or the caller has no agent, and finds the agent's home itself", async () => {
     const calls: ProductToolCall[] = []
     load({ resultNote: (call) => { calls.push(call); return () => "noted" } })

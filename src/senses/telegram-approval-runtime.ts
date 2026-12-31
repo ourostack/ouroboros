@@ -13,7 +13,6 @@ import { telegramApprovalEvidenceMac } from "./telegram-evidence"
 import { saveSession } from "../mind/context"
 import { readSessionTransaction, withSessionTurnLease } from "../mind/session-transaction"
 import type { RelationshipAuthorizationEvaluator } from "../repertoire/relationship-authorization"
-import { collectResultNotes } from "../repertoire/result-notes"
 import { approvalPolicyForInvocation, executeTool, preflightToolCall, resolveToolDefinition, selectToolsForChannel } from "../repertoire/tools"
 import type { execTool } from "../repertoire/tools"
 import { getSharedMcpManager } from "../repertoire/mcp-manager"
@@ -578,18 +577,14 @@ export function createTelegramApprovalRuntime(options: {
               if (isOwnerBound(existing) && !approvedFor) return { kind: "rejected_before_handler", text: "the owner's approval was not revalidated" }
               const current = await currentOptions(existing, "decision")
               if (!current || !definition) return { kind: "rejected_before_handler", text: "current approved tool authority is unavailable" }
-              const notes = collectResultNotes()
-              const approvedToolContext = { ...invocationContext(current, definition, approvedFor), attachResultNote: notes.attach }
+              const approvedToolContext = invocationContext(current, definition, approvedFor)
               const { verifyApproved } = definition
-              const execute = async () => {
-                const outcome = await executeApprovedTelegramTool(
-                  name,
-                  args,
-                  (toolName, toolArgs) => executeTool(toolName, toolArgs as Record<string, string>, approvedToolContext, options.dependencies?.executeTool),
-                  { verifyApproved, scenarioHandleDigest: decisionScenarioDigest, approvalId: existing.approvalId, effectBarrier },
-                )
-                return { ...outcome, text: notes.after(outcome.text) }
-              }
+              const execute = () => executeApprovedTelegramTool(
+                name,
+                args,
+                (toolName, toolArgs) => executeTool(toolName, toolArgs as Record<string, string>, approvedToolContext, options.dependencies?.executeTool),
+                { verifyApproved, scenarioHandleDigest: decisionScenarioDigest, approvalId: existing.approvalId, effectBarrier },
+              )
               return decisionScenarioDigest
                 ? productRunAcceptanceApproved(
                   options.agentName,

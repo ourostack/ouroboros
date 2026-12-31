@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { collectResultNotes } from "../../repertoire/result-notes"
+import { collectResultNotes, splitResultNotes } from "../../repertoire/result-notes"
 
 describe("notes on a tool's result", () => {
   it("go after the result, which stays exactly as it is without any", () => {
@@ -8,7 +8,18 @@ describe("notes on a tool's result", () => {
     expect(notes.after(" as it was\n")).toBe(" as it was\n")
     expect(notes.after("")).toBe("")
     notes.attach("The release owns it.")
-    expect(notes.after("ok")).toBe("ok\n\nThe release owns it.")
-    expect(notes.after("")).toBe("(no output)\n\nThe release owns it.")
+    expect(notes.after("ok")).toBe("ok\n\n[about this call] The release owns it.")
+    expect(notes.after("")).toBe("(no output)\n\n[about this call] The release owns it.")
+    notes.attach("It is old.")
+    expect(notes.after("ok")).toBe("ok\n\n[about this call] The release owns it.\n\nIt is old.")
+  })
+
+  it("can be told apart from the result again, unless what follows is too long to be notes", () => {
+    const notes = collectResultNotes()
+    notes.attach("The release owns it.")
+    expect(splitResultNotes(notes.after("ok"))).toEqual({ result: "ok", notes: "\n\n[about this call] The release owns it." })
+    expect(splitResultNotes("ok")).toEqual({ result: "ok", notes: "" })
+    const printed = notes.after("ok") + "x".repeat(5_000)
+    expect(splitResultNotes(printed)).toEqual({ result: printed, notes: "" })
   })
 })

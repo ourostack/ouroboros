@@ -650,23 +650,6 @@ describe("frontend approval settlement", () => {
     } finally { approvalStore.close(); fs.rmSync(root, { recursive: true, force: true }) }
   })
 
-  it("adds the product's note to the approved result", async () => {
-    const fixture = settlementFixture()
-    fixture.executeTool.mockImplementation((async (_name: string, _args: unknown, context: ToolContext) => {
-      context.attachResultNote?.("The release owns it.")
-      return { kind: "handler_succeeded", text: "restarted" }
-    }) as never)
-    const outcomes: unknown[] = []
-    fixture.deps.executeApprovalDecision.mockImplementationOnce(async (options: ExecuteApprovalDecisionOptions) => {
-      await options.resolveTool(fixture.record.toolName)
-      outcomes.push(await options.execute(fixture.record.toolName, fixture.record.arguments))
-      return { ...fixture.record, state: "succeeded", result: "restarted" }
-    })
-    const { settleFrontendApproval } = await import("../../heart/frontend-approval-runtime")
-    await settleFrontendApproval(fixture.input, fixture.deps as never)
-    expect(outcomes).toEqual([{ kind: "handler_succeeded", text: "restarted\n\nThe release owns it." }])
-  })
-
   it("refreshes exact owner metadata, selection and preflight before execution and continuation", async () => {
     const fixture = settlementFixture()
     const envelope = {

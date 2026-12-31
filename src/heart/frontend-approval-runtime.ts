@@ -20,7 +20,6 @@ import {
   type RunAgentOptions,
 } from "./core"
 import { getAgentRoot, setAgentName } from "./identity"
-import { collectResultNotes } from "../repertoire/result-notes"
 import type {
   FrontendApprovalPublisher,
   FrontendAuthorityRuntime,
@@ -250,13 +249,10 @@ export async function settleFrontendApproval(
         execute: async (name, args) => {
           const current = await currentOptions()
           if (!current || !definition) return { kind: "rejected_before_handler", text: "current approved tool authority is unavailable" }
-          const notes = collectResultNotes()
-          const outcome = await dependencies.executeTool(name, args as Record<string, string>, {
+          return dependencies.executeTool(name, args as Record<string, string>, {
             ...current.toolContext,
             toolSelection: Object.freeze({ ordinary: Object.freeze([definition]), engine: Object.freeze([]) }),
-            attachResultNote: notes.attach,
           })
-          return { ...outcome, text: notes.after(outcome.text) }
         },
       })
       input.tokenStore.remove(record.approvalId)
