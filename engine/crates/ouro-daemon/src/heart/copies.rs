@@ -598,6 +598,8 @@ pub struct Copies {
     state: Mutex<State>,
     /// Held while git runs, so two never do at once.
     git: Mutex<()>,
+    /// How long one git command may take. Its own, so a test can hold one for longer.
+    git_limit: Duration,
     stop: AtomicBool,
     kicked: (Mutex<bool>, Condvar),
     calls: calls::Calls,
@@ -820,6 +822,7 @@ impl Copies {
             log,
             state: Mutex::new(state),
             git: Mutex::new(()),
+            git_limit: GIT_LIMIT,
             stop: AtomicBool::new(false),
             kicked: (Mutex::new(false), Condvar::new()),
             calls: calls::Calls::default(),
@@ -837,7 +840,7 @@ impl Copies {
         stdin: Option<&str>,
         stop: &AtomicBool,
     ) -> Result<String, String> {
-        self.git_for(GIT_LIMIT, repo, args, stdin, stop)
+        self.git_for(self.git_limit, repo, args, stdin, stop)
     }
 
     fn git_for(
@@ -858,7 +861,7 @@ impl Copies {
             let in_bundle = |args: &[&str]| {
                 let mut c = git_in(bundle);
                 c.args(args);
-                run_until(c, None, GIT_LIMIT, stop)
+                run_until(c, None, self.git_limit, stop)
             };
             let agent = bundle.file_stem().unwrap_or_default().to_string_lossy();
             let taken = format!("--remotes={}", self.place.remote);

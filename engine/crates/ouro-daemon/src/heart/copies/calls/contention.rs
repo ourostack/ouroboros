@@ -7,6 +7,11 @@ use ouro_core::{ManualClock, telemetry::NullSink};
 use std::process::Command;
 use std::sync::Barrier;
 
+/// How long a held fetch or push may take. Only a run that has gone wrong gets this far.
+// 120 s: Claude 12-31, #5672. Leaving one call took 12.5 s on a busy Windows runner; the rest is a guess at
+// what a slower one needs.
+const HELD_LIMIT: Duration = Duration::from_secs(120);
+
 fn git(root: &Path, args: &[&str]) {
     let output = Command::new("git")
         .arg("-C")
@@ -44,7 +49,7 @@ impl Remote {
         );
         std::fs::create_dir(bundle.join("state")).unwrap();
         make_key(&bundle).unwrap();
-        let copy = Copies::new(
+        let mut copy = Copies::new(
             Place {
                 bundle: bundle.clone(),
                 remote: "origin".into(),
@@ -58,6 +63,7 @@ impl Remote {
             Box::new(Here::default),
             Arc::new(NullSink),
         );
+        copy.git_limit = HELD_LIMIT;
         Self { dir, copy }
     }
 
@@ -112,25 +118,69 @@ impl Remote {
         self.started("fetches");
     }
 
-    fn slow_pushes(&self) {
-        let log = self.dir.path().join("pushes");
-        let log = log.to_string_lossy().replace('\\', "/");
+    /// Keeps every fetch or push at the remote until the `Held` is dropped, and notes each one that
+    /// gets there.
+    fn hold(&self, helper: &str, kind: &str) -> Held {
+        let path = |name: &str| {
+            self.dir
+                .path()
+                .join(name)
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        let (log, open) = (path(kind), path("open"));
         git(
             &self.copy.place.bundle,
             &[
                 "config",
-                "remote.origin.receivepack",
-                &format!("printf 'push\\n' >> '{log}'; sleep 3; git-receive-pack"),
+                &format!("remote.origin.{}", helper.replace('-', "")),
+                &format!(
+                    "printf 'here\\n' >> '{log}'; while [ -e '{log}' ] && [ ! -e '{open}' ]; do sleep 0.1; done; git-{helper}"
+                ),
             ],
         );
+        Held(self.dir.path().join("open"))
+    }
+
+    fn hold_fetches(&self) -> Held {
+        self.hold("upload-pack", "fetches")
+    }
+
+    fn hold_pushes(&self) -> Held {
+        self.hold("receive-pack", "pushes")
+    }
+
+    fn at_the_remote(&self, kind: &str) -> usize {
+        std::fs::read_to_string(self.dir.path().join(kind)).map_or(0, |log| log.lines().count())
+    }
+
+    /// How many callers share the read now at the remote.
+    fn readers(&self) -> usize {
+        // Never waits: a read that kept this lock would keep the test from failing too.
+        let reading = self.copy.calls.reading.try_lock();
+        reading.map_or(0, |reading| {
+            reading
+                .as_ref()
+                .map_or(0, |read| Arc::strong_count(read) - 1)
+        })
     }
 
     fn started(&self, kind: &str) {
         let began = Instant::now();
         while !self.dir.path().join(kind).exists() {
-            assert!(began.elapsed() < Duration::from_secs(15));
+            assert!(began.elapsed() < HELD_LIMIT);
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+}
+
+/// Lets the held fetches or pushes go when dropped. Made inside the test's thread scope, so a failed
+/// check frees the threads the scope is about to wait for.
+struct Held(PathBuf);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, "");
     }
 }
 
@@ -259,13 +309,16 @@ fn a_slow_remote_does_not_hold_up_another_copys_read() {
     let call = slow.call(0);
     slow.answer(&call, "slow");
     fast.answer(&call, "fast");
-    slow.slow();
     std::thread::scope(|scope| {
+        let held = slow.hold_fetches();
         let reader = scope.spawn(|| slow.copy.answer_to(&call));
         slow.fetching();
-        let began = Instant::now();
         assert_eq!(fast.copy.answer_to(&call), Some(Ok("fast".into())));
-        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(
+            !reader.is_finished(),
+            "the read waited for the other copy's"
+        );
+        drop(held);
         assert_eq!(reader.join().unwrap(), Some(Ok("slow".into())));
     });
 }
@@ -343,23 +396,15 @@ fn cancelling_either_reader_does_not_cancel_the_other_readers_answer() {
 }
 
 #[test]
-fn eight_waiting_calls_share_a_three_second_read_and_do_not_hold_up_writes() {
-    let alone = Remote::new();
-    let call = alone.call(0);
-    alone.answer(&call, "one");
-    alone.slow();
-    let began = Instant::now();
-    assert_eq!(alone.copy.answer_to(&call), Some(Ok("one".into())));
-    let single = began.elapsed();
-
+fn eight_waiting_calls_share_one_read_and_do_not_hold_up_writes() {
     let remote = Remote::new();
     let calls: Vec<_> = (0..8).map(|n| remote.call(n)).collect();
     for call in &calls {
         remote.answer(call, &call.id);
     }
-    remote.slow();
     let barrier = Barrier::new(9);
-    let (latencies, writes) = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
+        let held = remote.hold_fetches();
         let readers: Vec<_> = calls
             .iter()
             .map(|call| {
@@ -367,47 +412,39 @@ fn eight_waiting_calls_share_a_three_second_read_and_do_not_hold_up_writes() {
                 let barrier = &barrier;
                 scope.spawn(move || {
                     barrier.wait();
-                    let began = Instant::now();
-                    let said = copy.answer_to(call);
-                    assert_eq!(said, Some(Ok(call.id.clone())));
-                    began.elapsed()
+                    assert_eq!(copy.answer_to(call), Some(Ok(call.id.clone())));
                 })
             })
             .collect();
         barrier.wait();
         remote.fetching();
-        let began = Instant::now();
         let new = remote.call(8);
         remote
             .copy
             .leave(&format!("{CALLS}{}/{}", new.to, new.id), &new)
             .unwrap();
         remote.answer(&new, "new reply");
-        let writes = began.elapsed();
-        (
-            readers
-                .into_iter()
-                .map(|r| r.join().unwrap())
-                .collect::<Vec<_>>(),
-            writes,
-        )
+        assert!(
+            readers.iter().all(|reader| !reader.is_finished()),
+            "leaving a call and reply waited for the fetch"
+        );
+        let began = Instant::now();
+        while remote.readers() < readers.len() {
+            assert!(
+                began.elapsed() < HELD_LIMIT,
+                "{} of {} callers share the read",
+                remote.readers(),
+                readers.len()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(held);
     });
-    let fetches = std::fs::read_to_string(remote.dir.path().join("fetches")).unwrap();
-    eprintln!(
-        "CALLS_TIMING single={single:?} eight={latencies:?} new_call_and_reply={writes:?} fetches={}",
-        fetches.lines().count()
+    assert_eq!(
+        remote.at_the_remote("fetches"),
+        1,
+        "one read must serve the cohort"
     );
-    assert!(
-        latencies
-            .iter()
-            .all(|latency| *latency < single + Duration::from_secs(2)),
-        "callers queued behind another caller's network read: {latencies:?}"
-    );
-    assert!(
-        writes < Duration::from_secs(2),
-        "leaving a call and reply waited for the fetch: {writes:?}"
-    );
-    assert_eq!(fetches.lines().count(), 1, "one read must serve the cohort");
     let new = remote.call(8);
     assert_eq!(remote.copy.answer_to(&new), Some(Ok("new reply".into())));
     let found = remote
@@ -417,69 +454,43 @@ fn eight_waiting_calls_share_a_three_second_read_and_do_not_hold_up_writes() {
     assert_eq!(found, [new]);
 }
 
+/// The pushes are held, so what is checked is who waits for whom and not how fast the computer is.
 #[test]
 fn slow_pushes_do_not_serialize_writers_or_hold_up_a_read() {
-    let alone = Remote::new();
-    let call = alone.call(0);
-    alone.slow_pushes();
-    let began = Instant::now();
-    alone
-        .copy
-        .leave(&format!("{CALLS}{}/{}", call.to, call.id), &call)
-        .unwrap();
-    let single = began.elapsed();
-
+    const WRITERS: usize = 8;
     let remote = Remote::new();
+    let call = remote.call(0);
     remote.answer(&call, "ready");
-    remote.slow_pushes();
-    let barrier = Barrier::new(9);
-    let (latencies, read) = std::thread::scope(|scope| {
-        let writers: Vec<_> = (1..=8)
+    std::thread::scope(|scope| {
+        let held = remote.hold_pushes();
+        let writers: Vec<_> = (1..=WRITERS)
             .map(|n| {
                 let remote = &remote;
-                let barrier = &barrier;
                 scope.spawn(move || {
                     let call = remote.call(n);
-                    barrier.wait();
-                    let began = Instant::now();
-                    remote
-                        .copy
-                        .leave(&format!("{CALLS}{}/{}", call.to, call.id), &call)
-                        .unwrap();
-                    began.elapsed()
+                    let at = format!("{CALLS}{}/{}", call.to, call.id);
+                    remote.copy.leave(&at, &call).unwrap();
                 })
             })
             .collect();
-        barrier.wait();
-        remote.started("pushes");
-        let began = Instant::now();
+        while remote.at_the_remote("pushes") < WRITERS {
+            assert!(
+                writers.iter().all(|writer| !writer.is_finished()),
+                "writers queued behind another writer's push: {} of {WRITERS} reached the remote",
+                remote.at_the_remote("pushes")
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert_eq!(remote.copy.answer_to(&call), Some(Ok("ready".into())));
-        let read = began.elapsed();
-        (
-            writers
-                .into_iter()
-                .map(|w| w.join().unwrap())
-                .collect::<Vec<_>>(),
-            read,
-        )
+        assert!(
+            writers.iter().all(|writer| !writer.is_finished()),
+            "the read waited for a push"
+        );
+        drop(held);
     });
-    eprintln!("CALLS_PUSH_TIMING single={single:?} eight={latencies:?} read_during_push={read:?}");
-    assert!(
-        latencies
-            .iter()
-            .all(|latency| *latency < single + Duration::from_secs(2)),
-        "writers queued behind another writer's network wait: {latencies:?}"
-    );
-    assert!(
-        read < Duration::from_secs(2),
-        "read waited for a push: {read:?}"
-    );
-    assert_eq!(
-        remote
-            .copy
-            .fetch::<Call>(&format!("{CALLS}there/"))
-            .unwrap()
-            .len(),
-        8
-    );
+    let left = remote
+        .copy
+        .fetch::<Call>(&format!("{CALLS}there/"))
+        .unwrap();
+    assert_eq!(left.len(), WRITERS);
 }

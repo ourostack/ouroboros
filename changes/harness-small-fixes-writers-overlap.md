@@ -1,0 +1,1 @@
+Nothing changes for you or your agent. The tests that check that one slow save to the shared repository doesn't hold up another now look at who waits for whom instead of how many seconds passed, so a busy Windows test machine no longer fails them.
