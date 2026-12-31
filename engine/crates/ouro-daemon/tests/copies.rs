@@ -8,8 +8,9 @@ use crate::copy_repos::{git, init_bundle, init_remote};
 use ouro_arc::{ArcStore, ScheduledTask};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StopReason, Trust,
+    CancelToken, Clock, Effect, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+    Trust,
 };
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
@@ -17,13 +18,15 @@ use ouro_daemon::heart::copies::{
     AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
     report_at, turn_of,
 };
+use ouro_daemon::sense_bridge::{DaemonTurnRunner, host_config_from_daemon};
 use ouro_daemon::senses::peers;
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
     TurnRequest, build_sense_host, ensure_sense_token,
 };
 use ouro_mind::LaneName;
-use ouro_sense_host::host::{Copies as _, Host};
+use ouro_sense_host::friends::BundleFriends;
+use ouro_sense_host::host::{Copies as _, Host, HostParts};
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
 use ouro_sense_sdk::{
@@ -46,7 +49,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -65,8 +68,32 @@ struct Model {
     /// The next call on any copy hangs while this is set, and takes it.
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
+    /// Asked this, it calls [`LookUp`] before it answers.
+    looks_up: Option<&'static str>,
     /// Its provider refuses this copy's sign-in.
     refused: AtomicBool,
+}
+
+/// Counts its calls on every copy.
+struct LookUp(Arc<AtomicUsize>);
+
+impl ToolExecutor for LookUp {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let tool = ToolDescriptor::new("look_up", "Looks it up.", json!({"type": "object"}));
+        vec![tool.with_effect(Effect::Read, false).in_chat()]
+    }
+
+    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        self.0.fetch_add(1, SeqCst);
+        ToolOutcome::ok("found")
+    }
+}
+
+/// Whether `message` says `what`, apart from the harness's own words before it.
+fn says(message: &ouro_core::Message, what: &str) -> bool {
+    let skip = usize::from(ouro_mind::prompt::turn_context_of(message).is_some());
+    let mut blocks = message.content.iter().skip(skip);
+    blocks.any(|b| matches!(b, ouro_core::ContentBlock::Text { text, .. } if text.contains(what)))
 }
 
 struct ModelCall {
@@ -114,7 +141,11 @@ impl ModelExecutor for Model {
         while hang.as_ref().is_some_and(|h| h.load(SeqCst)) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        if let Some((tool, input)) = self.tool.lock().unwrap().take() {
+        let last = request.messages.last();
+        let looks_up = (self.looks_up)
+            .filter(|what| last.is_some_and(|m| says(m, what)))
+            .map(|_| ("look_up", json!({})));
+        if let Some((tool, input)) = self.tool.lock().unwrap().take().or(looks_up) {
             let call = ouro_core::ContentBlock::tool_use("call-1", tool, input);
             let events = [
                 ModelEvent::Block(call),
@@ -192,6 +223,11 @@ struct World {
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// The tool call the next model call on any copy makes; it takes it.
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
+    /// What the copies' models look up first, and how often they did.
+    looks_up: Option<&'static str>,
+    looked_up: Arc<AtomicUsize>,
+    /// The machine that has room for one turn at a time.
+    one_turn: Option<&'static str>,
     /// Gives each copy [`mock_mcp_server`]'s tools, and calls to it this limit.
     mcp_limit: Option<Duration>,
     /// What the copies' schedulers still do.
@@ -221,6 +257,9 @@ impl World {
             chat: Arc::default(),
             hang: Arc::default(),
             tool: Arc::default(),
+            looks_up: None,
+            looked_up: Arc::default(),
+            one_turn: None,
             mcp_limit: None,
             ticks: Mutex::default(),
             vault: None,
@@ -310,6 +349,9 @@ impl World {
         if let Some(limit) = self.mcp_limit {
             daemon = daemon.with_tools(Box::new(slow_mcp(&root, limit)));
         }
+        if self.looks_up.is_some() {
+            daemon = daemon.with_tools(Box::new(LookUp(Arc::clone(&self.looked_up))));
+        }
         let daemon = Arc::new(daemon);
         let model = Arc::new(Model {
             machine,
@@ -317,11 +359,29 @@ impl World {
             trace_turns: Default::default(),
             hang: Arc::clone(&self.hang),
             tool: Arc::clone(&self.tool),
+            looks_up: self.looks_up,
             refused: AtomicBool::new(false),
         });
         let executor: Arc<dyn ModelExecutor> = model.clone();
-        let host =
-            build_sense_host(daemon.clone(), executor.clone(), LaneName::Outward, vec![]).unwrap();
+        let host = if self.one_turn == Some(machine) {
+            let mut config = host_config_from_daemon(&daemon, vec![]);
+            config.max_queued_turns = 1;
+            let lane = LaneName::Outward;
+            Host::new(HostParts {
+                config,
+                store: daemon.arc_store().unwrap(),
+                friends: Arc::new(BundleFriends::new(daemon.bundle().root())),
+                runner: Arc::new(DaemonTurnRunner::new(
+                    daemon.clone(),
+                    executor.clone(),
+                    lane,
+                )),
+                clock: daemon.clock(),
+                telemetry: daemon.telemetry_sink(),
+            })
+        } else {
+            build_sense_host(daemon.clone(), executor.clone(), LaneName::Outward, vec![]).unwrap()
+        };
         let (seen, asked) = (host.clone(), Arc::downgrade(&daemon));
         let place = self.place(machine, id, on);
         let store = daemon.arc_store().unwrap();
@@ -1777,6 +1837,116 @@ fn an_answer_that_hangs_is_given_by_the_other_copy_and_sent_once() {
     hangs.store(false, SeqCst);
     w.pass_for_chats(MINUTE, &[&a, &b]);
     assert_eq!(a.sent() + b.sent(), 1);
+}
+
+/// The first in line for the text chat has room for one turn, and a Teams chat only it hears has
+/// that until the flag is cleared.
+fn first_in_line_is_full() -> (World, [Copy; 2], Chatting, Arc<AtomicBool>) {
+    let mut w = World::new();
+    (w.one_turn, w.looks_up) = (Some("mini"), Some("question two"));
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let teams = w.teams_on(&a);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let hangs = w.hang_next();
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while a.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (w, [a, b], teams, hangs)
+}
+
+/// How often each copy was asked question two, how often it was looked up, and the texts sent.
+fn work_on_two(w: &World, [a, b]: &[Copy; 2]) -> ([usize; 2], usize, usize) {
+    let asked = [a, b].map(|c| c.asked("question two"));
+    (asked, w.looked_up.load(SeqCst), a.sent() + b.sent())
+}
+
+/// The other copy answers a text that waits here for longer than a stuck turn is left alone, and
+/// then this one has room.
+fn waits_here_until_answered_there(hear: impl Fn(&World, &Copy)) {
+    let (w, copies, teams, hangs) = first_in_line_is_full();
+    let [a, b] = &copies;
+    for c in [a, b] {
+        hear(&w, c);
+    }
+    w.pass_for_chats_while_busy(5 * MINUTE, &[a, b]);
+    assert_eq!(work_on_two(&w, &copies), ([0, 1], 1, 1));
+    assert_eq!(sent_by(&teams), 0, "the first in line is still full");
+    hangs.store(false, SeqCst);
+    w.pass_for_chats(2 * MINUTE, &[a, b]);
+    assert_eq!(sent_by(&teams), 1);
+    assert_eq!(work_on_two(&w, &copies), ([0, 1], 1, 1));
+}
+
+#[test]
+fn a_text_that_waits_for_a_place_is_worked_on_by_one_copy() {
+    waits_here_until_answered_there(|w, copy| copy.hear(w.message("two")));
+}
+
+#[test]
+fn a_retried_text_that_waits_for_a_place_is_worked_on_by_one_copy() {
+    waits_here_until_answered_there(|w, copy| {
+        let message = w.message("two");
+        let event = ouro_arc::InboundEvent {
+            transport: "imessage",
+            idempotency_key: &message.idempotency_key,
+            payload: &json!({"sense_id": "imessage", "params": message}),
+        };
+        (copy.store)
+            .record_inbound(&event, w.clock.now_ms())
+            .unwrap();
+        (copy.store)
+            .fail_turn(&message.idempotency_key, "down", 0)
+            .unwrap();
+        assert_eq!(copy.host.replay_owed("imessage"), 1);
+    });
+}
+
+/// It needn't find out that the first in line gets nowhere.
+#[test]
+fn a_copy_with_room_answers_what_waits_for_a_place_elsewhere() {
+    let (w, copies, _teams, hangs) = first_in_line_is_full();
+    let [a, b] = &copies;
+    for c in [a, b] {
+        c.hear(w.message("two"));
+    }
+    w.pass_for_chats_while_busy(150 * SECOND, &[a, b]);
+    assert_eq!(work_on_two(&w, &copies), ([0, 1], 1, 1));
+    hangs.store(false, SeqCst);
+}
+
+#[test]
+fn a_text_only_one_copy_heard_is_answered_there_once_it_has_a_place() {
+    let (w, copies, _teams, hangs) = first_in_line_is_full();
+    let [a, b] = &copies;
+    a.hear(w.message("two"));
+    w.pass_for_chats_while_busy(4 * MINUTE, &[a, b]);
+    assert_eq!(work_on_two(&w, &copies), ([0, 0], 0, 0));
+    hangs.store(false, SeqCst);
+    w.pass_for_chats(2 * MINUTE, &[a, b]);
+    assert_eq!(work_on_two(&w, &copies), ([1, 0], 1, 1));
+}
+
+/// The copy with room began it and then stops. The first in line got its place meanwhile and left
+/// it alone.
+#[test]
+fn a_text_taken_from_a_full_copy_goes_back_to_it_when_the_other_stops() {
+    let (w, [a, b], teams, hangs) = first_in_line_is_full();
+    let hangs_too = w.hang_next();
+    for c in [&a, &b] {
+        c.hear(w.message("two"));
+    }
+    w.pass_for_chats_while_busy(2 * MINUTE, &[&a, &b]);
+    assert_eq!(b.asked("question two"), 1);
+    hangs.store(false, SeqCst);
+    w.pass_for_chats_while_busy(MINUTE, &[&a, &b]);
+    assert_eq!((sent_by(&teams), a.asked("question two")), (1, 0));
+    drop(b);
+    w.pass_for_chats(5 * MINUTE, &[&a]);
+    assert_eq!((a.asked("question two"), a.sent()), (1, 1));
+    hangs_too.store(false, SeqCst);
 }
 
 #[test]

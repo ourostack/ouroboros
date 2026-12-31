@@ -207,6 +207,8 @@ struct Job {
     ask: Option<asks::AskReading>,
     /// The machine that took it in, when it was another one and came with its database.
     came_from: Option<String>,
+    /// Whether another copy of the agent may be on it by now, so it is asked about before it starts.
+    ask_again: bool,
     /// Whether the agent didn't know its sender when it came in.
     unknown: bool,
 }
@@ -705,6 +707,34 @@ impl Conv {
             queue: VecDeque::new(),
             left_out: Vec::new(),
         }
+    }
+
+    /// Its opening message and those behind it, in order.
+    fn jobs(&mut self) -> impl Iterator<Item = &mut Job> {
+        std::iter::once(&mut self.turn.opening).chain(&mut self.queue)
+    }
+
+    /// Takes the messages `out` picks out of a chat whose turn hasn't begun; the next one left
+    /// opens the turn. The `bool` says whether one is left.
+    fn take_out(
+        &mut self,
+        ck: &str,
+        now_ms: u64,
+        mut out: impl FnMut(&Job) -> bool,
+    ) -> (Vec<Job>, bool) {
+        let opening = out(&self.turn.opening);
+        let mut gone = Vec::from_iter(opening.then(|| self.turn.opening.clone()));
+        let (more, rest): (VecDeque<_>, _) =
+            std::mem::take(&mut self.queue).into_iter().partition(out);
+        gone.extend(more);
+        self.queue = rest;
+        if opening {
+            let Some(next) = self.queue.pop_front() else {
+                return (gone, false);
+            };
+            self.turn = Turn::new(&next, ck, now_ms);
+        }
+        (gone, true)
     }
 
     /// How many messages from people the agent doesn't know the running turn hasn't read.
@@ -1929,6 +1959,7 @@ impl Host {
             bound_approval: IngressApprovalContext::NoneOpen,
             ask: None,
             came_from: None,
+            ask_again: false,
             unknown: false,
         };
         // The turn can't end between this look and the hand-off: ending takes the same lock.
@@ -3058,6 +3089,7 @@ impl Host {
                 None => IngressApprovalContext::NoneOpen,
             },
             came_from: None,
+            ask_again: false,
             unknown,
         });
         Ok(Some(seq))
@@ -3089,9 +3121,15 @@ impl Host {
             let Conversations {
                 running, waiting, ..
             } = &mut *convs;
-            if let Some(conv) = running.get_mut(&ck).or_else(|| waiting.get_mut(&ck)) {
+            if let Some(conv) = running.get_mut(&ck) {
+                (None, conv.admit(job, &ck), true)
+            } else if let Some(conv) = waiting.get_mut(&ck) {
+                self.let_go([&mut job]);
                 (None, conv.admit(job, &ck), true)
             } else {
+                if convs.full(self.inner.config.max_queued_turns) {
+                    self.let_go([&mut job]);
+                }
                 let conv = Conv::new(&job, &ck, now);
                 if convs.full(self.inner.config.max_queued_turns) {
                     convs.wait(ck.clone(), conv);
@@ -3158,7 +3196,10 @@ impl Host {
 
     fn drain(&self, ck: String, first: Job) {
         let mut next = Some((ck, first));
-        while let Some((ck, mut job)) = next {
+        while let Some((ck, first)) = next {
+            let Some((ck, mut job)) = self.take_up(ck, first) else {
+                return;
+            };
             self.gather(&mut job, &ck);
             let key = job.key.clone();
             let outcome = ouro_core::panics::catch(|| self.process(&job, &ck));
@@ -3385,7 +3426,11 @@ impl Host {
                     convs.wait(ck.to_string(), conv);
                 }
             }
-            (goes_on, convs.next(now))
+            let following = convs.next(now);
+            if let Some(conv) = convs.waiting.get_mut(ck) {
+                self.let_go(conv.jobs());
+            }
+            (goes_on, following)
         };
         self.report_unseen(unseen);
         for wake in wakes {
@@ -3400,7 +3445,11 @@ impl Host {
     /// Lets go of a job the worker held: it no longer counts as queued or running.
     fn release(&self, key: &str) {
         lock(&self.inner.active_keys).remove(key);
-        self.inner.queued.fetch_sub(1, Ordering::SeqCst);
+        self.no_longer_queued(1);
+    }
+
+    fn no_longer_queued(&self, jobs: usize) {
+        self.inner.queued.fetch_sub(jobs, Ordering::SeqCst);
         let (m, cv) = &self.inner.idle;
         let _g = lock(m);
         cv.notify_all();
@@ -8042,6 +8091,7 @@ impl Host {
         let steer = steer.map(|words| under(waited.as_deref(), words));
         Some(Job {
             sense_id: sense_id.to_string(),
+            ask_again: !relay::is_relay(&params.transport_meta),
             key: t.inbound_key,
             steer,
             waited,

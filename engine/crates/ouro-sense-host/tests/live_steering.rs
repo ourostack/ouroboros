@@ -2313,6 +2313,34 @@ impl SenseHandler for Vouches {
     }
 }
 
+/// It can't begin until a turn ends, so nothing else has to make way for it.
+#[test]
+fn a_chat_that_waits_for_a_place_is_not_someone_waiting() {
+    let gate = Arc::new(Gate::default());
+    let held = Arc::clone(&gate);
+    let runner = Scripted::new(move |req, _| {
+        req.cancel.set_ready(true);
+        held.pass();
+        TurnReply::Text("yes".into())
+    });
+    let rig = rig_with(runner, |cfg| (cfg.max_queued_turns, cfg.settle_ms) = (1, 0));
+    let (client, _) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    let send = |chat: &str, who: &str, key: &str| {
+        let sent = client.send_inbound(&inbound("chat-dm", chat, who, key, "are you there?"));
+        assert!(sent.unwrap().accepted);
+    };
+    send("c1", "alice-ext", "k1");
+    gate.wait_reached(1);
+    send("c2", "erin-ext", "k2");
+    assert!(!rig.host.someone_waits(600_000));
+    gate.release();
+    gate.wait_reached(2);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}
+
 /// Neither has a friend record. What waits for one's turn takes none of the other's room, and
 /// what the turn has read waits no longer.
 #[test]
