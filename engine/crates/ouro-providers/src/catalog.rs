@@ -663,11 +663,25 @@ impl ModelCatalog {
 
     /// A failed listing must not turn the provider default into a guessed route.
     pub(crate) fn routing_info(&self, model: &str) -> Result<ModelInfo, ModelError> {
-        let mut state = self.settled();
-        let missing_route = |state: &State| {
-            state.models.get(model).is_none_or(|d| d.endpoint.is_none())
-                && static_lookup(model).endpoint.is_none()
+        let listed = |state: &State| {
+            state
+                .models
+                .get(model)
+                .is_some_and(|d| d.endpoint.is_some())
         };
+        let missing_route =
+            |state: &State| !listed(state) && static_lookup(model).endpoint.is_none();
+        let state = self.state();
+        if state.reading.is_some() && listed(&state) {
+            // Somebody is reading a newer listing. The last one's route is as good as after a
+            // failed reading, and this request needn't hang with that one.
+            return Ok(self.resolve(model, &state));
+        }
+        drop(state);
+        let mut state = self.settled();
+        if state.reading.is_some() && !missing_route(&state) {
+            return Ok(self.resolve(model, &state));
+        }
         if missing_route(&state)
             && let Some((at, error)) = &state.last_failure
         {

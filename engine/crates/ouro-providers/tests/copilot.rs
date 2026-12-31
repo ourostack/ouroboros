@@ -1400,6 +1400,8 @@ struct StuckListing {
     stuck: AtomicBool,
     asked: mpsc::Sender<()>,
     let_go: Mutex<mpsc::Receiver<()>>,
+    /// What that one comes to then.
+    late: FakeTransport,
 }
 
 impl HttpTransport for StuckListing {
@@ -1407,7 +1409,7 @@ impl HttpTransport for StuckListing {
         if request.url.ends_with("/models") && self.stuck.swap(false, Ordering::SeqCst) {
             self.asked.send(()).unwrap();
             let _ = self.let_go.lock().unwrap().recv();
-            return FakeTransport::new().send(request);
+            return self.late.send(request);
         }
         self.fake.send(request)
     }
@@ -1415,8 +1417,12 @@ impl HttpTransport for StuckListing {
 
 #[test]
 fn a_stuck_listing_holds_up_neither_a_chats_second_request_nor_the_next_one() {
-    for expired in [false, true] {
+    for (expired, late_lists) in [(false, false), (false, true), (true, false)] {
         let (asked, listing_asked) = mpsc::channel();
+        let late = FakeTransport::new();
+        if late_lists {
+            late.route("/models", FakeResponse::json(200, &json!({"data":[]})));
+        }
         let (release, let_go) = mpsc::channel();
         let fake = FakeTransport::new();
         fake.route("/models", FakeResponse::new(200, MODELS));
@@ -1426,6 +1432,7 @@ fn a_stuck_listing_holds_up_neither_a_chats_second_request_nor_the_next_one() {
             stuck: AtomicBool::new(!expired),
             asked,
             let_go: Mutex::new(let_go),
+            late,
         });
         let clock = Arc::new(ManualClock::new(1_000));
         let copilot = Arc::new(CopilotProvider::new(
@@ -1468,12 +1475,13 @@ fn a_stuck_listing_holds_up_neither_a_chats_second_request_nor_the_next_one() {
             text_of(&events(copilot.as_ref(), &req("gpt-5"))),
             "via responses"
         );
-        assert_eq!(reads(), before + 1);
+        // The last listing still says where the model is, so nobody reads another beside the stuck one.
+        assert_eq!(reads(), before + usize::from(!expired));
 
-        // What the stuck one comes to at last, a failure here, changes nothing.
+        // What the stuck one comes to at last takes nothing from the newest listing.
         release.send(()).unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(copilot.catalog().status().last_error, None);
+        assert_eq!(copilot.catalog().status().last_error.is_some(), expired);
         assert_eq!(
             copilot.route("gpt-5").endpoint.source,
             FieldSource::Discovered

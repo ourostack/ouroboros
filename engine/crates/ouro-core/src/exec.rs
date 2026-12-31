@@ -1252,6 +1252,9 @@ pub struct ModelRequest {
     /// This is execution metadata, not provider wire or model-controlled input.
     #[serde(skip)]
     pub silent_chat: Option<String>,
+    /// Whether a blank response fails the turn, which has no more tries. Execution metadata too.
+    #[serde(skip)]
+    pub blank_fails: bool,
 }
 
 /// The older model that takes over a turn from one whose provider blocked it.
@@ -1335,6 +1338,7 @@ impl ModelRequest {
             effort: None,
             fallback: None,
             silent_chat: None,
+            blank_fails: false,
         }
     }
 
@@ -1358,6 +1362,7 @@ impl ModelRequest {
             effort: self.effort,
             fallback: self.fallback.clone(),
             silent_chat: self.silent_chat.clone(),
+            blank_fails: self.blank_fails,
         }
     }
 
