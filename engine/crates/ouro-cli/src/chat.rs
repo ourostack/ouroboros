@@ -5,7 +5,8 @@
 //! terminal it reads keys itself: replies stream in as the model writes them, tool calls show
 //! as they run, a line under each turn says what it cost, Ctrl-C stops the turn and keeps the
 //! chat, and a message typed while a turn runs steers it. Piped, it reads whole lines and prints
-//! only replies and command output, so scripts can rely on what it writes.
+//! only replies and command output, so scripts can rely on what it writes. In one of Orca's
+//! terminals it also reports what it is doing ([`status`]).
 //!
 //! Next to a live daemon the chat never opens the daemon's state itself: turns and approvals
 //! go through the Control API, so it cannot race the daemon's locks.
@@ -15,11 +16,14 @@
 
 #[path = "chat_render.rs"]
 mod render;
+#[path = "chat_status.rs"]
+mod status;
 
 use self::render::{
     Edit, Key, KeyDecoder, LineEditor, Paint, RawTerminal, ToolEnd, TurnUsage, clip, elapsed,
     footer, one_line, spinner, tool_finished, tool_label, tool_started,
 };
+use self::status::{ProgramStatus, Report};
 use crate::ax::did_you_mean;
 use ouro_arc::{ArcStore, bundle_db_path};
 use ouro_core::policy::ApprovalAnswer;
@@ -372,6 +376,8 @@ pub fn run_chat(
         && writer.is_some()
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
+    let shown = opts.stream_output && writer.is_some() && std::io::stdout().is_terminal();
+    let status = ProgramStatus::of(shown, |name| std::env::var(name).ok());
     if terminal
         && let Some(raw) = RawTerminal::enter()
         && let Some(keys) = raw.keys()
@@ -382,9 +388,9 @@ pub fn run_chat(
             keys: Box::new(keys),
             width,
         };
-        return chat_loop(backend, opts, keyboard, writer, Some(&measure));
+        return chat_loop(backend, opts, keyboard, writer, Some(&measure), status);
     }
-    chat_loop(backend, opts, Keyboard::Lines(stdin), writer, None)
+    chat_loop(backend, opts, Keyboard::Lines(stdin), writer, None, status)
 }
 
 /// Runs the chat with input from `keyboard`: what [`run_chat`] does once it knows where keys
@@ -395,7 +401,8 @@ pub fn run_chat_with(
     keyboard: Keyboard<'_>,
     writer: Option<&mut dyn Write>,
 ) -> ChatSummary {
-    chat_loop(backend, opts, keyboard, writer, None)
+    let status = ProgramStatus::default();
+    chat_loop(backend, opts, keyboard, writer, None, status)
 }
 
 fn chat_loop(
@@ -404,6 +411,7 @@ fn chat_loop(
     keyboard: Keyboard<'_>,
     writer: Option<&mut dyn Write>,
     measure: Option<&dyn Fn() -> Option<usize>>,
+    status: ProgramStatus,
 ) -> ChatSummary {
     // `&mut dyn` is invariant in what it points to: shorten each borrow's object lifetime
     // here, so the chat can hold them all for one lifetime.
@@ -420,7 +428,7 @@ fn chat_loop(
                 (Input::Keys(Box::default()), width)
             }
         };
-        let mut chat = Chat::new(backend, opts, input, writer, width, tx, rx, measure);
+        let mut chat = Chat::new(backend, opts, input, writer, width, tx, rx, measure, status);
         chat.run(scope);
         chat.summary()
     })
@@ -1149,6 +1157,7 @@ struct Chat<'e> {
     /// Ctrl-D came while a job ran: the chat leaves once what is queued has run.
     leaving: bool,
     frame: usize,
+    status: ProgramStatus,
 }
 
 impl<'e> Chat<'e> {
@@ -1162,6 +1171,7 @@ impl<'e> Chat<'e> {
         tx: Sender<Event>,
         rx: Receiver<Event>,
         measure: Option<&'e dyn Fn() -> Option<usize>>,
+        status: ProgramStatus,
     ) -> Self {
         let daemon = backend.daemon();
         let lane_view = LaneView::of(daemon, opts.lane);
@@ -1205,6 +1215,7 @@ impl<'e> Chat<'e> {
             daemon_turns: DaemonTurns::Unknown,
             leaving: false,
             frame: 0,
+            status,
         }
     }
 
@@ -1226,6 +1237,12 @@ impl<'e> Chat<'e> {
         }
     }
 
+    fn report(&mut self, report: &Report) {
+        if let Some(sequence) = self.status.tell(report, &self.agent) {
+            self.out.write(&sequence);
+        }
+    }
+
     fn command(&mut self, entry: Value) {
         self.transcript.push(entry);
     }
@@ -1236,6 +1253,7 @@ impl<'e> Chat<'e> {
             self.out.write("\x1b[?2004h");
         }
         self.banner();
+        self.report(&Report::Idle);
         loop {
             let line = match self.queue.pop_front() {
                 Some(line) => {
@@ -1263,6 +1281,7 @@ impl<'e> Chat<'e> {
                 break;
             }
         }
+        self.report(&Report::Closed);
         if self.out.rich {
             self.out.write("\x1b[?2004l");
         }
@@ -1516,6 +1535,7 @@ impl<'e> Chat<'e> {
 
     /// Starts `job` on a thread of its own and waits for it, showing its progress.
     fn start<'s>(&mut self, scope: &'s Scope<'s, 'e>, job: Job) {
+        self.report(&Report::Working(None));
         self.seq += 1;
         let seq = self.seq;
         let hold_keys = matches!(&self.input, Input::Keys(k) if !k.pending.is_empty());
@@ -1674,6 +1694,7 @@ impl<'e> Chat<'e> {
                     if self.out.rich {
                         self.out.tool_started(&id, &tool_started(&name, &input));
                     }
+                    self.report(&Report::using(&name));
                     run.called.push(name.clone());
                     run.tools.push(ToolRow {
                         id,
@@ -1961,6 +1982,7 @@ impl<'e> Chat<'e> {
 
     fn detach(&mut self, run: Running) {
         self.out.end_reply();
+        self.report(&Report::Idle);
         self.out.quiet(&format!(
             "⏹ stopped waiting; the daemon still finishes this turn and saves its reply to session `{}`",
             run.job.session()
@@ -1983,6 +2005,13 @@ impl<'e> Chat<'e> {
             return;
         };
         self.out.clear_bottom();
+        // A turn that runs now is what the chat is doing.
+        if !self.status.working() {
+            self.report(&Report::ended(
+                result.as_ref().map_err(String::as_str),
+                false,
+            ));
+        }
         let what = match &job {
             Job::Turn { message, .. } => format!("“{}”", clip(&one_line(message), 40)),
             Job::Decide { tool, .. } => format!("the decision on `{tool}`"),
@@ -2040,6 +2069,10 @@ impl<'e> Chat<'e> {
             Err(_) => "failed".to_string(),
         };
         let stopped = run.stopping && (result.is_err() || status == "cancelled");
+        self.report(&Report::ended(
+            result.as_ref().map_err(String::as_str),
+            stopped,
+        ));
         // Calls still open: the one the turn paused on waits, the rest stopped with the turn.
         for row in std::mem::take(&mut run.tools) {
             let end = match &approval {
@@ -2531,6 +2564,9 @@ impl<'e> Chat<'e> {
                 }
             }
         }
+        if errors.is_empty() {
+            self.report(&Report::Idle);
+        }
         self.command(json!({
             "type": "command",
             "command": "/cancel",
@@ -2823,10 +2859,15 @@ impl<'e> Chat<'e> {
             return;
         };
         let approved = sub == "approve";
-        match self
-            .backend
-            .decide_approval(cp, dg, approved, &self.session, self.lane, self.trust)
-        {
+        self.report(&Report::Working(None));
+        let result =
+            self.backend
+                .decide_approval(cp, dg, approved, &self.session, self.lane, self.trust);
+        self.report(&Report::ended(
+            result.as_ref().map_err(String::as_str),
+            false,
+        ));
+        match result {
             Ok(v) => {
                 self.account(&v);
                 let status = v["status"].as_str().unwrap_or("completed");
@@ -3442,6 +3483,41 @@ should-not-run
         assert_eq!(ran.load(Ordering::SeqCst), 0, "the declined tool never ran");
         assert_eq!(summary.transcript[0]["ok"], true);
         assert_eq!(summary.transcript[0]["cancelled"][0]["tool"], "wire_money");
+    }
+
+    #[test]
+    fn a_waiting_approval_is_reported_until_it_is_declined() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let daemon = Daemon::open(make_bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(Wire(Arc::clone(&ran))));
+        let backend = ChatBackend::Local {
+            daemon: &daemon,
+            model: Arc::new(SyntheticModel),
+        };
+        let mut script = Cursor::new(b"/tool wire_money {}\n/cancel\n/quit\n".to_vec());
+        let mut written = Vec::new();
+        chat_loop(
+            &backend,
+            ChatOptions {
+                stream_output: true,
+                ..opts("pay")
+            },
+            Keyboard::Lines(&mut script),
+            Some(&mut written),
+            None,
+            ProgramStatus::of(true, |_| Some("Orca".into())),
+        );
+        let written = String::from_utf8(written).unwrap();
+        let states: Vec<&str> = written
+            .split("7501;state=")
+            .skip(1)
+            .map(|rest| rest.split([':', '\x1b']).next().unwrap())
+            .collect();
+        let expected = ["idle", "working", "working", "blocked", "idle", "clear"];
+        assert_eq!(states, expected, "{written:?}");
+        assert!(written.contains("blocked:kind=permission:app=ouro:msg="));
     }
 
     #[test]

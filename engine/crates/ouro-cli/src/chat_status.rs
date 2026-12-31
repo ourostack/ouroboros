@@ -1,0 +1,183 @@
+//! Tells the terminal what the chat is doing, through the Program Status Protocol (OSC 7501).
+//!
+//! Orca reads these reports and shows the chat as an agent with live status in its sidebar,
+//! notifications and `orca agent list`. Other terminals aren't known to read them, so they get
+//! none. Spec: <https://www.superlogical.com/rex/docs/build/program-status>
+
+use super::render::{clip, one_line};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::Value;
+
+/// Characters of a message and of a title. The protocol allows 2048 and 192 bytes; the shorter
+/// lengths are the ones `ouro chat` has used since #1544 (21 November 2026).
+const MAX_MESSAGE: usize = 240;
+const MAX_TITLE: usize = 48;
+
+/// What the chat is doing.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Report {
+    /// Waiting for the person to type.
+    Idle,
+    /// Running a turn; the tool it is using, if any.
+    Working(Option<String>),
+    /// Waiting for the person's approval of this call.
+    Approval(String),
+    /// The turn ended with this reply.
+    Done(String),
+    Failed(String),
+    /// The chat closed: its row goes.
+    Closed,
+}
+
+impl Report {
+    pub(super) fn using(tool: &str) -> Self {
+        Self::Working(Some(format!("Using {}", tool.replace(['_', '-'], " "))))
+    }
+
+    /// How a turn ended, from its report or error. `stopped` is whether the person stopped it.
+    pub(super) fn ended(result: Result<&Value, &str>, stopped: bool) -> Self {
+        let turn = match result {
+            _ if stopped => return Self::Idle,
+            Err(e) => return Self::Failed(e.into()),
+            Ok(turn) => turn,
+        };
+        if let Some(asked) = turn.get("approval").filter(|a| !a.is_null()) {
+            let tool = asked["tool"].as_str().unwrap_or("tool");
+            let call = super::tool_label(tool, &asked["arguments"]);
+            return Self::Approval(format!("Approval needed: {call}"));
+        }
+        let text = turn["text"].as_str().unwrap_or("");
+        let said = text.lines().find(|line| !line.trim().is_empty());
+        match (turn["status"].as_str(), said) {
+            (Some("cancelled"), _) | (_, None) => Self::Idle,
+            (Some("refused"), Some(line)) => Self::Failed(line.into()),
+            (_, Some(line)) => Self::Done(line.into()),
+        }
+    }
+
+    fn sequence(&self, title: &str) -> String {
+        let (state, message) = match self {
+            Self::Idle => ("idle", None),
+            Self::Working(message) => ("working", message.as_ref()),
+            Self::Approval(message) => ("blocked:kind=permission", Some(message)),
+            Self::Done(message) => ("done", Some(message)),
+            Self::Failed(message) => ("error", Some(message)),
+            Self::Closed => return "\x1b]7501;state=clear\x1b\\".into(),
+        };
+        let mut pairs = format!("state={state}:app=ouro");
+        let texts = [
+            ("msg", message.map(String::as_str), MAX_MESSAGE),
+            ("title", Some(title), MAX_TITLE),
+        ];
+        for (key, text, max) in texts {
+            let text = plain(text.unwrap_or_default(), max);
+            if !text.is_empty() {
+                pairs.push_str(&format!(":{key}={}", STANDARD.encode(text)));
+            }
+        }
+        format!("\x1b]7501;{pairs}\x1b\\")
+    }
+}
+
+/// One line without controls: the protocol drops a report whose text holds one.
+fn plain(text: &str, max: usize) -> String {
+    let text = text.replace(char::is_control, " ");
+    clip(&one_line(&text), max)
+}
+
+/// The reports of one chat.
+#[derive(Default)]
+pub(super) struct ProgramStatus {
+    on: bool,
+    working: bool,
+    last: String,
+}
+
+impl ProgramStatus {
+    /// Reports for a chat whose output is a `terminal`, when that is one of Orca's.
+    pub(super) fn of(terminal: bool, env: impl Fn(&str) -> Option<String>) -> Self {
+        let orca = env("TERM_PROGRAM").as_deref() == Some("Orca")
+            || env("ORCA_PANE_KEY").is_some_and(|key| !key.is_empty());
+        Self {
+            on: terminal && orca,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn working(&self) -> bool {
+        self.working
+    }
+
+    /// What to write for `report`; `None` when the terminal reads none or already knows.
+    pub(super) fn tell(&mut self, report: &Report, title: &str) -> Option<String> {
+        if !self.on {
+            return None;
+        }
+        self.working = matches!(report, Report::Working(_));
+        let sequence = report.sequence(title);
+        if sequence == self.last {
+            return None;
+        }
+        self.last.clone_from(&sequence);
+        Some(sequence)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_a_terminal_of_orcas_gets_reports() {
+        let told = |terminal, name: &'static str, value: &'static str| {
+            let env = move |asked: &str| (asked == name).then(|| value.to_string());
+            ProgramStatus::of(terminal, env)
+                .tell(&Report::Idle, "a")
+                .is_some()
+        };
+        assert!(told(true, "TERM_PROGRAM", "Orca"));
+        assert!(told(true, "ORCA_PANE_KEY", "tab:1"));
+        assert!(!told(false, "ORCA_PANE_KEY", "tab:1"));
+        assert!(!told(true, "TERM_PROGRAM", "Apple_Terminal"));
+        assert!(!told(true, "ORCA_PANE_KEY", ""));
+    }
+
+    #[test]
+    fn a_turn_ends_as_what_the_person_has_to_know() {
+        let ended = |turn: Value| Report::ended(Ok(&turn), false);
+        assert_eq!(
+            ended(json!({"status": "completed", "text": "\n Two events.\nMore"})),
+            Report::Done(" Two events.".into())
+        );
+        assert_eq!(
+            ended(json!({"status": "refused", "text": "No."})),
+            Report::Failed("No.".into())
+        );
+        assert_eq!(
+            ended(json!({"status": "completed", "text": ""})),
+            Report::Idle
+        );
+        assert_eq!(
+            ended(json!({"status": "cancelled", "text": "half"})),
+            Report::Idle
+        );
+        assert_eq!(
+            Report::ended(Err("no network"), false),
+            Report::Failed("no network".into())
+        );
+        assert_eq!(Report::ended(Err("cancelled"), true), Report::Idle);
+    }
+
+    #[test]
+    fn no_text_breaks_out_of_a_report() {
+        let sent = Report::Done("a\x1b\\b\u{9c}c\x07".into()).sequence("é");
+        let msg = STANDARD.encode("a \\b c");
+        let title = STANDARD.encode("é");
+        assert_eq!(
+            sent,
+            format!("\x1b]7501;state=done:app=ouro:msg={msg}:title={title}\x1b\\")
+        );
+    }
+}
