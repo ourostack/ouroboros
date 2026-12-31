@@ -85,10 +85,46 @@ fn run(
 ) -> Result<Option<usize>, String> {
     let receipt = arc.migration_receipt(RECEIPT).map_err(|e| e.to_string())?;
     let receipt = receipt.unwrap_or_default();
-    let own = bundle.join("desk");
-    if receipt["done"] == true || !own.is_dir() {
+    if receipt["done"] == true || !bundle.join("desk").is_dir() {
         return Ok(None);
     }
+    let mut written: Written = serde_json::from_value(receipt["files"].clone()).unwrap_or_default();
+    // Once every card is written they are in use, so a later try only commits.
+    let asks = match receipt["placed"].as_u64() {
+        Some(asks) => asks as usize,
+        None => place(arc, bundle, redactor, now_ms, &mut written)?,
+    };
+    let mut by_desk: BTreeMap<&Path, BTreeSet<&Path>> = BTreeMap::new();
+    for (desk, path, was) in &written {
+        let text = std::fs::read_to_string(desk.join(path)).unwrap_or_default();
+        if hash(&text) == *was {
+            by_desk.entry(desk).or_default().insert(path);
+        }
+    }
+    let commits = by_desk.into_iter();
+    let commits: Vec<_> = commits
+        .map(|(desk, paths)| commit(desk, &paths, agent))
+        .collect();
+    commits.into_iter().collect::<Result<(), _>>()?;
+    let at = format_iso8601_utc(now_ms);
+    keep(arc, json!({"done": true, "at": at, "asks": asks}))?;
+    Ok(Some(asks))
+}
+
+fn keep(arc: &ArcStore, receipt: Value) -> Result<(), String> {
+    let kept = arc.put_migration_receipt(RECEIPT, &receipt);
+    kept.map_err(|e| e.to_string())
+}
+
+/// Writes the cards, adds each to `written` before that, and says how many asks they took.
+fn place(
+    arc: &ArcStore,
+    bundle: &Path,
+    redactor: &SecretRedactor,
+    now_ms: u64,
+    written: &mut Written,
+) -> Result<usize, String> {
+    let own = bundle.join("desk");
     let desks = DeskRoots::read(bundle);
     if desks.partial {
         return Err("agent.json, or a desk it names, can't be read".into());
@@ -98,7 +134,6 @@ fn run(
         let list = arc.list(kind).map_err(|e| e.to_string())?;
         records.extend(list.into_iter().map(|record| (kind, record)));
     }
-    let mut written: Written = serde_json::from_value(receipt["files"].clone()).unwrap_or_default();
     let mut cards = Vec::new();
     for (_, desk) in &desks.roots {
         for file in card_files(desk) {
@@ -169,10 +204,6 @@ fn run(
         desk_of.insert(file, own.clone());
     }
 
-    let keep = |body: Value| {
-        arc.put_migration_receipt(RECEIPT, &body)
-            .map_err(|e| e.to_string())
-    };
     // What Git would commit on each desk this writes to, before it does.
     let desks: BTreeSet<PathBuf> = desk_of.values().cloned().collect();
     let edits: BTreeMap<_, _> = desks
@@ -194,24 +225,15 @@ fn run(
             written.insert((desk, path, hash(after)));
         }
     }
-    keep(json!({"done": false, "files": written}))?;
+    keep(arc, json!({"done": false, "files": written}))?;
     for (file, (before, after)) in &pages {
         write(file, before, after)?;
     }
-    let mut by_desk: BTreeMap<&Path, BTreeSet<&Path>> = BTreeMap::new();
-    for (desk, path, was) in &written {
-        let text = std::fs::read_to_string(desk.join(path)).unwrap_or_default();
-        if hash(&text) == *was {
-            by_desk.entry(desk).or_default().insert(path);
-        }
-    }
-    let commits = by_desk.into_iter();
-    let commits: Vec<_> = commits
-        .map(|(desk, paths)| commit(desk, &paths, agent))
-        .collect();
-    commits.into_iter().collect::<Result<(), _>>()?;
-    keep(json!({"done": true, "at": format_iso8601_utc(now_ms), "asks": asks}))?;
-    Ok(Some(asks))
+    keep(
+        arc,
+        json!({"done": false, "files": written, "placed": asks}),
+    )?;
+    Ok(asks)
 }
 
 fn hash(text: &str) -> String {
@@ -397,12 +419,19 @@ impl Ask {
         }
     }
 
-    /// Whether `card` has its words, every part and what came of it.
+    /// Whether `card` has its words, every part, what came of it and that it is over.
     fn is_on(&self, card: &str) -> bool {
         let mut came = self.more.iter().filter(|(label, _)| *label == CAME_OF_IT);
         says(card, &self.words)
             && self.parts.iter().all(|part| part.is_on(card))
             && came.all(|(_, what)| says(card, what))
+            && (self.open
+                || ["done", "cancelled"].contains(&card_field(card, "status").as_str())
+                || says(card, &self.ending()))
+    }
+
+    fn ending(&self) -> String {
+        format!("{}, {}", self.outcome, self.updated)
     }
 
     fn leave_out_what_is_on(&mut self, card: &str) {
@@ -469,10 +498,7 @@ impl Ask {
             say(label, what);
         }
         if !self.open {
-            say(
-                "How it ended",
-                &format!("{}, {}", self.outcome, self.updated),
-            );
+            say("How it ended", &self.ending());
         }
         text.push_str(&format!("- Old record: `{}`\n", self.id));
         if !self.parts.is_empty() {
@@ -841,7 +867,7 @@ mod tests {
         let edited = std::fs::read_to_string(&boat).unwrap() + "Mine.\n";
         std::fs::write(&boat, &edited).unwrap();
 
-        assert_eq!(agent.run(), Ok(Some(0)));
+        assert_eq!(agent.run(), Ok(Some(1)));
         let cards = card_files(&agent.desk()).into_iter();
         let every: String = cards.map(|f| std::fs::read_to_string(f).unwrap()).collect();
         for id in ids {
@@ -992,11 +1018,17 @@ mod tests {
     #[test]
     fn a_card_has_an_ask_only_with_its_whole_words_and_what_came_of_it() {
         let agent = Agent::with_desk(true);
-        let ids = ["1764579600001-aa", "1764579600002-bb", "1764579600003-cc"];
+        let ids = [
+            "1764579600001-aa",
+            "1764579600002-bb",
+            "1764579600003-cc",
+            "1764579600004-dd",
+        ];
         let says = [
             "Ship the latest list for the test. Use the latest ownership list.",
             "Can you book the boat and sort Nora's lunch? Book the boat. Sort lunch.",
             "Find a plumber: ring two plumbers.",
+            "Water the ferns.",
         ];
         for (n, words) in says.iter().enumerate() {
             let text = format!("\n{}: {words}\n", ids[n]);
@@ -1010,8 +1042,15 @@ mod tests {
         agent.ask(ids[0], short);
         agent.ask(ids[1], open_ask());
         agent.ask(ids[2], finished_ask());
-        assert_eq!(agent.run(), Ok(Some(3)));
-        let lacked = ["`owner`: Owner", "Booked | ref B2", "Found one"];
+        let ended = json!({"words": "Water the ferns", "status": "kept"});
+        agent.ask(ids[3], ended);
+        assert_eq!(agent.run(), Ok(Some(4)));
+        let lacked = [
+            "`owner`: Owner",
+            "Booked | ref B2",
+            "Found one",
+            "- How it ended: kept",
+        ];
         for (n, lacked) in lacked.iter().enumerate() {
             let file = agent.desk().join(format!("trips/card-{n}/task.md"));
             let card = std::fs::read_to_string(file).unwrap();
@@ -1035,10 +1074,15 @@ mod tests {
         std::fs::write(&config, "[").unwrap();
         assert!(agent.run().is_err());
         assert_eq!(agent.card("1764579600123-aa11bb").0, "trips/boat/task.md");
-        agent.card("1761987600000-cc22dd");
+        let (at, _) = agent.card("1761987600000-cc22dd");
+        // The cards are in use from now on, so only the commit is tried again.
+        let gone = agent.desk().join(at);
+        std::fs::remove_file(&gone).unwrap();
+        assert!(agent.run().is_err());
+        assert!(!gone.exists());
 
         std::fs::write(&config, good).unwrap();
-        assert_eq!(agent.run(), Ok(Some(0)));
+        assert_eq!(agent.run(), Ok(Some(2)));
         // Nobody could tell whether that card had someone's edits in it.
         assert_eq!(
             agent.git(&["status", "--porcelain"]),
