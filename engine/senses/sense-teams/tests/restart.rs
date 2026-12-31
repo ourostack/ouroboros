@@ -1,0 +1,349 @@
+//! A message Teams got a 200 for reaches the agent once, whatever the sense or the host does.
+
+use crate::common::*;
+use ouro_sense_sdk::telemetry::NullSink;
+use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, Limits, RpcError, code};
+use sense_teams::jwt::{JwtValidator, StaticKeySet};
+use sense_teams::{
+    Hub, InboundSink, Stager, StagerConfig, StaticToken, TeamsConfig, TeamsSense, Webhook,
+    WebhookConfig,
+};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const T: Duration = Duration::from_secs(20);
+/// Long enough for a second copy of a message to show itself.
+const QUIET: Duration = Duration::from_millis(1500);
+
+fn with_file(fake: &Fake, id: &str, text: &str) -> Value {
+    let mut act = message(&fake.url, id, text);
+    act["attachments"] = json!([{
+        "contentType": "application/vnd.microsoft.teams.file.download.info",
+        "name": "plan.txt",
+        "content": {"downloadUrl": format!("{}/plan.txt", fake.url), "fileType": "txt"},
+    }]);
+    act
+}
+
+/// A host that takes messages, or answers each with `refusal`.
+#[derive(Default)]
+struct Sink {
+    taken: Mutex<Vec<InboundParams>>,
+    tries: Mutex<usize>,
+    refusal: Mutex<Option<i64>>,
+    down: Mutex<bool>,
+}
+
+impl InboundSink for Sink {
+    fn send_inbound(&self, params: &InboundParams) -> Result<InboundAck, ClientError> {
+        *self.tries.lock().unwrap() += 1;
+        if *self.down.lock().unwrap() {
+            return Err(ClientError::NotConnected);
+        }
+        if let Some(code) = *self.refusal.lock().unwrap() {
+            return Err(ClientError::Rejected(RpcError::new(code, "refused")));
+        }
+        self.taken.lock().unwrap().push(params.clone());
+        Ok(InboundAck {
+            accepted: true,
+            duplicate: false,
+            seq: Some(1),
+        })
+    }
+}
+
+impl Sink {
+    fn is_down() -> Arc<Self> {
+        let sink = Self::default();
+        *sink.down.lock().unwrap() = true;
+        Arc::new(sink)
+    }
+
+    fn set_down(&self, down: bool) {
+        *self.down.lock().unwrap() = down;
+    }
+
+    fn texts(&self) -> Vec<String> {
+        let taken = self.taken.lock().unwrap();
+        taken.iter().map(said).collect()
+    }
+
+    /// What it took, once it has `n` and no more follow.
+    fn exactly(&self, n: usize) -> Vec<InboundParams> {
+        until(|| self.taken.lock().unwrap().len() >= n);
+        std::thread::sleep(QUIET);
+        let taken = self.taken.lock().unwrap().clone();
+        assert_eq!(taken.len(), n, "{taken:?}");
+        taken
+    }
+}
+
+fn said(p: &InboundParams) -> String {
+    match &p.content_blocks[..] {
+        [ouro_sense_sdk::ContentBlock::Text { text }] => text.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn until(done: impl Fn() -> bool) {
+    let give_up = Instant::now() + T;
+    while !done() {
+        assert!(Instant::now() < give_up, "it never happened");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn webhook(staging: &Path, sink: &Arc<Sink>) -> Webhook {
+    let mut stager = StagerConfig::new(staging.to_path_buf());
+    stager.allow_loopback_http = true;
+    Webhook::new(
+        JwtValidator::new(Arc::new(StaticKeySet::new(vec![key().jwk.clone()])), APP_ID),
+        WebhookConfig {
+            allowed_tenants: vec![],
+            allow_loopback_http: true,
+        },
+        Arc::new(Hub::new()),
+        Arc::new(Stager::new(
+            stager,
+            Arc::new(StaticToken("bot-token".into())),
+        )),
+        Arc::clone(sink) as Arc<dyn InboundSink>,
+        Arc::new(NullSink),
+    )
+}
+
+fn post(webhook: &Webhook, act: &Value) -> u16 {
+    let auth = bearer(act["serviceUrl"].as_str().unwrap());
+    let reply = webhook.handle(Some(&auth), act.to_string().as_bytes());
+    reply.status
+}
+
+/// The files that hold what still waits for the host.
+fn kept(staging: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(files) = std::fs::read_dir(staging.join(".waiting")) else {
+        return vec![];
+    };
+    let files = files.map(|f| f.unwrap().path());
+    files
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect()
+}
+
+/// `sense-teams` itself, with no host behind its socket.
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start_without_a_host(dir: &Path, fake: &Fake) -> (Process, String) {
+    let keys = json!({"keys": [key().jwk_json()]});
+    let openid = json!({"jwks_uri": format!("{}/keys", fake.url)});
+    fake.serve_file("/keys", keys.to_string().as_bytes());
+    fake.serve_file("/openid", openid.to_string().as_bytes());
+    for name in ["token", "app-secret"] {
+        std::fs::write(dir.join(name), "synthetic").unwrap();
+    }
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = free.local_addr().unwrap();
+    drop(free);
+    let sense = Command::new(env!("CARGO_BIN_EXE_sense-teams"))
+        .arg("--sense-socket")
+        .arg(dir.join("nobody.sock"))
+        .arg("--token-file")
+        .arg(dir.join("token"))
+        .args(["--listen", &listen.to_string(), "--app-id", APP_ID])
+        .arg("--app-secret-file")
+        .arg(dir.join("app-secret"))
+        .arg("--staging-dir")
+        .arg(dir.join("staging"))
+        .arg("--state-dir")
+        .arg(dir.join("state"))
+        .args(["--openid-url", &format!("{}/openid", fake.url)])
+        .arg("--allow-loopback-http")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until(|| std::net::TcpStream::connect(listen).is_ok());
+    (Process(sense), format!("http://{listen}/api/messages"))
+}
+
+fn post_to(url: &str, act: &Value) -> u16 {
+    let auth = bearer(act["serviceUrl"].as_str().unwrap());
+    let sent = ureq::post(url)
+        .timeout(T)
+        .set("Content-Type", "application/json")
+        .set("Authorization", &auth)
+        .send_string(&act.to_string());
+    match sent {
+        Ok(r) => r.status(),
+        Err(ureq::Error::Status(status, _)) => status,
+        Err(e) => panic!("transport error: {e}"),
+    }
+}
+
+fn next_inbound(host: &MockHost, timeout: Duration) -> Option<InboundParams> {
+    match host.recv_method("sense.inbound", timeout)? {
+        ouro_sense_sdk::Frame::Request { params, .. } => {
+            Some(serde_json::from_value(params).unwrap())
+        }
+        _ => panic!("inbound is a request"),
+    }
+}
+
+/// The real process: it answers 200 with the host away, is killed, and the next one, with a
+/// host, hands each message over. The one after that has nothing left to hand over.
+#[test]
+fn a_killed_sense_loses_no_message_it_answered_200() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::start();
+    fake.serve_file("/plan.txt", b"synthetic plan");
+    let (mut process, url) = start_without_a_host(dir.path(), &fake);
+    assert_eq!(post_to(&url, &with_file(&fake, "f1", "read this")), 200);
+    assert_eq!(post_to(&url, &message(&fake.url, "t1", "and this")), 200);
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+
+    for expected in [vec!["and this", "read this"], vec![]] {
+        let (host, connector) = MockHost::new("secret", Limits::default(), true);
+        let mut cfg = TeamsConfig::new(APP_ID, "127.0.0.1:0", dir.path().join("staging"));
+        cfg.allow_loopback_http = true;
+        let sense = TeamsSense::start(
+            cfg,
+            "secret",
+            Arc::new(connector),
+            Arc::new(StaticKeySet::new(vec![key().jwk.clone()])),
+            Arc::new(StaticToken("bot-token".into())),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        assert!(sense.client().wait_connected(T));
+        let mut got = vec![];
+        for _ in &expected {
+            let inbound = next_inbound(&host, T).expect("a message Teams got a 200 for is gone");
+            if said(&inbound) == "read this" {
+                let path = inbound.attachments[0].path.as_deref().unwrap();
+                assert_eq!(std::fs::read(path).unwrap(), b"synthetic plan");
+            }
+            got.push(said(&inbound));
+        }
+        got.sort();
+        assert_eq!(got, expected);
+        assert_eq!(next_inbound(&host, QUIET), None, "handed over twice");
+        assert!(kept(&dir.path().join("staging")).is_empty());
+        sense.stop();
+    }
+}
+
+/// Stopped after the host took the message and before the sense forgot it, the sense hands it
+/// over again under the same key, which the host knows (`InboundOutcome::Duplicate`).
+#[test]
+fn a_message_handed_over_twice_keeps_its_key() {
+    let staging = tempfile::tempdir().unwrap();
+    let fake = Fake::start();
+    fake.serve_file("/plan.txt", b"synthetic plan");
+    let sink = Sink::is_down();
+    let first = webhook(staging.path(), &sink);
+    assert_eq!(post(&first, &with_file(&fake, "f1", "read this")), 200);
+    let file = kept(staging.path()).pop().expect("saved before the 200");
+    let before = std::fs::read(&file).unwrap();
+    sink.set_down(false);
+    until(|| kept(staging.path()).is_empty());
+    drop(first);
+
+    std::fs::write(&file, before).unwrap();
+    let _second = webhook(staging.path(), &sink);
+    let taken = sink.exactly(2);
+    assert_eq!(taken[0].idempotency_key, taken[1].idempotency_key);
+    assert_eq!(taken[0].attachments, taken[1].attachments);
+    until(|| kept(staging.path()).is_empty());
+}
+
+/// Teams' link to a file works for a while only, so a file that is here isn't fetched again.
+#[test]
+fn a_file_already_fetched_outlives_its_link() {
+    let staging = tempfile::tempdir().unwrap();
+    let fake = Fake::start();
+    fake.serve_file("/plan.txt", b"synthetic plan");
+    let sink = Sink::is_down();
+    let first = webhook(staging.path(), &sink);
+    assert_eq!(post(&first, &with_file(&fake, "f1", "read this")), 200);
+    until(|| *sink.tries.lock().unwrap() > 0);
+    drop(first);
+
+    fake.fail_next_get(404);
+    let _second = webhook(staging.path(), &sink);
+    sink.set_down(false);
+    let taken = sink.exactly(1);
+    assert_eq!(taken[0].transport_meta.get("attachment_errors"), None);
+    let path = taken[0].attachments[0].path.as_deref().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"synthetic plan");
+}
+
+/// With the host away, words are kept too, since Teams doesn't promise to send again what got a
+/// 503. They arrive once and in order, also when Teams does send one again.
+#[test]
+fn words_sent_while_the_host_is_away_arrive_once_and_in_order() {
+    let staging = tempfile::tempdir().unwrap();
+    let sink = Sink::is_down();
+    let hook = webhook(staging.path(), &sink);
+    let svc = "http://127.0.0.1:9";
+    let words = ["send it", "wait", "don't"];
+    for (i, text) in words.iter().enumerate() {
+        assert_eq!(post(&hook, &message(svc, &format!("t{i}"), text)), 200);
+    }
+    assert_eq!(kept(staging.path()).len(), 3);
+    assert_eq!(post(&hook, &message(svc, "t0", "send it")), 200);
+    sink.set_down(false);
+    // Sent once the host is back, it still goes behind those that wait.
+    assert_eq!(post(&hook, &message(svc, "t3", "I mean it")), 200);
+    sink.exactly(4);
+    assert_eq!(sink.texts(), ["send it", "wait", "don't", "I mean it"]);
+    until(|| kept(staging.path()).is_empty());
+}
+
+#[test]
+fn a_message_that_cannot_be_kept_is_not_answered_200() {
+    let dir = tempfile::tempdir().unwrap();
+    // A file where the folder should be.
+    let staging = dir.path().join("staging");
+    std::fs::write(&staging, "").unwrap();
+    let fake = Fake::start();
+    let sink = Sink::is_down();
+    let hook = webhook(&staging, &sink);
+    assert_eq!(post(&hook, &with_file(&fake, "f1", "read this")), 503);
+    assert_eq!(post(&hook, &message(&fake.url, "t1", "and this")), 503);
+    // Not remembered as had, so Teams' next try gets through.
+    std::fs::remove_file(&staging).unwrap();
+    sink.set_down(false);
+    assert_eq!(post(&hook, &with_file(&fake, "f1", "read this")), 200);
+    assert_eq!(post(&hook, &message(&fake.url, "t1", "and this")), 200);
+    sink.exactly(2);
+}
+
+/// A host that will never take a message ends the wait; one with a fault of its own doesn't.
+#[test]
+fn only_a_final_refusal_ends_the_wait() {
+    let staging = tempfile::tempdir().unwrap();
+    let fake = Fake::start();
+    fake.serve_file("/plan.txt", b"synthetic plan");
+    let sink = Arc::new(Sink::default());
+    *sink.refusal.lock().unwrap() = Some(code::INTERNAL_ERROR);
+    let hook = webhook(staging.path(), &sink);
+    assert_eq!(post(&hook, &with_file(&fake, "f1", "read this")), 200);
+    until(|| *sink.tries.lock().unwrap() > 2);
+    assert_eq!(kept(staging.path()).len(), 1);
+    *sink.refusal.lock().unwrap() = Some(code::FORBIDDEN);
+    until(|| kept(staging.path()).is_empty());
+    let tries = *sink.tries.lock().unwrap();
+    std::thread::sleep(QUIET);
+    assert_eq!(*sink.tries.lock().unwrap(), tries);
+    assert!(sink.taken.lock().unwrap().is_empty());
+}
