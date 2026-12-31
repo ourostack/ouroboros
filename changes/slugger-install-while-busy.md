@@ -1,1 +1,1 @@
-- An agent that is always busy now gets a new release within minutes, not after a day. Its running work carries on after the restart, and a phone call is never cut off for an update.
+- An agent that is always busy now gets a new release within minutes, not after a day. Its running work carries on after the restart, and an update waits for a phone call to end.
