@@ -4,13 +4,13 @@
 //! joins the running turn, or gets the next one.
 //!
 //! One that ran when its daemon stopped for an update has left rows in the journal. A message it
-//! had taken is there a second time, as one of its own ([`BACK`]), and the turn that reads that one
+//! had taken is there a second time, as one of its own ([`HANDED_BACK_PREFIX`]), and the turn that reads that one
 //! is told what the side turn wrote and did.
 //!
 //! Also here: how a running turn hears what another session sent its chat ([`Host::pass_on`]).
 
 use super::*;
-use ouro_arc::SIDE_TURN_PREFIX as SIDE;
+use ouro_arc::{HANDED_BACK_PREFIX, SIDE_TURN_PREFIX as SIDE};
 use ouro_core::waiting::BESIDE;
 
 /// How the note on a message a side turn hands back starts and ends.
@@ -22,12 +22,9 @@ pub const HANDED_BACK: [&str; 2] = [
 /// How what a side turn is asked starts.
 pub const BRIEF: &str = "[You are answering beside yourself.";
 
-/// Starts the journal key of a message a side turn took, followed by the message's own.
-const BACK: &str = "back:";
-
 /// The journal key a message comes in again under once the side turn that took it ends.
 pub(super) fn back_key(key: &str) -> String {
-    format!("{BACK}{key}")
+    format!("{HANDED_BACK_PREFIX}{key}")
 }
 
 /// The key of the message that the side turn sending as `key` starts from.
@@ -150,7 +147,7 @@ impl Host {
             in_reply_to: None,
         };
         let store = &self.inner.store;
-        let message = (m.inbound_key.strip_prefix(BACK)).unwrap_or(&m.inbound_key);
+        let message = (m.inbound_key.strip_prefix(HANDED_BACK_PREFIX)).unwrap_or(&m.inbound_key);
         let sides = [message.to_string(), back_key(message)]
             .into_iter()
             .flat_map(|key| store.answered_beside(&key).unwrap_or_default());
@@ -186,7 +183,7 @@ impl Host {
         conversation_id: &str,
     ) -> Option<(bool, String)> {
         let message = ouro_arc::answers(key);
-        let message = message.strip_prefix(BACK).unwrap_or(message);
+        let message = message.strip_prefix(HANDED_BACK_PREFIX).unwrap_or(message);
         let to = ReplyTo {
             sense: sense_id.to_string(),
             conversation_id: conversation_id.to_string(),

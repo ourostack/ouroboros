@@ -205,10 +205,55 @@ pub struct RecentTurn {
     /// ([`ArcStore::mark_unsent`]), `None` when it gave none or its build doesn't say.
     #[serde(default)]
     pub went_out: Option<bool>,
+    /// The machine whose turn gave the answer, which for a turn in a copied database is the one it
+    /// was copied from. `None` when that isn't known or its build doesn't say.
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// Whether it is done here only because another machine answered.
+    #[serde(default)]
+    pub elsewhere: bool,
 }
 
 fn recent_turns_sql() -> String {
     let answered = crate::owed::answered_sql("i.idempotency_key");
+    let went_out = |turn: &str| {
+        format!(
+            "(SELECT max(NOT (j.receipt IS NULL AND j.attempts = 1
+                        AND EXISTS (SELECT 1 FROM control_flags f
+                                    WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1)))
+        FROM side_effect_journal j
+        WHERE j.idempotency_key > 'out:' || {turn} || ':'
+        AND j.idempotency_key < 'out:' || {turn} || ';')"
+        )
+    };
+    let own = went_out("i.idempotency_key");
+    // A message another turn took in was answered by that turn's answer. One handed over from
+    // another session may have been left out of it.
+    let reader = |flag: &str| {
+        format!(
+            "(SELECT substr(r.name, length('{flag}:' || i.idempotency_key) + 2)
+              FROM control_flags r
+              WHERE r.name >= '{flag}:' || i.idempotency_key || char(10)
+              AND r.name < '{flag}:' || i.idempotency_key || char(11)
+              ORDER BY r.name LIMIT 1)"
+        )
+    };
+    let (waiter, joiner) = (reader("waited"), reader("joined"));
+    let (waited, joined) = (went_out(&waiter), went_out(&joiner));
+    let machine_of = |turn: &str| {
+        format!("(SELECT m.machine_id FROM turn_attempts m WHERE m.inbound_key = {turn})")
+    };
+    let (waited_on, joined_on) = (machine_of(&waiter), machine_of(&joiner));
+    // This machine's own list of what it owes has the last word.
+    let not_owed = "i.idempotency_key NOT IN (SELECT value FROM json_each(?3))";
+    let later_went = went_out("l.idempotency_key");
+    let later = format!(
+        "({not_owed} AND {})",
+        crate::owed::answered_later_sql(&later_went)
+    );
+    let later_by = crate::owed::answered_later_by_sql(&later_went);
+    let here = crate::owed::answered_here_sql("i.idempotency_key");
+    let elsewhere = crate::owed::flagged_sql("answered-elsewhere:", "i.idempotency_key");
     format!(
         "\
 SELECT i.idempotency_key,
@@ -218,6 +263,7 @@ SELECT i.idempotency_key,
        CASE
          WHEN (t.status = 'completed' AND t.last_error IS NULL) OR {answered}
            OR EXISTS (SELECT 1 FROM control_flags WHERE name = 'turn-refused:' || t.inbound_key AND value = 1)
+           OR {later}
            THEN 'done'
          WHEN t.status = 'running' THEN 'running'
          WHEN t.status = 'pending' AND t.attempts = 0 THEN 'queued'
@@ -225,12 +271,15 @@ SELECT i.idempotency_key,
        END,
        coalesce((SELECT b.generation FROM runtime_blobs b WHERE b.key =
                  'session_history:' || json_extract(i.payload, '$.session')), 0),
-       (SELECT max(NOT (j.receipt IS NULL AND j.attempts = 1
-                        AND EXISTS (SELECT 1 FROM control_flags f
-                                    WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1)))
-        FROM side_effect_journal j
-        WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
-        AND j.idempotency_key < 'out:' || i.idempotency_key || ';')
+       -- That its own answer stayed here says nothing of the later turn's.
+       CASE WHEN {later} THEN nullif({own}, 0)
+            WHEN json_extract(i.payload, '$.params.transport_meta.relay') IS NULL
+            THEN coalesce({own}, {waited}, {joined}) ELSE {own} END,
+       CASE WHEN {here} THEN t.machine_id
+            ELSE coalesce(CASE WHEN {not_owed} THEN {later_by} END,
+                          CASE WHEN t.attempts = 0 THEN coalesce({waited_on}, {joined_on}) END,
+                          t.machine_id) END,
+       {elsewhere} AND NOT {here}
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE i.received_at_ms >= ?1
 ORDER BY i.seq DESC LIMIT ?2"
@@ -699,8 +748,9 @@ impl ArcStore {
     pub fn recent_turns(&self, since_ms: u64, limit: u32) -> Result<Vec<RecentTurn>> {
         let since = to_i64(since_ms, "since_ms")?;
         self.read_transaction(|tx| {
+            let owed = serde_json::to_string(&crate::owed::owed_keys(tx.conn(), since)?)?;
             let mut stmt = tx.conn().prepare(&recent_turns_sql())?;
-            let rows = stmt.query_map(params![since, limit], |r| {
+            let rows = stmt.query_map(params![since, limit, owed], |r| {
                 Ok(RecentTurn {
                     key: r.get(0)?,
                     chat: r.get(1)?,
@@ -712,6 +762,8 @@ impl ArcStore {
                     call: 0,
                     limit_ms: 0,
                     went_out: r.get(5)?,
+                    machine: r.get(6)?,
+                    elsewhere: r.get(7)?,
                 })
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -2632,6 +2684,253 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn other_copies_hear_that_an_unsent_answer_left_every_message_of_its_turn_unanswered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["one", "two", "three", "handed"] {
+            let meta = if key == "handed" {
+                json!({"relay": {}})
+            } else {
+                json!({})
+            };
+            let event = InboundEvent {
+                transport: "teams",
+                idempotency_key: key,
+                payload: &json!({"params": {"conversation_id": "a:chat", "transport_meta": meta}}),
+            };
+            store.record_inbound(&event, 1).unwrap();
+            store.begin_turn(key, 3, 2).unwrap();
+        }
+        store.join_turn("one", "two", 3).unwrap();
+        store.join_turn("one", "handed", 3).unwrap();
+        let went_out = |key: &str| {
+            let turns = store.recent_turns(0, 10).unwrap();
+            turns.into_iter().find(|t| t.key == key).unwrap().went_out
+        };
+        assert_eq!(went_out("two"), None);
+        let answer = SideEffectAttempt {
+            idempotency_key: "out:one:1",
+            action: "send_message",
+            digest: "digest",
+            supports_idempotency: false,
+            can_reconcile: false,
+        };
+        store.begin_side_effect(&answer, 4).unwrap();
+        store.mark_unsent("out:one:1", 5).unwrap();
+        assert_eq!(
+            (went_out("one"), went_out("two")),
+            (Some(false), Some(false))
+        );
+        store.record_receipt("out:one:1", &json!({}), 6).unwrap();
+        assert_eq!((went_out("one"), went_out("two")), (Some(true), Some(true)));
+        assert_eq!(went_out("three"), None);
+        assert_eq!(went_out("handed"), None, "the answer may have left it out");
+    }
+
+    #[test]
+    fn other_copies_hear_that_a_later_turn_answered_a_message_that_had_failed() {
+        // Whether another machine gave the later answer, whether the failed one may have arrived,
+        // whether the later turn was shown the message, and what the other copies hear.
+        for (elsewhere, sent, shown, state, went_out) in [
+            (false, false, true, "done", None),
+            (false, true, true, "done", Some(true)),
+            (true, false, true, "open", None),
+            (false, false, false, "open", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ArcStore::open_bundle(dir.path()).unwrap();
+            for key in ["one", "two"] {
+                let text = json!([{"kind": "text", "text": "Hello"}]);
+                let event = InboundEvent {
+                    transport: "teams",
+                    idempotency_key: key,
+                    payload: &json!({"params": {"conversation_id": "a:chat", "content_blocks": text}}),
+                };
+                store.record_inbound(&event, 1).unwrap();
+            }
+            store.begin_turn("one", 1, 2).unwrap();
+            if sent {
+                let answer = SideEffectAttempt {
+                    idempotency_key: "out:one:1",
+                    action: "send_message",
+                    digest: "digest",
+                    supports_idempotency: false,
+                    can_reconcile: false,
+                };
+                store.begin_side_effect(&answer, 3).unwrap();
+            }
+            if !shown {
+                store.note_unshown("two", &[], true, 0, 3).unwrap();
+            }
+            store.fail_turn("one", "the provider is down", 1).unwrap();
+            store.begin_turn("two", 1, 5).unwrap();
+            if elsewhere {
+                store.settle_elsewhere(&["two".into()], 6).unwrap();
+            }
+            store.complete_turn("two").unwrap();
+            let turns = store.recent_turns(0, 10).unwrap();
+            let one = turns.into_iter().find(|t| t.key == "one").unwrap();
+            assert_eq!((one.state.as_str(), one.went_out), (state, went_out));
+        }
+    }
+
+    #[test]
+    fn a_stopped_approval_answer_does_not_tell_other_copies_an_earlier_message_is_done() {
+        // Whether the failed message's own answer may have arrived, so that it isn't owed here yet.
+        for sent in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ArcStore::open_bundle(dir.path()).unwrap();
+            for key in ["one", "two"] {
+                let text = json!([{"kind": "text", "text": "Hello"}]);
+                let event = InboundEvent {
+                    transport: "teams",
+                    idempotency_key: key,
+                    payload: &json!({"params": {"conversation_id": "a:chat", "content_blocks": text}}),
+                };
+                store.record_inbound(&event, 1).unwrap();
+            }
+            store.begin_turn("one", 1, 2).unwrap();
+            if sent {
+                let answer = SideEffectAttempt {
+                    idempotency_key: "out:one:1",
+                    action: "send_message",
+                    digest: "digest",
+                    supports_idempotency: false,
+                    can_reconcile: false,
+                };
+                store.begin_side_effect(&answer, 3).unwrap();
+            }
+            store.fail_turn("one", "the provider is down", 1).unwrap();
+            store.begin_turn("two", 1, 5).unwrap();
+            store.stop_refused_answer("two", 1, &[]).unwrap();
+            store.complete_turn("two").unwrap();
+            assert_eq!(store.owed_inbound(0).unwrap().is_empty(), sent);
+            let turns = store.recent_turns(0, 10).unwrap();
+            let one = turns.iter().find(|t| t.key == "one").unwrap();
+            assert_eq!(one.state, "open");
+        }
+    }
+
+    #[test]
+    fn other_copies_hear_which_machine_gave_each_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let come = |key: &str, sense: &str| {
+            let text = json!([{"kind": "text", "text": "Hello"}]);
+            let params = json!({"conversation_id": "a:chat", "content_blocks": text});
+            let event = InboundEvent {
+                transport: sense,
+                idempotency_key: key,
+                payload: &json!({"sense_id": sense, "params": params}),
+            };
+            store.record_inbound(&event, 1).unwrap();
+        };
+        let heard = |key: &str| {
+            let turns = store.recent_turns(0, 10).unwrap();
+            let turn = turns.into_iter().find(|t| t.key == key).unwrap();
+            (turn.state, turn.machine, turn.elsewhere)
+        };
+        let done_by = |machine: &str| ("done".to_string(), Some(machine.to_string()), false);
+        store.set_machine("old").unwrap();
+        for (one, sense) in [("teams-1", "teams"), ("text-1", "imessage")] {
+            come(one, sense);
+            store.begin_turn(one, 1, 2).unwrap();
+            let sent = SideEffectAttempt {
+                idempotency_key: &format!("out:{one}:1"),
+                action: "send_message",
+                digest: "digest",
+                supports_idempotency: false,
+                can_reconcile: false,
+            };
+            store.begin_side_effect(&sent, 3).unwrap();
+            store
+                .quarantine_side_effect(&format!("out:{one}:1"), 3)
+                .unwrap();
+            store.complete_turn(one).unwrap();
+        }
+        come("failed", "teams");
+        store.begin_turn("failed", 1, 4).unwrap();
+        store.fail_turn("failed", "down", 1).unwrap();
+        // The database is copied to another machine, which hears the next messages.
+        store.set_machine("new").unwrap();
+        assert_eq!(heard("teams-1"), done_by("old"));
+        assert_eq!(heard("text-1"), done_by("old"));
+        for (two, sense) in [("teams-2", "teams"), ("text-2", "imessage")] {
+            come(two, sense);
+            store.begin_turn(two, 1, 5).unwrap();
+            store.complete_turn(two).unwrap();
+        }
+        assert_eq!(heard("failed"), done_by("new"));
+        assert_eq!(heard("text-1"), done_by("new"), "it was shown that one too");
+        assert_eq!(heard("teams-1"), done_by("old"), "it never saw that one");
+        // One that another machine answered.
+        come("teams-3", "teams");
+        store.settle_elsewhere(&["teams-3".into()], 6).unwrap();
+        store.complete_turn("teams-3").unwrap();
+        let (state, _, elsewhere) = heard("teams-3");
+        assert_eq!((state.as_str(), elsewhere), ("done", true));
+    }
+
+    #[test]
+    fn other_copies_hear_that_a_later_turn_answered_what_a_side_turn_handed_back() {
+        // The later turn's key, its chat, when the handed back message's own turn starts, whether
+        // the later answer never left, and what the other copies hear.
+        for (later, chat, starts, unsent, state) in [
+            ("owed:build:back:three", "a:chat", 2, false, "done"),
+            ("four", "a:chat", 2, false, "done"),
+            ("four", "a:other", 2, false, "open"),
+            ("four", "a:chat", 9, false, "open"),
+            ("four", "a:chat", 2, true, "open"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ArcStore::open_bundle(dir.path()).unwrap();
+            let come = |key: &str, chat: &str| {
+                let text = json!([{"kind": "text", "text": "Hello"}]);
+                let payload = json!({"params": {"conversation_id": chat, "content_blocks": text}});
+                let event = InboundEvent {
+                    transport: "teams",
+                    idempotency_key: key,
+                    payload: &payload,
+                };
+                store.record_inbound(&event, 1).unwrap();
+            };
+            come("back:two", "a:chat");
+            if crate::owed::answers(later) != later {
+                come(crate::owed::answers(later), chat);
+            }
+            come(later, chat);
+            store.begin_turn("back:two", 1, starts).unwrap();
+            store
+                .fail_turn("back:two", "the provider is down", 1)
+                .unwrap();
+            let heard = || {
+                let turns = store.recent_turns(0, 10).unwrap();
+                turns
+                    .into_iter()
+                    .find(|t| t.key == "back:two")
+                    .unwrap()
+                    .state
+            };
+            assert_eq!(heard(), "open");
+            store.begin_turn(later, 1, 5).unwrap();
+            assert_eq!(heard(), "open", "{later} is still running");
+            if unsent {
+                let answer = SideEffectAttempt {
+                    idempotency_key: "out:four:1",
+                    action: "send_message",
+                    digest: "digest",
+                    supports_idempotency: false,
+                    can_reconcile: false,
+                };
+                store.begin_side_effect(&answer, 6).unwrap();
+                store.mark_unsent("out:four:1", 6).unwrap();
+            }
+            store.complete_turn(later).unwrap();
+            assert_eq!(heard(), state, "{later} in {chat}, {starts}, {unsent}");
+        }
     }
 
     #[test]

@@ -47,6 +47,8 @@ pub struct TurnRequest {
     /// The inbound journal key of the message this turn answers, so the turn can tell what came
     /// before it (`None` for a turn no journaled message started).
     pub inbound_key: Option<String>,
+    /// The keys of the owed messages `text` shows, when the turn answers those.
+    pub owed: Vec<String>,
 }
 
 /// Where `send_message` reaches a turn's own conversation.
@@ -308,6 +310,17 @@ pub trait TurnRunner: Send + Sync {
     /// Whether the turn for `key` would go on from what an earlier attempt saved, without being
     /// shown its message again or what the host puts before it.
     fn goes_on(&self, _session: &str, _key: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Whether the turn for `key`, though it goes on from what it saved, is shown the messages
+    /// `owed` again, because some it was shown before have been answered.
+    fn shows_owed_again(
+        &self,
+        _session: &str,
+        _key: &str,
+        _owed: &[String],
+    ) -> Result<bool, String> {
         Ok(false)
     }
 
