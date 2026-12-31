@@ -474,6 +474,9 @@ impl TurnRequest {
 pub struct TurnReport {
     /// Private bridge metadata; never part of the public reply or JSON.
     pub(crate) refusal_code: Option<String>,
+    /// Everything the agent has said in the turn, words before a tool call included. `text` has only
+    /// what it ended with, or what a hook said instead of it.
+    pub(crate) said: String,
     /// `completed`, `awaiting_approval`, `loop_broken`, `cancelled`,
     /// `budget_exceeded`, `timed_out`, `duplicate`, `in_progress`, `refused` or `abandoned`.
     pub status: String,
@@ -2544,6 +2547,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
 fn report(key: &str, status: &str, text: &str) -> TurnReport {
     TurnReport {
         refusal_code: None,
+        said: String::new(),
         status: status.into(),
         text: text.into(),
         steps: 0,
@@ -5628,6 +5632,7 @@ impl Daemon {
         history: &[Message],
         expected_generation: u64,
         fence: Option<&HistoryOwnershipFence>,
+        answer: Option<(&str, &str)>,
     ) -> std::result::Result<u64, HistoryCommitError> {
         let path = self.history_path(session);
         let compacted = prepare_media_compacted_history(
@@ -5645,13 +5650,26 @@ impl Daemon {
                 "simulated session history write failure".to_string(),
             ));
         }
-        let new_gen = if let Some(fence) = fence {
-            #[cfg(test)]
+        #[cfg(test)]
+        if fence.is_some() {
             run_test_before_fenced_history_commit(session);
-            let entries = fence.entries();
-            match shared
-                .arc
-                .commit_history_if_owned(session, &text, expected_generation, &entries, |raw| {
+        }
+        let entries = fence
+            .map(HistoryOwnershipFence::entries)
+            .unwrap_or_default();
+        let answer = answer.map(|(key, said)| (key, self.redactor.redact(said)));
+        let answer = answer
+            .as_ref()
+            .map(|(key, said)| (*key, said.as_str(), self.clock.now_ms()));
+        let new_gen = match shared
+            .arc
+            .commit_history_with_answer(
+                session,
+                &text,
+                expected_generation,
+                &entries,
+                answer,
+                |raw| {
                     best_effort_write_session_history_mirror(
                         &path,
                         raw,
@@ -5660,30 +5678,14 @@ impl Daemon {
                         self.clock.as_ref(),
                     );
                     Ok(())
-                })
-                .map_err(HistoryCommitError::Io)?
-            {
-                FencedHistoryCommit::Committed { generation } => generation,
-                FencedHistoryCommit::OwnershipLost | FencedHistoryCommit::StaleGeneration => {
-                    return Err(HistoryCommitError::OwnershipLost);
-                }
-            }
-        } else {
-            let Some(new_gen) = shared
-                .arc
-                .put_session_history_blob_cas(session, &text, expected_generation)
-                .map_err(HistoryCommitError::Io)?
-            else {
+                },
+            )
+            .map_err(HistoryCommitError::Io)?
+        {
+            FencedHistoryCommit::Committed { generation } => generation,
+            FencedHistoryCommit::OwnershipLost | FencedHistoryCommit::StaleGeneration => {
                 return Err(HistoryCommitError::OwnershipLost);
-            };
-            best_effort_write_session_history_mirror(
-                &path,
-                &text,
-                session,
-                self.sink.as_ref(),
-                self.clock.as_ref(),
-            );
-            new_gen
+            }
         };
         record_session_id_logged(
             self.bundle().root(),
@@ -6920,6 +6922,7 @@ impl Daemon {
             }
             Ok(r) if r.status == "refused" => Ok(r),
             Ok(r) => {
+                self.list_answer(arc, &key, &req.session, &r.said);
                 arc.complete_turn(&key)?;
                 // The journal also closes cancelled and timed-out attempts. Only an
                 // actual answer (including rest) settles a fleet warning for other copies.
@@ -6943,6 +6946,11 @@ impl Daemon {
                 Ok(r)
             }
             Err(e) => {
+                // It failed or was stopped, but what it said in the steps it finished got there.
+                if let Ok(history) = self.load_history(&req.session) {
+                    let said = resume::said(&history, &key, history.len());
+                    self.list_answer(arc, &key, &req.session, &said);
+                }
                 // The scheduler tries again as another occurrence, never under this key.
                 let once = heart::scheduler::is_occurrence(&key);
                 let attempts = if once { 0 } else { MAX_TURN_ATTEMPTS };
@@ -7245,12 +7253,14 @@ impl Daemon {
                 self.save_history_cas(&req.session, &history, loaded.generation)?;
                 let mut done = report(key, "completed", &text);
                 done.delivered = resume::delivered(&history, key);
+                done.said = resume::said(&history, key, history.len());
                 return Ok(done);
             }
             Found::Approval(checkpoint) => {
                 let steps = resume::with_cut_step(&history, &checkpoint);
                 let mut waits = self.render(key, TurnOutcome::AwaitingApproval(checkpoint), 0);
                 waits.delivered = resume::delivered(&steps, key);
+                waits.said = resume::said(&history, key, history.len());
                 return Ok(waits);
             }
         };
@@ -7717,6 +7727,7 @@ impl Daemon {
         let delivered = delivered_by(history.get(own..).unwrap_or_default(), &outcome, sent_in);
         let mut report = self.render(key, outcome, trim.messages_dropped);
         looped.annotate(&mut report);
+        report.said = resume::said(&history, key, history.len());
         report.delivered = delivered;
         report.rest = rest.decision(&hooks);
         report.undelivered_guidance = undelivered;
@@ -7877,6 +7888,35 @@ impl Daemon {
         model: &dyn ModelExecutor,
     ) -> Result<TurnReport> {
         self.resume_inner(req, answer, model, None, TurnMailbox::own(req, "cli", None))
+    }
+
+    /// Lists what turn `key` has `said` as its answer, when the program that asked is where its words
+    /// went. A sense's reply is a send of its own, and what a habit, a scheduled task or a sub-agent
+    /// ends with goes to nobody. The yes to an approval can come from anywhere, so the message that
+    /// started the turn says who asked. The words are on their way, so a failure is only logged.
+    fn list_answer(&self, arc: &ArcStore, key: &str, session: &str, said: &str) {
+        if said.is_empty() {
+            return;
+        }
+        let listed = arc.turn_origin(key).and_then(|origin| match origin {
+            Some((sense, ..)) if matches!(sense.as_str(), "cli" | "mcp") => {
+                let said = self.redactor.redact(said);
+                arc.list_answer(key, session, &said, self.clock.now_ms())
+            }
+            _ => Ok(()),
+        });
+        if let Err(error) = listed {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "answer_not_listed",
+                    Level::Error,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", session)
+                .attr("error", error.to_string()),
+            );
+        }
     }
 
     fn tools_with_subagents(
@@ -8309,19 +8349,45 @@ impl Daemon {
             &cancel,
             &rng,
         );
+        // What this turn has said in the steps the chat kept, an earlier try's included.
+        let words = |key: &String| resume::said(&history, key, turn_start);
+        let kept_words = RefCell::new(original_key.as_ref().map(words).unwrap_or_default());
         // History persistence during approval resume is fatal and serialized with SQLite
         // checkpoint ownership AND expected-generation CAS: never retire a checkpoint if
         // persisting fails, and never let a stalled writer overwrite history after another
         // process took over ownership or advanced history generation.
         let mut commit_history = |history: &[Message], fence: Option<&HistoryOwnershipFence>| {
+            let mut said = String::new();
+            let mut answer = None;
+            if let Some(key) = &original_key {
+                said = resume::said(history, key, turn_start);
+                let turn = history.get(turn_start..).unwrap_or_default();
+                if !said.is_empty() && ouro_core::turn::finished_reply(turn).is_some() {
+                    let origin = shared
+                        .arc
+                        .turn_origin(key)
+                        .map_err(|error| HistoryCommitError::Io(error.to_string()))?;
+                    if origin.is_some_and(|(sense, ..)| matches!(sense.as_str(), "cli" | "mcp")) {
+                        answer = Some((key.as_str(), said.as_str()));
+                    }
+                }
+            }
             let mut saved = looped.saved(history).into_owned();
             if let Some(key) = &original_key {
                 looped.keep_untold(history, &mut saved, key);
             }
-            match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
+            match self.save_history_fenced(
+                shared,
+                &req.session,
+                &saved,
+                history_gen.get(),
+                fence,
+                answer,
+            ) {
                 Ok(new_gen) => {
                     history_gen.set(new_gen);
                     self.save_measure(&req.session, looped.measure());
+                    kept_words.replace(said);
                     view.saved(self.clock.now_ms());
                     Ok(())
                 }
@@ -8454,6 +8520,25 @@ impl Daemon {
                 result,
             };
         }
+        // Failed or stopped too, what it said in the steps the chat kept got there. A refusal takes
+        // its words back, recorded or not.
+        let said = kept_words.take();
+        let refused = matches!(
+            resume.result,
+            Err(TurnError::RefusalRetirement(_) | TurnError::Model(ModelError::Refused(_)))
+        );
+        let ownership_lost = matches!(
+            resume.result,
+            Err(TurnError::Approval(
+                ouro_core::policy::ApprovalError::AlreadyClaimed(_)
+            ))
+        );
+        if let Some(key) = original_key
+            .as_deref()
+            .filter(|_| !refused && !ownership_lost)
+        {
+            self.list_answer(&shared.arc, key, &req.session, &said);
+        }
         let outcome = match resume.result {
             Ok(outcome) => outcome,
             Err(TurnError::HistoryPersist(detail)) => {
@@ -8487,6 +8572,7 @@ impl Daemon {
         report.delivered = delivered;
         report.rest = rest.decision(&hooks);
         report.undelivered_guidance = undelivered;
+        report.said = said;
         DaemonResumeOutcome {
             disposition,
             checkpoint_retired,
@@ -8579,7 +8665,9 @@ mod approval_durability_tests {
         fn descriptors(&self) -> Vec<ToolDescriptor> {
             vec![
                 ToolDescriptor::new("deploy", "Deploy a release", json!({"type": "object"}))
-                    .with_effect(Effect::Consequential, true),
+                    .with_effect(Effect::Consequential, true)
+                    // So that an iMessage turn holds it too.
+                    .in_chat(),
             ]
         }
 
@@ -8646,6 +8734,188 @@ mod approval_durability_tests {
         .unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "Truthful and reversible.").unwrap();
         root
+    }
+
+    fn answers(arc: &ArcStore) -> Vec<String> {
+        let moments = arc.timeline(&Default::default()).unwrap().into_iter();
+        moments
+            .filter(|m| m.kind == ouro_arc::MomentKind::Answered)
+            .map(|m| m.text)
+            .collect()
+    }
+
+    /// Notes what is listed as answered just before each save a resumed turn makes.
+    fn note_answers_at_each_save(root: PathBuf, seen: Arc<Mutex<Vec<Vec<String>>>>) {
+        TEST_BEFORE_FENCED_HISTORY_COMMIT.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |_: &str| {
+                let listed = answers(&ArcStore::open_bundle(&root).unwrap());
+                seen.lock().unwrap().push(listed);
+                note_answers_at_each_save(root.clone(), seen.clone());
+            }));
+        });
+    }
+
+    type Reply = std::result::Result<Vec<ModelEvent>, ModelError>;
+
+    /// A step that says `words`, then calls `tool` or ends the turn.
+    fn say(words: &str, tool: Option<&str>) -> Reply {
+        let mut events = vec![ModelEvent::TextDelta(words.into())];
+        let stop = match tool {
+            Some(tool) => {
+                let id = format!("call-{tool}-{}", words.len());
+                let call = ContentBlock::tool_use(id, tool, json!({"release": "v9"}));
+                events.push(ModelEvent::Block(call));
+                StopReason::ToolUse
+            }
+            None => StopReason::EndTurn,
+        };
+        events.push(ModelEvent::Stop(stop));
+        Ok(events)
+    }
+
+    #[test]
+    fn an_answer_that_waited_for_an_approval_is_listed_once_and_only_where_no_sense_sends_it() {
+        let refused: fn() -> Reply = || Err(ModelError::Refused("safety".into()));
+        let down: fn() -> Reply = || Err(ModelError::Unavailable("down".into()));
+        let stopped: fn() -> Reply = || Err(ModelError::Cancelled);
+        // Says more, in a step that can't be saved.
+        let unsaved: fn() -> Reply = || {
+            TEST_FAIL_NEXT_HISTORY_WRITE.with(|cell| cell.set(true));
+            say("Nobody reads this again.", Some("peek_session"))
+        };
+        let mut tried_again = 0;
+        for (transport, listed, refuses, fails) in [
+            ("cli", true, false, None),
+            ("mcp", true, false, None),
+            ("imessage", false, false, None),
+            ("cli", true, true, Some(refused)),
+            ("mcp", true, true, Some(refused)),
+            ("cli", true, false, Some(down)),
+            ("mcp", true, false, Some(stopped)),
+            ("cli", true, false, Some(unsaved)),
+            ("imessage", false, false, Some(down)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = make_test_bundle(dir.path());
+            let open = || {
+                Daemon::open(&root)
+                    .unwrap()
+                    .with_tools(Box::new(DeployOnceTool(Arc::default())))
+            };
+            let d = open();
+            let ask = |key: &str, text: &str| {
+                let mut req = TurnRequest::new("review", text);
+                req.inbound_key = Some(key.into());
+                req.transport = Some(transport.into());
+                req.trust = Trust::Family;
+                req
+            };
+            let answered = |d: &Daemon| answers(&d.arc_store().unwrap());
+            let asks = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
+                say("I'll deploy v9.", Some("deploy"))
+            }));
+            let card = d.run_turn(&ask("original", "deploy it"), &asks).unwrap();
+            let card = card.approval.expect(transport);
+            let before: &[&str] = if listed { &["I'll deploy v9."] } else { &[] };
+            assert_eq!(answered(&d), before, "{transport}");
+            drop(d);
+
+            let d = open();
+            let answer = ApprovalAnswer {
+                checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+                digest: card["digest"].as_str().unwrap().into(),
+                approved: true,
+                actor_trust: Trust::Family,
+            };
+            let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+                match (fails, step) {
+                    (None, _) => say("It's out.", None),
+                    (Some(_), 0) if !refuses => say("It's out.", Some("peek_session")),
+                    (Some(fails), _) => fails(),
+                }
+            }));
+            let saves = Arc::new(Mutex::new(Vec::new()));
+            note_answers_at_each_save(root.clone(), saves.clone());
+            let report = d.decide_approval(&answer, None, LaneName::Outward, &model);
+            assert!(fails.is_some() || report.is_ok(), "{transport}");
+            assert_eq!(report.is_ok_and(|r| r.status == "refused"), refuses);
+            TEST_BEFORE_FENCED_HISTORY_COMMIT.with(|cell| cell.borrow_mut().take());
+            // Refused, none of its words are left to read.
+            let after: &[&str] = if listed && !refuses {
+                &["I'll deploy v9.\n\nIt's out."]
+            } else {
+                &[]
+            };
+            assert_eq!(answered(&d), after, "{transport}");
+            if fails.is_none() {
+                // The final answer is not published ahead of the save that owns it.
+                assert_eq!(saves.lock().unwrap().last().unwrap(), before, "{transport}");
+            }
+            drop(d);
+            let d = open();
+            assert_eq!(answered(&d), after, "{transport}, after a restart");
+            let waits = d.arc_store().unwrap().get(&answer.checkpoint_id).unwrap();
+            if waits.is_some() {
+                // Its save failed, so it can be tried again. As if the daemon had stopped before it
+                // could list anything, and with a next try that says nothing.
+                tried_again += 1;
+                let db = rusqlite::Connection::open(d.arc_store().unwrap().path()).unwrap();
+                let gone = db.execute(
+                    "DELETE FROM runtime_blobs WHERE key = 'answer:original'",
+                    [],
+                );
+                assert_eq!(gone.unwrap(), 1);
+                assert!(answered(&d).is_empty());
+                let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| down()));
+                d.decide_approval(&answer, None, LaneName::Outward, &model)
+                    .unwrap_err();
+                assert_eq!(model.call_count(), 1);
+                let store = d.arc_store().unwrap();
+                assert!(store.get(&answer.checkpoint_id).unwrap().is_none());
+                assert_eq!(answered(&d), after, "tried again");
+            }
+        }
+        assert_eq!(tried_again, 1);
+    }
+
+    #[test]
+    fn a_final_answer_whose_approval_history_cannot_be_saved_is_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let d = Daemon::open(&root)
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(Arc::default())));
+        let mut req = TurnRequest::new("review", "deploy it");
+        req.inbound_key = Some("original".into());
+        req.transport = Some("cli".into());
+        req.trust = Trust::Family;
+        let asks = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+            say("I'll deploy v9.", Some("deploy"))
+        }));
+        let card = d.run_turn(&req, &asks).unwrap().approval.unwrap();
+        let answer = ApprovalAnswer {
+            checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+            digest: card["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let model = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+            TEST_FAIL_NEXT_HISTORY_WRITE.with(|cell| cell.set(true));
+            say("An unsaved final answer.", None)
+        }));
+        assert!(
+            d.decide_approval(&answer, None, LaneName::Outward, &model)
+                .is_err()
+        );
+        assert_eq!(model.call_count(), 1);
+        assert_eq!(answers(&d.arc_store().unwrap()), ["I'll deploy v9."]);
+        let query = ouro_arc::query_readonly_sql(
+            d.arc_store().unwrap().path(),
+            "SELECT answer FROM inbound_journal WHERE idempotency_key = 'original'",
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(query.rows[0]["answer"], "I'll deploy v9.");
     }
 
     #[test]
@@ -8728,9 +8998,9 @@ mod approval_durability_tests {
             req.inbound_key = Some("original".into());
             req.transport = Some(transport.into());
             req.trust = Trust::Family;
-            let first = SuspendThenOutageModel {
-                outage: AtomicBool::new(false),
-            };
+            let first = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+                say("I'll deploy v9.", Some("deploy"))
+            }));
             let card = d.run_turn(&req, &first).unwrap().approval.unwrap();
             let answer = ApprovalAnswer {
                 checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
@@ -8929,9 +9199,9 @@ mod approval_durability_tests {
             req.inbound_key = Some("original".into());
             req.transport = Some("mcp".into());
             req.trust = Trust::Family;
-            let first = SuspendThenOutageModel {
-                outage: AtomicBool::new(false),
-            };
+            let first = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+                say("I'll deploy v9.", Some("deploy"))
+            }));
             let card = d.run_turn(&req, &first).unwrap().approval.unwrap();
             let answer = ApprovalAnswer {
                 checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
@@ -8942,7 +9212,10 @@ mod approval_durability_tests {
             let id = answer.checkpoint_id.clone();
             let winner = ArcStore::open_bundle(&root).unwrap();
             let refusing = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
-                move |_, _| {
+                move |_, step| {
+                    if step == 0 {
+                        return say("You asked for v9.", Some("peek_session"));
+                    }
                     if competing_owner {
                         winner
                             .retire_approval_with_disposition(&id, ApprovalDisposition::Executed)
@@ -9007,13 +9280,16 @@ mod approval_durability_tests {
             assert_eq!(checkpoint.is_some(), !competing_owner);
             assert_eq!(store.retired_refusal(&answer.checkpoint_id).unwrap(), None);
             assert!(!store.turn_refused("original").unwrap());
+            // An unconfirmed refusal cannot erase an earlier answer, or the winning owner's.
+            // None of the refusing attempt's new words are published.
+            assert_eq!(answers(&store), ["I'll deploy v9."]);
             assert_eq!(
                 store.take_refusal_receipts(&req.session, None, 1).unwrap(),
                 0
             );
             assert!(store.list_scheduled_tasks().unwrap().is_empty());
             assert_eq!(runs.load(Ordering::SeqCst), 1);
-            assert_eq!(refusing.call_count(), 1);
+            assert_eq!(refusing.call_count(), 2);
         }
     }
 

@@ -1012,11 +1012,35 @@ impl ArcStore {
     where
         F: FnOnce(&str) -> std::result::Result<(), String>,
     {
-        if session_id.is_empty() {
-            return Err("session_id must not be empty".to_string());
-        }
         if fence.is_empty() {
             return Err("ownership fence must not be empty".to_string());
+        }
+        self.commit_history_with_answer(
+            session_id,
+            history_json,
+            expected_generation,
+            fence,
+            None,
+            write_mirror,
+        )
+    }
+
+    /// Commits history and its terminal/MCP answer together under the same generation and
+    /// ownership checks. An empty fence means an ordinary expected-generation CAS save.
+    pub fn commit_history_with_answer<F>(
+        &self,
+        session_id: &str,
+        history_json: &str,
+        expected_generation: u64,
+        fence: &[(&str, &str)],
+        answer: Option<(&str, &str, u64)>,
+        write_mirror: F,
+    ) -> std::result::Result<FencedHistoryCommit, String>
+    where
+        F: FnOnce(&str) -> std::result::Result<(), String>,
+    {
+        if session_id.is_empty() {
+            return Err("session_id must not be empty".to_string());
         }
         let new_gen = {
             let mut guard = self.lock_conn();
@@ -1056,6 +1080,10 @@ impl ArcStore {
                 expected_generation,
             )? {
                 HistoryCasOutcome::Committed(committed_gen, custody) => {
+                    if let Some((key, text, now_ms)) = answer {
+                        crate::now::list_answer_in(&tx, key, session_id, text, now_ms)
+                            .map_err(|e| e.to_string())?;
+                    }
                     tx.commit().map_err(|e| e.to_string())?;
                     self.keep_custody(custody);
                     committed_gen

@@ -5,7 +5,7 @@
 use crate::error::Result;
 use crate::store::ArcStore;
 use crate::util::to_i64;
-use rusqlite::{Row, ToSql, params};
+use rusqlite::{Connection, Row, ToSql, params};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +21,9 @@ pub enum MomentKind {
     /// A message another of the agent's sessions handed to the turn running here, for it to say.
     /// Saying it is a send of its own.
     Handed,
+    /// The turn's answer, given back to the terminal or developer tool that asked. No sense sent
+    /// it, so nothing else lists it.
+    Answered,
     /// The session's turn ended on a decision to say nothing.
     Rested,
     /// Guidance another of the agent's sessions left for this one.
@@ -71,7 +74,8 @@ pub struct Span<'a> {
     pub since: Option<Mark>,
     /// Up to this mark, itself left out.
     pub until: Option<Mark>,
-    /// Leaves out what the session was sent or told: only what the agent said or decided.
+    /// Leaves out what the session was sent or told, and answers to a terminal or developer tool:
+    /// only what the agent sent or decided.
     pub own: bool,
     /// The newest this many; all of them when `None`.
     pub limit: Option<u64>,
@@ -151,6 +155,15 @@ WITH moments AS (
          json_array_length(payload, '$.params.attachments'), received_at_ms
   FROM inbound_journal
   WHERE NOT ?6 AND idempotency_key NOT LIKE 'owed:%' AND received_at_ms BETWEEN ?2 AND ?4
+  UNION ALL
+  SELECT 'answer', substr(answer.key, length('answer:') + 1) || ':answer', NULL,
+         json_extract(answer.body, '$.session'), NULL, NULL, NULL, NULL,
+         json_extract(answer.body, '$.text'), 0, json_extract(answer.body, '$.at')
+  FROM runtime_blobs answer
+  WHERE NOT ?6 AND answer.key GLOB 'answer:*'
+    AND json_extract(answer.body, '$.at') BETWEEN ?2 AND ?4
+    AND NOT EXISTS (SELECT 1 FROM control_flags f
+        WHERE f.name = 'turn-refused:' || substr(answer.key, length('answer:') + 1) AND f.value = 1)
 ), placed AS (
   SELECT *, coalesce(named, transport || ':' || conv || CASE
     WHEN thread IS NULL OR transport IN (SELECT value FROM json_each(?8)) THEN ''
@@ -212,6 +225,25 @@ WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
     OR CAST(json_extract(payload, '$.params.transport_meta.reply_to.message_id') AS TEXT) IN ids)
 ORDER BY seq DESC LIMIT 1";
 
+pub(crate) fn list_answer_in(
+    conn: &Connection,
+    inbound_key: &str,
+    session: &str,
+    text: &str,
+    now_ms: u64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO runtime_blobs (key, body)
+         VALUES ('answer:' || ?1, json_object('session', ?2, 'text', ?3, 'at', max(?4,
+             coalesce((SELECT received_at_ms FROM inbound_journal
+                       WHERE idempotency_key = ?1), 0))))
+         ON CONFLICT (key) DO UPDATE SET body = excluded.body
+         WHERE substr(json_extract(runtime_blobs.body, '$.text'), 1, length(?3)) <> ?3",
+        params![inbound_key, session, text, to_i64(now_ms, "now_ms")?],
+    )?;
+    Ok(())
+}
+
 impl ArcStore {
     /// Sends originally reported as uncertain, including any later verdict.
     /// The same journal key, chat and time survive that change of verdict.
@@ -223,6 +255,20 @@ impl ArcStore {
              ORDER BY at DESC, key DESC LIMIT ?7",
             &-1,
         )
+    }
+
+    /// Lists `text`, everything turn `inbound_key` has said so far, as its answer in `session`: words
+    /// that went back to the terminal or developer tool that asked, so that no send shows them. A
+    /// turn has one, however often it is listed. Its key sorts right after the message it answers,
+    /// and it is never earlier, so the two read in order.
+    pub fn list_answer(
+        &self,
+        inbound_key: &str,
+        session: &str,
+        text: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.transaction(|tx| list_answer_in(tx.conn(), inbound_key, session, text, now_ms))
     }
 
     /// What `span` covers, newest first.
@@ -313,6 +359,7 @@ impl ArcStore {
             let kind = match r.get::<_, String>(0)?.as_str() {
                 "received" => MomentKind::Received,
                 "handed" => MomentKind::Handed,
+                "answer" => MomentKind::Answered,
                 "rest" => MomentKind::Rested,
                 "steer" => MomentKind::Steered,
                 "unconfirmed" => MomentKind::Unconfirmed,
@@ -741,5 +788,99 @@ mod tests {
                 .any(|(op, p1, _)| op == "Column" && p1 == table)),
             "it opens a message for each row of the index: {steps:#?}"
         );
+    }
+
+    #[test]
+    fn an_answer_follows_its_question_even_when_the_clock_was_set_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let payload = serde_json::json!({"session": "sam", "message": "what now?"});
+        let event = crate::InboundEvent {
+            idempotency_key: "cli:sam:1",
+            transport: "cli",
+            payload: &payload,
+        };
+        store.record_inbound(&event, 5_000).unwrap();
+        let list = |text, at_ms| store.list_answer("cli:sam:1", "sam", text, at_ms).unwrap();
+        let listed = || -> Vec<(MomentKind, String, u64)> {
+            let moments = store.timeline(&Span::default()).unwrap().into_iter();
+            moments.map(|m| (m.kind, m.text, m.at_ms)).collect()
+        };
+        let answered = |text: &str, at_ms| {
+            let asked = (MomentKind::Received, "what now?".to_string(), 5_000);
+            [(MomentKind::Answered, text.to_string(), at_ms), asked]
+        };
+        list("May I?", 1_000);
+        assert_eq!(listed(), answered("May I?", 5_000));
+        list("May I? Done.", 7_000);
+        assert_eq!(listed(), answered("May I? Done.", 7_000));
+        // Neither saying it again nor knowing less of it changes what is there.
+        list("May I? Done.", 8_000);
+        list("May I?", 9_000);
+        assert_eq!(listed(), answered("May I? Done.", 7_000));
+        let own = Span {
+            own: true,
+            ..Span::default()
+        };
+        assert!(store.timeline(&own).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_query_reads_the_answer_beside_every_message_it_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let write = |key, text| {
+            let event = crate::InboundEvent {
+                idempotency_key: key,
+                transport: "cli",
+                payload: &serde_json::json!({"session": "sam", "message": text}),
+            };
+            store.record_inbound(&event, 5_000).unwrap();
+        };
+        write("first", "Can you book it?");
+        write("second", "For four people");
+        write("again", "Can you book it?");
+        write("old", "Are you there?");
+        assert_eq!(
+            store.wait_together("first", &["second"], 6_000).unwrap(),
+            ["second"]
+        );
+        store.join_turn("first", "again", 6_000).unwrap();
+        let read =
+            |sql: &str| crate::query_readonly_sql(store.path(), sql, Default::default()).unwrap();
+        let answers = || -> Vec<serde_json::Value> {
+            let read = read("SELECT i.answer FROM inbound_journal i ORDER BY i.seq");
+            let note = &read.read_as["inbound_journal.answer"];
+            assert!(note.contains("not that you never replied"), "{note}");
+            let rows = read.rows.into_iter();
+            rows.map(|row| row["answer"].clone()).collect()
+        };
+        let none = serde_json::Value::Null;
+        assert_eq!(answers(), vec![none.clone(); 4]);
+        store.begin_turn("first", 1, 6_000).unwrap();
+        store.list_answer("first", "sam", "Booked.", 7_000).unwrap();
+        assert_eq!(
+            answers(),
+            [
+                "Booked.".into(),
+                "Booked.".into(),
+                "Booked.".into(),
+                none.clone()
+            ]
+        );
+        // The ways an agent looks for what it has and hasn't answered.
+        let count = |matching: &str| {
+            let sql = format!("SELECT count(*) AS n FROM inbound_journal WHERE {matching}");
+            read(&sql).rows[0]["n"].clone()
+        };
+        assert_eq!(count("answer IS NULL"), 1);
+        assert_eq!(count("answer IS NOT NULL"), 3);
+        assert_eq!(count("answer LIKE '%recorded%'"), 0);
+        let counted = read("SELECT count(answer) AS n FROM inbound_journal");
+        assert_eq!(counted.rows[0]["n"], 3);
+        store
+            .refuse_turn("first", "safety", None, &[], &Default::default(), 8_000)
+            .unwrap();
+        assert_eq!(answers(), vec![none; 4]);
     }
 }

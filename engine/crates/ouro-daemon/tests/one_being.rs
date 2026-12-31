@@ -12,8 +12,8 @@
 
 use ouro_arc::{InboundEvent, SideEffectAttempt};
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelExecutor,
-    ModelRequest, ModelStream, Trust,
+    CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, StopReason, Trust,
 };
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::{TURN_CONTEXT_CLOSE, turn_context_of};
@@ -2507,6 +2507,214 @@ fn peek_shows_a_chats_recent_sends_and_who_sent_them() {
             "Sam"
         ]
     );
+}
+
+#[test]
+fn peek_shows_what_the_agent_answered_in_a_terminal_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    let ask = |session: &str, sense: &str, text: &str, model: &dyn ModelExecutor| {
+        clock.advance(1);
+        let mut req = TurnRequest::new(session, text);
+        req.transport = Some(sense.into());
+        d.run_turn(&req, model)
+    };
+    let peek = |session: &str| -> Vec<(String, String)> {
+        let out = call(
+            &d,
+            "imessage:chat-owner",
+            "peek_session",
+            json!({"session": session}),
+        );
+        let entries = out["newest_first"].as_array().unwrap().iter();
+        entries
+            .map(|e| {
+                (
+                    e["kind"].as_str().unwrap().into(),
+                    e["text"].as_str().unwrap().into(),
+                )
+            })
+            .collect()
+    };
+    let entry = |kind: &str, text: &str| (kind.to_string(), text.to_string());
+
+    for (session, sense) in [("sam", "cli"), ("mcp:local:sam", "mcp")] {
+        let first = ask(session, sense, "how do I sign in?", &SyntheticModel)
+            .unwrap()
+            .text;
+        ask(
+            session,
+            sense,
+            r#"/tool rest {"reason":"she said bye"}"#,
+            &SyntheticModel,
+        )
+        .unwrap();
+        let refusing =
+            ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
+        let refused = ask(session, sense, "something else", &refusing).unwrap();
+        assert_eq!(refused.status, "refused");
+        let down =
+            ouro_mind::testing::ScriptedModel::failing(ModelError::Unavailable("down".into()));
+        ask(session, sense, "still there?", &down).unwrap_err();
+        let last = ask(session, sense, "thanks", &SyntheticModel).unwrap().text;
+        assert!(!first.is_empty() && !last.is_empty());
+
+        let seen = peek(session);
+        let said: Vec<_> = seen.iter().filter(|(kind, _)| kind == "answered").collect();
+        assert_eq!(
+            said,
+            [&entry("answered", &last), &entry("answered", &first)],
+            "{seen:?}"
+        );
+        assert_eq!(seen[1], entry("received", "thanks"));
+        let end = &seen[seen.len() - 2..];
+        assert_eq!(
+            end,
+            [
+                entry("answered", &first),
+                entry("received", "how do I sign in?")
+            ]
+        );
+        assert!(seen.contains(&entry("rested", "she said bye")), "{seen:?}");
+    }
+
+    // Words that reached the terminal before a tool call or beside a rest count too.
+    let steps = |last: (&'static str, serde_json::Value)| {
+        ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+            let (words, call) = match step {
+                0 => ("Run gh auth login first.", ("peek_session", json!({}))),
+                _ => ("Then pick HTTPS.", last.clone()),
+            };
+            let call = ContentBlock::tool_use(format!("call-{step}"), call.0, call.1);
+            Ok(vec![
+                ModelEvent::TextDelta(words.into()),
+                ModelEvent::Block(call),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        }))
+    };
+    ask(
+        "alex",
+        "cli",
+        "what now?",
+        &steps(("rest", json!({"reason": "all said"}))),
+    )
+    .unwrap();
+    assert_eq!(
+        peek("alex"),
+        [
+            entry("rested", "all said"),
+            entry("answered", "Run gh auth login first.\n\nThen pick HTTPS."),
+            entry("received", "what now?"),
+        ]
+    );
+
+    // A reply the output limit cut reads on as they got it.
+    let cut = ouro_mind::testing::ScriptedModel::new(Box::new(|_, step| {
+        let (words, stop) = match step {
+            0 => ("Sign in wi", StopReason::MaxTokens),
+            _ => ("th gh.", StopReason::EndTurn),
+        };
+        Ok(vec![
+            ModelEvent::TextDelta(words.into()),
+            ModelEvent::Stop(stop),
+        ])
+    }));
+    ask("kim", "cli", "and me?", &cut).unwrap();
+    assert_eq!(peek("kim")[0], entry("answered", "Sign in with gh."));
+
+    // A turn tried again lists its own words, not those of the turn that ran meanwhile.
+    let mut again = TurnRequest::new("lee", "look it up");
+    again.transport = Some("cli".into());
+    again.inbound_key = Some("cli:lee:first".into());
+    let fails = ouro_mind::testing::ScriptedModel::new(Box::new(|_, step| match step {
+        0 => Ok(vec![
+            ModelEvent::TextDelta("Looking.".into()),
+            ModelEvent::Block(ContentBlock::tool_use("look", "peek_session", json!({}))),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]),
+        _ => Err(ModelError::Unavailable("down".into())),
+    }));
+    d.run_turn(&again, &fails).unwrap_err();
+    // It failed, but they had read that much.
+    assert_eq!(peek("lee")[0], entry("answered", "Looking."));
+    let says = |words: &'static str| {
+        ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
+            Ok(vec![
+                ModelEvent::TextDelta(words.into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }))
+    };
+    ask("lee", "cli", "hello?", &says("Hello.")).unwrap();
+    clock.advance(1);
+    d.run_turn(&again, &says("Found it.")).unwrap();
+    let said = peek("lee")
+        .into_iter()
+        .filter(|(kind, _)| kind == "answered");
+    assert_eq!(
+        said.collect::<Vec<_>>(),
+        [
+            entry("answered", "Looking.\n\nFound it."),
+            entry("answered", "Hello.")
+        ]
+    );
+
+    // One at a time, nothing is skipped or shown twice.
+    let (mut input, mut paged) = (json!({"session": "alex", "limit": 1}), Vec::new());
+    while input.is_object() {
+        let out = call(&d, "imessage:chat-owner", "peek_session", input);
+        paged.push(out["newest_first"][0]["kind"].clone());
+        input = out["older"].clone();
+    }
+    assert_eq!(paged, ["rested", "answered", "received"]);
+
+    // Nobody gets what a habit ends with.
+    ask("habit:tidy", "habit", "tidy up", &SyntheticModel).unwrap();
+    assert!(
+        peek("habit:tidy")
+            .iter()
+            .all(|(kind, _)| kind == "received")
+    );
+
+    let link = "https://plans.example/share/3f2b8c1e-5d47-4a90-b6e2-71c09d8f4a35";
+    ask("links", "cli", "where is it?", &says(link)).unwrap();
+    let outside = peek("links");
+    assert!(
+        outside[0].1.contains(ouro_core::redact::LINK_KEY),
+        "{outside:?}"
+    );
+    assert!(!outside[0].1.contains("3f2b8c1e"), "{outside:?}");
+    let own = call(&d, "links", "peek_session", json!({"session": "links"}));
+    let answer = own["newest_first"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "answered")
+        .unwrap();
+    assert_eq!(answer["text"], link);
+    let queried = call(
+        &d,
+        "imessage:chat-owner",
+        "arc_query",
+        json!({"sql": "SELECT answer FROM inbound_journal WHERE session = 'links'"}),
+    );
+    assert!(queried.to_string().contains(ouro_core::redact::LINK_KEY));
+    assert!(!queried.to_string().contains("3f2b8c1e"));
+    let denied = call_as(
+        &d,
+        "a2a:guest",
+        Trust::Friend,
+        "peek_session",
+        json!({"session": "links"}),
+    )
+    .to_string();
+    assert!(denied.contains("Family trust"), "{denied}");
+    assert!(!denied.contains("plans.example"), "{denied}");
 }
 
 /// Runs one tool call in `session` with Family trust and returns its result.

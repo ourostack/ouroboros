@@ -1138,6 +1138,7 @@ impl DaemonTools {
                         };
                         (kind, Some(from.to_string()))
                     }
+                    MomentKind::Answered => ("answered", None),
                     MomentKind::Rested => ("rested", None),
                     MomentKind::Handed => (
                         "handed",
@@ -2211,7 +2212,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "arc_query",
-                "Query your memory, `state/ouro.db`, read-only with secrets redacted. Row JSON fields and names like `ts`, `sense` and `session_id` work as columns: `SELECT received_at, sense, conversation_id, text FROM inbound_journal` (what people wrote to you). `read_as` says where each came from. To search by words, use `recall_memory`. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`. Needs Own or Family trust.",
+                "Query `state/ouro.db`, read-only, secrets redacted. JSON fields and names like `ts`, `sense`, `session_id` are columns: `SELECT received_at, sense, conversation_id, text, answer FROM inbound_journal`. `answer` null means none recorded, not no reply; older answers aren't backfilled. `read_as` says where rows came from. For word search use `recall_memory`. Before reporting app state, check newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, or `appstore <app> build` for TestFlight. Own or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -2380,7 +2381,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "peek_session",
-                "Read a session newest first; shows a running turn. `on` is the machine; `also_on` others. `kind`: `sent` is yours, `by` which session; `handed` is yours for its turn to say; `unconfirmed` may have arrived. Name the chat to recheck unconfirmed iMessages up to 10 minutes old without resending. `not_sent` reached nobody; `received` came in, `by` whom; `rested`: why you stayed silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit` have no max; `older` pages on. Pass on verbatim: pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read newest first; shows a running turn. `on`: machine; `also_on`: others. `kind`: `sent` is yours, `by` which session; `handed` is yours for its turn to say; `answered` is yours in terminal/MCP; `unconfirmed` may have arrived. Name the chat to recheck iMessages up to 10 minutes old without resending. `not_sent` reached nobody; `received` came in, `by` whom; `rested`: why you stayed silent. `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit` have no max; `older` pages on. Pass verbatim: pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
