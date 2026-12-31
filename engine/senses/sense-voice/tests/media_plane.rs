@@ -3127,19 +3127,19 @@ fn a_question_reaches_the_agent_and_its_answer_the_model() {
         ])
     );
 
-    // The answer waits for the model to end the response it is in, and it is asked to say it.
+    // The answer waits for the model to end the response it is in.
     let id = asks["question"]["id"].clone();
     let answer = json!({"id": id, "text": "Rivers"});
     let waiting = std::thread::scope(|scope| {
         let next = scope.spawn(|| news(&host, answer));
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(cloud.told(1).len(), 1);
-        cloud.done("r1", "completed");
         let told = cloud.told(2);
         assert_eq!(
             told[1],
             json!({"type": "function_call_output", "call_id": "call-r1", "output": "Rivers"})
         );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(cloud.frames_of("response.create").is_empty());
+        cloud.done("r1", "completed");
         assert!(wait_until(WAIT, || cloud
             .frames_of("response.create")
             .len()
@@ -3539,7 +3539,7 @@ fn an_opening_the_model_reads_is_written_down_once() {
 fn a_call_is_found_by_the_key_it_was_asked_for_under() {
     let (cloud, host, sense, _audio) = a_line_that_talks();
     let asked = json!({"to": "+15550142", "opening": OPENING, "follow": true, "key": "k1"});
-    let (mut callee, _) = they_pick_up_when_asked(&host, &sense, asked);
+    let (_callee, _) = they_pick_up_when_asked(&host, &sense, asked);
     let found = follow(&host, json!({"key": "k1"}));
     assert_eq!(found, json!({"news": "none", "call_id": "CA-OUT1"}));
     let other = act(
@@ -3555,8 +3555,6 @@ fn a_call_is_found_by_the_key_it_was_asked_for_under() {
     for _ in 0..2 {
         follow(&host, json!({"call_id": "CA-OUT1", "answer": note}));
     }
-    // It isn't said over the opening.
-    hears_it_out(&mut callee, "open:CA-OUT1");
     let told = || cloud.frames_of("conversation.item.create");
     let notes = || {
         let told = told();
