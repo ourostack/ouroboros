@@ -225,6 +225,17 @@ pub fn run(
     cancel: &CancelToken,
     overflow_dir: Option<&Path>,
 ) -> Result<RunOutput, SandboxError> {
+    run_until(launch, fell_back, limits, cancel, overflow_dir, None)
+}
+
+pub(crate) fn run_until(
+    launch: Launch,
+    fell_back: bool,
+    limits: &Limits,
+    cancel: &CancelToken,
+    overflow_dir: Option<&Path>,
+    _deadline: Option<Instant>,
+) -> Result<RunOutput, SandboxError> {
     let mut launch = launch;
     #[cfg(not(windows))]
     launch
@@ -234,7 +245,10 @@ pub fn run(
         .stderr(Stdio::piped());
     let limit = Duration::from_millis(limits.timeout_ms);
     #[cfg(windows)]
-    let deadline = Instant::now() + limit;
+    let deadline = {
+        let end = Instant::now() + limit;
+        _deadline.map_or(end, |until| until.min(end))
+    };
     let (mut child, foreground) = Foreground::start(
         &mut launch,
         cancel,
@@ -253,6 +267,8 @@ pub fn run(
         .stderr
         .take()
         .map(|s| capture(s, cap, cancel.clone(), Arc::clone(&ended)));
+    #[cfg(windows)]
+    let limit = deadline.saturating_duration_since(Instant::now());
     let _within = cancel.within(limit, Alive::Command);
     #[cfg(not(windows))]
     let deadline = Instant::now() + limit;
@@ -343,6 +359,11 @@ pub fn spawn_detached(
     fell_back: bool,
     log: &Path,
 ) -> Result<Detached, SandboxError> {
+    if launch.backend == BackendKind::Windows {
+        return Err(crate::windows::unavailable(
+            "the AppContainer cannot outlive its job; run the command in the foreground",
+        ));
+    }
     let mut launch = launch;
     let file = std::fs::OpenOptions::new()
         .create(true)

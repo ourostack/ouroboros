@@ -14,6 +14,8 @@
 //! * [`SandboxSpec::unsandboxed`] is the owner's own commands: they run as their terminal would
 //!   run them, and the result's backend is [`BackendKind::Unsandboxed`].
 
+#[cfg(windows)]
+mod appcontainer;
 mod canary;
 mod container;
 mod exec;
@@ -33,13 +35,20 @@ mod windows;
 mod winfile;
 #[cfg(windows)]
 mod winjob;
+#[cfg(windows)]
+mod winlaunch;
 
+#[cfg(windows)]
+pub use appcontainer::{
+    WindowsShellStatus, install_windows_shell, uninstall_windows_shell, windows_shell_status,
+};
 #[cfg(windows)]
 pub use winjob::{ForegroundExits, observe_foreground_exit};
 
 use ouro_core::CancelToken;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 pub use container::{RealContainerProbe, args as container_args, container_path};
 pub use exec::{ContainerHandle, Detached, Launch, RunOutput, exit_code, kill_tree, try_kill_tree};
@@ -94,7 +103,7 @@ fn native_report() -> Option<BackendReport> {
         HostOs::Macos => Some(seatbelt_report(&RealSeatbeltProbe)),
         #[cfg(target_os = "linux")]
         HostOs::Linux => Some(landlock_report(&landlock::RealLandlockProbe)),
-        HostOs::Windows => Some(windows_report(&windows::RealWindowsProbe)),
+        HostOs::Windows => Some(windows_report(&windows::RealWindowsProbe(false))),
         _ => None,
     }
 }
@@ -123,6 +132,8 @@ fn temp_env(dir: &Path) -> Vec<(String, String)> {
 
 pub struct Sandbox {
     caps: Capabilities,
+    #[cfg(windows)]
+    bundle: Option<windows::Root>,
 }
 
 impl Sandbox {
@@ -136,7 +147,24 @@ impl Sandbox {
     }
 
     pub fn with_capabilities(caps: Capabilities) -> Self {
-        Self { caps }
+        Self {
+            caps,
+            #[cfg(windows)]
+            bundle: None,
+        }
+    }
+
+    /// Windows confinement belongs to one copy, never to the process-wide host probe.
+    pub fn for_bundle(_root: &Path) -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                bundle: Some(windows::Root::new(_root)),
+                ..Self::detect()
+            }
+        }
+        #[cfg(not(windows))]
+        Self::detect()
     }
 
     /// Verifies a container backend with canaries and records the result.
@@ -154,19 +182,47 @@ impl Sandbox {
         &self.caps
     }
 
+    /// Recheck mutable, per-copy prerequisites for both doctor and command admission.
+    pub fn current_capabilities(&self) -> std::borrow::Cow<'_, Capabilities> {
+        self.capabilities_for(None)
+    }
+
+    fn capabilities_for(
+        &self,
+        _admission: Option<(&CancelToken, Instant)>,
+    ) -> std::borrow::Cow<'_, Capabilities> {
+        #[cfg(windows)]
+        if let Some(root) = &self.bundle {
+            let mut caps = self.caps.clone();
+            caps.native = Some(root.report(_admission));
+            return std::borrow::Cow::Owned(caps);
+        }
+        std::borrow::Cow::Borrowed(&self.caps)
+    }
+
     pub fn select(&self, spec: &SandboxSpec) -> Result<Selection, SandboxError> {
-        self.caps.select(spec)
+        self.current_capabilities().select(spec)
     }
 
     fn launch(
         &self,
         spec: &SandboxSpec,
         cmd: &CommandSpec,
+        admission: Option<(&CancelToken, Instant)>,
     ) -> Result<(Launch, bool), SandboxError> {
         if spec.unsandboxed {
             return Ok((exec::unsandboxed(cmd), false));
         }
-        let selection = self.select(spec)?;
+        let selection = self.capabilities_for(admission).select(spec)?;
+        #[cfg(windows)]
+        if selection.backend == BackendKind::Windows {
+            // Never create or pass a path in state/tmp to the AppContainer.
+            let root = self
+                .bundle
+                .as_ref()
+                .ok_or_else(|| windows::unavailable("no bundle selected"))?;
+            return Ok((windows::prepare(root.path()?, spec, cmd)?, false));
+        }
         let container_config = match &spec.container {
             ContainerPolicy::Fallback(c) | ContainerPolicy::Only(c) => Some(c),
             ContainerPolicy::Never => None,
@@ -194,7 +250,6 @@ impl Sandbox {
             (BackendKind::Seatbelt, _) => seatbelt::prepare(spec, cmd)?,
             #[cfg(target_os = "linux")]
             (BackendKind::Landlock, _) => landlock::prepare(spec, cmd)?,
-            (BackendKind::Windows, _) => windows::prepare(spec, cmd)?,
             (other, _) => {
                 return Err(SandboxError::Unavailable {
                     missing: vec![format!("backend {} cannot run on this host", other.name())],
@@ -212,8 +267,22 @@ impl Sandbox {
         cancel: &CancelToken,
         overflow_dir: Option<&Path>,
     ) -> Result<RunOutput, SandboxError> {
-        let (launch, fell_back) = self.launch(spec, cmd)?;
-        exec::run(launch, fell_back, &spec.limits, cancel, overflow_dir)
+        #[cfg(windows)]
+        let deadline = (!spec.unsandboxed).then(|| {
+            let end = Instant::now() + std::time::Duration::from_millis(spec.limits.timeout_ms);
+            cmd.deadline.map_or(end, |until| until.min(end))
+        });
+        #[cfg(not(windows))]
+        let deadline = None;
+        let (launch, fell_back) = self.launch(spec, cmd, deadline.map(|end| (cancel, end)))?;
+        exec::run_until(
+            launch,
+            fell_back,
+            &spec.limits,
+            cancel,
+            overflow_dir,
+            deadline,
+        )
     }
 
     /// Starts `cmd` under `spec` with output appended to `log` and returns at once. The child
@@ -224,7 +293,7 @@ impl Sandbox {
         cmd: &CommandSpec,
         log: &Path,
     ) -> Result<Detached, SandboxError> {
-        let (launch, fell_back) = self.launch(spec, cmd)?;
+        let (launch, fell_back) = self.launch(spec, cmd, None)?;
         exec::spawn_detached(launch, fell_back, log)
     }
 }
