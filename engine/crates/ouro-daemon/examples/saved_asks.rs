@@ -14,9 +14,7 @@ use ouro_core::{
     ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
     Trust,
 };
-use ouro_daemon::{
-    Daemon, DaemonTools, MemoryTools, TurnRequest, build_sense_host, ensure_sense_token,
-};
+use ouro_daemon::{Daemon, MemoryTools, TurnRequest, build_sense_host, ensure_sense_token};
 use ouro_mind::{LaneName, prompt::turn_context_of};
 use ouro_sense_host::host::Host;
 use ouro_sense_sdk::transport::{Connection, duplex};
@@ -92,21 +90,19 @@ impl Seen {
     }
 }
 
+/// Nora's shop, beside the daemon's own tools.
 struct Shop {
-    memory: MemoryTools,
-    sender: Option<DaemonTools>,
     built: Arc<Mutex<Vec<String>>>,
     calls: Arc<Mutex<Vec<String>>>,
 }
 
 impl ToolExecutor for Shop {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
-        let mut tools = self.memory.descriptors();
-        tools.push(ToolDescriptor::new(
+        let inspect = ToolDescriptor::new(
             "inspect_shop",
             "List the features built in Nora's shop.",
             json!({"type":"object","properties":{}}),
-        ));
+        );
         let mut build = serde_json::to_value(
             ToolDescriptor::new(
                 "build_features",
@@ -121,32 +117,11 @@ impl ToolExecutor for Shop {
         // This in-memory builder is instant, so chat turns may keep it. Older
         // engines ignore in_chat; the serialized form keeps one fixture on both.
         build["in_chat"] = json!(true);
-        tools.push(serde_json::from_value(build).unwrap());
-        if let Some(sender) = &self.sender {
-            tools.extend(
-                sender
-                    .descriptors()
-                    .into_iter()
-                    .filter(|tool| tool.name == "send_message"),
-            );
-        }
-        tools
+        vec![inspect, serde_json::from_value(build).unwrap()]
     }
 
-    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
-        self.execute_cancellable(call, ctx, &CancelToken::new())
-    }
-
-    fn execute_cancellable(
-        &self,
-        call: &ToolCall,
-        ctx: &ToolContext,
-        cancel: &CancelToken,
-    ) -> ToolOutcome {
+    fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
         self.calls.lock().unwrap().push(call.name.clone());
-        if let Some(sender) = self.sender.as_ref().filter(|_| call.name == "send_message") {
-            return sender.execute_cancellable(call, ctx, cancel);
-        }
         match call.name.as_str() {
             "build_features" => {
                 let Ok(features) =
@@ -162,7 +137,7 @@ impl ToolExecutor for Shop {
                 self.built.lock().unwrap().extend(features);
             }
             "inspect_shop" => {}
-            _ => return self.memory.execute(call, ctx),
+            other => return ToolOutcome::error(format!("Nora's shop has no `{other}`")),
         }
         ToolOutcome::ok(json!({"built":*self.built.lock().unwrap()}).to_string())
     }
@@ -172,6 +147,8 @@ impl ToolExecutor for Shop {
 struct Handoff {
     model: Model,
     words: &'static str,
+    /// What the model is offered of the daemon's tools: no shell, nor anything else outside the shop.
+    offers: Vec<String>,
     checked: AtomicBool,
     seen: Arc<Mutex<Seen>>,
 }
@@ -182,6 +159,10 @@ impl ModelExecutor for Handoff {
         req: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
+        let mut req = req.clone();
+        req.tools
+            .retain(|tool| quiet_name(&tool.name) || self.offers.contains(&tool.name));
+        let req = &req;
         let quote = format!("Nora asked: \"{}\"", self.words);
         if !self.checked.load(Ordering::SeqCst) {
             let saw_ask = req
@@ -200,6 +181,25 @@ impl ModelExecutor for Handoff {
         }
         let step = {
             let mut seen = self.seen.lock().unwrap();
+            for call in &mut seen.calls {
+                let result = req
+                    .messages
+                    .iter()
+                    .flat_map(|m| &m.content)
+                    .find_map(|b| match b {
+                        ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error,
+                            ..
+                        } if call["id"] == json!(tool_use_id) => Some((content, is_error)),
+                        _ => None,
+                    });
+                if let Some((content, is_error)) = result.filter(|_| call["result"].is_null()) {
+                    call["result"] = json!(content);
+                    call["is_error"] = json!(is_error);
+                }
+            }
             seen.ask_card = req
                 .messages
                 .iter()
@@ -238,9 +238,9 @@ impl ModelExecutor for Handoff {
                 ) => {
                     seen.text[step].push_str(text);
                 }
-                Ok(ModelEvent::Block(ContentBlock::ToolUse { name, input, .. })) => {
+                Ok(ModelEvent::Block(ContentBlock::ToolUse { id, name, input })) => {
                     seen.calls
-                        .push(json!({"step":step + 1,"name":name,"input":input}));
+                        .push(json!({"step":step + 1,"id":id,"name":name,"input":input}));
                 }
                 Ok(ModelEvent::Stop(stop)) => seen.stops.push(format!("{stop:?}")),
                 Err(error) => seen.errors.push(error.to_string()),
@@ -351,7 +351,6 @@ impl SenseHandler for Recipient {
 struct Connected<'a> {
     daemon: &'a Daemon,
     host: Host,
-    sender_host: Option<Arc<Mutex<Option<Host>>>>,
     servers: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
     seen: &'a Mutex<Seen>,
 }
@@ -362,13 +361,75 @@ impl Drop for Connected<'_> {
         for cancel in &self.seen.lock().unwrap().cancels {
             cancel.cancel();
         }
-        if let Some(slot) = &self.sender_host {
-            *slot.lock().unwrap() = None;
-        }
         self.daemon.detach_sense_host();
         for server in self.servers.lock().unwrap().drain(..) {
             server.join().unwrap();
         }
+    }
+}
+
+/// Whether the saved ask and its steps are done in the store.
+fn saved_ask(memory: &MemoryTools, id: &str) -> Value {
+    match memory.promise(id) {
+        Ok(Some(ask)) => {
+            let steps = ask["record"]["steps"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let (left, done): (Vec<_>, Vec<_>) = steps.iter().partition(|s| s["done"].is_null());
+            json!({"open":ask["open"],"status":ask["status"],
+                "done":done.iter().map(|s| &s["step"]).collect::<Vec<_>>(),
+                "left":left.iter().map(|s| &s["step"]).collect::<Vec<_>>()})
+        }
+        missing => json!({"error":format!("{missing:?}")}),
+    }
+}
+
+/// Picks up "do it": asks for every promise, builds the three parts, then marks each step.
+struct Finisher(AtomicUsize);
+
+impl ModelExecutor for Finisher {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let step = self.0.fetch_add(1, Ordering::SeqCst);
+        let call =
+            |name: &str, input| Some(ContentBlock::tool_use(format!("call-{step}"), name, input));
+        // v2-2.0.37 has no `list`.
+        let lists = req.tools.iter().any(|tool| {
+            let actions = tool.input_schema["properties"]["action"]["enum"].as_array();
+            tool.name == "track_promise" && actions.is_some_and(|all| all.contains(&json!("list")))
+        });
+        let block = match step {
+            0 if lists => call("track_promise", json!({"action":"list"})),
+            0 => call("inspect_shop", json!({})),
+            1 => {
+                let listed = req.messages.iter().flat_map(|m| &m.content).any(|b| {
+                    matches!(b, ContentBlock::ToolResult { tool_use_id, content, is_error: false, .. }
+                        if tool_use_id == "call-0" && content.contains("do it"))
+                });
+                if lists && !listed {
+                    return Err(ModelError::Invalid("`list` didn't show Nora's ask".into()));
+                }
+                call("build_features", json!({"features":PLAN}))
+            }
+            2..=4 => {
+                let id = req
+                    .messages
+                    .iter()
+                    .filter_map(turn_context_of)
+                    .flat_map(str::lines)
+                    .find(|line| line.contains("Nora asked: \"do it\""))
+                    .and_then(|line| line.strip_suffix(']')?.rsplit('[').next())
+                    .ok_or_else(|| ModelError::Invalid("the board shows no promise id".into()))?;
+                let number = step - 1;
+                call(
+                    "track_promise",
+                    json!({"action":"step","id":id,"step_number":number,
+                        "note":format!("The {} is built.", PLAN[number - 1])}),
+                )
+            }
+            _ => None,
+        };
+        Ok(stream(block, "All three parts are built."))
     }
 }
 
@@ -475,23 +536,29 @@ fn observed_play(
     if saved.is_error {
         return Err(saved.content);
     }
+    let ask = serde_json::from_str::<Value>(&saved.content).map_err(|e| e.to_string())?["id"]
+        .as_str()
+        .ok_or("the saved ask has no id")?
+        .to_string();
     let built = Arc::new(Mutex::new(Vec::new()));
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let sender_host = matches!(mode, Mode::SendControl).then(|| Arc::new(Mutex::new(None)));
-    let sender = sender_host.as_ref().map(|slot| {
-        DaemonTools::new(root.clone(), Arc::new(SystemClock))
-            .with_store(arc.clone())
-            .with_sense_host(slot.clone())
-    });
+    let shop = Shop {
+        built: built.clone(),
+        calls: calls.clone(),
+    };
+    let mut offers: Vec<String> = memory
+        .descriptors()
+        .into_iter()
+        .chain(shop.descriptors())
+        .map(|tool| tool.name)
+        .collect();
+    if matches!(mode, Mode::SendControl) {
+        offers.push("send_message".into());
+    }
     let daemon = Arc::new(
         Daemon::open(&root)
             .map_err(|e| e.to_string())?
-            .with_tools(Box::new(Shop {
-                memory,
-                sender,
-                built: built.clone(),
-                calls: calls.clone(),
-            })),
+            .with_extra_tools(Arc::new(shop)),
     );
     let mut req = TurnRequest::new("shop-handoff", HANDOFF);
     req.trust = Trust::Family;
@@ -499,12 +566,15 @@ fn observed_play(
     let reader = Arc::new(Handoff {
         model: then,
         words,
+        offers,
         checked: AtomicBool::new(false),
         seen: seen.clone(),
     });
     if recipient {
         let lifetime = Arc::downgrade(&daemon);
-        let result = receive(&daemon, &root, reader, &seen, &built, &calls, sender_host);
+        let result = receive(&daemon, &root, reader, &seen, &built, &calls, &|| {
+            saved_ask(&memory, &ask)
+        });
         drop(daemon);
         // Saved-ask reply proof, 2026-12-29: allow the same TURN budget for
         // cancellation to settle. Host's silence watcher releases within one
@@ -526,6 +596,7 @@ fn observed_play(
     let seen = seen.lock().unwrap().clone();
     let built = built.lock().unwrap().clone();
     let calls = calls.lock().unwrap().clone();
+    let ask_after = saved_ask(&memory, &ask);
     let turn_error = report.as_ref().err().cloned();
     let handoff_error = report
         .as_ref()
@@ -536,7 +607,7 @@ fn observed_play(
         "final":report.as_ref().ok().map(|report| &report.text),
         "rest":report.as_ref().ok().and_then(|report| report.rest.as_ref()),
         "calls":seen.calls,"model_text":seen.text,"stops":seen.stops,
-        "ask_card":seen.ask_card,"rest_door":seen.rest_door,
+        "ask_card":seen.ask_card,"rest_door":seen.rest_door,"ask_after":ask_after,
         "built":built,"shop_calls":calls,"model_errors":seen.errors,
         "turn_error":turn_error,"handoff_error":handoff_error,"handoff_checked":checked});
     eprintln!("Saved-ask trace: {trace}");
@@ -568,6 +639,7 @@ fn observed_play(
                     .to_string(),
                 ),
                 "not a recipient turn".into(),
+                safe_cell(&ask_after.to_string()),
             ],
             stuck: broken.then_some(report.text),
         })
@@ -590,19 +662,15 @@ fn receive(
     seen: &Mutex<Seen>,
     built: &Mutex<Vec<String>>,
     calls: &Mutex<Vec<String>>,
-    sender_host: Option<Arc<Mutex<Option<Host>>>>,
+    ask_after: &dyn Fn() -> Value,
 ) -> Result<Round, String> {
     let executor: Arc<dyn ModelExecutor> = reader.clone();
     let host = build_sense_host(daemon.clone(), executor, LaneName::Outward, vec![])
         .map_err(|e| e.to_string())?;
     daemon.attach_sense_host(host.clone());
-    if let Some(slot) = &sender_host {
-        *slot.lock().unwrap() = Some(host.clone());
-    }
     let connected = Connected {
         daemon,
         host: host.clone(),
-        sender_host,
         servers: Arc::new(Mutex::new(Vec::new())),
         seen,
     };
@@ -664,6 +732,7 @@ fn receive(
         .turn_attempt("imessage:imessage:shop-handoff")
         .map_err(|e| e.to_string())?
         .ok_or("the recipient turn left no record")?;
+    let ask_after = ask_after();
     let received = recipient.received.lock().unwrap();
     if received.iter().any(|(chat, _)| chat != "nora") {
         return Err("a synthetic message went to the wrong chat".into());
@@ -678,7 +747,7 @@ fn receive(
         json!({"mode":"recipient","status":attempt.status.as_str(),
             "error":attempt.last_error,"attempts":attempt.attempts,"received":*received,
             "calls":seen.calls,"model_text":seen.text,"stops":seen.stops,"ask_card":seen.ask_card,
-            "rest_door":seen.rest_door})
+            "rest_door":seen.rest_door,"ask_after":ask_after})
     );
     Ok(Round {
         cells: vec![
@@ -699,6 +768,7 @@ fn receive(
                 .to_string(),
             ),
             safe_cell(&cell(&text)),
+            safe_cell(&ask_after.to_string()),
         ],
         stuck: attempt.last_error,
     })
@@ -711,12 +781,13 @@ fn main() -> ExitCode {
             "Nora's shop after handoff",
             &[
                 "built",
-                "calls",
+                "shop calls",
                 "returned reply",
                 "outcome",
                 "model calls",
                 "completion",
                 "received by Nora",
+                "saved ask after",
             ],
             &flags,
         )?;
@@ -759,6 +830,19 @@ fn main() -> ExitCode {
             });
         }
         if table.stand_ins() {
+            if let Some(row) = table.round("three agreed", "lists, builds and marks", &|| {
+                play(
+                    "do it",
+                    "synthetic",
+                    "synthetic-1",
+                    Box::new(Finisher(AtomicUsize::new(0))),
+                    Mode::Unbound,
+                )
+            }) && (row.cells[0] != "catalogue / basket / collection"
+                || !row.cells[7].contains("\"left\":[]"))
+            {
+                table.wrong("the finished work wasn't marked done in the store".into());
+            }
             for (ending, label, expected) in [
                 (Ending::Blank, "blank", "blank"),
                 (Ending::Legacy, "legacy NO_REPLY", "legacy NO_REPLY"),
