@@ -2518,7 +2518,7 @@ impl ToolExecutor for DaemonTools {
                                 "type": "object",
                                 "required": [AS_SEEN, "path"],
                                 "properties": {
-                                    AS_SEEN: {"type": "string", "description": "Before this call, open the file as they will. Write what stands out in it as different from the rest of it, or from what `text` says, and the question they'd ask on seeing that, in their words. Answer the question in `text`, even if only to say you don't know yet, or put the file right first. If nothing stands out, write \"none\" and leave `text` as it was. If you can't open the file, say what you checked instead."},
+                                    AS_SEEN: {"type": "string", "description": "Before this call, open the file as they will. Write what stands out in it as different from the rest of it, from the other files or from what `text` says, and the question they'd ask on seeing that, in their words. Answer the question in `text`, even if only to say you don't know yet, or put the file right first. If nothing stands out, write \"none\" and leave `text` as it was. If you can't open the file, write what you checked instead."},
                                     "path": {"type": "string", "description": "Absolute path of the file, for example a photo you received or an image you saved in the workspace."},
                                     "name": {"type": "string", "description": "Optional file name the recipient sees; the file's own name by default."},
                                     "mime": {"type": "string", "description": "Optional type, used only when the file's bytes don't show it."}

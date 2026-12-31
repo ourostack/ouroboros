@@ -1,1 +1,1 @@
-Before your agent sends you a picture or any other file, it now writes down for itself what looks different in it and what you'd ask about that, so the message can answer it before you have to.
+Your agent is now asked to open a picture or any other file before it sends it to you, and to note anything in it that looks different and what you'd ask about that. So the message is more likely to answer you before you have to ask.

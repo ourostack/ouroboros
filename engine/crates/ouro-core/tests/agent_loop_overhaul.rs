@@ -2547,7 +2547,7 @@ fn a_message_has_the_same_key_however_its_lines_are_worded() {
     };
     let [first, again] = ["Kit asked when.", "Kit wants the time."].map(|l| key("send_message", l));
     assert_eq!(first, again);
-    // The word means nothing special to any other tool.
+    // Neither word means anything special to any other tool.
     assert_ne!(key("write_note", "one"), key("write_note", "two"));
 }
 
@@ -2570,7 +2570,10 @@ fn only_the_two_lines_are_left_out_of_what_a_message_does() {
         ),
         ("send_message", json!({"attachments": {"as_seen": "none"}})),
         ("send_message", json!("hi")),
-        ("write_note", json!({"attachments": [seen]})),
+        (
+            "write_note",
+            json!({"as_said": "Kit asked.", "attachments": [seen]}),
+        ),
     ] {
         assert_eq!(deed(tool, input.clone()), input);
     }
