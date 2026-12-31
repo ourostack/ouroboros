@@ -3,7 +3,8 @@
 use regex::{Captures, Regex};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::sync::{LazyLock, RwLock};
+use std::ops::Range;
+use std::sync::{LazyLock, PoisonError, RwLock};
 
 struct Pattern {
     class: &'static str,
@@ -131,6 +132,77 @@ impl SecretRedactor {
         out
     }
 
+    /// `text` with each character of a secret, but for the spaces in it, replaced by one that stands
+    /// in for it, or `None` when it holds no secret. Every character keeps its place, so a cut made
+    /// here is the cut made in `text`, and [`Self::marked`] turns even one character of a secret
+    /// into its marker. A saved secret is found however it was spaced or wrapped. With `by_line`, a
+    /// secret known by how it looks has to be on one line.
+    pub fn masked(&self, text: &str, by_line: bool) -> Option<String> {
+        let mut class_of: Vec<Option<u32>> = Vec::new();
+        let mut hide = |secret: Range<usize>, class: u32| {
+            class_of.resize(text.len(), None);
+            class_of[secret].fill(Some(class));
+        };
+        let mut from = 0;
+        while from < text.len() {
+            let rest = &text[from..];
+            let end = rest
+                .find('\n')
+                .filter(|_| by_line)
+                .map_or(rest.len(), |at| at + 1);
+            for (class, p) in (1..).zip(&self.patterns) {
+                for found in p.re.captures_iter(&rest[..end]) {
+                    let whole = found.get(0).map_or(0..0, |m| m.range());
+                    let prefix = found.get(1).filter(|_| p.keep_prefix);
+                    let start = prefix.map_or(whole.start, |m| m.end());
+                    hide(from + start..from + whole.end, class);
+                }
+            }
+            from += end;
+        }
+        let values = self.vault_values.read();
+        for value in values.unwrap_or_else(PoisonError::into_inner).iter() {
+            for secret in places_of(value, text) {
+                hide(secret, 0);
+            }
+        }
+        if class_of.is_empty() {
+            return None;
+        }
+        let stand_in = |(at, c): (usize, char)| match class_of[at] {
+            Some(class) if !c.is_whitespace() => char::from_u32(STAND_INS + class).unwrap_or(c),
+            _ => c,
+        };
+        Some(text.char_indices().map(stand_in).collect())
+    }
+
+    /// What [`Self::masked`] gave, or any part of it, with one `[REDACTED:...]` for each secret.
+    pub fn marked(&self, masked: &str) -> String {
+        let class_of = |c: char| match u32::from(c).checked_sub(STAND_INS)? {
+            0 => Some("vault"),
+            at => Some(self.patterns.get(at as usize - 1)?.class),
+        };
+        let mut out = String::with_capacity(masked.len());
+        let (mut hidden, mut spaces) = (None, String::new());
+        for c in masked.chars() {
+            if hidden.is_some() && c.is_whitespace() {
+                spaces.push(c);
+                continue;
+            }
+            let class = class_of(c);
+            if class.is_none() || class != hidden {
+                out.push_str(&spaces);
+                match class {
+                    Some(class) => out.push_str(&format!("[REDACTED:{class}]")),
+                    None => out.push(c),
+                }
+            }
+            spaces.clear();
+            hidden = class;
+        }
+        out + &spaces
+    }
+
     /// [`Self::redact`] for text another session said, with the keys in its links' paths hidden too.
     /// The chat a link was sent to, and a tool that hands the agent one, use [`Self::redact`] and
     /// keep it working.
@@ -171,6 +243,35 @@ impl SecretRedactor {
             other => other.clone(),
         }
     }
+}
+
+/// The first of the characters that stand in for a secret's, one for each class. They are private-use
+/// characters, which no script or symbol has.
+const STAND_INS: u32 = 0x10_FF00;
+
+/// Where `text` has `secret`, with any spaces and line breaks where the secret has some.
+fn places_of(secret: &str, text: &str) -> Vec<Range<usize>> {
+    if secret.trim().len() < SHORTEST_VAULT_SECRET {
+        let found = text.match_indices(secret);
+        return found.map(|(at, found)| at..at + found.len()).collect();
+    }
+    let mut words = secret.split_whitespace();
+    let Some(first) = words.next() else {
+        return Vec::new();
+    };
+    let one = first.chars().next().map_or(1, char::len_utf8);
+    let (mut places, mut from) = (Vec::new(), 0);
+    while let Some(at) = text[from..].find(first) {
+        let start = from + at;
+        let end = words.clone().try_fold(start + first.len(), |end, word| {
+            let next = text[end..].trim_start();
+            let at = text.len() - next.len();
+            (at > end && next.starts_with(word)).then_some(at + word.len())
+        });
+        places.extend(end.map(|end| start..end));
+        from = start + one;
+    }
+    places
 }
 
 /// What stands in for the part of a link's path that lets anyone in.
@@ -547,6 +648,65 @@ mod redact_json_tests {
             r#"{"command":"a\u202eb\udb40\udc61c\u009bd\u00a0e é 👍"}"#
         );
         assert_eq!(serde_json::from_str::<Value>(&shown).unwrap(), call);
+    }
+}
+
+#[cfg(test)]
+mod masked_tests {
+    use super::*;
+
+    /// Any part of `text`, as it reads once its secrets are out.
+    fn parts(redactor: &SecretRedactor, text: &str) -> Vec<String> {
+        let masked = redactor.masked(text, true).unwrap();
+        let masked: Vec<char> = masked.chars().collect();
+        assert_eq!(masked.len(), text.chars().count());
+        let part = |(from, to): (usize, usize)| {
+            redactor.marked(&masked[from..to].iter().collect::<String>())
+        };
+        let from = (0..masked.len()).map(|from| (from, masked.len()));
+        from.chain((1..=masked.len()).map(|to| (0, to)))
+            .map(part)
+            .collect()
+    }
+
+    #[test]
+    fn no_cut_leaves_part_of_a_secret_however_it_is_spaced() {
+        let redactor = SecretRedactor::new();
+        redactor.add_vault_value("zebra quartz 77-kelp");
+        for secret in ["zebra quartz 77-kelp", "zebra\n  quartz\t77-kelp"] {
+            let text = format!("Jordan's 鍵 is {secret} today");
+            let parts = parts(&redactor, &text);
+            assert_eq!(parts[0], "Jordan's 鍵 is [REDACTED:vault] today");
+            for part in parts {
+                for piece in ["ze", "ra", "qu", "tz", "77", "kelp", "lp"] {
+                    assert!(!part.contains(piece), "{part}");
+                }
+            }
+        }
+        let key = "sk-ant-MADEUPzzzz9999";
+        for part in parts(&redactor, &format!("the key {key} was pasted")) {
+            assert!(!part.contains("sk-") && !part.contains("99"), "{part}");
+        }
+    }
+
+    #[test]
+    fn what_only_looks_like_a_saved_secret_stays() {
+        let redactor = SecretRedactor::new();
+        redactor.add_vault_value("aa aab-made-up");
+        redactor.add_vault_value(" ab   ");
+        assert_eq!(
+            redactor.masked("zebra ab, aa, aab and [REDACTED:vault]", true),
+            None
+        );
+        // The bearer of a line's end isn't the next line's.
+        assert_eq!(
+            redactor.masked("Sam is the bearer\numbrellas stay", true),
+            None
+        );
+        assert!(redactor.masked("bearer\nmade-up-token", false).is_some());
+        // A false start doesn't hide the real one after it.
+        let masked = redactor.masked("aa aa aab-made-up", true).unwrap();
+        assert_eq!(redactor.marked(&masked), "aa [REDACTED:vault]");
     }
 }
 

@@ -371,3 +371,33 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
     );
     assert!(!volatile_other.contains("no emojis"), "{volatile_other}");
 }
+
+/// The passphrase here is made up.
+#[test]
+fn recall_memory_shows_no_part_of_a_secret_it_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle_with_synthetic(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    d.redactor().add_vault_value("zebra quartz 77-kelp");
+    let store = d.arc_store().unwrap();
+    let cut = |limit: usize| format!("{} zebra quartz 77-kelp", "x".repeat(limit - 12));
+    let promise = json!({
+        "title": cut(180),
+        "status": cut(120),
+        "dueAt": cut(64),
+        "friendId": cut(120),
+        "zz": format!("lantern {}", cut(312)),
+    });
+    store
+        .put_record(KIND_OBLIGATIONS, "obl-lantern", &promise)
+        .unwrap();
+    let mut turn = TurnRequest::new("cli:cut", r#"/tool recall_memory {"query":"lantern"}"#);
+    turn.trust = Trust::Own;
+    d.run_turn(&turn, &SyntheticModel).unwrap();
+    let (reply, is_err) = last_tool_result_for_session(&root, "cli_cut");
+    assert!(!is_err, "{reply}");
+    assert!(reply.contains("obl-lantern"), "{reply}");
+    for piece in ["zeb", "quar", "77-"] {
+        assert!(!reply.contains(piece), "{piece}: {reply}");
+    }
+}

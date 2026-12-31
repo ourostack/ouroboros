@@ -19,7 +19,7 @@ use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
     MAX_MEMORY_LIMIT, MEMORY_KINDS, Mark, MemoryHit, MemorySearchOptions, Moment, MomentKind,
-    Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
+    Record, Span, day_from_ms, format_iso8601_utc, hide_secrets, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -352,7 +352,7 @@ impl MemoryTools {
                 && since.is_none_or(|from| hit.updated_at_ms >= from)
                 && until.is_none_or(|to| hit.updated_at_ms > 0 && hit.updated_at_ms <= to)
         };
-        let hits = self
+        let mut hits = self
             .store
             .recall_memory_worded(
                 query,
@@ -390,6 +390,7 @@ impl MemoryTools {
         if !filters.is_empty() {
             payload.insert("filters".into(), Value::Object(filters));
         }
+        hide_secrets(&mut hits, &self.redactor);
         let order = if hits.iter().all(|hit| hit.found_as.is_none()) {
             "newest first"
         } else {
@@ -1434,6 +1435,7 @@ mod tests {
             people: Vec::new(),
             newer_entry: None,
             found_as: None,
+            source: ouro_arc::HitSource::default(),
         };
         assert!(StatusFilter::parse("open").accepts(&hit(Some("pending"), Some(true))));
         assert!(!StatusFilter::parse("Open").accepts(&hit(Some("fulfilled"), Some(false))));
