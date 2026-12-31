@@ -622,7 +622,7 @@ impl PendingRecord {
                 && let Some(key) = history[..=index]
                     .iter()
                     .rev()
-                    .find_map(crate::resume::turn_key)
+                    .find_map(crate::resume::turn_from_here)
             {
                 // A pending retry can still refuse. For an approval the original
                 // attempt is already completed: retirement records the IDs read
@@ -641,12 +641,7 @@ impl PendingRecord {
             return Ok(Settlement::Recorded);
         }
         if let Some(index) = refused {
-            let next = (index + 1..history.len())
-                .find(|&i| {
-                    history[i].proactive_outbound || crate::resume::turn_key(&history[i]).is_some()
-                })
-                .unwrap_or(history.len());
-            return Ok(Settlement::Refused(next));
+            return Ok(Settlement::Refused(steps_end(history, index)));
         }
         // Only pre-ID writers could have checkpointed the words alone. A person
         // quoting the notice is not evidence that a turn took a new delivery.
@@ -666,9 +661,68 @@ impl PendingRecord {
             return Message::user_text(&self.text).with_id(&self.delivery_id);
         }
         // The file can survive a crash between the history commit and its removal.
-        Message::assistant_text(self.words())
-            .with_proactive_outbound()
-            .with_id(self.history_id())
+        sent_message(&self.words(), &self.history_id())
+    }
+}
+
+/// A send as a chat's history holds it apart from any turn.
+fn sent_message(line: &str, id: &str) -> Message {
+    Message::assistant_text(line)
+        .with_proactive_outbound()
+        .with_id(id)
+}
+
+/// Where the steps that go on from `index` stop: at the next turn or send.
+fn steps_end(history: &[Message], index: usize) -> usize {
+    (index + 1..history.len())
+        .find(|&i| history[i].proactive_outbound || crate::resume::turn_key(&history[i]).is_some())
+        .unwrap_or(history.len())
+}
+
+/// Gives each send whose only turns are hidden a message of its own where the first of them
+/// ended: the person has it, whatever became of the turn that was told about it.
+pub(crate) fn keep_sends_of_hidden(history: &mut Vec<Message>) {
+    use std::collections::HashMap;
+
+    let hidden = |m: &&Message| m.removed.as_deref() == Some(crate::resume::REFUSED);
+    let is_send = |id: &&String| id.starts_with(SEND_MARK);
+    if !history
+        .iter()
+        .filter(hidden)
+        .any(|m| m.read_notes.iter().any(|id| is_send(&id)))
+    {
+        return;
+    }
+    let lines: HashMap<_, _> = history
+        .iter()
+        .filter(hidden)
+        .flat_map(|m| &m.content)
+        .filter_map(|block| match block {
+            ContentBlock::Text { text, .. } if text.starts_with(SENT_PREFIX) => {
+                Some((digest(text), text))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut held: HashSet<_> = history
+        .iter()
+        .filter(|m| !hidden(m))
+        .flat_map(|m| m.id.iter().chain(&m.read_notes))
+        .filter(is_send)
+        .collect();
+    let mut kept = Vec::new();
+    for (index, message) in history.iter().enumerate().filter(|(_, m)| hidden(m)) {
+        for id in message.read_notes.iter().filter(is_send) {
+            let line = id.rsplit_once(':').and_then(|(_, hash)| lines.get(hash));
+            if let Some(line) = line
+                && held.insert(id)
+            {
+                kept.push((steps_end(history, index), sent_message(line, id)));
+            }
+        }
+    }
+    for (at, message) in kept.into_iter().rev() {
+        history.insert(at, message);
     }
 }
 
@@ -684,13 +738,23 @@ enum Settlement {
     AwaitingDecision,
 }
 
-/// When a cut splits a turn, keep the send IDs with their surviving lines. Never carry a
-/// note, or use a quote in a later turn as evidence of the earlier delivery.
-pub(crate) fn keep_send_ids(dropped: &[Message], kept: &mut [Message]) {
+/// When a cut splits a turn, keep whose the surviving steps are, and the send IDs with their
+/// surviving lines. Never carry a note, or use a quote in a later turn as evidence of the
+/// earlier delivery.
+pub(crate) fn keep_split_turn(dropped: &[Message], kept: &mut [Message]) {
     use std::collections::{HashMap, VecDeque};
 
     let opening = |m: &Message| crate::resume::turn_key(m).is_some();
-    let start = dropped.iter().rposition(opening).unwrap_or(0);
+    let start = dropped
+        .iter()
+        .rposition(|m| crate::resume::turn_from_here(m).is_some());
+    let turn = start.and_then(|at| crate::resume::turn_from_here(&dropped[at]));
+    if let Some(turn) = turn
+        && let Some(first) = kept.first_mut().filter(|m| !opening(m))
+    {
+        first.cut_from = Some(turn.to_string());
+    }
+    let start = start.unwrap_or(0);
     let dropped = &dropped[start..];
     // Two sends can have identical words and time. A resumed checkpoint, on the
     // other hand, can list the same delivery again.
@@ -729,6 +793,45 @@ pub(crate) fn keep_send_ids(dropped: &[Message], kept: &mut [Message]) {
             }
         }
     }
+}
+
+/// The sends that turns in `history` read and nobody has settled yet, oldest first.
+pub(crate) fn unsettled_sends(
+    bundle_root: &Path,
+    session: &str,
+    history: &[Message],
+) -> Result<Vec<Message>, String> {
+    let mut pending = load_pending(bundle_root, session)?;
+    pending.retain(|(_, record)| {
+        let id = record.history_id();
+        !record.note && history.iter().any(|m| holds_note(m, &id))
+    });
+    Ok(pending.iter().map(|(_, record)| record.message()).collect())
+}
+
+/// The `unsettled` sends whose words a cut takes out of a chat. It keeps each at the cut: nobody
+/// knows yet whether the turn that read it will be refused, and once that is settled the send
+/// could only come back after everything said since. A later step can list a send's id without
+/// its words, and a person can quote the words: `kept` holds a send only where it has both. A
+/// request's messages have no such ids (`ids`), so there the words have to do.
+pub(crate) fn sends_cut(
+    dropped: &[Message],
+    kept: &[Message],
+    unsettled: &[Message],
+    ids: bool,
+) -> Vec<Message> {
+    let says = |m: &Message, line: &str| {
+        let mut blocks = m.content.iter();
+        blocks.any(|b| matches!(b, ContentBlock::Text { text, .. } if text == line))
+    };
+    let cut = unsettled.iter().filter(|send| {
+        let (line, id) = (send.text(), send.id.as_deref().unwrap_or_default());
+        dropped.iter().any(|m| says(m, &line))
+            && !kept
+                .iter()
+                .any(|m| says(m, &line) && (!ids || holds_note(m, id)))
+    });
+    cut.cloned().collect()
 }
 
 fn pending_dir(bundle_root: &Path, session: &str) -> PathBuf {
@@ -1039,6 +1142,90 @@ mod tests {
             guidance: None,
             note: false,
             tracks_note_id: false,
+        }
+    }
+
+    #[test]
+    fn a_cut_leaves_an_unsettled_send_and_whose_steps_go_on() {
+        let send = sent_message("[you sent this to this chat via x] Hi.", "send:a:b");
+        let read = Message {
+            read_notes: vec!["send:a:b".into()],
+            ..Message::user_text(send.text())
+        };
+        let mut history = vec![
+            Message::user_text("ask").with_id("turn:one"),
+            read,
+            Message::assistant_text("so far"),
+            Message {
+                read_notes: vec!["send:a:b".into()],
+                ..Message::user_text("and more")
+            },
+        ];
+        // A later step can list the id again without the words.
+        let unsettled = [send.clone(), sent_message("Not read yet.", "send:c:d")];
+        // The second cut takes the send's own message, and it is still unsettled.
+        for at in [2, 2] {
+            let (dropped, kept) = history.split_at_mut(at);
+            keep_split_turn(dropped, kept);
+            assert_eq!(kept[0].cut_from.as_deref(), Some("one"));
+            let sends = sends_cut(dropped, kept, &unsettled, true);
+            assert_eq!(sends, std::slice::from_ref(&send));
+            history.splice(..at, sends);
+        }
+        // One that takes the send alone leaves the rest as it was.
+        let (dropped, kept) = history.split_at_mut(1);
+        keep_split_turn(dropped, kept);
+        assert_eq!(kept[0].cut_from.as_deref(), Some("one"));
+        assert!(sends_cut(dropped, kept, &[], true).is_empty());
+        // One result can hold more sends than there are messages cut.
+        let sent = ["One.", "Two.", "Three."]
+            .map(|text| sent_message(&format!("{SENT_PREFIX}x] {text}"), text));
+        let told = Message::user(sent.iter().flat_map(|m| m.content.clone()).collect());
+        assert_eq!(sends_cut(&[told], &[], &sent, true), sent);
+        // A person's exact copy of the line is not the send, nor is another send of the words.
+        let twin = Message {
+            read_notes: vec!["send:other:b".into()],
+            ..Message::user_text(send.text())
+        };
+        let copies = [Message::user_text(send.text()).with_id("turn:two"), twin];
+        let (cut, own) = ([send.clone()], [send.clone()]);
+        assert_eq!(sends_cut(&cut, &copies, &own, true), own);
+        // A request's messages have no ids, so there one of them is enough.
+        assert!(sends_cut(&cut, &copies, &own, false).is_empty());
+    }
+
+    #[test]
+    fn a_hidden_turn_leaves_its_sends_where_it_ended() {
+        let line = |text| live_guidance("send_message", None, 1_000, text);
+        let (one, two, told) = (line("One."), line("Two."), line("Told again."));
+        let ids = [("a", &one), ("b", &two), ("c", &told)].map(|(key, line)| send_id(key, line));
+        let taking = |text: &str, ids: &[String]| Message {
+            read_notes: ids.to_vec(),
+            ..Message::user_text(text)
+        };
+        let hide = |message: Message| Message {
+            removed: Some(crate::resume::REFUSED.into()),
+            ..message
+        };
+        let mut history = vec![
+            hide(Message::user_text("PRIVATE").with_id("turn:refused")),
+            hide(taking(&one, &ids[..1])),
+            // A later step can hold the same id again, and a quote names no send.
+            hide(taking(&two, &ids[..2])),
+            hide(Message::user_text(line("Quoted."))),
+            hide(taking(&told, &ids[2..])),
+            Message::user_text("Later").with_id("turn:later"),
+            taking(&told, &ids[2..]),
+        ];
+        let later = history[5..].to_vec();
+        let own = [sent_message(&one, &ids[0]), sent_message(&two, &ids[1])];
+        let wanted = [&own[..], &later].concat();
+        // Read again after a save, it adds nothing.
+        for _ in 0..2 {
+            keep_sends_of_hidden(&mut history);
+            assert_eq!(history.len(), 9);
+            let shown = history.iter().filter(|m| m.removed.is_none()).cloned();
+            assert_eq!(shown.collect::<Vec<_>>(), wanted);
         }
     }
 
@@ -1420,6 +1607,52 @@ mod tests {
         );
     }
 
+    /// The hidden line left of a refused turn has the send's id, and no later turn sees it.
+    #[test]
+    fn a_send_only_a_refused_turns_hidden_line_holds_is_not_recorded_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = ArcStore::open_bundle(root).unwrap();
+        let session = "imessage:bridge";
+        let mut pending = record(session, "sent", "open", 1_000);
+        pending.tracks_note_id = true;
+        pending.guidance = Some(live_guidance("send_message", None, 1_000, "open"));
+        write_pending(root, &pending).unwrap();
+        let event = ouro_arc::InboundEvent {
+            transport: "imessage",
+            idempotency_key: "refused",
+            payload: &json!({"session": session}),
+        };
+        store.record_inbound(&event, 1_000).unwrap();
+        store.begin_turn("refused", 2, 1_000).unwrap();
+        store
+            .refuse_turn("refused", "safety", None, &[], &Default::default(), 2_000)
+            .unwrap();
+        let mut opening = Message::user_text("private").with_id("turn:refused");
+        opening.read_notes.push(pending.history_id());
+        let mut history = [
+            opening,
+            Message::user_text(pending.words()),
+            Message::user_text("Anything new?").with_id("turn:next"),
+        ];
+        for message in &mut history[..2] {
+            message.removed = Some(crate::resume::REFUSED.into());
+        }
+        let (dropped, kept) = history.split_at_mut(1);
+        keep_split_turn(dropped, kept);
+        assert_eq!(kept[0].read_notes, [pending.history_id()]);
+        write_session_history(&session_history_path(root, session), kept).unwrap();
+
+        drain_pending_with_store(root, &store, session).unwrap();
+        assert!(load_pending(root, session).unwrap().is_empty());
+        let mut saved = load_session_history_authoritative(&store, session, root)
+            .unwrap()
+            .messages;
+        crate::resume::hide_refused(&store, &mut saved).unwrap();
+        let seen = ouro_core::message::sendable_messages(&saved);
+        assert_eq!(seen, [pending.message(), kept[1].clone()]);
+    }
+
     #[test]
     fn an_undecided_send_does_not_hide_a_later_one_from_a_retry_or_another_turn() {
         let dir = tempfile::tempdir().unwrap();
@@ -1472,13 +1705,13 @@ mod tests {
             Message::user_text(&kept),
             Message::user_text(&kept).with_id("turn:two"),
         ];
-        keep_send_ids(&dropped, &mut tail);
+        keep_split_turn(&dropped, &mut tail);
         assert!(tail[0].read_notes.is_empty());
         assert_eq!(tail[1].read_notes, [id]);
         assert!(tail[2].read_notes.is_empty());
         // A second cut takes the genuine line, leaving just the next turn's exact quote.
         let (dropped, quote) = tail.split_at_mut(2);
-        keep_send_ids(dropped, quote);
+        keep_split_turn(dropped, quote);
         assert!(!TakenSends::of(quote).holds(&kept));
     }
 

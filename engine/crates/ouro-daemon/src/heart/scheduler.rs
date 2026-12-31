@@ -2827,7 +2827,9 @@ impl HabitRunner for LiveHabitRunner {
         looped.state().notice = unseen;
         let to_save = |history: &[Message]| {
             let mut saved = looped.saved(history).into_owned();
-            let opening = saved.get_mut(own - looped.dropped());
+            // Counted from the end: sends kept from a cut may come first.
+            let opening = (saved.len() + own).checked_sub(history.len());
+            let opening = opening.and_then(|at| saved.get_mut(at));
             looped.keep_untold(history, opening);
             saved
         };

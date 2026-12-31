@@ -563,3 +563,61 @@ fn a_later_try_is_told_of_a_side_answer_and_whether_it_arrived() {
         client.shutdown();
     }
 }
+
+/// A message comes back after a side turn that did a lot, and what its turn decided can't be read.
+/// The clean start still gets their words, and everything that must not be done twice.
+#[test]
+fn a_clean_start_gets_their_words_and_all_a_side_turn_did() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let runner = echo_runner();
+    let calls = (0..10).map(|n| {
+        format!(
+            "book_table {{\"try\": {n}, \"note\": \"{}\"}}",
+            "x".repeat(250)
+        )
+    });
+    let calls: Vec<_> = calls.collect();
+    *runner.did.lock().unwrap() = Some(calls.clone());
+    let rig = rig_on(clock.clone(), runner, |c| c.outage_replay.tick = None);
+    // As the side turn left it before a restart.
+    let key = "back:chat:chat-dm:k1";
+    let payload = json!({
+        "sense_id": "chat",
+        "key": key,
+        "params": inbound("chat-dm", "c1", "alice-ext", "k1", "Is the table booked?"),
+        "bound_approval": null,
+        "side_turn": "side:k1",
+    });
+    let event = InboundEvent {
+        transport: "chat-dm",
+        idempotency_key: key,
+        payload: &payload,
+    };
+    rig.store.record_inbound(&event, 1_800_000_000_000).unwrap();
+    let decision = format!("decisions:turn:{key}");
+    rig.store
+        .save_side_effect_payload(&decision, &json!({"kind": "approval"}))
+        .unwrap();
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    let attempts = |n: u32| {
+        wait_for("an attempt", || {
+            let turn = rig.store.turn_attempt(key).unwrap();
+            turn.is_some_and(|t| t.attempts == n)
+        });
+        assert!(rig.host.wait_idle(T));
+    };
+    attempts(1);
+    for n in 2..=3 {
+        clock.advance(240_000);
+        assert_eq!(rig.host.poll_outage_replays(), 1);
+        attempts(n);
+    }
+    let texts = rec.texts();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("> Is the table booked?"), "{texts:?}");
+    for call in &calls {
+        assert!(texts[0].contains(call), "{call} is missing: {texts:?}");
+    }
+    client.shutdown();
+}

@@ -6,8 +6,9 @@
 //! after its last step. A call cut off while it ran is never run again here. It is answered from
 //! its receipt when it left one, and otherwise the agent is told its outcome is unknown.
 
-use crate::{Delivered, TurnRequest, deliveries, hands::tools};
-use ouro_arc::ArcStore;
+use crate::hands::{outbound_record::keep_sends_of_hidden, tools};
+use crate::{Delivered, TurnRequest, deliveries};
+use ouro_arc::{ArcStore, SessionHistoryTail};
 use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
 use ouro_core::turn::GO_ON;
@@ -26,11 +27,15 @@ pub(crate) const REFUSED: &str = "model refused the turn";
 
 /// A refusal can hide a whole span, including messages with no id. Use the full projection
 /// for affected histories and for notes, which have independent receipt rules.
-pub(crate) fn needs_projection(store: &ArcStore, ids: &[String]) -> ouro_arc::Result<bool> {
-    if ids.iter().any(|id| id.starts_with(NOTE_MARK)) {
+pub(crate) fn needs_projection(
+    store: &ArcStore,
+    tail: &SessionHistoryTail,
+) -> ouro_arc::Result<bool> {
+    if tail.ids.iter().any(|id| id.starts_with(NOTE_MARK)) {
         return Ok(true);
     }
-    let keys: Vec<_> = ids.iter().filter_map(|id| id.strip_prefix(MARK)).collect();
+    let opened = tail.ids.iter().filter_map(|id| id.strip_prefix(MARK));
+    let keys: Vec<_> = opened.chain(tail.cut_from.as_deref()).collect();
     Ok(!store.refused_keys(&keys)?.is_empty())
 }
 
@@ -44,13 +49,14 @@ pub(crate) fn needs_journal(message: &Message) -> bool {
 
 /// Checkpoints can predate the refusal. Project the journal's decision on every read,
 /// rather than relying on a second, fallible history write. A later attempt may follow
-/// unrelated turns in the same session, so each opening starts a new span.
-pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_arc::Result<()> {
-    let keys: Vec<_> = history.iter().filter_map(turn_key).collect();
+/// unrelated turns in the same session, so each opening starts a new span. What another session
+/// sent the chat meanwhile stays, even when only a hidden turn's steps hold it.
+pub(crate) fn hide_refused(store: &ArcStore, history: &mut Vec<Message>) -> ouro_arc::Result<()> {
+    let keys: Vec<_> = history.iter().filter_map(turn_from_here).collect();
     let refused = store.refused_keys(&keys)?;
     let mut hidden = false;
-    for message in history {
-        if let Some(key) = turn_key(message) {
+    for message in history.iter_mut() {
+        if let Some(key) = turn_from_here(message) {
             hidden = refused.contains(key);
         }
         let suppress = match message.id.as_deref() {
@@ -61,6 +67,7 @@ pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_ar
             message.removed = Some(REFUSED.into());
         }
     }
+    keep_sends_of_hidden(history);
     Ok(())
 }
 
@@ -68,13 +75,18 @@ pub(crate) fn turn_key(message: &Message) -> Option<&str> {
     message.id.as_deref()?.strip_prefix(MARK)
 }
 
+/// The turn whose messages start here: its opening, or what a trim left of it.
+pub(crate) fn turn_from_here(message: &Message) -> Option<&str> {
+    turn_key(message).or(message.cut_from.as_deref())
+}
+
 /// The pending file can be gone by the next attempt. Recover only the IDs
 /// checkpointed with this turn, even if another turn ran between attempts.
 pub(crate) fn restore_read_notes(history: &[Message], key: &str, cancel: &ouro_core::CancelToken) {
     let mut own = false;
     for message in history {
-        if let Some(opening) = turn_key(message) {
-            own = opening == key;
+        if let Some(turn) = turn_from_here(message) {
+            own = turn == key;
         }
         if own {
             for id in &message.read_notes {
@@ -140,6 +152,47 @@ pub(crate) fn span(history: &[Message], key: &str) -> Option<(usize, usize, usiz
         .skip(latest)
         .position(|m| marked(m) == Some(false));
     Some((start, latest, later.map_or(history.len(), |n| latest + n)))
+}
+
+/// How much of the front of `history` earlier trims left out of requests.
+pub(crate) fn left_out(history: &[Message]) -> usize {
+    history
+        .iter()
+        .rposition(|m| m.left_out)
+        .map_or(0, |i| i + 1)
+}
+
+/// Moves each send that a later save put among the messages requests leave out to right after them,
+/// where a trim leaves what it keeps. No trim left it out, and the person has it.
+pub(crate) fn keep_sends_in_sight(history: &mut [Message]) {
+    let marked = left_out(history);
+    // Sorting is stable, so each side keeps its order.
+    history[..marked].sort_by_key(|m| m.proactive_outbound && !m.left_out);
+}
+
+/// How much of `history` before `own` a trim may take out of the saved chat: what came before the
+/// first turn that may still go on. It needs its message, who wrote it and every step it took, or
+/// it would do them again.
+pub(crate) fn before_waiting(
+    store: &ArcStore,
+    history: &[Message],
+    own: usize,
+    now_ms: u64,
+) -> ouro_arc::Result<usize> {
+    let older = &history[..own];
+    let steps = older.iter().filter(|m| m.role == Role::Assistant);
+    let names = older.iter().filter_map(turn_key);
+    let names: Vec<_> = names.chain(steps.filter_map(|m| m.id.as_deref())).collect();
+    let mut waiting = store.waiting(&names, now_ms)?;
+    for (i, m) in older.iter().enumerate() {
+        if m.id.as_ref().is_some_and(|id| waiting.contains(id))
+            && let Some(key) = older.get(opened(&older[..=i])).and_then(turn_key)
+        {
+            waiting.insert(key.to_owned());
+        }
+    }
+    let waits = |m: &Message| turn_key(m).is_some_and(|key| waiting.contains(key));
+    Ok(older.iter().position(waits).unwrap_or(own))
 }
 
 /// Only the interrupted step's own send can keep this turn waiting. A previous
@@ -372,7 +425,11 @@ pub(crate) fn find(
                 }
             });
         }
-        history.insert(at + 1, Message::user(results));
+        let mut answer = Message::user(results);
+        // A trim may have left the call out since. Requests start after the last such message, so
+        // an unmarked answer would go out without its call.
+        answer.left_out = history[at].left_out;
+        history.insert(at + 1, answer);
         added = Some(at + 1);
         end += 1;
     }
@@ -432,6 +489,74 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ArcStore::open_bundle(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn a_trim_keeps_a_turn_that_may_still_go_on() {
+        let (_dir, store) = store();
+        let sense = json!({"sense_id": "imessage"});
+        let turns = [("done", &sense), ("client", &json!({})), ("waits", &sense)];
+        const DAY: u64 = 24 * 60 * 60 * 1000;
+        let mut history = Vec::new();
+        for (key, payload) in turns {
+            let event = ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: key,
+                payload,
+            };
+            store.record_inbound(&event, 1).unwrap();
+            store.begin_turn(key, 3, 1).unwrap();
+            store.fail_turn(key, "offline", 3).unwrap();
+            history.push(opening("book it", key));
+            history.push(Message::assistant_text("On it."));
+        }
+        store.complete_turn("done").unwrap();
+        history.push(Message::user_text("mine"));
+        let before = |own, now| before_waiting(&store, &history, own, now).unwrap();
+        assert_eq!(before(6, DAY), 2);
+        // The turn that runs now isn't one it waits for.
+        assert_eq!(before(2, DAY), 2);
+        // Nothing may ever try them again.
+        assert_eq!(before(6, DAY + 2), 6);
+        store.complete_turn("client").unwrap();
+        assert_eq!(before(6, DAY), 4);
+        store.complete_turn("waits").unwrap();
+        assert_eq!(before(6, DAY), 6);
+    }
+
+    /// The turn that was told of it was refused after a trim had marked that turn.
+    #[test]
+    fn a_send_saved_among_what_requests_leave_out_is_seen_again() {
+        let left = |text: &str| Message {
+            left_out: true,
+            ..Message::user_text(text)
+        };
+        let sent = Message::assistant_text("sent").with_proactive_outbound();
+        let mut history = vec![left("one"), sent, left("two"), Message::user_text("now")];
+        keep_sends_in_sight(&mut history);
+        let texts: Vec<_> = history.iter().map(Message::text).collect();
+        assert_eq!(texts, ["one", "two", "sent", "now"]);
+        assert_eq!(left_out(&history), 2);
+    }
+
+    #[test]
+    fn an_answer_to_a_cut_off_call_stays_with_the_call_a_trim_left_out() {
+        let (_dir, store) = store();
+        for trimmed in [true, false] {
+            let mut history = vec![
+                opening("book it", "k"),
+                call("call_0", "bash", json!({"command": "book"})),
+                opening("anything new?", "later"),
+            ];
+            for message in &mut history[..2] {
+                message.left_out = trimmed;
+            }
+            let Found::Steps { added, .. } = found(&store, &mut history) else {
+                panic!("the turn goes on from its steps");
+            };
+            assert_eq!(added, Some(2));
+            assert_eq!(left_out(&history), if trimmed { 3 } else { 0 });
+        }
     }
 
     #[test]

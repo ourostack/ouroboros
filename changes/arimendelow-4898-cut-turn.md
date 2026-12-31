@@ -1,0 +1,1 @@
+When a chat's old history is trimmed in the middle of an unfinished reply and that reply is then refused, the refused text stays hidden. Before, the part left after the trim could show again. A message the agent had sent there from another session also keeps its place, instead of coming back after everything said since.

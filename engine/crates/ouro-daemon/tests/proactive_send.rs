@@ -15,8 +15,8 @@ use ouro_mind::LaneName;
 use ouro_sense_host::host::Host;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams, NullSink,
-    OutboundParams, ReactionParams, RpcError, SenseClient, SenseHandler, code,
+    AttachmentRef, Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams,
+    NullSink, OutboundParams, ReactionParams, RpcError, SenseClient, SenseHandler, code,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -704,7 +704,7 @@ fn rest_reacts_in_its_own_chat_to_the_message_it_names_and_never_sends_text() {
 
 /// A daemon serving the Control API, with an `imessage` plugin connected to its sense host.
 struct World {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     root: PathBuf,
     daemon: Arc<Daemon>,
     model: Arc<SeeingModel>,
@@ -772,7 +772,7 @@ impl World {
         let outbox = Arc::new(Outbox::default());
         let plugin = connect(&host, sense, &token, Arc::clone(&outbox));
         Self {
-            _dir: dir,
+            dir,
             root,
             daemon,
             model,
@@ -826,6 +826,16 @@ impl World {
 
     /// Whether the host accepts what `sender` writes, now journaled.
     fn deliver_from(&self, sender: &str, conversation_id: &str, text: &str) -> bool {
+        self.deliver_with(sender, conversation_id, text, Vec::new())
+    }
+
+    fn deliver_with(
+        &self,
+        sender: &str,
+        conversation_id: &str,
+        text: &str,
+        attachments: Vec<AttachmentRef>,
+    ) -> bool {
         let plugin = self.plugin.as_ref().unwrap();
         let ack = plugin
             .send_inbound(&InboundParams {
@@ -836,7 +846,7 @@ impl World {
                 sender_external_id: sender.into(),
                 sent_at: 1_000,
                 content_blocks: vec![ContentBlock::Text { text: text.into() }],
-                attachments: Vec::new(),
+                attachments,
                 transport_meta: Value::Null,
             })
             .unwrap();
@@ -3125,6 +3135,43 @@ fn an_approval_nobody_answers_tells_its_job() {
             .ari_says("approve 101")
             .contains("approved and denied nothing")
     );
+}
+
+#[test]
+fn a_job_hears_that_nobody_answered_though_its_chat_talks_first() {
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    clock.advance(16 * 60 * 1000);
+    world.ari_says("Is it raining?");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    let job = world.job_said("dinner");
+    assert!(job.contains("Nobody answered in time"), "{job}");
+    assert!(job.contains("Done with the table."), "it went on: {job}");
+}
+
+#[test]
+fn a_clean_start_hears_that_the_job_has_the_answer() {
+    let (world, clock, _scheduler) = waiting_jobs(&["dinner"]);
+    let host = world.daemon.sense_host().unwrap();
+    // What the message decided can't be read, however often it is tried.
+    let next = world.keys.load(Ordering::SeqCst);
+    let store = world.daemon.arc_store().unwrap();
+    let decision = format!("decisions:turn:imessage:imessage:inbound-{next}");
+    store
+        .save_side_effect_payload(&decision, &json!({"kind": "approval"}))
+        .unwrap();
+    assert!(world.deliver_from(FAMILY_PHONE, "ari", "approve 101"));
+    assert!(host.wait_idle(WAIT));
+    for _ in 1..3 {
+        clock.advance(240_000);
+        assert_eq!(host.poll_outage_replays(), 1);
+        assert!(host.wait_idle(WAIT));
+    }
+    let requests = world.model.requests.lock().unwrap();
+    let told = requests.iter().flat_map(|r| &r.messages).map(|m| m.text());
+    let told: Vec<_> = told.filter(|t| t.contains("> approve 101")).collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("goes on in its own session"), "{told:?}");
 }
 
 mod handed_sends;

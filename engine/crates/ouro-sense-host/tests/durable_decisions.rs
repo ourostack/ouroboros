@@ -419,6 +419,8 @@ impl ModelExecutor for ShipModel {
 #[derive(Default)]
 struct DeployTool {
     runs: AtomicUsize,
+    /// A run that has this goes on only once it hears from it.
+    hold: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl ToolExecutor for DeployTool {
@@ -434,6 +436,10 @@ impl ToolExecutor for DeployTool {
             return ToolOutcome::error("refused: not approved");
         }
         let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        let hold = self.hold.lock().unwrap().take();
+        if let Some(go) = hold {
+            go.recv().unwrap();
+        }
         let release = call.input["release"].as_str().unwrap_or("unknown");
         ToolOutcome::ok(format!("deployed {release}, run {run}"))
     }
@@ -1457,10 +1463,18 @@ impl ModelExecutor for CrashableShipModel {
                         .unwrap();
                 } else {
                     let mut claimed = current.checkpoint;
-                    let ApprovalStage::Executed { claim_id, .. } = &mut claimed.stage else {
+                    let ApprovalStage::Executed {
+                        claim_id,
+                        owner_host,
+                        lease_expires_at_ms,
+                        ..
+                    } = &mut claimed.stage
+                    else {
                         panic!("tool was not committed before takeover");
                     };
                     *claim_id = "other-owner".into();
+                    *owner_host = "elsewhere".into();
+                    *lease_expires_at_ms = START_MS + 24 * 60 * 60 * 1000;
                     assert!(
                         winner
                             .compare_and_swap_approval(current.generation, &claimed)
@@ -1772,25 +1786,195 @@ fn crash_after_checkpoint_consumed(how: Approve) {
 
 #[test]
 fn a_refusal_survives_retirement_before_the_host_records_resume() {
+    check_retired_refusal(None, 3);
+}
+
+#[test]
+fn a_retired_refusal_that_cannot_be_read_is_looked_at_again() {
+    for attempts in [3, 2] {
+        check_retired_refusal(Some("retired_refusal"), attempts);
+    }
+}
+
+#[test]
+fn a_retired_refusal_that_cannot_be_saved_is_looked_at_again() {
+    for attempts in [3, 2] {
+        check_retired_refusal(Some("refusal_not_recorded"), attempts);
+    }
+}
+
+/// Too late for an answer, but the refusal is still told.
+#[test]
+fn a_refusal_that_a_sense_was_away_for_is_told_when_it_comes_back() {
     let dir = tempfile::tempdir().unwrap();
-    let sessions = dir.path().join("sessions");
     let clock = Arc::new(ManualClock::new(START_MS));
     let tool = Arc::new(DeployTool::default());
-    let runner = |crash| {
-        DiskCoreRunner::new(
-            ArcStore::open_bundle(dir.path()).unwrap(),
-            sessions.clone(),
-            tool.clone(),
-            clock.clone(),
-            crash,
+    refused_then_crashed(dir.path(), &clock, &tool);
+    clock.advance(24 * 3_600_000);
+    let after = disk_runner(dir.path(), &clock, &tool, ResumeCrash::None);
+    let host = host_on(dir.path(), &clock, after.clone());
+    let (client, rec) = connected(&host);
+    wait_for("the refusal to be told", || !rec.texts().is_empty());
+    assert!(host.host.wait_idle(T));
+    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    assert_eq!(turn(&host, "m2").0, TurnStatus::Completed);
+    assert_eq!(after.resumes(), 0);
+    assert!(after.model.inner.asked.lock().unwrap().is_empty());
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    stop(host, client);
+}
+
+/// A retry that can't be claimed, started or put off once is still made without a reconnect.
+#[test]
+fn a_retry_the_store_fails_once_is_made_later() {
+    for (stage, blocked) in [
+        ("claimed", "pending"),
+        ("started", "running"),
+        ("put off", "pending"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let tool = Arc::new(DeployTool::default());
+        refused_then_crashed(dir.path(), &clock, &tool);
+        let after = disk_runner(dir.path(), &clock, &tool, ResumeCrash::None);
+        let host = host_on(dir.path(), &clock, after.clone());
+        let db = rusqlite::Connection::open(host.store.path()).unwrap();
+        // The store refuses what isn't JSON; a damaged record reads the same.
+        db.pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        let resumed = format!("decisions:resumed:{}", turn_key("m2"));
+        let block = format!(
+            "CREATE TRIGGER unsaved BEFORE UPDATE ON turn_attempts \
+             WHEN NEW.status = '{blocked}' AND (OLD.status = 'running' OR '{stage}' <> 'put off') \
+             BEGIN SELECT RAISE(ABORT, 'busy'); END"
+        );
+        db.execute(
+            "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, '?')",
+            [&*resumed],
         )
-    };
-    let before = runner(ResumeCrash::AfterCheckpointConsumed);
+        .unwrap();
+        if stage == "put off" {
+            db.execute_batch(&block).unwrap();
+        }
+        let (client, rec) = connected(&host);
+        wait_for("the store to fail", || {
+            !host_events(&host, "decision_store_failed").is_empty()
+        });
+        assert!(host.host.wait_idle(T), "{stage}");
+        if stage != "put off" {
+            db.execute_batch(&block).unwrap();
+            clock.advance(3_600_000);
+            host.host.poll_outage_replays();
+            assert!(host.host.wait_idle(T), "{stage}");
+        }
+        db.execute_batch("DROP TRIGGER unsaved").unwrap();
+        db.execute(
+            "DELETE FROM side_effect_payloads WHERE idempotency_key = ?1",
+            [&*resumed],
+        )
+        .unwrap();
+        assert!(rec.texts().is_empty(), "{stage}: {:?}", rec.texts());
+        clock.advance(3_600_000);
+        assert_eq!(host.host.poll_outage_replays(), 1, "{stage}");
+        assert!(host.host.wait_idle(T), "{stage}");
+        assert_eq!(turn(&host, "m2").0, TurnStatus::Completed, "{stage}");
+        assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+        assert_eq!(after.resumes(), 0, "{stage}");
+        assert!(after.model.inner.asked.lock().unwrap().is_empty());
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "{stage}");
+        stop(host, client);
+    }
+}
+
+/// Each read a replay makes before it gets to the refusal.
+#[test]
+fn a_replay_that_cannot_read_an_earlier_fact_still_tells_of_the_refusal() {
+    let facts = ["turn", "refusal_stop", "resumed", "resuming", "interrupted"];
+    for (fact, attempts) in facts.map(|fact| (fact, 3)).into_iter().chain([
+        ("refusal_stop", 2),
+        ("resumed", 2),
+        ("resuming", 2),
+        ("interrupted", 2),
+    ]) {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let tool = Arc::new(DeployTool::default());
+        refused_then_crashed(dir.path(), &clock, &tool);
+        let after = disk_runner(dir.path(), &clock, &tool, ResumeCrash::None);
+        let host = host_on_with_attempts(dir.path(), &clock, after.clone(), attempts);
+        let db = rusqlite::Connection::open(host.store.path()).unwrap();
+        // The store refuses what isn't JSON; a damaged record reads the same.
+        db.pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        let key = format!("decisions:{fact}:{}", turn_key("m2"));
+        let saved = host.store.side_effect_payload(&key).unwrap();
+        // An approval without its fields, or not JSON at all.
+        let broken = if fact == "turn" {
+            r#"{"kind":"approval"}"#
+        } else {
+            "?"
+        };
+        db.execute(
+            "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2) \
+             ON CONFLICT(idempotency_key) DO UPDATE SET payload = ?2",
+            [&*key, broken],
+        )
+        .unwrap();
+        let (client, rec) = connected(&host);
+        wait_for("the store to fail", || {
+            !host_events(&host, "decision_store_failed").is_empty()
+        });
+        assert!(host.host.wait_idle(T), "{fact}");
+        assert!(rec.texts().is_empty(), "{fact}: {:?}", rec.texts());
+        match saved {
+            Some(saved) => db.execute(
+                "UPDATE side_effect_payloads SET payload = ?2 WHERE idempotency_key = ?1",
+                [&*key, &*saved.to_string()],
+            ),
+            None => db.execute(
+                "DELETE FROM side_effect_payloads WHERE idempotency_key = ?1",
+                [&*key],
+            ),
+        }
+        .unwrap();
+        // The sense stays connected, so only a booked replay looks again.
+        clock.advance(3_600_000);
+        assert_eq!(host.host.poll_outage_replays(), 1, "{fact} {attempts}");
+        assert!(host.host.wait_idle(T), "{fact}");
+        assert_eq!(turn(&host, "m2").0, TurnStatus::Completed, "{fact}");
+        assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+        assert_eq!(after.resumes(), 0, "{fact}");
+        assert!(after.model.inner.asked.lock().unwrap().is_empty());
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "{fact}");
+        assert_eq!(host.store.list_scheduled_tasks().unwrap().len(), 1);
+        stop(host, client);
+    }
+}
+
+fn disk_runner(
+    dir: &Path,
+    clock: &Arc<ManualClock>,
+    tool: &Arc<DeployTool>,
+    crash: ResumeCrash,
+) -> Arc<DiskCoreRunner> {
+    DiskCoreRunner::new(
+        ArcStore::open_bundle(dir).unwrap(),
+        dir.join("sessions"),
+        tool.clone(),
+        clock.clone(),
+        crash,
+    )
+}
+
+/// A host whose model refuses after the step `m2` approved, and that dies before it can say so.
+/// Returns the approval's ID.
+fn refused_then_crashed(dir: &Path, clock: &Arc<ManualClock>, tool: &Arc<DeployTool>) -> String {
+    let before = disk_runner(dir, clock, tool, ResumeCrash::AfterCheckpointConsumed);
     before
         .model
         .refuse_on_post_tool
         .store(true, Ordering::SeqCst);
-    let first = host_on(dir.path(), &clock, before.clone());
+    let first = host_on(dir, clock, before.clone());
     let (client, rec) = connected(&first);
     first
         .store
@@ -1844,10 +2028,55 @@ fn a_refusal_survives_retirement_before_the_host_records_resume() {
     assert_eq!(rec.texts().len(), 1);
     stop(first, client);
     drop(before);
+    id
+}
 
-    let after = runner(ResumeCrash::None);
-    let second = host_on(dir.path(), &clock, after.clone());
+/// `fails` names what the store can't do the first time the restarted host needs it. The host
+/// gives a turn up after `attempts`; the first was the one that crashed.
+fn check_retired_refusal(fails: Option<&str>, attempts: u32) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let tool = Arc::new(DeployTool::default());
+    let id = refused_then_crashed(dir.path(), &clock, &tool);
+    let after = disk_runner(dir.path(), &clock, &tool, ResumeCrash::None);
+    let second = host_on_with_attempts(dir.path(), &clock, after.clone(), attempts);
+    let refusal = format!("approval_refusal:{id}");
+    let db = rusqlite::Connection::open(second.store.path()).unwrap();
+    let write = |payload: &str| {
+        let sql = "UPDATE side_effect_payloads SET payload = ?2 WHERE idempotency_key = ?1";
+        assert_eq!(db.execute(sql, [&*refusal, payload]).unwrap(), 1);
+    };
+    match fails {
+        Some("retired_refusal") => write("7"),
+        Some(_) => db
+            .execute_batch(
+                "CREATE TRIGGER unsaved BEFORE INSERT ON control_flags \
+                 WHEN NEW.name LIKE 'turn-refused:%' \
+                 BEGIN SELECT RAISE(ABORT, 'busy'); END",
+            )
+            .unwrap(),
+        None => {}
+    }
     let (client, rec) = connected(&second);
+    if let Some(what) = fails {
+        wait_for("the store to fail", || {
+            let failed = |event, name| {
+                let events = host_events(&second, event);
+                events.iter().any(|e| attr(e, name) == what)
+            };
+            failed("decision_store_failed", "step") || failed("alert", "kind")
+        });
+        assert!(second.host.wait_idle(T));
+        assert_eq!(turn(&second, "m2"), (TurnStatus::Running, 2));
+        assert!(rec.texts().is_empty());
+        // Nobody reads what was refused while it waits.
+        assert!(second.store.turn_refused(&turn_key("m1")).unwrap());
+        // The sense stays connected, so only the booked replay looks again.
+        write("\"safety\"");
+        db.execute_batch("DROP TRIGGER IF EXISTS unsaved").unwrap();
+        clock.advance(3_600_000);
+        second.host.poll_outage_replays();
+    }
     wait_for("the approval reply is settled", || {
         turn(&second, "m2").0 == TurnStatus::Completed
     });
@@ -2294,6 +2523,411 @@ fn a_crash_before_tool_execution_resumes_and_executes_approved_tool_once() {
     assert_eq!(keys(&rec), vec![format!("out:{}:1", turn_key("m2"))]);
     assert_eq!(turn(&second, "m2"), (TurnStatus::Completed, 2));
     stop(second, client);
+}
+
+#[test]
+fn an_approval_that_crashes_on_its_last_attempt_is_let_go() {
+    for (crash, runs, came_of_it) in [
+        (ResumeCrash::BeforeTool, 0, ApprovalDisposition::Cancelled),
+        (
+            ResumeCrash::DuringPostToolModel,
+            1,
+            ApprovalDisposition::Executed,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let tool = Arc::new(DeployTool::default());
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let sessions = dir.path().join("sessions");
+        let runner = DiskCoreRunner::new(store, sessions, tool.clone(), clock.clone(), crash);
+        let rig = host_on_with_attempts(dir.path(), &clock, runner, 1);
+        let (client, _rec) = connected(&rig);
+        client.send_inbound(&dm("m1", "ship v7")).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        let id = rig.store.list_approvals(None).unwrap()[0].id.clone();
+
+        client.send_inbound(&dm("m2", "1")).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        assert_eq!(turn(&rig, "m2"), (TurnStatus::Abandoned, 1));
+        assert_eq!(tool.runs.load(Ordering::SeqCst), runs);
+        let left = rig.store.get_approval_checkpoint_and_disposition(&id);
+        assert_eq!(left.unwrap(), (None, Some(came_of_it)));
+        stop(rig, client);
+    }
+}
+
+/// An approval as the store holds it, for `chat-dm:c1`.
+fn stored_approval(id: &str, stage: ApprovalStage, expires_at_ms: u64) -> ApprovalCheckpoint {
+    let call = ToolCall {
+        id: "call-1".into(),
+        name: "deploy".into(),
+        input: json!({}),
+    };
+    let mut cp = ApprovalCheckpoint::new(
+        &SeqRng::default(),
+        "testagent",
+        "chat-dm:c1",
+        &call,
+        START_MS,
+        expires_at_ms - START_MS,
+        0,
+        Vec::new(),
+    );
+    cp.id = id.into();
+    cp.stage = stage;
+    cp
+}
+
+fn held(owner_host: &str, lease_expires_at_ms: u64) -> (ApprovalStage, ApprovalStage) {
+    let (owner_pid, owner_host) = (1, owner_host.to_string());
+    let claim_id = "their-claim".to_string();
+    (
+        ApprovalStage::Executing {
+            approved: true,
+            owner_pid,
+            owner_host: owner_host.clone(),
+            claim_id: claim_id.clone(),
+            lease_expires_at_ms,
+        },
+        ApprovalStage::Expiring {
+            owner_pid,
+            owner_host,
+            claim_id,
+            lease_expires_at_ms,
+            preserved_disposition: None,
+            preserved_results: Vec::new(),
+            expiring_role: None,
+        },
+    )
+}
+
+/// Records that the turn of message `key` answered approval `id`.
+fn answered(store: &ArcStore, key: &str, id: &str, approved: bool) {
+    let key = turn_key(key);
+    let payload = json!({"sense_id": "chat", "key": key, "params": dm("x", "thanks")});
+    let event = InboundEvent {
+        transport: "chat-dm",
+        idempotency_key: &key,
+        payload: &payload,
+    };
+    store.record_inbound(&event, START_MS).unwrap();
+    let decided = json!({
+        "kind": "approval", "session_id": "chat-dm:c1", "checkpoint_id": id, "digest": "d",
+        "approved": approved, "actor_trust": "family", "summary": "Run `deploy`",
+    });
+    store
+        .save_side_effect_payload(&format!("decisions:turn:{key}"), &decided)
+        .unwrap();
+}
+
+/// What became of each approval once a chat has had a turn.
+fn after_a_turn(rig: &Rig, client: &SenseClient, n: u32) -> impl Fn(&str) -> Left + use<> {
+    client
+        .send_inbound(&dm(&format!("later-{n}"), "hello"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(rig));
+    let store = rig.store.clone();
+    move |id| {
+        let left = store.get_approval_checkpoint_and_disposition(id).unwrap();
+        (left.0.is_some(), left.1)
+    }
+}
+
+/// Whether the approval is still open, and what came of it.
+type Left = (bool, Option<ApprovalDisposition>);
+
+const OPEN: Left = (true, None);
+
+fn talker() -> Arc<FnRunner> {
+    FnRunner::new(|_, _| TurnReply::Text("Hello.".into()))
+}
+
+#[test]
+fn an_approval_nobody_will_take_further_is_closed_and_every_other_one_stays_open() {
+    use ApprovalDisposition::{Cancelled, Denied, Expired, InterruptedUnknown};
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS + 60_000));
+    let later = START_MS + 900_000;
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let put = |id: &str, stage: ApprovalStage, expires_at_ms: u64| {
+        store
+            .put(&stored_approval(id, stage, expires_at_ms))
+            .unwrap();
+    };
+    let lease = START_MS + 300_000;
+    let ((theirs, theirs_expiring), (_, dead_expiring)) = (held("elsewhere", lease), held("", 0));
+    put("unanswered", ApprovalStage::Pending, later);
+    put("expired", ApprovalStage::Pending, START_MS + 1);
+    put("answered-elsewhere", held("", 0).0, START_MS + 1);
+    put("expiring-dead", dead_expiring, START_MS + 1);
+    put("expiring-elsewhere", theirs_expiring, START_MS + 1);
+    for (id, stage, approved) in [
+        ("allowed", ApprovalStage::Pending, true),
+        ("denied", ApprovalStage::Pending, false),
+        ("cut-off", held("", 0).0, true),
+        ("held-elsewhere", theirs, true),
+    ] {
+        put(id, stage, later);
+        answered(&store, id, id, approved);
+        store.fail_turn(&turn_key(id), "gave up", 0).unwrap();
+    }
+    // Abandoned while the host was away: the first turn after it starts finds them.
+    let rig = host_on(dir.path(), &clock, talker());
+    let (client, _rec) = connected(&rig);
+    let left = after_a_turn(&rig, &client, 1);
+    for (id, expected) in [
+        ("unanswered", OPEN),
+        ("expired", (false, Some(Expired))),
+        ("answered-elsewhere", (false, Some(InterruptedUnknown))),
+        ("expiring-dead", (false, Some(Expired))),
+        ("expiring-elsewhere", OPEN),
+        ("allowed", (false, Some(Cancelled))),
+        ("denied", (false, Some(Denied))),
+        ("cut-off", (false, Some(InterruptedUnknown))),
+        ("held-elsewhere", OPEN),
+    ] {
+        assert_eq!(left(id), expected, "{id}");
+    }
+
+    // Their claim runs out, and the last approval reaches its end.
+    clock.advance(later);
+    let left = after_a_turn(&rig, &client, 2);
+    for (id, expected) in [
+        ("unanswered", (false, Some(Expired))),
+        ("expiring-elsewhere", (false, Some(Expired))),
+        ("held-elsewhere", (false, Some(InterruptedUnknown))),
+    ] {
+        assert_eq!(left(id), expected, "{id}");
+    }
+    stop(rig, client);
+}
+
+#[test]
+fn an_approval_asked_for_by_a_step_whose_turn_ended_goes_with_it_unless_its_card_is_out() {
+    for shown in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS + 60_000));
+        let later = START_MS + 900_000;
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let done = ApprovalStage::executed_unowned(
+            true,
+            vec![Block::tool_result("call-1", "done", false)],
+            false,
+            Some(ApprovalDisposition::Executed),
+        );
+        store.put(&stored_approval("first", done, later)).unwrap();
+        let mut next = stored_approval("next", ApprovalStage::Pending, later);
+        next.predecessor_id = Some("first".into());
+        store.put(&next).unwrap();
+        answered(&store, "m2", "first", true);
+        store.fail_turn(&turn_key("m2"), "gave up", 0).unwrap();
+        if shown {
+            seed_card(&store, 1, seeded_approval("chat-dm:c1", "next", later));
+            store.incr_counter("decisions:opened", 1).unwrap();
+        }
+        let rig = host_on(dir.path(), &clock, talker());
+        let (client, _rec) = connected(&rig);
+        let left = after_a_turn(&rig, &client, 1);
+        if shown {
+            assert_eq!((left("first"), left("next")), (OPEN, OPEN));
+        } else {
+            assert_eq!(left("first"), (false, Some(ApprovalDisposition::Executed)));
+            assert_eq!(left("next"), (false, Some(ApprovalDisposition::Cancelled)));
+        }
+        stop(rig, client);
+    }
+}
+
+#[test]
+fn an_approval_whose_answer_waits_for_another_try_stays_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let rig = host_on(dir.path(), &clock, talker());
+    let (client, _rec) = connected(&rig);
+    let soon = stored_approval("waiting", ApprovalStage::Pending, START_MS + 900_000);
+    store.put(&soon).unwrap();
+    answered(&store, "m2", "waiting", true);
+    clock.advance(1_000_000);
+    let left = after_a_turn(&rig, &client, 1);
+    assert_eq!(left("waiting"), OPEN);
+    store.fail_turn(&turn_key("m2"), "gave up", 0).unwrap();
+    let left = after_a_turn(&rig, &client, 2);
+    assert_eq!(
+        left("waiting"),
+        (false, Some(ApprovalDisposition::Cancelled))
+    );
+    stop(rig, client);
+}
+
+#[test]
+fn an_approval_at_work_through_another_door_stays_open_past_its_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let tool = Arc::new(DeployTool::default());
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let sessions = dir.path().join("sessions");
+    let runner = DiskCoreRunner::new(
+        store,
+        sessions,
+        tool.clone(),
+        clock.clone(),
+        ResumeCrash::None,
+    );
+    let rig = host_on(dir.path(), &clock, runner.clone());
+    let (client, _rec) = connected(&rig);
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    let cp = rig.store.list_approvals(None).unwrap().remove(0);
+
+    let (go, hold) = mpsc::channel();
+    *tool.hold.lock().unwrap() = Some(hold);
+    let decision = ApprovalDecision {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+        sender: None,
+        group: None,
+        reply_to: None,
+    };
+    let session = cp.session_id.clone();
+    let door = std::thread::spawn(move || runner.resume(&session, &decision, &CancelToken::new()));
+    wait_for("the approved step to begin", || {
+        tool.runs.load(Ordering::SeqCst) == 1
+    });
+    clock.advance(1_000_000);
+    let mut elsewhere = dm("m2", "hello");
+    elsewhere.conversation_id = "c2".into();
+    client.send_inbound(&elsewhere).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    let read = |id: &str| {
+        rig.store
+            .get_approval_checkpoint_and_disposition(id)
+            .unwrap()
+    };
+    let (open, came_of_it) = read(&cp.id);
+    assert!(open.is_some());
+    assert_eq!(came_of_it, None);
+
+    go.send(()).unwrap();
+    let said = door.join().unwrap();
+    assert_eq!(said, TurnReply::Text("Shipped: deployed v7, run 1".into()));
+    assert_eq!(read(&cp.id), (None, Some(ApprovalDisposition::Executed)));
+    stop(rig, client);
+}
+
+#[test]
+fn an_approval_answered_as_the_daemon_stops_waits_for_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let mut runner = approval_runner();
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(|_| TurnReply::Deferred);
+    let first = host_on(dir.path(), &clock, runner);
+    let (client, _rec) = connected(&first);
+    let asked = stored_approval("cp1", ApprovalStage::Pending, START_MS + 900_000);
+    first.store.put(&asked).unwrap();
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    client.send_inbound(&dm("m2", "1")).unwrap();
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    assert_eq!(turn(&first, "m2").0, TurnStatus::Pending);
+    assert_eq!(first.store.list_approvals(None).unwrap().len(), 1);
+    stop(first, client);
+
+    let second = host_on(dir.path(), &clock, approval_runner());
+    let (client, rec) = connected(&second);
+    wait_for("the answer to be acted on", || {
+        turn(&second, "m2").0 == TurnStatus::Completed
+    });
+    assert_eq!(rec.texts(), ["approved=true"]);
+    stop(second, client);
+}
+
+#[test]
+fn a_message_whose_decision_cannot_be_read_is_tried_again_and_then_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, echo_runner());
+    let (client, rec) = connected(&rig);
+    let key = format!("decisions:turn:{}", turn_key("m1"));
+    let unreadable = json!({"kind": "approval"});
+    rig.store
+        .save_side_effect_payload(&key, &unreadable)
+        .unwrap();
+    client.send_inbound(&dm("m1", "hello")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    for attempt in 1..3 {
+        assert_eq!(turn(&rig, "m1"), (TurnStatus::Pending, attempt));
+        assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+        // Nothing but its booked replay takes it up again: the sense stays connected.
+        clock.advance(240_000);
+        assert_eq!(rig.host.poll_outage_replays(), 1);
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    }
+    let (status, attempts) = turn(&rig, "m1");
+    assert!(
+        !matches!(status, TurnStatus::Pending | TurnStatus::Running),
+        "{status:?}"
+    );
+    assert_eq!(attempts, 3);
+    // Given up, a clean start answers what they wrote.
+    let texts = rec.texts();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("> hello"), "{texts:?}");
+    stop(rig, client);
+}
+
+#[test]
+fn a_clean_start_hears_that_a_press_on_a_card_had_no_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, echo_runner());
+    let (client, rec) = connected(&rig);
+    let key = format!("decisions:turn:{}", turn_key("m1"));
+    let unreadable = json!({"kind": "approval"});
+    rig.store
+        .save_side_effect_payload(&key, &unreadable)
+        .unwrap();
+    let mut press = dm("m1", "");
+    // A retry says how long ago this was.
+    press.sent_at = START_MS;
+    press.content_blocks = vec![ContentBlock::ApprovalAnswer {
+        request_id: "card-1".into(),
+        digest: "digest".into(),
+        decision: Decision::Granted,
+    }];
+    client.send_inbound(&press).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    for _ in 1..3 {
+        clock.advance(240_000);
+        assert_eq!(rig.host.poll_outage_replays(), 1);
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    }
+    let texts = rec.texts();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("it resumed an approval"), "{texts:?}");
+    assert!(!texts[0].contains("[Sent "), "{texts:?}");
+    stop(rig, client);
+}
+
+#[test]
+fn an_answer_a_refusal_ended_stays_ended_when_its_decision_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, echo_runner());
+    let (client, rec) = connected(&rig);
+    let unreadable = json!({"kind": "approval"});
+    for (fact, saved) in [("turn", &unreadable), ("refusal_stop", &json!({}))] {
+        let key = format!("decisions:{fact}:{}", turn_key("m1"));
+        rig.store.save_side_effect_payload(&key, saved).unwrap();
+    }
+    client.send_inbound(&dm("m1", "1")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(turn(&rig, "m1"), (TurnStatus::Completed, 1));
+    assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+    stop(rig, client);
 }
 
 fn host_on_with_attempts(

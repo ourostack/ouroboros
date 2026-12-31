@@ -5603,6 +5603,86 @@ fn derive_disposition_from_results(
         .unwrap_or(ApprovalDisposition::InterruptedUnknown)
 }
 
+/// What came of an approval that nobody will take further. `answer` is what the person said, if
+/// they answered it, for one whose step never began.
+pub fn spent_disposition(
+    cp: &ApprovalCheckpoint,
+    answer: Option<bool>,
+    now_ms: u64,
+) -> ApprovalDisposition {
+    match &cp.stage {
+        ApprovalStage::Expiring {
+            preserved_disposition,
+            ..
+        } => preserved_disposition.unwrap_or(ApprovalDisposition::Expired),
+        ApprovalStage::Pending => match answer {
+            Some(false) => ApprovalDisposition::Denied,
+            None if cp.expires_at_ms <= now_ms => ApprovalDisposition::Expired,
+            _ => ApprovalDisposition::Cancelled,
+        },
+        ApprovalStage::Executing { approved, .. } => {
+            derive_disposition_from_results(*approved, true, &[], &[], cp)
+        }
+        ApprovalStage::Executed {
+            approved,
+            results,
+            interrupted,
+            disposition,
+            ..
+        } => disposition.unwrap_or_else(|| {
+            derive_disposition_from_results(*approved, *interrupted, results, &[], cp)
+        }),
+    }
+}
+
+/// Who holds an approval, or has held it: whoever is on its stage, or for a pending one whoever
+/// is still finishing the approval before it.
+pub fn approval_owner(cp: &ApprovalCheckpoint) -> Option<ExecutionOwner> {
+    match &cp.stage {
+        ApprovalStage::Pending => cp.pending_hold.clone(),
+        ApprovalStage::Expiring {
+            owner_pid,
+            owner_host,
+            claim_id,
+            lease_expires_at_ms,
+            ..
+        }
+        | ApprovalStage::Executing {
+            owner_pid,
+            owner_host,
+            claim_id,
+            lease_expires_at_ms,
+            ..
+        }
+        | ApprovalStage::Executed {
+            owner_pid,
+            owner_host,
+            claim_id,
+            lease_expires_at_ms,
+            ..
+        } => Some(ExecutionOwner {
+            owner_pid: *owner_pid,
+            owner_host: owner_host.clone(),
+            claim_id: claim_id.clone(),
+            lease_expires_at_ms: *lease_expires_at_ms,
+            predecessor_id: None,
+        }),
+    }
+}
+
+/// Whether `owner` may still be at work.
+pub fn is_owner_live(owner: &ExecutionOwner, now_ms: u64) -> bool {
+    is_execution_owner_live(
+        owner.owner_pid,
+        &owner.owner_host,
+        &owner.claim_id,
+        owner.lease_expires_at_ms,
+        now_ms,
+        local_host_id(),
+        &is_os_pid_alive,
+    )
+}
+
 fn derive_successor_predecessor_disposition(
     approved: bool,
     successor: &ApprovalCheckpoint,
@@ -5974,6 +6054,8 @@ fn drive(
         for message in &mut req_messages {
             message.read_notes.clear();
             message.group_all_family = None;
+            message.cut_from = None;
+            message.left_out = false;
             message.pending_trim = None;
             message.wait = None;
         }

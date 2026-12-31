@@ -34,14 +34,14 @@ use crate::runner::{
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
 use ouro_arc::{
-    ApprovalStop, ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, InboundEvent,
-    InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision, ReplayTurn,
-    SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
+    ApprovalAnswerTurn, ApprovalStop, ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS,
+    InboundEvent, InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision,
+    ReplayTurn, SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
     SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery, TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
 use ouro_core::message::{request_pointer, stored_item};
-use ouro_core::policy::ApprovalStage;
+use ouro_core::policy::{ApprovalCheckpoint, ApprovalStage};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
@@ -965,6 +965,11 @@ pub struct HostParts {
     pub telemetry: Arc<dyn TelemetrySink>,
 }
 
+/// An approval nobody will take further, and what the person answered, if they did.
+struct Spent {
+    answer: Option<bool>,
+}
+
 struct Inner {
     config: HostConfig,
     auth: Authenticator,
@@ -1094,12 +1099,12 @@ enum Heard {
 }
 
 /// The message a recovery turn starts from: what failed, where in the request the provider
-/// pointed if it said, what the failed turn was asked and what it read later, and what the agent last
-/// sent in the chat.
+/// pointed if it said, what the failed turn was asked (with what is known about it, when that
+/// isn't in it already) and what it read later, and what the agent last sent in the chat.
 fn recovery_brief(
     detail: &str,
     streak: u32,
-    (asked, later): (&str, &[(bool, String)]),
+    (asked, later, about): (&str, &[(bool, String)], Option<&str>),
     earlier: Option<&str>,
     recent: &[(u64, String)],
     now_ms: u64,
@@ -1156,6 +1161,13 @@ fn recovery_brief(
         asked => {
             brief.push_str("The message, as they wrote it:\n");
             quote(&mut brief, asked);
+        }
+    }
+    if let Some(about) = about {
+        // Whole, as every other turn gets it: part of it is what must not be done twice.
+        brief.push_str("What is known about that message:\n");
+        for line in about.lines() {
+            brief.push_str(&format!("> {line}\n"));
         }
     }
     for (apart, read) in later {
@@ -1517,6 +1529,45 @@ impl Host {
                 false
             });
         ctx.refusal_settled
+    }
+
+    /// Ends an attempt that couldn't read what its turn decided on a card. Nothing has run yet,
+    /// so it is tried again like any failed attempt, and given up with the last one.
+    fn decision_unread(&self, ctx: &mut Ctx<'_>, e: &ouro_arc::ArcError) -> bool {
+        self.decision_store_failed("replay", e);
+        match self.decisions().refused_answer_stopped(&ctx.job.key) {
+            Ok(true) => return self.complete_stopped_answer(ctx),
+            Ok(false) => {}
+            Err(e) => return self.stop_unread(ctx, &e),
+        }
+        // A clean start is told what they wrote, which no attempt got as far as reading. An
+        // earlier attempt leaves the files alone: reading one that isn't ready asks for it in a
+        // follow-up message, which would then answer beside the next attempt.
+        if ctx.attempt >= self.inner.config.max_turn_attempts
+            && !matches!(self.inner.store.only_refusal_left(&ctx.job.key), Ok(true))
+        {
+            self.read_files(ctx.job);
+            ctx.asked = written(&ctx.job.params);
+            for note in ctx.job.file_notes() {
+                ctx.asked.push('\n');
+                ctx.asked.push_str(&note);
+            }
+            // Such as that a job has the answer they wrote, so it isn't done here too. A press
+            // on a card has no words, and the brief says so.
+            if !ctx.asked.trim().is_empty() {
+                ctx.about.clone_from(&ctx.job.waited);
+            }
+        }
+        let detail = format!("failed to read this turn's decision: {e}");
+        self.on_failure(ctx, true, false, &detail)
+    }
+
+    /// Ends an attempt that couldn't read whether a refusal ended its answer. Nothing may answer
+    /// in its place, so it only waits to look again.
+    fn stop_unread(&self, ctx: &Ctx<'_>, e: &ouro_arc::ArcError) -> bool {
+        self.decision_store_failed("refusal_stop", e);
+        self.book_replay(ctx.job, ctx.attempt);
+        false
     }
 
     fn decision_store_failed(&self, step: &str, e: &ouro_arc::ArcError) {
@@ -3298,6 +3349,8 @@ impl Host {
 
     fn drain(&self, ck: String, first: Job) {
         let mut next = Some((ck, first));
+        // One that expired would keep what was sent here out of the chat past this turn's end.
+        self.close_spent_approvals(None);
         while let Some((ck, first)) = next {
             let Some((ck, mut job)) = self.take_up(ck, first) else {
                 return;
@@ -3310,13 +3363,15 @@ impl Host {
                 let store = &self.inner.store;
                 let max = self.inner.config.max_turn_attempts;
                 self.note_outage(&key, false);
-                if matches!(
-                    store.fail_turn(&key, &why, max),
-                    Ok(TurnStatus::Pending) | Err(_)
-                ) {
+                let status = store.fail_turn(&key, &why, max);
+                self.alert("turn_panic", &key, &why);
+                if matches!(status, Ok(TurnStatus::Pending) | Err(_)) {
                     let tried = store.turn_attempt(&key).ok().flatten();
                     self.book_replay(&job, tried.map_or(1, |turn| turn.attempts));
                 } else {
+                    if matches!(status, Ok(TurnStatus::Abandoned)) {
+                        self.gave_up(&key, "too many failed attempts");
+                    }
                     let session = session_of(&ck, &job.params);
                     let wrote = ouro_core::panics::catch(|| self.wrote_in(&session, &key, &job));
                     if wrote.unwrap_or(false) {
@@ -3325,9 +3380,9 @@ impl Host {
                     // A message that crashed its own turn may not crash the one that tries again.
                     self.note_tried(&key, &job.sense_id, !owed::is_owed_replay(&key));
                 }
-                self.alert("turn_panic", &key, &why);
                 false
             });
+            self.close_spent_approvals(None);
             // Settled while the chat still holds its place, so its next turn, whoever runs it,
             // sees what became of them.
             let (absorbed, unseen) = self.close_turn(&ck);
@@ -3569,14 +3624,8 @@ impl Host {
             }
             // A card answered outside its thread resumes the original session, even
             // after the checkpoint was spent. Check it before taking another attempt.
-            let decided = match self.decisions().decided(&job.key) {
-                Ok(decided) => decided,
-                Err(e) => {
-                    self.decision_store_failed("replay", &e);
-                    return false;
-                }
-            };
-            if let Some(Decided::Approval(approved)) = &decided
+            let decided = self.decisions().decided(&job.key);
+            if let Ok(Some(Decided::Approval(approved))) = &decided
                 && approved.session_id != session
                 && !runner.wait_for_foreground(&approved.session_id)
             {
@@ -3607,11 +3656,7 @@ impl Host {
         let attempt = match self.inner.store.begin_turn(&job.key, max, self.now()) {
             Ok(TurnStart::Started { attempt }) => attempt,
             Ok(TurnStart::Exhausted { attempts }) => {
-                self.alert(
-                    "turn_abandoned",
-                    &job.key,
-                    &format!("gave up after {attempts} attempts"),
-                );
+                self.gave_up(&job.key, &format!("gave up after {attempts} attempts"));
                 self.look_for_owed(&job.sense_id, self.now());
                 return false;
             }
@@ -3725,6 +3770,7 @@ impl Host {
             sent: 0,
             notices: 0,
             asked: String::new(),
+            about: None,
             check_imessage: false,
             recovering: false,
             recovery_failed: false,
@@ -3919,7 +3965,11 @@ impl Host {
     }
 
     /// Returns whether the turn is finished (false leaves it incomplete for replay).
-    fn run_job(&self, ctx: &mut Ctx<'_>, #[cfg(windows)] decided: Option<Decided>) -> bool {
+    fn run_job(
+        &self,
+        ctx: &mut Ctx<'_>,
+        #[cfg(windows)] decided: ouro_arc::Result<Option<Decided>>,
+    ) -> bool {
         let p = &ctx.job.params;
         if let Some(handed) = Handed::of(p) {
             return self.send_handed(ctx, &handed);
@@ -3965,41 +4015,23 @@ impl Host {
         // now the card it answered is let go. The record tells, not the attempt's number, which a
         // deferred turn gives back.
         #[cfg(not(windows))]
-        let decided = match self.decisions().decided(&ctx.job.key) {
+        let decided = self.decisions().decided(&ctx.job.key);
+        let decided = match decided {
             Ok(decided) => decided,
-            Err(e) => {
-                self.decision_store_failed("replay", &e);
-                return false;
-            }
+            Err(e) => return self.decision_unread(ctx, &e),
         };
         if let Some(Decided::Approval(approved)) = decided {
             return self.replay_approval(ctx, &ck, approved);
         }
-        let mut text = String::new();
-        let mut answer: Option<(String, String, Decision)> = None;
-        for block in &p.content_blocks {
-            match block {
-                ContentBlock::Text { text: t } => {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(t);
-                }
-                ContentBlock::Reaction {
-                    target_external_id,
-                    name,
-                } => {
-                    text.push_str(&format!(
-                        "[reaction :{name}: to message {target_external_id}]"
-                    ));
-                }
-                ContentBlock::ApprovalAnswer {
-                    request_id,
-                    digest,
-                    decision,
-                } => answer = Some((request_id.clone(), digest.clone(), *decision)),
-            }
-        }
+        let mut text = written(p);
+        let answer = p.content_blocks.iter().rev().find_map(|block| match block {
+            ContentBlock::ApprovalAnswer {
+                request_id,
+                digest,
+                decision,
+            } => Some((request_id.clone(), digest.clone(), *decision)),
+            _ => None,
+        });
         let has_words = p
             .content_blocks
             .iter()
@@ -4515,6 +4547,7 @@ impl Host {
                     store.refuse_turn(&key, reason, task.as_ref(), &joined, &notes, now)
                 }) {
                     self.alert("refusal_not_recorded", &key, &e.to_string());
+                    self.book_replay(ctx.job, ctx.attempt);
                     return false;
                 }
                 ctx.refusal_settled = true;
@@ -4725,11 +4758,10 @@ impl Host {
         }
         // After a round that was given up, whoever has to know of it already does.
         if abandoned && !ctx.again {
-            self.alert(
-                "turn_abandoned",
-                &ctx.job.key,
-                &format!("gave up after {} attempts", ctx.attempt),
-            );
+            let why = format!("gave up after {} attempts", ctx.attempt);
+            self.gave_up(&ctx.job.key, &why);
+        } else if finished {
+            self.close_spent_approvals(Some(&ctx.job.key));
         }
         let owner = self.inner.friends.owner();
         if !finished {
@@ -4764,6 +4796,100 @@ impl Host {
             self.tell_owner_of_failure(ctx, owner.as_ref(), true, false, &detail);
         }
         finished
+    }
+
+    /// Turn `key` gets no further attempt: says so, and closes the approval it answered.
+    fn gave_up(&self, key: &str, why: &str) {
+        self.alert("turn_abandoned", key, why);
+        self.close_spent_approvals(Some(key));
+    }
+
+    /// Closes every approval that nobody will take further, with what came of it: while one is
+    /// open its chat records no send. Its step never runs again. `ending` is a turn that is over
+    /// although its record still says it runs.
+    fn close_spent_approvals(&self, ending: Option<&str>) {
+        if let Err(e) = self.try_close_spent_approvals(ending) {
+            self.decision_store_failed("close_spent", &e);
+        }
+    }
+
+    fn try_close_spent_approvals(&self, ending: Option<&str>) -> ouro_arc::Result<()> {
+        let mut left = self.inner.store.list_approvals(None)?;
+        // A job's question is the scheduler's: it tells the job what came of it, then closes it.
+        left.retain(|cp| !cp.session_id.starts_with("scheduled:"));
+        let mut kept: Vec<ApprovalCheckpoint> = Vec::new();
+        let follows =
+            |next: &ApprovalCheckpoint, id: &str| next.predecessor_id.as_deref() == Some(id);
+        // An approval goes after the one its step went on to ask for, whose answer ends both.
+        while !left.is_empty() {
+            let last = |cp: &ApprovalCheckpoint| !left.iter().any(|next| follows(next, &cp.id));
+            let at = left.iter().position(last).unwrap_or(0);
+            let cp = left.remove(at);
+            if kept.iter().any(|next| follows(next, &cp.id)) {
+                kept.push(cp);
+                continue;
+            }
+            let closed = match self.spent(&cp, ending)? {
+                Some(Spent { answer }) => self.close_approval(&cp.id, answer)?,
+                None => false,
+            };
+            if !closed {
+                kept.push(cp);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether nobody will take approval `cp` further.
+    fn spent(
+        &self,
+        cp: &ApprovalCheckpoint,
+        ending: Option<&str>,
+    ) -> ouro_arc::Result<Option<Spent>> {
+        let store = &self.inner.store;
+        let at_work = |turns: &[ApprovalAnswerTurn]| {
+            (turns.iter()).any(|turn| turn.in_progress && Some(turn.key.as_str()) != ending)
+        };
+        let answers = store.approval_answers(&cp.id)?;
+        if let Some(first) = answers.first() {
+            let answer = Some(first.approved);
+            return Ok((!at_work(&answers)).then_some(Spent { answer }));
+        }
+        // Answered somewhere else, it may still be at work there: then its owner keeps it.
+        let mut over = cp.expires_at_ms <= self.now();
+        if let Some(before) = &cp.predecessor_id {
+            // Asked for by a step whose turn ended before it could show the card.
+            let answers = store.approval_answers(before)?;
+            over |= !answers.is_empty() && !at_work(&answers);
+        }
+        // Read last, and in this order: a card opens before the turn that asked ends, and its
+        // answer is on record before it is let go.
+        let open = over
+            && (lock(&self.inner.approvals).values()).any(|card| {
+                card.prompt.checkpoint_id == cp.id && card.prompt.expires_at_ms > self.now()
+            });
+        let over = over && !open && store.approval_answers(&cp.id)?.is_empty();
+        Ok(over.then_some(Spent { answer: None }))
+    }
+
+    /// Closes approval `id` unless somebody still holds it, and says whether it is closed. An
+    /// attempt this host left behind holds nothing, though it may still renew its claim.
+    fn close_approval(&self, id: &str, answer: Option<bool>) -> ouro_arc::Result<bool> {
+        use ouro_core::turn::{approval_owner, is_owner_live};
+        let store = &self.inner.store;
+        // That attempt can change the row between the read and the write.
+        while let Some(open) = store.get_approval_with_generation(id)? {
+            let cp = &open.checkpoint;
+            if approval_owner(cp).is_some_and(|owner| is_owner_live(&owner, self.now())) {
+                return Ok(false);
+            }
+            let came_of_it = ouro_core::turn::spent_disposition(cp, answer, self.now());
+            let generation = open.generation;
+            if store.retire_approval_if_generation_with_disposition(id, generation, came_of_it)? {
+                break;
+            }
+        }
+        Ok(true)
     }
 
     /// Whether the turn wrote to the chat it answers, with `send_message`, before it failed.
@@ -4815,10 +4941,12 @@ impl Host {
             (false, false) => Heard::Nothing,
         };
         let said = beside.map(|(_, said)| said).unwrap_or_default();
+        // A replay of owed messages quotes one of those instead.
+        let about = (ctx.about.as_deref()).filter(|_| !owed::is_owed_replay(&ctx.job.key));
         let brief = recovery_brief(
             detail,
             streak,
-            (&asked, &later),
+            (&asked, &later, about),
             earlier.as_deref(),
             &recent,
             self.now(),
@@ -5530,9 +5658,38 @@ impl Host {
         );
         let died = ran.as_ref().err().copied();
         ctx.stalled = died.is_some();
+        let cancel = match died {
+            None => cancel,
+            Some(still) => {
+                // What was cancelled is the attempt left behind. This one's reply goes by
+                // whether the person had stopped it.
+                let left = CancelToken::new();
+                if cancel.is_cancelled() {
+                    left.cancel();
+                }
+                let session = &approved.session_id;
+                self.leave_behind(&ctx.job.key, ctx.attempt, session, &cancel, still);
+                left
+            }
+        };
+        // From here an attempt left behind can't stop the answer any more. One that did so
+        // before it stood still has ended it, so nothing takes its place.
+        let stopped = died.is_some()
+            && self
+                .inner
+                .store
+                .refusal_ended_answer(&ctx.job.key, attempt)
+                .unwrap_or_else(|e| {
+                    self.decision_store_failed("refusal_stop", &e);
+                    false
+                });
         // Whether the answer was used up is read from the store below.
         let resumed = ran.unwrap_or_else(|still| ResumeReply {
-            reply: stood_still(still),
+            reply: if stopped {
+                TurnReply::RefusalUnconfirmed
+            } else {
+                stood_still(still)
+            },
             disposition: None,
             checkpoint_retired: false,
             checkpoint_unknown: false,
@@ -5567,23 +5724,13 @@ impl Host {
                 TurnReply::RefusalUnconfirmed,
                 None,
             );
+            if stop == ApprovalStop::Deferred {
+                // Recovery settles it. The sense may stay connected, so ask for one.
+                self.book_replay(ctx.job, attempt);
+            }
             return stop == ApprovalStop::Recorded && self.complete_stopped_answer(ctx);
         }
         self.close_mailbox(ck, &resumed.reply, &cancel, None);
-        let cancel = match died {
-            None => cancel,
-            Some(still) => {
-                // What was cancelled is the attempt left behind. This one's reply goes by
-                // whether the person had stopped it.
-                let left = CancelToken::new();
-                if cancel.is_cancelled() {
-                    left.cancel();
-                }
-                let session = &approved.session_id;
-                self.leave_behind(&ctx.job.key, ctx.attempt, session, &cancel, still);
-                left
-            }
-        };
         let reconcilable = resumed.is_reconcilable();
         // Atomically inspect `(checkpoint, shared_disposition)` in a single SQLite read
         // transaction so a concurrent retirement cannot be torn across two reads.
@@ -5646,6 +5793,13 @@ impl Host {
             if let Err(e) = self.decisions().resumed(&ctx.job.key, &record) {
                 self.decision_store_failed("resumed", &e);
             }
+        }
+        // The attempt left behind can have retired the approval on a refusal in its last moment.
+        if died.is_some()
+            && !still_in_store
+            && let Some(settled) = self.finish_retired_refusal(ctx, ck, approved)
+        {
+            return settled;
         }
         // Concurrent retirement / live-owner reconciliation for BOTH `Unknown` and
         // `AlreadyClaimed`:
@@ -5731,7 +5885,8 @@ impl Host {
     }
 
     /// A retired checkpoint can have a confirmed tool effect and a refused continuation.
-    /// Never ask the model to carry on when that decision is recorded or cannot be read.
+    /// Never ask the model to carry on when that decision is recorded or cannot be read. One
+    /// that cannot be read, or whose refusal cannot be saved, is looked at again later.
     fn finish_retired_refusal(
         &self,
         ctx: &mut Ctx<'_>,
@@ -5742,6 +5897,7 @@ impl Host {
             Ok(reason) => reason?,
             Err(e) => {
                 self.decision_store_failed("retired_refusal", &e);
+                self.book_replay(ctx.job, ctx.attempt);
                 return Some(false);
             }
         };
@@ -5756,6 +5912,7 @@ impl Host {
                     Ok(sent) => sent,
                     Err(error) => {
                         self.alert("refusal_delivery_unreadable", &ctx.job.key, &error);
+                        self.book_replay(ctx.job, ctx.attempt);
                         return Some(false);
                     }
                 }
@@ -5786,10 +5943,7 @@ impl Host {
         match self.decisions().refused_answer_stopped(&ctx.job.key) {
             Ok(true) => return self.complete_stopped_answer(ctx),
             Ok(false) => {}
-            Err(e) => {
-                self.decision_store_failed("refusal_stop", &e);
-                return false;
-            }
+            Err(e) => return self.stop_unread(ctx, &e),
         }
         self.answer_asked(ctx, ck, &approved);
         // A crash between recording the decision and letting go of the card left the card open.
@@ -5805,25 +5959,16 @@ impl Host {
         }
         let resumed_record = match self.decisions().resumed_record(&ctx.job.key) {
             Ok(record) => record,
-            Err(e) => {
-                self.decision_store_failed("replay", &e);
-                return false;
-            }
+            Err(e) => return self.decision_unread(ctx, &e),
         };
         let resumed = resumed_record.is_some();
         let resuming = match self.decisions().resuming(&ctx.job.key) {
             Ok(resuming) => resuming,
-            Err(e) => {
-                self.decision_store_failed("replay", &e);
-                return false;
-            }
+            Err(e) => return self.decision_unread(ctx, &e),
         };
         let was_interrupted = match self.decisions().was_interrupted(&ctx.job.key) {
             Ok(v) => v,
-            Err(e) => {
-                self.decision_store_failed("replay", &e);
-                return false;
-            }
+            Err(e) => return self.decision_unread(ctx, &e),
         };
         // Single-transaction WAL snapshot read of BOTH the checkpoint and its shared
         // disposition so an atomic retirement by another process can never be observed as
@@ -8279,7 +8424,7 @@ impl Host {
             self.alert("turn_recovery_failed", sense_id, &e.to_string());
         }) {
             for key in turns.abandoned {
-                self.alert("turn_abandoned", &key, "too many failed attempts");
+                self.gave_up(&key, "too many failed attempts");
             }
             let stale_before = self
                 .now()
@@ -8306,12 +8451,13 @@ impl Host {
                     }
                     let _ = store.fail_turn(&t.inbound_key, STALE_TURN_REASON, 0);
                     lock(&self.inner.returning).settled(&t.inbound_key);
-                    self.alert("turn_abandoned", &t.inbound_key, STALE_TURN_REASON);
+                    self.gave_up(&t.inbound_key, STALE_TURN_REASON);
                     continue;
                 }
                 replays.extend(self.replay_job(sense_id, t));
             }
         }
+        self.close_spent_approvals(None);
         (retries, replays)
     }
 
@@ -8596,7 +8742,7 @@ impl Host {
             }
         };
         for key in turns.abandoned {
-            self.alert("turn_abandoned", &key, "too many failed attempts");
+            self.gave_up(&key, "too many failed attempts");
             if let Some(booking) = claimed.get(&key) {
                 self.look_for_owed(&booking.sense_id, now);
             }
@@ -8684,6 +8830,9 @@ impl Host {
                 .is_ok_and(|row| row.is_some_and(|r| r.receipt.is_some()))
             && !self.answered(&t.inbound_key)
             && !self.has_unresolved_approval_outbound(&t.inbound_key)
+            // However late, they hear that the model refused. While that can't be read, a late
+            // answer is better than a refusal nobody hears of.
+            && matches!(self.inner.store.only_refusal_left(&t.inbound_key), Ok(false))
     }
 
     /// Whether some `out:<turn>:<n>` holds an answer the turn is over with ([`Self::deliver`]):
@@ -8931,6 +9080,31 @@ fn stood_still(still: Duration) -> TurnReply {
     }
 }
 
+/// What the person wrote or reacted with, as text.
+fn written(p: &InboundParams) -> String {
+    let mut text = String::new();
+    for block in &p.content_blocks {
+        match block {
+            ContentBlock::Text { text: t } => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(t);
+            }
+            ContentBlock::Reaction {
+                target_external_id,
+                name,
+            } => {
+                text.push_str(&format!(
+                    "[reaction :{name}: to message {target_external_id}]"
+                ));
+            }
+            ContentBlock::ApprovalAnswer { .. } => {}
+        }
+    }
+    text
+}
+
 /// A cancelled turn's reply is dropped: the person talked over it.
 fn unless_cancelled(cancel: &CancelToken, reply: TurnReply) -> TurnReply {
     if cancel.is_cancelled() && !matches!(reply, TurnReply::Refused { .. }) {
@@ -8960,6 +9134,8 @@ struct Ctx<'a> {
     notices: u32,
     /// What the turn asked the model, quoted to a recovery turn if it fails.
     asked: String,
+    /// What is known about that message, when `asked` doesn't hold it.
+    about: Option<String>,
     /// Keep the warning if a fresh read during clean recovery loses the owed row.
     check_imessage: bool,
     /// Whether this is the recovery turn after a failure, which is never itself recovered.

@@ -1494,6 +1494,85 @@ fn an_unconfirmed_approval_refusal_returns_only_unanswered_follow_ups() {
 }
 
 #[test]
+fn an_approval_answer_stopped_by_a_refusal_ends_there_though_its_attempt_then_stands_still() {
+    check_stopped_then_still(false);
+}
+
+#[test]
+fn an_approval_answer_whose_stop_could_not_be_settled_ends_there_too() {
+    check_stopped_then_still(true);
+}
+
+fn check_stopped_then_still(deferred: bool) {
+    let kept: Arc<std::sync::OnceLock<ouro_arc::ArcStore>> = Arc::default();
+    let store = kept.clone();
+    let answer = "chat:chat-dm:decision";
+    let (began, resumed) = std::sync::mpsc::channel();
+    let began = Mutex::new(began);
+    let runner = Scripted::with_resume(
+        |req, _| {
+            if req.text == "deploy it" {
+                return TurnReply::NeedsApproval(ApprovalPrompt {
+                    checkpoint_id: "cp1".into(),
+                    digest: "dig1".into(),
+                    summary: "Run `deploy`".into(),
+                    min_trust: Trust::Friend,
+                    expires_at_ms: u64::MAX,
+                });
+            }
+            TurnReply::Text(format!("re: {}", req.text))
+        },
+        move |_, cancel| {
+            began.lock().unwrap().send(()).unwrap();
+            while cancel.take_steering().is_empty() {
+                cancel.beat();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let store = store.get().unwrap();
+            if deferred {
+                store.defer_refused_answer(answer, 1, &[], 1).unwrap();
+            } else {
+                store.stop_refused_answer(answer, 1, &[]).unwrap();
+            }
+            std::thread::sleep(T);
+            TurnReply::RefusalUnconfirmed
+        },
+    );
+    let rig = rig_with(runner, |config| {
+        // Its runner asks no model, so to the host its turns are always getting ready.
+        config.ready_stall_ms = 200;
+        config.max_turn_attempts = 1;
+        config.outage_replay.backoff_ms = vec![0];
+    });
+    kept.set(rig.store.clone()).ok().unwrap();
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("ask", "deploy it")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("decision", "1")).unwrap();
+    resumed.recv_timeout(T).unwrap();
+    client.send_inbound(&dm("more", "check the logs")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    wait_for("the answer to end", || {
+        rig.host.poll_outage_replays();
+        let turn = rig.store.turn_attempt(answer).unwrap().unwrap();
+        turn.status == TurnStatus::Completed
+    });
+    let decision = rig.store.turn_attempt(answer).unwrap().unwrap();
+    assert_eq!(
+        (decision.status, decision.attempts),
+        (TurnStatus::Completed, 1)
+    );
+    // No clean start answers in its place.
+    assert!(host_events(&rig, "recovery_turn").is_empty());
+    // What the attempt had read but not answered gets its own turn.
+    assert_eq!(rec.texts()[1..], ["re: check the logs"]);
+    client.send_inbound(&dm("next", "status?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts()[2..], ["re: status?"]);
+    client.shutdown();
+}
+
+#[test]
 fn a_message_taken_in_by_a_turn_that_asks_for_approval_gets_its_own_answer() {
     let gate = Arc::new(Gate::default());
     let g = gate.clone();

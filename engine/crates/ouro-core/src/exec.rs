@@ -344,6 +344,9 @@ struct TurnSignals {
     dropped: AtomicBool,
     abandoned: AtomicBool,
     approval_stop: Option<ApprovalStop>,
+    /// Held while the attempt records its stop and while it is left behind, so that whoever
+    /// leaves it behind knows whether it did.
+    ending: Mutex<()>,
     steering: Mutex<Steering>,
     /// Whether what its next model request needs has been gathered.
     ready: AtomicBool,
@@ -555,6 +558,7 @@ impl CancelToken {
 
     /// One left behind stops nothing: the attempt in its place still answers.
     pub(crate) fn stop_refused_approval(&self) -> Result<(), String> {
+        let _ending = self.ending();
         if self.is_abandoned() {
             return Ok(());
         }
@@ -649,10 +653,17 @@ impl CancelToken {
     }
 
     /// Cancels the turn for good: another attempt has taken its place, so whatever of it comes
-    /// back to life saves, sends and tells nothing.
+    /// back to life saves, sends and tells nothing. A refusal it is recording just now is on
+    /// record when this returns.
     pub fn abandon(&self) {
+        let _ending = self.ending();
         self.0.root().abandoned.store(true, Ordering::SeqCst);
         self.0.root().cancelled.store(true, Ordering::SeqCst);
+    }
+
+    fn ending(&self) -> std::sync::MutexGuard<'_, ()> {
+        let ending = &self.0.root().ending;
+        ending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn is_abandoned(&self) -> bool {
@@ -2120,5 +2131,24 @@ mod approval_stop_tests {
         attempt.abandon();
         attempt.child().stop_refused_approval().unwrap();
         assert_eq!(stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_attempt_is_left_behind_only_once_the_stop_it_is_recording_is_on_record() {
+        let (began, recording) = std::sync::mpsc::channel();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let record = Arc::clone(&stopped);
+        let attempt = CancelToken::for_approval(move || {
+            began.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            record.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        let refused = attempt.child();
+        let ending = std::thread::spawn(move || refused.stop_refused_approval());
+        recording.recv().unwrap();
+        attempt.abandon();
+        assert!(stopped.load(Ordering::SeqCst));
+        ending.join().unwrap().unwrap();
     }
 }

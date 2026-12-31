@@ -4,7 +4,7 @@
 use ouro_arc::{ArcStore, SideEffectAttempt, SideEffectRecord, SideEffectStatus};
 use ouro_core::exec::{CancelToken, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
-use ouro_core::{ContentBlock as Block, Message, ModelEvent, StopReason};
+use ouro_core::{ContentBlock as Block, Message, ModelError, ModelEvent, StopReason};
 use ouro_daemon::{ControlConfig, ControlServer, Daemon, TurnRequest as RequestTurn};
 use ouro_mind::testing::ScriptedModel;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
@@ -1082,6 +1082,54 @@ fn each_trust_is_told_once_what_became_of_an_unconfirmed_imessage() {
             }
         },
     );
+}
+
+#[test]
+fn a_retry_that_requests_would_leave_out_is_told_of_an_unconfirmed_imessage_once() {
+    live_send(Some(History::MissingLast), 2, |daemon, _, error, _, _| {
+        assert!(error);
+        let model = ScriptedModel::new(Box::new(|_, step| match step {
+            0 => Ok(vec![
+                ModelEvent::Block(Block::tool_use("look", "sense_status", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]),
+            1 => Err(ModelError::Unavailable("synthetic outage".into())),
+            _ => Ok(vec![
+                ModelEvent::TextDelta("Noted.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]),
+        }));
+        let session = format!("imessage:{CHAT}");
+        let mut turn = RequestTurn::new(&session, "Which dock?");
+        turn.trust = Trust::Family;
+        turn.transport = Some("imessage".into());
+        turn.inbound_key = Some("paused".into());
+        let run = || daemon.run_turn_unjournaled(&turn, &model, CancelToken::new());
+        assert!(run().is_err());
+
+        // What another turn's trim does to one that may still go on.
+        let store = daemon.arc_store().unwrap();
+        let saved = store
+            .session_history_blob_with_generation(&session)
+            .unwrap()
+            .unwrap();
+        let mut history: Vec<Message> = serde_json::from_str(&saved.body).unwrap();
+        history.iter_mut().for_each(|m| m.left_out = true);
+        let marked = serde_json::to_string(&history).unwrap();
+        store
+            .put_session_history_blob_cas(&session, &marked, saved.generation)
+            .unwrap()
+            .unwrap();
+
+        run().unwrap();
+        for request in [1, 2] {
+            let messages = &model.requests()[request].messages;
+            let told = messages
+                .iter()
+                .filter(|m| m.text().contains("[Outgoing iMessage"));
+            assert_eq!(told.count(), 1, "request {request}: {messages:?}");
+        }
+    });
 }
 
 #[test]

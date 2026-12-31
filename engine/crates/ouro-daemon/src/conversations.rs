@@ -234,7 +234,7 @@ impl Daemon {
         {
             let (message_count, last) = if let Some(store) = &store
                 && let Some(tail) = store.session_history_tail(&id)?
-                && !resume::needs_projection(store, &tail.ids)?
+                && !resume::needs_projection(store, &tail)?
             {
                 (tail.count, tail.last)
             } else {

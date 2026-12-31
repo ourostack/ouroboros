@@ -1,0 +1,1 @@
+When the agent tries again to answer a message it had failed to answer, and that new try is refused, the chat keeps what another session had sent there in the meantime. Before, that sent message could vanish from the chat's memory along with the refused reply.

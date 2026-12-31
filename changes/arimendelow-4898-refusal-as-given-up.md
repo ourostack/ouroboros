@@ -1,0 +1,1 @@
+- When a model refuses just as the agent gives up on an approval that stood still, the approval now ends there. Before, the agent could mark it as ended and still start over on it.
