@@ -3745,17 +3745,18 @@ impl Host {
                 *active = false;
             }
             let id = said.id.unwrap_or_else(|| stream_id(ctx));
-            if !ctx.held.is_empty() {
-                said.buffer = format!("{}\n\n{}", std::mem::take(&mut ctx.held), said.buffer);
+            let before = self.take_held(ctx);
+            if !before.is_empty() {
+                said.buffer = format!("{before}\n\n{}", said.buffer);
             }
-            // Not the turn's answer, so not one of the keys that say it was answered.
-            self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), &said.buffer);
-            let key = notice_key(&ctx.job.key, ctx.attempt, ctx.notices);
-            let held = lock(&self.inner.taken_back).remove(&key);
+            let held = self.deliver_step(ctx, id, &said.buffer);
             if buffered_group {
                 self.typing(ctx.link, p, TypingState::Stop);
             }
             if held {
+                // Kept in the store too: a restart goes on from after these words.
+                let ck = conv_key(&p.transport, &p.conversation_id);
+                self.note_held(ctx, &ck, &said.buffer);
                 ctx.held = said.buffer;
             } else {
                 self.turn_spoke(&conv_key(&p.transport, &p.conversation_id));
@@ -3807,13 +3808,17 @@ impl Host {
             reply
         };
         let sent = reply == TurnReply::Sent;
-        let held = std::mem::take(&mut ctx.held);
+        let held = self.take_held(ctx);
         let reply = match reply {
             reply if held.is_empty() => reply,
             TurnReply::Text(t) => TurnReply::Text(format!("{held}\n\n{t}")),
+            // Answered already, so a refusal of these words must not count as no answer.
             TurnReply::Sent => {
-                ctx.wrote = true;
-                TurnReply::Text(held.clone())
+                let id = self::stream_id(ctx);
+                if self.deliver_step(ctx, id, &held) {
+                    self.note_held(ctx, ck, &held);
+                }
+                TurnReply::Sent
             }
             TurnReply::Silent if !ctx.cut_off => TurnReply::Text(held.clone()),
             reply => {
@@ -5720,7 +5725,8 @@ impl Host {
     }
 
     /// Takes back what only a pause refused, so that its turn can send it after the resume: the
-    /// answer of `turn`, an owed replay, or words from before a tool call. An owed answer left as unconfirmed, it would be owed for good and never tried again.
+    /// answer of `turn`, an owed replay, or words from before a tool call. Left as unconfirmed, the
+    /// answer would be owed for good and never tried again.
     /// Nothing asks for a replay twice, unlike a message somebody is there to write again.
     fn take_back_paused(&self, link: &SenseLink, key: &str, turn: Option<&str>) -> bool {
         let store = &self.inner.store;
@@ -5794,6 +5800,14 @@ impl Host {
         ctx.notices += 1;
         let key = notice_key(&ctx.job.key, ctx.attempt, ctx.notices);
         self.deliver_keyed(ctx, &key, kind, stream_id, text, None, None)
+    }
+
+    /// Sends words that aren't the turn's answer, so not under one of the keys that say it was
+    /// answered. Returns whether a pause held them.
+    fn deliver_step(&self, ctx: &mut Ctx<'_>, stream_id: String, text: &str) -> bool {
+        self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(stream_id), text);
+        let key = notice_key(&ctx.job.key, ctx.attempt, ctx.notices);
+        lock(&self.inner.taken_back).remove(&key)
     }
 
     /// Journals `attempted` before the write, then records the receipt. Returns whether the
@@ -6379,7 +6393,18 @@ impl Host {
             "[Ouro: a pause kept these words of yours from being sent here: \"{held}\". If they \
              still matter, say them again.]"
         );
-        self.leave_note(ck, &format!("held:{}:{}", ctx.job.key, ctx.attempt), &note);
+        self.leave_note(ck, &held_key(ctx), &note);
+    }
+
+    /// The words a pause held, for the message about to carry them, without the note about them.
+    fn take_held(&self, ctx: &mut Ctx<'_>) -> String {
+        let held = std::mem::take(&mut ctx.held);
+        if !held.is_empty()
+            && let Err(e) = self.inner.store.forget_chat_note(&held_key(ctx))
+        {
+            self.alert("chat_note_not_forgotten", &ctx.job.key, &e.to_string());
+        }
+        held
     }
 
     fn leave_note(&self, ck: &str, key: &str, note: &str) {
@@ -7207,6 +7232,49 @@ impl Host {
         !self.plain_answer(key) && self.holds_replays(sense_id)
     }
 
+    /// Whether `key` is the card of an approval that expired before anyone could answer it.
+    fn card_expired(&self, key: &str) -> bool {
+        let open = lock(&self.inner.approvals)
+            .values()
+            .find(|p| p.out_key == key)
+            .map(|p| p.prompt.expires_at_ms);
+        // One that expired before a restart isn't opened again, so its request says.
+        let asked = || {
+            let store = &self.inner.store;
+            let (_, stored) = store.get_side_effect_and_payload(key).ok()?;
+            let id = stored?.approval()?.checkpoint_id.clone();
+            let asked = store.get_approval_with_generation(&id).ok()??;
+            Some(asked.checkpoint.expires_at_ms)
+        };
+        open.or_else(asked).is_some_and(|at| at <= self.now())
+    }
+
+    /// Gives up a card nobody can answer any more. Its message is owed again, so the agent asks
+    /// anew. Returns whether `attempt` was still the card's last.
+    fn retire_card(&self, params: &OutboundParams, attempt: u32) -> bool {
+        const WHY: &str = "the approval expired before its card could be shown";
+        let (store, key) = (&self.inner.store, params.idempotency_key.as_str());
+        if !matches!(store.expire_attempt(key, attempt, self.now()), Ok(true)) {
+            return false;
+        }
+        let mut settled = Vec::new();
+        lock(&self.inner.approvals).retain(|_, p| {
+            let gone = p.out_key == key;
+            settled.extend(gone.then_some(p.id));
+            !gone
+        });
+        self.settle_cards(&settled, "expired");
+        self.tell_agent(params, WHY);
+        let turn = key.strip_prefix("out:").and_then(|k| k.rsplit_once(':'));
+        if let Some((turn, _)) = turn
+            && matches!(store.turn_attempt(turn), Ok(Some(t)) if t.status == TurnStatus::Running)
+            && let Err(e) = store.fail_turn(turn, WHY, 0)
+        {
+            self.alert("turn_not_settled", turn, &e.to_string());
+        }
+        true
+    }
+
     /// Why an unconfirmed send must not go out again on its own, if it must not: it kept
     /// failing (and is not resent on every reconnect forever), or it is old enough that a resend
     /// would arrive out of the blue.
@@ -7381,6 +7449,14 @@ impl Host {
                 waiting = true;
                 continue;
             }
+            if self.card_expired(key) {
+                if self.retire_card(&params, rec.attempts) {
+                    handled += 1;
+                } else {
+                    waiting = true;
+                }
+                continue;
+            }
             if link.sense_id == "imessage" {
                 handled += 1;
                 waiting |= !self.recover_imessage(link, key, rec.attempts, &rec.digest);
@@ -7489,11 +7565,18 @@ impl Host {
                 }
                 if matches!(eff.decision, RecoveryDecision::RetrySameKey)
                     && self.owns_transport(sense_id, &params.transport)
-                    && self.card_waits(sense_id, &eff.idempotency_key)
                 {
-                    self.inner.replays.request_sweep();
-                    self.start_replay_thread();
-                    continue;
+                    if self.card_waits(sense_id, &eff.idempotency_key) {
+                        self.inner.replays.request_sweep();
+                        self.start_replay_thread();
+                        continue;
+                    }
+                    if let Some(rec) = &journal
+                        && self.card_expired(&eff.idempotency_key)
+                    {
+                        self.retire_card(&params, rec.attempts);
+                        continue;
+                    }
                 }
                 if sense_id == "imessage" && matches!(eff.decision, RecoveryDecision::RetrySameKey)
                 {
@@ -8337,6 +8420,11 @@ fn answer_key(turn_key: &str, n: u32) -> String {
 /// The idempotency key of the `n`th notice a turn's `attempt` sent.
 fn notice_key(turn_key: &str, attempt: u32, n: u32) -> String {
     format!("notice:{turn_key}:{attempt}:{n}")
+}
+
+/// The note about words a pause held in this attempt.
+fn held_key(ctx: &Ctx<'_>) -> String {
+    format!("held:{}:{}", ctx.job.key, ctx.attempt)
 }
 
 /// The flag that pauses what the agent sends through one sense.

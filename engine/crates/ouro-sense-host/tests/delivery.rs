@@ -2068,3 +2068,113 @@ fn an_approval_card_waits_out_a_pause_however_long() {
     assert!(heard[1].contains("\"Ready to go.\""), "{heard:?}");
     client.shutdown();
 }
+
+/// A turn that already answered isn't run again for what a pause held. The note about those words
+/// is there before the turn ends, for a restart in between.
+#[test]
+fn words_held_after_the_answer_are_noted_at_once_and_owe_nothing() {
+    let slot: Arc<OnceLock<ArcStore>> = Arc::default();
+    let (heard, saved) = (
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let (store, texts, notes) = (slot.clone(), heard.clone(), saved.clone());
+    let runner = FnRunner::new(move |req, on_delta| {
+        let mut texts = texts.lock().unwrap();
+        texts.push(req.text.clone());
+        if texts.len() > 1 {
+            return TurnReply::Text(ANSWER.into());
+        }
+        let store = store.get().unwrap();
+        store.set_flag("paused:chat", true, 100).unwrap();
+        on_delta("Logging this too.");
+        on_delta(ouro_core::turn::STEP_END);
+        *notes.lock().unwrap() = store
+            .take_chat_notes("chat-dm:c1", "after a restart", false)
+            .unwrap();
+        TurnReply::Sent
+    });
+    let rig = rig_with(runner, |c| c.outbound_retry_ms = vec![0]);
+    slot.set(rig.store.clone()).ok().unwrap();
+    let sense = Arc::new(HoldsWhilePaused {
+        paused: AtomicBool::new(false),
+        refusing: Box::new(|_| {}),
+        refused: Mutex::new(0),
+        sent: Mutex::new(Vec::new()),
+    });
+    let client = connect_as(&rig, "chat", sense.clone());
+    client.send_inbound(&dm("t1", "log it")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let saved = saved.lock().unwrap();
+    assert!(
+        saved.iter().any(|n| n.note.contains("Logging this too.")),
+        "{saved:?}"
+    );
+
+    rig.store.set_flag("paused:chat", false, 200).unwrap();
+    rig.host.notify_sense_pause("chat", false);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(heard.lock().unwrap().len(), 1, "it ran again");
+    client.send_inbound(&dm("t2", "anything else?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let heard = heard.lock().unwrap();
+    assert!(heard[1].contains("Logging this too."), "{heard:?}");
+    client.shutdown();
+}
+
+/// A card whose approval ran out during the pause could only be answered with "that expired", so
+/// the agent is asked again instead.
+#[test]
+fn a_card_that_expired_during_a_pause_is_asked_anew_at_the_resume() {
+    let slot: Arc<OnceLock<ArcStore>> = Arc::default();
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let (store, texts) = (slot.clone(), heard.clone());
+    let runner = FnRunner::new(move |req, _| {
+        let mut texts = texts.lock().unwrap();
+        texts.push(req.text.clone());
+        let asked = texts.len();
+        if asked == 1 {
+            let store = store.get().unwrap();
+            store.set_flag("paused:chat", true, 100).unwrap();
+        }
+        TurnReply::NeedsApproval(ouro_sense_host::runner::ApprovalPrompt {
+            checkpoint_id: format!("cp{asked}"),
+            digest: format!("dig{asked}"),
+            summary: format!("Run `deploy {asked}`"),
+            min_trust: ouro_core::exec::Trust::Friend,
+            expires_at_ms: 1_000_000 + asked as u64 * 900_000,
+        })
+    });
+    let clock = Arc::new(ouro_core::ManualClock::new(1_000_000));
+    let rig = rig_on(clock.clone(), runner, |_| {});
+    slot.set(rig.store.clone()).ok().unwrap();
+    let sense = Arc::new(HoldsWhilePaused {
+        paused: AtomicBool::new(false),
+        refusing: Box::new(|_| {}),
+        refused: Mutex::new(0),
+        sent: Mutex::new(Vec::new()),
+    });
+    let client = connect_as(&rig, "chat", sense.clone());
+    client.send_inbound(&dm("t1", "ship it")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    clock.advance(1_200_000);
+    rig.host.sweep_stuck_outbound();
+    assert_eq!(attempted(&rig), 1);
+
+    rig.store.set_flag("paused:chat", false, 200).unwrap();
+    rig.host.notify_sense_pause("chat", false);
+    rig.host.sweep_stuck_outbound();
+    wait_for("the new card", || {
+        let sent = sense.sent.lock().unwrap();
+        sent.iter().any(|text| text.contains("deploy 2"))
+    });
+    assert!(rig.host.wait_idle(T));
+    let sent = sense.sent.lock().unwrap();
+    assert!(!sent.iter().any(|t| t.contains("deploy 1")), "{sent:?}");
+    let heard = heard.lock().unwrap();
+    assert!(
+        heard.len() == 2 && heard[1].contains("ship it"),
+        "{heard:?}"
+    );
+    client.shutdown();
+}
