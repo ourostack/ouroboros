@@ -1332,12 +1332,14 @@ impl ArcStore {
     }
 
     /// Keeps `result`, of a call that ended while its step goes on, for the next attempt of turn
-    /// `inbound_key` should this one be cut off in that step.
+    /// `inbound_key` should this one be cut off in that step. They go once the step is saved, or
+    /// the turn is over.
     pub fn keep_call_result(&self, inbound_key: &str, result: &Value) -> Result<()> {
         self.transaction(|tx| {
             tx.conn().execute(
                 "INSERT INTO runtime_blobs (key, body) \
-                 VALUES ('call_results:' || ?1, json_array(json(?2))) \
+                 SELECT 'call_results:' || inbound_key, json_array(json(?2)) FROM turn_attempts \
+                 WHERE inbound_key = ?1 AND status = 'running' \
                  ON CONFLICT(key) DO UPDATE SET body = json_insert(body, '$[#]', json(?2))",
                 params![inbound_key, serde_json::to_string(result)?],
             )?;
@@ -1365,10 +1367,7 @@ impl ArcStore {
     /// those kept one by one go.
     pub fn note_turn_step(&self, inbound_key: &str, version: &str) -> Result<()> {
         self.transaction(|tx| {
-            tx.conn().execute(
-                "DELETE FROM runtime_blobs WHERE key = 'call_results:' || ?1",
-                [inbound_key],
-            )?;
+            drop_call_results(tx, inbound_key)?;
             tx.conn().execute(
                 "UPDATE inbound_journal SET payload = json_set(payload, '$.stepped', t.attempts, \
                  '$.ran_on', json_object('version', ?2, 'attempt', t.attempts)) \
@@ -1401,9 +1400,11 @@ impl ArcStore {
 
     /// Notes that the running attempt of turn `inbound_key` runs on `version`, without counting a
     /// step: when it starts from its message, and once what it was told or asked for is saved. A
-    /// call cut off after that ran on this version.
+    /// call cut off after that ran on this version, and what was kept of an earlier step's calls
+    /// is saved.
     pub fn note_turn_runs(&self, inbound_key: &str, version: &str) -> Result<()> {
         self.transaction(|tx| {
+            drop_call_results(tx, inbound_key)?;
             tx.conn().execute(
                 "UPDATE inbound_journal SET payload = json_set(payload, \
                  '$.ran_on', json_object('version', ?2, 'attempt', t.attempts)) \
@@ -2549,6 +2550,15 @@ fn waited(tx: &Tx<'_>, key: &str) -> Result<Waited> {
     Ok(Waited { messages, context })
 }
 
+/// Drops what [`ArcStore::keep_call_result`] kept for turn `key`.
+fn drop_call_results(tx: &Tx<'_>, key: &str) -> Result<()> {
+    tx.conn().execute(
+        "DELETE FROM runtime_blobs WHERE key = 'call_results:' || ?1",
+        [key],
+    )?;
+    Ok(())
+}
+
 /// `last_error` says why the latest attempt failed, so starting an attempt (`started_ms`) clears
 /// it and an `error` replaces it; any other move keeps it.
 fn set_turn(
@@ -2574,6 +2584,9 @@ fn set_turn(
             remembered(tx)?
         ],
     )?;
+    if matches!(status, TurnStatus::Completed | TurnStatus::Abandoned) {
+        drop_call_results(tx, key)?;
+    }
     Ok(())
 }
 

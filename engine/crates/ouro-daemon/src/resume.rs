@@ -518,6 +518,13 @@ mod tests {
     #[test]
     fn a_call_that_had_ended_keeps_its_result_when_a_later_one_is_cut_off() {
         let (_dir, store) = store();
+        let event = ouro_arc::InboundEvent {
+            transport: "cli",
+            idempotency_key: "k",
+            payload: &json!({}),
+        };
+        store.record_inbound(&event, 1).unwrap();
+        store.begin_turn("k", 9, 1).unwrap();
         let ended = ContentBlock::tool_result("t1", "sent it", false);
         store
             .keep_call_result("k", &serde_json::to_value(&ended).unwrap())

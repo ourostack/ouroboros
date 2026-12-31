@@ -1735,9 +1735,8 @@ fn resume_turn_recovers_executed_checkpoint_without_rerunning_tool() {
         };
         let mut save = |msgs: &[Message]| *persisted.lock().unwrap() = msgs.to_vec();
         let observer = TurnObserver {
-            on_delta: None,
             on_step_complete: Some(&mut save),
-            news: None,
+            ..TurnObserver::default()
         };
         let _ = resume_turn_observed(&deps, &cfg(), &mut h, &answer, observer);
     }));

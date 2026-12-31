@@ -7752,7 +7752,7 @@ impl Daemon {
                 .and_then(|result| shared.arc.keep_call_result(key, &result));
             if let Err(error) = kept {
                 // If this turn is cut off now, the next attempt reads that nobody knows how this
-                // call ended.
+                // call ended, unless a receipt shows it.
                 self.sink.emit(
                     TelemetryEvent::new(
                         "daemon",

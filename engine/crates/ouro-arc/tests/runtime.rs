@@ -288,6 +288,12 @@ fn a_kept_call_result_lasts_until_its_step_is_saved() {
     assert!(s.kept_call_results("other").unwrap().is_empty());
     s.note_turn_step("k", "v2-0.0.1").unwrap();
     assert!(s.kept_call_results("k").unwrap().is_empty());
+    // One that no later step is saved for goes with the turn, and none comes after its end.
+    s.keep_call_result("k", &first).unwrap();
+    s.complete_turn("k").unwrap();
+    assert!(s.kept_call_results("k").unwrap().is_empty());
+    s.keep_call_result("k", &first).unwrap();
+    assert!(s.kept_call_results("k").unwrap().is_empty());
 }
 
 #[test]

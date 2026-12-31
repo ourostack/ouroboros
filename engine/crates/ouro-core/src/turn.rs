@@ -214,7 +214,8 @@ pub struct TurnObserver<'a> {
     pub on_step_complete: Option<OnStep<'a>>,
     /// Receives the result of a call that has ended while later calls of its step still have to
     /// run. The history gets a step's results together, once the last one has ended, so a host
-    /// that keeps these knows more after a crash in the middle.
+    /// that keeps these knows more after a crash in the middle. Calls that run once an approval
+    /// is answered aren't told: their results are kept with that approval, all together.
     pub on_call_end: Option<OnCallEnd<'a>>,
     /// Asked before each model step, with the history the step goes on from, for what the turn
     /// should know that happened since the last one. It joins the history with the step's results; it never skips a tool call or waits.

@@ -518,9 +518,8 @@ impl CoreRunner {
             .unwrap_or_default();
         let mut checkpoint = |h: &[Message]| self.save(session, h);
         let observer = TurnObserver {
-            on_delta: None,
             on_step_complete: Some(&mut checkpoint),
-            news: None,
+            ..TurnObserver::default()
         };
         match step(&deps, &cfg, &mut history, observer) {
             Ok(outcome) => {
@@ -1567,9 +1566,8 @@ impl DiskCoreRunner {
         let mut history = self.load(session);
         let mut checkpoint = |h: &[Message]| self.save(session, h);
         let observer = TurnObserver {
-            on_delta: None,
             on_step_complete: Some(&mut checkpoint),
-            news: None,
+            ..TurnObserver::default()
         };
         match step(&deps, &cfg, &mut history, observer) {
             Ok(outcome) => {
@@ -2546,9 +2544,8 @@ impl TurnRunner for ChainDiskRunner {
         let mut history = self.load(&req.session_id);
         let mut checkpoint = |h: &[Message]| self.save(&req.session_id, h);
         let observer = TurnObserver {
-            on_delta: None,
             on_step_complete: Some(&mut checkpoint),
-            news: None,
+            ..TurnObserver::default()
         };
         match run_turn_observed(
             &deps,
