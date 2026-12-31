@@ -491,6 +491,20 @@ fn verdict(
     }
     let mut says = connected_says(&activity, now_ms);
     says += &running;
+    if let Some(peers) = entry["busy_peers"].as_array().filter(|p| !p.is_empty()) {
+        let names = peers
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        says += &format!(
+            "; busy peers: {}; retrying automatically",
+            redactor.redact(&names)
+        );
+    }
+    if let Some(error) = entry["busy_peers"]["error"].as_str() {
+        says += &format!("; {}", redactor.redact(error));
+    }
     if let Some(detail) = entry["health"]["detail"].as_str() {
         says += &format!("; {}", redactor.redact(detail));
     }
@@ -609,6 +623,7 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
          ), missed AS ( \
            SELECT status, attempted_at_ms AS at, resolved_at_ms AS settled FROM side_effect_journal \
            WHERE {ours} AND status <> 'receipt' AND attempted_at_ms > COALESCE((SELECT at FROM reply), 0) \
+             AND NOT EXISTS (SELECT 1 FROM control_flags WHERE name = 'peer-busy:' || idempotency_key AND value = 1) \
          ) \
          SELECT (SELECT at FROM latest) AS last_inbound_ms, \
                 (SELECT at FROM newest) AS last_arrival_ms, \

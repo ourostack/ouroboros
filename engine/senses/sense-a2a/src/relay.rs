@@ -16,7 +16,7 @@ use crate::crypto::{
     x25519_public_from_ed25519,
 };
 use crate::peers::check_url;
-use crate::sense::ShutdownSignal;
+use crate::sense::{Arrival, ShutdownSignal};
 use crate::server::{
     FROM_THE_FUTURE, Intake, KEY_CHANGE_UNSAVED, REPLAYED, extract_sealed_envelope,
 };
@@ -50,6 +50,8 @@ const NOT_A_RELAY: &str = "what answered at its address isn't a relay";
 pub struct RelayError {
     pub status: Option<u16>,
     pub why: String,
+    /// Whether the relay may have done it all the same.
+    pub arrival: Arrival,
 }
 
 /// A sealed envelope waiting at the relay (`None` when what waits isn't one).
@@ -81,6 +83,7 @@ fn answered(field: &Value) -> Result<(), RelayError> {
         false => Err(RelayError {
             status: None,
             why: NOT_A_RELAY.into(),
+            arrival: Arrival::Possible,
         }),
     }
 }
@@ -144,11 +147,15 @@ impl RelayClient {
         bearer: Option<&str>,
         body: Option<Value>,
     ) -> Result<Value, RelayError> {
-        let fault = |status, why: String| RelayError { status, why };
+        let fault = |status, arrival, why: String| RelayError {
+            status,
+            why,
+            arrival,
+        };
         let url = self
             .base
             .join(path)
-            .map_err(|e| fault(None, e.to_string()))?;
+            .map_err(|e| fault(None, Arrival::No, e.to_string()))?;
         let mut request = self.agent.request_url(method, &url);
         if path.starts_with("a2a/") {
             request = request.timeout(SEND_TIMEOUT);
@@ -162,6 +169,7 @@ impl RelayClient {
                 if path.starts_with("a2a/") && text.len() > MAX_A2A_REQUEST_BYTES {
                     return Err(fault(
                         Some(413),
+                        Arrival::No,
                         format!(
                             "the sealed message is {} bytes; the relay limit is 1 MiB. Send less text or smaller files",
                             text.len()
@@ -176,14 +184,19 @@ impl RelayClient {
         };
         match sent {
             Ok(r) => {
-                let text = r
-                    .into_string()
-                    .map_err(|e| fault(None, format!("its answer broke off: {e}")))?;
-                serde_json::from_str(&text).map_err(|_| fault(None, NOT_A_RELAY.into()))
+                let text = r.into_string().map_err(|e| {
+                    fault(
+                        None,
+                        Arrival::Possible,
+                        format!("its answer broke off: {e}"),
+                    )
+                })?;
+                serde_json::from_str(&text)
+                    .map_err(|_| fault(None, Arrival::Possible, NOT_A_RELAY.into()))
             }
             Err(ureq::Error::Status(status, r)) => {
                 if status == 413 && path.starts_with("a2a/") {
-                    return Err(fault(Some(status), "the relay refused the size (HTTP 413). Its limit is below the 1 MiB default. Send a smaller message".into()));
+                    return Err(fault(Some(status), Arrival::No, "the relay refused the size (HTTP 413). Its limit is below the 1 MiB default. Send a smaller message".into()));
                 }
                 let said = r.into_string().ok();
                 let said = said.and_then(|t| serde_json::from_str::<Value>(&t).ok());
@@ -196,15 +209,27 @@ impl RelayClient {
                 {
                     return Err(fault(
                         None,
+                        Arrival::No,
                         "HTTP 403 without a relay credential verdict".into(),
                     ));
                 }
+                let arrived = match (status, &said) {
+                    // The relay's own word that the inbox is full.
+                    (507, Some(_)) => Arrival::No,
+                    _ => Arrival::after(status),
+                };
                 Err(match said {
-                    Some(said) => fault(Some(status), format!("it answered {status} {said}")),
-                    None => fault(None, format!("it answered HTTP {status}")),
+                    Some(said) => fault(
+                        Some(status),
+                        arrived,
+                        format!("it answered {status} {said}"),
+                    ),
+                    None => fault(None, arrived, format!("it answered HTTP {status}")),
                 })
             }
-            Err(ureq::Error::Transport(t)) => Err(fault(None, t.to_string())),
+            Err(ureq::Error::Transport(t)) => {
+                Err(fault(None, Arrival::cut_off(t.kind()), t.to_string()))
+            }
         }
     }
 
@@ -301,8 +326,11 @@ impl RelayClient {
         let path = format!("inbox/{}", self.me.did);
         let answer = self.ask("GET", &path, Some(&self.inbox_auth), None)?;
         let Some(messages) = answer["messages"].as_array() else {
-            let why = NOT_A_RELAY.into();
-            return Err(RelayError { status: None, why });
+            return Err(RelayError {
+                status: None,
+                why: NOT_A_RELAY.into(),
+                arrival: Arrival::Possible,
+            });
         };
         let waiting = messages.iter().filter_map(|m| {
             Some(Waiting {
@@ -332,8 +360,11 @@ impl RelayClient {
         files: bool,
     ) -> Result<(), RelayError> {
         let Some(credential) = self.send_credential(peer, peer, files) else {
-            let why = "the peer's DID is not a valid Ed25519 did:key".into();
-            return Err(RelayError { status: None, why });
+            return Err(RelayError {
+                status: None,
+                why: "the peer's DID is not a valid Ed25519 did:key".into(),
+                arrival: Arrival::No,
+            });
         };
         let mut request = message_send_request(id, "message/send", sealed, peer);
         let mut message = request["params"]["message"].take();

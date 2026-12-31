@@ -4,7 +4,7 @@
 
 #![deny(clippy::disallowed_methods)]
 
-use crate::hands::outbound_record::SessionRecord;
+use crate::hands::outbound_record::{Delivery, SessionRecord};
 use crate::heart::launchd;
 use crate::heart::scheduler::{BackgroundScheduler, SchedulerConfig, SchedulerHandle};
 use crate::{
@@ -1436,15 +1436,32 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                 };
             }
             let recorder = state.daemon.outbound_recorder("the Control API");
-            match recorder.send(
-                &host,
-                &sense_id,
-                conversation_id,
-                text,
-                &idempotency_key,
-                None,
-            ) {
-                Ok(sent) => {
+            let delivery = if sense_id == "a2a" {
+                host.send_peer_message(conversation_id, None, text, &idempotency_key, None)
+                    .and_then(|delivery| {
+                        recorder.record_peer(&host, delivery, text, &idempotency_key, None)
+                    })
+            } else {
+                recorder
+                    .send(
+                        &host,
+                        &sense_id,
+                        conversation_id,
+                        text,
+                        &idempotency_key,
+                        None,
+                    )
+                    .map(Delivery::Sent)
+            };
+            match delivery {
+                Ok(Delivery::Retrying(mut pending)) => {
+                    pending["ok"] = json!(true);
+                    pending["sense"] = json!(sense_id);
+                    pending["conversation_id"] = json!(conversation_id);
+                    pending["idempotency_key"] = json!(idempotency_key);
+                    HttpResp::json(202, "Accepted", &pending)
+                }
+                Ok(Delivery::Sent(sent)) => {
                     if let SessionRecord::Failed(error) = &sent.record {
                         state.daemon.telemetry_sink().emit(
                             TelemetryEvent::new(

@@ -30,7 +30,7 @@ use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{
     Capabilities, ClientConfig, DeliveryReceipt, HostMeta, OutboundKind, OutboundParams, RpcError,
-    SenseClient, SenseHandler, code, current_did, now_ms, past_dids,
+    SAME_KEY_RETRY, SenseClient, SenseHandler, code, current_did, now_ms, past_dids,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -40,14 +40,80 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// Gateway answers that can come after the request reached the peer: a bad gateway after the
-/// peer failed mid-turn, a gateway timeout, and Cloudflare's origin errors and timeouts.
-const MAY_HAVE_ARRIVED_STATUSES: [u16; 7] = [502, 504, 520, 521, 522, 523, 524];
+/// Failures that can come after the request reached the peer: a crash while handling it, a bad
+/// gateway after the peer failed mid-turn, a gateway timeout, and Cloudflare's origin errors.
+const MAY_HAVE_ARRIVED_STATUSES: [u16; 8] = [500, 502, 504, 520, 521, 522, 523, 524];
+/// The ones a file's caption doesn't follow through the relay, as the peer may have the files.
+const GATEWAY_LOST_IT: [u16; 7] = [502, 504, 520, 521, 522, 523, 524];
+/// The JSON-RPC errors a peer answers with before it takes a message. Any other, such as v1's
+/// `-32000`, can also follow one it took.
+const NOT_TAKEN: [i64; 9] = [
+    code::PARSE_ERROR,
+    code::INVALID_REQUEST,
+    code::METHOD_NOT_FOUND,
+    code::INVALID_PARAMS,
+    code::UNAUTHENTICATED,
+    code::FORBIDDEN,
+    code::REPLAY,
+    code::UNSUPPORTED,
+    code::RETRYABLE,
+];
 /// JSON-RPC "method not found": the peer speaks the A2A 1.0 name, `SendMessage`.
 const METHOD_NOT_FOUND: i64 = -32601;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether a message may have been taken by whoever it was sent to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Arrival {
+    /// It certainly wasn't.
+    No,
+    /// They turned it away, but older builds and proxies also answer so after taking one. The
+    /// same key may go again, as a peer drops a key it has.
+    Doubtful,
+    /// Nothing rules it out, so it's never sent again on its own.
+    Possible,
+}
+
+impl Arrival {
+    /// What HTTP `status` says without a readable verdict.
+    pub(crate) fn after(status: u16) -> Self {
+        match status {
+            0..=299 => Self::Possible,
+            _ if MAY_HAVE_ARRIVED_STATUSES.contains(&status) => Self::Possible,
+            408 | 500.. => Self::Doubtful,
+            _ => Self::No,
+        }
+    }
+
+    pub(crate) fn cut_off(kind: ureq::ErrorKind) -> Self {
+        if never_sent(kind) {
+            Self::No
+        } else {
+            Self::Possible
+        }
+    }
+
+    fn possible(self) -> bool {
+        self != Self::No
+    }
+
+    /// Tells the daemon, which decides on another try by it.
+    fn record(self, data: &mut Value) {
+        data["may_have_arrived"] = json!(self.possible());
+        if self == Self::Doubtful {
+            data[SAME_KEY_RETRY] = json!(true);
+        }
+    }
+}
+
+/// An error found before anything was sent, or a refusal that says nothing was taken.
+fn not_taken(code: i64, why: impl Into<String>) -> RpcError {
+    let mut err = RpcError::new(code, why);
+    err.data = Some(json!({"may_have_arrived": false}));
+    err
 }
 
 fn event(name: &'static str, level: Level) -> TelemetryEvent {
@@ -64,18 +130,22 @@ enum Direct {
     Refused {
         code: i64,
         reason: String,
+        whole_busy: bool,
+        arrival: Arrival,
         /// The key changes it says it made since.
         handoffs: Value,
     },
     /// No answer from the peer itself.
     NotReached {
         detail: String,
-        may_have_arrived: bool,
+        arrival: Arrival,
+        /// The peer may have the files, so a caption mustn't follow through the relay.
+        keep_files: bool,
     },
 }
 
 /// Failures that prove the request never left this machine.
-fn never_sent(kind: ureq::ErrorKind) -> bool {
+pub(crate) fn never_sent(kind: ureq::ErrorKind) -> bool {
     use ureq::ErrorKind as K;
     matches!(
         kind,
@@ -92,11 +162,7 @@ fn never_sent(kind: ureq::ErrorKind) -> bool {
 
 /// The peer's JSON-RPC answer, when the body is one. On a success status it must answer this
 /// request; an error status may carry a `null` id, from a peer that could not read the request.
-fn json_rpc_answer(
-    status: u16,
-    body: &str,
-    id: &str,
-) -> Option<Result<Value, (i64, String, Value)>> {
+fn json_rpc_answer(status: u16, body: &str, id: &str) -> Option<Direct> {
     let answer: Value = serde_json::from_str(body).ok()?;
     if answer.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return None;
@@ -117,9 +183,35 @@ fn json_rpc_answer(
             .and_then(Value::as_str)
             .unwrap_or("no reason given");
         let handoffs = error["data"][KEY_HANDOFFS_FIELD].clone();
-        return Some(Err((code, reason.to_string(), handoffs)));
+        // Only the complete reply our intake sends is a refusal of the entire message.
+        // Extra fields can describe partial acceptance; leave those to reconciliation.
+        let whole_busy = status == 429
+            && code == code::BACKPRESSURE
+            && answer == json!({"jsonrpc":"2.0", "id":id, "error":{"code":code, "message":reason}});
+        let told = &error["data"]["may_have_arrived"];
+        let arrival = if whole_busy {
+            Arrival::No
+        } else if *told == true
+            || MAY_HAVE_ARRIVED_STATUSES.contains(&status)
+            || !NOT_TAKEN.contains(&code)
+            // v1 refuses a message it already has under the code of any other refusal.
+            || (code == code::REPLAY && reason.contains("replayed"))
+        {
+            Arrival::Possible
+        } else if *told != false && (code == code::RETRYABLE || matches!(status, 408 | 500..)) {
+            Arrival::Doubtful
+        } else {
+            Arrival::No
+        };
+        return Some(Direct::Refused {
+            code,
+            reason: reason.to_string(),
+            handoffs,
+            whole_busy,
+            arrival,
+        });
     }
-    answer.get("result").cloned().map(Ok)
+    answer.get("result").map(judge_result)
 }
 
 /// The address of the agent card served at `public_url`'s origin.
@@ -150,6 +242,12 @@ fn judge_result(result: &Value) -> Direct {
     };
     Direct::Refused {
         code: code::TERMINAL,
+        whole_busy: false,
+        // A task that failed or was canceled was taken first.
+        arrival: match plain.as_str() {
+            "rejected" => Arrival::No,
+            _ => Arrival::Possible,
+        },
         reason: format!("{reason} (task state `{state}`)"),
         handoffs: Value::Null,
     }
@@ -475,6 +573,8 @@ impl A2AHandler {
                         "the sealed message is {} bytes; the direct limit is 1 MiB. Send less text or smaller files",
                         body.len()
                     ),
+                    whole_busy: false,
+                    arrival: Arrival::No,
                     handoffs: Value::Null,
                 };
             }
@@ -491,7 +591,8 @@ impl A2AHandler {
                 Err(ureq::Error::Transport(t)) => {
                     return Direct::NotReached {
                         detail: t.to_string(),
-                        may_have_arrived: !never_sent(t.kind()),
+                        arrival: Arrival::cut_off(t.kind()),
+                        keep_files: !never_sent(t.kind()),
                     };
                 }
             };
@@ -507,33 +608,32 @@ impl A2AHandler {
                 return Direct::Refused {
                     code: code::TERMINAL,
                     reason: "HTTP 413: the receiver's size limit is below the 1 MiB default. Send a smaller message".into(),
+                    whole_busy: false,
+                    arrival: Arrival::No,
                     handoffs: Value::Null,
                 };
             }
             match json_rpc_answer(status, &text, id) {
-                Some(Err((METHOD_NOT_FOUND, ..))) if method == "message/send" => {
+                Some(Direct::Refused {
+                    code: METHOD_NOT_FOUND,
+                    ..
+                }) if method == "message/send" => {
                     method = "SendMessage";
                 }
                 // It took this message before: it remembers only what its host accepted. An agent
                 // on the v1 engine also says "replayed" of what it refused, so that is a refusal.
-                Some(Err((_, reason, _))) if reason == REPLAYED => {
+                Some(Direct::Refused { reason, .. }) if reason == REPLAYED => {
                     return Direct::Accepted {
                         state: reason,
                         files: None,
                     };
                 }
-                Some(Err((code, reason, handoffs))) => {
-                    return Direct::Refused {
-                        code,
-                        reason,
-                        handoffs,
-                    };
-                }
-                Some(Ok(result)) => return judge_result(&result),
+                Some(answer) => return answer,
                 None => {
                     return Direct::NotReached {
                         detail: format!("HTTP {status} that is not a JSON-RPC answer"),
-                        may_have_arrived: MAY_HAVE_ARRIVED_STATUSES.contains(&status),
+                        arrival: Arrival::after(status),
+                        keep_files: GATEWAY_LOST_IT.contains(&status),
                     };
                 }
             }
@@ -647,7 +747,7 @@ impl SenseHandler for A2AHandler {
             return Ok(r);
         }
         if self.paused.load(Ordering::SeqCst) {
-            return Err(RpcError::new(code::RETRYABLE, "a2a sense is paused"));
+            return Err(not_taken(code::RETRYABLE, "a2a sense is paused"));
         }
         let asked = &p.conversation_id;
         let to = self.current_did(asked).unwrap_or_else(|| asked.clone());
@@ -671,6 +771,10 @@ impl SenseHandler for A2AHandler {
         let delivered = self.deliver(&p, &to, true);
         match &delivered {
             Ok(_) => self.health.record_send_ok(now_ms()),
+            // The peer answered that it can't take a message now. This sense is fine.
+            Err(e)
+                if e.code == code::RETRYABLE
+                    && e.data.as_ref().is_some_and(|d| d["verdict"] == "refused") => {}
             Err(_) => self.health.record_send_failure(now_ms()),
         }
         delivered
@@ -738,13 +842,12 @@ impl A2AHandler {
         let peer = self.peers().get(to).cloned().ok_or_else(|| {
             let file = "the peers file (ouro a2a onboard does it from the agent's card)";
             let why = format!("A2A peer `{to}` is unknown here: add it to {file}");
-            RpcError::new(code::TERMINAL, why)
+            not_taken(code::TERMINAL, why)
         })?;
-        let ed_pub = decode_did_key(&peer.peer_did).ok_or_else(|| {
-            RpcError::new(code::TERMINAL, "peer DID is not a valid Ed25519 did:key")
-        })?;
+        let ed_pub = decode_did_key(&peer.peer_did)
+            .ok_or_else(|| not_taken(code::TERMINAL, "peer DID is not a valid Ed25519 did:key"))?;
         let x_pub = x25519_public_from_ed25519(&ed_pub)
-            .ok_or_else(|| RpcError::new(code::TERMINAL, "cannot derive peer X25519 key"))?;
+            .ok_or_else(|| not_taken(code::TERMINAL, "cannot derive peer X25519 key"))?;
         let now = now_ms();
         let mut plain = message_envelope(&self.identity.did, &p.text, now);
         // The thread is the peer's own conversation id: sending it back keeps the reply in
@@ -784,7 +887,7 @@ impl A2AHandler {
                 &x_pub,
                 &id,
             )
-            .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))
+            .map_err(|e| not_taken(code::INTERNAL_ERROR, e))
         };
         let files = !p.attachments.is_empty();
         if files {
@@ -820,7 +923,7 @@ impl A2AHandler {
             }
             match answer {
                 Direct::LegacySizeRefusal => {
-                    return Err(RpcError::new(
+                    return Err(not_taken(
                         code::TERMINAL,
                         "The peer refused the sealed message (HTTP 413). Older peers take up to 128 KiB. Send a smaller message.",
                     ));
@@ -850,6 +953,8 @@ impl A2AHandler {
                     code: peer_code,
                     reason,
                     handoffs,
+                    whole_busy,
+                    arrival,
                 } => {
                     let newest = handoffs
                         .as_array()
@@ -871,9 +976,15 @@ impl A2AHandler {
                     let mut err = if busy {
                         RpcError::new(
                             code::RETRYABLE,
-                            format!(
-                                "peer `{did}` at {url} is busy and did not take the message: {reason}"
-                            ),
+                            if arrival.possible() {
+                                format!(
+                                    "peer `{did}` at {url} may have taken the message: {reason}"
+                                )
+                            } else {
+                                format!(
+                                    "peer `{did}` at {url} is busy and did not take the message: {reason}"
+                                )
+                            },
                         )
                     } else {
                         RpcError::new(
@@ -881,20 +992,27 @@ impl A2AHandler {
                             format!("peer `{did}` at {url} refused the message: {reason}"),
                         )
                     };
-                    err.data = Some(json!({"verdict": "refused", "peer_code": peer_code}));
+                    let mut data = json!({"verdict": "refused", "peer_code": peer_code});
+                    if whole_busy {
+                        data["whole_message"] = json!(true);
+                    } else {
+                        arrival.record(&mut data);
+                    }
+                    err.data = Some(data);
                     return Err(err);
                 }
                 Direct::NotReached {
                     detail,
-                    may_have_arrived,
-                } => unreached = Some((detail, may_have_arrived)),
+                    arrival,
+                    keep_files,
+                } => unreached = Some((detail, arrival, keep_files)),
             }
         }
-        let (detail, may_have_arrived) =
-            unreached.unwrap_or_else(|| ("it has no url".into(), false));
-        let unsent = |code, why: String, uncertain: bool| {
-            let may_have_arrived = may_have_arrived || uncertain;
-            let fate = if may_have_arrived {
+        let (detail, direct, keep_files) =
+            unreached.unwrap_or_else(|| ("it has no url".into(), Arrival::No, false));
+        let unsent = |code, why: String, relayed: Arrival| {
+            let arrival = direct.max(relayed);
+            let fate = if arrival.possible() {
                 "it may have been delivered"
             } else {
                 "it was not delivered"
@@ -903,12 +1021,14 @@ impl A2AHandler {
                 code,
                 format!("peer `{did}` not reachable directly ({detail}){why}; {fate}"),
             );
-            err.data = Some(json!({"verdict": "unreached", "may_have_arrived": may_have_arrived}));
+            let mut data = json!({"verdict": "unreached"});
+            arrival.record(&mut data);
+            err.data = Some(data);
             err
         };
         let Some(relay) = &self.relay else {
             let why = ", and this sense uses no relay".into();
-            return Err(unsent(code::RETRYABLE, why, false));
+            return Err(unsent(code::RETRYABLE, why, Arrival::No));
         };
         // Keep the same binding id on both routes: if the direct copy arrived, the
         // peer drops the repeat. Only an explicit rejection permits a text-only retry.
@@ -916,7 +1036,7 @@ impl A2AHandler {
             relay.send(did, &id, &caption()?)
         } else {
             match relay.enqueue(did, &id, &sealed, files) {
-                Err(e) if files && e.status == Some(403) && !may_have_arrived => {
+                Err(e) if files && e.status == Some(403) && !keep_files => {
                     text_only = true;
                     relay.send(did, &id, &caption()?)
                 }
@@ -932,13 +1052,13 @@ impl A2AHandler {
                 code::RETRYABLE
             };
             let why = format!(" or through the relay at {} ({})", relay.url(), e.why);
-            return Err(unsent(code, why, files && e.status.is_none()));
+            return Err(unsent(code, why, e.arrival));
         }
         self.health.record_route(&self.name_of(did), "relay");
         self.telemetry.emit(
             event("a2a_delivered", Level::Info)
                 .attr("rung", "relay")
-                .attr("direct_may_have_arrived", may_have_arrived),
+                .attr("direct_may_have_arrived", direct.possible()),
         );
         Ok(self.settle(key, "relay", text_only, now))
     }

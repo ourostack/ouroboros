@@ -13,7 +13,7 @@
 //! the turn never saw is the host's to requeue or report, so the daemon leaves it on the token.
 
 use crate::friends_living::{self, ToldSoFar};
-use crate::hands::outbound_record::{Sent, sent_text};
+use crate::hands::outbound_record::{Sent, SessionRecord, peer_text, sent_text};
 use crate::proprioception::receipts;
 use crate::recent_exchange::calls_of;
 use crate::{Daemon, TurnRequest};
@@ -658,6 +658,45 @@ impl TurnRunner for DaemonTurnRunner {
         };
         self.daemon
             .observe_wrote(&turn, &said, to.message_id.as_deref(), read);
+    }
+
+    fn peer_delivered(
+        &self,
+        host: &Host,
+        key: &str,
+        message_id: &str,
+        text: &str,
+        from_session: Option<&str>,
+    ) {
+        let via = if from_session.is_some() {
+            "send_message"
+        } else {
+            "the Control API"
+        };
+        let record =
+            self.daemon
+                .outbound_recorder(via)
+                .send_through(host, key, from_session, |_| {
+                    Ok(Sent {
+                        message_id: message_id.into(),
+                        replayed: false,
+                        said: peer_text(text),
+                    })
+                });
+        let error = match record.map(|sent| sent.record) {
+            Err(error) | Ok(SessionRecord::Failed(error)) => error,
+            Ok(_) => return,
+        };
+        self.daemon.sink.emit(
+            TelemetryEvent::new(
+                "daemon",
+                "outbound_record_failed",
+                Level::Warn,
+                self.daemon.clock.now_ms(),
+            )
+            .attr("sense_id", "a2a")
+            .attr("error", error.as_str()),
+        );
     }
 
     /// Sends it as `send_message` would have, recorded in the chat it went to.
@@ -1450,6 +1489,12 @@ pub(crate) fn senses_with_pauses(
             "disabled".into()
         };
         let sense_paused = paused || is_sense_paused(name);
+        let busy_peers = host
+            .filter(|_| name == "a2a")
+            .map(|h| match h.busy_peers() {
+                Ok(names) => json!(names),
+                Err(_) => json!({"error":"could not read the peer retry journal"}),
+            });
         entries.push(json!({
             "id": name,
             "name": name,
@@ -1458,6 +1503,7 @@ pub(crate) fn senses_with_pauses(
             "enabled": sc.enabled,
             "connected": connected,
             "health": health,
+            "busy_peers": busy_peers,
         }));
     }
     json!({

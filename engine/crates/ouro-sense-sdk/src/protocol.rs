@@ -10,6 +10,12 @@ use sha2::{Digest, Sha256};
 
 pub const PROTOCOL_VERSION: &str = "1.0";
 
+/// The A2A HTTP receiver's default per-source budget, shared with the host's retry pacer.
+/// 60 a minute: set 12-08 with the first v2 A2A sense (586e70323), which gives no reason;
+/// a guess, not measured.
+pub const A2A_REQUESTS: u32 = 60;
+pub const A2A_WINDOW_MS: u64 = 60_000;
+
 pub mod method {
     pub const HANDSHAKE: &str = "sense.handshake";
     pub const HEALTH: &str = "sense.health";
@@ -86,6 +92,28 @@ impl RpcError {
 
     pub fn is_retryable(&self) -> bool {
         self.code == code::RETRYABLE || self.code == code::BACKPRESSURE
+    }
+
+    /// A correlated A2A refusal of the entire message, not a retry hint or a transport error.
+    pub fn is_whole_peer_busy(&self) -> bool {
+        self.code == code::RETRYABLE
+            && self.data.as_ref().is_some_and(|data| {
+                data == &serde_json::json!({"verdict": "refused", "peer_code": code::BACKPRESSURE,
+                "whole_message": true})
+            })
+    }
+
+    /// The same key may go again: they were busy, this try certainly didn't deliver the message,
+    /// or the sense says a repeat is safe. No word on it is not proof.
+    pub fn may_go_again(&self) -> bool {
+        self.is_whole_peer_busy()
+            || (self.data.as_ref()).is_some_and(|data| {
+                data["may_have_arrived"] == false || data[SAME_KEY_RETRY] == true
+            })
+    }
+
+    pub fn may_have_arrived(&self) -> bool {
+        (self.data.as_ref()).is_some_and(|data| data["may_have_arrived"] == true)
     }
 
     /// Voice knows the call ended and no attempt at this reply was ever spoken.
@@ -500,6 +528,10 @@ pub const DELIVERY_UNCONFIRMED: u64 = 0;
 /// A2A receipts name the route in the external id. Keep the text-only outcome there
 /// too so a journal replay returns the same answer, even after the peer upgrades.
 pub const A2A_TEXT_ONLY_PREFIX: &str = "a2a-text-only:";
+
+/// In an a2a send's error data: the message may have arrived, but the peer turned this try away,
+/// so sending it again under the same key is safe.
+pub const SAME_KEY_RETRY: &str = "same_key_retry";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -405,6 +405,16 @@ A task switched off (`enabled: false`) on one copy is off on that copy only. Can
 
 `cargo test -p ouro-cli --test ouro-cli two_machines -- --ignored` checks this with two real daemons on one machine. It takes about 15 minutes.
 
+#### When another agent is busy
+
+When another agent says it is too busy to take a text message, `send_message` and the Control API answer `queued: true`, `delivered: false` and `retry_until` (UTC; the API's status is 202). End the turn: the daemon keeps sending it under the same key, across restarts, for 10 minutes by default. If it never gets there, the agent is woken once with the text and the session it came from. Until then the wait shows as a scheduled task, and cancelling that task stops the retries. `ouro-v2 doctor` names the busy peer.
+
+Waiting starts only when they refuse the whole message as busy. After that, the daemon also tries again when a try is turned away: their daemon is restarting, their machine refuses the connection, or they refuse the message. A try that timed out, was cut off or failed on their side may have delivered it, so the daemon never repeats it. The agent is told that the message wasn't delivered only when every try certainly failed. An older peer, or a proxy, can answer that it's unavailable after taking the message, so after such an answer the agent is told that it may have arrived, whatever the later tries came to. A reminder whose message failed that way still runs again, as any undelivered reminder does. Files, and messages sent through another machine, keep their own rules.
+
+A queued message counts as the turn's answer in that chat, as a delivered one does, so its final text is not sent as well. It answers only what the turn had read by then: a later question runs by itself. A reminder that queued a message is done, and its record says `queued`. A turn's own replies and approval cards are resent as before.
+
+An older daemon on the same database can't retry a queued message, but at the deadline it still wakes the agent with the text.
+
 #### Sending through another machine
 
 `send_message` and the Control API's send work on every copy, wherever the sense is connected. When it isn't connected here, this copy leaves the message for a machine that has it, sealed on the bundle's git remote under `refs/ouro/calls/`, and waits for the receipt, which comes back under `refs/ouro/answers/` with `via` naming that machine. It usually takes 10 to 20 seconds, because each machine looks for messages every 10 seconds. `sense_status` shows where each sense is connected. Files go up first, sealed too, under `refs/ouro/files/`, and may take 3 minutes more. Every ref is removed once the message has its receipt.
