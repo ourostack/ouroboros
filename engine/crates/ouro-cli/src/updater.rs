@@ -61,7 +61,7 @@ impl ReleaseTarget {
 }
 
 /// The native file to replace; release archives keep their shipping name.
-fn installed_binary_name(executable: &Path, exe_suffix: &str) -> String {
+pub(crate) fn installed_binary_name(executable: &Path, exe_suffix: &str) -> String {
     let ouro = format!("ouro{exe_suffix}");
     if executable
         .file_name()
@@ -435,6 +435,7 @@ pub struct ReleaseAsset {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseMeta {
     pub tag_name: String,
+    pub published_at: Option<jiff::Timestamp>,
     pub prerelease: bool,
     pub assets: Vec<ReleaseAsset>,
 }
@@ -473,6 +474,7 @@ fn parse_release_object(obj: &Value) -> Option<ReleaseMeta> {
         .unwrap_or_default();
     Some(ReleaseMeta {
         tag_name,
+        published_at: obj["published_at"].as_str().and_then(|s| s.parse().ok()),
         prerelease,
         assets,
     })
@@ -764,6 +766,10 @@ impl HttpsReleaseTransport {
         } else if suffix != "/git/matching-refs/tags/v2-" {
             validate_tag(suffix.strip_prefix("/releases/tags/")?).ok()?;
         }
+        Some(Self::gh_metadata(path, self.gh_wait))
+    }
+
+    fn gh_metadata(path: &str, limit: Duration) -> Result<Value, GhFailure> {
         let mut gh = Command::new("gh");
         gh.args(["api", "--hostname", "github.com", path])
             .env("PATH", ouro_core::exec::tool_path())
@@ -775,7 +781,7 @@ impl HttpsReleaseTransport {
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1");
         ouro_core::exec::find_program(&mut gh);
-        Some(Self::gh_json(gh, self.gh_wait))
+        Self::gh_json(gh, limit)
     }
 
     fn gh_json(mut gh: Command, limit: Duration) -> Result<Value, GhFailure> {
@@ -1763,6 +1769,27 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
 
 const UNVERIFIED: &str = "installed release unverified; automatic update refused. Check the release and choose an explicit --version";
 
+/// Plain doctor asks only for metadata. Never fetch assets or retry through the installer's
+/// longer HTTP path. A failed lookup is not evidence that an older release is current.
+pub(crate) fn release_for_doctor() -> Option<ReleaseMeta> {
+    // 10 s: Copilot 2026-12-27, one budget so unpublished tags don't multiply Doctor's wait;
+    // derived from the updater's timeout at the time (#3918), not measured for Doctor.
+    const DOCTOR_GH_BUDGET: Duration = Duration::from_secs(10);
+    let start = Instant::now();
+    latest_from_api(DEFAULT_REPO, |path| {
+        let answer = DOCTOR_GH_BUDGET
+            .checked_sub(start.elapsed())
+            .and_then(|left| HttpsReleaseTransport::gh_metadata(path, left).ok())
+            .ok_or_else(|| "couldn't check GitHub releases".to_string())?;
+        if answer["status"] == "404" {
+            return Err(missing(path));
+        }
+        Ok(answer)
+    })
+    .ok()
+    .flatten()
+}
+
 /// The tags among git `refs` that name a v2 version, newest version first. GitHub's release list
 /// can't say which release is newest: it follows the date of each release's commit, so a release
 /// published today can come after a hundred older ones.
@@ -1778,23 +1805,29 @@ pub(crate) fn newest_first<'a>(refs: impl Iterator<Item = &'a str>) -> Vec<&'a s
 
 const NO_RELEASES: &str = "no published `v2-*` GitHub Releases found";
 
+fn latest_from_api(
+    repo: &str,
+    get: impl Fn(&str) -> Result<Value, String>,
+) -> Result<Option<ReleaseMeta>, String> {
+    let api = format!("/repos/{repo}");
+    let refs = get(&format!("{api}/git/matching-refs/tags/v2-"))?;
+    let refs = refs.as_array().into_iter().flatten();
+    let tags = newest_first(refs.filter_map(|r| r["ref"].as_str()));
+    newest_published(&tags, |tag| {
+        match get(&format!("{api}/releases/tags/{tag}")) {
+            Ok(json) => Ok(published_release(&json, tag).ok()),
+            Err(e) if e.ends_with(NOT_THERE) => Ok(None),
+            Err(e) => Err(e),
+        }
+    })
+}
+
 /// The newest published `v2-*` release, from GitHub's API or, when that can't say, from the files
 /// GitHub serves without counting requests.
 fn latest_release(transport: &dyn ReleaseTransport, repo: &str) -> Result<ReleaseMeta, String> {
-    let api = format!("https://api.github.com/repos/{repo}");
-    let listed = transport
-        .get_json(&format!("{api}/git/matching-refs/tags/v2-"))
-        .and_then(|refs| {
-            let refs = refs.as_array().into_iter().flatten();
-            let tags = newest_first(refs.filter_map(|r| r["ref"].as_str()));
-            newest_published(&tags, |tag| {
-                match transport.get_json(&format!("{api}/releases/tags/{tag}")) {
-                    Ok(json) => Ok(published_release(&json, tag).ok()),
-                    Err(e) if e.ends_with(NOT_THERE) => Ok(None),
-                    Err(e) => Err(e),
-                }
-            })
-        });
+    let listed = latest_from_api(repo, |path| {
+        transport.get_json(&format!("https://api.github.com{path}"))
+    });
     match listed {
         Ok(found) => found.ok_or_else(|| NO_RELEASES.into()),
         Err(refused) => newest_tagged_release(transport, repo, |_| true)
@@ -1904,6 +1937,7 @@ fn tagged_release(
     assets.push(checksums);
     Ok(Some(ReleaseMeta {
         tag_name: tag.into(),
+        published_at: None,
         prerelease: parse_version(tag).is_some_and(|v| !v.prerelease.is_empty()),
         assets,
     }))
@@ -2277,6 +2311,19 @@ mod tests {
         if let Ok(expected) = std::env::var(CHILD) {
             assert_eq!(current_main_binary().unwrap(), expected);
             let target = current_target().unwrap();
+            let manual = crate::auto_update::line(
+                true,
+                crate::launchd_check::UpdateJob::Missing,
+                None,
+                &crate::auto_update::State::default(),
+                None,
+            );
+            let command = expected.strip_suffix(target.exe_suffix).unwrap();
+            assert!(
+                manual.says.contains(&format!("`{command} update`")),
+                "{}",
+                manual.says
+            );
             let temporary = tempfile::tempdir().unwrap();
             let executable = std::env::current_exe().unwrap();
             let native_dir = default_install_dir().unwrap();

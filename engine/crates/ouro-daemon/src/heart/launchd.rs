@@ -43,6 +43,11 @@ pub fn restart_command(bundle: &Path) -> String {
 /// `ProgramArguments` from a plist converted to JSON (`plutil -convert json`).
 pub fn plist_arguments(json_text: &str) -> Option<Vec<String>> {
     let value: Value = serde_json::from_str(json_text).ok()?;
+    program_arguments(&value)
+}
+
+/// The argument list when the caller also needs other fields from the plist.
+pub fn program_arguments(value: &Value) -> Option<Vec<String>> {
     value["ProgramArguments"]
         .as_array()?
         .iter()
