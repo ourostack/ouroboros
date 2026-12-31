@@ -186,9 +186,9 @@ fn pattern(re: &str) -> Option<Regex> {
     Regex::new(re).ok()
 }
 
-/// Where a link's address ends and its path or query starts, for the patterns below.
-const ADDRESS: &str =
-    r#"\b((?:[a-z][a-z0-9+.\-]*://[^\s/?\#"'<>`\\|()]+|(?:[a-z0-9\-]+\.)+[a-z]{2,}(?::\d+)?))"#;
+/// Where a link's address ends and its path or query starts, for the patterns below. A letter that
+/// isn't English can stand right before it: Chinese and Japanese put no space there.
+const ADDRESS: &str = r#"(?-u:\b)((?:[a-z][a-z0-9+.\-]*://[^\s/?\#"'<>`\\|()]+|(?:[a-z0-9\-]+\.)+[a-z]{2,}(?::\d+)?))"#;
 
 /// A link up to its query: its address, then its path and anything after a `#`.
 static LINK: LazyLock<Option<Regex>> =
@@ -205,7 +205,7 @@ static AFTER_QUERY: LazyLock<Option<Regex>> = LazyLock::new(|| {
 /// path.
 static LINK_INSIDE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     pattern(
-        r"(?i)\b([a-z][a-z0-9+.\-]*(?::|%(?:25)*3a)%(?:25)*2f%(?:25)*2f[a-z0-9._\-]+(?:(?::|%(?:25)*3a)\d+)?|(?:[a-z0-9\-]+\.)+[a-z]{2,}(?:(?::|%(?:25)*3a)\d+)?)(%(?:25)*(?:2f|23)(?:[a-z0-9._~+\-]|%(?:25)*[0-9a-f]{2})*)",
+        r"(?i)(?-u:\b)([a-z][a-z0-9+.\-]*(?::|%(?:25)*3a)%(?:25)*2f%(?:25)*2f[a-z0-9._\-]+(?:(?::|%(?:25)*3a)\d+)?|(?:[a-z0-9\-]+\.)+[a-z]{2,}(?:(?::|%(?:25)*3a)\d+)?)(%(?:25)*(?:2f|23)(?:[a-z0-9._~+\-]|%(?:25)*[0-9a-f]{2})*)",
     )
 });
 
@@ -305,7 +305,8 @@ pub fn hide_link_keys(text: &str) -> String {
             };
             let (before, address) = (&read.text[..all.start()], &found[1]);
             // A folder on this machine can be named like a site: `/Users/sam/notes.app/`,
-            // `ada.ouro/`.
+            // `ada.ouro/`. Its name can start with other letters: `/Users/sam/Bücher.app/`.
+            let before = before.trim_end_matches(in_name);
             let folder = std::ptr::eq(links, link)
                 && !address.contains("://")
                 && (before.ends_with('/') && !before.ends_with("//") || address.ends_with(".ouro"));
@@ -321,6 +322,11 @@ pub fn hide_link_keys(text: &str) -> String {
         read.hide(&keys);
     }
     read.written()
+}
+
+/// Whether `c` is a letter, a digit or an accent on its own, as macOS writes `ü` in a file's name.
+fn in_name(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '\u{300}'..='\u{36f}' | '\u{3099}' | '\u{309a}')
 }
 
 /// A character as text inside other text can write it, however many times it was escaped: `\/`,
@@ -351,8 +357,7 @@ impl<'a> Unescaped<'a> {
                 (_, Some(code)) => u32::from_str_radix(code.as_str(), 16)
                     .ok()
                     .and_then(char::from_u32)
-                    // Another alphabet's letter would join the name of the site after it.
-                    .filter(|c| c.is_ascii() || c.is_whitespace())
+                    // Half of an emoji.
                     .unwrap_or(char::REPLACEMENT_CHARACTER),
                 _ => '/',
             };
@@ -932,6 +937,35 @@ mod link_key_tests {
             for slash in [r"\/", r"\\/", r"\\\\/"] {
                 let hidden = hide_link_keys(&text.replace('/', slash));
                 assert_eq!(hidden, shown.replace('/', slash));
+            }
+        }
+    }
+
+    #[test]
+    fn letters_that_are_not_english_read_the_same_escaped_or_not() {
+        let file = "9f3b07c2e85d41a6b07e2c94d1f8365a.json";
+        let doc = "figma.com/file/1q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQd7";
+        for text in [
+            format!("Saved /Users/sam/Bücher.app/{file} ok"),
+            format!("Saved /Users/sam/Bu\u{308}cher.app/{file} ok"),
+            format!("/Users/sam/計画notes.app/{file}"),
+            format!("/Users/sören/notes.app/{file}"),
+            format!("計画{doc}"),
+            "https://plans.example/é/s/KEY".to_string(),
+            "計画plans.example/s/KEY".to_string(),
+            "計画https://plans.example/s/KEY".to_string(),
+        ] {
+            for slash in ["/", r"\/", r"\u002F"] {
+                for escape in ["", r"\", r"\\"] {
+                    let write = |c: char| match c.is_ascii() || escape.is_empty() {
+                        true => c.to_string(),
+                        false => format!("{escape}u{:04x}", u32::from(c)),
+                    };
+                    let text: String = text.chars().map(write).collect();
+                    let text = text.replace('/', slash);
+                    let shown = hide_link_keys(&text.replace("KEY", KEY));
+                    assert_eq!(shown, text.replace("KEY", LINK_KEY));
+                }
             }
         }
     }
