@@ -261,8 +261,8 @@ impl FailoverStream {
     /// asks again after it. What a backup wrote counts even if it broke off; the lane's own model is
     /// back only once it has `finished`.
     fn credit(&self, finished: bool) {
-        // Passed over in a blocked turn, the lane's own model is neither back nor known to be out.
-        if self.index > 0 && self.out.is_empty() {
+        // An older model answers for a blocked one, which says nothing of the lane's own.
+        if self.original_request.fallback.is_some() {
             return;
         }
         let by_backup = !self.out.is_empty();

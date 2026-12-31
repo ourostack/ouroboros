@@ -484,26 +484,26 @@ fn a_backup_that_adds_nothing_does_not_count() {
     }
 }
 
-/// A backup was blocked and its provider's older model takes over. The lane's own model isn't asked,
-/// so nothing says that it is back.
+/// A blocked model's older one takes over, whether that is the lane's own or a backup. The lane's
+/// own model hasn't answered, so nothing says that it is back.
 #[test]
-fn a_blocked_backups_older_model_does_not_say_the_main_one_is_back() {
-    let (a, b) = (
-        Scripted::new(vec![]),
-        Scripted::new(vec![Scripted::ok("b")]),
-    );
-    let (chain, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
-    let teller = Arc::new(Teller::default());
-    let mut request = req("m1");
-    request.on_backup = Some(BackupTeller(teller.clone()));
-    request.fallback = Some(ouro_core::ModelFallback {
-        from: "m2".into(),
-        to: "m0".into(),
-        answered: false,
-    });
-    assert_eq!(text_of(&events(&chain, &request)), "b");
-    assert_eq!((a.calls(), b.calls()), (0, 1));
-    assert!(teller.0.lock().unwrap().is_empty());
+fn an_older_models_answer_does_not_say_the_main_one_is_back() {
+    for (blocked, asked) in [("m1", (1, 0)), ("m2", (0, 1))] {
+        let a = Scripted::new(vec![Scripted::ok("older")]);
+        let b = Scripted::new(vec![Scripted::ok("older")]);
+        let (chain, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+        let teller = Arc::new(Teller::default());
+        let mut request = req("m1");
+        request.on_backup = Some(BackupTeller(teller.clone()));
+        request.fallback = Some(ouro_core::ModelFallback {
+            from: blocked.into(),
+            to: "m0".into(),
+            answered: false,
+        });
+        assert_eq!(text_of(&events(&chain, &request)), "older");
+        assert_eq!((a.calls(), b.calls()), asked);
+        assert!(teller.0.lock().unwrap().is_empty(), "{blocked}");
+    }
 }
 
 /// With no other model to ask, the turn still hears whose sign-in to wait for.
