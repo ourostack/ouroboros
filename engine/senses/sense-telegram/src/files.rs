@@ -189,10 +189,11 @@ fn extension(name: &str) -> Option<&str> {
     Path::new(name).extension().and_then(|ext| ext.to_str())
 }
 
-/// `raw` as part of a file's name.
+/// `raw` as part of a file's name, short enough for any disk.
 fn plain(raw: &str) -> String {
     raw.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
         .collect()
 }
 
