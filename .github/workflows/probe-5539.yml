@@ -1,0 +1,21 @@
+name: probe 5539 vault item get
+on:
+  push:
+    branches: ["probe/5539-release-check"]
+permissions:
+  contents: read
+jobs:
+  get:
+    name: ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [0.1.0-alpha.3764, 0.1.0-alpha.3791]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - run: bash probe/vault-get.sh "${{ matrix.version }}"
