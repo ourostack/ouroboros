@@ -6,10 +6,10 @@
 //! again under the same key, and the host's journal knows it.
 
 use crate::hub::{lock, write_atomic};
-use ouro_sense_sdk::InboundParams;
+use ouro_sense_sdk::{AttachmentRef, InboundParams};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -29,6 +29,11 @@ const MOST_FROM_ONE: usize = 256;
 /// comes in while a backlog empties still gets through.
 const SENDS: usize = 4;
 
+/// Most messages whose files are fetched at once, and most of those from one person in one chat:
+/// a download can hang for a minute, and must leave workers for everybody else.
+const FETCHES: usize = 12;
+const FETCHES_FOR_ONE: usize = 4;
+
 /// How long a message waits before it is reported, once. An ordinary restart is shorter.
 const TELL_AFTER_MS: u64 = 3 * 60 * 1000;
 
@@ -37,7 +42,8 @@ const TELL_AFTER_MS: u64 = 3 * 60 * 1000;
 pub(crate) struct Message {
     /// Its idempotency key.
     pub key: String,
-    /// Its chat and who sent it: what one person writes in a chat keeps its order.
+    /// Its chat and who sent it: what one person writes in a chat goes to the host in order,
+    /// except that words don't wait for a file still being fetched.
     pub line: String,
     pub received_ms: u64,
     /// As Teams posted it, for one whose files are to be fetched.
@@ -46,9 +52,15 @@ pub(crate) struct Message {
     /// Ready for the host, its files fetched: Teams' links to them stop working after a while.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<InboundParams>,
-    /// When this process first tried it.
+    /// When this process first tried it, by the clock [`WaitingRoom::take`] is given.
     #[serde(skip)]
     pub since_ms: Option<u64>,
+    /// The files fetched so far, by their place in the message.
+    #[serde(skip)]
+    pub fetched: BTreeMap<usize, AttachmentRef>,
+    /// How often trying it hit a bug here.
+    #[serde(skip)]
+    pub panics: u32,
 }
 
 struct Waiting {
@@ -81,8 +93,16 @@ impl State {
     /// The next message to try. Files are fetched side by side. What is ready for the host goes
     /// one at a time in each line, oldest first, so none overtakes another.
     fn next(&mut self, now_ms: u64) -> Next {
-        let sending = |w: &&Waiting| w.taken && w.message.ready.is_some();
-        let sends = self.messages.iter().filter(sending).count();
+        let (mut sends, mut fetches, mut fetches_of) = (0, 0, HashMap::new());
+        for w in self.messages.iter().filter(|w| w.taken) {
+            match w.message.ready {
+                Some(_) => sends += 1,
+                None => {
+                    fetches += 1;
+                    *fetches_of.entry(w.message.line.clone()).or_insert(0) += 1;
+                }
+            }
+        }
         let mut lines = HashSet::new();
         let mut soonest: Option<u64> = None;
         for w in &mut self.messages {
@@ -90,10 +110,19 @@ impl State {
             if ready && !lines.insert(w.message.line.clone()) || w.taken {
                 continue;
             }
+            // When there is no room, a worker busy now comes to it once it is done.
+            let of_one = fetches_of.get(&w.message.line).copied().unwrap_or(0);
+            let room = match ready {
+                true => sends < SENDS,
+                false => fetches < FETCHES && of_one < FETCHES_FOR_ONE,
+            };
+            if !room {
+                continue;
+            }
             if w.next_ms > now_ms {
                 let left = w.next_ms - now_ms;
                 soonest = Some(soonest.map_or(left, |s| s.min(left)));
-            } else if !ready || sends < SENDS {
+            } else {
                 w.taken = true;
                 w.message.since_ms.get_or_insert(now_ms);
                 return Next::Try(Box::new(w.message.clone()));
@@ -103,10 +132,12 @@ impl State {
     }
 
     /// Whether it has waited long enough to say so, the first time it has.
-    fn put_back(&mut self, key: &str, now_ms: u64, limit_ms: u64) -> bool {
-        let Some(w) = self.messages.iter_mut().find(|w| w.message.key == key) else {
+    fn put_back(&mut self, message: &Message, now_ms: u64, limit_ms: u64) -> bool {
+        let mut held = self.messages.iter_mut();
+        let Some(w) = held.find(|w| w.message.key == message.key) else {
             return false;
         };
+        w.message = message.clone();
         w.taken = false;
         w.wait_ms = w.wait_ms.min(limit_ms);
         w.next_ms = now_ms.saturating_add(w.wait_ms);
@@ -241,9 +272,16 @@ impl WaitingRoom {
         }
     }
 
-    /// Puts `key` back to be tried again within `limit_ms`. True the one time it is to be reported.
-    pub fn put_back(&self, key: &str, now_ms: u64, limit_ms: u64) -> bool {
-        let tell = lock(&self.state).put_back(key, now_ms, limit_ms);
+    /// Leaves `key` for the next start, so that it holds up no other message until then.
+    pub fn set_aside(&self, key: &str) {
+        lock(&self.state).messages.retain(|w| w.message.key != key);
+        self.changed.notify_all();
+    }
+
+    /// Puts `message`, which the caller took, back to be tried again within `limit_ms`. True the
+    /// one time it is to be reported.
+    pub fn put_back(&self, message: &Message, now_ms: u64, limit_ms: u64) -> bool {
+        let tell = lock(&self.state).put_back(message, now_ms, limit_ms);
         self.changed.notify_all();
         tell
     }
@@ -319,6 +357,8 @@ mod tests {
             activity: String::new(),
             ready: Some(serde_json::from_value(ready).unwrap()),
             since_ms: None,
+            fetched: BTreeMap::new(),
+            panics: 0,
         }
     }
 
@@ -338,7 +378,7 @@ mod tests {
             match state.next(now) {
                 Next::Try(m) => {
                     tries += 1;
-                    if state.put_back(&m.key, now, 5_000) {
+                    if state.put_back(&m, now, 5_000) {
                         told.push(now);
                     }
                 }
@@ -363,7 +403,8 @@ mod tests {
         assert_eq!(tried(&mut state, 0).as_deref(), Some("a1"));
         assert_eq!(tried(&mut state, 0).as_deref(), Some("b1"));
         assert_eq!(state.next(0), Next::Done, "a2 goes after a1");
-        state.put_back("a1", 0, 5_000);
+        let a1 = state.messages[0].message.clone();
+        state.put_back(&a1, 0, 5_000);
         assert_eq!(state.next(0), Next::Wait(FIRST_WAIT_MS));
         assert_eq!(tried(&mut state, FIRST_WAIT_MS).as_deref(), Some("a1"));
         state.messages.retain(|w| w.message.key != "a1");
@@ -376,15 +417,31 @@ mod tests {
         for i in 0..SENDS + 2 {
             state.add(message(&format!("ready{i}"), &format!("line{i}")));
         }
-        for key in ["file1", "file2"] {
-            state.add(Message {
-                ready: None,
-                ..message(key, "line")
-            });
+        for (line, files) in [("one", FETCHES_FOR_ONE + 2), ("two", 2)] {
+            for i in 0..files {
+                state.add(Message {
+                    ready: None,
+                    ..message(&format!("{line}{i}"), line)
+                });
+            }
         }
         let taken: Vec<_> = std::iter::from_fn(|| tried(&mut state, 0)).collect();
         assert_eq!(taken[..SENDS], ["ready0", "ready1", "ready2", "ready3"]);
-        assert_eq!(taken[SENDS..], ["file1", "file2"]);
+        assert_eq!(
+            taken[SENDS..],
+            ["one0", "one1", "one2", "one3", "two0", "two1"]
+        );
+        for i in 0..FETCHES {
+            state.add(Message {
+                ready: None,
+                ..message(&format!("more{i}"), &format!("more{i}"))
+            });
+        }
+        let more = std::iter::from_fn(|| tried(&mut state, 0)).count();
+        assert_eq!(more, FETCHES - 6);
+        // One that is done makes room for the next.
+        state.messages.retain(|w| w.message.key != "one0");
+        assert_eq!(tried(&mut state, 0).as_deref(), Some("one4"));
     }
 
     #[test]

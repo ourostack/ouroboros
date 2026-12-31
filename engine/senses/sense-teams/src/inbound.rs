@@ -12,7 +12,7 @@ use ouro_chat_sense::reaction::from_platform;
 use ouro_sense_sdk::{AttachmentRef, ContentBlock, InboundParams};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -419,10 +419,9 @@ impl StagerConfig {
     }
 }
 
-/// An activity's files, fetched.
+/// What of an activity's files could not be fetched.
 #[derive(Debug, Default)]
-pub struct Staged {
-    pub refs: Vec<AttachmentRef>,
+pub struct NotStaged {
     pub errors: Vec<Value>,
     /// Whether an error may be gone at the next try, such as no network just after a start.
     pub may_pass: bool,
@@ -482,21 +481,27 @@ impl Stager {
         self.cfg.dir.join(".waiting")
     }
 
-    /// Downloads each candidate; failures become structured errors rather than disappearing.
-    pub fn stage(&self, act: &Activity) -> Staged {
+    /// Downloads each candidate that isn't in `fetched` yet, by its place, and adds it there;
+    /// failures become structured errors rather than disappearing.
+    pub fn stage(&self, act: &Activity, fetched: &mut BTreeMap<usize, AttachmentRef>) -> NotStaged {
         let key = sanitize(&activity_key(act), 48);
-        let mut staged = Staged::default();
+        let mut not_staged = NotStaged::default();
         for (i, c) in candidates(act).into_iter().enumerate() {
+            if fetched.contains_key(&i) {
+                continue;
+            }
             match self.fetch(&key, i, &c) {
-                Ok(r) => staged.refs.push(r),
+                Ok(r) => {
+                    fetched.insert(i, r);
+                }
                 Err(e) => {
                     let error = json!({"name": c.name, "reason": e.reason});
-                    staged.errors.push(error);
-                    staged.may_pass |= e.may_pass;
+                    not_staged.errors.push(error);
+                    not_staged.may_pass |= e.may_pass;
                 }
             }
         }
-        staged
+        not_staged
     }
 
     /// The type the bytes show, else the first named one (response, then Teams, then the

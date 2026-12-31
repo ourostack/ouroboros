@@ -4,8 +4,8 @@
 //! task it gave. So the parent is told what the first one had already begun, to check it instead
 //! of doing it twice. A call that only reads isn't noted.
 
-use ouro_core::redact::cut_before_key;
-use ouro_core::{ContentBlock, Effect, Message, SecretRedactor, ToolDescriptor};
+use ouro_core::redact::{SecretRedactor, cut_before_key};
+use ouro_core::{ContentBlock, Effect, Message, ToolDescriptor};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -21,11 +21,14 @@ const INPUT_CHARS: usize = 400;
 const CUT_OFF: &str = "interrupted: the sub-agent stopped before reporting a result, because the process running \
      it stopped.";
 
+const UNKNOWN: &str = "cut off, so it may or may not have finished";
+
 struct Call {
     id: String,
     tool: String,
     input: String,
-    outcome: &'static str,
+    /// `None` until it is answered.
+    outcome: Option<&'static str>,
 }
 
 /// One sub-agent's calls, followed through its history as it grows.
@@ -59,7 +62,7 @@ impl<'a> ChildCalls<'a> {
                         id: id.clone(),
                         tool: name.clone(),
                         input: cut_before_key(&input, INPUT_CHARS).to_string(),
-                        outcome: "cut off, so it may or may not have finished",
+                        outcome: None,
                     });
                     self.total += 1;
                     changed = true;
@@ -69,10 +72,14 @@ impl<'a> ChildCalls<'a> {
                     is_error,
                     ..
                 } => {
-                    // A model may use an id again, so the newest call has the answer.
+                    // Some providers use an id again at each step, also for a call that only reads.
                     let mut calls = self.calls.iter_mut().rev();
-                    if let Some(call) = calls.find(|c| c.id == *tool_use_id) {
-                        call.outcome = if *is_error { "failed" } else { "finished" };
+                    let open = |c: &&mut Call| c.outcome.is_none() && c.id == *tool_use_id;
+                    if let Some(call) = calls.find(open) {
+                        call.outcome = Some(match is_error {
+                            true => "ended with an error",
+                            false => "finished",
+                        });
                         changed = true;
                     }
                 }
@@ -84,7 +91,7 @@ impl<'a> ChildCalls<'a> {
         changed.then(|| {
             let calls = self.calls.iter();
             let calls =
-                calls.map(|c| json!({"tool": c.tool, "input": c.input, "outcome": c.outcome}));
+                calls.map(|c| json!({"tool": c.tool, "input": c.input, "outcome": c.outcome.unwrap_or(UNKNOWN)}));
             json!({"total": self.total, "latest": calls.collect::<Vec<_>>()})
         })
     }
@@ -132,4 +139,87 @@ pub(crate) fn told(id: &str, record: &Value) -> String {
          did first. If work is left, spawn another one for that part only, and tell it what is \
          already done."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ouro_core::Role;
+
+    fn step(role: Role, block: ContentBlock) -> Message {
+        Message {
+            role,
+            content: vec![block],
+            ..Message::user_text("")
+        }
+    }
+
+    fn calls(id: &str, tool: &str, input: Value) -> Message {
+        let (id, name) = (id.into(), tool.into());
+        step(Role::Assistant, ContentBlock::ToolUse { id, name, input })
+    }
+
+    fn answers(id: &str, is_error: bool) -> Message {
+        let answer = json!({
+            "type": "tool_result", "tool_use_id": id, "content": "", "is_error": is_error,
+        });
+        step(Role::User, serde_json::from_value(answer).unwrap())
+    }
+
+    /// What a parent hears after these steps of a child that has one tool to read with.
+    fn heard(steps: Vec<Message>) -> String {
+        let redactor = SecretRedactor::new();
+        let reads = ToolDescriptor::new("read", "", json!({}));
+        let mut calls = ChildCalls::new(&[reads], &redactor);
+        let mut record = json!({"calls": {"total": 0, "latest": []}});
+        let mut history = Vec::new();
+        for step in steps {
+            history.push(step);
+            if let Some(calls) = calls.note(&history) {
+                record["calls"] = calls;
+            }
+        }
+        told("sub-1", &record)
+    }
+
+    #[test]
+    fn a_read_that_reuses_an_id_says_nothing_of_the_call_before() {
+        let told = heard(vec![
+            calls("call_0", "send", json!({"text": "hi"})),
+            answers("call_0", false),
+            calls("call_0", "read", json!({})),
+            answers("call_0", true),
+        ]);
+        assert!(told.contains("`send` (finished)"), "{told}");
+        assert!(!told.contains("`read`"), "{told}");
+    }
+
+    #[test]
+    fn a_call_cut_off_is_unknown_and_only_the_latest_are_named() {
+        let mut steps = Vec::new();
+        for i in 0..NAMED + 2 {
+            steps.push(calls(
+                "call_0",
+                "send",
+                json!({"text": format!("order {i:02}")}),
+            ));
+            steps.push(answers("call_0", false));
+        }
+        steps.pop();
+        let told = heard(steps);
+        assert!(told.contains("The last 10 of 12 calls"), "{told}");
+        assert!(told.contains("may or may not have finished"), "{told}");
+        assert!(
+            !told.contains("order 01") && told.contains("order 11"),
+            "{told}"
+        );
+        assert!(told.contains("kind subagents, id sub-1"), "{told}");
+    }
+
+    #[test]
+    fn nothing_recorded_is_not_said_to_be_nothing_done() {
+        let told = heard(vec![calls("call_0", "read", json!({}))]);
+        assert!(told.contains("No call that changes anything was recorded"));
+        assert!(super::told("sub-1", &json!({})).contains("wasn't saved"));
+    }
 }
