@@ -2967,7 +2967,7 @@ const STALL: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_secs(15);
 
 /// What a [`Scene`] answers a request with.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Act {
     Call(&'static str, Value),
     /// Makes these calls in one step.
@@ -3403,8 +3403,9 @@ fn an_approved_turn_that_goes_on_after_another_answers_for_its_own_sends_only() 
         for other in [
             vec![send("sam", "Jo is."), quiet_after(vec![])],
             vec![quiet_after(vec![sends("sam", "Jo is.")])],
-            vec![send("sam", LOST), Act::Say("Jo is.")],
+            vec![send("sam", LOST), quiet_after(vec![])],
         ] {
+            println!("own: {own:?}, other: {other:?}");
             let dir = tempfile::tempdir().unwrap();
             let root = chat_bundle(dir.path());
             let (asked, others) = (own.len(), other.len());
