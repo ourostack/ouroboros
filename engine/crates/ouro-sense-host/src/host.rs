@@ -3881,6 +3881,12 @@ impl Host {
                 // Another agent gets the fixed notice alone, or two could go on telling each other.
                 let told = !quiet && !matches!(ctx.job.sense_id.as_str(), "a2a" | "voice");
                 let to = (told.then(|| self.reply_to(ctx.job, &ctx.session_id))).flatten();
+                // Those that joined it while it ran, and those it was already waiting with.
+                let mut with_it: Vec<_> = store.joined_to(&key).unwrap_or_default();
+                with_it.extend(joined.iter().filter(|k| **k != ctx.job.key).cloned());
+                with_it.sort_unstable();
+                with_it.dedup();
+                let with_it = with_it.len();
                 let notice = (!receipt)
                     .then(|| {
                         crate::runner::refusal_notice(
@@ -3892,7 +3898,8 @@ impl Host {
                             to.as_ref().map(|to| crate::runner::Waits {
                                 to,
                                 session: &ctx.session_id,
-                                joined: asked.len(),
+                                joined: with_it,
+                                group: identity::is_group(&p.transport, &p.transport_meta),
                             }),
                             &self.inner.config.redactor,
                             now,

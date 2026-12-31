@@ -70,8 +70,9 @@ use ouro_core::turn::{
 use ouro_core::{
     Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent,
     ModelExecutor, ModelRequest, ModelStream, OsRng, Role, SubagentSpec, SystemBlock, SystemClock,
-    ToolContext, ToolExecutor, Trust, Usage, apply_conversation_cache_checkpoint, estimate_tokens,
-    offered_tools, random_hex, sort_tool_descriptors,
+    ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage,
+    apply_conversation_cache_checkpoint, estimate_tokens, offered_tools, random_hex,
+    sort_tool_descriptors,
 };
 use ouro_hands::plugins::load_hooks;
 use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
@@ -264,6 +265,44 @@ fn held_in_chat(tools: Arc<dyn ToolExecutor>, approved: Option<&str>) -> Arc<dyn
     kept.retain(|d| d.effect == Effect::Read || d.in_chat || Some(d.name.as_str()) == approved);
     let kept = kept.into_iter().map(|d| d.name).collect();
     Arc::new(NarrowedTools::new(tools, kept))
+}
+
+/// All that a turn which tells somebody about their blocked message may do: write to that chat. A
+/// look at the records could bring the blocked words back.
+struct TellsOneChat {
+    tools: Arc<dyn ToolExecutor>,
+    sense: String,
+    chat: String,
+}
+
+impl ToolExecutor for TellsOneChat {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let mut tools = self.tools.descriptors();
+        tools.retain(|d| d.name == "send_message");
+        tools
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        if call.name != "send_message" {
+            return ToolOutcome::error(format!("this turn has no `{}`", call.name));
+        }
+        match hands::tools::destination(&call.input) {
+            Ok(to) if to.sense == self.sense && to.conversation_id == self.chat => {
+                self.tools.execute_cancellable(call, ctx, cancel)
+            }
+            Ok(_) => ToolOutcome::error("this turn writes only to its delivery target"),
+            Err(why) => ToolOutcome::error(why),
+        }
+    }
 }
 
 /// Whether one person who may be written to mid-turn sees the turn's text as it is written.
@@ -7185,11 +7224,13 @@ impl Daemon {
         });
         // One with a chat to tell knows what any task does. The other is for orientation only.
         let tells = match refusal {
-            Some(id) => (shared.arc.get_scheduled_task(id)?)
-                .is_some_and(|task| task.body.target_conversation_id.is_some()),
-            None => false,
+            Some(id) => (shared.arc.get_scheduled_task(id)?).and_then(|task| {
+                let task = task.body;
+                task.target_sense.zip(task.target_conversation_id)
+            }),
+            None => None,
         };
-        let private_notice = refusal.is_some() && !tells;
+        let private_notice = refusal.is_some() && tells.is_none();
         // Another turn may have sent something in this chat between two attempts of this one.
         let sent_in = |turn: &[Message]| resume::delivered(turn, key);
         // Friends hears what an earlier attempt wrote before it is asked who is owed an answer.
@@ -7331,21 +7372,20 @@ impl Daemon {
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
-        } else if tells {
-            // It tells them and no more: a look at the chat's own records would bring the words back.
-            let kept = vec!["rest".into(), "send_message".into()];
+        } else if let Some((sense, chat)) = tells {
             Arc::new(CompositeTools::new(vec![
                 rest.clone(),
-                rest.watch(Arc::new(NarrowedTools::new(
-                    self.tools_with_subagents(
+                rest.watch(Arc::new(TellsOneChat {
+                    tools: self.tools_with_subagents(
                         self.new_habit_origin(req, None),
                         shared,
                         &hooks,
                         self.subagent_turn_config(req, model_name, &evidence),
                         None,
                     ),
-                    kept,
-                ))),
+                    sense,
+                    chat,
+                })),
             ]))
         } else {
             self.with_experiments(

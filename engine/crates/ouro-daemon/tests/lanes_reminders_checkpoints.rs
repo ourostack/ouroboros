@@ -839,7 +839,12 @@ fn a_reminder_completes_once_its_send_message_receipt_is_recorded() {
 }
 
 /// A chat whose last message was blocked, and the task that is to tell its person.
-fn after_a_block(root: &Path, daemon: &Arc<Daemon>, trust: Trust, t0: u64) -> ScheduledTask {
+fn after_a_block(
+    root: &Path,
+    daemon: &Arc<Daemon>,
+    (trust, group): (Trust, bool),
+    t0: u64,
+) -> ScheduledTask {
     let refused = ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
     let mut ask = TurnRequest::new("teams:conv-owner", "Is the shelf up yet?");
     ask.trust = trust;
@@ -867,6 +872,7 @@ fn after_a_block(root: &Path, daemon: &Arc<Daemon>, trust: Trust, t0: u64) -> Sc
             to: &to,
             session: "teams:conv-owner",
             joined: 1,
+            group,
         }),
         &SecretRedactor::new(),
         t0,
@@ -891,23 +897,30 @@ fn after_a_block(root: &Path, daemon: &Arc<Daemon>, trust: Trust, t0: u64) -> Sc
 /// knows of them and not what was blocked.
 #[test]
 fn whoever_was_blocked_hears_where_things_stand_in_the_agents_own_words() {
-    for trust in [Trust::Family, Trust::Friend, Trust::Acquaintance] {
+    for (trust, group) in [
+        (Trust::Family, false),
+        (Trust::Family, true),
+        (Trust::Friend, false),
+        (Trust::Acquaintance, false),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let root = make_bundle(dir.path(), "blocked-agent", json!({}));
         let t0 = ms("2026-12-10T17:00:00Z");
         let clock = Arc::new(ManualClock::new(t0));
         let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
         let sense = TeamsSense::connect(&daemon, &root);
-        let task = after_a_block(&root, &daemon, trust, t0);
-        let told = "Your 5pm message got blocked, so I haven't read it. The shelf is half drilled.";
+        let task = after_a_block(&root, &daemon, (trust, group), t0);
+        let told =
+            "I couldn't finish answering your message from about 5. The shelf is half drilled.";
+        let send = move |id: &str, chat: &str| {
+            let to = json!({"sense": "teams", "conversation_id": chat, "text": told,
+                "as_said": "they are waiting"});
+            call(id, "send_message", to)
+        };
         let model = ScriptedModel::new(move |step, _| {
             Ok(match step {
-                0 => call(
-                    "tell",
-                    "send_message",
-                    json!({"sense": "teams", "conversation_id": "conv-owner", "text": told,
-                        "as_said": "they are waiting"}),
-                ),
+                0 => send("astray", "conv-other"),
+                1 => send("tell", "conv-owner"),
                 _ => say("Told them."),
             })
         });
@@ -931,28 +944,57 @@ fn whoever_was_blocked_hears_where_things_stand_in_the_agents_own_words() {
             "it can't look the words up"
         );
         for part in [
-            "which came in at 2026-12-10T17:00:00Z and one more",
+            "at about 2026-12-10T17:00:00Z, with one more message",
             "Is the shelf up yet?",
             "`in_reply_to` `thread-7`",
         ] {
             assert!(whole.contains(part), "{trust:?} no {part:?}: {whole}");
         }
-        assert_eq!(
-            whole.contains("home/shelf"),
-            trust == Trust::Family,
-            "{whole}"
-        );
+        // What only Family may see stays out of what a group is told.
+        let private = trust == Trust::Family && !group;
+        assert_eq!(whole.contains("home/shelf"), private, "{trust:?} {group}");
+        // One chat, whatever the model tries.
         let sent = sense.sent();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(
-            (sent[0].conversation_id.as_str(), sent[0].text.as_str()),
-            ("conv-owner", told)
-        );
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let only = (sent[0].conversation_id.as_str(), sent[0].text.as_str());
+        assert_eq!(only, ("conv-owner", told));
         let store = daemon.arc_store().unwrap();
         let done = store.get_scheduled_task(&task.id).unwrap().unwrap().body;
         assert_eq!(done.status, "completed");
         sense.close(&daemon);
     }
+}
+
+/// Cut off after it told them, it goes on from there, and nobody hears it twice.
+#[test]
+fn a_block_told_before_the_turn_broke_is_not_told_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "cut-agent", json!({}));
+    let t0 = ms("2026-12-10T17:00:00Z");
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let sense = TeamsSense::connect(&daemon, &root);
+    let task = after_a_block(&root, &daemon, (Trust::Family, false), t0);
+    let model = ScriptedModel::new(|step, _| match step {
+        0 => Ok(call(
+            "tell",
+            "send_message",
+            json!({"sense": "teams", "conversation_id": "conv-owner",
+                "text": "I couldn't finish that one.", "as_said": "they are waiting"}),
+        )),
+        _ => Err(ModelError::Invalid("it broke here".into())),
+    });
+    let runs = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let scheduler = BackgroundScheduler::new(daemon.clone(), runs, SchedulerConfig::default());
+    for _ in 0..3 {
+        scheduler.tick();
+        clock.advance(3_600_000);
+    }
+    assert_eq!(sense.sent().len(), 1);
+    let store = daemon.arc_store().unwrap();
+    let done = store.get_scheduled_task(&task.id).unwrap().unwrap().body;
+    assert_eq!(done.status, "completed");
+    sense.close(&daemon);
 }
 
 /// Blocked again, it stops there: no task about the task, and nothing said twice.
@@ -969,7 +1011,7 @@ fn a_block_on_telling_them_ends_there_and_one_already_told_is_left_alone() {
         let clock = Arc::new(ManualClock::new(t0));
         let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
         let sense = TeamsSense::connect(&daemon, &root);
-        let task = after_a_block(&root, &daemon, Trust::Family, t0);
+        let task = after_a_block(&root, &daemon, (Trust::Family, false), t0);
         let store = daemon.arc_store().unwrap();
         let before = store.list_scheduled_tasks().unwrap().len();
         let model = ScriptedModel::new(move |_, _| match blocked {

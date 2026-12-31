@@ -140,6 +140,7 @@ pub struct Waits<'a> {
     pub session: &'a str,
     /// How many more messages the blocked turn had taken in.
     pub joined: usize,
+    pub group: bool,
 }
 
 /// The agent's task after a refusal. With `waits` it tells them, in the agent's own words, which
@@ -187,30 +188,32 @@ pub fn refusal_notice(
     );
     // `send_message` needs Friend.
     if let Some(waits) = waits.filter(|_| trust >= Trust::Friend) {
-        let at = ouro_arc::format_iso8601_utc(store.inbound_received_at(key)?);
+        // A message answered late was written when it first came in.
+        let at = store.inbound_received_at(ouro_arc::answers(key))?;
+        let at = ouro_arc::format_iso8601_utc(at);
         let more = match waits.joined {
             0 => String::new(),
-            1 => " and one more that had joined it".into(),
-            n => format!(" and {n} more that had joined it"),
+            1 => ", with one more message".into(),
+            n => format!(", with {n} more messages"),
         };
-        let under = waits
-            .to
-            .in_reply_to
-            .as_deref()
-            .map_or_else(String::new, |id| {
-                format!(" It was in a reply thread, so send this with `in_reply_to` `{id}`.")
-            });
+        let under = (waits.to.in_reply_to.as_deref()).map_or_else(String::new, |id| {
+            format!(" It was in a reply thread, so send this with `in_reply_to` `{id}`.")
+        });
         task.title = "Tell them where a blocked message stands".into();
         task.prompt = format!(
-            "The model provider blocked your turn on a message from {who} in this chat (`{message}`), which came in at {at}{more}. No answer to it is coming by itself, and all they have had is a fixed notice that you stopped. \
-             Tell them now, in your own words and in a sentence or two: which message it was, by when they sent it in their own time; that you couldn't read it through and won't answer it by yourself; and where what you were already doing for them stands, going only by the exchange above and what this turn shows you. \
-             If that doesn't show what it was about or where things stand, say you don't know rather than guess. What was sent or finished before the block still stands. \
+            "The model provider blocked your turn on a message from {who} in this chat. It came in at about {at}{more}. (For you only, never for them: `{message}`.) Your turn was stopped before you finished, and nothing will answer that message by itself. They may have had a fixed notice that you stopped, and nothing more about it. \
+             Tell them now in a sentence or two of your own, as you would say it to them: which message you mean, by about when they wrote it; that you couldn't finish answering it and won't come back to it by yourself; and, if you know, where the thing they are waiting for stands. For example: \"I couldn't finish answering your message from about 5, and I won't be coming back to it on my own. The shelf is half drilled, and that carries on.\" \
+             Go only by the exchange above and what this turn shows you. Leave out where it stands if that isn't shown, and give a clock time only if you know their time zone. What was sent or finished before the block still stands, so don't say that nothing was done. \
              You can't see the blocked words. Don't look for them, and don't ask for them again or reworded so that they get through. \
-             If somebody has told them this about that message since, or it has been answered, rest.{under}"
+             Rest if they have already been told this about that message, or it has been answered. The fixed notice alone isn't that.{under}"
         );
         task.target_sense = Some(waits.to.sense.clone());
         task.target_conversation_id = Some(waits.to.conversation_id.clone());
         task.created_by_session = Some(waits.session.into());
+        // Not everybody in a group may hear what the agent tells the one who wrote.
+        if waits.group {
+            task.trust = Some("friend".into());
+        }
     }
     Ok(task)
 }

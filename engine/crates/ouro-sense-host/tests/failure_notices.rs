@@ -466,6 +466,60 @@ fn whoever_was_waiting_hears_that_the_provider_blocked_the_turn() {
     }
 }
 
+/// A message answered late has a journal row for each try. They know it by when they wrote it.
+#[test]
+fn a_blocked_message_answered_late_is_named_by_when_it_came_in() {
+    let rig = rig_with(FnRunner::new(|_, _| TurnReply::Silent), |_| {});
+    let late = format!("{}build:chat:one", ouro_arc::OWED_REPLAY_PREFIX);
+    let payload = json!({});
+    for (key, at) in [("chat:one", 60_000), (late.as_str(), 7_200_000)] {
+        let event = ouro_arc::InboundEvent {
+            transport: "chat",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        rig.store.record_inbound(&event, at).unwrap();
+    }
+    let to = ouro_sense_host::runner::ReplyTo {
+        sense: "chat".into(),
+        conversation_id: "orchard".into(),
+        message_id: None,
+        in_reply_to: None,
+    };
+    let task = |trust| {
+        let waits = ouro_sense_host::runner::Waits {
+            to: &to,
+            session: "chat:orchard",
+            joined: 0,
+            group: true,
+        };
+        let redactor = ouro_core::redact::SecretRedactor::new();
+        ouro_sense_host::runner::refusal_notice(
+            &rig.store,
+            &late,
+            "chat",
+            None,
+            trust,
+            Some(waits),
+            &redactor,
+            8_000_000,
+        )
+        .unwrap()
+    };
+    let told = task(Trust::Family);
+    assert!(
+        told.prompt.contains("at about 1970-01-01T00:01:00Z."),
+        "{}",
+        told.prompt
+    );
+    assert_eq!(
+        told.trust.as_deref(),
+        Some("friend"),
+        "a group isn't told as Family is"
+    );
+    assert!(task(Trust::Acquaintance).target_sense.is_none());
+}
+
 #[test]
 fn a_model_refusal_answers_once_without_recovery_or_an_owed_replay() {
     let seen = Arc::new(Mutex::new(Vec::new()));

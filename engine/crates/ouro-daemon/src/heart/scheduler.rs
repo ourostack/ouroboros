@@ -1546,7 +1546,8 @@ impl BackgroundScheduler {
         req.lane = scheduler_lane(&self.daemon);
         req.trust = resolve_task_trust(&claimed.task);
         req.transport = Some("scheduler".into());
-        req.clean_context = claimed.task.id.starts_with("refusal-");
+        // One that tells somebody goes on from what it already sent, so a restart can't tell them twice.
+        req.clean_context = claimed.task.id.starts_with("refusal-") && target.is_none();
         req.expects_result = job.is_some();
         let key = occurrence_key(arc, &run_session, occurrence_ms);
         req.inbound_key = Some(key.clone());
