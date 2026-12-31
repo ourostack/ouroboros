@@ -1178,6 +1178,16 @@ fn a_turn_waiting_for_its_provider_goes_on_after_another_turn_trimmed_the_chat()
 
 #[test]
 fn a_turn_an_approval_paused_goes_on_after_other_turns_trimmed_the_chat() {
+    check_paused_turn(false);
+}
+
+#[test]
+fn a_turn_an_approval_paused_keeps_its_question_when_its_retry_is_too_long() {
+    check_paused_turn(true);
+}
+
+/// `overflow` refuses the retry's first request as too long.
+fn check_paused_turn(overflow: bool) {
     const ASK: &str = "Tell the harbour, then get us a table";
     const NEWS: &str = "The gate is shut.";
     let (world, clock) = World::at_send_time();
@@ -1237,8 +1247,11 @@ fn a_turn_an_approval_paused_goes_on_after_other_turns_trimmed_the_chat() {
         calls.filter(|call| call.0 == id).count()
     };
     *world.model.after_hold.lock().unwrap() =
-        Some(ScriptedModel::new(Box::new(move |request, _| {
-            if calls(request, "tell") == 0 {
+        Some(ScriptedModel::new(Box::new(move |request, n| {
+            if overflow && n == 0 {
+                return Err(ModelError::ContextOverflow("too long".into()));
+            }
+            if !overflow && calls(request, "tell") == 0 {
                 return step("tell");
             }
             Ok(vec![
@@ -1254,10 +1267,15 @@ fn a_turn_an_approval_paused_goes_on_after_other_turns_trimmed_the_chat() {
     assert_eq!(sent.last().unwrap().1, "All done.");
     assert_eq!(sent.iter().filter(|(_, text)| text == NEWS).count(), 1);
     let requests = world.model.requests.lock().unwrap();
-    assert_eq!(requests.len(), before + 1);
-    let retried = &requests[before];
+    assert_eq!(requests.len(), before + 1 + usize::from(overflow));
+    let retried = requests.last().unwrap();
     assert!(retried.messages[0].text().contains(ASK));
-    assert_eq!((calls(retried, "tell"), calls(retried, "book")), (1, 1));
+    // Too long, it leaves out the step before the approved one, and says so.
+    let told = usize::from(!overflow);
+    assert_eq!((calls(retried, "tell"), calls(retried, "book")), (told, 1));
+    let left_out = "This turn's oldest steps are too long to show here.";
+    let last = &retried.messages.last().unwrap().content;
+    assert_eq!(json!(last).to_string().contains(left_out), overflow);
     let booked = |block: &ContentBlock| {
         matches!(block, ContentBlock::ToolResult { tool_use_id, content, .. }
             if tool_use_id == "book" && content == "booked")

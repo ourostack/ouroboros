@@ -2188,6 +2188,8 @@ struct TrimmingExecutor<'a> {
     left_out: usize,
     /// The turn that runs, whose opening every request keeps.
     turn: Option<&'a str>,
+    /// The turn that one goes on with when it is an approval's answer. The two count as one.
+    asked: Option<&'a str>,
     /// Whose turn it is and the chat it answers: what of the chat's other turns it may be sent
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
     /// The sends come from the stored history: a request's messages don't hold their ids.
@@ -2314,12 +2316,13 @@ fn tell(messages: &mut Vec<Message>, line: &str) {
 /// above.
 const OWN_STEPS_LEFT_OUT: &str = "This turn's oldest steps are too long to show here. They did run: before you repeat a call that sends or changes something, check whether it was done.";
 
-/// Where turn `key`'s last step in `history` starts, whatever other turns and sends came after it.
-fn last_own_step(history: &[Message], key: &str) -> Option<usize> {
+/// Where the last step of the turns `keys` in `history` starts, whatever other turns and sends came
+/// after it.
+fn last_own_step(history: &[Message], keys: &[&str]) -> Option<usize> {
     let (mut own, mut last) = (false, None);
     for (i, message) in history.iter().enumerate() {
         if let Some(turn) = resume::turn_key(message) {
-            own = turn == key;
+            own = keys.contains(&turn);
         } else if own && message.role == Role::Assistant && !message.proactive_outbound {
             last = Some(i);
         }
@@ -2347,6 +2350,7 @@ impl<'a> TrimmingExecutor<'a> {
             save_from: guard.start,
             left_out: 0,
             turn: None,
+            asked: None,
             guard,
             earlier_measure: None,
             viewer,
@@ -2384,21 +2388,25 @@ impl<'a> TrimmingExecutor<'a> {
         saved
     }
 
+    /// The running turn's keys, the one that asked first.
+    fn turns(&self) -> Vec<&str> {
+        self.asked.into_iter().chain(self.turn).collect()
+    }
+
     /// Where the running turn's question is in `history`.
     fn opening(&self, history: &[Message]) -> Option<usize> {
-        let turn = self.turn?;
-        history
-            .iter()
-            .position(|m| resume::turn_key(m) == Some(turn))
+        self.turns().into_iter().find_map(|turn| {
+            history
+                .iter()
+                .position(|m| resume::turn_key(m) == Some(turn))
+        })
     }
 
     /// How much of `history` a request may leave out: what came before the last step the turn
     /// goes on from, whose results it may not have answered yet.
     fn cut_limit(&self, history: &[Message]) -> usize {
         let start = self.guard.start.min(history.len());
-        self.turn
-            .and_then(|turn| last_own_step(&history[..start], turn))
-            .unwrap_or(self.keep_from)
+        last_own_step(&history[..start], &self.turns()).unwrap_or(self.keep_from)
     }
 
     /// Has requests leave out the first `cut` messages of `guarded`, the loop's history, which the
@@ -2413,9 +2421,7 @@ impl<'a> TrimmingExecutor<'a> {
         state.dropped = cut.min(guarded.len());
         let (dropped, kept) = guarded.split_at(state.dropped);
         state.opened = self.opening(dropped);
-        state.own_steps_out = self
-            .turn
-            .is_some_and(|turn| last_own_step(dropped, turn).is_some());
+        state.own_steps_out = last_own_step(dropped, &self.turns()).is_some();
         let unsettled = &self.unsettled_sends;
         let mut left = outbound_record::left_by_cut(dropped, kept, state.opened, unsettled);
         // The question goes on as the viewer may hear it.
@@ -7725,11 +7731,12 @@ impl Daemon {
         );
         // A retry adds a new opening, and the steps of its earlier attempts are still its own: a
         // refusal covers every attempt of this key.
-        looped.keep_from = mine;
+        looped.keep_from = keep - cut + left;
         looped.earlier_measure = self.saved_measure(&req.session);
         looped.save_from = save_from;
         looped.left_out = left_out;
         looped.turn = Some(key);
+        looped.asked = asked.as_deref();
         looped.unsettled_sends = unsettled_sends;
         let deps = self.deps(
             &looped,
@@ -10877,14 +10884,15 @@ mod long_turn_tests {
         let opens = |key| resume::mark(Message::user_text("Book a table"), key);
         let sent = step().with_proactive_outbound();
         let first = [opens("k"), step(), step()];
-        assert_eq!(last_own_step(&first, "k"), Some(2));
+        assert_eq!(last_own_step(&first, &["k"]), Some(2));
         let after_a_send = [&first[..], &[sent]].concat();
-        assert_eq!(last_own_step(&after_a_send, "k"), Some(2));
+        assert_eq!(last_own_step(&after_a_send, &["k"]), Some(2));
         let after_a_turn = [&first[..], &[opens("x"), step()]].concat();
-        assert_eq!(last_own_step(&after_a_turn, "k"), Some(2));
-        assert_eq!(last_own_step(&after_a_turn, "new"), None);
+        assert_eq!(last_own_step(&after_a_turn, &["k"]), Some(2));
+        assert_eq!(last_own_step(&after_a_turn, &["new"]), None);
+        assert_eq!(last_own_step(&after_a_turn, &["k", "new"]), Some(2));
         // Another turn's steps between two attempts are not this one's.
         let between = [opens("k"), opens("x"), step(), opens("k")];
-        assert_eq!(last_own_step(&between, "k"), None);
+        assert_eq!(last_own_step(&between, &["k"]), None);
     }
 }
