@@ -2,7 +2,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { createHmac } from "node:crypto"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { createLogger } from "../../nerves"
 import { emitNervesEvent, setRuntimeLogger } from "../../nerves/runtime"
@@ -10,8 +10,9 @@ import { createTelegramSenseApp, opaqueTelegramSubject, telegramAcceptanceAuditO
 import { canonicalEvidenceJson, telegramApprovalEvidenceMac } from "../../senses/telegram-evidence"
 import type { ProductOwnerReply, ProductRequiredToolCalls, ProductTelegramAcceptance, ProductTelegramTurnEvidence, ProductTurnContracts, ProductTurnContractsInput } from "../../heart/product/types"
 import { TELEGRAM_ACCEPTANCE_AUDIT_HEAD_RELATIVE_PATH, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH, verifyTelegramAuditLedger } from "../../senses/telegram-audit-ledger"
-import type { TelegramBotApi, TelegramInboundMessage, TelegramLongPoll } from "../../senses/telegram-client"
+import { TelegramApiError, type TelegramBotApi, type TelegramInboundMessage, type TelegramLongPoll } from "../../senses/telegram-client"
 import { splitTelegramMarkdown } from "../../senses/telegram-markdown"
+import { ownerRouteWords } from "../../senses/telegram-owner-route"
 import { getSenseSessionPath } from "../../senses/shared-turn"
 import { FileTelegramEffectJournal, prepareTelegramEffect } from "../../senses/telegram-effect-adapter"
 import { createObligation, markObligationReturnReady, readObligation } from "../../arc/obligations"
@@ -1846,8 +1847,8 @@ describe("Telegram sense", () => {
       const second = await f.app.sendExternalEventDecision({ ...batch[3]!, relatedEvents: relatedTo(3), text: "This is the requests address, the same observation as readarr, inside the whole-house blackout." })
 
       const readarrKey = 'external-event:["house-health","endpoint:https://readarr.example.home/",13]'
-      expect(first).toEqual({ status: "sent", effectKey: readarrKey })
-      expect(second).toEqual({ status: "covered", effectKey: readarrKey })
+      expect(first).toEqual({ status: "sent", effectKey: readarrKey, detail: "Sent to the owner; the owner may not have seen it yet." })
+      expect(second).toEqual({ status: "covered", effectKey: readarrKey, detail: "Sent to the owner; the owner may not have seen it yet." })
       const sends = f.api.request.mock.calls.filter(([method]: [string]) => method === "sendMessage")
       expect(sends).toHaveLength(1)
       expect(events.find((entry) => entry.event === "senses.telegram_external_event_decision_covered")?.meta).toMatchObject({ coveredBy: readarrKey })
@@ -1860,8 +1861,8 @@ describe("Telegram sense", () => {
   it("settles a retry of an already-delivered decision without sending again, even when reworded", async () => {
     const f = fixture()
     const event = { source: "house-health", eventId: "endpoint:https://readarr.example.home/", generation: 13 }
-    await expect(f.app.sendExternalEventDecision({ ...event, text: "Every public address is down at once." })).resolves.toEqual({ status: "sent", effectKey: expect.any(String) })
-    await expect(f.app.sendExternalEventDecision({ ...event, text: "Re-checked: every public address is still down.", signal: new AbortController().signal })).resolves.toEqual({ status: "already_sent", effectKey: 'external-event:["house-health","endpoint:https://readarr.example.home/",13]' })
+    await expect(f.app.sendExternalEventDecision({ ...event, text: "Every public address is down at once." })).resolves.toEqual({ status: "sent", effectKey: expect.any(String), detail: "Sent to the owner; the owner may not have seen it yet." })
+    await expect(f.app.sendExternalEventDecision({ ...event, text: "Re-checked: every public address is still down.", signal: new AbortController().signal })).resolves.toEqual({ status: "already_sent", effectKey: 'external-event:["house-health","endpoint:https://readarr.example.home/",13]', detail: "Sent to the owner; the owner may not have seen it yet." })
     expect(f.api.request.mock.calls.filter(([method]: [string]) => method === "sendMessage").map(([, body]: [string, any]) => body.text)).toEqual(["Every public address is down at once."])
   })
 
@@ -1874,6 +1875,147 @@ describe("Telegram sense", () => {
     failing = false
     await expect(f.app.sendExternalEventDecision({ ...event, text: "Books is still down." })).rejects.toThrow("indeterminate")
     expect(api.request.mock.calls.filter(([method]) => method === "sendMessage").map(([, body]: any) => body.text)).toEqual(["Books is down."])
+  })
+
+  // The owner hands their chat to a neighbor: from `at`, and until it has been quiet for two hours, it is Sam's conversation.
+  const handOver = (f: ReturnType<typeof fixture>, at: number) => {
+    const subject = opaqueTelegramSubject("k".repeat(43), "test-token", "42", "42")
+    const sessionPath = getSenseSessionPath("slugger", `telegram-user:${subject}`, "telegram", `telegram:${subject}`, f.agentRoot)
+    fs.mkdirSync(path.dirname(sessionPath), { recursive: true })
+    fs.writeFileSync(sessionPath, JSON.stringify({
+      version: 2,
+      events: [{
+        id: "evt-000001", sequence: 1, role: "user", content: "hi there! I’m going to hand you to my neighbor, Sam. say hi to them!", name: null, toolCallId: null, toolCalls: [], attachments: [],
+        time: { authoredAt: null, authoredAtSource: "unknown", observedAt: new Date(at).toISOString(), observedAtSource: "ingest", recordedAt: new Date(at).toISOString(), recordedAtSource: "save" },
+        relations: { replyToEventId: null, threadRootEventId: null, references: [], toolCallId: null, supersedesEventId: null, redactsEventId: null },
+        provenance: { captureKind: "live", legacyVersion: null, sourceMessageIndex: null },
+      }],
+      projection: { eventIds: ["evt-000001"], trimmed: false, maxTokens: null, contextMargin: null, inputTokens: null, projectedAt: null },
+      lastUsage: null,
+      state: { mustResolveBeforeHandoff: false, lastFriendActivityAt: null },
+    }))
+  }
+
+  describe("a batch whose owner message is not known to have arrived", () => {
+    const batch = ["books", "media"].map((eventId) => ({ source: "house-health", eventId, generation: 1 }))
+    const decide = (f: ReturnType<typeof fixture>, index: number, text: string) => f.app.sendExternalEventDecision({ ...batch[index]!, relatedEvents: [batch[1 - index]!], text })
+    const flaky = (failure: Error) => {
+      const state = { failing: true }
+      const request = vi.fn(async (method: string, _body?: any) => { if (state.failing && method === "sendMessage") throw failure; return { message_id: 74 } })
+      const texts = () => request.mock.calls.filter(([method]) => method === "sendMessage").map(([, body]) => body.text)
+      return { state, texts, api: { request, stop: vi.fn() } as any }
+    }
+
+    it("never says the owner has it after a transport error, and never repeats the uncertain send", async () => {
+      const telegram = flaky(new Error("telegram down"))
+      const f = fixture({ api: telegram.api })
+      await expect(decide(f, 0, "Books and media are down.")).rejects.toThrow("telegram down")
+      telegram.state.failing = false
+      await expect(decide(f, 1, "Media is down too.")).rejects.toThrow("indeterminate")
+      expect(telegram.texts()).toEqual(["Books and media are down."])
+    })
+
+    it("sends the refused message again for the next event, and covers that event once Telegram takes it", async () => {
+      const telegram = flaky(new TelegramApiError("Too Many Requests", { status: 429, errorCode: 429 }))
+      const f = fixture({ api: telegram.api })
+      await expect(decide(f, 0, "Books and media are down.")).rejects.toThrow("Too Many Requests")
+      await expect(decide(f, 1, "Media is down too.")).rejects.toThrow("Too Many Requests")
+      telegram.state.failing = false
+      const detail = "Sent to the owner; the owner may not have seen it yet."
+      await expect(decide(f, 1, "Media is down too.")).resolves.toMatchObject({ status: "covered", detail })
+      await expect(decide(f, 0, "Books is still down.")).resolves.toMatchObject({ status: "already_sent", detail })
+      expect(telegram.texts()).toEqual(Array(3).fill("Books and media are down."))
+    })
+
+    it("says the same of an urgent message that came straight to the owner because the main agent was down", async () => {
+      const telegram = flaky(new Error("telegram down"))
+      const f = fixture({ api: telegram.api, ownerRoute: async () => ({ status: "unreachable" as const, detail: "down" }) })
+      const urgent = { source: "house-health", eventId: "parity:stale-or-failed", generation: 1 }
+      await expect(f.app.sendExternalEventDecision({ ...urgent, relatedEvents: [batch[0]!], text: "The parity check failed." })).rejects.toThrow("telegram down")
+      telegram.state.failing = false
+      await expect(f.app.sendExternalEventDecision({ ...batch[0]!, relatedEvents: [urgent], text: "Books is down." })).rejects.toThrow("indeterminate")
+      expect(telegram.texts()).toHaveLength(1)
+    })
+
+    describe("while the owner's chat is handed to someone else", () => {
+      const afterwards = 2 * 60 * 60 * 1000 + 1
+      const heldDetail = "Held while the owner's chat is handed off; the owner has not been sent this message."
+      const sentDetail = "Sent to the owner; the owner may not have seen it yet."
+      const refused = () => flaky(new TelegramApiError("Too Many Requests", { status: 429, errorCode: 429 }))
+      beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(Date.parse("2026-03-04T10:00:00.000Z")) })
+      afterEach(() => { vi.useRealTimers() })
+
+      it.each([["the refused event", 0, "saved"], ["another event of its batch", 1, "covered"]] as const)("holds a refused message when %s is reported, and sends it once afterwards", async (_who, index, status) => {
+        const telegram = refused()
+        const f = fixture({ api: telegram.api })
+        await expect(decide(f, 0, "Books and media are down.")).rejects.toThrow("Too Many Requests")
+        telegram.state.failing = false
+        handOver(f, Date.now())
+        await expect(decide(f, index, "Still down.")).resolves.toMatchObject({ status, detail: heldDetail })
+        await expect(decide(f, index, "Still down.")).resolves.toMatchObject({ status, detail: heldDetail })
+        // Sam writes, which also has the journal send again what Telegram refused: Sam gets the reply and nothing else.
+        await f.getOnMessage()({ updateId: 90, messageId: "91", userId: "42", chatId: "42", text: "what goes with lentils?" })
+        expect(telegram.texts()).toEqual(["Books and media are down.", "All systems nominal."])
+        // Held beside a message that was never started, it still goes out on its own.
+        await f.app.sendProactive("Hello.")
+        vi.setSystemTime(Date.now() + afterwards)
+        await expect(f.app.sendOwnerNotice({ noticeId: "next", text: "Next." })).resolves.toBe("sent")
+        expect(telegram.texts()).toEqual(["Books and media are down.", "All systems nominal.", "Books and media are down.", "Hello.", "Next."])
+        await expect(decide(f, 0, "Still down.")).resolves.toMatchObject({ status: "already_sent", detail: sentDetail })
+        await expect(decide(f, 1, "Still down.")).resolves.toMatchObject({ status: "covered", detail: sentDetail })
+        expect(telegram.texts()).toHaveLength(5)
+      })
+
+      it("holds a refused message that carried several, and sends it once afterwards", async () => {
+        const telegram = refused()
+        const f = fixture({ api: telegram.api })
+        const dir = path.join(f.agentRoot, "state", "telegram")
+        fs.mkdirSync(dir, { recursive: true })
+        fs.writeFileSync(path.join(dir, "held-owner-notices.json"), JSON.stringify(batch.map(({ source, eventId, generation }) => ({ key: `external-event:${JSON.stringify([source, eventId, generation])}`, text: `${eventId} is down.` }))))
+        await expect(f.app.sendOwnerNotice({ noticeId: "first", text: "First." })).rejects.toThrow("Too Many Requests")
+        telegram.state.failing = false
+        handOver(f, Date.now())
+        for (const index of [0, 1]) await expect(decide(f, index, "Still down.")).resolves.toMatchObject({ status: "saved", detail: heldDetail })
+        expect(telegram.texts()).toHaveLength(1)
+        vi.setSystemTime(Date.now() + afterwards)
+        await f.app.sendOwnerNotice({ noticeId: "next", text: "Next." })
+        for (const index of [0, 1]) await expect(decide(f, index, "Still down.")).resolves.toMatchObject({ status: "already_sent", detail: sentDetail })
+        const together = "Earlier:\n• books is down.\n• media is down."
+        expect(telegram.texts()).toEqual([together, together, "Next."])
+      })
+
+      it("keeps an uncertain message uncertain", async () => {
+        const telegram = flaky(new Error("telegram down"))
+        const f = fixture({ api: telegram.api })
+        await expect(decide(f, 0, "Books and media are down.")).rejects.toThrow("telegram down")
+        telegram.state.failing = false
+        handOver(f, Date.now())
+        await expect(decide(f, 1, "Still down.")).rejects.toThrow("indeterminate")
+        expect(telegram.texts()).toHaveLength(1)
+      })
+
+      it("keeps an urgent message for the owner when the main agent is down too, and never sends it to both", async () => {
+        const telegram = refused()
+        const route = vi.fn(async () => ({ status: "unreachable" as const, detail: "down" }))
+        const f = fixture({ api: telegram.api, ownerRoute: route })
+        const urgent = (eventId: string) => ({ source: "house-health", eventId, generation: 1, text: "The parity check failed." })
+        await expect(f.app.sendExternalEventDecision(urgent("parity:first"))).rejects.toThrow("Too Many Requests")
+        telegram.state.failing = false
+        handOver(f, Date.now())
+        await expect(f.app.sendExternalEventDecision(urgent("parity:first"))).resolves.toMatchObject({ status: "saved", detail: heldDetail })
+        await expect(f.app.sendExternalEventDecision(urgent("parity:first"))).resolves.toMatchObject({ status: "saved", detail: heldDetail })
+        await expect(f.app.sendExternalEventDecision(urgent("parity:second"))).resolves.toMatchObject({ status: "saved", detail: heldDetail })
+        // The next message offers both to the main agent again. It is still down, and neither may land in Sam's conversation.
+        await f.app.sendProactive("Hello.")
+        expect(telegram.texts()).toHaveLength(1)
+        expect(route.mock.calls.filter(([item]: any[]) => item.dedupeKey.includes("parity-first"))).toHaveLength(1)
+        vi.setSystemTime(Date.now() + afterwards)
+        await f.app.sendProactive("Hello again.")
+        expect(telegram.texts()).toHaveLength(3)
+        await expect(f.app.sendExternalEventDecision(urgent("parity:first"))).resolves.toMatchObject({ status: "already_sent", detail: sentDetail })
+        expect(telegram.texts()).toHaveLength(3)
+      })
+    })
   })
 
   it("rejects a malformed related event identity before any Telegram effect", async () => {
@@ -1889,25 +2031,13 @@ describe("Telegram sense", () => {
     vi.setSystemTime(handedAt + 64 * 60 * 1000)
     try {
       const f = fixture()
-      const subject = opaqueTelegramSubject("k".repeat(43), "test-token", "42", "42")
-      const sessionPath = getSenseSessionPath("slugger", `telegram-user:${subject}`, "telegram", `telegram:${subject}`, f.agentRoot)
-      fs.mkdirSync(path.dirname(sessionPath), { recursive: true })
-      fs.writeFileSync(sessionPath, JSON.stringify({
-        version: 2,
-        events: [{
-          id: "evt-000001", sequence: 1, role: "user", content: "hi there! I’m going to hand you to my neighbor, Sam. say hi to them!", name: null, toolCallId: null, toolCalls: [], attachments: [],
-          time: { authoredAt: null, authoredAtSource: "unknown", observedAt: new Date(handedAt).toISOString(), observedAtSource: "ingest", recordedAt: new Date(handedAt).toISOString(), recordedAtSource: "save" },
-          relations: { replyToEventId: null, threadRootEventId: null, references: [], toolCallId: null, supersedesEventId: null, redactsEventId: null },
-          provenance: { captureKind: "live", legacyVersion: null, sourceMessageIndex: null },
-        }],
-        projection: { eventIds: ["evt-000001"], trimmed: false, maxTokens: null, contextMargin: null, inputTokens: null, projectedAt: null },
-        lastUsage: null,
-        state: { mustResolveBeforeHandoff: false, lastFriendActivityAt: null },
-      }))
+      handOver(f, handedAt)
       const sends = () => f.api.request.mock.calls.filter(([method]: [string]) => method === "sendMessage").map(([, body]: [string, any]) => body.text)
 
-      await f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:media", generation: 23, text: "The shelf is down." })
-      await expect(f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:media", generation: 23, text: "The shelf is down." })).resolves.toMatchObject({ status: "already_sent" })
+      // Held is saved, never sent, on the first call and on a retry.
+      const held = { status: "saved", detail: "Held while the owner's chat is handed off; the owner has not been sent this message." }
+      await expect(f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:media", generation: 23, text: "The shelf is down." })).resolves.toMatchObject(held)
+      await expect(f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:media", generation: 23, text: "The shelf is down." })).resolves.toMatchObject(held)
       // A held notice already speaks for the rest of its batch.
       await expect(f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:books", generation: 9, relatedEvents: [{ source: "house-health", eventId: "endpoint:media", generation: 23 }], text: "Books is down too." })).resolves.toMatchObject({ status: "covered" })
       await f.app.sendProactive("Self-recovered; the shelf was down for about 15 minutes.")
@@ -1937,6 +2067,52 @@ describe("Telegram sense", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  describe("held decisions that go out together", () => {
+    const detail = "Sent to the owner; the owner may not have seen it yet."
+    const event = (eventId: string) => ({ source: "house-health", eventId, generation: 1 })
+    const key = (eventId: string) => JSON.stringify(["house-health", eventId, 1])
+    const holdTwo = (f: ReturnType<typeof fixture>) => {
+      const dir = path.join(f.agentRoot, "state", "telegram")
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, "held-owner-notices.json"), JSON.stringify(["books", "media"].map((eventId) => ({ key: `external-event:${key(eventId)}`, text: `${eventId} is down.` }))))
+      return dir
+    }
+
+    it("say they went to the owner when one is retried or covers another event", async () => {
+      const f = fixture()
+      holdTwo(f)
+      await f.app.sendProactive("Hello.")
+      const before = f.api.request.mock.calls.length
+      await expect(f.app.sendExternalEventDecision({ ...event("books"), text: "Books is still down." })).resolves.toMatchObject({ status: "already_sent", detail })
+      await expect(f.app.sendExternalEventDecision({ ...event("shelf"), relatedEvents: [event("media")], text: "The shelf is down." })).resolves.toMatchObject({ status: "covered", detail })
+      expect(f.api.request.mock.calls.slice(before).filter(([method]: [string]) => method === "sendMessage")).toEqual([])
+    })
+
+    it("stay unconfirmed when the message that carried them failed", async () => {
+      let failing = true
+      const request = vi.fn(async (method: string) => { if (failing && method === "sendMessage") throw new Error("telegram down"); return { message_id: 75 } })
+      const f = fixture({ api: { request, stop: vi.fn() } as any })
+      holdTwo(f)
+      await expect(f.app.sendOwnerNotice({ noticeId: "first", text: "First." })).rejects.toThrow("telegram down")
+      failing = false
+      await expect(f.app.sendExternalEventDecision({ ...event("books"), text: "Books is still down." })).rejects.toThrow("indeterminate")
+      expect(request.mock.calls.filter(([method]) => method === "sendMessage")).toHaveLength(1)
+    })
+
+    it("are sent afresh when the message that was to carry them was never started, and claim nothing when an older version released them", async () => {
+      const f = fixture()
+      const dir = path.join(f.agentRoot, "state", "telegram")
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, "released-held-keys.json"), JSON.stringify([`external-event:${key("old")}`, ...["books", "media"].map((eventId) => ({ key: `external-event:${key(eventId)}`, to: "held-batch:never-started" }))]))
+      await expect(f.app.sendExternalEventDecision({ ...event("books"), text: "Books is down." })).resolves.toMatchObject({ status: "sent", detail })
+      // Its record still names the batch that never started, and its own message is found all the same.
+      await expect(f.app.sendExternalEventDecision({ ...event("media"), relatedEvents: [event("books")], text: "Media is down." })).resolves.toMatchObject({ status: "covered", detail })
+      await expect(f.app.sendExternalEventDecision({ ...event("books"), text: "Books is still down." })).resolves.toMatchObject({ status: "already_sent", detail })
+      expect(f.api.request.mock.calls.filter(([method]: [string]) => method === "sendMessage")).toHaveLength(1)
+      await expect(f.app.sendExternalEventDecision({ ...event("old"), text: "Old." })).resolves.toMatchObject({ status: "already_sent", detail: "The earlier message was released; the owner may not have seen it." })
+    })
   })
 
   it("sends every unprompted message when it comes, at any hour and however many went out that day", async () => {
@@ -2053,6 +2229,24 @@ describe("Telegram sense", () => {
       expect(sends(f)).toHaveLength(1)
       expect(JSON.parse(fs.readFileSync(heldPath(f), "utf8"))).toEqual([])
       expect(ownerRoute.mock.calls.slice(-3).map(([item]: any[]) => item.text)).toEqual(["Plex is back up.", "A second note.", "Sonarr is back up."])
+    })
+
+    it("names the main agent that took a message, for its whole batch and after another agent takes over", async () => {
+      const route = (name: string) => Object.assign(vi.fn(async () => ({ status: "delivered" as const })), { words: ownerRouteWords("slugger", name) })
+      const maple = route("Maple")
+      const f = fixture({ ownerRoute: maple })
+      const [books, media, shelf] = ["books", "media", "shelf"].map((eventId) => ({ source: "house-health", eventId, generation: 1 }))
+      const toMaple = "Sent to Maple, the owner's main agent; the owner may not have seen it."
+      await expect(f.app.sendExternalEventDecision({ ...books!, relatedEvents: [media!], text: "Books and media are down." })).resolves.toMatchObject({ status: "sent", detail: toMaple })
+      await expect(f.app.sendExternalEventDecision({ ...media!, relatedEvents: [books!], text: "Media is down." })).resolves.toMatchObject({ status: "covered", detail: toMaple })
+      expect(maple).toHaveBeenCalledTimes(1)
+      const rowan = route("Rowan")
+      const later = fixture({ ownerRoute: rowan, agentRoot: f.agentRoot })
+      await expect(later.app.sendExternalEventDecision({ ...books!, text: "Books is still down." })).resolves.toMatchObject({ status: "already_sent", detail: toMaple })
+      expect(rowan).not.toHaveBeenCalled()
+      // Routed before names were recorded.
+      fs.writeFileSync(path.join(f.agentRoot, "state", "telegram", "routed-owner-notices.json"), JSON.stringify([`external-event:${JSON.stringify(["house-health", "shelf", 1])}`]))
+      await expect(later.app.sendExternalEventDecision({ ...shelf!, text: "The shelf is down." })).resolves.toMatchObject({ status: "already_sent", detail: expect.stringContaining("name was not recorded") })
     })
 
     // Chief, 2026-11-22: Slugger and his only watcher run on one Mac, so another agent watches him from another machine and

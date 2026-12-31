@@ -17,6 +17,11 @@ import { FileTelegramUpdateInboxStore, type TelegramLongPollOptions } from "../.
 import { APPROVAL_RELAY_FILE } from "../../a2a/approval-relay"
 import { operatorTrustDir } from "../../a2a/operator-trust"
 import type { OwnerRouteItem } from "../../senses/telegram-owner-route"
+import * as identity from "../../heart/identity"
+import * as events from "../../heart/external-events/router"
+import { continuityToolDefinitions } from "../../repertoire/tools-continuity"
+import { awaitingToolDefinitions, resetAwaitToolDeps, setAwaitToolDeps } from "../../repertoire/tools-awaiting"
+import { createA2AAwaitOwnerDeliverer } from "../../heart/awaiting/a2a-await-delivery"
 
 useSampleProduct()
 
@@ -29,7 +34,7 @@ beforeAll(async () => { sodium = await ready() })
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
 /** A stand-in for Slugger: a real A2A server that knows the Caretaker as a family peer and records what it is told. */
-async function primaryAgent() {
+async function primaryAgent(peerName = "Slugger", senderName = "the Caretaker", ownerName = "Ada") {
   const slugger: TmpBundleHandle = createTmpBundle({ agentName: `slugger-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` })
   cleanups.push(() => slugger.cleanup())
   fs.writeFileSync(path.join(slugger.agentRoot, "tool-profiles.json"), JSON.stringify(PROFILES))
@@ -37,7 +42,7 @@ async function primaryAgent() {
   const identity: A2AIdentity = { ...didKeyIdentityFromEd25519({ sodium, ed25519Pub: keys.publicKey, ed25519Priv: keys.privateKey }), seed: Buffer.from(sodium.randombytes_buf(32)).toString("base64url") }
   const caretaker = await loadOrMintA2AIdentityFile({ filePath: path.join(slugger.bundlesRoot, "caretaker", "identity.json"), sodium })
   const store = new FileFriendStore(`${slugger.agentRoot}/friends`)
-  const record = await upsertAgentPeer(store, { name: "the Caretaker", agentId: caretaker.did, trustLevel: "family", a2a: { did: caretaker.did, agentId: caretaker.did, endpointUrl: "https://caretaker.example/a2a" } })
+  const record = await upsertAgentPeer(store, { name: senderName, agentId: caretaker.did, trustLevel: "family", a2a: { did: caretaker.did, agentId: caretaker.did, endpointUrl: "https://caretaker.example/a2a" } })
   await store.put(record.id, { ...record, admissionState: "active", initiativePolicy: "reactive_only", capabilityProfileId: "sample-agent-peer" })
   const heard: string[] = []
   let server: A2AServerHandle | null = await startA2AServer({
@@ -47,7 +52,7 @@ async function primaryAgent() {
   const stop = async () => { if (server) { await server.close(); server = null } }
   cleanups.push(stop)
   const cardUrl = new URL("/.well-known/agent-card.json", server.url).toString()
-  const route = createA2AOwnerRoute({ cardUrl, did: identity.did, words: { name: "the Caretaker", from: "the Caretaker", owner: "Ada", why: "it is about the house", peer: "Slugger", keyPrefix: "sample" }, loadIdentity: async () => caretaker, send: (input) => import("../../a2a/client").then(({ deliverSealedA2AChat }) => deliverSealedA2AChat({ ...input, sodium })) })
+  const route = createA2AOwnerRoute({ cardUrl, did: identity.did, words: { name: senderName, from: senderName, owner: ownerName, why: "it is about the house", peer: peerName, keyPrefix: "sample" }, loadIdentity: async () => caretaker, send: (input) => import("../../a2a/client").then(({ deliverSealedA2AChat }) => deliverSealedA2AChat({ ...input, sodium })) })
   return { route, heard, stop }
 }
 
@@ -66,6 +71,73 @@ function root(prefix: string): string {
 }
 
 describe("approval cards go to the primary agent over A2A first", () => {
+  it("reports the actual recipient to the agent for routed, held and direct dispositions", async () => {
+    const primary = await primaryAgent("Maple", "Fern", "Morgan")
+    const agentRoot = root("route-disposition-")
+    const eventRoot = root("route-events-")
+    const telegram = fakeTelegram()
+    vi.spyOn(identity, "getAgentName").mockReturnValue("fern")
+    vi.spyOn(identity, "getAgentRoot").mockReturnValue(agentRoot)
+    vi.spyOn(events, "getExternalEventRoot").mockReturnValue(eventRoot)
+    cleanups.push(() => vi.restoreAllMocks())
+    const makeApp = (routed: boolean) => {
+      const app = createTelegramSenseApp({
+        ownerSession: sampleOwnerSession, agentName: "fern",
+        credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
+        identityKey: "k".repeat(43), _agentRoot: agentRoot, productContext: {} as never,
+        migrateIdentity: async () => undefined, api: telegram.api, offsetStore: { load: () => 0, save: vi.fn() },
+        createLongPoll: () => ({ pollOnce: vi.fn(), run: vi.fn(), stop: vi.fn() }),
+        ...(routed ? { ownerRoute: primary.route } : {}),
+      })
+      cleanups.push(() => app.stop())
+      return app
+    }
+    const routed = makeApp(true)
+    const direct = makeApp(false)
+    cleanups.push(() => resetAwaitToolDeps())
+    const fileAwait = awaitingToolDefinitions.find((definition) => definition.tool.function.name === "await_condition")!
+    const resolveAwait = awaitingToolDefinitions.find((definition) => definition.tool.function.name === "resolve_await")!
+    const ask = async (name: string, app: typeof routed) => {
+      setAwaitToolDeps({ notifyOwner: () => (input) => app.sendOwnerNoticeWithDetail(input) })
+      await fileAwait.handler({ name, condition: "a check completes", cadence: "30m" }, undefined)
+      return JSON.parse(await resolveAwait.handler({ name, verdict: "ask_owner", observation: "A decision is needed.", question: "Continue?", choices: ["yes", "no"] }, undefined) as string)
+    }
+    const resolve = async (name: string, app: typeof routed) => {
+      const notify = (input: { noticeId: string; text: string }) => app.sendOwnerNoticeWithDetail(input)
+      setAwaitToolDeps({ buildDeliveryDeps: () => ({ agentName: "fern", queuePending: vi.fn(), deliverers: { a2a: createA2AAwaitOwnerDeliverer("fern", notify) } }) })
+      const context = { currentSession: { friendId: "peer", channel: "a2a", key: "conversation", sessionPath: "" }, relationshipAuthorization: { requestId: "request", authorizedContextScopes: [], advertisedToolNames: ["await_condition", "resolve_await"], authorizeTool: vi.fn() } } as never
+      await fileAwait.handler({ name, condition: "a check completes", cadence: "30m", alert: "a2a" }, context)
+      return JSON.parse(await resolveAwait.handler({ name, verdict: "yes", observation: "The check completed." }, context) as string)
+    }
+    const tool = continuityToolDefinitions.find((definition) => definition.tool.function.name === "external_event_disposition")!
+    const report = async (eventId: string, app: typeof routed) => {
+      const event = events.recordExternalEvent({ agent: "fern", source: "fixture", eventType: "check.observed", eventId, observationRevision: "rev-1", transition: "opened", evidence: ["check"] }, { root: eventRoot })
+      events.claimExternalEvent(event.recordPath, { owner: "worker", expectedVersion: event.version, expectedGeneration: event.generation })
+      const currentExternalEvent = { schemaVersion: 1 as const, recordPath: event.recordPath, agent: "fern", source: "fixture", eventId, generation: event.generation, observationRevision: "rev-1", claimOwner: "worker" }
+      const result = await tool.handler({ recordPath: event.recordPath, expectedGeneration: event.generation, classifiedRevision: "rev-1", classification: "needs_attention", decision: "report", stewardPolicyKind: "none", reason: "A check needs attention.", nextWake: "on_change", owner_message: "A check needs attention." }, {
+        signin: async () => undefined, currentExternalEvent,
+        externalEventAuthority: { authorizeDisposition: () => ({ allowed: true, reason: "fixture" }) },
+        externalEventEffects: { deliverOwnerDecision: (input) => app.sendExternalEventDecision(input) },
+      } as never)
+      return JSON.parse(result as string).disposition.ownerMessage
+    }
+    const sent = await report("routed", routed)
+    expect(sent).toMatchObject({ status: "sent", detail: "Sent to Maple, the owner's main agent; the owner may not have seen it." })
+    expect(await ask("routed", routed)).toMatchObject({ asked: false, ownerMessage: sent.detail })
+    expect(await resolve("routed-return", routed)).toMatchObject({ alert: { status: "sent_to_main_agent", detail: sent.detail } })
+    expect(primary.heard).toHaveLength(3)
+    await expect(routed.sendExternalEventDecision({ source: "fixture", eventId: "routed", generation: 1, text: "Another message." })).resolves.toMatchObject({ status: "already_sent", detail: sent.detail })
+    await primary.stop()
+    const held = await report("held", routed)
+    expect(held).toMatchObject({ status: "saved", detail: "Held for Maple, the owner's main agent, until it can be reached; the owner has not been sent this message." })
+    expect(await ask("held", routed)).toMatchObject({ asked: false, ownerMessage: held.detail })
+    expect(await resolve("held-return", routed)).toMatchObject({ alert: { status: "held", detail: held.detail } })
+    await expect(routed.sendExternalEventDecision({ source: "fixture", eventId: "held", generation: 1, text: "Another message." })).resolves.toMatchObject({ status: "saved", detail: held.detail })
+    expect(await report("direct", direct)).toMatchObject({ status: "sent", detail: "Sent to the owner; the owner may not have seen it yet." })
+    expect(await ask("direct", direct)).toMatchObject({ asked: true, ownerMessage: "Sent to the owner; the owner may not have seen it yet." })
+    expect(await resolve("direct-return", direct)).toMatchObject({ alert: { status: "delivered_now", detail: "Sent to the owner; the owner may not have seen it yet." } })
+  })
+
   it("sends a tool approval's prompt to the primary agent and the card to Telegram silently, or loudly with the fallback line when it is down", async () => {
     const slugger = await primaryAgent()
     const telegram = fakeTelegram()
