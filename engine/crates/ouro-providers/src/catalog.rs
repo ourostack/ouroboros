@@ -306,6 +306,10 @@ struct Discovered {
     supported_reasoning_efforts: Option<Vec<String>>,
     tool_calling: Option<bool>,
     endpoint: Option<EndpointFamily>,
+    /// Who made it, when the listing says and it is no experiment.
+    maker: Option<String>,
+    /// How the listing ranks it for a chat with tools: 2 powerful, 1 versatile, 0 neither.
+    strength: u8,
 }
 
 fn first_u32(item: &Value, pointers: &[&str]) -> Option<u32> {
@@ -384,6 +388,21 @@ fn parse_model(item: &Value, preference: &[EndpointFamily]) -> Discovered {
                 .collect::<Vec<_>>()
         });
     Discovered {
+        maker: (item["vendor"].as_str())
+            .filter(|v| !v.is_empty() && *v != "Experimental")
+            .map(str::to_string),
+        strength: match item["model_picker_category"].as_str() {
+            // One its owner hasn't been given, or nobody may pick, isn't offered in its own right.
+            _ if item["model_picker_enabled"] != true
+                || item["policy"]["state"] == "disabled"
+                || flag(item, "/capabilities/supports/tool_calls") != Some(true) =>
+            {
+                0
+            }
+            Some("powerful") => 2,
+            Some("versatile") => 1,
+            _ => 0,
+        },
         context_window: first_u32(
             item,
             &[
@@ -735,10 +754,16 @@ impl ModelCatalog {
         ids.iter().map(|id| self.info(id)).collect()
     }
 
-    /// The ids of the last listing, without asking for a new one. `None` before there is one.
-    pub(crate) fn known_ids(&self) -> Option<Vec<String>> {
-        let ids: Vec<String> = self.state().models.keys().cloned().collect();
-        (!ids.is_empty()).then_some(ids)
+    /// What the last listing offers, without asking for a new one. `None` before there is one.
+    pub(crate) fn known_models(&self) -> Option<Vec<crate::refusal_fallback::Offered>> {
+        let state = self.state();
+        let offer = |(id, found): (&String, &Discovered)| crate::refusal_fallback::Offered {
+            id: id.clone(),
+            maker: found.maker.clone(),
+            strength: found.strength,
+        };
+        let models: Vec<_> = state.models.iter().map(offer).collect();
+        (!models.is_empty()).then_some(models)
     }
 
     pub fn status(&self) -> CatalogStatus {

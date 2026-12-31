@@ -379,9 +379,13 @@ fn sendable_id(id: &str, seen: &mut HashSet<String>) -> String {
     sent
 }
 
+/// How the note that stands where messages were taken out starts.
+pub const LEFT_OUT: &str = "[left out here: ";
+
 /// `messages` as every provider accepts them, whatever history stored. No blank text block
 /// (Anthropic answers one with HTTP 400 "text content blocks must contain non-whitespace
-/// text"), no message left with nothing in it and no message marked [`Message::removed`].
+/// text"), no message left with nothing in it and no message marked [`Message::removed`]:
+/// a note says why where it was, once for messages in a row with the same reason.
 /// Every tool call is answered by the next user message, results first, under an id unique in
 /// the request: a call that never got a result gets [`UNANSWERED_TOOL_CALL`], and a result
 /// whose call is gone is sent as plain text. An image that can't be loaded or that breaks a
@@ -394,8 +398,8 @@ pub fn sendable_messages(messages: &[Message]) -> Vec<Message> {
 }
 
 /// [`sendable_messages`], each with the index in `messages` it was sent for: `None` for a
-/// message added to answer calls left without results. A provider's `messages.N` names the
-/// `N`th of these.
+/// message added to answer calls left without results, or to say what was left out. A
+/// provider's `messages.N` names the `N`th of these.
 pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Message)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -420,10 +424,20 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
     } else {
         MAX_IMAGE_PX
     };
+    // The notes for what was just left out, and the reason the last of them gives.
+    let (mut notes, mut gap): (Vec<ContentBlock>, Option<&String>) = Default::default();
     for (i, m) in messages.iter().enumerate() {
-        if m.removed.is_some() {
+        if let Some(why) = &m.removed {
+            if gap != Some(why) {
+                notes.push(ContentBlock::text(format!(
+                    "{LEFT_OUT}{}]",
+                    why.trim_end_matches('.')
+                )));
+                gap = Some(why);
+            }
             continue;
         }
+        gap = None;
         let mut content: Vec<ContentBlock> = (m.content.iter())
             .filter_map(|b| sendable_block(b, max_px))
             .collect();
@@ -434,6 +448,9 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                 }
                 if !waiting.is_empty() {
                     out.push(unanswered(&mut waiting));
+                }
+                if !notes.is_empty() {
+                    out.push((None, Message::user(std::mem::take(&mut notes))));
                 }
                 for block in &mut content {
                     if let ContentBlock::ToolUse { id, .. } = block {
@@ -471,6 +488,11 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                 if !waiting.is_empty() {
                     results.extend(unanswered(&mut waiting).1.content);
                 }
+                if results.is_empty() && !notes.is_empty() {
+                    out.push((None, Message::user(std::mem::take(&mut notes))));
+                }
+                // A note never comes between a call and its result.
+                results.append(&mut notes);
                 results.append(&mut rest);
                 content = results;
             }
@@ -494,6 +516,9 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
     }
     if !waiting.is_empty() {
         out.push(unanswered(&mut waiting));
+    }
+    if !notes.is_empty() {
+        out.push((None, Message::user(notes)));
     }
     out
 }
@@ -825,10 +850,17 @@ fn estimate_block_bytes(b: &ContentBlock) -> usize {
 
 /// Rough token estimate (4 bytes per token) used for budgeting, never for billing.
 pub fn estimate_tokens(messages: &[Message]) -> usize {
-    let bytes: usize = messages
-        .iter()
-        .map(|m| m.content.iter().map(estimate_block_bytes).sum::<usize>())
-        .sum();
+    let mut gap = None;
+    let mut bytes = 0;
+    for m in messages {
+        // What was taken out isn't sent. Its note is, once for messages in a row.
+        bytes += match &m.removed {
+            Some(why) if gap == Some(why) => 0,
+            Some(why) => LEFT_OUT.len() + why.len() + 1,
+            None => m.content.iter().map(estimate_block_bytes).sum(),
+        };
+        gap = m.removed.as_ref();
+    }
     bytes.div_ceil(4)
 }
 

@@ -1147,7 +1147,7 @@ impl<'a> Labels<'a> {
             Some((at, payload)) => Since::Wrote {
                 who,
                 words: if payload["refused"] == true {
-                    "[model refused this turn]".into()
+                    "[words left out: the model provider blocked the turn on this]".into()
                 } else {
                     asked_text(&payload).unwrap_or_else(|| "[files]".into())
                 },

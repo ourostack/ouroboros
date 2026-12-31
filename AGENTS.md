@@ -82,6 +82,7 @@ These emerged from real architectural decisions, competitive analysis, and exten
 - **One canonical source of truth per concept.** If a fact is rendered by multiple prompt sections, derive it once and pass it through. Sections that independently re-derive the same fact will eventually disagree.
 - **Don't solve two overlapping objects by adding a third.** When existing state objects carry overlapping data, collapse authority into the one that already owns it.
 - **The prompt should express the contract, not be the contract.** Behavioral invariants belong in code. Recurring preferences belong in structured policy. The prompt renders these for the model — it is not the sole place they exist.
+- **Nothing leaves the agent's context silently.** Whatever is taken out leaves a note in its place: what it was, whose, when, why, and how to get it back, as far as the reader may know. Make the note from the records each time instead of storing it, so it can't go stale. When you test that something is left out, test what the agent is told about it too.
 
 ### Diary, Journal, Friend Notes
 - **Raw events should fade, patterns should sharpen, and truths should stabilise.** Raw conversational residue should decay. Recurring themes should consolidate into patterns. Foundational decisions should remain stable and quiet until relevant.

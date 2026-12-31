@@ -405,6 +405,7 @@ impl ScheduleTools {
 
         let id = format!("task-{now_ms}-{}", random_hex(&OsRng, 4));
         let task = ScheduledTask {
+            target_in_reply_to: None,
             id: id.clone(),
             title: title.to_string(),
             prompt: prompt.to_string(),

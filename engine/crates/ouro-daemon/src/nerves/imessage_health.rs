@@ -834,6 +834,7 @@ fn run_query(db: &Path, sql: &str) -> ouro_arc::Result<Vec<Value>> {
     let opts = QueryOptions {
         max_rows: 200,
         max_bytes: 128 * 1024,
+        without_blocked: false,
     };
     query_readonly_sql(db, sql, opts).map(|result| result.rows)
 }

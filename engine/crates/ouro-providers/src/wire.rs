@@ -370,6 +370,10 @@ pub(crate) fn refusal(code: &str, details: &Value) -> Option<ModelError> {
         ]
         .into_iter()
         .find_map(named)
+        .or_else(|| {
+            let given = details["category"].as_str()?;
+            (!given.trim().is_empty()).then_some(ModelError::UNLISTED_REFUSAL)
+        })
     };
     Some(category.map_or(fallback, |why| ModelError::Refused(why.into())))
 }

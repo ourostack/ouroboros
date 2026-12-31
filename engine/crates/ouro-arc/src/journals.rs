@@ -759,15 +759,78 @@ impl ArcStore {
         self.read_transaction(|tx| refused_in(tx, key))
     }
 
-    /// Return only the marked turns in the history being read, including interleaved attempts.
-    pub fn refused_keys(&self, keys: &[&str]) -> Result<std::collections::HashSet<String>> {
+    /// Return only the marked turns in the history being read, including interleaved attempts,
+    /// each with the category its provider gave (`refusal` when it gave none).
+    pub fn refused_keys(&self, keys: &[&str]) -> Result<std::collections::HashMap<String, String>> {
         self.read_transaction(|tx| {
             let mut query = tx.conn().prepare(
-                "SELECT k.value FROM json_each(?1) k JOIN control_flags f \
+                "SELECT k.value, coalesce(t.last_error, 'refusal') FROM json_each(?1) k JOIN control_flags f \
                  ON f.name = 'turn-refused:' || k.value AND f.value = 1 \
                  JOIN turn_attempts t ON t.inbound_key = k.value AND t.status = 'completed'",
             )?;
-            let rows = query.query_map([serde_json::to_string(keys)?], |r| r.get(0))?;
+            let rows = query.query_map([serde_json::to_string(keys)?], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// When the model provider last blocked a turn on a message of this chat, if it ever did.
+    pub fn last_refusal(&self, transport: &str, conversation_id: &str) -> Result<Option<u64>> {
+        self.read_transaction(|tx| {
+            let at: Option<i64> = tx.conn().query_row(
+                "SELECT max(f.changed_at_ms) FROM control_flags f \
+                 CROSS JOIN inbound_journal i ON i.idempotency_key = substr(f.name, 14) \
+                 WHERE f.name > 'turn-refused:' AND f.name < 'turn-refused;' AND f.value = 1 \
+                 AND i.transport = ?1 \
+                 AND json_extract(i.payload, '$.params.conversation_id') = ?2",
+                [transport, conversation_id],
+                |r| r.get(0),
+            )?;
+            Ok(at.and_then(|at| u64::try_from(at).ok()))
+        })
+    }
+
+    /// What the host sent the chat as the blocked turn `key`'s words, oldest first: its answers,
+    /// what it wrote before calling tools, and the notice that it stopped, whichever of its messages
+    /// that answered. An approval card isn't among them: it quotes the call it asks about.
+    pub fn answers_sent(&self, key: &str) -> Result<Vec<String>> {
+        self.read_transaction(|tx| {
+            let mut query = tx.conn().prepare(
+                "WITH of(key) AS (SELECT ?1 UNION SELECT substr(name, length('refused-with:' || ?1) + 2) \
+                 FROM control_flags WHERE name > 'refused-with:' || ?1 || char(10) \
+                 AND name < 'refused-with:' || ?1 || char(11)), \
+                 sent(text, at, nth) AS ( \
+                 SELECT json_extract(p.payload, '$.text'), j.attempted_at_ms, j.rowid FROM of \
+                 JOIN side_effect_journal j ON j.idempotency_key > 'out:' || of.key || ':' \
+                 AND j.idempotency_key < 'out:' || of.key || ';' \
+                 AND instr(replace(substr(j.idempotency_key, length('out:' || of.key) + 2), ':whole', ''), ':') = 0 \
+                 JOIN side_effect_payloads p USING (idempotency_key) \
+                 WHERE j.status = 'receipt' AND p.approval_checkpoint_id IS NULL \
+                 UNION ALL \
+                 SELECT json_extract(p.payload, '$.text'), j.attempted_at_ms, j.rowid FROM of \
+                 JOIN side_effect_journal j ON j.idempotency_key > 'notice:' || of.key || ':' \
+                 AND j.idempotency_key < 'notice:' || of.key || ';' \
+                 AND replace(substr(j.idempotency_key, length('notice:' || of.key) + 2), ':whole', '') NOT LIKE '%:%:%' \
+                 JOIN side_effect_payloads p USING (idempotency_key) \
+                 WHERE j.status = 'receipt' AND (json_extract(p.payload, '$.kind') = 'stream_final' OR j.idempotency_key LIKE '%:whole')) \
+                 SELECT text FROM sent WHERE trim(text) <> '' ORDER BY at, nth",
+            )?;
+            let rows = query.query_map([key], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The notes from other sessions that the blocked turn `key` held, and whether it had read each.
+    pub fn notes_of_refused(&self, key: &str) -> Result<Vec<(String, bool)>> {
+        self.read_transaction(|tx| {
+            let mut query = tx.conn().prepare(
+                "SELECT j.idempotency_key, n.value FROM control_flags w \
+                 JOIN side_effect_journal j ON j.action = 'steer' \
+                 AND j.idempotency_key = substr(w.name, length('refused-with:' || ?1) + 2) \
+                 JOIN control_flags n ON n.name = 'steer-read:' || j.idempotency_key \
+                 WHERE w.name > 'refused-with:' || ?1 || char(10) \
+                 AND w.name < 'refused-with:' || ?1 || char(11) ORDER BY j.attempted_at_ms, j.rowid",
+            )?;
+            let rows = query.query_map([key], |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
@@ -801,6 +864,32 @@ impl ArcStore {
         self.read_transaction(|tx| {
             Ok(tx.conn().query_row(
                 "SELECT seq FROM inbound_journal WHERE idempotency_key = ?1",
+                [key],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// Whether a `send_message` of `session`'s arrived, over all its turns: `Some(false)` when one
+    /// may have, `None` when none was sent.
+    pub fn session_sent(&self, session: &str) -> Result<Option<bool>> {
+        let from = format!("tool:send_message:{session}:");
+        let to = format!("tool:send_message:{session};");
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT max(status = 'receipt') FROM side_effect_journal \
+                 WHERE idempotency_key >= ?1 AND idempotency_key < ?2 \
+                 AND status IN ('attempted', 'unknown', 'receipt')",
+                [from, to],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    pub fn inbound_received_at(&self, key: &str) -> Result<u64> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = ?1",
                 [key],
                 |r| r.get(0),
             )?)
@@ -959,6 +1048,10 @@ impl ArcStore {
             Ok(())
         };
         Self::record_refused_notes(tx, notes, now_ms)?;
+        // What this turn held, so that what is told of it later is its own.
+        for id in (absorbed.iter()).chain(&notes.read).chain(&notes.unread) {
+            mark(format!("refused-with:{key}\n{id}"))?;
+        }
         for id in std::iter::once(key).chain(absorbed.iter().map(String::as_str)) {
             let turn = load_turn(tx, id)?.ok_or_else(|| ArcError::NotFound {
                 kind: "turn_attempts".into(),
@@ -2209,6 +2302,40 @@ impl ArcStore {
         self.record_local("steer", id, &note, now_ms)
     }
 
+    /// The session the note `id` was left for, and its words, also when the turn that held it was
+    /// blocked.
+    pub fn steer_note(&self, id: &str) -> Result<Option<(String, String)>> {
+        self.read_transaction(|tx| {
+            let sql = "SELECT json_extract(receipt, '$.session'), json_extract(receipt, '$.text') \
+                 FROM side_effect_journal WHERE idempotency_key = ?1 AND action = 'steer'";
+            let row = tx
+                .conn()
+                .query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?)));
+            Ok(row.optional()?)
+        })
+    }
+
+    /// What people and other sessions wrote that the blocked turn `key` held, each as it was written.
+    pub fn words_of_blocked(&self, key: &str) -> Result<Vec<String>> {
+        self.read_transaction(|tx| {
+            let mut query = tx.conn().prepare(
+                "WITH of(key) AS (SELECT ?1 UNION SELECT substr(name, length('refused-with:' || ?1) + 2) \
+                 FROM control_flags WHERE name > 'refused-with:' || ?1 || char(10) \
+                 AND name < 'refused-with:' || ?1 || char(11)) \
+                 SELECT json_extract(b.value, '$.text') FROM of \
+                 JOIN inbound_journal i ON i.idempotency_key = of.key, \
+                 json_each(i.payload, '$.params.content_blocks') b \
+                 UNION ALL SELECT json_extract(i.payload, '$.message') FROM of \
+                 JOIN inbound_journal i ON i.idempotency_key = of.key \
+                 UNION ALL SELECT json_extract(j.receipt, '$.text') FROM of \
+                 JOIN side_effect_journal j ON j.idempotency_key = of.key AND j.action = 'steer'",
+            )?;
+            let rows = query.query_map([key], |r| r.get::<_, Option<String>>(0))?;
+            let words = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((words.into_iter().flatten()).filter(|w| !w.trim().is_empty()).collect())
+        })
+    }
+
     pub fn refused_steer_read(&self, id: &str) -> Result<Option<bool>> {
         self.read_transaction(|tx| {
             Ok(tx
@@ -2700,6 +2827,138 @@ mod tests {
         assert_eq!(pending, ["later", "last"]);
         assert_eq!(reopened.joined_to("decision").unwrap(), ["group"]);
         assert_eq!(reopened.joined_to("other").unwrap(), ["elsewhere"]);
+    }
+
+    #[test]
+    fn a_chats_last_refusal_is_its_own_and_its_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for (key, chat) in [("a1", "a"), ("a2", "a"), ("a3", "a"), ("b1", "b")] {
+            let payload = json!({ "params": { "conversation_id": chat } });
+            let event = InboundEvent {
+                transport: "teams",
+                idempotency_key: key,
+                payload: &payload,
+            };
+            store.record_inbound(&event, 1).unwrap();
+        }
+        for (key, at) in [("a1", 5), ("a2", 9)] {
+            store.begin_turn(key, 3, at).unwrap();
+            store
+                .refuse_turn(key, "safety", None, &[], &Default::default(), at)
+                .unwrap();
+        }
+        assert_eq!(store.last_refusal("teams", "a").unwrap(), Some(9));
+        assert_eq!(store.last_refusal("teams", "b").unwrap(), None);
+        assert_eq!(store.last_refusal("imessage", "a").unwrap(), None);
+    }
+
+    /// An approval card quotes the call it asks about, which may be what was blocked.
+    #[test]
+    fn what_a_blocked_turn_said_leaves_out_approval_cards_and_other_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["k", "yes", "k:2"] {
+            let payload = json!({ "session": "chat:a" });
+            let event = InboundEvent {
+                transport: "chat",
+                idempotency_key: key,
+                payload: &payload,
+            };
+            store.record_inbound(&event, 1).unwrap();
+            store.begin_turn(key, 3, 1).unwrap();
+        }
+        let card = Some(("checkpoint", "digest"));
+        for (at, key, kind, text, approval) in [
+            (1, "notice:k:1:1", "stream_final", "Looking.", None),
+            (2, "notice:k:1:2", "message", "An outage notice", None),
+            (2, "notice:k:1:3:whole", "message", "Still looking.", None),
+            (3, "out:k:1", "message", "SECRET arguments", card),
+            (4, "out:k:2:1", "message", "Another turn's", None),
+            (
+                5,
+                "notice:k:2:1:1",
+                "stream_final",
+                "Another turn's too",
+                None,
+            ),
+            (6, "out:k:3:whole", "message", "Sent whole.", None),
+            (7, "out:yes:1", "message", "I stopped.", None),
+        ] {
+            let attempt = SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: key,
+                supports_idempotency: true,
+                can_reconcile: false,
+            };
+            let payload = json!({ "kind": kind, "text": text });
+            store
+                .begin_side_effect_with_payload(&attempt, &payload, approval, at)
+                .unwrap();
+            store.record_receipt(key, &json!({}), at).unwrap();
+        }
+        store
+            .refuse_turn("k", "safety", None, &["yes".into()], &Default::default(), 9)
+            .unwrap();
+        assert_eq!(
+            store.answers_sent("k").unwrap(),
+            ["Looking.", "Still looking.", "Sent whole.", "I stopped."]
+        );
+    }
+
+    #[test]
+    fn a_blocked_turn_keeps_its_notes_and_only_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["one", "two"] {
+            let payload = json!({ "session": "chat:a" });
+            let event = InboundEvent {
+                transport: "chat",
+                idempotency_key: key,
+                payload: &payload,
+            };
+            store.record_inbound(&event, 1).unwrap();
+            store.begin_turn(key, 3, 1).unwrap();
+        }
+        for (at, id) in ["note:x:read", "note:x:unread", "note:x:later"]
+            .iter()
+            .enumerate()
+        {
+            store.record_steer(id, "chat:a", id, at as u64 + 1).unwrap();
+        }
+        let notes = |read: &[&str], unread: &[&str]| ouro_core::SteerNotes {
+            read: read.iter().map(|id| id.to_string()).collect(),
+            unread: unread.iter().map(|id| id.to_string()).collect(),
+        };
+        let first = notes(&["note:x:read"], &["note:x:unread"]);
+        store
+            .refuse_turn("one", "safety", None, &[], &first, 5)
+            .unwrap();
+        let second = notes(&["note:x:later"], &[]);
+        store
+            .refuse_turn("two", "safety", None, &[], &second, 6)
+            .unwrap();
+        assert_eq!(
+            store.notes_of_refused("one").unwrap(),
+            [
+                ("note:x:read".into(), true),
+                ("note:x:unread".into(), false)
+            ]
+        );
+        assert_eq!(
+            store.notes_of_refused("two").unwrap(),
+            [("note:x:later".into(), true)]
+        );
+        assert_eq!(
+            store
+                .steer_note("note:x:unread")
+                .unwrap()
+                .map(|(_, text)| text)
+                .as_deref(),
+            Some("note:x:unread")
+        );
+        assert_eq!(store.steer_note("nothing").unwrap(), None);
     }
 
     #[test]
