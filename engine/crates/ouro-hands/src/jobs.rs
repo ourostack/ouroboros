@@ -53,6 +53,7 @@ impl From<ArcError> for JobError {
 pub(crate) fn mode(profile: &str) -> String {
     match profile.split(':').next().unwrap_or(profile) {
         "none" => "none: ran like the owner's own terminal (Family trust)".into(),
+        "windows" => "windows: AppContainer, no bundle files or network".into(),
         backend => format!("{backend}: workspace files only, no network"),
     }
 }
@@ -248,6 +249,14 @@ impl JobManager {
         cwd: &Path,
         ctx: &ToolContext,
     ) -> Result<String, JobError> {
+        #[cfg(windows)]
+        if !spec.unsandboxed
+            && self.sandbox.select(spec)?.backend == ouro_sandbox::BackendKind::Windows
+        {
+            return Err(SandboxError::Unavailable {
+                missing: vec!["Windows AppContainer commands must run in the foreground; omit background and wake_on".into()],
+            }.into());
+        }
         let id = format!("job-{}", random_hex(&OsRng, 6));
         let job_dir = self.dir.join(&id);
         ouro_core::private_files::create_dir(&self.dir).map_err(|e| JobError::Io(e.to_string()))?;

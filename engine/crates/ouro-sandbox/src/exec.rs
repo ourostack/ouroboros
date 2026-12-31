@@ -335,6 +335,11 @@ pub fn spawn_detached(
     fell_back: bool,
     log: &Path,
 ) -> Result<Detached, SandboxError> {
+    if launch.backend == BackendKind::Windows {
+        return Err(crate::windows::unavailable(
+            "the AppContainer cannot outlive its job; run the command in the foreground",
+        ));
+    }
     let mut launch = launch;
     let file = std::fs::OpenOptions::new()
         .create(true)
