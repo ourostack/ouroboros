@@ -1040,6 +1040,20 @@ pub fn record_time_ms(body: &Value) -> Option<u64> {
     extract_timestamp_ms(body)
 }
 
+/// When a record was made, as epoch milliseconds.
+pub fn created_ms(body: &Value) -> Option<u64> {
+    let keys = ["createdAtMs", "created_at_ms", "createdAt", "created_at"];
+    keys.iter()
+        .find_map(|key| extract_timestamp_value(body.get(key)?))
+}
+
+/// When a lifecycle record was closed, as epoch milliseconds, if it says.
+pub fn closed_ms(body: &Value) -> Option<u64> {
+    CLOSED_AT_KEYS
+        .iter()
+        .find_map(|key| extract_timestamp_value(body.get(key)?))
+}
+
 /// The record's status as written, bounded for display.
 fn extract_status(body: &Value) -> Option<String> {
     body.as_object()
