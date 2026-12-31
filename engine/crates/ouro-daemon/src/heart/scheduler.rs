@@ -638,6 +638,19 @@ fn build_habit_prompt(
     req
 }
 
+/// The flag of a task that only says [`crate::REFUSAL_REPLY`] from now on.
+fn fixed_line(task_id: &str) -> String {
+    format!("fixed-line:{task_id}")
+}
+
+/// Whether `task` tells somebody that their message was blocked, and they have waited long enough to
+/// hear it without a model.
+fn waits_too_long(task: &ScheduledTask, now_ms: u64) -> bool {
+    task.id.starts_with("refusal-")
+        && reminder_target(task).is_some()
+        && (task.created_at_ms).is_some_and(|at| late_enough(at, now_ms))
+}
+
 fn late_enough(due_ms: u64, now_ms: u64) -> bool {
     now_ms.saturating_sub(due_ms) >= LATE_ENOUGH_MS
 }
@@ -988,11 +1001,11 @@ impl BackgroundScheduler {
 
     /// Nobody is left in silence: when the agent can't tell somebody that their message was blocked,
     /// as when that turn is blocked too, the harness says it in the one fixed line, on whichever
-    /// machine has the chat. Its key is the task's, so it goes out once.
+    /// machine has the chat. Its key is the task's, so it goes out once, and it is tried for a day.
     fn say_it_stopped(
         &self,
+        arc: &ArcStore,
         task: &ScheduledTask,
-        attempt: u32,
         now_ms: u64,
         (why, diagnostic): (String, String),
     ) -> ReminderVerdict {
@@ -1001,6 +1014,15 @@ impl BackgroundScheduler {
         };
         let key = format!("told:{}", task.id);
         let session = format!("scheduled:{}", task.id);
+        // The agent's own words may have gone out, in this run or an earlier one, or still go once
+        // approved.
+        let approval = (arc.list_approvals(None))
+            .map_or(true, |all| all.iter().any(|cp| cp.session_id == session));
+        match arc.session_sent(&session) {
+            Ok(Some(true)) => return ReminderVerdict::Delivered,
+            Ok(None) if !approval => {}
+            _ => return ReminderVerdict::Undelivered { why, diagnostic },
+        }
         let (under, line) = (task.target_in_reply_to.as_deref(), crate::REFUSAL_REPLY);
         let mut input = json!({"sense": sense, "conversation_id": chat, "text": line});
         if let Some(under) = under {
@@ -1036,15 +1058,34 @@ impl BackgroundScheduler {
                     })
                 })
                 .err()
-                .map(|e| (e, matches!(host.store().get_side_effect(&key), Ok(None)))),
+                .map(|e| {
+                    let row = host.store().get_side_effect(&key);
+                    let cleared = ouro_arc::SideEffectStatus::Cleared;
+                    (
+                        e,
+                        row.is_ok_and(|row| row.is_none_or(|r| r.status == cleared)),
+                    )
+                }),
             (None, None) => Some(("no sense host is running".into(), true)),
         };
+        const MINUTE_MS: u64 = 60_000;
+        const DAY_MS: u64 = 24 * 60 * MINUTE_MS;
+        let waited = now_ms.saturating_sub(task.created_at_ms.unwrap_or(now_ms));
         match failed {
             None => ReminderVerdict::Delivered,
-            Some((e, true)) if attempt < MAX_REMINDER_ATTEMPTS => ReminderVerdict::Retry {
-                at_ms: now_ms.saturating_add(REMINDER_RETRY_BACKOFF_MS[0]),
-                why: format!("{why}, and the fixed notice didn't go out: {e}"),
-            },
+            Some((e, true)) if waited < DAY_MS => {
+                // Its next run says only this, and asks no model again.
+                if let Err(e) = arc.set_flag(&fixed_line(&task.id), true, now_ms) {
+                    return ReminderVerdict::Undelivered {
+                        why,
+                        diagnostic: format!("{diagnostic} {e}"),
+                    };
+                }
+                ReminderVerdict::Retry {
+                    at_ms: now_ms.saturating_add((waited / 4).clamp(MINUTE_MS, 60 * MINUTE_MS)),
+                    why: format!("{why}, and the fixed notice didn't go out: {e}"),
+                }
+            }
             Some((e, never_sent)) => ReminderVerdict::Undelivered {
                 diagnostic: format!(
                     "{diagnostic} The fixed notice {}: {e}",
@@ -1056,65 +1097,6 @@ impl BackgroundScheduler {
                 ),
                 why,
             },
-        }
-    }
-
-    /// While no model can be asked, whoever has waited [`LATE_ENOUGH_MS`] to hear of a blocked
-    /// message gets the fixed line.
-    fn tell_without_a_model(
-        &self,
-        arc: &ArcStore,
-        tasks: &[ScheduledTask],
-        now_ms: u64,
-        report: &mut TickReport,
-    ) {
-        let waits = |t: &ScheduledTask| {
-            t.id.starts_with("refusal-")
-                && t.enabled
-                && t.status == "active"
-                && reminder_target(t).is_some()
-                && (t.created_at_ms).is_some_and(|at| late_enough(at, now_ms))
-        };
-        if !tasks.iter().any(waits) {
-            return;
-        }
-        let others: Vec<String> = (tasks.iter().filter(|t| !waits(t)))
-            .map(|t| t.id.clone())
-            .collect();
-        let left = (self.daemon.copies()).map_or(Ok(Vec::new()), |c| c.tasks_to_leave(&others));
-        let mut skip = match left {
-            Ok(left) => left,
-            Err(e) => return report.errors.push(e.to_string()),
-        };
-        skip.extend(others);
-        loop {
-            let token = format!("sched-{now_ms}-{}", random_hex(&OsRng, 4));
-            let claimed = match arc.claim_due_scheduled_task(now_ms, &token, true, &skip) {
-                Ok(Some(claimed)) => claimed,
-                Ok(None) => return,
-                Err(e) => return report.errors.push(e.to_string()),
-            };
-            let id = claimed.task.id.clone();
-            let why = "no model could be asked".to_string();
-            let settled = match self.say_it_stopped(&claimed.task, 1, now_ms, (why.clone(), why)) {
-                ReminderVerdict::Retry { at_ms, .. } => {
-                    arc.retry_scheduled_task(&id, &token, at_ms).map(|_| ())
-                }
-                verdict => {
-                    let delivered = matches!(verdict, ReminderVerdict::Delivered);
-                    let outcome = if delivered {
-                        "completed"
-                    } else {
-                        "undelivered"
-                    };
-                    arc.complete_scheduled_task(&id, &token, outcome)
-                        .map(|_| ())
-                }
-            };
-            if let Err(e) = settled {
-                report.errors.push(e.to_string());
-            }
-            skip.push(id);
         }
     }
 
@@ -1373,8 +1355,9 @@ impl BackgroundScheduler {
         let waiting = self.held_up(due, now_ms);
         let held_up = waiting.is_some();
         self.waits(TASKS, waiting);
-        if held_up {
-            self.tell_without_a_model(arc, &tasks, now_ms, report);
+        // Only the fixed line needs no model.
+        let runs_now = |t: &ScheduledTask| !held_up || waits_too_long(t, now_ms);
+        if !tasks.iter().any(runs_now) {
             return;
         }
 
@@ -1391,7 +1374,8 @@ impl BackgroundScheduler {
             }
             // Asked again before each run: the one before may have taken a while.
             let mut skipped_task_ids = seen_task_ids.clone();
-            let held = self.held_back(&tasks, now_ms);
+            let mut held = self.held_back(&tasks, now_ms);
+            held.extend((tasks.iter().filter(|t| !runs_now(t))).map(|t| t.id.clone()));
             let left = copies.map_or(Ok(Vec::new()), |c| {
                 c.take_in_tasks()?;
                 c.tasks_to_leave(&held)
@@ -1423,6 +1407,11 @@ impl BackgroundScheduler {
             let occurrence_ms = claimed.task.next_run_ms.unwrap_or(now_ms);
             let run_key = crate::heart::copies::task_run(&claimed.task.id, occurrence_ms);
             seen_task_ids.push(claimed.task.id.clone());
+            // Made since the list was read.
+            if !runs_now(&claimed.task) {
+                let _ = arc.release_scheduled_task_claim(&claimed);
+                continue;
+            }
             // The previous daemon can still own the sender while the new one starts.
             if self.daemon.is_session_taken(&run_session) {
                 self.leave_busy(arc, &claimed, now_ms, report);
@@ -1685,14 +1674,24 @@ impl BackgroundScheduler {
         let key = occurrence_key(arc, &run_session, occurrence_ms);
         req.inbound_key = Some(key.clone());
 
+        // Settled before as the fixed line, or with no model to ask: no turn runs for it.
+        let fixed = arc.flag(&fixed_line(&claimed.task.id)).unwrap_or(false)
+            || (waits_too_long(&claimed.task, now_ms)
+                && (self.daemon)
+                    .not_yet(req.lane, self.lanes.executor(req.lane).as_ref())
+                    .is_some());
+
         let mut no_model = false;
         // What a handed-off job wrote, whole: its receipt keeps only the start.
         let mut wrote = None;
         let mut failed = None;
         let mut no_result = false;
-        let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
-            .daemon
-            .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
+        let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match (!fixed)
+            .then(|| {
+                let model = self.lanes.executor(req.lane);
+                self.daemon.try_run_scheduled_turn_arc(&req, model)
+            })
+            .unwrap_or_else(|| Ok(Some(crate::report(&key, "refused", "No model was asked."))))
         {
             Ok(Some(r)) => {
                 let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
@@ -1857,13 +1856,10 @@ impl BackgroundScheduler {
         });
         let verdict = match verdict {
             Some(ReminderVerdict::Undelivered { why, diagnostic })
-                if claimed.task.id.starts_with("refusal-")
-                    // The agent's own words may have gone out, or still go once approved.
-                    && waiting_on.is_none()
-                    && !arc.send_unconfirmed(&run_session).unwrap_or(true) =>
+                if claimed.task.id.starts_with("refusal-") =>
             {
                 let why = (why, diagnostic);
-                Some(self.say_it_stopped(&claimed.task, attempt, finished_ms, why))
+                Some(self.say_it_stopped(arc, &claimed.task, finished_ms, why))
             }
             verdict => verdict,
         };

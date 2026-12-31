@@ -1018,30 +1018,69 @@ fn a_block_told_before_the_turn_broke_is_not_told_again() {
 /// A send of the agent's own that may have gone out is not followed by the fixed line.
 #[test]
 fn a_block_told_perhaps_is_not_told_again_in_a_fixed_line() {
+    for (arrived, status) in [(false, "failed"), (true, "completed")] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "perhaps-agent", json!({}));
+        let t0 = ms("2026-12-10T17:00:00Z");
+        let clock = Arc::new(ManualClock::new(t0));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+        let sense = TeamsSense::connect(&daemon, &root);
+        let task = after_a_block(&root, &daemon, (Trust::Family, false), t0);
+        let store = daemon.arc_store().unwrap();
+        let key = format!("tool:send_message:scheduled:{}:tell:0011", task.id);
+        let send = ouro_arc::SideEffectAttempt {
+            idempotency_key: &key,
+            action: "sense.outbound",
+            digest: "d",
+            supports_idempotency: false,
+            can_reconcile: false,
+        };
+        store.begin_side_effect(&send, t0).unwrap();
+        if arrived {
+            // An earlier run's, confirmed only after that run was over.
+            store
+                .record_receipt(&key, &json!({"external_message_id": "m-1"}), t0)
+                .unwrap();
+        }
+        let model = ScriptedModel::new(|_, _| Err(ModelError::Refused("safety".into())));
+        let runs = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        BackgroundScheduler::new(daemon.clone(), runs, SchedulerConfig::default()).tick();
+        assert_eq!(model.count(), 1);
+        assert!(sense.sent().is_empty());
+        let done = store.get_scheduled_task(&task.id).unwrap().unwrap().body;
+        assert_eq!(done.status, status);
+        sense.close(&daemon);
+    }
+}
+
+/// With the chat offline the fixed line waits for it, and no model is asked again meanwhile.
+#[test]
+fn a_fixed_line_that_cannot_go_out_yet_goes_once_the_chat_is_back() {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), "perhaps-agent", json!({}));
+    let root = make_bundle(dir.path(), "offline-agent", json!({}));
     let t0 = ms("2026-12-10T17:00:00Z");
     let clock = Arc::new(ManualClock::new(t0));
-    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
-    let sense = TeamsSense::connect(&daemon, &root);
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
     let task = after_a_block(&root, &daemon, (Trust::Family, false), t0);
-    let store = daemon.arc_store().unwrap();
-    let key = format!("tool:send_message:scheduled:{}:tell:0011", task.id);
-    let send = ouro_arc::SideEffectAttempt {
-        idempotency_key: &key,
-        action: "sense.outbound",
-        digest: "d",
-        supports_idempotency: false,
-        can_reconcile: false,
-    };
-    store.begin_side_effect(&send, t0).unwrap();
     let model = ScriptedModel::new(|_, _| Err(ModelError::Refused("safety".into())));
     let runs = Arc::clone(&model) as Arc<dyn ModelExecutor>;
-    BackgroundScheduler::new(daemon.clone(), runs, SchedulerConfig::default()).tick();
+    let scheduler = BackgroundScheduler::new(daemon.clone(), runs, SchedulerConfig::default());
+    // More tries than a reminder gets.
+    for _ in 0..5 {
+        scheduler.tick();
+        clock.advance(3_600_000);
+    }
+    let sense = TeamsSense::connect(&daemon, &root);
+    for _ in 0..2 {
+        scheduler.tick();
+        clock.advance(3_600_000);
+    }
+    let sent: Vec<_> = sense.sent().into_iter().map(|m| m.text).collect();
+    assert_eq!(sent, [ouro_daemon::REFUSAL_REPLY]);
     assert_eq!(model.count(), 1);
-    assert!(sense.sent().is_empty());
+    let store = daemon.arc_store().unwrap();
     let done = store.get_scheduled_task(&task.id).unwrap().unwrap().body;
-    assert_eq!(done.status, "failed", "and the agent is told so");
+    assert_eq!(done.status, "completed");
     sense.close(&daemon);
 }
 
