@@ -900,7 +900,7 @@ fn build_scheduled_task_prompt(
     };
     let recent_lines = match recent {
         Some(recent) if reminder_target(task).is_some() => format!(
-            "{recent}\nIf that already covers this reminder, don't send it again: rest, saying so.\n"
+            "{recent}\nIf that already covers this reminder, don't send it again: choose no reply, saying so.\n"
         ),
         Some(recent) => format!(
             "{recent}\nIf that already covers this, don't send it again: end with NO_REPLY.\n"

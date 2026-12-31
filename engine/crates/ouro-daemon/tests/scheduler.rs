@@ -1698,7 +1698,12 @@ fn a_scheduled_task_into_a_chat_sees_the_recent_exchange_there() {
         ),
         "{reminder}"
     );
-    assert!(reminder.contains("rest, saying so"), "{reminder}");
+    assert!(
+        reminder.contains(
+            "If that already covers this reminder, don't send it again: choose no reply, saying so."
+        ),
+        "{reminder}"
+    );
 }
 
 /// A person messages the agent on a sense.

@@ -206,7 +206,7 @@ fn sense(
     now: u64,
 ) -> String {
     read_body(arc, root, active, session, disk, expires, past, now).unwrap_or_else(|_| {
-        "body: incomplete — check unanswered turns and open promises with arc_query before resting.".into()
+        "body: incomplete — check unanswered turns and open promises with arc_query before you choose no reply.".into()
     })
 }
 
@@ -376,9 +376,10 @@ impl Reading {
                 changes.obligations.push(action);
             }
         } else if !chats.is_empty() {
-            changes
-                .obligations
-                .push("check recently unanswered messages with arc_query before resting".into());
+            changes.obligations.push(
+                "check recently unanswered messages with arc_query before you choose no reply"
+                    .into(),
+            );
         }
         let mut still_due = Vec::new();
         let mut shown = 0;
