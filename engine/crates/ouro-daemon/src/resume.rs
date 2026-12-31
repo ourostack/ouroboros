@@ -188,6 +188,40 @@ pub(crate) fn delivered(mut history: &[Message], key: &str) -> Vec<Delivered> {
     sent
 }
 
+/// Everything the agent said in turn `key`, words before a tool call or an approval included, read
+/// from `history`. Another turn may have run between two of its attempts, or while it waited for an
+/// approval; `own_from` is where only its own messages come. A reply the output limit cut reads on
+/// as the person got it.
+pub(crate) fn said(history: &[Message], key: &str, own_from: usize) -> String {
+    let (mut own, mut cut) = (false, false);
+    let mut said: Vec<String> = Vec::new();
+    for (at, message) in history.iter().enumerate() {
+        if let Some(turn) = turn_key(message) {
+            own = turn == key;
+        }
+        if at < own_from && !own || message.proactive_outbound || message.removed.is_some() {
+            continue;
+        }
+        if message.role == Role::User {
+            cut |= message.content.iter().any(|b| {
+                matches!(b, ContentBlock::Text { text, .. }
+                    if text.starts_with(ouro_core::turn::CONTINUE_PROMPT))
+            });
+            continue;
+        }
+        let text = message.text();
+        if text.trim().is_empty() || ouro_core::is_silent_reply(&text) {
+            continue;
+        }
+        match said.last_mut().filter(|_| std::mem::take(&mut cut)) {
+            Some(start) => start.push_str(&text),
+            None => said.push(text),
+        }
+    }
+    let said: Vec<&str> = said.iter().map(|text| text.trim()).collect();
+    said.join("\n\n")
+}
+
 /// `history` with what the step `waiting` stopped had finished by then, which only the checkpoint
 /// holds until the turn goes on.
 pub(crate) fn with_cut_step(history: &[Message], waiting: &ApprovalCheckpoint) -> Vec<Message> {
