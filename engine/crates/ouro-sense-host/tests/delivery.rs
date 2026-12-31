@@ -224,6 +224,98 @@ fn a_stream_that_cannot_be_finished_is_sent_whole_as_a_new_message_once() {
     client.shutdown();
 }
 
+/// The message it was asked in can be gone by the time the answer is ready.
+#[test]
+fn an_answer_whose_thread_is_refused_goes_to_the_main_chat_once() {
+    use ouro_core::exec::Trust;
+    use ouro_sense_host::config::{SenseBinding, TransportBinding};
+    for (sense_id, transport, who) in [
+        ("chat", "chat-dm", "alice-ext"),
+        ("imessage", "imessage", "dana-ext"),
+    ] {
+        let turns = Arc::new(Mutex::new(Vec::new()));
+        let rig = rig_with(streaming_runner(turns.clone()), |c| {
+            c.outbound_retry_ms = vec![0, 0, 0];
+            c.senses.push(SenseBinding::new(
+                "imessage",
+                "tok-imessage",
+                vec![TransportBinding {
+                    transport: "imessage".into(),
+                    trust_ceiling: Trust::Family,
+                }],
+                true,
+            ));
+        });
+        let sense = Scripted::new(|p, _| match p.in_reply_to {
+            Some(_) => Err(RpcError {
+                code: code::TERMINAL,
+                message: "Nothing was sent.".into(),
+                data: Some(serde_json::json!({"not_sent": true, "nothing_sent": true})),
+            }),
+            None => Ok(()),
+        });
+        let client = connect_as(&rig, sense_id, sense.clone());
+        let mut asked = inbound(transport, "c1", who, "t1", "tell me");
+        asked.transport_meta["message_id"] = "m2".into();
+        asked.transport_meta["reply_to"] = serde_json::json!({"message_id": "m1"});
+        client.send_inbound(&asked).unwrap();
+        assert!(rig.host.wait_idle(T));
+
+        let seen = sense.seen.lock().unwrap().clone();
+        let (landed, refused): (Vec<_>, Vec<_>) =
+            seen.iter().partition(|p| p.in_reply_to.is_none());
+        assert_eq!(landed.len(), 1, "{seen:?}");
+        assert_eq!(landed[0].text, ANSWER);
+        assert_eq!(landed[0].kind, OutboundKind::Message);
+        assert!(!refused.is_empty());
+        assert!(
+            refused
+                .iter()
+                .all(|p| p.in_reply_to.as_deref() == Some("m2"))
+        );
+        assert_eq!(attempted(&rig), 0);
+
+        // The person has the answer, so the agent is not bothered.
+        let thanks = inbound(transport, "c1", who, "t2", "thanks");
+        client.send_inbound(&thanks).unwrap();
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(turns.lock().unwrap()[1], "thanks");
+        client.shutdown();
+    }
+}
+
+/// Recovery looks for one second copy, so one that is refused too isn't followed by a third.
+#[test]
+fn a_second_copy_that_is_refused_is_not_followed_by_a_third() {
+    let (rig, _turns) = rig_and_turns();
+    let sense = Scripted::new(|p, _| match (p.kind, &p.in_reply_to) {
+        (OutboundKind::StreamFinal, _) => Err(network_error()),
+        (OutboundKind::Message, Some(_)) => Err(RpcError {
+            code: code::TERMINAL,
+            message: "Nothing was sent.".into(),
+            data: Some(serde_json::json!({"not_sent": true, "nothing_sent": true})),
+        }),
+        _ => Ok(()),
+    });
+    let client = connect_scripted(&rig, sense.clone());
+    let mut asked = dm("t1", "tell me");
+    asked.transport_meta["message_id"] = "m2".into();
+    asked.transport_meta["reply_to"] = serde_json::json!({"message_id": "m1"});
+    client.send_inbound(&asked).unwrap();
+    assert!(rig.host.wait_idle(T));
+
+    let copies: Vec<String> = (sense.seen.lock().unwrap().iter())
+        .filter(|p| p.idempotency_key.ends_with(":whole"))
+        .map(|p| p.idempotency_key.clone())
+        .collect();
+    assert!(!copies.is_empty());
+    assert!(
+        copies.iter().all(|key| !key.ends_with(":whole:whole")),
+        "{copies:?}"
+    );
+    client.shutdown();
+}
+
 /// A sense that restarted while sending cannot tell whether the answer landed.
 #[test]
 fn an_answer_that_may_already_be_there_is_not_sent_again_and_the_agent_hears_so() {

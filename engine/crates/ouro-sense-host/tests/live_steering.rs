@@ -260,11 +260,11 @@ fn a_message_that_joins_a_turn_says_where_its_answer_goes() {
                 g.pass();
                 let to = req.reply_to.as_ref().and_then(|to| to.in_reply_to.clone());
                 h.lock().unwrap().push((to, req.cancel.take_steering()));
-                TurnReply::Silent
+                TurnReply::Text("Here you go.".into())
             }),
             |_| {},
         );
-        let (client, _rec) = connected(&rig, text_caps());
+        let (client, rec) = connected(&rig, text_caps());
         let written = |key: &str, id: &str, thread: Option<&str>| {
             let mut p = steering(dm(key, "about this"));
             p.transport_meta["message_id"] = json!(id);
@@ -294,6 +294,71 @@ fn a_message_that_joins_a_turn_says_where_its_answer_goes() {
         assert!(read[0].contains("[message m2"), "{read:?}");
         let said = format!(", reply_to: {address}]\nabout this");
         assert!(read[0].ends_with(&said), "{read:?}");
+        // Plain words go where the turn opened, as the agent is told.
+        let sent: Vec<_> = (rec.outbound.lock().unwrap().iter())
+            .map(|o| o.in_reply_to.clone())
+            .collect();
+        let under = opened.map(|_| "m1".to_string());
+        assert_eq!(sent, [under], "{opened:?} {joins:?}");
+        client.shutdown();
+    }
+}
+
+/// After an approval the turn's own words go where the question was asked, so that is what a message
+/// that joins it is held against, not where the yes was written.
+#[test]
+fn a_message_that_joins_an_approved_turn_is_held_against_where_the_question_was_asked() {
+    for (asked_in, joins, apart) in [
+        (Some("t1"), None, true),
+        (Some("t1"), Some("t1"), false),
+        (None, None, false),
+        (None, Some("t1"), true),
+    ] {
+        let gate = Arc::new(Gate::default());
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let (g, h) = (gate.clone(), heard.clone());
+        let runner = Scripted::with_resume(
+            |_, _| {
+                TurnReply::NeedsApproval(ApprovalPrompt {
+                    checkpoint_id: "cp1".into(),
+                    digest: "dig1".into(),
+                    summary: "Run `deploy`".into(),
+                    min_trust: Trust::Friend,
+                    expires_at_ms: u64::MAX,
+                })
+            },
+            move |_, cancel| {
+                g.pass();
+                *h.lock().unwrap() = cancel.take_steering();
+                TurnReply::Text("Deployed.".into())
+            },
+        );
+        let rig = rig_with(runner, |_| {});
+        let (client, rec) = connected(&rig, text_caps());
+        let written = |id: &str, text: &str, thread: Option<&str>| {
+            let mut p = steering(dm(id, text));
+            p.transport_meta["message_id"] = json!(id);
+            if let Some(root) = thread {
+                p.transport_meta["reply_to"] = json!({"message_id": root});
+            }
+            client.send_inbound(&p).unwrap();
+        };
+        written("m1", "deploy it", asked_in);
+        assert!(rig.host.wait_idle(T));
+        written("m2", "1", None);
+        gate.wait_reached(1);
+        written("m3", "and the docs?", joins);
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+
+        let heard = heard.lock().unwrap().join("\n");
+        assert!(heard.contains("and the docs?"), "{heard}");
+        let noted = heard.contains("[This message's reply_to is not the one");
+        assert_eq!(noted, apart, "{asked_in:?} {joins:?}: {heard}");
+        let sent = rec.outbound.lock().unwrap();
+        let answer = sent.iter().find(|o| o.text == "Deployed.").unwrap();
+        assert_eq!(answer.in_reply_to.as_deref(), asked_in.map(|_| "m1"));
+        drop(sent);
         client.shutdown();
     }
 }
@@ -1759,6 +1824,11 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
         assert!(rig.host.wait_idle(T));
     }
     assert_eq!(rec.texts()[5..], ["a1", "main chat"]);
+    // What the agent writes as plain text goes to the same place.
+    for sent in rec.outbound.lock().unwrap().iter() {
+        let under = sent.in_reply_to.as_deref().unwrap_or("main chat");
+        assert_eq!(under, sent.text);
+    }
     client.shutdown();
 }
 
