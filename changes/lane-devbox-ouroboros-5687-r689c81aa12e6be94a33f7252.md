@@ -1,0 +1,4 @@
+- An agent asked in one chat about something it said in a terminal chat or over MCP can now see its own words there. `peek_session` lists each turn's words as one `answered`, after the message they answer. `arc_query` reads them as `answer` beside each message in `inbound_journal`, and its example asks for it. Before, both showed only what the person wrote, so the agent could say it had never replied. Answers from before this version aren't listed.
+- A resumed approval saves its final answer with its history, under the same ownership and generation checks, so a worker whose save is rejected cannot replace another worker's answer.
+- `peek_session` keeps the guidance for handed messages and recorded answers within the existing tool-description size check.
+- `arc_query` explains that a missing recorded answer does not mean the agent never replied, while retaining the app-state lookup and trust guidance.
