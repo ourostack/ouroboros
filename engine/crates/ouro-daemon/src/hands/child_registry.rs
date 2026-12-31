@@ -12,8 +12,9 @@
 //! record names the process that runs it: `boot`, `owner_pid` and `owner_start`, the start
 //! token that tells that process from a later one given the same pid. So a record still saying
 //! `running` reads as `interrupted` once no process holds its child, and only then:
-//! [`ChildRegistry::reconcile`] marks the ones a stopped daemon left when another daemon or the
-//! CLI opens the bundle, and a lookup marks one whose process is gone. A child another live
+//! Checkpointed children stay running for the next daemon to claim and resume from their saved
+//! steps. [`ChildRegistry::reconcile`] marks older children without checkpoints when another
+//! daemon or the CLI opens the bundle, and a lookup marks one whose process is gone. A child another live
 //! process runs, such as a sibling daemon on the same bundle, stays `running` until its own
 //! record says otherwise. When this platform cannot tell whether a process lives, a child that
 //! names its process is left running rather than guessed dead. A record from before owners were
@@ -215,6 +216,7 @@ impl ChildRegistry {
 
     /// Holds a new child of `session` as running, then saves its record, before its thread
     /// starts. `record` says what the child is; this adds whose it is and where it stands.
+    #[cfg(test)]
     pub(crate) fn start(&self, id: &str, session: &str, cancel: CancelToken, mut record: Value) {
         if let Some(fields) = record.as_object_mut() {
             fields.insert("parent_session".into(), json!(session));
@@ -241,23 +243,206 @@ impl ChildRegistry {
         self.save(id, &record);
     }
 
+    /// Saves the opening contract before publishing a new child to its caller.
+    pub(crate) fn start_checked(
+        &self,
+        id: &str,
+        session: &str,
+        cancel: CancelToken,
+        mut record: Value,
+    ) -> Result<(), String> {
+        record["parent_session"] = json!(session);
+        record["state"] = json!("running");
+        if let Some(fields) = record.as_object_mut() {
+            fields.extend(owner().as_object().cloned().unwrap_or_default());
+        }
+        let mut children = self.lock();
+        self.store
+            .put_record(SUBAGENT_ARC_KIND, id, &record)
+            .map_err(|e| e.to_string())?;
+        children.retain(|_, child| !(child.saved && child.result.is_some()));
+        children.insert(
+            id.into(),
+            Child {
+                session: session.into(),
+                cancel,
+                idle: None,
+                record,
+                result: None,
+                saved: false,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn recoverable(&self, session: Option<&str>) -> Result<Vec<Record>, String> {
+        Ok(self
+            .store
+            .list(SUBAGENT_ARC_KIND)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|r| r.body["state"] == "running" && r.body.get("checkpoint").is_some())
+            .filter(|r| saved_result(&r.body).is_none())
+            .filter(|r| session.is_none_or(|s| r.body["parent_session"] == s))
+            .filter(|r| owner_gone(&r.body, true))
+            .collect())
+    }
+
+    pub(crate) fn in_doubt(&self) -> Result<bool, String> {
+        let children = self.lock();
+        Ok(self
+            .store
+            .list(SUBAGENT_ARC_KIND)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|r| {
+                r.body["state"] == "running"
+                    && r.body.get("checkpoint").is_some()
+                    && saved_result(&r.body).is_none()
+                    && !children.contains_key(&r.id)
+            }))
+    }
+
+    /// Only one process can take a stopped owner's child. Hold it before releasing this lock.
+    pub(crate) fn claim(&self, record: &Record, cancel: CancelToken) -> Result<bool, String> {
+        if saved_result(&record.body).is_some() {
+            return Ok(false);
+        }
+        let session = record.body["parent_session"]
+            .as_str()
+            .ok_or("the child has no parent conversation")?;
+        let mut children = self.lock();
+        if children.contains_key(&record.id) {
+            return Ok(false);
+        }
+        let mut body = record.body.clone();
+        if let Some(fields) = body.as_object_mut() {
+            fields.extend(owner().as_object().cloned().unwrap_or_default());
+        }
+        match self
+            .store
+            .cas_update(SUBAGENT_ARC_KIND, &record.id, record.generation, &body)
+        {
+            Err(ouro_arc::ArcError::Conflict { .. }) => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+            Ok(_) => {}
+        }
+        children.insert(
+            record.id.clone(),
+            Child {
+                session: session.into(),
+                cancel,
+                idle: None,
+                record: body,
+                result: None,
+                saved: false,
+            },
+        );
+        Ok(true)
+    }
+
+    /// A failed checkpoint stops the turn before its next tool can run.
+    pub(crate) fn checkpoint(&self, id: &str, checkpoint: &Value) -> Result<(), String> {
+        let mut children = self.lock();
+        let child = children.get_mut(id).ok_or("the child is no longer held")?;
+        if child.result.is_some() {
+            return Err("the child has already ended".into());
+        }
+        let mut body = child.record.clone();
+        body["checkpoint"] = checkpoint.clone();
+        self.store
+            .transaction(|tx| {
+                let saved = tx.get_record(SUBAGENT_ARC_KIND, id)?.ok_or_else(|| {
+                    ouro_arc::ArcError::Invalid {
+                        what: "child checkpoint",
+                        detail: "the child's record is missing".into(),
+                    }
+                })?;
+                if saved.body["boot"] != body["boot"]
+                    || saved.body["state"] != "running"
+                    || saved_result(&saved.body).is_some()
+                {
+                    return Err(ouro_arc::ArcError::Invalid {
+                        what: "child checkpoint",
+                        detail: "the child's record has another owner or has ended".into(),
+                    });
+                }
+                tx.cas_update(SUBAGENT_ARC_KIND, id, saved.generation, &body)
+            })
+            .map_err(|e| e.to_string())?;
+        child.record = body;
+        Ok(())
+    }
+
     /// Records a child's result: saves it, then wakes everyone waiting. The first result is
     /// final; a later one is ignored.
-    pub(crate) fn finish(&self, id: &str, result: SubagentResult, finished_at_ms: u64) {
-        let record = match self.lock().get(id) {
-            Some(child) if child.result.is_none() => {
-                finished(&child.record, &result, finished_at_ms)
-            }
-            _ => return,
+    pub(crate) fn finish(
+        &self,
+        id: &str,
+        result: SubagentResult,
+        finished_at_ms: u64,
+    ) -> Result<(), String> {
+        let mut children = self.lock();
+        let Some(child) = children.get_mut(id).filter(|child| child.result.is_none()) else {
+            return Ok(());
         };
-        let saved = self.save(id, &record);
-        if let Some(child) = self.lock().get_mut(id)
-            && child.result.is_none()
-        {
-            child.result = Some(result);
-            child.saved = saved;
-        }
+        // The result is authoritative even if the following state update fails.
+        let saved = self.store.transaction(|tx| {
+            let saved = tx.get_record(SUBAGENT_ARC_KIND, id)?.ok_or_else(|| {
+                ouro_arc::ArcError::Invalid {
+                    what: "child result",
+                    detail: "the child's record is missing".into(),
+                }
+            })?;
+            if saved_result(&saved.body).is_some() {
+                return Ok((saved.body, saved.generation, false));
+            }
+            if saved.body["state"] != "running"
+                || ["boot", "owner_pid", "owner_start", "parent_session"]
+                    .iter()
+                    .any(|field| saved.body[*field] != child.record[*field])
+            {
+                return Err(ouro_arc::ArcError::Invalid {
+                    what: "child result",
+                    detail: "the child's record has another owner or has ended".into(),
+                });
+            }
+            let mut body = saved.body;
+            body["result"] = json!(result);
+            body["finished_at_ms"] = json!(finished_at_ms);
+            let generation = tx.cas_update(SUBAGENT_ARC_KIND, id, saved.generation, &body)?;
+            Ok((body, generation, true))
+        });
+        let outcome = match saved {
+            Ok((body, generation, mark_finished)) => {
+                child.result = saved_result(&body);
+                child.record = body.clone();
+                child.saved = true;
+                if mark_finished {
+                    let mut finished = body;
+                    finished["state"] = json!("finished");
+                    self.store
+                        .cas_update(SUBAGENT_ARC_KIND, id, generation, &finished)
+                        .map(|_| child.record = finished)
+                        .map_err(|error| {
+                            format!("the child's terminal result is durable, but its final state could not be saved: {error}. Repair the bundle state storage.")
+                        })
+                } else {
+                    Ok(())
+                }
+            }
+            Err(error) => {
+                let error = format!(
+                    "the child's result could not be saved: {error}. Repair the bundle state storage before resuming its last durable step."
+                );
+                child.cancel.cancel();
+                child.result = Some(ended(SubagentStatus::Failed, &error));
+                Err(error)
+            }
+        };
+        drop(children);
         self.reported.notify_all();
+        outcome
     }
 
     /// Where child `id` stands for a caller in `session`. Another conversation's child is
@@ -325,7 +510,11 @@ impl ChildRegistry {
     /// Stops each child that made no tool call or model step for `limit` minutes and reports it
     /// at once, since what it hangs on may not notice the stop. A call that named a longer limit
     /// of its own has until then. Returns their ids.
-    pub(crate) fn stop_idle(&self, limit: u64, now_ms: u64) -> Vec<String> {
+    pub(crate) fn stop_idle_checked(
+        &self,
+        limit: u64,
+        now_ms: u64,
+    ) -> Vec<(String, Result<(), String>)> {
         let mut idle = Vec::new();
         for (id, child) in self.lock().iter_mut() {
             let meter = child.idle.get_or_insert_with(|| IdleMeter::new(now_ms));
@@ -341,10 +530,21 @@ impl ChildRegistry {
             let why = format!(
                 "stood still: it made no tool call or model step for {minutes} minutes, so it was stopped"
             );
-            self.finish(&id, ended(SubagentStatus::Cancelled, why), now_ms);
-            id
+            let saved = self.finish(&id, ended(SubagentStatus::Cancelled, why), now_ms);
+            (id, saved)
         });
         stopped.collect()
+    }
+
+    #[cfg(test)]
+    fn stop_idle(&self, limit: u64, now_ms: u64) -> Vec<String> {
+        self.stop_idle_checked(limit, now_ms)
+            .into_iter()
+            .map(|(id, result)| {
+                result.unwrap();
+                id
+            })
+            .collect()
     }
 
     /// Cancels child `id` of `session` if it is still running here. True when the id names a
@@ -368,7 +568,7 @@ impl ChildRegistry {
         )
     }
 
-    /// Marks `interrupted` every saved child still `running` whose process is gone: it stopped
+    /// Marks `interrupted` every legacy child still `running` whose process is gone: it stopped
     /// before the child reported. A child this process or another live one runs is left as it
     /// is, and so is one whose process this platform cannot judge. Returns the ids it marked.
     pub(crate) fn reconcile(&self) -> Vec<String> {
@@ -378,6 +578,8 @@ impl ChildRegistry {
         records
             .iter()
             .filter(|record| record.body["state"].as_str() == Some("running"))
+            .filter(|record| saved_result(&record.body).is_none())
+            .filter(|record| record.body.get("checkpoint").is_none())
             .filter(|record| owner_gone(&record.body, true))
             .filter(|record| self.interrupt_unheld(record))
             .map(|record| record.id.clone())
@@ -406,7 +608,7 @@ impl ChildRegistry {
         } else {
             record.body["boot"].as_str() == Some(boot_id())
         };
-        if gone && self.interrupt_unheld(&record) {
+        if gone && record.body.get("checkpoint").is_none() && self.interrupt_unheld(&record) {
             // No process holds it any more: it ended without its result reaching the store.
             return SubagentState::Finished(ended(SubagentStatus::Interrupted, INTERRUPTED));
         }
@@ -434,6 +636,7 @@ impl ChildRegistry {
     }
 
     /// Writes `body` as child `id`'s record, over whatever it held. True when it is saved.
+    #[cfg(test)]
     fn save(&self, id: &str, body: &Value) -> bool {
         self.store
             .transaction(|tx| match tx.get_record(SUBAGENT_ARC_KIND, id)? {
@@ -457,17 +660,6 @@ fn held(children: &HashMap<String, Child>, id: &str, session: &str) -> Option<Su
     })
 }
 
-/// A child's start record, finished with `result`.
-fn finished(record: &Value, result: &SubagentResult, finished_at_ms: u64) -> Value {
-    let mut done = record.clone();
-    if let Some(fields) = done.as_object_mut() {
-        fields.insert("state".into(), json!("finished"));
-        fields.insert("finished_at_ms".into(), json!(finished_at_ms));
-        fields.insert("result".into(), json!(result));
-    }
-    done
-}
-
 fn saved_result(body: &Value) -> Option<SubagentResult> {
     body.get("result")
         .and_then(|result| serde_json::from_value(result.clone()).ok())
@@ -481,6 +673,234 @@ mod tests {
 
     fn store(dir: &std::path::Path) -> ArcStore {
         ArcStore::open_bundle(dir).unwrap()
+    }
+
+    #[test]
+    fn two_recoverers_claim_one_child_and_keep_its_latest_step_with_the_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store
+            .put_record(
+                SUBAGENT_ARC_KIND,
+                "sub-recover",
+                &json!({
+                    "parent_session": "s", "state": "running", "checkpoint": {"history":[]},
+                    "boot": "stopped-test-owner", "owner_pid": std::process::id(),
+                }),
+            )
+            .unwrap();
+        let record = store
+            .get_record(SUBAGENT_ARC_KIND, "sub-recover")
+            .unwrap()
+            .unwrap();
+        let first = ChildRegistry::for_store(&store);
+        let second = Arc::new(ChildRegistry {
+            store: ArcStore::open_bundle(dir.path()).unwrap(),
+            children: Mutex::default(),
+            reported: Condvar::new(),
+        });
+        assert!(first.in_doubt().unwrap());
+        assert!(first.reconcile().is_empty());
+        assert_eq!(first.state("sub-recover", "s"), SubagentState::Running);
+        let barrier = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                first.claim(&record, CancelToken::new()).unwrap()
+            });
+            let b = scope.spawn(|| {
+                barrier.wait();
+                second.claim(&record, CancelToken::new()).unwrap()
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a, b, "exactly one recoverer owns the child");
+        let winner = if a { &first } else { &second };
+        assert!(!winner.in_doubt().unwrap());
+        let checkpoint = json!({"history": ["the effect finished"]});
+        winner.checkpoint("sub-recover", &checkpoint).unwrap();
+        winner
+            .finish(
+                "sub-recover",
+                ended(SubagentStatus::Completed, "finished once"),
+                5,
+            )
+            .unwrap();
+        assert!(winner.checkpoint("sub-recover", &json!({})).is_err());
+        let saved = store
+            .get_record(SUBAGENT_ARC_KIND, "sub-recover")
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.body["checkpoint"], checkpoint);
+        assert_eq!(saved.body["result"]["summary"], "finished once");
+        assert_eq!(
+            winner.state("sub-recover", "someone-else"),
+            SubagentState::Unknown
+        );
+    }
+
+    #[test]
+    fn a_failed_opening_checkpoint_never_replaces_the_child_already_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ChildRegistry::for_store(&store(dir.path()));
+        registry
+            .start_checked("sub-one", "s", CancelToken::new(), json!({"checkpoint":{}}))
+            .unwrap();
+        assert!(
+            registry
+                .start_checked("sub-one", "other", CancelToken::new(), json!({}))
+                .is_err()
+        );
+        assert_eq!(registry.state("sub-one", "s"), SubagentState::Running);
+        assert_eq!(registry.state("sub-one", "other"), SubagentState::Unknown);
+        assert!(registry.checkpoint("sub-missing", &json!({})).is_err());
+    }
+
+    #[test]
+    fn a_failed_final_state_write_leaves_a_durable_terminal_result_not_a_resumable_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let registry = ChildRegistry::for_store(&store);
+        registry
+            .start_checked(
+                "sub-final",
+                "s",
+                CancelToken::new(),
+                json!({"checkpoint":{}}),
+            )
+            .unwrap();
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER reject_final_state BEFORE UPDATE OF body ON arc_records
+             WHEN NEW.kind = 'subagents' AND json_extract(NEW.body, '$.state') = 'finished'
+             BEGIN SELECT RAISE(ABORT, 'synthetic final state failure'); END;",
+            )
+            .unwrap();
+        let result = ended(SubagentStatus::Cancelled, "cancelled durably");
+        let error = registry.finish("sub-final", result.clone(), 5).unwrap_err();
+        assert!(error.contains("terminal result is durable"));
+        assert_eq!(
+            registry.wait("sub-final", "s", None),
+            SubagentState::Finished(result.clone())
+        );
+        drop(registry);
+        let reopened = ChildRegistry::for_store(&store);
+        assert_eq!(
+            reopened.wait("sub-final", "s", None),
+            SubagentState::Finished(result)
+        );
+        assert!(reopened.recoverable(None).unwrap().is_empty());
+        assert!(!reopened.in_doubt().unwrap());
+        assert!(reopened.reconcile().is_empty());
+    }
+
+    #[test]
+    fn a_result_that_cannot_be_saved_is_reported_as_a_storage_failure_not_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let registry = ChildRegistry::for_store(&store);
+        registry
+            .start_checked(
+                "sub-unsaved",
+                "s",
+                CancelToken::new(),
+                json!({"checkpoint":{}}),
+            )
+            .unwrap();
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER reject_result BEFORE UPDATE OF body ON arc_records
+             WHEN NEW.kind = 'subagents'
+             BEGIN SELECT RAISE(ABORT, 'synthetic result failure'); END;",
+            )
+            .unwrap();
+        assert!(
+            registry
+                .finish(
+                    "sub-unsaved",
+                    ended(SubagentStatus::Completed, "not durable"),
+                    5
+                )
+                .is_err()
+        );
+        let SubagentState::Finished(result) = registry.wait("sub-unsaved", "s", None) else {
+            panic!("the failed write must end the wait explicitly");
+        };
+        assert_eq!(result.status, SubagentStatus::Failed);
+        assert!(result.summary.contains("synthetic result failure"));
+        assert!(result.summary.contains("last durable step"));
+        assert!(
+            store
+                .get_record(SUBAGENT_ARC_KIND, "sub-unsaved")
+                .unwrap()
+                .unwrap()
+                .body
+                .get("result")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_losing_finisher_cannot_replace_another_owner_or_its_terminal_result() {
+        for terminal in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store(dir.path());
+            let registry = ChildRegistry::for_store(&store);
+            registry
+                .start_checked(
+                    "sub-owned",
+                    "s",
+                    CancelToken::new(),
+                    json!({"checkpoint":{}}),
+                )
+                .unwrap();
+            let saved = store
+                .get_record(SUBAGENT_ARC_KIND, "sub-owned")
+                .unwrap()
+                .unwrap();
+            let mut replacement = saved.body;
+            replacement["boot"] = json!("replacement-owner");
+            replacement["checkpoint"] = json!({"history":["another owner's step"]});
+            if terminal {
+                replacement["result"] = json!(ended(
+                    SubagentStatus::Cancelled,
+                    "another owner's final result"
+                ));
+                replacement["state"] = json!("finished");
+            }
+            store
+                .cas_update(
+                    SUBAGENT_ARC_KIND,
+                    "sub-owned",
+                    saved.generation,
+                    &replacement,
+                )
+                .unwrap();
+            assert!(registry.checkpoint("sub-owned", &json!({})).is_err());
+            let finished = registry.finish(
+                "sub-owned",
+                ended(SubagentStatus::Completed, "stale result"),
+                5,
+            );
+            assert_eq!(finished.is_ok(), terminal);
+            assert_eq!(
+                store
+                    .get_record(SUBAGENT_ARC_KIND, "sub-owned")
+                    .unwrap()
+                    .unwrap()
+                    .body,
+                replacement
+            );
+            if terminal {
+                let SubagentState::Finished(result) = registry.wait("sub-owned", "s", None) else {
+                    panic!("terminal");
+                };
+                assert_eq!(result.status, SubagentStatus::Cancelled);
+                assert_eq!(result.summary, "another owner's final result");
+            }
+        }
     }
 
     fn put(store: &ArcStore, id: &str, body: Value) {
@@ -673,8 +1093,12 @@ mod tests {
         let store = store(dir.path());
         let registry = ChildRegistry::for_store(&store);
         registry.start("sub-a", "s", CancelToken::new(), json!({"id": "sub-a"}));
-        registry.finish("sub-a", ended(SubagentStatus::Completed, "first"), 5);
-        registry.finish("sub-a", ended(SubagentStatus::Interrupted, "second"), 6);
+        registry
+            .finish("sub-a", ended(SubagentStatus::Completed, "first"), 5)
+            .unwrap();
+        registry
+            .finish("sub-a", ended(SubagentStatus::Interrupted, "second"), 6)
+            .unwrap();
         let SubagentState::Finished(result) = registry.state("sub-a", "s") else {
             panic!("finished");
         };
