@@ -22,6 +22,7 @@ mod doctor_custody;
 mod doctor_fix;
 mod doctor_fleet;
 mod doctor_infra;
+mod doctor_progress;
 mod doctor_report;
 mod doctor_tell;
 mod doctor_tools;
@@ -582,6 +583,10 @@ const COMMANDS: &[Command] = &[
             Flag::bool_opt(
                 "fix",
                 "Make the safe bundle-hygiene repairs: create state/media and state/senses, make them and the sense tokens private (Unix), and add paused frontmatter to habit files that have none; data.fix lists each repair and every finding left",
+            ),
+            Flag::bool_opt(
+                "progress",
+                "Say on stderr which check starts, as a line of JSON with what was found before it, so a doctor that never ends still says where it is",
             ),
             Flag::bool_opt(
                 "dry-run",
@@ -5098,6 +5103,10 @@ fn execute(
         });
     }
 
+    if p.command == "doctor" && has(p, "progress") {
+        doctor_progress::say();
+        doctor_progress::checking("whether its bundle opens", &Value::Null);
+    }
     if p.command == "doctor"
         && !has(p, "dry-run")
         && (flag(p, "bundle").is_none() || flag(p, "tell").is_some())
@@ -5402,11 +5411,13 @@ fn execute_for_bundle(
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
         }
         "doctor" => {
+            let scan = doctor_fix::Scan::of(daemon.bundle().root());
+            doctor_progress::scanned(&scan.diagnostics);
             let mut data = report(&daemon, &agent, has(p, "probe"));
             if let Some(sense) = flag(p, "sense").filter(|_| !has(p, "probe")) {
                 doctor_report::probe_sense(&mut data, daemon.bundle().root(), sense);
             }
-            let repairs = doctor_fix::extend_doctor(&daemon, &mut data);
+            let repairs = doctor_fix::extend_doctor(&scan, &mut data);
             let lines = doctor_report::lines(&data);
             let red = lines.iter().filter(|l| !l.ok).count();
             data["ok"] = json!(red == 0);
@@ -7602,6 +7613,7 @@ pub(crate) mod tests {
                     )
                 },
                 &|_, _| Err(doctor_build::NoAnswer::NotNow("offline fixture".into())),
+                &|_, _| {},
             )
         }
 
