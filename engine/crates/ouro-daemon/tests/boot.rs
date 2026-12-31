@@ -851,7 +851,8 @@ fn a_chats_turn_holds_no_work_after_an_approval_either() {
             ("arc_query", trust >= Trust::Own),
             ("desk_search", trust >= Trust::Own),
         ] {
-            assert_eq!(content.contains(name), allowed, "{sense}: {content}");
+            let found = content.contains(&format!("\"name\":\"{name}\""));
+            assert_eq!(found, allowed, "{sense}: {content}");
             assert_eq!(
                 media.iter().any(
                     |b| matches!(b, ContentBlock::ToolReference {tool_name} if tool_name == name)
