@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync } from "fs"
 import { join } from "path"
+import { runInNewContext } from "vm"
 
 import { describe, expect, it } from "vitest"
 
@@ -46,14 +47,46 @@ describe("coverage workflow contract", () => {
     ])
   })
 
-  it("starts the coverage shards without waiting for another job", () => {
+  it("starts the coverage shards as soon as it's known that they're needed", () => {
     const workflow = readFileSync(
       join(process.cwd(), ".github", "workflows", "coverage.yml"),
       "utf8",
     )
     const shardJob = workflow.split("\n  coverage-shard:\n")[1].split("\n    steps:")[0]
 
-    expect(shardJob).not.toContain("needs:")
+    expect(shardJob).toContain("    needs: changes\n")
+  })
+
+  it("passes a required check without a machine only when nothing it stands for failed or was left out by mistake", () => {
+    const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "coverage.yml"), "utf8")
+    const runs = (job: string, typescript: string | undefined, results: Record<string, string>): boolean => {
+      const body = workflow.split(`\n  ${job}:\n`)[1].split("\n    steps:")[0]
+      const condition = body.split("\n    if: >-\n")[1].split("\n    runs-on:")[0].replace(/needs\.([\w-]+)/g, 'needs["$1"]')
+      const listed = [...body.split("    needs:\n")[1].split("    if:")[0].matchAll(/^ {6}- (\S+)$/gm)].map((match) => match[1])
+      const needs = Object.fromEntries(listed.map((name) => [name, { result: results[name] ?? "success", outputs: { typescript } }]))
+      return runInNewContext(condition, { needs, cancelled: () => false, github: { event_name: "merge_group" } })
+    }
+    const lanes = { coverage: ["coverage-shard"], integration: ["integration-hermetic", "integration-eval-sandbox"], "package-e2e": ["package-e2e-npm"] }
+
+    for (const [job, tests] of Object.entries(lanes)) {
+      const all = (result: string) => Object.fromEntries(tests.map((name) => [name, result]))
+      // Nothing it reads changed, so its tests were skipped.
+      expect(runs(job, "false", all("skipped"))).toBe(false)
+      // `coverage` still has the shards' results to put together. The others have nothing left to do.
+      expect(runs(job, "true", all("success"))).toBe(job === "coverage")
+      for (const name of tests) for (const result of ["failure", "cancelled", "skipped"]) expect(runs(job, "true", { [name]: result })).toBe(true)
+      // Nobody could say what changed, so the tests were skipped too.
+      expect(runs(job, undefined, { changes: "failure", ...all("skipped") })).toBe(true)
+    }
+    for (const name of ["prepass", "static-checks"]) expect(runs("coverage", "false", { "coverage-shard": "skipped", [name]: "failure" })).toBe(true)
+  })
+
+  it("leaves out of every job it can skip the files whose change skips it", () => {
+    const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "coverage.yml"), "utf8")
+    const skipped = workflow.split(/^(?=  [\w-]+:\n)/m).filter((job) => job.includes("if: needs.changes.outputs.typescript == 'true'\n"))
+
+    expect(skipped.map((job) => job.trim().split(":")[0])).toEqual(["coverage-shard", "integration-hermetic", "integration-eval-sandbox", "package-e2e-npm"])
+    for (const job of skipped) expect(job).toMatch(/^ {6}- [&*]leave-out\n/m)
   })
 
   it("uses the current Node 24-compatible GitHub action majors", () => {
