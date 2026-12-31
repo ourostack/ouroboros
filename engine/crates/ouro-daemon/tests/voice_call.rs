@@ -18,6 +18,7 @@ use ouro_sense_sdk::{
     code,
 };
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,6 +39,9 @@ struct Phone {
     /// What it answers instead when asked to hang up without a word.
     wordless: Mutex<Option<Value>>,
     refusal: Mutex<RpcError>,
+    /// What a call the voice holds by itself brings, each time it is followed.
+    news: Mutex<VecDeque<Result<Value, RpcError>>>,
+    follows: Mutex<Vec<Value>>,
 }
 
 impl SenseHandler for Phone {
@@ -46,6 +50,17 @@ impl SenseHandler for Phone {
     }
 
     fn execute_action(&self, req: &ActionRequest) -> ActionResult {
+        if req.action == ActionName::VoiceFollow {
+            self.follows.lock().unwrap().push(req.args.clone());
+            let next = self.news.lock().unwrap().pop_front();
+            return match next.unwrap_or_else(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(json!({"news": "none"}))
+            }) {
+                Ok(v) => ActionResult::ok(&req.request_id, v),
+                Err(e) => ActionResult::error(&req.request_id, e),
+            };
+        }
         self.asked.lock().unwrap().push(req.args.clone());
         let wordless =
             (self.wordless.lock().unwrap().clone()).filter(|_| req.args["last_words"] == "");
@@ -119,6 +134,8 @@ impl World {
             answer: Mutex::new(Ok(json!({}))),
             wordless: Mutex::new(None),
             refusal: Mutex::new(RpcError::new(code::UNSUPPORTED, "not in this test")),
+            news: Mutex::default(),
+            follows: Mutex::default(),
         });
         let actions = actions.iter().map(|a| a.as_str().to_string()).collect();
         let plugin = connect(&host, &token, Arc::clone(&phone), actions);
@@ -471,4 +488,143 @@ fn an_agent_that_gives_last_words_too_can_still_end_a_call_they_cannot_be_spoken
     let asked = w.asked();
     let words: Vec<_> = asked.iter().map(|a| &a["last_words"]).collect();
     assert_eq!(words, ["Bye!", ""]);
+}
+
+/// A daemon whose voice may hold a call by itself, and which picks up one that brings `news`.
+fn a_voice_that_talks(news: Vec<Value>) -> World {
+    let w = World::new(&[ActionName::VoicePlaceCall, ActionName::VoiceFollow]);
+    w.answers(Ok(
+        json!({"call_id": "CA1", "to": "+15550142", "from": "+15550199",
+        "outcome": "answered", "talks": true}),
+    ));
+    w.phone
+        .news
+        .lock()
+        .unwrap()
+        .extend(news.into_iter().map(Ok));
+    w
+}
+
+fn asks(id: &str, question: &str, said: &str) -> Value {
+    json!({"news": "asks", "question": {"id": id, "text": question}, "said": [said]})
+}
+
+#[test]
+fn a_call_the_voice_holds_brings_its_questions_and_then_all_that_was_said() {
+    let said = json!(["You: Hi!", "They: What name?", "You: Rivers."]);
+    let w = a_voice_that_talks(vec![
+        json!({"news": "none"}),
+        asks("q1", "What name is it for?", "They: What name?"),
+    ]);
+    let place = json!({"to": "+15550142", "purpose": "to book dinner", "opening": "Hi!"});
+    let (error, text) = w.call(Trust::Family, place.clone());
+    assert!(!error, "{text}");
+    assert_eq!(w.asked()[0]["follow"], true);
+    let asked: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(asked["call_id"], "CA1");
+    assert_eq!(asked["outcome"], "asks");
+    assert_eq!(asked["question"], "What name is it for?");
+    assert_eq!(asked["said"], json!(["They: What name?"]));
+
+    // The answer goes to the question it was given for, and the next news comes back.
+    let key = w.asked()[0]["key"].clone();
+    w.phone
+        .news
+        .lock()
+        .unwrap()
+        .extend([Ok(json!({"news": "over", "said": said,
+        "seconds": 42, "ended_by": "you", "key": key}))]);
+    let (error, text) = w.call(
+        Trust::Family,
+        json!({"call_id": "CA1", "answer": " Rivers "}),
+    );
+    assert!(!error, "{text}");
+    let over: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        (
+            &over["outcome"],
+            &over["said"],
+            &over["seconds"],
+            &over["ended_by"]
+        ),
+        (&json!("over"), &said, &json!(42), &json!("you"))
+    );
+    let follows = w.phone.follows.lock().unwrap().clone();
+    assert!(follows[0].get("answer").is_none(), "{follows:?}");
+    assert_eq!(
+        follows.last().unwrap()["answer"],
+        json!({"id": "q1", "text": "Rivers"})
+    );
+    assert_eq!(w.asked().len(), 1, "it rang once");
+
+    // The words are written down under the call's own key, which a repeat brings back.
+    let host = w.daemon.sense_host().unwrap();
+    let row = host
+        .store()
+        .get_side_effect(key.as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, SideEffectStatus::Receipt);
+    assert_eq!(row.receipt.unwrap()["said"], said);
+}
+
+#[test]
+fn an_answer_to_a_call_from_before_a_restart_finds_its_question() {
+    let w = a_voice_that_talks(vec![
+        asks("q3", "Which day?", "They: When?"),
+        asks("q4", "And the time?", "They: At?"),
+    ]);
+    let (error, text) = w.call(Trust::Family, json!({"call_id": "CA1", "answer": "Friday"}));
+    assert!(!error, "{text}");
+    assert!(text.contains("And the time?"), "{text}");
+    let follows = w.phone.follows.lock().unwrap().clone();
+    assert!(follows[0].get("answer").is_none());
+    assert_eq!(follows[1]["answer"], json!({"id": "q3", "text": "Friday"}));
+
+    // A call the sense knows nothing of says so.
+    let gone = RpcError::new(code::TERMINAL, "nothing is known of that call any more");
+    w.phone.news.lock().unwrap().push_back(Err(gone));
+    let (error, text) = w.call(Trust::Family, json!({"call_id": "CA9"}));
+    assert!(error && text.contains("nothing is known"), "{text}");
+    let (error, text) = w.call(Trust::Friend, json!({"call_id": "CA1", "answer": "Friday"}));
+    assert!(error && text.contains("needs Family trust"), "{text}");
+}
+
+#[test]
+fn a_voice_that_cannot_talk_is_not_asked_to_or_followed() {
+    let w = World::new(&[ActionName::VoicePlaceCall]);
+    w.answers(Ok(json!({"call_id": "CA1", "outcome": "answered"})));
+    let (_, text) = w.call(Trust::Family, json!({"to": "+15550142", "opening": "Hi!"}));
+    assert!(text.contains("`voice_pstn:CA1`"), "{text}");
+    assert_eq!(w.asked()[0].get("follow"), None);
+    assert!(w.phone.follows.lock().unwrap().is_empty());
+}
+
+/// Stopping the turn that phoned leaves the call to the voice.
+#[test]
+fn a_stopped_turn_leaves_the_call_going() {
+    let w = a_voice_that_talks(vec![]);
+    let place = json!({"to": "+15550142", "opening": "Hi!"});
+    let mut req = TurnRequest::new("owner", &format!("/tool voice_call {place}"));
+    req.trust = Trust::Family;
+    let cancel = CancelToken::new();
+    std::thread::scope(|scope| {
+        let turn = scope.spawn(|| {
+            let model = Arc::new(SyntheticModel);
+            w.daemon
+                .run_turn_unjournaled_arc(&req, model, cancel.clone())
+        });
+        let until = std::time::Instant::now() + WAIT;
+        while w.phone.follows.lock().unwrap().is_empty() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        cancel.cancel();
+        assert!(
+            !w.phone.follows.lock().unwrap().is_empty(),
+            "nobody followed"
+        );
+        let began = std::time::Instant::now();
+        let _ = turn.join().unwrap();
+        assert!(began.elapsed() < WAIT);
+    });
 }

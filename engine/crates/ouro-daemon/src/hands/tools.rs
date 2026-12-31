@@ -51,10 +51,10 @@ use ouro_core::subagent::{NarrowedTools, stopped_short};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
 use ouro_core::{
-    AS_SAID, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelExecutor, OsRng,
-    Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentState,
-    SubagentStatus, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage,
-    deed, random_hex,
+    AS_SAID, Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelExecutor,
+    OsRng, Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec,
+    SubagentState, SubagentStatus, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    ToolOutcome, Trust, Usage, deed, random_hex,
 };
 use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
@@ -80,7 +80,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SUBAGENT_ARC_KIND: &str = "subagents";
 const MAX_SEARCH_MATCHES: usize = 50;
@@ -130,6 +130,8 @@ pub struct DaemonTools {
     /// By session and message, the copy it was told had already gone: its next call sends, unless
     /// another copy went since.
     told_sent: Mutex<HashMap<(String, String), String>>,
+    /// By phone call, the question of the voice's that an answer is for.
+    phone_questions: Mutex<HashMap<String, String>>,
 }
 
 /// The sense that knows where people who share their location are.
@@ -151,6 +153,13 @@ const VOICE_SENSE: &str = "voice";
 /// How long `voice_call` waits to hear whether the call was answered: the sense's own wait
 /// (the ring and a margin) and the trip to it.
 const VOICE_CALL_WAIT: Duration = Duration::from_secs(55);
+/// How long a call the voice holds is followed while the sense says nothing: past the 45 seconds
+/// each look takes, and long enough for a sense that lost its connection to be back. Chosen by the
+/// agent on issue 5606 on 2026-12-31; a guess.
+const VOICE_LOST: Duration = Duration::from_secs(90);
+
+/// How often a wait on a phone call looks whether its turn was stopped.
+const PHONE_LOOK: Duration = Duration::from_millis(250);
 
 /// A refusal that is the harness falling short, not a slip in the call, so noticing a gap and
 /// starting its fix are the same moment.
@@ -283,6 +292,7 @@ impl DaemonTools {
             steering: None,
             copies: Arc::default(),
             told_sent: Mutex::default(),
+            phone_questions: Mutex::default(),
         }
     }
 
@@ -1528,6 +1538,15 @@ impl DaemonTools {
                 ctx.trust
             ));
         }
+        let filled = |field: &str| {
+            input[field]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(on) = filled("call_id") {
+            return self.on_the_phone(on, filled("answer"), cancel);
+        }
         let to = required_str(input, "to")?.trim();
         let purpose = input["purpose"].as_str().map(str::trim).unwrap_or("");
         let content = phoned_by(input);
@@ -1588,12 +1607,14 @@ impl DaemonTools {
             receipt["replayed"] = json!(true);
             return Ok(receipt.to_string());
         }
+        let mut args = json!({"to": to, "purpose": purpose, "opening": opening, "key": key});
+        // The voice holds the call by itself only for somebody who stays with it, and another
+        // machine's turn can't.
+        if made_here && host.offers(VOICE_SENSE, ActionName::VoiceFollow) {
+            args["follow"] = json!(true);
+        }
         let request = host
-            .request_action(
-                VOICE_SENSE,
-                ActionName::VoicePlaceCall,
-                json!({"to": to, "purpose": purpose, "opening": opening, "key": key}),
-            )
+            .request_action(VOICE_SENSE, ActionName::VoicePlaceCall, args)
             .map_err(|e| {
                 let _ = store.clear_side_effect(&key, self.clock.now_ms());
                 e.to_string()
@@ -1618,6 +1639,9 @@ impl DaemonTools {
             (ActionStatus::Ok, Some(mut call)) => {
                 let outcome = call["outcome"].as_str().unwrap_or("").to_string();
                 let id = call["call_id"].as_str().unwrap_or("").to_string();
+                if call["talks"] == true {
+                    return self.on_the_phone(&id, None, cancel);
+                }
                 call["note"] = json!(match outcome.as_str() {
                     "answered" => format!("they (or their voicemail) picked up; the call is its own session (`voice_pstn:{id}`), which starts once they've answered your opening, or kept quiet for a few seconds after it"),
                     "ringing" => "still ringing when the wait ran out, so don't call again: if they pick up, the call starts its own session".into(),
@@ -1635,6 +1659,95 @@ impl DaemonTools {
                     false => why,
                 })
                 .unwrap_or_else(|| "the voice sense refused the call without a reason".into())),
+        }
+    }
+
+    /// Stays with the call `call_id`, which the voice holds by itself, until it asks something or is
+    /// over. `answer` is for the question it asked last.
+    fn on_the_phone(
+        &self,
+        call_id: &str,
+        answer: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
+        let _open = cancel.alive_while(Alive::WaitingFor("a phone call"));
+        let host = self.connected_host(VOICE_SENSE)?;
+        let questions = || {
+            self.phone_questions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let mut answer = answer.map(|text| (questions().get(call_id).cloned(), text));
+        let mut heard = Instant::now();
+        loop {
+            if cancel.is_cancelled() {
+                return Err("stopped; the call goes on without you, and the voice ends it".into());
+            }
+            cancel.beat();
+            let mut args = json!({"call_id": call_id});
+            if let Some((Some(id), text)) = &answer {
+                args["answer"] = json!({"id": id, "text": text});
+            }
+            let asked = host.request_action(VOICE_SENSE, ActionName::VoiceFollow, args);
+            let began = Instant::now();
+            let done = asked.ok().and_then(|request| {
+                // A look at a time, so a stopped turn ends.
+                std::iter::repeat_with(|| host.wait_action_result(&request, PHONE_LOOK))
+                    .take_while(|_| !cancel.is_cancelled() && began.elapsed() < VOICE_CALL_WAIT)
+                    .find_map(|done| done)
+            });
+            let Some(done) = done else {
+                if heard.elapsed() > VOICE_LOST {
+                    return Err("the voice sense has stopped answering, so nothing says how the call is going; it may still be on, so don't call again".into());
+                }
+                std::thread::sleep(PHONE_LOOK);
+                continue;
+            };
+            heard = Instant::now();
+            let news = match (done.result, done.error) {
+                (Some(news), None) => news,
+                (_, why) => {
+                    return Err(
+                        why.map_or_else(|| "the voice sense gave no reason".into(), |e| e.message)
+                    );
+                }
+            };
+            match news["news"].as_str() {
+                Some("asks") => {
+                    let id = news["question"]["id"].as_str().unwrap_or_default();
+                    // After a restart nothing here knows which question the answer is for: the
+                    // one still open.
+                    if let Some((unknown @ None, _)) = &mut answer {
+                        *unknown = Some(id.into());
+                        continue;
+                    }
+                    questions().insert(call_id.into(), id.into());
+                    return Ok(json!({
+                        "call_id": call_id,
+                        "outcome": "asks",
+                        "question": news["question"]["text"],
+                        "said": news["said"],
+                        "note": "they're on the line, waiting: answer with `voice_call` {call_id, answer}, and the voice tells them. If you can't, say so in `answer`",
+                    })
+                    .to_string());
+                }
+                Some("over") => {
+                    questions().remove(call_id);
+                    let over = json!({
+                        "call_id": call_id,
+                        "outcome": "over",
+                        "said": news["said"],
+                        "seconds": news["seconds"],
+                        "ended_by": news["ended_by"],
+                    });
+                    if let Some(key) = news["key"].as_str() {
+                        let _ = host.store().record_receipt(key, &over, self.clock.now_ms());
+                    }
+                    return Ok(over.to_string());
+                }
+                // The answer got there, or nobody waits for one.
+                _ => answer = None,
+            }
         }
     }
 
@@ -2307,14 +2420,15 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "voice_call",
-                "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. They hear `opening` as soon as they've said hello. The call is then its own session (named in the receipt), whose first turn has what was said and why you called. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",
+                "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. They hear `opening` as soon as they've said hello. If your voice can hold the call by itself, it then does, from `purpose`, and this waits until it needs you: `asks` has a `question` and what was said since the last one, and you answer with `call_id` and `answer`, quickly, because they're waiting; `over` has everything both sides said. Otherwise the call is its own session (named in the receipt), whose first turn has what was said and why you called. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",
                 json!({
                     "type": "object",
-                    "required": ["to", "opening"],
                     "properties": {
-                        "to": {"type": "string", "description": "The number to call, in E.164 form, for example `+15551234567`."},
+                        "to": {"type": "string", "description": "To call someone (with `opening`): the number, in E.164 form, for example `+15551234567`."},
                         "opening": {"type": "string", "description": "Your first words, exactly as they'll hear them: who you are and what you'd like, in one or two short sentences. Whoever picks up hangs up on silence, so it's said for you, with no turn first."},
-                        "purpose": {"type": "string", "description": "Why you're calling, in a sentence. You're reminded of it when they pick up."}
+                        "purpose": {"type": "string", "description": "Why you're calling: what to find out or settle, every fact they may ask for, and what may be agreed to without asking you. Your voice knows nothing else about it."},
+                        "call_id": {"type": "string", "description": "Instead of `to`: the call to answer a question on, or to stay with."},
+                        "answer": {"type": "string", "description": "With `call_id`: what you'd have the voice tell them, in a sentence."}
                     }
                 }),
             )
