@@ -280,6 +280,19 @@ fn wants_files(tool: For, input: &Value) -> bool {
     tool == For::ReadChat && input["files"].is_string()
 }
 
+/// Whether two calls ask for the same thing. Where a message came from isn't part of what was
+/// asked, and a call an older version saved doesn't say.
+fn same_ask(a: &Value, b: &Value) -> bool {
+    let asked = |v: &Value| {
+        let mut v = v.clone();
+        if let Some(fields) = v.as_object_mut() {
+            fields.remove("_handoff");
+        }
+        v
+    };
+    asked(a) == asked(b)
+}
+
 /// `session` as another machine knows it, never taken for one of its own.
 fn abroad(session: &str) -> String {
     format!("{session} on another machine")
@@ -1207,7 +1220,7 @@ impl Copies {
         let now = self.clock.now_ms();
         let mut found = Vec::new();
         for record in self.store.list(KIND_CALLS).map_err(|e| e.to_string())? {
-            let ours = record.body["key"] == key || record.body["input"] == *input;
+            let ours = record.body["key"] == key || same_ask(&record.body["input"], input);
             let call: Call = match serde_json::from_value(record.body) {
                 Ok(call) => call,
                 Err(e) if ours => return Err(e.to_string()),
@@ -1221,7 +1234,7 @@ impl Copies {
             {
                 continue;
             }
-            let same = call.session == session && call.input == *input;
+            let same = call.session == session && same_ask(&call.input, input);
             match (call.key == key, same) {
                 (true, true) => return Ok(Some(call)),
                 (true, false) => {
@@ -2082,6 +2095,23 @@ mod tests {
             ));
             assert!(!ask(&copy, &call.key, &call.input).unwrap_err().never_sent);
         }
+    }
+
+    #[test]
+    fn a_call_an_older_version_saved_is_still_the_same_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let call = message();
+        let saved = serde_json::to_value(&call).unwrap();
+        copy.store.put_record(KIND_CALLS, &call.id, &saved).unwrap();
+        let mut now = call.input.clone();
+        now["_handoff"] = json!({"from": "cli:test", "context": {}});
+        let found = |key: &str, input: &Value| copy.unanswered(&call.session, key, input);
+        assert_eq!(found(&call.key, &now).unwrap().unwrap().id, call.id);
+        assert_eq!(found("another-key", &now).unwrap().unwrap().id, call.id);
+        now["text"] = json!("something else");
+        assert!(found(&call.key, &now).is_err());
+        assert!(found("another-key", &now).unwrap().is_none());
     }
 
     #[test]

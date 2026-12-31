@@ -5650,6 +5650,7 @@ def scenario_ae(ctx: Context) -> ScenarioResult:
     note = "The van comes at 15:40."
     on_it = "On it. You'll hear from me when they're sorted."
     result = "SORTED-412"
+    sorted_all = "412 photos sorted."
     last = "The photo archive is sorted: 412 photos."
     to = {"sense": "imessage", "conversation_id": CHAT_GUID}
     in_job = "This job was handed to you from a conversation."
@@ -5661,10 +5662,12 @@ def scenario_ae(ctx: Context) -> ScenarioResult:
         w.model.add_rule("job", when_user_says(in_job), Reply(tool_name="shell", tool_args={
             "command": f"touch '{began}'; while [ ! -e '{sorted_}' ]; do sleep 0.2; done; "
                        f"echo {result}", "timeout_ms": 600_000}))
-        w.model.add_rule("job-done", when_tool_returns(result), Reply(text="412 photos sorted."))
-        w.model.add_rule("news", when_user_says("A job you handed off is over"), Reply(
-            tool_name="send_message", tool_args={**to, "text": last}))
-        w.model.add_rule("told", when_tool_returns('"delivered"'), Reply(text="Told them."))
+        # What the chat did meanwhile can follow the command's result, so that needn't come last.
+        w.model.add_rule("job-done", lambda q: any(
+            m.get("role") == "tool" and result in message_text(m) for m in q.messages),
+            Reply(text=sorted_all))
+        w.model.add_rule("news", lambda q: when_user_says("answer in this chat, not as another "
+                         "notification")(q) and sorted_all in q.final_text(), Reply(text=last))
         w.model.add_rule("ask", when_user_ends_with(ask), Reply(tool_name="hand_off", tool_args={
             "job": "Sort the photo archive by year.", "done_when": "Every photo is in its year.",
             "words": ask, "answer_to": to}))

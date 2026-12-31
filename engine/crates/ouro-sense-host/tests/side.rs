@@ -863,8 +863,7 @@ fn a_new_turn_is_told_newer_words_win_over_what_comes_back() {
 }
 
 /// The busy turn has a line from another session to say. A side turn writes meanwhile, and gives
-/// back what it took: neither is the busy turn's say on that line. It rests, so the line goes out
-/// as written, and the agent isn't woken over it.
+/// back what it took: neither is the busy turn's say on that line, so it still reads it and says it.
 #[test]
 fn a_side_turns_words_do_not_settle_a_line_the_busy_turn_was_handed() {
     const LINE: &str = "Your train is at 9.";
@@ -879,7 +878,7 @@ fn a_side_turns_words_do_not_settle_a_line_the_busy_turn_was_handed() {
         }
         busy.pass();
         *reads.lock().unwrap() = req.cancel.take_steering().join("\n");
-        TurnReply::Silent
+        TurnReply::Text(LINE.into())
     });
     let clock = Arc::new(ManualClock::new(1_800_000_000_000));
     let rig = rig_on(clock.clone(), runner.clone(), |c| c.settle_ms = 0);

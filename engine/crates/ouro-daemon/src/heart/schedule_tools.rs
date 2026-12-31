@@ -101,6 +101,7 @@ pub struct ScheduleTools {
     copies: CopiesSlot,
     jobs: Option<Arc<ouro_hands::JobManager>>,
     is_card: IsCard,
+    sense_host: Arc<Mutex<Option<ouro_sense_host::host::Host>>>,
 }
 
 /// Says whether a `track/slug` is a card on one of the agent's desks.
@@ -151,7 +152,16 @@ impl ScheduleTools {
             copies: CopiesSlot::default(),
             jobs: None,
             is_card: Arc::new(|_| false),
+            sense_host: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn with_sense_host(
+        mut self,
+        host: Arc<Mutex<Option<ouro_sense_host::host::Host>>>,
+    ) -> Self {
+        self.sense_host = host;
+        self
     }
 
     pub(crate) fn with_jobs(mut self, jobs: Arc<ouro_hands::JobManager>) -> Self {
@@ -459,7 +469,17 @@ impl ScheduleTools {
 
     fn hand_off(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         let now_ms = self.clock.now_ms();
-        let done = hand_off::call(&self.store, &self.redactor, now_ms, input, ctx)?;
+        let host = self
+            .sense_host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let requester = host
+            .as_ref()
+            .map(|h| h.relay_requester(ctx.starting_session()))
+            .transpose()?
+            .flatten();
+        let done = hand_off::call(&self.store, &self.redactor, now_ms, input, ctx, requester)?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -1357,7 +1377,7 @@ impl ToolExecutor for ScheduleTools {
                         "done_when": {"type": "string", "description": "With job: what is true when it is done, so the result can be checked."},
                         "words": {"type": "string", "description": "With job: what the person wrote, copied letter for letter. Needed with answer_to."},
                         "part_of": {"type": "string", "description": "With job: the plan this belongs to, so it's done as part of that and not beside it. Always give it. Look before you hand off: an open card, or a bigger ask of theirs, that this helps finish or would change. Give its `track/slug` and which part, once you've opened it. If nothing covers it, say where you looked."},
-                        "answer_to": {"type": "object", "description": "With job: your turn context's `reply_to`, copied as it is, so the answer reaches the chat and thread they asked in. Leave it out only when there is none.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
+                        "answer_to": {"type": "object", "description": "With job: your turn context's `reply_to`, copied as it is. News is saved for that chat's own turn, not sent as a second notification. Leave it out only when there is none.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}, "for": {"type": "string", "description": "Known requester's external ID when naming a chat with no requesting turn."}}},
                         "by": {"type": "string", "description": "With job: when they want it, if they said."},
                         "tries": {"type": "integer", "minimum": 1, "description": "With job: how many copies do the same job side by side, each its own way. You are woken once, with all the results together. Default 1."},
                         "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on, and `wrote` is what you were shown of its words with a link's key hidden, whole."},

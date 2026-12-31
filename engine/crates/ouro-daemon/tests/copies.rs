@@ -4408,13 +4408,12 @@ fn a_handed_reminder_on_another_copy_waits_past_takeover_and_settles_once() {
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].outcome, "completed");
     assert_eq!(total(&up, "remember stretch"), 1);
+    assert_eq!(first.asked("Time to stretch."), 1);
+    assert_eq!(second.asked("Time to stretch."), 0);
+    // The scripted model repeats the start of what it read.
     let sent = teams.sent.lock().unwrap();
-    assert_eq!(
-        sent.iter()
-            .filter(|s| s.contains("Time to stretch."))
-            .count(),
-        1
-    );
+    let told = |s: &&String| s.contains("[from your session scheduled:stretch");
+    assert_eq!(sent.iter().filter(told).count(), 1, "{sent:?}");
 }
 
 #[test]
@@ -4781,8 +4780,9 @@ fn a_message_handed_to_a_running_turn_elsewhere_is_never_said_to_be_unsent() {
         .unwrap();
     w.pass(MINUTE, &up);
     let again = sending_to(&second, "a:chat", "ready", "call-2");
-    let said = until_sent(&w, &up, again).unwrap_err();
-    assert!(!said.never_sent && said.why.contains("paused"), "{said:?}");
+    // A pause keeps it for the chat's next turn, so it isn't said to be unsent either.
+    let said = until_sent(&w, &up, again).unwrap();
+    assert!(said.contains(r#""handed":true"#), "{said}");
     hangs.store(false, SeqCst);
 }
 

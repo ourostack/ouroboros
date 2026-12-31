@@ -7,6 +7,7 @@ mod durable_decisions;
 mod failure_notices;
 mod host;
 mod live_steering;
+mod one_me;
 mod outage_replay;
 mod outbound_media;
 mod owed_inbound;

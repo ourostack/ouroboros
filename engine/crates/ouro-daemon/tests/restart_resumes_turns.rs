@@ -21,6 +21,7 @@ use ouro_mind::LaneName;
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Host, HostParts, Said};
 use ouro_sense_host::identity::BoundSender;
+use ouro_sense_host::relay::{Handed, RelayContext, Relayed};
 use ouro_sense_host::runner::{Beside, ReplyTo, TurnRequest as SenseTurnRequest, TurnRunner};
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
@@ -826,6 +827,65 @@ fn a_chat_turn_that_goes_on_counts_the_wait_from_the_message_not_answered_yet() 
         "{last}"
     );
     assert_eq!(last.matches("Sam has waited").count(), 2, "{last}");
+    assert!(outbox.0.lock().unwrap().is_empty(), "nothing is sent twice");
+    sense.shutdown();
+    host.shutdown();
+}
+
+const NEWS: Handed<'static> = Handed {
+    from: "scheduled:van",
+    text: "The van seats nine.",
+    in_reply_to: None,
+    key: "van-result",
+};
+
+/// Re-entered by the test below: a daemon killed after its chat's turn told a job's news with
+/// `send_message`, and before that turn ended.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_dies_after_telling_news() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(line.trim());
+    let stuck = Arc::new(Stuck(Some(Default::default())));
+    let brain = AnsweringModel::new(Arc::clone(&stuck)) as Arc<dyn ModelExecutor>;
+    let (host, _sense, outbox, _clock) = chatting(root, Arc::clone(&stuck), brain, NOON);
+    let sam = host.requester_in_chat("imessage", "sam", "+15550100100");
+    let context = RelayContext {
+        requester: Some(sam.unwrap()),
+        ..Default::default()
+    };
+    let relayed = host.relay_with("imessage", "sam", &NEWS, Trust::Family, &context);
+    assert_eq!(relayed.unwrap(), Relayed::Handed);
+    stuck.wait_for(1);
+    assert_eq!(*outbox.0.lock().unwrap(), [ANSWER]);
+    println!("{STUCK}");
+    std::thread::sleep(PATIENCE);
+}
+
+#[test]
+fn news_told_just_before_a_restart_is_not_told_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    killed_once_stuck(
+        "restart_resumes_turns::daemon_that_dies_after_telling_news",
+        &root,
+    );
+    let alive = Arc::new(Stuck(None));
+    let model = AnsweringModel::new(Arc::clone(&alive));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, outbox, _) = chatting(&root, alive, brain, NOON + MIN);
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let turn = format!("imessage:imessage:{}", NEWS.journal_key());
+    until_over(&store, &[&turn]);
+    assert!(host.wait_idle(PATIENCE));
+    let asked = model.asked.lock().unwrap();
+    let first = serde_json::to_string(asked.first().unwrap()).unwrap();
+    assert_eq!(first.matches(NEWS.text).count(), 1, "{first}");
+    assert!(first.contains(ANSWER), "it sees what it said: {first}");
     assert!(outbox.0.lock().unwrap().is_empty(), "nothing is sent twice");
     sense.shutdown();
     host.shutdown();

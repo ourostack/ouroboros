@@ -413,6 +413,28 @@ impl ArcStore {
         self.set_flag(&format!("unanswered:{inbound_key}"), true, now_ms)
     }
 
+    /// Notes that a turn wrote to its chat after reading the handed message `inbound_key`, so it
+    /// may have told it. The turn's own end says whether it did.
+    pub fn mark_handed_told(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&format!("handed-told:{inbound_key}"), true, now_ms)
+    }
+
+    /// Whether [`Self::mark_handed_told`] marked `inbound_key`.
+    pub fn handed_told(&self, inbound_key: &str) -> Result<bool> {
+        self.flag(&format!("handed-told:{inbound_key}"))
+    }
+
+    /// Notes that the answer of the turn that read the handed message `inbound_key` covers it. A
+    /// refusal or an approval card is no answer.
+    pub fn mark_handed_answered(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&format!("handed-answered:{inbound_key}"), true, now_ms)
+    }
+
+    /// Whether [`Self::mark_handed_answered`] marked `inbound_key`.
+    pub fn handed_answered(&self, inbound_key: &str) -> Result<bool> {
+        self.flag(&format!("handed-answered:{inbound_key}"))
+    }
+
     /// Marks the failed turn `inbound_key` as settled by its recovery turn's answer.
     pub fn settle_owed(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&settled_flag(inbound_key), true, now_ms)
@@ -569,6 +591,7 @@ impl ArcStore {
                  OR (name > 'owed-failed-on:' AND name < 'owed-failed-on;') \
                  OR (name > 'owed-left:' AND name < 'owed-left;') \
                  OR (name > 'unanswered:' AND name < 'unanswered;') \
+                 OR (name > 'handed-' AND name < 'handed.') \
                  OR (name > 'unsent:' AND name < 'unsent;'))",
                 params![before],
             )?)

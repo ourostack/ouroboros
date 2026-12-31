@@ -180,12 +180,13 @@ fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
 const ALREADY_HANDED: &str = "already handed over by this same call; don't resend it";
 
 /// What `send_message` says of a message the turn running in that chat was given to say.
-fn handed_over(sense: &str, conversation_id: &str, note: &str) -> String {
+fn handed_over(sense: &str, conversation_id: &str, key: &str, note: &str) -> String {
     json!({
         "handed": true,
         "sense": sense,
         "conversation_id": conversation_id,
         "note": note,
+        "handoff_key": key,
     })
     .to_string()
 }
@@ -1266,31 +1267,169 @@ impl DaemonTools {
     ) -> Result<String, String> {
         ctx.needs_friend("send_message")?;
         let to = destination(input)?;
+        let made_here = ctx.action_key.as_deref() != Some(call_id);
         let (sense, conversation_id) = (to.sense, to.conversation_id);
         let text = match &input["text"] {
             Value::Null => "",
             Value::String(text) => text.as_str(),
             _ => return Err("`text` must be a string".into()),
         };
-        let files = outbound_files(&input["attachments"])?;
-        if text.trim().is_empty() && files.is_empty() {
+        let mut paths = Vec::new();
+        let mut ids = Vec::new();
+        for file in input["attachments"].as_array().into_iter().flatten() {
+            if let Some(id) = file.get("id") {
+                let id = id
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("an attachment id must be a non-empty string")?;
+                if file.get("path").is_some() {
+                    return Err("an attachment takes id or path, not both".into());
+                }
+                ids.push(id);
+            } else {
+                paths.push(file.clone());
+            }
+        }
+        let files = if ids.is_empty() {
+            outbound_files(&input["attachments"])?
+        } else {
+            outbound_files(&json!(paths))?
+        };
+        if text.trim().is_empty() && files.is_empty() && ids.is_empty() {
             return Err(
                 "`text` (non-empty string) is required unless `attachments` names a file".into(),
             );
         }
-        if !files.is_empty() && ctx.trust < Trust::Family {
+        if !files.is_empty() && ctx.trust < Trust::Family && made_here {
             return Err(format!(
                 "`send_message` attachments read files on this machine, which needs Family trust; \
                  effective trust is {:?}. Send the text alone.",
                 ctx.trust
             ));
         }
-        let attachments = if files.is_empty() {
+        let local_host = self.host();
+        let mut attachments = if files.is_empty() {
             Vec::new()
         } else {
-            self.connected_host(sense)?
+            local_host
+                .as_ref()
+                .ok_or("the sense host is not attached")?
                 .prepare_attachments(&files)
                 .map_err(|e| e.to_string())?
+        };
+        let parent = if !ids.is_empty()
+            && let Some(id) = ctx.starting_session().strip_prefix("scheduled:")
+        {
+            match self
+                .store
+                .as_ref()
+                .map(|s| s.get_record(ouro_arc::KIND_HAND_OFFS, id))
+                .transpose()
+                .map_err(|e| format!("could not read the job's file scope: {e}"))?
+                .flatten()
+            {
+                Some(record) => Some(
+                    record.body["asker"]
+                        .as_str()
+                        .ok_or("the job has no originating chat for its files")?
+                        .to_owned(),
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let file_session = parent.as_deref().unwrap_or(ctx.starting_session());
+        for id in ids {
+            attachments.push(
+                local_host
+                    .as_ref()
+                    .ok_or("the sense host is not attached")?
+                    .prepare_attachment_id(id, file_session, ctx.trust)?,
+            );
+        }
+        let mut context = if !made_here && !input["_handoff"].is_null() {
+            serde_json::from_value::<ouro_sense_host::relay::RelayContext>(
+                input["_handoff"]["context"].clone(),
+            )
+            .map_err(|e| format!("the originating machine sent an invalid handoff context: {e}"))?
+        } else {
+            let saved = self
+                .store
+                .as_ref()
+                .map(|arc| crate::heart::hand_off::requester(arc, ctx.starting_session()))
+                .transpose()?
+                .flatten();
+            let origin = match saved {
+                Some(person) => Some(person),
+                None => local_host
+                    .as_ref()
+                    .map(|h| h.relay_requester(ctx.starting_session()))
+                    .transpose()?
+                    .flatten(),
+            };
+            ouro_sense_host::relay::RelayContext {
+                requester: origin.clone(),
+                origin,
+                thread_id: filled(&input["thread_id"]).map(Into::into),
+                seen_at: match &input["seen_at"] {
+                    Value::Null => None,
+                    Value::String(at) => (!at.trim().is_empty()).then(|| json!(at)),
+                    Value::Object(_) => Some(input["seen_at"].clone()),
+                    _ => {
+                        return Err(
+                            "seen_at is a time string, or an object naming each fact's time".into(),
+                        );
+                    }
+                },
+                ..Default::default()
+            }
+        };
+        if !input["for"].is_null() && !input["for"].is_string() {
+            return Err("for must name the requesting person's external id".into());
+        }
+        if let Some(who) = filled(&input["for"]) {
+            let same_requester = local_host
+                .as_ref()
+                .zip(context.requester.as_ref())
+                .is_some_and(|(host, p)| {
+                    let (transport, address) = host.goes_to(sense, conversation_id);
+                    p.transport == transport
+                        && p.conversation_id == address
+                        && p.sender_external_id == who
+                });
+            if !same_requester {
+                context.requester = None;
+            }
+        }
+        for name in self
+            .steering
+            .as_ref()
+            .and_then(|s| s.ran(&ctx.session_id))
+            .unwrap_or_default()
+        {
+            if !context.ran.contains(&name) {
+                context.ran.push(name);
+            }
+        }
+        if let Some(host) = &local_host {
+            for name in host.handed_ran(&ctx.session_id)? {
+                if !context.ran.contains(&name) {
+                    context.ran.push(name);
+                }
+            }
+        }
+        context.files = attachments
+            .iter()
+            .map(OutboundMedia::attachment_ref)
+            .collect();
+        context.forwarded = !made_here;
+        let from = if made_here || input["_handoff"].is_null() {
+            ctx.session_id.as_str()
+        } else {
+            input["_handoff"]["from"]
+                .as_str()
+                .ok_or("the originating machine omitted the handoff source")?
         };
         let idempotency_key = self.send_message_key(
             &ctx.session_id,
@@ -1300,18 +1439,27 @@ impl DaemonTools {
             &attachments,
         );
         // One made for another machine (see `Daemon::call_for_another`) goes no further.
-        let made_here = ctx.action_key.as_deref() != Some(call_id);
+        if made_here && let Some(store) = &self.store {
+            bind_imessage_call(store, &ctx.session_id, call_id, input, &idempotency_key)
+                .map_err(|e| format!("could not save the chat call before handing it over: {e}"))?;
+        }
         if let Some(copies) = self.copies.get().filter(|_| made_here) {
             // One a turn here was given to say is said here, though a restart starts the call over.
             let host = self.host();
             let handed = host.as_ref().map(|h| h.was_handed(sense, &idempotency_key));
             let handed = handed.transpose();
             if handed.map_err(|e| e.to_string())? == Some(true) {
-                return Ok(handed_over(sense, conversation_id, ALREADY_HANDED));
+                return Ok(handed_over(
+                    sense,
+                    conversation_id,
+                    &idempotency_key,
+                    ALREADY_HANDED,
+                ));
             }
             let here = host.is_some_and(|h| h.is_connected(sense));
             // The files by what they hold, since their paths mean nothing there.
             let mut input = deed("send_message", input).into_owned();
+            input["_handoff"] = json!({"from":from, "context":context});
             if !attachments.is_empty() {
                 input["attachments"] = attachments
                     .iter()
@@ -1333,20 +1481,8 @@ impl DaemonTools {
             }
         }
         let host = self.connected_host(sense)?;
-        if sense == IMESSAGE_SENSE && made_here && ctx.subagent_depth == 0 && !ctx.approved {
-            bind_imessage_call(
-                host.store(),
-                &ctx.session_id,
-                call_id,
-                input,
-                &idempotency_key,
-            )
-            .map_err(|e| format!("could not save the iMessage call before sending: {e}"))?;
-        }
         // Another agent also gets what this turn ran before it wrote; a retry, what went first.
-        let ran = (self.steering.as_ref())
-            .filter(|_| sense == receipts::PEERS)
-            .and_then(|steering| steering.ran(&ctx.session_id));
+        let ran = (sense == receipts::PEERS).then(|| context.ran.clone());
         let earlier = host.store().get_side_effect_and_payload(&idempotency_key);
         let earlier = earlier.ok().and_then(|(_, sent)| sent);
         let tried = earlier.is_some();
@@ -1380,9 +1516,8 @@ impl DaemonTools {
                 return Err(note);
             }
         }
-        // One voice per chat: a message from any other session goes out through the turn running
-        // there (see `Host::relay`). Files can't be handed over, so those are sent directly.
-        if attachments.is_empty() {
+        // Other sessions give their news and files to the chat's own turn.
+        {
             // The turn there would say it, and nothing checks a turn's own words against this.
             if sense == IMESSAGE_SENSE
                 && !tried
@@ -1391,20 +1526,35 @@ impl DaemonTools {
                 return Err(why);
             }
             let handed = Handed {
-                from: &ctx.session_id,
+                from,
                 text: goes,
                 in_reply_to: to.in_reply_to,
                 key: &idempotency_key,
             };
-            let note = match host.relay(sense, conversation_id, &handed, ctx.trust)? {
-                Relayed::NoRunningTurn => None,
-                Relayed::Handed => Some(
-                    "the turn there says it, or it goes out as written; if left out, it comes back to you. Don't resend it",
-                ),
-                Relayed::AlreadyHanded => Some(ALREADY_HANDED),
+            context.requester = match context.requester.as_ref() {
+                Some(source) => host.requester_for_chat(sense, conversation_id, source)?,
+                None => filled(&input["for"])
+                    .map(|who| host.requester_in_chat(sense, conversation_id, who))
+                    .transpose()?,
             };
+            // An open job and a chat hear of it. A reminder, a script and a call can't.
+            let hears = match crate::heart::hand_off::job_in(from) {
+                Some(id) => (self.store.as_ref())
+                    .and_then(|arc| crate::heart::hand_off::of(arc, id))
+                    .is_some_and(|job| !job.done),
+                None => (context.origin.as_ref()).is_some_and(|p| host.hands_back_to(p).is_some()),
+            };
+            let note =
+                match host.relay_with(sense, conversation_id, &handed, ctx.trust, &context)? {
+                    Relayed::NoRunningTurn => None,
+                    Relayed::Handed if hears => Some(
+                        "given to the chat; you'll hear if it isn't passed on. Don't resend it",
+                    ),
+                    Relayed::Handed => Some("given to the chat. Don't resend it"),
+                    Relayed::AlreadyHanded => Some(ALREADY_HANDED),
+                };
             if let Some(note) = note {
-                return Ok(handed_over(sense, conversation_id, note));
+                return Ok(handed_over(sense, conversation_id, &idempotency_key, note));
             }
         }
         let sent = self
@@ -2270,7 +2420,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`).",
+                "Send a message through a connected sense. In your own chat it replaces your final text. From another session it is saved for that chat's own turn, running or not; the receipt says given to the chat, not delivered to the person. Give seen_at for each fact's time; omitted means unknown. You'll hear if a chat or open job's handoff is left out. Check an unconfirmed iMessage with peek_session rather than resending it.",
                 json!({
                     "type": "object",
                     "required": [AS_SAID, "sense", "conversation_id"],
@@ -2279,14 +2429,17 @@ impl ToolExecutor for DaemonTools {
                         "sense": {"type": "string", "description": "Target sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
                         "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier (for a2a, the peer's did:key; an agent in Family also gets your board, which `ouro-v2 peer-board` shows). A session id (`<sense>:<conversation_id>`) works too."},
                         "in_reply_to": {"type": "string", "description": IN_REPLY_TO},
+                        "for":{"type":"string","description":"The requesting person's external id, not the last group speaker. Needed when this session has no saved requester for a group."},
+                        "thread_id":{"type":"string","description":"The thread the handed answer belongs to, on transports with a session per thread."},
+                        "seen_at": {"description":"When each fact was true: a time string, or an object naming facts and their times. Omitted means the time is unknown."},
                         "text": {"type": "string", "description": "Outbound message text to deliver; a caption when files are attached. Required unless `attachments` names a file. Before you say something they asked for is ready, read what they asked where they said it and open the finished thing as they will. Where the two differ, fix it, or say so plainly here."},
                         "attachments": {
                             "type": "array",
                             "description": "Any file by absolute path (Family trust), up to 25 MiB each. A2A takes up to 10 files totaling 512 KiB with the caption. Older peers get just the text; check `attachment_error`.",
                             "items": {
                                 "type": "object",
-                                "required": ["path"],
                                 "properties": {
+                                    "id": {"type":"string","description":"A staged attachment capability id; any trust that can send may forward it."},
                                     "path": {"type": "string", "description": "Absolute path of the file, for example a photo you received or an image you saved in the workspace."},
                                     "name": {"type": "string", "description": "Optional file name the recipient sees; the file's own name by default."},
                                     "mime": {"type": "string", "description": "Optional type, used only when the file's bytes don't show it."}
@@ -2746,6 +2899,27 @@ pub(crate) fn sent_receipt(
         }
     };
     if let Some(step) = step
+        && let Some(key) =
+            store.bound_send(&send_binding(session_id, turn, step, call_id, input))?
+    {
+        let journal_key = format!("relay:{key}");
+        let sql = "SELECT payload FROM inbound_journal WHERE \
+            json_extract(payload, '$.sense_id') = ?1 \
+            AND json_extract(payload, '$.params.idempotency_key') = ?2 \
+            AND json_extract(payload, '$.params.conversation_id') = ?3";
+        if store
+            .find_payload(sql, &[to.sense, &journal_key, to.conversation_id])?
+            .is_some()
+        {
+            return Ok(Some(handed_over(
+                to.sense,
+                to.conversation_id,
+                &key,
+                ALREADY_HANDED,
+            )));
+        }
+    }
+    if let Some(step) = step
         && to.sense == IMESSAGE_SENSE
     {
         let binding = send_binding(session_id, turn, step, call_id, input);
@@ -2867,7 +3041,12 @@ pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
     // Another machine gave it to a turn there to say, so it may not have been sent.
     if receipt["handed"] == true {
         let to = |key: &str| input[key].as_str().unwrap_or_default();
-        return handed_over(to("sense"), to("conversation_id"), ALREADY_HANDED);
+        return handed_over(
+            to("sense"),
+            to("conversation_id"),
+            receipt["handoff_key"].as_str().unwrap_or_default(),
+            ALREADY_HANDED,
+        );
     }
     let mut result = json!({
         "delivered": true,
@@ -3141,13 +3320,14 @@ pub fn build_base_tools_with_credentials(
         DaemonTools::new(spec.bundle_root.to_path_buf(), Arc::clone(&spec.clock))
             .with_redactor(Arc::clone(&spec.redactor))
             .with_store(Arc::clone(&spec.store))
-            .with_sense_host(spec.sense_host)
+            .with_sense_host(Arc::clone(&spec.sense_host))
             .with_session_locks(spec.session_locks)
             .with_steering(spec.steering)
             .with_copies(Arc::clone(&spec.copies))
             .with_mcp_tools(Arc::clone(&spec.mcp_tools))
             .with_runtime_info(spec.runtime_info);
     let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))
+        .with_sense_host(spec.sense_host)
         .with_jobs(Arc::clone(&jobs))
         .with_redactor(Arc::clone(&spec.redactor))
         .with_runner_slot(habit_runner)
@@ -3516,6 +3696,11 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         self.children
             .wait(&handle.id, self.conversation(), Some(timeout))
     }
+}
+
+/// An optional text field, where a blank one is the same as none.
+fn filled(field: &Value) -> Option<&str> {
+    field.as_str().filter(|text| !text.trim().is_empty())
 }
 
 #[cfg(test)]
