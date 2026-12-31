@@ -8,7 +8,10 @@ use ouro_providers::{RecordingSleeper, RetryPolicy, RetryingExecutor};
 use std::sync::mpsc;
 use std::time::Duration;
 
-const WATCHDOG: Duration = Duration::from_secs(5);
+/// Longer than any check here should take; a wait this long means the test is broken. 60 s, as in
+/// `tests/restart_resumes_turns.rs`: 5 s ran out on a busy Windows runner on 31 December 2026 before
+/// the turn had made its first request.
+const WATCHDOG: Duration = Duration::from_secs(60);
 
 fn daemon() -> (tempfile::TempDir, Daemon) {
     let dir = tempfile::tempdir().unwrap();
