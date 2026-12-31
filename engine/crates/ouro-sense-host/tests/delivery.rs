@@ -239,12 +239,17 @@ fn an_answer_that_may_already_be_there_is_not_sent_again_and_the_agent_hears_so(
     assert!(rig.host.wait_idle(T));
     client.send_inbound(&dm("t1", "tell me")).unwrap();
     assert!(rig.host.wait_idle(T));
-    let finals = sense.whole(OutboundKind::StreamFinal);
+    for _ in 0..2 {
+        let (_, sends) = rig.store.failures_since(0).unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].recipient.as_deref(), Some("chat-dm:c1"));
+        assert_eq!(sends[0].reason.as_deref(), Some("stopped while sending"));
+    }
+    assert_eq!(sense.whole(OutboundKind::StreamFinal), 1);
     assert_eq!(sense.whole(OutboundKind::Message), 0, "{:?}", sense.kinds());
     assert_eq!(attempted(&rig), 0);
     client.send_inbound(&dm("t2", "thanks")).unwrap();
     assert!(rig.host.wait_idle(T));
-    assert!(finals >= 1);
     let turns = turns.lock().unwrap();
     assert!(
         turns[1..].iter().any(|t| t.contains("may not have")),
@@ -795,6 +800,44 @@ impl SenseHandler for FoundLater {
     }
 }
 
+#[test]
+fn a_late_message_id_without_delivery_does_not_confirm_an_ordinary_reply() {
+    #[derive(Default)]
+    struct Accepted {
+        posts: Mutex<usize>,
+    }
+    impl SenseHandler for Accepted {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            *self.posts.lock().unwrap() += 1;
+            Err(RpcError::new(code::UNCONFIRMED, "stopped while sending"))
+        }
+
+        fn outbound_receipt(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            Ok(DeliveryReceipt {
+                external_message_id: "accepted-1".into(),
+                delivered_at: DELIVERY_UNCONFIRMED,
+                other_message_ids: vec![],
+            })
+        }
+    }
+    let runner = FnRunner::new(|_, _| TurnReply::Text(ANSWER.into()));
+    let rig = rig_with(runner.clone(), imessage);
+    let phone = Arc::new(Accepted::default());
+    let client = connect_as(&rig, "imessage", phone.clone());
+    assert!(rig.host.wait_idle(T));
+    client
+        .send_inbound(&inbound("imessage", "room", "dana-ext", "q1", "When?"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    let sends = rig.host.check_imessage_sends("imessage:room").unwrap();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].kind, ouro_arc::MomentKind::Unconfirmed);
+    assert!(sends[0].text.contains("stopped while sending"));
+    assert!(runner.arrived.lock().unwrap().is_empty());
+    assert_eq!(*phone.posts.lock().unwrap(), 1);
+    client.shutdown();
+}
+
 /// A look at the chat can find a side turn's answer long after it went. It answers what that
 /// turn had read, and not what the person has written since (ouroboros#4314).
 #[test]
@@ -1206,6 +1249,47 @@ fn an_imessage_check_leaves_a_late_refusal_for_the_next_budget_and_retires_old_c
         "receipt checks: {calls:?}; after aging: {:?}; journal: {next:?}",
         checks()
     );
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
+fn a_refusal_before_handoff_keeps_the_reason_and_releases_only_the_words() {
+    let (rig, _) = imessage_rig();
+    let phone = Scripted::new(|_, n| {
+        if n == 1 {
+            let mut error = RpcError::new(code::RETRYABLE, "helper disconnected\n?token=private");
+            error.data = Some(serde_json::json!({"nothing_sent":true}));
+            return Err(error);
+        }
+        Ok(())
+    });
+    let client = connect_as(&rig, "imessage", phone.clone());
+    let key = "tool:send_message:trip:1:d";
+    let send = |key| rig.host.send_proactive("imessage", "room", ANSWER, key);
+    let error = send(key).unwrap_err();
+    let row = rig.store.get_side_effect(key).unwrap().unwrap();
+    assert_eq!(row.status, SideEffectStatus::Cleared);
+    assert!(row.receipt.is_none());
+    let events = rig
+        .store
+        .flight_events(&ouro_arc::day_from_ms(row.attempted_at_ms))
+        .unwrap();
+    let failure = events
+        .iter()
+        .find(|e| e["event"] == "side_effect.failed" && e["idempotency_key"] == key)
+        .unwrap();
+    assert!(
+        failure["reason"]
+            .as_str()
+            .unwrap()
+            .contains("helper disconnected")
+    );
+    assert!(!failure.to_string().contains("private") && !error.contains("private"));
+    assert!(send(key).is_err());
+    assert_eq!(phone.whole(OutboundKind::Message), 1);
+    assert_eq!(send("tool:send_message:trip:2:d").unwrap(), "ext-1");
+    assert_eq!(phone.whole(OutboundKind::Message), 2);
     client.shutdown();
     rig.host.shutdown();
 }
