@@ -302,6 +302,8 @@ async function askOwnerTool(name: string, observation: string, question: unknown
       sent = delivered(alert)
     }
     if (!sent) {
+      // The fallback goes to the owner's real chat, where a release test's question must never land.
+      if (tickedReplayFriend(agentRoot, name)) return failedAskOwner(agentName, name, "the release test's own file could not be written")
       try {
         await (injected.notifyOwner ? injected.notifyOwner(agentName) : defaultNotifyOwner(agentName))({ noticeId, text: ownerText })
       } catch (error) {
