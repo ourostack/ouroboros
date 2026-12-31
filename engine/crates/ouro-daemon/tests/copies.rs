@@ -901,10 +901,9 @@ fn a_peers_line_in_hand_for_an_hour_reaches_the_agent_again_when_the_hour_is_ove
         check_peer_in(&a, &["mail"], &fleet);
         w.pass(3 * MINUTE, &[&a]);
         w.clock.advance(30 * MINUTE);
-        a.asked("mail: still red")
+        a.asked("- mail: ")
     };
-    assert_eq!(read(), 0);
-    assert_eq!(a.asked("mail: down"), 1);
+    assert_eq!(read(), 1);
     let line = Red {
         area: "mail",
         problem: Some("offline"),
@@ -912,7 +911,18 @@ fn a_peers_line_in_hand_for_an_hour_reaches_the_agent_again_when_the_hour_is_ove
     };
     let until = w.clock.now_ms() + 60 * MINUTE;
     take(&fleet, "other", Some("box"), line, "ops/mail", until).unwrap();
-    assert_eq!([read(), read(), read(), read()], [0, 0, 1, 1]);
+    assert_eq!([read(), read(), read(), read()], [1, 1, 2, 2]);
+
+    // A second hold ends, and the turn that would say so is cancelled: the next read says it.
+    let until = w.clock.now_ms() + 30 * MINUTE;
+    take(&fleet, "other", Some("box"), line, "ops/mail", until).unwrap();
+    assert_eq!(read(), 2);
+    check_peer_in(&a, &["mail"], &fleet);
+    let tasks = a.store.list_scheduled_tasks().unwrap();
+    let waiting = tasks.iter().find(|task| task.enabled).unwrap();
+    a.store.cancel_scheduled_task(&waiting.id).unwrap();
+    w.clock.advance(30 * MINUTE);
+    assert_eq!([read(), read()], [3, 3]);
 }
 
 #[test]

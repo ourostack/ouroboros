@@ -387,7 +387,8 @@ pub fn say_again(at: u64, now_ms: u64) -> bool {
 
 /// The lines in `lines` that turned red since `seen`, which then holds those red now. Once
 /// [`SAY_AGAIN`] has passed, those that neither need a person nor are in hand by `owners`, this
-/// machine's own [`doctor_owners`]. One that was in hand and no longer is doesn't wait for that.
+/// machine's own [`doctor_owners`]. When one stops being in hand, the next read says it once, even
+/// when it needs a person.
 pub fn turned_red(seen: &mut Doctor, lines: &[Value], owners: &Value, now_ms: u64) -> Vec<String> {
     red_notices(seen, lines, owners, now_ms, "", &BTreeMap::new())
         .into_iter()
@@ -431,7 +432,14 @@ fn red_notices(
         let id = warning_id(agent, &key);
         let previous = seen.notices.get(&key);
         let was = seen.red.contains(&key) && previous.is_none_or(|n| n.id == id);
-        let after_ms = if was {
+        let in_hand = owner.as_ref().is_some_and(Owner::open);
+        let kept = if in_hand { &mut held } else { &mut loose };
+        kept.insert(key.clone());
+        // A notice still waiting to run will say it. Otherwise only one from after the last read
+        // that found it in hand counts, whoever gave it.
+        let lapsed =
+            !in_hand && seen.in_hand.contains(&key) && previous.is_none_or(|n| n.pending.is_none());
+        let after_ms = if was && !lapsed {
             previous.and_then(|n| n.after_ms)
         } else {
             seen.unread.get(area).copied().unwrap_or(seen.read_ms)
@@ -440,27 +448,29 @@ fn red_notices(
             previous.map_or_else(|| Some(seen.said_ms.unwrap_or(now_ms)), |n| n.local_ms)
         } else {
             None
-        };
+        }
+        .filter(|at| !lapsed || Some(*at) > after_ms);
         let other = heard.get(&id).copied().filter(|at| Some(*at) > after_ms);
         let at = local.max(other);
         let human = needs_person(text("actor"));
-        let in_hand = owner.as_ref().is_some_and(Owner::open);
-        let kept = if in_hand { &mut held } else { &mut loose };
-        kept.insert(key.clone());
-        // A notice still waiting to run will say it.
-        let lapsed =
-            !in_hand && seen.in_hand.contains(&key) && previous.is_none_or(|n| n.pending.is_none());
-        let remind = !human && !in_hand;
-        if at.is_none_or(|at| remind && (lapsed || say_again(at, now_ms))) {
+        let due = match at {
+            // The record of who heard it can be lost while it's in hand.
+            None => !(was && in_hand),
+            Some(at) => !human && !in_hand && say_again(at, now_ms),
+        };
+        if due {
             let fix = text("fix").map_or_else(String::new, |fix| {
                 let actor = text("actor").map_or_else(String::new, |a| format!(" ({a})"));
                 format!(" Fix{actor}: {fix}")
             });
-            let still = if at.is_some() { "still red, " } else { "" };
+            let still = if at.is_some() || lapsed {
+                "still red, "
+            } else {
+                ""
+            };
             let notice = PeerWarning {
                 id: id.clone(),
-                // What the agent heard before the line was put in hand doesn't cover this.
-                after_ms: if lapsed { Some(now_ms) } else { after_ms },
+                after_ms,
                 text: format!("- {area}: {still}{says}.{fix}"),
             };
             match sent.get_mut(&key) {
@@ -475,7 +485,7 @@ fn red_notices(
                 _ => {}
             }
         }
-        if red.insert(key.clone()) && (!was || previous.is_none()) {
+        if red.insert(key.clone()) && (!was || lapsed || previous.is_none()) {
             seen.notices.insert(
                 key,
                 Notice {
@@ -515,6 +525,7 @@ fn red_notices(
     seen.red = red;
     // Two lines can share a key; both must be in hand.
     seen.in_hand = held.difference(&loose).cloned().collect();
+    seen.read_ms = Some(now_ms);
     fresh
 }
 
@@ -893,7 +904,6 @@ pub fn check(
                     let owners = doctor_owners::declared(fleet, agent, &host);
                     let mut fresh =
                         red_notices(&mut seen.doctor, &lines, &owners, now_ms, agent, &heard);
-                    seen.doctor.read_ms = Some(now_ms);
                     if !fresh.is_empty() {
                         let title = format!("{} on {host} has a red doctor line", peer.name);
                         for line in &mut fresh {
@@ -1358,7 +1368,6 @@ mod tests {
         for at in [20, 30] {
             let unread = [json!({"area":"mail","ok":true,"unread":true})];
             assert!(red_notices(&mut seen, &unread, &Value::Null, at, "other", &heard).is_empty());
-            seen.read_ms = Some(at);
         }
         let red = [json!({"area":"mail","ok":false,"says":"offline"})];
         assert!(red_notices(&mut seen, &red, &Value::Null, 40, "other", &heard).is_empty());
@@ -1418,6 +1427,63 @@ mod tests {
         assert!(wakes(&few, &later, 37..=50).is_empty());
         later[0]["status"] = json!("closed");
         assert_eq!(wakes(&few, &later, 51..=52), [51]);
+    }
+
+    #[test]
+    fn a_line_in_hand_stays_quiet_when_the_note_of_who_heard_it_is_lost() {
+        let (lines, owners, heard) = in_hand_until(100);
+        let lost = BTreeMap::new();
+        let mut seen = Doctor::default();
+        let mut say = |owners: &Value, heard, now| {
+            !red_notices(&mut seen, &lines, owners, now * 1000, "other", heard).is_empty()
+        };
+        assert!(!say(&Value::Null, &heard, 20));
+        assert!(!say(&owners, &heard, 30) && !say(&owners, &lost, 40));
+        assert!(say(&owners, &lost, 100));
+    }
+
+    #[test]
+    fn only_a_warning_given_since_a_line_was_last_in_hand_counts_when_its_time_is_over() {
+        let (lines, owners, mut heard) = in_hand_until(100);
+        let mut seen = Doctor::default();
+        for at in [20_000, 90_000] {
+            assert!(red_notices(&mut seen, &lines, &owners, at, "other", &heard).is_empty());
+        }
+        let mut copy = seen.clone();
+        let said = red_notices(&mut seen, &lines, &owners, 110_000, "other", &heard);
+        assert_eq!(said[0].text, "- mail: still red, offline.");
+        assert_eq!(
+            said[0].after_ms,
+            Some(90_000),
+            "one from the hold doesn't stop its turn"
+        );
+
+        // Another copy has said so by now.
+        heard.insert(warning_id("other", "mail: offline"), 110_000);
+        assert!(red_notices(&mut copy, &lines, &owners, 120_000, "other", &heard).is_empty());
+    }
+
+    #[test]
+    fn a_line_for_a_person_is_said_once_more_when_its_time_is_over() {
+        let (mut lines, owners, _) = in_hand_until(100);
+        lines[0]["actor"] = json!("human-required");
+        let mut seen = Doctor::default();
+        let due = SAY_AGAIN.as_millis() as u64;
+        let said: Vec<bool> = [1, 50_000, 100_000, due + 100_000]
+            .map(|at| !turned_red(&mut seen, &lines, &owners, at).is_empty())
+            .into();
+        assert_eq!(said, [true, false, true, false]);
+    }
+
+    /// A red line, who has it in hand and until when, and a warning another copy gave at ten seconds.
+    fn in_hand_until(seconds: u64) -> ([Value; 1], Value, BTreeMap<String, u64>) {
+        let until = ouro_arc::format_iso8601_utc(seconds * 1000);
+        (
+            [json!({"area": "mail", "ok": false, "says": "offline"})],
+            json!([{"area": "mail", "problem": "offline", "ref": "ops/mail", "status": "open",
+                "until": until}]),
+            BTreeMap::from([(warning_id("other", "mail: offline"), 10_000)]),
+        )
     }
 
     #[test]
