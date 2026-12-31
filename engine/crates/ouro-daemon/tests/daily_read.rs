@@ -580,6 +580,15 @@ fn a_day_with_nothing_in_it_saves_nothing_and_asks_nothing() {
         write(w.daemon.bundle().root(), &path, &friend.to_string());
         w.hears(id, id, MEMO);
     }
+    // Or someone known only from a group they were in, whom nobody has vouched for.
+    let friend = json!({
+        "id": "gus", "name": "gus", "kind": "human", "trustLevel": "acquaintance",
+        "externalIds": [{"provider": "imessage-handle", "externalId": "gus"},
+            {"provider": "imessage-handle", "externalId": "group:any;+;book-club"}],
+    });
+    let root = w.daemon.bundle().root();
+    write(root, "friends/gus.json", &friend.to_string());
+    w.hears("gus", "gus", MEMO);
     // Another session's words, handed to Kit's chat in Kit's name, aren't Kit's.
     let handed = ouro_sense_host::relay::Handed {
         from: "cli:main",

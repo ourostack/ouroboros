@@ -396,9 +396,9 @@ fn ids_in(told: &Value) -> BTreeSet<String> {
     lines.filter_map(|id| Some(id.as_str()?.into())).collect()
 }
 
-/// The person who wrote `moment`, if the agent knows them. Agents, strangers and people who were
-/// shut out aren't read, and neither is what the harness puts in a chat in someone's name, such as
-/// another session's words.
+/// The person who wrote `moment`, if the agent knows them. Agents, strangers, people known only
+/// from a group and people who were shut out aren't read, and neither is what the harness puts in
+/// a chat in someone's name, such as another session's words.
 fn writer(friends: &BundleFriends, arc: &ArcStore, moment: &Moment) -> Option<FriendRecord> {
     if moment.kind != MomentKind::Received
         || moment.text == "[model refused this turn]"
@@ -409,7 +409,7 @@ fn writer(friends: &BundleFriends, arc: &ArcStore, moment: &Moment) -> Option<Fr
     let (transport, chat) = moment.session.split_once(':')?;
     let tenant = arc.chat_identity(transport, chat).ok()?.2;
     let friend = friends.lookup_past(transport, moment.sender.as_ref()?, tenant.as_deref())?;
-    let known = friend.trust_level > Trust::Stranger && !friend.revoked();
+    let known = friend.standing() > Trust::Stranger;
     (known && friend.kind.as_deref() != Some("agent")).then_some(friend)
 }
 
