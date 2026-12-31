@@ -2630,15 +2630,39 @@ describe("runAgent tool loop guard", () => {
       expect(step).toBeLessThan(50)
     })
 
-    const stuckThen = async (steps: any[], execTool: any) => {
+    const stuckThen = async (steps: any[], execTool: any, request = "keep probing", callbacks = makeCallbacks()) => {
       const { runAgent, MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       const reportTool = { type: "function", function: { name: "report_failure", description: "report", parameters: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"], additionalProperties: false } } }
       for (let i = 1; i < MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, "same"))
       for (const step of steps) mockCreate.mockReturnValueOnce(step)
-      return runAgent([{ role: "user", content: "keep probing" }], makeCallbacks(), "cli", undefined, { tools: [probeTool, reportTool] as any, execTool, toolContext: { signin: async () => undefined } })
+      return runAgent([{ role: "user", content: request }], callbacks, "cli", undefined, { tools: [probeTool, reportTool] as any, execTool, toolContext: { signin: async () => undefined } })
     }
     const reportCall = (id: string, args: Record<string, string>, beside: any[] = []) => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name: "report_failure", arguments: JSON.stringify(args) } }, ...beside])])
     const reportsIn = (execTool: any) => execTool.mock.calls.filter(([name]: [string]) => name === "report_failure")
+
+    it("delivers a truthful private-work answer on the last report without directing the agent to closed ponder", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const answer = "I haven't started a private pass, so I can't promise a return later. The probe found nothing new."
+      const delivered: string[] = []
+      const callbacks = makeCallbacks({
+        onTextChunk: vi.fn((text: string) => { delivered.push(text) }),
+        onClearText: vi.fn(() => { delivered.length = 0 }),
+      })
+      const result = await stuckThen(
+        [probeCall("over", "same"), settleCall(answer), settleCall(answer)],
+        vi.fn().mockResolvedValue("ok"),
+        "think about this privately and report back later",
+        callbacks,
+      )
+      const lastRequest = mockCreate.mock.calls[MAX_PROVIDER_ITERATIONS]![0]
+      const lastToolNames = lastRequest.tools.map((tool: any) => tool.function.name)
+
+      expect(lastToolNames).toContain("settle")
+      expect(lastToolNames).not.toContain("ponder")
+      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 1)
+      expect(result).toMatchObject({ outcome: "settled", completion: { answer } })
+      expect(delivered.join("")).toBe(answer)
+    })
 
     it("still sends a report once the budget is used up, after a word to the person and a first try that failed", async () => {
       const speak = makeStream([makeChunk(undefined, [{ index: 0, id: "speak_1", function: { name: "speak", arguments: JSON.stringify({ message: "stuck, filing a report" }) } }])])
