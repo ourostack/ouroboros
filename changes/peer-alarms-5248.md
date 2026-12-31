@@ -1,0 +1,3 @@
+- When nothing comes back from a peer, Ouro tries it once more with a 30-second limit before it wakes the agent, so a machine too busy to connect quickly raises fewer false alarms about healthy peers.
+- While this machine can't connect to its model providers' usual addresses, and could before, Ouro holds alarms about peers it can't connect to. A peer that is still silent once the machine is back online is reported then.
+- When a peer still answers another machine running the same agent, the agent is told that the link from this machine is broken instead of that the peer is down.

@@ -63,6 +63,113 @@ fn recorded_notices(daemon: &Daemon) -> Vec<ouro_arc::ScheduledTask> {
 }
 
 #[test]
+fn slow_observer_does_not_wake_for_peers_that_answer_a_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = a2a_daemon(
+        dir.path(),
+        json!([
+            {"name": "Fern", "did": "did:key:synthetic-fern", "url": "http://fern.example.invalid:9"},
+            {"name": "Moss", "did": "did:key:synthetic-moss", "url": "http://moss.example.invalid:9"},
+        ]),
+    );
+    let calls = RefCell::new(std::collections::BTreeMap::<String, u32>::new());
+    let probe = |peer: &Peer| {
+        let mut calls = calls.borrow_mut();
+        let count = calls.entry(peer.name.clone()).or_default();
+        *count += 1;
+        if *count > DARK_AFTER {
+            Ok(json!({}))
+        } else {
+            Err("synthetic connection timeout".into())
+        }
+    };
+    for _ in 0..DARK_AFTER {
+        check(
+            &daemon,
+            &probe,
+            &unasked,
+            &idle,
+            &no_kvm,
+            &no_doctor,
+            no_fleet(),
+        )
+        .unwrap();
+    }
+    assert!(recorded_notices(&daemon).is_empty());
+}
+
+#[test]
+fn a_peer_still_dark_after_confirmation_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = a2a_daemon(
+        dir.path(),
+        json!([{"name":"Fern", "did":"did:key:synthetic-fern", "url":"http://fern.example.invalid:9"}]),
+    );
+    let calls = Cell::new(0);
+    let probe = |_: &Peer| {
+        calls.set(calls.get() + 1);
+        Err("connection timed out".into())
+    };
+    let lines: Vec<_> = (0..DARK_AFTER)
+        .flat_map(|_| {
+            check(
+                &daemon,
+                &probe,
+                &unasked,
+                &idle,
+                &no_kvm,
+                &no_doctor,
+                no_fleet(),
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(calls.get(), DARK_AFTER + 1);
+    assert_eq!(recorded_notices(&daemon).len(), 1);
+    assert_eq!(lines, ["a2a Fern dark fern"]);
+}
+
+#[test]
+fn only_a_daemon_known_to_be_down_is_reported_without_a_second_try() {
+    for (runs, second_tries) in [(true, 1), (false, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = a2a_daemon(
+            dir.path(),
+            json!([{"name":"Fern", "did":"did:key:synthetic-fern", "url":"http://fern.example.invalid:9"}]),
+        );
+        check(
+            &daemon,
+            &|_| Ok(json!({"name":"fern", "metadata":{"ouro":{"machine":"fern"}}})),
+            &unasked,
+            &idle,
+            &no_kvm,
+            &no_doctor,
+            no_fleet(),
+        )
+        .unwrap();
+        let calls = Cell::new(0);
+        let probe = |_: &Peer| {
+            calls.set(calls.get() + 1);
+            Err("connection timed out".into())
+        };
+        for _ in 0..DARK_AFTER + 2 {
+            check(
+                &daemon,
+                &probe,
+                &|_, _| Some(runs),
+                &idle,
+                &no_kvm,
+                &no_doctor,
+                no_fleet(),
+            )
+            .unwrap();
+        }
+        assert_eq!(calls.get(), DARK_AFTER + 2 + second_tries);
+        assert_eq!(recorded_notices(&daemon).len(), 1);
+    }
+}
+
+#[test]
 fn one_local_tailscale_fault_wakes_once_without_blame_and_rearms_after_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(1_000_000));
