@@ -10,12 +10,12 @@ use ouro_sandbox::inspect_job_process as inspect_process;
 #[cfg(not(windows))]
 use ouro_sandbox::inspect_process;
 use ouro_sandbox::{
-    CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox, SandboxError,
-    SandboxSpec, booted_at, kill_tree, open_plain, try_kill_tree,
+    BackendKind, CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox,
+    SandboxError, SandboxSpec, booted_at, kill_tree, open_plain, try_kill_tree,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -96,6 +96,10 @@ pub struct JobManager {
     sandbox: Arc<Sandbox>,
     dir: PathBuf,
 }
+
+/// What an [`action_key`](ouro_core::ToolContext::action_key) starts with when the rest names the
+/// job a `shell` call is to start, for a caller that must find the job again if it is cut off.
+pub const START_AS: &str = "start-job:";
 
 /// The registry column is a signed 64-bit integer, so the token keeps 63 bits.
 fn token(raw: u64) -> u64 {
@@ -197,15 +201,16 @@ impl JobManager {
     }
 
     /// Foreground commands and jobs get the same child-only environment. A Unix job's outer
-    /// shell also records its exit code so a restarted daemon can recover it. `limit_ms` is when
-    /// Ouro stops the command, if it does: what outlives it no longer has its turn's trust.
+    /// shell also records its exit code so a restarted daemon can recover it. A held one runs
+    /// nothing until it reads a line, and nothing at all if this process ends first. `limit_ms` is
+    /// when Ouro stops the command, if it does: what outlives it no longer has its turn's trust.
     pub(crate) fn shell_command(
         &self,
         ctx: &ToolContext,
         limit_ms: Option<u64>,
         command: &str,
         cwd: &Path,
-        _exit: Option<&Path>,
+        exit: Option<(&Path, bool)>,
     ) -> Result<CommandSpec, JobError> {
         // Only the agent's command gets normal checkout modes. The job's outer shell
         // keeps the daemon's mask when it writes the exit file.
@@ -217,12 +222,13 @@ impl JobManager {
         #[cfg(windows)]
         let mut cmd = CommandSpec::windows_shell(command, cwd);
         #[cfg(not(windows))]
-        let mut cmd = if let Some(exit) = _exit {
+        let mut cmd = if let Some((exit, held)) = exit {
+            let hold = if held { "read -r go || exit; " } else { "" };
             CommandSpec::new(
                 "/bin/sh",
                 &[
                     "-c",
-                    &format!(r#"({RUN}); printf '%s' "$?" > "$2""#),
+                    &format!(r#"{hold}({RUN}) </dev/null; printf '%s' "$?" > "$2""#),
                     "ouro-job",
                     command,
                     &exit.to_string_lossy(),
@@ -237,6 +243,7 @@ impl JobManager {
         cmd.env.push(("OURO_SESSION_ID".into(), id));
         cmd.env
             .push((Trust::SHELL_ENV.into(), ctx.trust.for_shell(until_ms)));
+        cmd.held = exit.is_some_and(|(_, held)| held) && !cfg!(windows);
         Ok(cmd)
     }
 
@@ -250,17 +257,34 @@ impl JobManager {
         cwd: &Path,
         ctx: &ToolContext,
     ) -> Result<String, JobError> {
-        let id = format!("job-{}", random_hex(&OsRng, 6));
+        self.start_as(None, spec, command, cwd, ctx)
+    }
+
+    /// [`Self::start`] for a job whose id was `planned`. One already recorded isn't started again.
+    pub(crate) fn start_as(
+        &self,
+        planned: Option<&str>,
+        spec: &SandboxSpec,
+        command: &str,
+        cwd: &Path,
+        ctx: &ToolContext,
+    ) -> Result<String, JobError> {
+        let id = match planned {
+            Some(id) if self.store.get_job(id)?.is_some() => return Ok(id.into()),
+            Some(id) => id.into(),
+            None => format!("job-{}", random_hex(&OsRng, 6)),
+        };
         let job_dir = self.dir.join(&id);
         ouro_core::private_files::create_dir(&self.dir).map_err(|e| JobError::Io(e.to_string()))?;
         let log = job_dir.join("out.log");
         let exit = exit_file(&self.dir, &id);
-        let mut cmd = self.shell_command(ctx, None, command, cwd, Some(&exit))?;
-        std::fs::create_dir_all(&job_dir).map_err(|e| JobError::Io(e.to_string()))?;
         // A watch may try this again every minute.
         let undo = || {
             let _ = std::fs::remove_dir_all(&job_dir);
         };
+        // A start under this id may have been cut off before it was recorded.
+        undo();
+        std::fs::create_dir_all(&job_dir).map_err(|e| JobError::Io(e.to_string()))?;
         let mut spec = spec.clone();
         for (file, writes) in [(&exit, true), (&log, cfg!(target_os = "linux"))] {
             ouro_core::private_files::create_file(file).map_err(|e| {
@@ -271,6 +295,16 @@ impl JobManager {
                 spec = spec.writes(file);
             }
         }
+        // `docker run` gives its command no input to read, so a container isn't held. Nor is a
+        // Windows job, which runs in `cmd`.
+        let contained = !spec.unsandboxed
+            && matches!(
+                self.sandbox.select(&spec),
+                Ok(found) if matches!(found.backend, BackendKind::Container { .. })
+            );
+        let mut cmd = self
+            .shell_command(ctx, None, command, cwd, Some((&exit, !contained)))
+            .inspect_err(|_| undo())?;
         cmd.container_name = Some(format!("ouro-{id}"));
         // Its thread is made first: a job nobody could wait on is never started.
         let (started, starts) = mpsc::channel::<(Detached, Arc<Mutex<()>>)>();
@@ -319,6 +353,10 @@ impl JobManager {
             no_longer_waits(&id);
             undo();
             return Err(e.into());
+        }
+        // Recorded, so the command may run: whoever comes next can find it.
+        if let Some(mut held) = detached.child.stdin.take() {
+            let _ = held.write_all(b"go\n");
         }
         let _ = started.send((detached, finish));
         Ok(id)
@@ -541,6 +579,41 @@ mod tests {
             (JobStatus::Exited, Some(9))
         );
         assert_eq!(store.running_job_count().unwrap(), 49);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_whose_daemon_ends_before_recording_it_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        let sandbox = Arc::new(Sandbox::detect());
+        let jobs = JobManager::new(store, sandbox.clone(), dir.path());
+        let exit = dir.path().join("exit");
+        let ran = dir.path().join("ran");
+        let ctx = ToolContext {
+            bundle_id: "b".into(),
+            session_id: "s".into(),
+            trust: Trust::Own,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        };
+        for go in [false, true] {
+            let cmd = jobs
+                .shell_command(&ctx, None, "touch ran", dir.path(), Some((&exit, true)))
+                .unwrap();
+            let spec = SandboxSpec::unsandboxed("owner");
+            let log = dir.path().join("out.log");
+            let mut job = sandbox.spawn_detached(&spec, &cmd, &log).unwrap();
+            // The pipe closes as it does when the daemon ends.
+            let mut held = job.child.stdin.take().unwrap();
+            if go {
+                held.write_all(b"go\n").unwrap();
+            }
+            drop(held);
+            job.child.wait().unwrap();
+            assert_eq!((ran.exists(), exit.exists()), (go, go));
+        }
     }
 
     /// A Mac out of process slots couldn't start `ps`, and every running job was called dead.

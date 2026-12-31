@@ -5,7 +5,7 @@
 
 use crate::alarms::Names;
 use crate::fs::{Access, Place, contain, reach};
-use crate::jobs::{JobError, JobManager, mode};
+use crate::jobs::{JobError, JobManager, START_AS, mode};
 use ouro_arc::JobRecord;
 use ouro_core::exec::MAX_SHELL_TIMEOUT_MS;
 use ouro_core::redact::SecretRedactor;
@@ -239,9 +239,11 @@ impl ShellTools {
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
+            let key = ctx.action_key.as_deref();
+            let planned = key.and_then(|key| key.strip_prefix(START_AS));
             let id = self
                 .jobs
-                .start(&spec, command, &cwd, ctx)
+                .start_as(planned, &spec, command, &cwd, ctx)
                 .map_err(|e| e.to_string())?;
             return Ok(ToolOutcome::ok(
                 json!({
