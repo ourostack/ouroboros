@@ -7894,6 +7894,31 @@ pub(crate) mod tests {
             assert_eq!(found(Some(&live)), usize::from(uses_vaults));
             assert_eq!(found(None), usize::from(!uses_vaults));
         }
+
+        // One that runs and doesn't answer may be on a newer credential than the vault's.
+        let root = bundle("silent.ouro");
+        let unread = shut();
+        unread
+            .resolve("anthropic", &CredentialLookup::default())
+            .unwrap();
+        let doctor = Daemon::open(&root)
+            .unwrap()
+            .with_credentials(Arc::new(unread));
+        assert_eq!(
+            doctor_report::vault_instead_findings(&doctor, None).len(),
+            1
+        );
+        let hangs_up = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let desc = json!({"pid": std::process::id(), "token": "t", "agent": "ada",
+            "addr": hangs_up.local_addr().unwrap().to_string(), "started_at_ms": 1});
+        std::thread::spawn(move || hangs_up.incoming().for_each(drop));
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::fs::write(root.join("state/daemon.json"), desc.to_string()).unwrap();
+        let said = check(shut(), &root);
+        let text = said["text"].as_str().unwrap();
+        assert!(text.contains("didn't answer"), "{text}");
+        assert!(!text.contains(advice), "{text}");
+        assert!(doctor_report::vault_instead_findings(&doctor, None).is_empty());
     }
 
     struct Shut;

@@ -409,15 +409,24 @@ pub(crate) fn database_lock(root: &std::path::Path) -> Option<(u32, bool)> {
 const VAULT_INSTEAD: &str = "credential_from_vault_instead";
 
 /// The running daemon says which it uses, whatever this shell can read. With none running, what was
-/// read here says which one an agent would use.
+/// read here says which one an agent would use. One that runs and doesn't answer leaves it unknown.
 pub(crate) fn vault_instead_findings(daemon: &Daemon, live: Option<&Value>) -> Vec<Diagnostic> {
-    live.map_or_else(
-        || daemon.credentials().vault_instead(),
-        agents_vault_instead,
-    )
-    .iter()
-    .map(|v| vault_instead_finding(daemon.bundle().root(), v))
-    .collect()
+    let root = daemon.bundle().root();
+    let found = match live {
+        Some(live) => agents_vault_instead(live),
+        None if matches!(
+            crate::Reached::look(root, crate::SOON),
+            crate::Reached::Gone
+        ) =>
+        {
+            daemon.credentials().vault_instead()
+        }
+        None => Vec::new(),
+    };
+    found
+        .iter()
+        .map(|v| vault_instead_finding(root, v))
+        .collect()
 }
 
 /// What the running agent uses from its vault because its machine's own couldn't be read.
