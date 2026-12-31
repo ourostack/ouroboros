@@ -5,33 +5,42 @@ use std::collections::HashSet;
 use std::io;
 use std::time::{Duration, Instant};
 
-use crate::procinfo;
+use rustix::process::{Pid, Signal};
 
 /// How long one search may take. 2 s: slugger-mini-ouroboros-3740, 2026-12-30, an estimate: a
 /// search takes milliseconds, and only a machine that hardly runs us needs more.
 const SEARCH: Duration = Duration::from_secs(2);
 
-pub(super) struct Workers {
+pub struct Workers {
     root: u32,
+    identity: Option<Worker>,
     /// Everything found so far, a parent before what it started.
     known: Vec<Worker>,
     result: io::Result<()>,
 }
 
 impl Workers {
-    pub(super) fn stop(root: u32) -> Self {
+    pub fn stop(root: u32) -> Self {
         Self::stop_with(root, children)
     }
 
     fn stop_with(root: u32, mut list: impl FnMut(u32, Instant) -> io::Result<Vec<u32>>) -> Self {
         let mut workers = Self {
             root,
+            identity: None,
             known: Vec::new(),
             result: Ok(()),
         };
+        match Worker::open(root) {
+            Ok(identity) => workers.identity = identity,
+            Err(e) => workers.failed(e),
+        }
+        if workers.identity.is_none() {
+            return workers;
+        }
         for worker in workers.find(Instant::now() + SEARCH, &mut list) {
             // As for the shell, a refusal matters if the final kill is refused too.
-            let _ = workers.known[worker].signal(libc::SIGTERM);
+            let _ = workers.known[worker].signal(Signal::TERM);
         }
         workers
     }
@@ -58,13 +67,15 @@ impl Workers {
                 self.failed(e);
                 break;
             }
-            // The shell is still unreaped. For any other parent, discard the list if its
-            // pid changed hands while we were reading it.
+            // Discard the list if its parent changed hands while we were reading it.
             let pids = match list(parent, deadline) {
-                Ok(pids) => match owner.map(|worker| self.known[worker].current()) {
-                    None | Some(Ok(true)) => pids,
-                    Some(Ok(false)) => continue,
-                    Some(Err(e)) => {
+                Ok(pids) => match owner.map_or_else(
+                    || self.root_current(),
+                    |worker| self.known[worker].current(),
+                ) {
+                    Ok(true) => pids,
+                    Ok(false) => continue,
+                    Err(e) => {
                         self.failed(e);
                         continue;
                     }
@@ -103,21 +114,133 @@ impl Workers {
 
     /// Ends everything the call started. Call it before the shell's group is killed: a killed
     /// parent no longer leads to what it started.
-    pub(super) fn finish(mut self) -> io::Result<()> {
+    pub fn finish(mut self) -> io::Result<()> {
         self.catch_up();
         self.kill()
     }
 
+    fn root_current(&self) -> io::Result<bool> {
+        self.identity.as_ref().map_or(Ok(false), Worker::current)
+    }
+
+    /// Ends the original root and group as well as its discovered workers.
+    pub fn finish_tree(mut self) -> io::Result<bool> {
+        self.catch_up();
+        let group = match self.root_current() {
+            Ok(true) => signal_group(self.root, Signal::KILL),
+            Ok(false) => Ok(false),
+            Err(e) => Err(e),
+        };
+        let root = self
+            .identity
+            .as_ref()
+            .map_or(Ok(()), |worker| worker.signal(Signal::KILL));
+        self.kill().and(root).and(group)
+    }
+}
+
+fn valid_pid(pid: u32) -> io::Result<Pid> {
+    if pid <= 1 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Pid::from_raw(i32::try_from(pid).map_err(io::Error::other)?)
+        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
+
+#[cfg(target_os = "macos")]
+fn send(pid: u32, signal: Signal) -> io::Result<bool> {
+    match rustix::process::kill_process(valid_pid(pid)?, signal) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::SRCH) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn signal_group(pid: u32, signal: Signal) -> io::Result<bool> {
+    match rustix::process::kill_process_group(valid_pid(pid)?, signal) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::SRCH) => Ok(false),
+        #[cfg(target_os = "macos")]
+        Err(rustix::io::Errno::PERM) if !group_runs(pid) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn group_runs(pid: u32) -> bool {
+    libproc::processes::pids_by_type(libproc::processes::ProcFilter::ByProgramGroup { pgrpid: pid })
+        .map_or(true, |pids| {
+            pids.into_iter()
+                .any(|pid| inspect(pid).map_or(true, |info| info.is_some_and(|info| !info.zombie)))
+        })
+}
+
+struct Info {
+    #[cfg(target_os = "linux")]
+    start: u64,
+    #[cfg(target_os = "macos")]
+    start: (i64, i32),
+    parent: u32,
+    group: u32,
+    zombie: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn inspect(pid: u32) -> io::Result<Option<Info>> {
+    let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+        Err(e) if gone(&e) => {
+            std::fs::metadata("/proc/self/stat")?;
+            return Ok(None);
+        }
+        other => other?,
+    };
+    let tail = stat.rsplit(|&b| b == b')').next().unwrap_or_default();
+    let fields: Vec<_> = std::str::from_utf8(tail)
+        .map_err(io::Error::other)?
+        .split_ascii_whitespace()
+        .collect();
+    let field = |at| fields.get(at).ok_or(io::ErrorKind::InvalidData);
+    Ok(Some(Info {
+        start: field(19)?.parse().map_err(io::Error::other)?,
+        parent: field(1)?.parse().map_err(io::Error::other)?,
+        group: field(2)?.parse().map_err(io::Error::other)?,
+        zombie: *field(0)? == "Z",
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn inspect(pid: u32) -> io::Result<Option<Info>> {
+    let pid = valid_pid(pid)?;
+    match libproc::proc_pid::kproc_info_raw(pid.as_raw()) {
+        Ok(info) => Ok(Some(Info {
+            start: (info.kp_proc.p_un.tv_sec, info.kp_proc.p_un.tv_usec),
+            parent: u32::try_from(info.kp_eproc.e_ppid).map_err(io::Error::other)?,
+            group: u32::try_from(info.kp_eproc.e_pgid).map_err(io::Error::other)?,
+            zombie: info.kp_proc.p_stat == 5,
+        })),
+        Err(message) => match rustix::process::test_kill_process(pid) {
+            Err(rustix::io::Errno::SRCH) => Ok(None),
+            _ => Err(io::Error::other(message)),
+        },
+    }
+}
+
+impl Workers {
     /// Finds what was started since the first search, such as a shell's next step or its cleanup.
     /// A frozen process starts nothing, so a search that finds nothing new is complete.
     fn catch_up(&mut self) {
         let deadline = Instant::now() + SEARCH;
         // The kill that follows reports what can't be signalled.
-        let _ = procinfo::signal_group(self.root, libc::SIGSTOP);
+        if self.root_current().unwrap_or(false) {
+            let _ = signal_group(self.root, Signal::STOP);
+            if let Some(root) = &self.identity {
+                let _ = root.signal(Signal::STOP);
+            }
+        }
         let mut frozen = 0;
         loop {
             for worker in &self.known[frozen..] {
-                let _ = worker.signal(libc::SIGSTOP);
+                let _ = worker.signal(Signal::STOP);
             }
             frozen = self.known.len();
             self.find(deadline, &mut children);
@@ -130,9 +253,9 @@ impl Workers {
     fn kill(mut self) -> io::Result<()> {
         // A parent before what it started, so no shell sees its child killed and writes about it.
         for worker in std::mem::take(&mut self.known) {
-            if let Err(e) = worker.signal(libc::SIGKILL)
+            if let Err(e) = worker.signal(Signal::KILL)
                 // Linux also refuses to signal another user's process that has already ended.
-                && !procinfo::inspect(worker.pid())
+                && !inspect(worker.pid())
                     .is_ok_and(|found| found.is_none_or(|info| info.zombie))
             {
                 self.failed(e);
@@ -155,7 +278,8 @@ fn check_deadline(deadline: Instant) -> io::Result<()> {
 /// Whether this is how `/proc` says that a process has ended, before its file is opened or after.
 #[cfg(target_os = "linux")]
 fn gone(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+    error.kind() == io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
 }
 
 #[cfg(target_os = "linux")]
@@ -186,44 +310,35 @@ fn children(parent: u32, deadline: Instant) -> io::Result<Vec<u32>> {
 #[cfg(target_os = "linux")]
 struct Worker {
     pid: u32,
+    start: u64,
     fd: std::os::fd::OwnedFd,
 }
 
 #[cfg(target_os = "linux")]
 impl Worker {
     fn child(pid: u32, parent: u32) -> io::Result<Option<(Self, u32)>> {
-        use std::os::fd::FromRawFd;
-        // SAFETY: pidfd_open takes a positive pid and zero flags, and returns a new descriptor.
-        #[allow(unsafe_code)]
-        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        if raw < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(None);
-            }
-            return Err(error);
-        }
-        // SAFETY: this is the only owner of the freshly opened pidfd.
-        #[allow(unsafe_code)]
-        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) };
-        let worker = Self { pid, fd };
-        let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
-            Err(e) if gone(&e) => return Ok(None),
-            other => other?,
+        let Some(worker) = Self::open(pid)? else {
+            return Ok(None);
         };
-        // The name can contain spaces, parentheses and non-UTF-8 bytes.
-        let tail = stat.rsplit(|&b| b == b')').next().unwrap_or_default();
-        let mut fields = std::str::from_utf8(tail)
-            .map_err(io::Error::other)?
-            .split_ascii_whitespace()
-            .skip(1);
-        let mut number = || {
-            fields
-                .next()
-                .and_then(|f| f.parse::<u32>().ok())
-                .ok_or(io::ErrorKind::InvalidData)
+        Ok(inspect(pid)?
+            .filter(|info| info.parent == parent && info.start == worker.start)
+            .map(|info| (worker, info.group)))
+    }
+
+    fn open(pid: u32) -> io::Result<Option<Self>> {
+        let fd = match rustix::process::pidfd_open(
+            valid_pid(pid)?,
+            rustix::process::PidfdFlags::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::SRCH) => return Ok(None),
+            Err(e) => return Err(e.into()),
         };
-        Ok((number()? == parent).then_some((worker, number()?)))
+        Ok(inspect(pid)?.map(|info| Self {
+            pid,
+            start: info.start,
+            fd,
+        }))
     }
 
     fn pid(&self) -> u32 {
@@ -231,68 +346,36 @@ impl Worker {
     }
 
     fn current(&self) -> io::Result<bool> {
-        match self.send(0) {
-            // It runs as another user.
-            Err(e) if e.raw_os_error() == Some(libc::EPERM) => Ok(true),
-            other => other,
-        }
+        Ok(inspect(self.pid)?.is_some_and(|info| info.start == self.start))
     }
 
-    fn signal(&self, signal: i32) -> io::Result<()> {
-        self.send(signal).map(|_| ())
-    }
-
-    fn send(&self, signal: i32) -> io::Result<bool> {
-        use std::os::fd::AsRawFd;
-        // SAFETY: the owned pidfd identifies this worker even after reparenting or pid reuse.
-        #[allow(unsafe_code)]
-        let ret = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                self.fd.as_raw_fd(),
-                signal,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        };
-        if ret < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(false);
-            }
-            return Err(error);
+    fn signal(&self, signal: Signal) -> io::Result<()> {
+        match rustix::process::pidfd_send_signal(&self.fd, signal) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(e) => Err(e.into()),
         }
-        Ok(true)
     }
 }
 
 #[cfg(target_os = "macos")]
 fn children(parent: u32, deadline: Instant) -> io::Result<Vec<u32>> {
-    // SAFETY: a null buffer requests the space needed, in pids.
-    #[allow(unsafe_code)]
-    let count = unsafe { libc::proc_listchildpids(parent as i32, std::ptr::null_mut(), 0) };
+    let pids = libproc::processes::pids_by_type(libproc::processes::ProcFilter::ByParentProcess {
+        ppid: parent,
+    })?;
     check_deadline(deadline)?;
-    let mut pids = vec![0u32; usize::try_from(count).map_err(io::Error::other)?];
-    let size = std::mem::size_of_val(pids.as_slice());
-    // SAFETY: `pids` has space for exactly `size` bytes. The result counts pids, not bytes.
-    #[allow(unsafe_code)]
-    let found =
-        unsafe { libc::proc_listchildpids(parent as i32, pids.as_mut_ptr().cast(), size as i32) };
-    check_deadline(deadline)?;
-    pids.truncate(usize::try_from(found).map_err(io::Error::other)?);
     Ok(pids)
 }
 
 #[cfg(target_os = "macos")]
 struct Worker {
     pid: u32,
-    start: [u8; 16],
+    start: (i64, i32),
 }
 
 #[cfg(target_os = "macos")]
 impl Worker {
     fn child(pid: u32, parent: u32) -> io::Result<Option<(Self, u32)>> {
-        Ok(procinfo::kernel_info(pid)?
+        Ok(inspect(pid)?
             .filter(|info| info.parent == parent)
             .map(|info| {
                 let start = info.start;
@@ -300,17 +383,25 @@ impl Worker {
             }))
     }
 
+    fn open(pid: u32) -> io::Result<Option<Self>> {
+        valid_pid(pid)?;
+        Ok(inspect(pid)?.map(|info| Self {
+            pid,
+            start: info.start,
+        }))
+    }
+
     fn pid(&self) -> u32 {
         self.pid
     }
 
     fn current(&self) -> io::Result<bool> {
-        Ok(procinfo::kernel_info(self.pid)?.is_some_and(|info| info.start == self.start))
+        Ok(inspect(self.pid)?.is_some_and(|info| info.start == self.start))
     }
 
-    fn signal(&self, signal: i32) -> io::Result<()> {
+    fn signal(&self, signal: Signal) -> io::Result<()> {
         if self.current()? {
-            procinfo::send(i32::try_from(self.pid).map_err(io::Error::other)?, signal)?;
+            send(self.pid, signal)?;
         }
         Ok(())
     }
@@ -369,7 +460,7 @@ fn partial_discovery_still_stops_the_known_worker() -> io::Result<()> {
     assert!(unrelated_alive && control_status.success());
     assert_eq!(
         status.signal(),
-        Some(libc::SIGKILL),
+        Some(Signal::KILL.as_raw()),
         "known worker escaped cleanup"
     );
     Ok(())

@@ -1228,16 +1228,24 @@ pub fn own_process_group(_cmd: &mut Command) {}
 /// Stops the group even when the launcher exited but its children kept the pipes open.
 #[cfg(unix)]
 pub fn kill_group(pid: u32) {
-    let group = format!("-{pid}");
-    for kill in ["/bin/kill", "/usr/bin/kill"] {
-        let sent = Command::new(kill)
-            .args(["-s", "KILL", "--", &group])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if sent.is_ok_and(|status| status.success()) {
-            return;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let _ = crate::process_tree::Workers::stop(pid).finish_tree();
+        return;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let group = format!("-{pid}");
+        for kill in ["/bin/kill", "/usr/bin/kill"] {
+            let sent = Command::new(kill)
+                .args(["-s", "KILL", "--", &group])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if sent.is_ok_and(|status| status.success()) {
+                return;
+            }
         }
     }
 }

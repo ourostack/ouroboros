@@ -40,7 +40,7 @@ impl Running {
                 .take(),
         );
         #[cfg(unix)]
-        procinfo::kill_group(self.pid);
+        crate::exec::kill_tree(self.pid, None);
         if let Some(container) = &self.container {
             remove_container(container);
         }
@@ -182,7 +182,9 @@ pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> usize {
                 continue;
             };
             if found.is_some_and(|p| p.start_token != 0 && command["start"] == p.start_token) {
-                procinfo::kill_group(pid);
+                if crate::exec::try_kill_tree(pid, None).is_err() {
+                    continue;
+                }
                 stopped += 1;
             }
         }
