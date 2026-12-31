@@ -1332,6 +1332,7 @@ fn blocked() -> Reply {
         fallback: ouro_core::ModelFallback {
             from: "claude-opus-5.6".into(),
             to: "claude-opus-5".into(),
+            answered: false,
         },
     })
 }
@@ -1369,6 +1370,12 @@ fn a_blocked_turn_goes_once_and_unchanged_to_the_older_model_which_says_so() {
         asked,
         [false, false, true, true],
         "the rest of the turn stays with it"
+    );
+    let handed: Vec<_> = seen.iter().map(ModelRequest::is_handed_over).collect();
+    assert_eq!(
+        handed,
+        [false, false, true, false],
+        "only that request is the blocked one"
     );
     let mut again = seen[2].clone();
     assert_eq!(again.fallback.take().unwrap().to, "claude-opus-5");

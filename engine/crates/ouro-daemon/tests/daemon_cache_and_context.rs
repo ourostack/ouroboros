@@ -586,6 +586,69 @@ fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() 
     assert_eq!(attr(&usage_events[0], "trimmed_messages"), 3);
 }
 
+fn blocked() -> ModelError {
+    ModelError::RefusedForNow {
+        category: "cyber".into(),
+        fallback: ouro_core::ModelFallback {
+            from: "claude-opus-5.6".into(),
+            to: "claude-opus-5".into(),
+            answered: false,
+        },
+    }
+}
+
+/// The older model gets the blocked request whole or not at all, and the chat keeps its history.
+#[test]
+fn a_blocked_request_too_long_for_the_older_model_stays_blocked_and_uncut() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = three_of_five_go(dir.path());
+    seed_history(&root, "ledger", &earlier_turns(6_000));
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|n, _| match n {
+        0 => Err(blocked()),
+        1 => Err(overflow()),
+        _ => reply("must not run", Usage::default()),
+    });
+    let report = d
+        .run_turn(&turn("ledger", "Which store?", "k1"), model.as_ref())
+        .unwrap();
+    assert_eq!(report.status, "refused");
+    assert_eq!(model.requests(Call::Loop).len(), 2);
+    assert!(events(&d, "context_overflow_retry").is_empty());
+    let saved = unmarked(&saved_history(&root, "ledger"));
+    assert!(saved.contains("keep the ledger in SQLite"));
+}
+
+/// Once the older model has answered, a later step that grows too long is cut to fit as any is.
+#[test]
+fn a_turn_the_older_model_took_over_is_cut_to_fit_and_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = three_of_five_go(dir.path());
+    seed_history(&root, "ledger", &earlier_turns(6_000));
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(ReportTool { len: 40 }));
+    let model = Scripted::new(|n, _| match n {
+        0 => Err(blocked()),
+        1 => tool_call("r1", "fetch_report", Usage::default()),
+        2 => Err(overflow()),
+        _ => reply("Batch 7.", Usage::default()),
+    });
+    let report = d
+        .run_turn(&turn("ledger", "Which store?", "k1"), model.as_ref())
+        .unwrap();
+    assert_completed(&report);
+    assert!(report.text.starts_with("Batch 7."), "{}", report.text);
+    assert!(
+        report.text.contains("Answered by Claude Opus 5,"),
+        "{}",
+        report.text
+    );
+    assert_eq!(report.overflow_retries, 1);
+    let calls = model.requests(Call::Loop);
+    assert_eq!(calls.len(), 4);
+    assert!(calls[1..].iter().all(|r| r.fallback.is_some()));
+}
+
 /// Nora's request, a long listing the agent then read, and the answer she got.
 fn noras_request_and_a_listing() -> Vec<Message> {
     vec![

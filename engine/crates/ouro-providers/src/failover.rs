@@ -308,7 +308,8 @@ impl ModelExecutor for FailoverChain {
         for (i, entry) in self.state.entries.iter().enumerate() {
             let mut req = request.clone();
             req.model = entry.model.clone();
-            if req.may_ask(&entry.model).is_err() {
+            if let Err(why) = req.may_ask(&entry.model) {
+                last.get_or_insert(why);
                 continue;
             }
             let asked = Some(self.state.clock.now_ms());

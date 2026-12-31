@@ -1086,6 +1086,10 @@ pub struct ModelRequest {
 pub struct ModelFallback {
     pub from: String,
     pub to: String,
+    /// Whether it has answered in this turn. Until then it gets the blocked request whole or not at
+    /// all; from then on its requests may be cut to fit like any other.
+    #[serde(default)]
+    pub answered: bool,
 }
 
 impl ModelFallback {
@@ -1117,6 +1121,11 @@ fn model_name(id: &str) -> String {
 }
 
 impl ModelRequest {
+    /// Whether this is the blocked request itself, which nothing may shorten.
+    pub fn is_handed_over(&self) -> bool {
+        self.fallback.as_ref().is_some_and(|f| !f.answered)
+    }
+
     /// Whether a lane may ask its model `model` for this. Once a turn has a fallback, only the
     /// provider that blocked it may, or the answer would carry another model's name.
     pub fn may_ask(&self, model: &str) -> Result<(), ModelError> {
