@@ -7,6 +7,28 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal};
 
+/// Observes an exit without releasing the leader's PID before its group is stopped.
+pub fn try_wait(child: &mut std::process::Child) -> io::Result<Option<std::process::ExitStatus>> {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    use std::os::unix::process::ExitStatusExt;
+    let status = match waitid(
+        WaitId::Pid(valid_pid(child.id())?),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    ) {
+        Ok(status) => status,
+        Err(rustix::io::Errno::CHILD) => return child.try_wait(),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(status.map(|status| {
+        std::process::ExitStatus::from_raw(match status.exit_status() {
+            Some(code) => code << 8,
+            None => {
+                status.terminating_signal().unwrap_or(0) | if status.dumped() { 128 } else { 0 }
+            }
+        })
+    }))
+}
+
 /// How long one search may take. 2 s: slugger-mini-ouroboros-3740, 2026-12-30, an estimate: a
 /// search takes milliseconds, and only a machine that hardly runs us needs more.
 const SEARCH: Duration = Duration::from_secs(2);
@@ -396,10 +418,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let survivor = inspect(pid).unwrap().is_some_and(|info| !info.zombie);
-        if let Some(worker) = Worker::open(pid).unwrap() {
-            worker.signal(Signal::KILL).unwrap();
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // On a failed proof, wait for the finite fixture; never reopen a PID to retire it.
+        let deadline = Instant::now() + Duration::from_secs(14);
         while inspect(pid).unwrap().is_some_and(|info| !info.zombie) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
