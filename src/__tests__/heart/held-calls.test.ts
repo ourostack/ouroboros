@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { APPROVAL_TERMINAL_TEXT } from "../../heart/session-events"
-import { heldCallsNotRun, heldCallsReminder, neverRan } from "../../heart/held-calls"
+import { heldCallsNotRun as heldCallsNotRunIn, heldCallsReminder, neverRan } from "../../heart/held-calls"
+import { FLOW_TOOL_REFUSALS } from "../../repertoire/tools-flow"
 
 const HELD = neverRan("held: they've had nothing from you for 20s (code: speak-first)")
 
@@ -11,6 +12,7 @@ function batch(...calls: Array<[name: string, args: string, result: string]>): a
     ...calls.map(([, , result], index) => ({ role: "tool", tool_call_id: `call_${index}`, content: result })),
   ]
 }
+const heldCallsNotRun = (messages: any[]) => heldCallsNotRunIn(messages, (name) => name !== "read_file")
 const names = (messages: any[]) => heldCallsNotRun(messages).map((entry) => entry.shown)
 
 describe("held calls that never ran", () => {
@@ -31,6 +33,17 @@ describe("held calls that never ran", () => {
     const held = batch(["set_priority", '{"tv":1}', HELD])
     expect(names([...held, ...batch(["set_priority", '{"tv":1}', neverRan("another call was refused")])])).toHaveLength(1)
     expect(names([...held, ...held])).toHaveLength(1)
+  })
+
+  it("counts a change a newer message came before, until it's made again, and leaves a lookup alone", () => {
+    const stopped = batch(["set_priority", '{"tv":1}', FLOW_TOOL_REFUSALS.newerMessageFirst], ["read_file", '{"path":"a"}', FLOW_TOOL_REFUSALS.newerMessageFirst])
+    expect(heldCallsNotRun(stopped).map(({ shown, overtaken }) => [shown, overtaken])).toEqual([['set_priority {"tv":1}', true]])
+    expect(names([...stopped, ...batch(["set_priority", '{"tv":1}', "ok"])])).toEqual([])
+  })
+
+  it("keeps a lookup held until the agent spoke when a newer message then came before it", () => {
+    const held = batch(["read_file", '{"path":"a"}', HELD])
+    expect(heldCallsNotRun([...held, ...batch(["read_file", '{"path":"a"}', FLOW_TOOL_REFUSALS.newerMessageFirst])]).map(({ overtaken }) => overtaken)).toEqual([false])
   })
 
   it("drops a call the person said no to, and never shows it as something that ran", () => {
