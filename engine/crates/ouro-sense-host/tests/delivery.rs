@@ -2214,33 +2214,41 @@ fn a_send_finished_after_a_restart_is_not_called_arrived_beyond_what_its_receipt
     }
 }
 
-/// The host restarts in the middle of one, and the sense knows how far it got.
+/// The host restarts in the middle of one, and the sense knows how far it got, or that a part's
+/// answer was lost.
 #[test]
 fn a_send_cut_off_by_a_host_restart_tells_the_agent_what_did_not_arrive() {
-    let (rig, turns) = rig_and_turns();
-    // Sent from a thread, whose turns read the notes of the chat it is in.
-    let key = "tool:send_message:chat-dm:home#t9:1:d";
-    stuck_on(&rig, "chat-dm", key, now_ms());
-    let sense = Scripted::new(|p, _| {
-        if p.kind != OutboundKind::Message {
-            return Ok(());
-        }
-        let mut e = RpcError::new(code::TERMINAL, "notes.pdf arrived; map.png did not.");
-        e.data = Some(serde_json::json!({"partial": true}));
-        Err(e)
-    });
-    let client = connect_scripted(&rig, sense);
-    for conv in ["c1", "home"] {
-        let read = hears(
-            &rig,
-            &client,
-            &turns,
-            conv,
+    for (code, how_far, advice) in [
+        (
+            code::TERMINAL,
             "notes.pdf arrived; map.png did not",
-        );
-        assert!(read.contains("send only what didn't arrive"), "{read}");
+            "send only what didn't arrive",
+        ),
+        (
+            code::UNCONFIRMED,
+            "The text didn't get an answer, so it may have arrived",
+            "Check the chat, then send only what isn't there",
+        ),
+    ] {
+        let (rig, turns) = rig_and_turns();
+        // Sent from a thread, whose turns read the notes of the chat it is in.
+        let key = "tool:send_message:chat-dm:home#t9:1:d";
+        stuck_on(&rig, "chat-dm", key, now_ms());
+        let sense = Scripted::new(move |p, _| {
+            if p.kind != OutboundKind::Message {
+                return Ok(());
+            }
+            let mut e = RpcError::new(code, how_far);
+            e.data = Some(serde_json::json!({"partial": true}));
+            Err(e)
+        });
+        let client = connect_scripted(&rig, sense);
+        for conv in ["c1", "home"] {
+            let read = hears(&rig, &client, &turns, conv, how_far);
+            assert!(read.contains(advice), "{read}");
+        }
+        let sent = rig.store.get_side_effect(key).unwrap().unwrap();
+        assert_eq!(sent.status, SideEffectStatus::Unknown);
+        client.shutdown();
     }
-    let sent = rig.store.get_side_effect(key).unwrap().unwrap();
-    assert_eq!(sent.status, SideEffectStatus::Unknown);
-    client.shutdown();
 }
