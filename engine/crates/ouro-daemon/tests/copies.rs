@@ -2001,9 +2001,10 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
     let out = Command::new("git")
         .arg("--git-dir")
         .arg(w.dir.path().join("remote.git"))
-        .args(["--git-dir=.", "log", "--all", "--format=%ae %ce%n%B"])
+        .args(["log", "--all", "--format=%ae %ce%n%B"])
         .output()
         .unwrap();
+    assert!(out.status.success(), "{out:?}");
     let said = String::from_utf8(out.stdout).unwrap();
     assert!(said.len() > 100);
     assert!(said.contains("twin@work twin@work") && !said.contains("localhost"));
@@ -2030,7 +2031,7 @@ fn notes_kept(w: &World, machine: &str) -> usize {
     let out = Command::new("git")
         .arg("--git-dir")
         .arg(w.root(machine).join("state/copies.git"))
-        .args(["--git-dir=.", "cat-file", "--batch-all-objects"])
+        .args(["cat-file", "--batch-all-objects"])
         .arg("--batch-check=%(objecttype)")
         .output()
         .unwrap();
@@ -2044,7 +2045,7 @@ fn a_copy_whose_bundle_is_a_partial_clone_drops_old_notes_but_not_right_after_it
     let w = World::new();
     git(
         &w.dir.path().join("remote.git"),
-        &["--git-dir=.", "config", "uploadpack.allowFilter", "true"],
+        &["config", "uploadpack.allowFilter", "true"],
     );
     let set = |on: &str, value: &str| git(&w.root("mini"), &["config", on, value]);
     set("remote.origin.promisor", "true");
@@ -2053,7 +2054,7 @@ fn a_copy_whose_bundle_is_a_partial_clone_drops_old_notes_but_not_right_after_it
     w.pass(2 * MINUTE, &[&first, &other]);
     // What an earlier build left: packs marked as a partial clone's.
     let repo = w.root("mini").join("state/copies.git");
-    git(&repo, &["--git-dir=.", "repack", "-adq"]);
+    git(&repo, &["repack", "-adq"]);
     let packs = std::fs::read_dir(repo.join("objects/pack")).unwrap();
     for pack in packs.map(|f| f.unwrap().path()) {
         if pack.extension().is_some_and(|e| e == "pack") {
