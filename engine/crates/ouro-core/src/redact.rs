@@ -185,20 +185,37 @@ fn pattern(re: &str) -> Option<Regex> {
     Regex::new(re).ok()
 }
 
+/// A slash, however many times it was escaped: text inside other text can write it `\/`, `\\/` or
+/// `\u002F`.
+const ONE_SLASH: &str = r"(?:\\*/|\\+u002f)";
+
 /// Where a link's address ends and its path or query starts, for the patterns below.
-const ADDRESS: &str =
-    r#"\b((?:[a-z][a-z0-9+.\-]*://[^\s/?\#"'<>`\\|()]+|(?:[a-z0-9\-]+\.)+[a-z]{2,}(?::\d+)?))"#;
+static ADDRESS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"\b((?:[a-z][a-z0-9+.\-]*:{ONE_SLASH}{{2}}[^\s/?\#"'<>`\\|()]+|(?:[a-z0-9\-]+\.)+[a-z]{{2,}}(?::\d+)?))"#
+    )
+});
 
 /// A link up to its query: its address, then its path and anything after a `#`.
-static LINK: LazyLock<Option<Regex>> =
-    LazyLock::new(|| pattern(&format!(r#"(?i){ADDRESS}([/\#][^\s?"'<>`\\|()]*)"#)));
+static LINK: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    let address = &*ADDRESS;
+    pattern(&format!(
+        r#"(?i){address}((?:{ONE_SLASH}|\#)(?:[^\s?"'<>`\\|()]|{ONE_SLASH})*)"#
+    ))
+});
 
 /// A link with a query: its address, everything up to the `#` after the query, and what follows.
 static AFTER_QUERY: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    let address = &*ADDRESS;
+    // `&` and `=` can be escaped as `\u0026` and `\u003D`.
     pattern(&format!(
-        r#"(?i){ADDRESS}([^\s\#?"'<>`\\|()]*\?[^\s\#"'<>`\\|()]*)(\#[^\s"'<>`\\|()]*)"#
+        r#"(?i){address}((?:[^\s\#?"'<>`\\|()]|{ONE_SLASH})*\?(?:[^\s\#"'<>`\\|()]|{ONE_SLASH}|\\+u00(?:26|3d))*)(\#(?:[^\s"'<>`\\|()]|{ONE_SLASH})*)"#
     ))
 });
+
+/// What a link with a scheme starts with.
+static SCHEME: LazyLock<Option<Regex>> =
+    LazyLock::new(|| pattern(&format!("(?i)[a-z]*:{ONE_SLASH}{{2}}")));
 
 /// A link with its slashes percent-encoded, as inside another one's query: its address, then its
 /// path.
@@ -208,7 +225,7 @@ static LINK_INSIDE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     )
 });
 
-static SLASH: LazyLock<Option<Regex>> = LazyLock::new(|| pattern(r"[/\#]"));
+static SLASH: LazyLock<Option<Regex>> = LazyLock::new(|| pattern(&format!(r"(?i){ONE_SLASH}|\#")));
 static SLASH_INSIDE: LazyLock<Option<Regex>> =
     LazyLock::new(|| pattern(r"(?i)%(?:25)*(?:2f|23|3f)"));
 
@@ -295,20 +312,54 @@ pub fn hide_link_keys(text: &str) -> String {
         format!("{}{shown}", &link[1])
     });
     let text = after.replace_all(&text, |link: &Captures<'_>| {
-        let shown = hide_in_path(&link[1], &link[3], slash);
+        let before = &text[..link.get(0).map_or(0, |all| all.start())];
+        let (_, address) = address_after(before, &link[1]);
+        let shown = hide_in_path(address, &link[3], slash);
         format!("{}{}{shown}", &link[1], &link[2])
     });
     let shown = link.replace_all(&text, |link: &Captures<'_>| {
         let before = &text[..link.get(0).map_or(0, |all| all.start())];
+        let (escaped_slash, address) = address_after(before, &link[1]);
+        let one_slash = match escaped_slash {
+            true => without_slash(before.trim_end_matches('\\')).is_none(),
+            false => without_slash(before).is_some_and(|rest| without_slash(rest).is_none()),
+        };
+        let scheme = address
+            .split_once(':')
+            .is_some_and(|(_, rest)| !rest.starts_with(|c: char| c.is_ascii_digit()));
         // A folder on this machine can be named like a site: `/Users/sam/notes.app/`, `ada.ouro/`.
-        let folder = !link[1].contains("://")
-            && (before.ends_with('/') && !before.ends_with("//") || link[1].ends_with(".ouro"));
-        if folder {
+        if !scheme && (one_slash || address.ends_with(".ouro")) {
             return link[0].to_string();
         }
-        format!("{}{}", &link[1], hide_in_path(&link[1], &link[2], slash))
+        format!("{}{}", &link[1], hide_in_path(address, &link[2], slash))
     });
     shown.into_owned()
+}
+
+/// `address` without the end of an escape that reads as its start, as in `\nplans.example` or
+/// `\u002Fplans.example`, and whether that was a slash. `before` is the text up to it.
+fn address_after<'a>(before: &str, address: &'a str) -> (bool, &'a str) {
+    if !before.ends_with('\\') {
+        return (false, address);
+    }
+    for slash in ["u002f", "u002F"] {
+        if let Some(rest) = address.strip_prefix(slash) {
+            return (true, rest);
+        }
+    }
+    let rest = address.strip_prefix(['n', 'r', 't']);
+    (false, rest.unwrap_or(address))
+}
+
+/// `text` without the slash it ends with, escaped or not.
+fn without_slash(text: &str) -> Option<&str> {
+    if let Some(rest) = text.strip_suffix('/') {
+        return Some(rest.trim_end_matches('\\'));
+    }
+    let rest = text
+        .strip_suffix("u002f")
+        .or_else(|| text.strip_suffix("u002F"))?;
+    rest.ends_with('\\').then(|| rest.trim_end_matches('\\'))
 }
 
 /// The first `chars` characters of `text`, or fewer so that no link's key is cut: what is left of
@@ -337,11 +388,10 @@ pub fn cut_before_key(text: &str, chars: usize) -> &str {
     let same = same.map(|(c, _)| c.len_utf8()).sum::<usize>();
     let left = kept.strip_suffix(&shown[same..]).map_or(0, str::len);
     // Links joined by commas read as one, so what follows the cut can change how earlier ones read.
-    let link = kept.rfind("://").map_or(0, |colon| {
-        kept[..colon]
-            .trim_end_matches(|c: char| c.is_ascii_alphabetic())
-            .len()
-    });
+    let link = SCHEME
+        .as_ref()
+        .and_then(|scheme| scheme.find_iter(kept).last())
+        .map_or(0, |link| link.start());
     let left = left.max(link);
     &text[..at + left]
 }
@@ -363,7 +413,9 @@ pub fn hide_link_keys_in(value: &Value) -> Value {
 /// `path` with its keys hidden, its parts parted by `slash`. `address` is what the link has before
 /// its path.
 fn hide_in_path(address: &str, path: &str, slash: &Regex) -> String {
-    let address = percent_decoded(address);
+    let address = percent_decoded(address)
+        .replace("\\u002f", "/")
+        .replace("\\u002F", "/");
     let host = address.rsplit(['/', '@']).next().unwrap_or(&address);
     let host = host.split(':').next().unwrap_or(host).to_lowercase();
     let on = |sites: &[&str]| {
@@ -680,6 +732,8 @@ mod link_key_tests {
             format!("Subscribe to {link}/feed.ics today"),
             format!("{link},{link},{link}"),
             format!("{{\"a\":\"{link}\",\"b\":\"{link}\"}}"),
+            format!("{link},{link}").replace('/', r"\/"),
+            format!("Said {{\"a\":\"{link}\"}}").replace('/', r"\\/"),
         ] {
             // Read as text, not as JSON, which a cut no longer is.
             let hidden = text.replace(KEY, LINK_KEY);
@@ -758,6 +812,41 @@ mod link_key_tests {
         assert_eq!(hide_link_keys(&row(KEY)), row(LINK_KEY));
         let spaced = format!("{{ \"text\": \"\\n{doc}\" }}");
         assert_eq!(hide_link_keys(&spaced), spaced);
+    }
+
+    /// A tool's reply can quote JSON in a sentence, and JSON can hold more of it as text.
+    #[test]
+    fn a_link_with_escaped_slashes_loses_its_key_and_nothing_else() {
+        let doc = "docs.google.com/document/d/1q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQd7/edit";
+        let commit = "https://github.com/o/r/commit/852aed40b1c2d3e4f5a60718293a4b5c6d7e8f90";
+        let folder = "/Users/sam/notes.app/9f3b07c2e85d41a6b07e2c94d1f8365a.json";
+        for slash in [r"\/", r"\\/", r"\\\\/", r"\u002F", r"\\u002f"] {
+            for text in [
+                "It said {\"url\":\"https://plans.example/s/KEY\"} and stopped",
+                r#"It said {\"url\":\"https://plans.example/s/KEY\",\"n\":1}"#,
+                r"Two: https://plans.example/s/KEY\nplans.example/s/KEY/week\nand a\/b",
+                "webcal://plans.example/KEY.ics, plans.example/s/KEY/week?day=2#top",
+                "See //plans.example/s/KEY",
+                "https://plans.example/a?b=1&c=/d#/invite/KEY",
+                "https://go.example/?to=https://plans.example/s/KEY&x=1",
+                "https://sam:pw@plans.example:8080/s/KEY",
+                "https://share.example/3f2b8c1e-5d47-4a90-b6e2-71c09d8f4a35",
+                &format!(r"Read https://{doc} or \n{doc}"),
+                &format!("Commit {commit}, folder {folder}"),
+            ] {
+                let text = text.replace('/', slash);
+                let shown = hide_link_keys(&text.replace("KEY", KEY));
+                let hidden = text
+                    .replace("KEY", LINK_KEY)
+                    .replace("3f2b8c1e-5d47-4a90-b6e2-71c09d8f4a35", LINK_KEY);
+                assert_eq!(shown, hidden);
+                assert_eq!(hide_link_keys(&shown), shown);
+                let text = text.replace("KEY", KEY);
+                assert_eq!(SecretRedactor::new().redact(&text), text);
+            }
+        }
+        let query = format!(r"https:\u002F\u002Fplans.example\u002Fa?b\u003D1\u0026c\u003D2#{KEY}");
+        assert_eq!(hide_link_keys(&query), query.replace(KEY, LINK_KEY));
     }
 
     #[test]
