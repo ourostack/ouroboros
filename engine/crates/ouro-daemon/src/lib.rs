@@ -14,6 +14,7 @@ pub mod hands;
 pub mod heart;
 pub mod installation;
 pub mod interruptions;
+mod left_out;
 pub mod local_time;
 pub mod mcp_bridge;
 pub mod models;
@@ -1938,16 +1939,14 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
     ) -> std::result::Result<ModelStream, ModelError> {
         // Keep completed effects in the audit history without exposing a refused span to
         // media materialization, a different executor, or a new turn in the same session.
-        let filtered = request
-            .messages
-            .iter()
-            .any(|m| m.removed.as_deref() == Some(resume::REFUSED))
-            .then(|| {
-                let mut sent = request.clone();
-                sent.messages
-                    .retain(|m| m.removed.as_deref() != Some(resume::REFUSED));
-                sent
-            });
+        let filtered = request.messages.iter().any(resume::is_refused).then(|| {
+            let mut sent = request.clone();
+            for blocked in (sent.messages.iter_mut()).filter(|m| resume::is_refused(m)) {
+                // Its place and why it is empty are what the model is told.
+                blocked.content.clear();
+            }
+            sent
+        });
         let request = filtered.as_ref().unwrap_or(request);
         let mut handles = request.messages.iter().flat_map(Message::media_handles);
         if handles.next().is_none() {
@@ -6351,7 +6350,12 @@ impl Daemon {
             .mcp_tools
             .call(friends_living::FRIENDS_SERVER, "perceive", args)?
             .ok()?;
-        friends_living::picture(&result)
+        let reply = req.reply_to.as_ref()?;
+        let transport = req.transport.as_deref().unwrap_or(&reply.sense);
+        let blocked = (self.arc_store().ok()?)
+            .last_refusal(transport, &reply.conversation_id)
+            .ok()?;
+        friends_living::picture(&result, blocked, self.clock.now_ms())
     }
 
     /// Tells friends everyone who is in the group `req` came from, so its picture has the people who
@@ -8907,8 +8911,11 @@ mod approval_durability_tests {
             .iter()
             .find(|item| item["id"] == note.get().unwrap().as_str())
             .unwrap();
-        assert_eq!(entry["kind"], "steer_delivered");
-        assert_eq!(entry["text"], "[guidance for a refused turn]");
+        assert_eq!(entry["kind"], "steer_blocked");
+        assert_eq!(
+            entry["text"],
+            "[words left out: the model provider blocked the turn that held this]"
+        );
     }
 
     #[test]

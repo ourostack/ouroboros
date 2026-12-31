@@ -418,6 +418,41 @@ fn refusal_during_recovery_closes_an_exhausted_attempt() {
     client.shutdown();
 }
 
+/// Somebody with half an answer is told that the rest isn't coming. In a group, only whoever wrote
+/// to the agent is.
+#[test]
+fn whoever_was_waiting_hears_that_the_provider_blocked_the_turn() {
+    let direct = || inbound("chat-dm", OWNER_CHAT, "alice-ext", "one", "hello");
+    let overheard = || in_group("chat-orchard", "one", "lovely weather");
+    let mentioned = || {
+        let mut p = overheard();
+        p.transport_meta["bot_mentioned"] = json!(true);
+        p
+    };
+    for (message, already_sent, told) in [
+        (direct(), false, true),
+        (direct(), true, true),
+        (mentioned(), false, true),
+        (overheard(), false, false),
+        (overheard(), true, true),
+    ] {
+        let rig = rig_with(
+            FnRunner::new(move |_, _| TurnReply::Refused {
+                reason: "safety".into(),
+                already_sent,
+            }),
+            |_| {},
+        );
+        let (client, rec) = connected(&rig);
+        client.send_inbound(&message).unwrap();
+        assert!(rig.host.wait_idle(T));
+        assert!(rig.store.turn_refused("chat:chat-dm:one").unwrap());
+        let texts = rec.texts();
+        assert_eq!(texts.len(), usize::from(told), "{already_sent} {texts:?}");
+        client.shutdown();
+    }
+}
+
 #[test]
 fn a_model_refusal_answers_once_without_recovery_or_an_owed_replay() {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -467,7 +502,7 @@ fn a_model_refusal_answers_once_without_recovery_or_an_owed_replay() {
 }
 
 #[test]
-fn a_refused_turn_does_not_double_answer_or_invent_delivery_on_a_broken_link() {
+fn a_refused_turn_tells_once_and_invents_no_delivery_on_a_broken_link() {
     for already_sent in [true, false] {
         let rig = rig_with(
             FnRunner::new(move |_, _| TurnReply::Refused {
@@ -482,7 +517,7 @@ fn a_refused_turn_does_not_double_answer_or_invent_delivery_on_a_broken_link() {
             .send_inbound(&inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "hi"))
             .unwrap();
         assert!(rig.host.wait_idle(T));
-        assert_eq!(rec.texts().is_empty(), already_sent);
+        assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
         let outbound = rig.store.get_side_effect("out:chat:chat-dm:b1:1").unwrap();
         assert!(outbound.is_none_or(|r| r.receipt.is_none()));
         assert!(rig.store.turn_refused("chat:chat-dm:b1").unwrap());

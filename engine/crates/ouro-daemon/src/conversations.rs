@@ -105,7 +105,7 @@ impl Daemon {
                 detail: "cannot check turn refusals without a readable state/ouro.db".into(),
             });
         }
-        messages.retain(|m| m.removed.as_deref() != Some(resume::REFUSED));
+        messages.retain(|m| !resume::is_refused(m));
         Ok(messages)
     }
 

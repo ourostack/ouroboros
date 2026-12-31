@@ -14,6 +14,7 @@
 
 mod backoff;
 mod backup;
+mod blocked;
 mod bundle;
 mod error;
 mod export;
@@ -46,6 +47,7 @@ pub use backoff::{
 pub use backup::{
     BACKUPS_DIR, BackupReceipt, DEFAULT_BACKUP_KEEP, MAX_BACKUP_KEEP, OnlineBackupReceipt,
 };
+pub use blocked::BlockedRuns;
 pub use bundle::{
     ENGINE_V2, RollbackReceipt, assert_state_ignored, rollback_to_v1, update_bundle_runtime_version,
 };

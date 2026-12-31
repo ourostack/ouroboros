@@ -3886,20 +3886,16 @@ impl Host {
                     })
                     .transpose();
                 let reason = ouro_core::ModelError::refusal_category(&reason).unwrap_or("refusal");
-                let (mut joined, notes): (Vec<String>, _) = lock(&self.inner.convs)
-                    .get(ck)
-                    .map(|c| {
-                        (
-                            c.turn
-                                .absorbed
-                                .iter()
-                                .filter(|j| !j.is_handed())
-                                .map(|j| j.key.clone())
-                                .collect(),
-                            c.turn.notes.clone(),
-                        )
-                    })
-                    .unwrap_or_default();
+                let (mut joined, asked, notes): (Vec<String>, Vec<InboundParams>, _) =
+                    lock(&self.inner.convs)
+                        .get(ck)
+                        .map(|c| {
+                            let absorbed = c.turn.absorbed.iter().filter(|j| !j.is_handed());
+                            let (keys, asked) =
+                                absorbed.map(|j| (j.key.clone(), j.params.clone())).unzip();
+                            (keys, asked, c.turn.notes.clone())
+                        })
+                        .unwrap_or_default();
                 if ctx.job.key != key {
                     joined.push(ctx.job.key.clone());
                 }
@@ -3910,9 +3906,20 @@ impl Host {
                     return false;
                 }
                 ctx.refusal_settled = true;
-                // A send already confirmed in this chat must not acquire a second answer.
-                if already_sent
-                    || receipt
+                // It goes out also when part of an answer already has: they would go on waiting for
+                // the rest. In a group nobody waits for one that wasn't theirs to get.
+                let p = &ctx.job.params;
+                // Whoever answered its approval card has seen it at work, and waits.
+                let wrote = already_sent
+                    || stream_id.is_some()
+                    || ctx.job.key != key
+                    || (store.answers_sent(&key)).is_ok_and(|sent| !sent.is_empty());
+                let overheard = identity::is_group(&p.transport, &p.transport_meta)
+                    && !wrote
+                    && !self.is_for_me(p)
+                    && !asked.iter().any(|p| self.is_for_me(p));
+                if receipt
+                    || overheard
                     || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true)
                 {
                     if let Some(id) = stream_id {
@@ -4301,6 +4308,7 @@ impl Host {
             QueryOptions {
                 max_rows: 1,
                 max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                without_blocked: false,
             },
         );
         found
@@ -4386,6 +4394,7 @@ impl Host {
             QueryOptions {
                 max_rows: most,
                 max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                without_blocked: false,
             },
         );
         found
@@ -4627,6 +4636,7 @@ impl Host {
             QueryOptions {
                 max_rows: OWNER_CHAT_CANDIDATES,
                 max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                without_blocked: false,
             },
         );
         let rows = match found {
@@ -5487,7 +5497,12 @@ impl Host {
     pub(super) fn heading(&self, p: &InboundParams, joined: bool) -> Option<String> {
         let edited = p.transport_meta["edited"] == true;
         let answers = reply_target(p).map(|id| {
-            let quote = sense_quote(p).or_else(|| self.recall_quote(p, &id));
+            let mut quote = sense_quote(p).or_else(|| self.recall_quote(p, &id));
+            if let Some(quote) = &mut quote
+                && self.blocked(p, &id)
+            {
+                quote.text = None;
+            }
             if let Some(newest) = self.newest_in_thread(p, &id) {
                 let first = match quote {
                     Some(q) => self.quoted_in_thread(p, &q, &id),
@@ -5499,9 +5514,9 @@ impl Host {
             }
             match quote {
                 Some(q) => format!(
-                    "replying to {}: \"{}\" (message {id})",
+                    "replying to {}: {} (message {id})",
                     self.quote_author(p, &q.author),
-                    q.text
+                    q.words()
                 ),
                 None => format!("replying to message {id}"),
             }
@@ -5531,6 +5546,34 @@ impl Host {
         Some(format!("{open}, reply_to: {}]", to.arguments()))
     }
 
+    /// Whether a group message is meant for the agent: it mentions it, names it or answers it.
+    fn is_for_me(&self, p: &InboundParams) -> bool {
+        let me = &self.inner.config.agent_id;
+        let named = |text: &str| {
+            text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '\u{2019}'))
+                .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+                .any(|word| word.eq_ignore_ascii_case(me))
+        };
+        p.transport_meta["bot_mentioned"] == true
+            || (p.content_blocks.iter())
+                .any(|b| matches!(b, ContentBlock::Text { text } if named(text)))
+            || reply_target(p)
+                .and_then(|id| sense_quote(p).or_else(|| self.recall_quote(p, &id)))
+                .is_some_and(|quote| matches!(quote.author, QuoteAuthor::Agent))
+    }
+
+    /// Whether the model provider blocked a turn on message `id` of the chat `p` came in.
+    fn blocked(&self, p: &InboundParams, id: &str) -> bool {
+        let bind = [&*p.transport, &*p.conversation_id, id];
+        let sql = "SELECT 'true' FROM inbound_journal i JOIN control_flags f \
+             ON f.name = 'turn-refused:' || i.idempotency_key AND f.value = 1 \
+             WHERE i.transport = ?1 AND json_extract(i.payload, '$.params.conversation_id') = ?2 \
+             AND (json_extract(i.payload, '$.params.transport_meta.message_guid') = ?3 \
+             OR CAST(json_extract(i.payload, '$.params.transport_meta.message_id') AS TEXT) = ?3) \
+             LIMIT 1";
+        self.recall_payload(sql, &bind).is_some()
+    }
+
     /// Finds a replied-to message among what this host handled in the same conversation:
     /// first the agent's own sends (by the ids on their receipt), then inbound messages.
     fn recall_quote(&self, p: &InboundParams, id: &str) -> Option<Quote> {
@@ -5556,7 +5599,7 @@ impl Host {
         if let Some(text) = own {
             return Some(Quote {
                 author: QuoteAuthor::Agent,
-                text,
+                text: Some(text),
             });
         }
         let heard = "SELECT payload FROM inbound_journal WHERE transport = ?1 \
@@ -5570,7 +5613,7 @@ impl Host {
         let text = describe_heard(&inbound)?;
         Some(Quote {
             author: QuoteAuthor::Sender(inbound.sender_external_id),
-            text,
+            text: Some(text),
         })
     }
 
@@ -5630,16 +5673,16 @@ impl Host {
         );
         let found = self.recall_payload(&sql, &bind)?;
         let message = &found["message"];
-        let quote = if let Some(heard) = message.get("params") {
+        let mut quote = if let Some(heard) = message.get("params") {
             let heard: InboundParams = serde_json::from_value(heard.clone()).ok()?;
             Quote {
-                text: describe_heard(&heard)?,
+                text: Some(describe_heard(&heard)?),
                 author: QuoteAuthor::Sender(heard.sender_external_id),
             }
         } else {
             let sent: OutboundParams = serde_json::from_value(message.clone()).ok()?;
             Quote {
-                text: describe_sent(&sent)?,
+                text: Some(describe_sent(&sent)?),
                 author: QuoteAuthor::Agent,
             }
         };
@@ -5647,7 +5690,11 @@ impl Host {
             ago if ago == "just now" => "just before".to_string(),
             ago => ago.replace(" ago", " earlier"),
         };
-        let quoted = self.quoted_in_thread(p, &quote, found["id"].as_str()?);
+        let id = found["id"].as_str()?;
+        if self.blocked(p, id) {
+            quote.text = None;
+        }
+        let quoted = self.quoted_in_thread(p, &quote, id);
         Some(format!("{earlier}{quoted}"))
     }
 
@@ -5657,7 +5704,7 @@ impl Host {
             QuoteAuthor::Sender(who) if *who == p.sender_external_id => "them".into(),
             author => self.quote_author(p, author),
         };
-        format!(", from {from}: \"{}\" (message {id})", q.text)
+        format!(", from {from}: {} (message {id})", q.words())
     }
 
     /// The payload a one-row lookup in the journals finds.
@@ -6619,6 +6666,7 @@ impl Host {
             QueryOptions {
                 max_rows: 1,
                 max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                without_blocked: false,
             },
         );
         let row = found.ok()?.rows.into_iter().next()?;
@@ -8348,8 +8396,18 @@ fn unified_threads(transport: &str) -> bool {
 /// The message an inline reply answers, as the sense reported it or the host recalled it.
 struct Quote {
     author: QuoteAuthor,
-    /// One line of what it said (see [`snippet`]), never blank.
-    text: String,
+    /// One line of what it said (see [`snippet`]), never blank. `None` when the model provider
+    /// blocked a turn on it: its words would get this one blocked too.
+    text: Option<String>,
+}
+
+impl Quote {
+    fn words(&self) -> String {
+        match &self.text {
+            Some(text) => format!("\"{text}\""),
+            None => "[words left out: the model provider blocked your turn on it]".into(),
+        }
+    }
 }
 
 enum QuoteAuthor {
@@ -8399,7 +8457,10 @@ fn sense_quote(p: &InboundParams) -> Option<Quote> {
     } else {
         QuoteAuthor::Unknown
     };
-    Some(Quote { author, text })
+    Some(Quote {
+        author,
+        text: Some(text),
+    })
 }
 
 /// A message id as text: senses report them as strings or numbers.

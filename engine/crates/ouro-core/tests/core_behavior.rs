@@ -12529,8 +12529,9 @@ fn each_sent_message_names_the_stored_message_it_was_sent_for() {
     ];
     let sent = sendable_with_sources(&history);
     let sources: Vec<Option<usize>> = sent.iter().map(|(i, _)| *i).collect();
-    // The blank and the removed message go; the stranded call gets an answer of its own.
-    assert_eq!(sources, [Some(0), Some(3), None, Some(4)]);
+    // The blank goes, a note stands for the removed one, and the stranded call gets an answer.
+    assert_eq!(sources, [Some(0), None, Some(3), None, Some(4)]);
+    assert_eq!(sent[1].1.text(), "[left out here: the provider refuses it]");
     assert_eq!(
         sent.into_iter().map(|(_, m)| m).collect::<Vec<_>>(),
         sendable_messages(&history)
@@ -12541,6 +12542,55 @@ fn each_sent_message_names_the_stored_message_it_was_sent_for() {
     assert_eq!(pointed_message(&detail), Some(12));
     assert_eq!(stored_item(&detail), Some(17));
     assert_eq!(stored_item("HTTP 400: messages.12"), None);
+}
+
+/// Nothing leaves a chat silently: whatever took a message out, the model is told in its place.
+#[test]
+fn what_was_taken_out_leaves_one_note_where_it_was() {
+    let gone = |why: &str| {
+        let mut m = Message::user_text("SECRET");
+        m.removed = Some(why.into());
+        m
+    };
+    let call = || Message::assistant(vec![ContentBlock::tool_use("t", "search", json!({}))]);
+    let result = || Message::user(vec![ContentBlock::tool_result("t", "found", false)]);
+    let texts = |history: &[Message]| -> Vec<String> {
+        let sent = sendable_messages(history);
+        assert!(!format!("{sent:?}").contains("SECRET"));
+        sent.iter().map(Message::text).collect()
+    };
+    // In a row for one reason is one note, and two reasons are two.
+    let history = [
+        Message::user_text("hello"),
+        gone("why one."),
+        gone("why one."),
+        gone("why two"),
+        Message::user_text("next"),
+        gone("why one."),
+    ];
+    assert_eq!(
+        texts(&history),
+        [
+            "hello",
+            "[left out here: why one][left out here: why two]",
+            "next",
+            "[left out here: why one]"
+        ]
+    );
+    // It never parts a call from its result.
+    let sent = sendable_messages(&[call(), gone("why"), result(), Message::assistant_text("ok")]);
+    assert_eq!(sent.len(), 3);
+    assert!(matches!(&sent[1].content[..],
+        [ContentBlock::ToolResult { content, .. }, ContentBlock::Text { text, .. }]
+            if content == "found" && text == "[left out here: why]"));
+    // A call that never got one is answered first.
+    let sent = sendable_messages(&[call(), gone("why"), Message::assistant_text("ok")]);
+    assert_eq!(sent.len(), 4);
+    assert!(matches!(
+        &sent[1].content[..],
+        [ContentBlock::ToolResult { .. }]
+    ));
+    assert_eq!(sent[2].text(), "[left out here: why]");
 }
 
 /// What `sendable_messages` sends for one user message holding `blocks`.

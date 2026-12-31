@@ -99,9 +99,12 @@ fn exchange(
                 &TakenSends::of(&messages),
             );
             let mut heard = heard.to_vec();
-            for block in heard.iter_mut().flat_map(|m| &mut m.content) {
-                if let ContentBlock::Text { text, .. } = block {
-                    *text = shown(text);
+            for m in &mut heard {
+                m.removed = m.removed.as_deref().map(shown);
+                for block in &mut m.content {
+                    if let ContentBlock::Text { text, .. } = block {
+                        *text = shown(text);
+                    }
                 }
             }
             render_recent_exchange(session, &heard, now_ms)
@@ -211,11 +214,26 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
     let mut out = Vec::new();
     let mut turn_at: Option<u64> = None;
     let mut mid_reply = false;
+    let mut gap: Option<&String> = None;
     let sends = TakenSends::of(messages);
     for (index, m) in messages.iter().enumerate() {
-        if m.removed.is_some() {
+        if let Some(why) = &m.removed {
+            // Whoever looks in is told that something was here. Whose turn it is isn't read from it.
+            if reply.is_none() && gap != Some(why) && crate::resume::is_refused(m) {
+                out.push(Said {
+                    from_agent: false,
+                    has_send_header: true,
+                    who: "them".into(),
+                    at_ms: None,
+                    message_id: None,
+                    inbound_key: None,
+                    text: format!("{}{why}]", ouro_core::message::LEFT_OUT),
+                });
+            }
+            gap = Some(why);
             continue;
         }
+        gap = None;
         let context = turn_context_of(m);
         // Another session's message to this chat, told to the turn that was running.
         let taken = m
@@ -362,6 +380,9 @@ fn harness_wrote(text: &str) -> bool {
 /// Why a message is left out of a guest's request.
 pub(crate) const NOT_FOR_GUESTS: &str = "from a turn of higher trust";
 
+/// What a guest is told of a message the agent took out of the chat.
+const TAKEN_OUT: &str = "you took a message out of this chat";
+
 /// `history` as a turn of trust `viewer` is sent it: [`left_in`], without the name of any other
 /// chat for a guest.
 pub(crate) fn heard_by<'h>(
@@ -407,6 +428,20 @@ pub(crate) fn left_in<'h>(
             .find(|&i| left.is_some() || opens(&history[i]))
             .unwrap_or(start);
         let of = left.unwrap_or_else(|| turn_context_of(&history[from]).and_then(trust_of));
+        if history[from..end].iter().any(|m| m.removed.is_some()) {
+            // A note's own trust says nothing of the turn that was blocked with it.
+            let own = left.is_none() && of.is_some_and(|trust| trust <= viewer);
+            for m in heard.to_mut()[from..end].iter_mut() {
+                let blocked = crate::resume::is_refused(m);
+                if let Some(why) = &mut m.removed {
+                    *why = match blocked {
+                        true => crate::left_out::for_guest(why, own),
+                        // The agent may have written why in a turn above this guest.
+                        false => TAKEN_OUT.into(),
+                    };
+                }
+            }
+        }
         if of.is_none_or(|trust| trust > viewer) {
             keep_said(
                 &mut heard.to_mut()[from..end],
@@ -738,7 +773,7 @@ fn alive(said: &[Said], now: u64) -> Option<String> {
 }
 
 /// The time, sender and inline reply target from the harness's `<turn_context>` block.
-fn evidence_of(block: &str) -> (Option<u64>, Option<String>, Option<String>) {
+pub(crate) fn evidence_of(block: &str) -> (Option<u64>, Option<String>, Option<String>) {
     let line = |key: &str| {
         block
             .lines()
@@ -1287,6 +1322,22 @@ mod tests {
             "{sent}"
         );
         assert_eq!(kept.iter().filter(|m| m.removed.is_some()).count(), 2);
+    }
+
+    /// Every note a guest's request holds, blocked turns and messages the agent took out alike.
+    #[test]
+    fn a_guests_request_says_something_was_left_out_and_never_why_a_higher_turn_did_it() {
+        let mut history = turn("Family", "SECRET", None);
+        history[0].removed = Some(format!("{} on SECRET's message", crate::resume::REFUSED));
+        history[1].removed = Some("SECRET diagnosis".into());
+        let (_, sent) = heard(Trust::Friend, &history);
+        assert!(!sent.contains("SECRET"), "{sent}");
+        assert!(
+            sent.contains(crate::resume::REFUSED) && sent.contains(TAKEN_OUT),
+            "{sent}"
+        );
+        let (_, own) = heard(Trust::Family, &history);
+        assert!(own.contains("SECRET diagnosis"), "{own}");
     }
 
     #[test]
