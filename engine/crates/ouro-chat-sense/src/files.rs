@@ -14,25 +14,63 @@ pub enum FileEnd {
     NotTried,
 }
 
-/// The agent's report on a message whose files didn't all arrive, so it neither thinks a file
-/// was seen nor sends again what was. `words` is whether the text went before them.
-pub fn report(words: bool, files: &[(String, FileEnd)]) -> String {
-    let mut said = Vec::new();
-    if words {
-        said.push("The text arrived.".to_string());
-    }
-    for (name, end) in files {
-        said.push(match end {
-            FileEnd::Arrived => format!("`{name}` arrived."),
-            FileEnd::Refused(why) => format!("`{name}` didn't arrive: {}.", trimmed(why)),
-            FileEnd::Unanswered(why) => format!(
-                "`{name}` didn't get an answer, so it may have arrived: {}.",
-                trimmed(why)
-            ),
-            FileEnd::NotTried => format!("`{name}` wasn't tried."),
+/// How far the text that goes before the files got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Words {
+    /// The parts that arrived, of how many. A long text goes as several messages.
+    pub arrived: usize,
+    pub of: usize,
+    /// What became of the part after those, when there is one.
+    pub next: FileEnd,
+}
+
+impl Words {
+    fn said(&self, said: &mut Vec<String>) {
+        if self.arrived >= self.of {
+            said.push("The text arrived.".into());
+            return;
+        }
+        if self.arrived > 0 {
+            said.push(format!(
+                "Only the first {} of the text's {} parts arrived.",
+                self.arrived, self.of
+            ));
+        }
+        said.push(if self.of == 1 {
+            self.next.said("The text")
+        } else {
+            self.next
+                .said(&format!("Part {} of the text", self.arrived + 1))
         });
     }
-    if words || files.iter().any(|(_, end)| *end == FileEnd::Arrived) {
+}
+
+impl FileEnd {
+    fn said(&self, what: &str) -> String {
+        match self {
+            FileEnd::Arrived => format!("{what} arrived."),
+            FileEnd::Refused(why) => format!("{what} didn't arrive: {}.", trimmed(why)),
+            FileEnd::Unanswered(why) => format!(
+                "{what} didn't get an answer, so it may have arrived: {}.",
+                trimmed(why)
+            ),
+            FileEnd::NotTried => format!("{what} wasn't tried."),
+        }
+    }
+}
+
+/// The agent's report on a message that didn't all arrive, so it neither thinks a file was seen
+/// nor sends again what was. `words` is the text that goes before the files, when there is any.
+pub fn report(words: Option<&Words>, files: &[(String, FileEnd)]) -> String {
+    let mut said = Vec::new();
+    if let Some(words) = words {
+        words.said(&mut said);
+    }
+    for (name, end) in files {
+        said.push(end.said(&format!("`{name}`")));
+    }
+    if words.is_some_and(|w| w.arrived > 0) || files.iter().any(|(_, end)| *end == FileEnd::Arrived)
+    {
         said.push("Don't send again what arrived.".into());
     }
     said.join(" ")

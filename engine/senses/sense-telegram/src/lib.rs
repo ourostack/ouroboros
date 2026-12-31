@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod outbound;
+mod sent;
 pub mod update;
 pub mod webhook;
 
@@ -117,9 +118,14 @@ impl TelegramSense {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
         );
         let shutdown = Arc::new(ShutdownSignal::default());
+        let mut outbound = cfg.outbound.clone();
+        if let (None, IngressMode::LongPoll { offset_file, .. }) = (&outbound.sent_file, &cfg.mode)
+        {
+            outbound.sent_file = Some(sent::beside(offset_file));
+        }
         let handler = Arc::new(TelegramHandler::new(
             Arc::clone(&api),
-            cfg.outbound.clone(),
+            outbound,
             Arc::clone(&telemetry),
             Arc::clone(&shutdown),
         ));
