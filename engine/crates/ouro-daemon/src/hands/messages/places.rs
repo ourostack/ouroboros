@@ -247,9 +247,9 @@ pub(super) struct Sources {
 pub(super) struct FromMac {
     pub(super) id: String,
     pub(super) name: String,
-    /// The question it answered.
-    pub(super) question: String,
-    /// When its answer came.
+    /// The ask it answered.
+    pub(super) ask: String,
+    /// When it was asked. It checks whose leave it needs after that.
     pub(super) at_ms: u64,
 }
 

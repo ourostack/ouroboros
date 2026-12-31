@@ -28,7 +28,7 @@ struct Look {
     ended: Option<(Instant, Answer)>,
     /// The sessions that wait for its answer, each until it has it.
     waits: HashSet<String>,
-    /// Those who had its answer.
+    /// Those who had its answer: sessions, and other Macs' asks.
     gave: HashSet<String>,
 }
 
@@ -55,7 +55,8 @@ pub(crate) enum Asker<'a> {
     Session(&'a str),
     /// One question of another Mac. Its answer can get lost on the way, so it is given as often
     /// as it is asked for. A failure is given once: what caused it may be gone by the next ask.
-    Far(&'a str),
+    /// The second is the id of this one ask, which tells the answers to one question apart.
+    Far(&'a str, &'a str),
 }
 
 /// What `look` finds, or that it still runs after `wait`, on the wall or by `clock`. `asked` says
@@ -68,7 +69,8 @@ pub(crate) fn look(
     look: impl FnOnce() -> Answer + Send + 'static,
 ) -> Looked {
     let (from, began) = (clock.now_ms(), Instant::now());
-    let (Asker::Session(session) | Asker::Far(session)) = asker;
+    let (Asker::Session(session) | Asker::Far(session, _)) = asker;
+    let (Asker::Session(ask) | Asker::Far(_, ask)) = asker;
     let mut all = looks();
     all.retain(|l| l.ended.as_ref().is_none_or(|(at, _)| at.elapsed() < KEPT));
     // An answer is only for those who wait for it: anyone else wants what is true now.
@@ -110,9 +112,9 @@ pub(crate) fn look(
         };
         if let Some((at, answer)) = &this.ended {
             let done = Looked::Done(answer.clone(), at.elapsed());
-            this.gave.insert(session.into());
+            this.gave.insert(ask.into());
             match asker {
-                Asker::Far(_) if answer.is_ok() => this.waits.insert(session.into()),
+                Asker::Far(..) if answer.is_ok() => this.waits.insert(session.into()),
                 _ => this.waits.remove(session),
             };
             return done;
@@ -134,10 +136,10 @@ pub(crate) fn look(
     }
 }
 
-/// The answer `asker` was last given, while it is kept. This never starts a look.
-pub(crate) fn given_to(asker: &str) -> Option<Answer> {
+/// The answer another Mac's `ask` was given, while it is kept. This never starts a look.
+pub(crate) fn given_to(ask: &str) -> Option<Answer> {
     let all = looks();
-    let its = |l: &&Look| l.gave.contains(asker);
+    let its = |l: &&Look| l.gave.contains(ask);
     let (at, answer) = all.iter().rev().find(its)?.ended.as_ref()?;
     (at.elapsed() < KEPT).then(|| answer.clone())
 }
@@ -201,17 +203,22 @@ mod tests {
 
     #[test]
     fn another_macs_question_gets_its_answer_again_but_looks_again_after_a_failure() {
-        let ask = |answer: Answer| {
+        let ask = |id: &str, answer: Answer| {
             let within = (&SystemClock as &dyn Clock, Duration::from_secs(60));
-            let far = Asker::Far("one");
+            let far = Asker::Far("one", id);
             match look("far", far, within, &CancelToken::new(), || answer) {
                 Looked::Done(answer, _) => answer,
                 _ => panic!("it still runs"),
             }
         };
-        assert_eq!(ask(Err("no access".into())), Err("no access".into()));
-        assert_eq!(ask(Ok("found".into())), Ok("found".into()));
-        assert_eq!(ask(Ok("anew".into())), Ok("found".into()));
+        assert_eq!(ask("a", Err("no access".into())), Err("no access".into()));
+        assert_eq!(ask("b", Ok("found".into())), Ok("found".into()));
+        assert_eq!(ask("c", Ok("anew".into())), Ok("found".into()));
+        // Each ask is known by the very answer it had.
+        assert_eq!(given_to("a"), Some(Err("no access".into())));
+        assert_eq!(given_to("b"), Some(Ok("found".into())));
+        assert_eq!(given_to("c"), given_to("b"));
+        assert_eq!(given_to("one"), None);
     }
 
     #[test]

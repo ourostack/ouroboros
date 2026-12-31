@@ -119,7 +119,9 @@ const HEARING: Duration = Duration::from_secs(540);
 
 /// The field of a call to another Mac that tells one question from the next.
 const QUESTION: &str = "question";
-/// The field of a call to another Mac that asks only whether its answer to [`QUESTION`] may still
+/// The field that tells one ask of a question from its next.
+const ASK: &str = "ask";
+/// The field of a call to another Mac that asks only whether its answer to this [`ASK`] may still
 /// be given. [`STILL_LET`] is its yes.
 const MAY_GIVE: &str = "may_give";
 const STILL_LET: &str = "that answer may still be given";
@@ -1005,15 +1007,20 @@ impl MessagesTools {
         let from = &ctx.session_id;
         let open = format!("{from} {}", what_is_asked(&self.home, input, FOR_HERE));
         let question = question(&open);
+        let ask = random_hex(&OsRng, 8);
         let mut input = input.clone();
         if input.is_object() {
             input[QUESTION] = json!(question);
+            input[ASK] = json!(ask);
         }
+        let first_ms = self.clock.now_ms();
+        let mut last_ms = first_ms;
         let mut reading = Reading::default();
         // Why each Mac that is done had no answer: asked again, it would read all over.
         let mut told = BTreeMap::new();
         let there = loop {
             let tool = For::ReadChat;
+            last_ms = self.clock.now_ms().max(last_ms);
             let there = match copies.ask_the_rest(tool, from, ctx.trust, &input, &mut told, cancel)
             {
                 Ok(said) => break Ok(said),
@@ -1029,26 +1036,26 @@ impl MessagesTools {
             }
         };
         let now_ms = self.clock.now_ms();
-        let took_from = |id: &str, name: &str| FromMac {
+        let took_from = |id: &str, name: &str, at_ms| FromMac {
             id: id.into(),
             name: name.into(),
-            question: question.clone(),
-            at_ms: now_ms,
+            ask: ask.clone(),
+            at_ms,
         };
         let mut used = used.lock().unwrap_or_else(PoisonError::into_inner);
         match there {
             Ok(((id, on), said)) => {
-                used.macs.push(took_from(&id, &on));
+                used.macs.push(took_from(&id, &on, last_ms));
                 Ok((on, said))
             }
             Err(there) => {
-                // One that asks which chat is meant names its chats.
+                // One that asks which chat is meant names its chats. It may have said so first.
                 for u in there.iter().filter(|u| u.said && u.why.contains(CHOOSE)) {
-                    let from = u.machine.iter().map(|id| took_from(id, &u.name));
+                    let from = u.machine.iter().map(|id| took_from(id, &u.name, first_ms));
                     used.macs.extend(from);
                 }
                 if !reading.lost.is_empty() || any_missed(&there) {
-                    given_up_on().insert(open, question.clone());
+                    given_up_on().insert(open, question);
                 }
                 let why: Vec<_> = there.into_iter().map(|u| u.why).collect();
                 Err(reading.with_the_lost(why.join("; "), now_ms))
@@ -1057,7 +1064,7 @@ impl MessagesTools {
     }
 
     /// Why what came from `kept` may not be given now, if so, and whether that may change without
-    /// another read. What another Mac said since `asked_ms`, this ask, was checked as it came.
+    /// another read. A Mac asked since `asked_ms`, when this ask began, has just checked.
     fn may_give(
         &self,
         kept: &Sources,
@@ -1069,7 +1076,7 @@ impl MessagesTools {
             let Some(copies) = self.copies.get() else {
                 return Err(("this Mac no longer knows your others".into(), false));
             };
-            let input = json!({QUESTION: mac.question, MAY_GIVE: true});
+            let input = json!({ASK: mac.ask, MAY_GIVE: true});
             let (to, from) = ((&*mac.id, &*mac.name), &ctx.session_id);
             match copies.ask_there(For::ReadChat, to, "", from, ctx.trust, &input, cancel) {
                 Ok(said) if said == STILL_LET => {}
@@ -1088,9 +1095,9 @@ impl MessagesTools {
         shut.map_or(Ok(()), |why| Err((why, false)))
     }
 
-    /// Whether the answer this Mac gave another to `question` may still be given there.
-    fn may_still_give(&self, question: &str) -> ToolOutcome {
-        let Some(answer) = carry_on::given_to(question) else {
+    /// Whether the answer this Mac gave another's `ask` may still be given there.
+    fn may_still_give(&self, ask: &str) -> ToolOutcome {
+        let Some(answer) = carry_on::given_to(ask) else {
             return ToolOutcome::error("its answer is no longer kept");
         };
         let kept = Kept::unpacked(answer.unwrap_or_else(|why| why));
@@ -1162,11 +1169,13 @@ impl ToolExecutor for MessagesTools {
         }
         let far = for_another(call, ctx);
         if far && call.input[MAY_GIVE] == true {
-            return self.may_still_give(text(&call.input, QUESTION).unwrap_or_default());
+            return self.may_still_give(text(&call.input, ASK).unwrap_or_default());
         }
         let asked_ms = self.clock.now_ms();
         let asker = match text(&call.input, QUESTION) {
-            Some(question) if far => Asker::Far(question),
+            Some(question) if far => {
+                Asker::Far(question, text(&call.input, ASK).unwrap_or(question))
+            }
             _ => Asker::Session(&ctx.session_id),
         };
         let whose = if far { "for another Mac" } else { FOR_HERE };
