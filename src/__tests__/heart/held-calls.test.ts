@@ -12,7 +12,7 @@ function batch(...calls: Array<[name: string, args: string, result: string]>): a
     ...calls.map(([, , result], index) => ({ role: "tool", tool_call_id: `call_${index}`, content: result })),
   ]
 }
-const heldCallsNotRun = (messages: any[]) => heldCallsNotRunIn(messages, (name) => name !== "read_file")
+const heldCallsNotRun = (messages: any[]) => heldCallsNotRunIn(messages, (name) => name !== "read_file" && name !== "failure_reports")
 const names = (messages: any[]) => heldCallsNotRun(messages).map((entry) => entry.shown)
 
 describe("held calls that never ran", () => {
@@ -46,11 +46,16 @@ describe("held calls that never ran", () => {
     expect(heldCallsNotRun([...held, ...batch(["read_file", '{"path":"a"}', FLOW_TOOL_REFUSALS.newerMessageFirst])]).map(({ overtaken }) => overtaken)).toEqual([false])
   })
 
-  it("counts a report a newer message came before, but not one held until the agent spoke", () => {
-    const report = (result: string) => batch(["report_failure", '{"error":"x"}', result])
-    expect(names(report(FLOW_TOOL_REFUSALS.newerMessageFirst))).toEqual(['report_failure {"error":"x"}'])
-    expect(names([...report(FLOW_TOOL_REFUSALS.newerMessageFirst), ...report("filed")])).toEqual([])
-    expect(names(report(HELD))).toEqual([])
+  it.each([["report_failure", '{"error":"x"}'], ["ponder", '{"action":"create","objective":"x"}']])("counts a %s a newer message came before, but not one held until the agent spoke", (name, args) => {
+    const made = (result: string) => batch([name, args, result])
+    expect(names(made(FLOW_TOOL_REFUSALS.newerMessageFirst))).toEqual([`${name} ${args}`])
+    expect(names([...made(FLOW_TOOL_REFUSALS.newerMessageFirst), ...made("saved")])).toEqual([])
+    expect(names(made(HELD))).toEqual([])
+  })
+
+  it("counts closing a failure report a newer message came before, but not reading one", () => {
+    const close = '{"id":"F1","close_reason":"fixed it"}'
+    expect(names(batch(["failure_reports", close, FLOW_TOOL_REFUSALS.newerMessageFirst], ["failure_reports", '{"id":"F1"}', FLOW_TOOL_REFUSALS.newerMessageFirst]))).toEqual([`failure_reports ${close}`])
   })
 
   it("words each reminder for the calls it lists, not for one already asked about", () => {
