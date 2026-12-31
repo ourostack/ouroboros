@@ -1,0 +1,4 @@
+- An agent on `ouro-v2` that runs on MiniMax no longer sends people the model's private thinking. Before, about half of MiniMax-M3's replies began with it, as `<think>...</think>`, and it stayed in the chat's history.
+- Between tool calls MiniMax gets its own thinking from that turn back, as its documentation asks, so it doesn't work out its plan again at every step.
+- When MiniMax writes a tool call out as text instead of making it, nobody is shown that text and the model is asked to make the call. After three such replies in a row the turn fails like any other model error.
+- When MiniMax reports a failure inside a reply that looks successful, the agent now knows whether it was the balance, the key, a rate limit or an outage.

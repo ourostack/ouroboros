@@ -8,6 +8,7 @@ mod common;
 mod contract;
 mod copilot;
 mod failover;
+mod minimax;
 mod openai_chat;
 mod output_limit;
 mod provider_contract;

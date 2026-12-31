@@ -1445,6 +1445,65 @@ fn empty_end_turn_retries_once_without_polluting_history_and_skips_after_tool_ef
 }
 
 #[test]
+fn a_call_written_out_as_text_is_asked_for_again() {
+    let wrote = |before: &str| {
+        vec![
+            ModelEvent::TextDelta(before.into()),
+            ModelEvent::Stop(StopReason::WroteCall),
+        ]
+    };
+    let prompt = ouro_core::turn::WROTE_CALL_PROMPT;
+    let run = |script| {
+        let rig = Rig::new(script);
+        let mut history = Vec::new();
+        let mut shown = Vec::new();
+        let out = run_turn_streaming(
+            &rig.deps(),
+            &cfg(),
+            &mut history,
+            Message::user_text("hi"),
+            &mut |chunk| shown.push(chunk.to_string()),
+        );
+        let said: Vec<String> = history.iter().map(Message::text).collect();
+        let asked = rig.model.seen.lock().unwrap().len();
+        (out, said, shown, asked)
+    };
+
+    // The model is told, and what it wrote before the call isn't left as the answer.
+    let (out, said, shown, _) = run(vec![wrote("Let me look."), wrote(""), say("Empty.")]);
+    assert!(
+        matches!(out.unwrap(), TurnOutcome::Completed { text, steps: 3, .. } if text == "Empty.")
+    );
+    assert_eq!(said, ["hi", "Let me look.", prompt, prompt, "Empty."]);
+    assert_eq!(
+        shown,
+        ["Let me look.", ouro_core::turn::STEP_END, "\n\n", "Empty."]
+    );
+
+    // Three in a row end the turn, a real call between them starts the count again.
+    let (out, _, _, asked) = run(vec![wrote(""), wrote(""), wrote(""), say("too late")]);
+    assert!(out.unwrap_err().to_string().contains("kept writing"));
+    assert_eq!(asked, 3);
+    let (out, _, _, asked) = run(vec![
+        wrote(""),
+        wrote(""),
+        call("t1", "read_file", json!({"path": "a.txt"})),
+        wrote(""),
+        say("Done."),
+    ]);
+    assert!(matches!(out.unwrap(), TurnOutcome::Completed { text, .. } if text == "Done."));
+    assert_eq!(asked, 5);
+
+    // The first half of a reply the output limit cut is still in the answer.
+    let half = vec![
+        ModelEvent::TextDelta("One, ".into()),
+        ModelEvent::Stop(StopReason::MaxTokens),
+    ];
+    let (out, ..) = run(vec![half, wrote("let me"), say("two.")]);
+    assert!(matches!(out.unwrap(), TurnOutcome::Completed { text, .. } if text == "One, two."));
+}
+
+#[test]
 fn bounded_runs_receive_remaining_step_and_budget_orientation_in_uncached_system_block() {
     let rig = Rig::new(vec![say("done")]);
     let mut config = cfg();
