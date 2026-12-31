@@ -1442,6 +1442,9 @@ pub enum StopReason {
     ToolUse,
     /// Output hit the token limit; callers continue or surface truncation, never crash.
     MaxTokens,
+    /// The model wrote a tool call out as text instead of making it. Its adapter kept that text
+    /// back, so the model has to be asked again.
+    WroteCall,
     Other(String),
 }
 

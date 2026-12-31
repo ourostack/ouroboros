@@ -3,6 +3,7 @@
 
 use crate::catalog::output_limit;
 use crate::media::{self, MediaRef};
+use crate::minimax::{self, MiniMaxDecoder};
 use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
@@ -55,6 +56,8 @@ pub struct OpenAiCompatConfig {
     pub max_tokens_field: MaxTokensField,
     /// Send `reasoning_effort` when the request asks for thinking.
     pub send_reasoning_effort: bool,
+    /// Send and read what only MiniMax does (see `minimax.rs`).
+    pub minimax: bool,
 }
 
 impl OpenAiCompatConfig {
@@ -70,6 +73,7 @@ impl OpenAiCompatConfig {
             extra_headers: Vec::new(),
             max_tokens_field: MaxTokensField::MaxTokens,
             send_reasoning_effort: false,
+            minimax: false,
         }
     }
 
@@ -83,11 +87,14 @@ impl OpenAiCompatConfig {
 
     /// MiniMax's OpenAI-compatible endpoint; `base_url` overrides the default host.
     pub fn minimax(api_key: &str, base_url: Option<&str>) -> Self {
-        Self::generic(
-            "minimax",
-            base_url.unwrap_or("https://api.minimax.io/v1"),
-            api_key,
-        )
+        Self {
+            minimax: true,
+            ..Self::generic(
+                "minimax",
+                base_url.unwrap_or("https://api.minimax.io/v1"),
+                api_key,
+            )
+        }
     }
 
     pub fn azure(config: &AzureConfig) -> Self {
@@ -101,6 +108,7 @@ impl OpenAiCompatConfig {
             extra_headers: Vec::new(),
             max_tokens_field: MaxTokensField::MaxCompletionTokens,
             send_reasoning_effort: true,
+            minimax: false,
         }
     }
 }
@@ -193,18 +201,23 @@ impl ModelExecutor for OpenAiCompatibleProvider {
         } else {
             None
         };
-        run(
-            self.transport.as_ref(),
-            &join_url(&self.config.base_url, &self.config.path, &self.config.query),
-            &self.auth_headers(),
-            request,
-            ChatOptions {
-                max_tokens_field: self.config.max_tokens_field,
-                reasoning_effort: effort,
-                max_output_tokens_limit: None,
-            },
-            cancel,
-        )
+        let transport = self.transport.as_ref();
+        let url = join_url(&self.config.base_url, &self.config.path, &self.config.query);
+        let headers = self.auth_headers();
+        let options = ChatOptions {
+            max_tokens_field: self.config.max_tokens_field,
+            reasoning_effort: effort,
+            max_output_tokens_limit: None,
+        };
+        if !self.config.minimax {
+            return run(transport, &url, &headers, request, options, cancel);
+        }
+        let ask = |request: &ModelRequest| {
+            let mut body = build_body(request, &options)?;
+            minimax::add_thinking(request, &mut body);
+            Ok((body, MiniMaxDecoder::default()))
+        };
+        send(transport, &url, &headers, request, None, ask, cancel)
     }
 }
 
@@ -223,23 +236,31 @@ pub(crate) fn run(
     options: ChatOptions,
     cancel: &CancelToken,
 ) -> Result<ModelStream, ModelError> {
+    let limit = options.max_output_tokens_limit;
+    let ask = |request: &ModelRequest| Ok((build_body(request, &options)?, ChatDecoder::default()));
+    send(transport, url, headers, request, limit, ask, cancel)
+}
+
+/// Posts the body `ask` makes of `request`, and reads the reply with the decoder it gives for it.
+fn send<D: Decoder + 'static>(
+    transport: &dyn HttpTransport,
+    url: &str,
+    headers: &[(String, String)],
+    request: &ModelRequest,
+    limit: Option<u32>,
+    ask: impl Fn(&ModelRequest) -> Result<(Value, D), ModelError>,
+    cancel: &CancelToken,
+) -> Result<ModelStream, ModelError> {
     if cancel.is_cancelled() {
         return Err(ModelError::Cancelled);
     }
     let mut h = headers.to_vec();
     h.push(("accept".into(), "text/event-stream".into()));
-    ask_with_room(request, options.max_output_tokens_limit, |request| {
-        let body = build_body(request, &options)?;
-        let resp = send_to_model(
-            transport,
-            HttpRequest::post_json(url, h.clone(), &body),
-            cancel,
-        )?;
-        Ok(DecodedStream::boxed(
-            resp.body,
-            ChatDecoder::default(),
-            cancel.clone(),
-        ))
+    ask_with_room(request, limit, |request| {
+        let (body, decoder) = ask(request)?;
+        let post = HttpRequest::post_json(url, h.clone(), &body);
+        let resp = send_to_model(transport, post, cancel)?;
+        Ok(DecodedStream::boxed(resp.body, decoder, cancel.clone()))
     })
 }
 
