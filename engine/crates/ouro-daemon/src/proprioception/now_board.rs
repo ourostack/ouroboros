@@ -198,6 +198,9 @@ impl View<'_> {
                 running.and_then(|rows| self.work(&mut board, since, open, &active, &rows, now_ms));
             board.work_unknown = work.is_err();
         }
+        if crate::heart::obligations::carry::reconcile_board(arc, &mut board).is_err() {
+            board.work_unknown = true;
+        }
         board
     }
 
@@ -459,6 +462,11 @@ impl View<'_> {
             *on
         };
         tasks.retain(|t| {
+            if crate::heart::hand_off::is_job(&t.id)
+                && self.arc.elsewhere()(t.machine_id.as_deref())
+            {
+                return false;
+            }
             let ours = |m: &JobMonitor| !m.done && monitors::kept_by(self.arc, t, m).is_none();
             let watch = watches.get(&t.id);
             if t.status == TASK_PAUSED && watch.is_some_and(ours) {
@@ -486,6 +494,11 @@ impl View<'_> {
                         s.on.push(id);
                     }
                 }
+            }
+        }
+        if let Some(copies) = self.copies {
+            for (on, key) in copies.handoffs() {
+                mark(&key, format!("job on {on}"));
             }
         }
         let desks = CardDesks::read(self.bundle_root);
@@ -705,6 +718,7 @@ impl View<'_> {
         let work =
             running.and_then(|rows| self.work(&mut board, since, &open, &active, &rows, now_ms));
         board.work_unknown = work.is_err();
+        crate::heart::obligations::carry::reconcile_board(self.arc, &mut board)?;
         if let Some(friend) = friend {
             board.asked.retain(|a| a.friend_id == friend);
             board.untold.retain(|u| u.friend_id == friend);

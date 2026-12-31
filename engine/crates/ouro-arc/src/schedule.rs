@@ -1369,7 +1369,7 @@ impl ArcStore {
         claim_token: &str,
         outcome: &str,
     ) -> Result<Option<ScheduledTask>> {
-        self.finish_scheduled_task(id, claim_token, outcome, None)
+        self.finish_scheduled_task(id, claim_token, outcome, None, |_| Ok(()))
     }
 
     /// Replace the waiting receipt and end its claim together. A cancelled or superseded
@@ -1379,11 +1379,23 @@ impl ArcStore {
         claim_token: &str,
         receipt: &HabitReceipt,
     ) -> Result<bool> {
+        self.finish_handed_reminder_with(claim_token, receipt, |_| Ok(()))
+    }
+
+    /// Settle the work reported by this reminder in the same commit as its receipt.
+    /// A lost claim never calls `settle`.
+    pub fn finish_handed_reminder_with(
+        &self,
+        claim_token: &str,
+        receipt: &HabitReceipt,
+        settle: impl FnOnce(&crate::Tx<'_>) -> Result<()>,
+    ) -> Result<bool> {
         self.finish_scheduled_task(
             &receipt.habit_id,
             claim_token,
             &receipt.outcome,
             Some(receipt),
+            settle,
         )
         .map(|finished| finished.is_some())
     }
@@ -1394,6 +1406,7 @@ impl ArcStore {
         claim_token: &str,
         outcome: &str,
         handed: Option<&HabitReceipt>,
+        settle: impl FnOnce(&crate::Tx<'_>) -> Result<()>,
     ) -> Result<Option<ScheduledTask>> {
         self.transaction(|tx| {
             let Some(rec) = tx.get_record(KIND_SCHEDULED_TASKS, id)? else {
@@ -1445,6 +1458,7 @@ impl ArcStore {
             if !task.enabled {
                 tx.note_scheduled_end(id)?;
             }
+            settle(tx)?;
             Ok(Some(task))
         })
     }

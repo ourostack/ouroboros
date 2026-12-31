@@ -449,6 +449,7 @@ pub struct NowBoard {
     pub rested: Vec<Rested>,
     pub asked: Vec<Asked>,
     pub untold: Vec<Untold>,
+    pub uncertain_reports: std::collections::BTreeSet<String>,
     /// Where only Family reads: work keeping asks, and other open cards with nothing live.
     pub work: Vec<Work>,
     pub problems: Problems,
@@ -673,10 +674,12 @@ impl NowBoard {
                 let left: Vec<String> = u.left.iter().map(|s| clean(s)).collect();
                 line.push_str(&format!("; closed with steps left: {}", left.join("; ")));
             }
-            out.push(format!(
-                "{line}; tell them, then `close` it with `told` [{}]",
-                clean(&u.id)
-            ));
+            let next = if self.uncertain_reports.contains(&u.id) {
+                "delivery unconfirmed: check the chat before recording `told`. Do not resend automatically"
+            } else {
+                "tell them, then `close` it with `told`"
+            };
+            out.push(format!("{line}; {next} [{}]", clean(&u.id)));
         }
     }
 
