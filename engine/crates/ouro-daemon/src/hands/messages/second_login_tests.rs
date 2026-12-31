@@ -118,7 +118,8 @@ impl Homes {
 
     fn read(&self, input: Value) -> Result<String, String> {
         let (call, ctx) = asking(input);
-        self.tools().read(&call, &ctx, &CancelToken::new())
+        self.tools()
+            .read(&call, &ctx, &CancelToken::new(), &Mutex::default())
     }
 }
 
@@ -312,7 +313,7 @@ fn a_reader_that_cannot_answer_or_is_slow_is_passed_by_with_its_reason() {
         (readers[0].socket, readers[0].wait) = (slow.clone(), Duration::from_millis(300));
         readers.truncate(if more { 2 } else { 1 });
         let (call, ctx) = asking(input);
-        tools.read_places(readers, &call, &ctx, &CancelToken::new())
+        tools.read_places(readers, &call, &ctx, &CancelToken::new(), &Mutex::default())
     };
     let why = read(json!({"chat": "ski trip"}), false).unwrap_err();
     assert!(why.contains("it took longer than"), "{why}");
@@ -377,7 +378,7 @@ fn a_door_taken_over_while_another_place_was_asked_is_not_read() {
     let readers = tools.readers();
     std::fs::set_permissions(homes.door(), std::fs::Permissions::from_mode(0o777)).unwrap();
     let (call, ctx) = asking(json!({"chat": "ski trip"}));
-    let why = tools.read_places(readers, &call, &ctx, &CancelToken::new());
+    let why = tools.read_places(readers, &call, &ctx, &CancelToken::new(), &Mutex::default());
     assert!(why.unwrap_err().contains("no longer lets this one read"));
     assert!(asked.lock().unwrap().is_empty());
 }
@@ -717,4 +718,54 @@ fn a_long_read_through_another_login_goes_on_and_is_joined() {
     let asked = asked.lock().unwrap();
     let methods: Vec<_> = asked.iter().map(|a| a["method"].clone()).collect();
     assert_eq!(methods, ["chats.list", "messages.history"]);
+}
+
+#[test]
+fn an_answer_kept_or_joined_is_not_given_once_the_other_login_shut_its_door() {
+    let homes = Homes::new();
+    let asked = homes.imsg("pat", chats("Ski trip"));
+    homes.open_door(homes.me);
+    let mut tools = homes.tools();
+    tools.clock = Arc::new(Fast(0.into()));
+    let ask = || {
+        let (call, ctx) = asking(json!({"chat": "ski trip", "limit": 7}));
+        tools.execute(&call, &ctx).content
+    };
+    let answer = || (0..100).map(|_| ask()).find(|s| !s.starts_with("Still"));
+    let mode = |mode| {
+        std::fs::set_permissions(homes.door(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let begun = |reads: usize| {
+        while asked.lock().unwrap().len() < reads {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // Shut while the read runs.
+    let held = homes.held.lock().unwrap();
+    assert!(ask().starts_with("Still reading"));
+    begun(1);
+    mode(0o777);
+    drop(held);
+    let said = answer().unwrap();
+    assert!(said.contains(SHUT), "{said}");
+    assert!(!said.contains("see you there"), "{said}");
+
+    // Shut once its answer is kept.
+    mode(0o755);
+    let before = asked.lock().unwrap().len();
+    let held = homes.held.lock().unwrap();
+    assert!(ask().starts_with("Still reading"));
+    drop(held);
+    begun(before + 2);
+    // What it says last still has to reach the kept answer.
+    std::thread::sleep(Duration::from_millis(500));
+    mode(0o777);
+    let said = ask();
+    assert!(said.contains(SHUT), "{said}");
+    assert!(!said.contains("see you there"), "{said}");
+
+    // Let in again, it is read afresh.
+    mode(0o755);
+    assert!(answer().unwrap().contains("see you there"));
 }

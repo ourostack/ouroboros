@@ -1334,6 +1334,7 @@ pub(crate) fn watch_look(
         job_id: job.into(),
         command: again.name.clone(),
         cwd: String::new(),
+        start_again: false,
         wake_on: WakeOn::Exit,
         pattern: None,
         expires_at_ms: now_ms.saturating_add(LOOK_EXPIRES),
