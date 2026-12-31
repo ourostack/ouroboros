@@ -929,7 +929,7 @@ impl BackgroundScheduler {
         for (arc, due) in self.asks_due() {
             self.asks.work(&self.daemon, &arc, &self.lanes, &due);
         }
-        self.tick_pauses(&mut report);
+        self.poll_pause_issues(&mut report);
         self.tick_habits(&mut report);
         report
     }
@@ -959,7 +959,15 @@ impl BackgroundScheduler {
             ..TickReport::default()
         };
         if let Some(arc) = self.ready(now_ms, &mut report) {
+            // The live task loop handles deadlines itself, independently of GitHub. A
+            // deterministic tick instead stages its questions for the following pass.
+            if start.is_some() {
+                self.check_pauses(&arc, now_ms, false, &mut report);
+            }
             self.run_tasks(&arc, now_ms, start, &mut report);
+            if start.is_none() {
+                self.check_pauses(&arc, now_ms, false, &mut report);
+            }
         } else {
             self.waits(TASKS, None);
         }
@@ -1279,12 +1287,13 @@ impl BackgroundScheduler {
                 }
             }
             let claim_token = format!("sched-{now_ms}-{}", random_hex(&OsRng, 4));
-            let claimed = match arc.claim_due_scheduled_task(
-                now_ms,
-                &claim_token,
-                false,
-                &skipped_task_ids,
-            ) {
+            // A GitHub check or a peer can add a question while this pass is running.
+            // Only claim one we checked for chat priority, credentials and copy ownership.
+            let eligible = |task: &ScheduledTask| {
+                !skipped_task_ids.contains(&task.id)
+                    && (!task.id.starts_with(habit_pause::PREFIX) || tasks.contains(task))
+            };
+            let claimed = match arc.claim_due_scheduled_task_where(now_ms, &claim_token, eligible) {
                 Ok(Some(c)) => c,
                 Ok(None) => break,
                 Err(e) => {
@@ -2099,27 +2108,37 @@ impl BackgroundScheduler {
         waiting
     }
 
-    fn tick_pauses(&self, report: &mut TickReport) -> bool {
-        self.daemon.refresh_bundle();
+    fn poll_pause_issues(&self, report: &mut TickReport) -> bool {
         let now = self.daemon.clock().now_ms();
+        let last = self.checked_pauses_ms.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < PAUSE_GITHUB_INTERVAL_MS {
+            return false;
+        }
+        self.daemon.refresh_bundle();
         let Some(arc) = self.ready(now, report) else {
             return false;
         };
-        let last = self.checked_pauses_ms.load(Ordering::Relaxed);
-        let github = last == 0 || now.saturating_sub(last) >= PAUSE_GITHUB_INTERVAL_MS;
+        self.checked_pauses_ms.store(now.max(1), Ordering::Relaxed);
+        self.check_pauses(&arc, now, true, report)
+    }
+
+    fn check_pauses(
+        &self,
+        arc: &ArcStore,
+        now: u64,
+        github: bool,
+        report: &mut TickReport,
+    ) -> bool {
         let mut errors = Vec::new();
         let lookup: &(dyn Fn(&str) -> notes::Ended + Sync) =
             &|name| notes::ended(name, self.github);
-        let made = habit_pause::check(&arc, now, github.then_some(lookup), &mut errors)
+        let made = habit_pause::check(arc, now, github.then_some(lookup), &mut errors)
             .unwrap_or_else(|e| {
                 errors.push(e.to_string());
                 false
             });
         if made {
             self.daemon.mark_snapshots_dirty();
-        }
-        if github {
-            self.checked_pauses_ms.store(now.max(1), Ordering::Relaxed);
         }
         for e in errors {
             let error = self.daemon.redactor().redact(&e);
@@ -2263,7 +2282,7 @@ impl BackgroundScheduler {
                     threads.spawn(|| {
                         let start = AtomicBool::new(run_on_start);
                         while wait(interval, &start) {
-                            if self.tick_pauses(&mut TickReport::default()) {
+                            if self.poll_pause_issues(&mut TickReport::default()) {
                                 wake_tasks();
                             }
                         }
@@ -2710,6 +2729,95 @@ mod pause_comparison {
     use ouro_core::{ManualClock, ModelError, ModelRequest, ModelStream, ToolCall, ToolContext};
     use std::io::Write;
 
+    fn bundle(root: &std::path::Path) {
+        std::fs::create_dir_all(root.join("habits")).unwrap();
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
+        std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
+        let lane = json!({"provider":"synthetic","model":"synthetic-1"});
+        let cfg = json!({"name":"review","autoUpdate":false,"outward":lane,"inner":lane});
+        std::fs::write(root.join("agent.json"), cfg.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_question_arriving_during_a_pass_waits_for_the_next_eligibility_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("review.ouro");
+        bundle(&root);
+        let now = parse_iso8601_utc_ms("2026-12-26T22:14:00Z").unwrap();
+        let clock = Arc::new(ManualClock::new(now));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+        let arc = daemon.arc_store().unwrap();
+        let scheduler =
+            BackgroundScheduler::new(daemon, Arc::new(SyntheticModel), SchedulerConfig::default());
+        let first = arc.wake_task(
+            "first".into(),
+            "First".into(),
+            "Start.".into(),
+            "family",
+            now,
+        );
+        arc.create_scheduled_task(&first).unwrap();
+        let start = |store: &ArcStore, claimed: &ClaimedScheduledTask, at| {
+            assert_eq!(claimed.task.id, "first");
+            let question = store.wake_task(
+                "habit-pause-arrived".into(),
+                "Late".into(),
+                "Ask?".into(),
+                "family",
+                at,
+            );
+            store.create_scheduled_task(&question).unwrap();
+            Ok(())
+        };
+        let report = scheduler.tick_tasks(Some(&start));
+        assert!(report.errors.is_empty(), "{report:?}");
+        let pending = arc
+            .get_scheduled_task("habit-pause-arrived")
+            .unwrap()
+            .unwrap()
+            .body;
+        assert_eq!(pending.status, "active");
+        assert!(pending.claim_token.is_none());
+    }
+
+    #[test]
+    fn a_local_deadline_can_run_while_github_is_still_answering() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("review.ouro");
+        bundle(&root);
+        for (id, until) in [
+            ("timed", "2026-12-26T22:14:00Z"),
+            ("other", "a/tool#1\nreview_at: 2026-12-27T10:14:00Z"),
+        ] {
+            std::fs::write(root.join(format!("habits/{id}.md")), format!("---\nstatus: paused\npause_reason: Hold\npause_until: {until}\n---\nStay asleep.\n")).unwrap();
+        }
+        let now = parse_iso8601_utc_ms("2026-12-26T22:14:00Z").unwrap();
+        let daemon = Arc::new(
+            Daemon::open(&root)
+                .unwrap()
+                .with_clock(Arc::new(ManualClock::new(now))),
+        );
+        let arc = daemon.arc_store().unwrap();
+        let scheduler =
+            BackgroundScheduler::new(daemon, Arc::new(SyntheticModel), SchedulerConfig::default());
+        let lookup = |_: &str| {
+            let started = Mutex::new(Vec::new());
+            let start = |_: &ArcStore, task: &ClaimedScheduledTask, _| {
+                started.lock().unwrap().push(task.task.title.clone());
+                Ok(())
+            };
+            let report = scheduler.tick_tasks(Some(&start));
+            assert!(report.errors.is_empty(), "{report:?}");
+            assert_eq!(started.into_inner().unwrap(), ["Review paused habit timed"]);
+            Ok(None)
+        };
+        let mut errors = Vec::new();
+        habit_pause::check(&arc, now, Some(&lookup), &mut errors).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(arc.list_scheduled_tasks().unwrap().len(), 1);
+    }
+
     #[derive(Default)]
     struct Questions(Mutex<Vec<String>>);
 
@@ -2734,13 +2842,7 @@ mod pause_comparison {
     fn timed_open_and_merged_ask_once_at_the_first_trigger_permanent_stays_quiet() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("review.ouro");
-        std::fs::create_dir_all(root.join("habits")).unwrap();
-        std::fs::create_dir_all(root.join("psyche")).unwrap();
-        std::fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
-        std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
-        let lane = json!({"provider":"synthetic","model":"synthetic-1"});
-        let cfg = json!({"name":"review","autoUpdate":false,"outward":lane,"inner":lane});
-        std::fs::write(root.join("agent.json"), cfg.to_string()).unwrap();
+        bundle(&root);
         let ids = ["timed", "open", "merged", "default", "heartbeat"];
         for id in ids {
             std::fs::write(

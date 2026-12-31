@@ -374,14 +374,18 @@ pub(super) fn check(
             _ => {}
         }
         let id = pause.task_id(&rec.id);
-        if already_queued(arc, &id, &mut made)? {
-            continue;
-        }
-        if let Some(End::GitHub(name)) = &until {
-            if github.is_none() && pause.reason.is_some() {
+        if github.is_some() {
+            let Some(End::GitHub(name)) = &until else {
+                continue;
+            };
+            if arc.get_scheduled_task(&id)?.is_some() {
                 continue;
             }
             refs.insert(name.clone());
+        } else if already_queued(arc, &id, &mut made)?
+            || (matches!(until, Some(End::GitHub(_))) && pause.reason.is_some())
+        {
+            continue;
         }
         pending.push((rec, pause, id, until));
     }
@@ -412,7 +416,7 @@ pub(super) fn check(
                             rec.id
                         ));
                     }
-                    if pause.reason.is_some() {
+                    if github.is_some() || pause.reason.is_some() {
                         continue;
                     }
                     None
@@ -622,6 +626,7 @@ mod tests {
         let lookup = |_: &str| Err("no access".to_string());
         let mut errors = Vec::new();
         for _ in 0..2 {
+            check(&arc, 100, None, &mut errors).unwrap();
             check(&arc, 100, Some(&lookup), &mut errors).unwrap();
         }
         assert!(errors.iter().any(|e| e.contains("no access")));
