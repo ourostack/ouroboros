@@ -5,7 +5,7 @@
 
 use crate::common::*;
 use ouro_arc::TurnStatus;
-use ouro_core::exec::{CancelToken, ManualClock, Trust};
+use ouro_core::exec::{CancelToken, Clock, ManualClock, Trust};
 use ouro_core::policy::MemoryApprovalStore;
 use ouro_core::telemetry::{MemorySink, TelemetryEvent};
 use ouro_core::{
@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvError, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 type RunFn = dyn Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync;
 type ResumeFn = dyn Fn(&ApprovalDecision, &CancelToken) -> TurnReply + Send + Sync;
@@ -530,13 +531,16 @@ fn a_message_that_joins_an_approved_turn_is_held_against_where_the_question_was_
 fn a_message_that_joins_a_burst_written_apart_is_held_against_the_main_chat() {
     let gate = Arc::new(Gate::default());
     let heard = Arc::new(Mutex::new(Vec::new()));
-    let (g, h) = (gate.clone(), heard.clone());
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let (g, h, o) = (gate.clone(), heard.clone(), opened.clone());
     let runner = Scripted::new(move |req, _| {
+        o.lock().unwrap().push(req.text.clone());
         g.pass();
         *h.lock().unwrap() = req.cancel.take_steering();
         TurnReply::Silent
     });
-    let rig = rig_with(runner, |c| c.settle_ms = SETTLE_MS);
+    let clock = Arc::new(BurstClock::new());
+    let rig = burst_rig(clock.clone(), runner);
     let (client, _rec) = connected(&rig, typing_caps());
     let written = |id: &str, thread: Option<&str>| {
         let mut p = dm(id, "hm");
@@ -548,7 +552,13 @@ fn a_message_that_joins_a_burst_written_apart_is_held_against_the_main_chat() {
     };
     written("m1", Some("t1"));
     written("m2", None);
+    clock.settle();
     gate.wait_reached(1);
+    let first = opened.lock().unwrap()[0].clone();
+    assert!(
+        first.contains("[message m1") && first.contains("[message m2"),
+        "{first}"
+    );
     written("m3", Some("t1"));
     written("m4", None);
     gate.release();
@@ -1947,26 +1957,61 @@ fn typing_caps() -> Capabilities {
     }
 }
 
-/// The quiet that ends a burst here: the host's own default. A slow CI runner took over 300 ms
-/// between two sends, which split one burst into two turns.
-const SETTLE_MS: u64 = 3_000;
+/// The test holds monotonic time still until the host has acknowledged the whole burst.
+struct BurstClock {
+    wall: ManualClock,
+    elapsed: ManualClock,
+    origin: Instant,
+}
 
-/// A rig that answers with what each turn was asked.
-fn burst_rig(settle_ms: u64) -> Rig {
-    let runner = Scripted::new(|req, _| TurnReply::Text(req.text.clone()));
-    rig_with(runner, |c| c.settle_ms = settle_ms)
+impl BurstClock {
+    fn new() -> Self {
+        Self {
+            wall: ManualClock::new(1_800_000_000_000),
+            elapsed: ManualClock::new(0),
+            origin: Instant::now(),
+        }
+    }
+
+    fn settle(&self) {
+        self.elapsed.advance(SETTLE_MS);
+    }
+}
+
+impl Clock for BurstClock {
+    fn now_ms(&self) -> u64 {
+        self.wall.now_ms()
+    }
+
+    fn instant(&self) -> Instant {
+        self.origin + Duration::from_millis(self.elapsed.now_ms())
+    }
+}
+
+// 10 ms matches the existing test polling cadence; the test, not this wait, ends the quiet.
+const SETTLE_MS: u64 = 10;
+
+fn burst_rig(clock: Arc<BurstClock>, runner: Arc<dyn TurnRunner>) -> Rig {
+    rig_on(clock, runner, |c| c.settle_ms = SETTLE_MS)
 }
 
 #[test]
 fn a_quick_correction_is_part_of_the_message_it_corrects() {
-    let rig = burst_rig(SETTLE_MS);
+    let clock = Arc::new(BurstClock::new());
+    let rig = burst_rig(
+        clock.clone(),
+        Scripted::new(|req, _| TurnReply::Text(req.text.clone())),
+    );
     let (client, rec) = connected(&rig, typing_caps());
     let mut first = dm("b1", "also everyone else's flight is 1");
     first.transport_meta = json!({"message_id": "m1", "attachment_errors": [{"name": "a.heic"}]});
     client.send_inbound(&first).unwrap();
+    // Four seconds of wall time pass while the test holds the quiet-period clock still.
+    clock.wall.advance(4_000);
     let mut fix = dm("b2", "**4");
     fix.transport_meta = json!({"message_id": "m2", "attachment_errors": [{"name": "b.heic"}]});
     client.send_inbound(&fix).unwrap();
+    clock.settle();
     assert!(rig.host.wait_idle(T));
     let texts = rec.texts();
     assert_eq!(texts.len(), 1, "one turn, one reply: {texts:?}");
@@ -1991,7 +2036,8 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
         let to = req.reply_to.as_ref().unwrap();
         TurnReply::Text(to.in_reply_to.clone().unwrap_or("main chat".into()))
     });
-    let rig = rig_with(runner, |c| c.settle_ms = SETTLE_MS);
+    let clock = Arc::new(BurstClock::new());
+    let rig = burst_rig(clock.clone(), runner);
     let (client, rec) = connected(&rig, typing_caps());
     type Burst = &'static [(&'static str, Option<&'static str>)];
     let turns: [(Burst, &str); 5] = [
@@ -2010,6 +2056,7 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
             }
             client.send_inbound(&message).unwrap();
         }
+        clock.settle();
         assert!(rig.host.wait_idle(T));
     }
     assert_eq!(rec.texts(), turns.map(|(_, to)| to));
@@ -2036,6 +2083,7 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
             message.transport_meta["reply_to"] = json!({"message_id": root});
         }
         client.send_inbound(&message).unwrap();
+        clock.settle();
         assert!(rig.host.wait_idle(T));
     }
     assert_eq!(rec.texts()[5..], ["a1", "main chat"]);
@@ -2049,7 +2097,11 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
 
 #[test]
 fn a_photo_and_its_question_are_one_turn() {
-    let rig = burst_rig(SETTLE_MS);
+    let clock = Arc::new(BurstClock::new());
+    let rig = burst_rig(
+        clock.clone(),
+        Scripted::new(|req, _| TurnReply::Text(req.text.clone())),
+    );
     let (client, rec) = connected(&rig, typing_caps());
     let mut photo = dm("p1", "");
     photo.content_blocks.clear();
@@ -2062,6 +2114,7 @@ fn a_photo_and_its_question_are_one_turn() {
     }];
     client.send_inbound(&photo).unwrap();
     client.send_inbound(&dm("p2", "what's good here?")).unwrap();
+    clock.settle();
     assert!(rig.host.wait_idle(T));
     let texts = rec.texts();
     assert_eq!(texts.len(), 1, "{texts:?}");
@@ -2073,7 +2126,8 @@ fn a_photo_and_its_question_are_one_turn() {
 #[test]
 fn only_plain_talk_where_people_type_waits_for_a_burst() {
     // Far past the test's patience: anything that waited here would fail it.
-    let rig = burst_rig(3_600_000);
+    let runner = Scripted::new(|req, _| TurnReply::Text(req.text.clone()));
+    let rig = rig_with(runner, |c| c.settle_ms = 3_600_000);
     let (client, rec) = connected(&rig, text_caps());
     client.send_inbound(&dm("w1", "no typing here")).unwrap();
     assert!(rig.host.wait_idle(T));
@@ -2101,10 +2155,12 @@ fn a_burst_that_needs_approval_asks_once_for_all_of_it() {
             expires_at_ms: u64::MAX,
         })
     });
-    let rig = rig_with(runner, |c| c.settle_ms = SETTLE_MS);
+    let clock = Arc::new(BurstClock::new());
+    let rig = burst_rig(clock.clone(), runner);
     let (client, _rec) = connected(&rig, typing_caps());
     client.send_inbound(&dm("n1", "book the 1 pm")).unwrap();
     client.send_inbound(&dm("n2", "**4")).unwrap();
+    clock.settle();
     assert!(rig.host.wait_idle(T));
     assert_eq!(*runs.lock().unwrap(), ["book the 1 pm\n**4"]);
     client.shutdown();
@@ -2191,7 +2247,8 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
         g.pass();
         TurnReply::Text("ok".into())
     });
-    let rig = rig_with(runner, |c| c.settle_ms = SETTLE_MS);
+    let clock = Arc::new(BurstClock::new());
+    let rig = burst_rig(clock.clone(), runner);
     let (client, _rec) = connected(&rig, typing_caps());
     let say = |id: &str, text: &str| {
         let mut message = dm(id, text);
@@ -2200,6 +2257,7 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
     };
     say("m1", "one");
     say("m2", "two");
+    clock.settle();
     gate.wait_reached(1);
     let turn = "chat:chat-dm:m1";
     assert!(rig.host.said("chat:chat-dm:other").is_none());
