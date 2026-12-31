@@ -21,6 +21,7 @@ mod landlock;
 mod paths;
 #[cfg(unix)]
 mod peer;
+mod priority;
 mod probe;
 mod procinfo;
 mod seatbelt;
@@ -53,6 +54,7 @@ pub use paths::{
 };
 #[cfg(unix)]
 pub use peer::peer_uid;
+pub use priority::someone_waits;
 pub use probe::{
     CanaryResult, Capabilities, ContainerObservation, ContainerProbe, HostOs, LandlockProbe,
     SeatbeltProbe, Selection, WindowsProbe, container_report, landlock_report, seatbelt_report,
