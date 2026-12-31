@@ -6,10 +6,10 @@
 //! the disk doesn't lose the work.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
-use std::{fs, iter};
 
 use ouro_arc::not_live_db;
 use ouro_core::{Clock, SystemClock};
@@ -249,25 +249,14 @@ impl Repo<'_> {
             QUIET_MS / 60_000
         ))
     }
-
-    /// `pending`, and the scripts that wait: git replaces no file that has edits, so those still
-    /// have theirs after a merge that stopped, and say nothing about it.
-    pub(super) fn marked(&self, pending: &str) -> String {
-        let held = self.unfinished.borrow();
-        let all = iter::once(pending).chain(held.keys().map(String::as_str));
-        Vec::from_iter(all).join("\0")
-    }
-
-    /// Whether one of `paths` isn't a script that waits.
-    pub(super) fn others_in(&self, paths: &[String]) -> bool {
-        let held = self.unfinished.borrow();
-        paths.iter().any(|path| !held.contains_key(path))
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{World, while_checking_out};
+    use super::super::INTERRUPTED;
+    use super::super::tests::{
+        World, assert_waits_for, stopped_before, stopped_partway, while_checking_out,
+    };
     use super::*;
 
     const SAVED: &str = "refs/ouro/unfinished/here";
@@ -388,6 +377,118 @@ mod tests {
         assert!(!on_main(&w).contains("run.py"));
         assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "?? run.py");
         assert!(w.sync(), "{:?}", w.line());
+    }
+
+    #[test]
+    fn a_merge_that_stopped_is_finished_beside_a_script_that_waits() {
+        // Sync's own marker names the script when it waited before the merge too. The last is a
+        // merge left to somebody, who put the files back instead.
+        for (marker, listed) in [
+            ("files $at $to $to", ""),
+            ("files $at $to $to", "\0run.py"),
+            ("merge $to $at $to", "\0run.py"),
+        ] {
+            let w = stopped_partway(marker);
+            let pending = w.bundle().join(INTERRUPTED);
+            let mut text = fs::read_to_string(&pending).unwrap().trim_end().to_string();
+            text.push_str(listed);
+            fs::write(&pending, text).unwrap();
+            if marker.starts_with("merge") {
+                w.sh("cd twin.ouro && git checkout -q -- a.md arc/x");
+            }
+            w.sh("echo half > twin.ouro/run.py");
+            for _ in 0..2 {
+                assert!(w.sync(), "{marker}: {:?}", w.line());
+            }
+            assert_eq!(
+                w.sh("git -C remote.git show main:a.md main:b.md main:c.md main:card.md"),
+                "remote\nremote\nremote\ncard",
+                "{marker}"
+            );
+            assert!(!on_main(&w).contains("run.py"), "{marker}");
+            assert_eq!(saved(&w, "run.py"), "half", "{marker}");
+            let left = w.sh("git -C twin.ouro status --porcelain");
+            assert_eq!(left, "?? run.py", "{marker}");
+            assert!(!pending.exists(), "{marker}");
+        }
+    }
+
+    #[test]
+    fn a_script_cut_short_is_not_taken_for_one_that_waited_before() {
+        let w = stopped_before(
+            "run.py",
+            &format!(r"git checkout -q -- a.md && printf '0\n1\n2\n' > run.py && {OLD} run.py"),
+        );
+        // The pass that died after this one had committed the script, and recorded nothing.
+        let seen = r#"{"unfinished": {"run.py": 1}}"#;
+        fs::write(w.bundle().join("state/bundle-sync.json"), seen).unwrap();
+        assert_waits_for(&w, "run.py");
+    }
+
+    #[test]
+    fn a_script_that_recovery_replaces_no_longer_counts_as_waiting() {
+        // Both machines made the same change, so the merge replaces no script. The one that waited
+        // here undoes that change and was committed meanwhile, so recovery has to write it.
+        let w = World::new();
+        w.sh(r"cd other && printf '0\n1\n2\n3\n4\n5\n' > run.py
+               git add -A && git commit -qm base && git push -q
+               cd ../twin.ouro && git pull -q origin main
+               git config user.name w && git config user.email w@x
+               cd ../other && printf 'new\n1\n2\n3\n4\n5\n' > run.py
+               git commit -qam theirs && git push -q
+               cd ../twin.ouro && git fetch -q && to=$(git rev-parse origin/main)
+               printf 'new\n1\n2\n3\n4\n5\n' > run.py && git commit -qm ours run.py
+               at=$(git rev-parse HEAD)
+               target=$(git commit-tree 'HEAD^{tree}' -p $at -p $to -m merge)
+               printf '0\n1\n2\n3\n4\nedit\n' > run.py && git commit -qm edit run.py
+               printf 'files %s %s %s\0run.py' $at $target $to > state/bundle-sync-interrupted
+               printf 'new\n1\n2\n' > run.py && echo x > note.md");
+        w.sh(&format!("{OLD} twin.ouro/run.py"));
+        assert!(!w.sync(), "{:?}", w.line());
+        w.sh("rm twin.ouro/note.md");
+        assert_waits_for(&w, "run.py");
+    }
+
+    #[test]
+    fn a_script_that_waited_still_does_after_recovery_failed() {
+        let w = stopped_before(
+            "c.md",
+            r"git checkout -q -- a.md && printf '0\n1\n' > c.md && echo half > run.py
+              printf 'files %s %s %s\0run.py' $at $to $to > state/bundle-sync-interrupted",
+        );
+        assert_waits_for(&w, "c.md");
+        // As a daemon that dies leaves it: no pass recorded the script.
+        fs::remove_file(w.bundle().join("state/bundle-sync.json")).unwrap();
+        w.sh("cd twin.ouro && git checkout -q -- c.md && git add run.py");
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(
+            w.sh("git -C remote.git show main:a.md main:c.md"),
+            "remote\n0\n1\n2\n3\nremote"
+        );
+        assert!(!on_main(&w).contains("run.py"));
+        assert_eq!(saved(&w, "run.py"), "half");
+    }
+
+    #[test]
+    fn a_deletion_first_seen_while_a_merge_is_half_done_waits_from_then() {
+        let w = stopped_before(
+            "c.md",
+            r"git checkout -q -- a.md && printf '0\n1\n' > c.md && echo x > gone.py
+              git add gone.py && git -c user.name=w -c user.email=w@x commit -qm gone gone.py
+              rm gone.py",
+        );
+        let since = |w: &World| super::super::last(&w.bundle())["unfinished"]["gone.py"].clone();
+        assert!(!w.sync());
+        let first = since(&w);
+        assert!(first.is_u64(), "{first}");
+        assert!(!w.sync());
+        assert_eq!(since(&w), first);
+    }
+
+    #[test]
+    fn a_script_edited_after_the_merge_that_replaces_it_stopped_is_not_sent() {
+        let w = stopped_before("run.py", r"printf 'half\n1\n2\n3\n4\n' > run.py");
+        assert_waits_for(&w, "run.py");
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod backup_cli;
 mod can_answer;
 mod cancel_cli;
 pub mod chat;
+mod doctor_bluebubbles;
 mod doctor_build;
 mod doctor_custody;
 mod doctor_fix;
@@ -32,6 +33,8 @@ mod launchd_check;
 mod mcp_cli;
 mod memory;
 mod memory_cli;
+#[cfg(unix)]
+mod messages_door;
 mod minder;
 mod models_cli;
 mod no_roster;
@@ -45,7 +48,10 @@ mod serve_v1;
 mod startup;
 mod sync;
 mod time_turns;
+mod undo;
 pub mod updater;
+#[cfg(unix)]
+pub use messages_door::messages_door;
 
 use ax::{
     Audience, AxEffect, AxErrorShape, AxRef, NextStep, OutcomeBuilder, OutcomeHuman, OutcomeState,
@@ -276,7 +282,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "up",
         aliases: &[],
-        summary: "Start the daemon and check its health. Plain up sets up automatic startup on Mac and Linux and backs up a new hatchling's files to a private repository on the signed-in GitHub account",
+        summary: "Start the daemon and check its health. Plain up has the agent start again by itself at sign-in or boot and backs up a new hatchling's files to a private repository on the signed-in GitHub account",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -320,7 +326,13 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         args: &[],
         flags: &[BUNDLE, AGENT],
-        refusals: &["bundle_unreadable", "control_api_error", "stop_failed"],
+        refusals: &[
+            "bundle_unreadable",
+            "control_api_error",
+            "stop_failed",
+            "still_running",
+            "sense_socket_unconfirmed",
+        ],
         example: "ouro-v2 down --bundle ~/AgentBundles/me.ouro --json",
     },
     Command {
@@ -349,7 +361,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "mind",
         aliases: &[],
-        summary: "Look at the daemon from outside it, as the job `up` writes does every minute: one that runs and doesn't answer, or whose timers stopped, three looks running is stopped and started again, and a build that freezes twice in ten minutes is first put back. A daemon that isn't running is left alone",
+        summary: "Look at the daemon from outside it, as the job `up` writes does every minute: one that runs and doesn't answer, or whose timers stopped, three looks running is stopped and started again, and a build that freezes twice in ten minutes is first put back. A daemon that isn't running is left alone. It also undoes a change set with `undo-later` that nobody confirmed",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -364,7 +376,12 @@ const COMMANDS: &[Command] = &[
                 "Seconds the daemon has to answer each look, 1 to 120 (default: 30)",
             ),
         ],
-        refusals: &["bundle_unreadable", "restart_failed", "unsupported_target"],
+        refusals: &[
+            "bundle_unreadable",
+            "restart_failed",
+            "undo_failed",
+            "unsupported_target",
+        ],
         example: "ouro-v2 mind --agent me --json",
     },
     Command {
@@ -392,6 +409,55 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 hatch --answers ./answers.json --json",
     },
     Command {
+        name: "undo-later",
+        aliases: &[],
+        summary: "Before a change that could cut you off, such as a setting, a restart or the network, set how to undo it. Unless `undo-later keep` confirms the change in time, the undo runs, even with the daemon down, and you are told. After the machine restarts, that waits until its user is logged in",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "command",
+            description: "The shell command that puts things back, quoted as one word. It runs in this folder with this PATH, and again while it fails, so it must be safe to repeat. Leave the daemon out of it: one the change stopped is started again, and one that started with the change is restarted",
+            required: true,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_req(
+                "what",
+                "The change in a few words, shown when it is confirmed or undone; leave logins out",
+            ),
+            Flag::number(
+                "minutes",
+                1,
+                undo::MOST_MINUTES,
+                "Minutes until it is undone, 1 to 1440 (default: 5)",
+            ),
+        ],
+        refusals: &["bundle_unreadable", "undo_not_set", "unsupported_target"],
+        example: "ouro-v2 undo-later \"cp state/agent.json.saved agent.json\" --what \"a new model\"",
+    },
+    Command {
+        name: "undo-later keep",
+        aliases: &[],
+        summary: "Confirm a change once you have seen it work, so it isn't undone",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "number",
+            description: "The number `undo-later` gave; not needed when only one change waits",
+            required: false,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[BUNDLE, AGENT],
+        refusals: &["bundle_unreadable", "undo_not_kept"],
+        example: "ouro-v2 undo-later keep 1",
+    },
+    Command {
         name: "connect-messages",
         aliases: &[],
         summary: "Let agents read this Mac's iMessage and SMS chats with `read_chat`: installs the imsg reader for launchd to start, and says whether macOS lets it read",
@@ -399,9 +465,18 @@ const COMMANDS: &[Command] = &[
         read_only: false,
         protocol: false,
         args: &[],
-        flags: &[],
+        flags: &[
+            Flag::str_opt(
+                "for",
+                "The one other login on this Mac that may read them too, by its short name: the one your person's agent runs as. It can't send or delete. Without this, no other login can",
+            ),
+            Flag::str_opt(
+                "from",
+                "Run in the agent's login: the login on this Mac whose Messages `read_chat` reads too, your person's. That login lets you with `--for`. Changes nothing else",
+            ),
+        ],
         refusals: &["connect_messages_failed"],
-        example: "ouro-v2 connect-messages --json",
+        example: "ouro-v2 connect-messages --for agent --json",
     },
     Command {
         name: "cancel",
@@ -1075,7 +1150,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "mcp call",
         aliases: &[],
-        summary: "Run one tool on one of the agent's MCP servers and print its answer; a tool that needs the person's approval is refused",
+        summary: "Run one tool on one of the agent's MCP servers and print its answer, with the trust of the turn whose shell it runs in; a tool that needs the person's approval is refused",
         effect: AxEffect::Others,
         read_only: false,
         protocol: false,
@@ -1106,6 +1181,7 @@ const COMMANDS: &[Command] = &[
         refusals: &[
             "agent_not_found",
             "bundle_unreadable",
+            "trust_needed",
             "mcp_arguments_invalid",
             "mcp_server_unknown",
             "mcp_server_failed",
@@ -1963,18 +2039,27 @@ pub(crate) fn failure(action: &str, code: &str, problem: String, fix: String) ->
     )
 }
 
-fn connect_messages() -> ExecResult {
+fn connect_messages(named: Option<&str>, from: Option<&str>) -> ExecResult {
     let installed = user_home_dir()
         .filter(|_| cfg!(target_os = "macos"))
         .ok_or_else(|| "Messages chats can only be read on a Mac".to_string())
         .and_then(|home| {
             let run = &ouro_daemon::heart::launchd::system;
+            if let Some(from) = from {
+                if named.is_some() {
+                    return Err("`--for` is run in your person's login and `--from` in the agent's, so give one of them".into());
+                }
+                return ouro_daemon::hands::messages::read_from(run, &home, from);
+            }
             let now = ouro_core::Clock::now_ms(&ouro_core::SystemClock);
+            let program = std::env::current_exe().map_err(|e| e.to_string())?;
             ouro_daemon::hands::messages::install(
                 run,
                 &home,
                 ouro_daemon::senses::peers::this_kvm,
                 now,
+                named,
+                &program,
             )
         });
     let (out, text) = match installed {
@@ -1984,7 +2069,15 @@ fn connect_messages() -> ExecResult {
             let person = needs_person(&problem);
             let fix = match needs_access(&problem) {
                 true => "`imsg` is installed; give it the access as the problem says, and `read_chat` works from then on".into(),
-                false => format!("clear what it names, then run `{TOOL_NAME} connect-messages` again"),
+                false => {
+                    let which = match (named, from) {
+                        (Some(_), Some(_)) => " --for <login>".into(),
+                        (Some(login), None) => format!(" --for {login}"),
+                        (None, Some(login)) => format!(" --from {login}"),
+                        (None, None) => String::new(),
+                    };
+                    format!("clear what it names, then run `{TOOL_NAME} connect-messages{which}` again")
+                }
             };
             let mut out = failure("connect-messages", "connect_messages_failed", problem, fix);
             if let Some(error) = out.error.as_mut().filter(|_| person) {
@@ -2608,11 +2701,13 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
     }
     let uses_synthetic = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
-    // Only an agent kept where agents live gets a minder, never a throwaway or synthetic one.
+    // Only an agent kept where agents live changes this machine, never a throwaway or synthetic one.
+    let kept = !uses_synthetic
+        && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
+            .iter()
+            .any(|folder| root.parent() == Some(folder.as_path()));
     let minded = || {
-        let folders = agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref());
-        let kept = folders.iter().any(|f| root.parent() == Some(f.as_path()));
-        if kept && !uses_synthetic {
+        if kept {
             minder::for_up(&root, &agent)
         } else {
             String::new()
@@ -2645,12 +2740,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         return refused(o);
     }
     let custom = UP_SETUP.iter().any(|name| has(p, name));
-    let managed = !custom
-        && !has(p, "foreground")
-        && !uses_synthetic
-        && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
-            .iter()
-            .any(|folder| root.parent() == Some(folder.as_path()));
+    let managed = kept && !custom && !has(p, "foreground");
     // Before `prepare`, which has systemd start the daemon.
     let asked_ms = early_end::now_ms();
     let (systemd_unit, startup_message) = if managed && startup::valid_name(&agent) {
@@ -2691,6 +2781,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             "sense_socket": desc.sense_socket,
             "already_running": true,
             "systemd_unit": systemd_unit,
+            "startup": startup_message.trim(),
             "first_backup": backup,
         }));
         out.next = vec![
@@ -2763,6 +2854,15 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         std::thread::spawn(move || Daemon::watch_for_newer_models(watching));
         ouro_daemon::heart::sign_ins::keep(&daemon);
         sense_connect::keep(&daemon);
+        // launchd starts it without the variable that says where else agents are kept.
+        let from_launchd = || {
+            use ouro_daemon::heart::launchd;
+            let agents = launchd::agents_dir();
+            launchd::runs_daemon(&launchd::system, &agents, &agent, &root).unwrap_or(false)
+        };
+        if kept || (cfg!(target_os = "macos") && !uses_synthetic && from_launchd()) {
+            ouro_daemon::hands::messages::keep_current(&daemon);
+        }
         let sense_host = build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![])
             .ok()
             .map(Arc::new);
@@ -2788,7 +2888,8 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 let senses = daemon.bundle().agent.senses.iter();
                 host.expect(senses.filter(|(_, s)| s.enabled).map(|(id, _)| id.clone()));
             }
-            match SenseSocketServer::bind(&sock_path, Arc::clone(host)) {
+            match SenseSocketServer::bind_within(&sock_path, Arc::clone(host), SOCKET_CLOSES_WITHIN)
+            {
                 Ok(srv) => {
                     sense_socket_str = Some(srv.path().to_string_lossy().into_owned());
                     sense_socket_server = Some(srv);
@@ -3057,6 +3158,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 "already_running": false,
                 "launch_agent": launch_agent,
                 "systemd_unit": systemd_unit,
+                "startup": startup_message.trim(),
                 "first_backup": backup,
             }));
             out.next = vec![
@@ -3142,6 +3244,11 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         text,
     }
 }
+
+/// How long `up` waits for an old daemon's sense socket to go. A stopping daemon removes its record
+/// just before it closes that socket, so `up` straight after `down` can find it still in use.
+// 5 s: slugger-mini 12-28, far above the 0.07 s a stopping daemon took on Ubuntu; a guess at a busy machine
+const SOCKET_CLOSES_WITHIN: Duration = Duration::from_secs(5);
 
 /// `up`'s flags that ask for a daemon other than the one a LaunchAgent runs.
 const UP_SETUP: [&str; 7] = [
@@ -3239,6 +3346,7 @@ fn windows_quote_args(args: &[String]) -> String {
 /// PowerShell `Start-Process` creates the daemon with `bInheritHandles = FALSE` and exits at once.
 /// When a stdin credential must also be piped on Windows, a current-user-ACL-only named pipe
 /// hands the bytes across the `Start-Process` handle-isolation boundary into the child's stdin.
+/// The daemon outlives the shell it was started from, so it doesn't get that shell's turn.
 fn spawn_detached_daemon(
     exe: &Path,
     args: &[String],
@@ -3296,6 +3404,7 @@ fn spawn_detached_daemon(
                  [Array]::Clear($bytes, 0, $bytes.Length)"
             );
             let mut child = ProcessCommand::new("powershell")
+                .env_remove(ouro_core::Trust::SHELL_ENV)
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
@@ -3336,6 +3445,7 @@ fn spawn_detached_daemon(
             arg_items.join(", ")
         );
         let status = ProcessCommand::new("powershell")
+            .env_remove(ouro_core::Trust::SHELL_ENV)
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -3354,6 +3464,7 @@ fn spawn_detached_daemon(
         let mut daemon = ProcessCommand::new(exe);
         daemon
             .args(args)
+            .env_remove(ouro_core::Trust::SHELL_ENV)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         // A terminal that closes, or Ctrl-C in it, ends everything in the group of what it runs.
@@ -3380,6 +3491,7 @@ fn after(sentence: &str) -> String {
 
 fn run_down(daemon: &Daemon) -> ExecResult {
     let root = daemon.bundle().root();
+    undo::stays_down(root);
     let agent = &daemon.bundle().agent.name;
     let answered = !matches!(Reached::look(root, SOON), Reached::Gone);
     let systemd_unit = match startup::stop(agent, root) {
@@ -3420,6 +3532,11 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     } else if let Some(label) = &launch_agent {
         format!(
             " launchd ({label}) won't start it until `{TOOL_NAME} up {}` or the next login.",
+            shortest_name(root)
+        )
+    } else if startup::at_sign_in(agent, root) {
+        format!(
+            " Windows starts it again at the next sign-in, unless Task Manager's Startup apps has it off. To start it before then: `{TOOL_NAME} up {}`.",
             shortest_name(root)
         )
     } else {
@@ -5148,7 +5265,7 @@ fn execute(
 
     // The reader serves every agent on the Mac: no bundle needed.
     if p.command == "connect-messages" {
-        return Ok(connect_messages());
+        return Ok(connect_messages(flag(p, "for"), flag(p, "from")));
     }
 
     // The agent isn't there yet: the answers say which one to make.
@@ -5175,6 +5292,14 @@ fn execute(
     // Before the bundle is opened: a frozen daemon may hold its database.
     if p.command == "mind" {
         return Ok(minder::command(&bundle_dir, flag(p, "wait")));
+    }
+    if p.command == "undo-later" {
+        let undo = arg(p, "command").unwrap_or_default();
+        let what = flag(p, "what").unwrap_or_default();
+        return Ok(undo::command(&bundle_dir, undo, what, flag(p, "minutes")));
+    }
+    if p.command == "undo-later keep" {
+        return Ok(undo::keep_cli(&bundle_dir, arg(p, "number")));
     }
     let daemon = match Daemon::open(&bundle_dir) {
         Ok(d) => d,
@@ -5310,7 +5435,8 @@ fn execute_for_bundle(
                         lines.push(line);
                     }
                     if live {
-                        let build = doctor_build::report(Some(&data), None);
+                        let restarting = auto_update::restarting_now(user_home_dir().as_deref());
+                        let build = doctor_build::report(Some(&data), None, restarting.as_ref());
                         lines.push(format!(
                             "  build: {}",
                             build["says"].as_str().unwrap_or_default()
@@ -5333,7 +5459,7 @@ fn execute_for_bundle(
                     }
                     for view in &lanes {
                         lines.push(format!(
-                            "  {}: {}, effort {}, {} window (oldest messages drop past {})",
+                            "  {}: {}, effort {}, {} window (oldest messages drop past about {})",
                             view.lane.as_str(),
                             view.label(),
                             view.effort_label(),
@@ -7431,7 +7557,7 @@ fn record_cli_use(p: &Parsed, exit: i32) {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -7571,7 +7697,7 @@ mod tests {
         json!({"data": outcome.data, "error": outcome.error, "next": outcome.next})
     }
 
-    fn keychain_only() -> CredentialManager {
+    pub(crate) fn keychain_only() -> CredentialManager {
         CredentialManager::new("ada", Arc::new(ouro_core::redact::SecretRedactor::new()))
             .with_keychain(Arc::new(ouro_daemon::MemoryKeychain::new()))
     }

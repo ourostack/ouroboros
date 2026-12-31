@@ -9,6 +9,7 @@
  *
  * Reading never throws: an unreadable or malformed record reads as absent.
  */
+import { createHash } from "crypto"
 import * as fs from "fs"
 import * as path from "path"
 import { emitNervesEvent } from "../nerves/runtime"
@@ -28,6 +29,7 @@ const PUSH_REASONS = {
 
 export interface PushStreak extends SyncFailureStreak {
   cause: keyof typeof PUSH_REASONS
+  detailHash?: string
   preflight?: boolean
   exitCode?: number
 }
@@ -105,8 +107,13 @@ export function parseBundleSyncSkippedFiles(value: unknown): BundleSyncSkippedFi
   })
 }
 
+/** Keep the original fields, including the repair ref, when updating only the push state. */
+export function readPendingSyncRecord(agentRoot: string, deps: ReadBundleSyncHealthDeps = {}): Record<string, unknown> | null {
+  return asRecord(readJson(path.join(agentRoot, "state", "pending-sync.json"), deps.readFileSync ?? fs.readFileSync))
+}
+
 export function readBundleSyncFailure(agentRoot: string, deps: ReadBundleSyncHealthDeps = {}): BundleSyncFailure | null {
-  return parseBundleSyncFailure(readJson(path.join(agentRoot, "state", "pending-sync.json"), deps.readFileSync ?? fs.readFileSync))
+  return parseBundleSyncFailure(readPendingSyncRecord(agentRoot, deps))
 }
 
 export function readBundleSyncHealth(agentRoot: string, deps: ReadBundleSyncHealthDeps = {}): BundleSyncHealth {
@@ -163,32 +170,36 @@ export function pushCause(error: string, classification: string): PushStreak["ca
   return "unknown"
 }
 
+/** Keep enough to match a fetch when the restore error occupies the status line, without copying remote stderr. */
+export function pushDiagnosis(error: string, classification: string): Pick<PushStreak, "cause" | "detailHash"> {
+  const cause = pushCause(error, classification)
+  const detail = cause === "key"
+    ? /(?:^|\s)([^\s:]+@[^\s:]+): permission denied \([^)]*publickey/i.exec(error)?.[1]
+    : error.replace(/^git (?:fetch|push) /, "")
+      .replace(/^failed: could not check whether .+ is empty before pushing to it: git ls-remote /, "")
+      .replace(/^timed out after \d+ ms$/, "timed out")
+      .trim()
+  return detail ? { cause, detailHash: createHash("sha256").update(detail).digest("hex") } : { cause }
+}
+
 /** A transport category alone isn't a match: DNS failures can name different hosts. */
 export function repeatsPushFailure(fetchError: string, failure: BundleSyncFailure): boolean {
   if (!/^git fetch (?:failed:|timed out)/i.test(fetchError)) return false
-  const cause = pushCause(fetchError, "unknown")
-  if (cause === "unknown" || cause !== pushCause(failure.error, failure.classification)) return false
-  if (cause === "key") {
-    const target = /(?:^|\s)([^\s:]+@[^\s:]+): permission denied \([^)]*publickey/i
-    const fetched = target.exec(fetchError)?.[1]
-    const pushed = target.exec(failure.error)?.[1]
-    return !fetched || !pushed || fetched === pushed
-  }
-  const detail = (error: string) => error
-    .replace(/^git (?:fetch|push) /, "")
-    .replace(/^failed: could not check whether .+ is empty before pushing to it: git ls-remote /, "")
-    .replace(/^timed out after \d+ ms$/, "timed out")
-    .trim()
-  return detail(fetchError) === detail(failure.error)
+  const fetched = pushDiagnosis(fetchError, "unknown")
+  const pushed = isBundlePushFailure(failure) ? pushDiagnosis(failure.error, failure.classification) : failure.push
+  if (fetched.cause === "unknown" || fetched.cause !== pushed?.cause) return false
+  if (fetched.cause === "key" && (!fetched.detailHash || !pushed.detailHash)) return true
+  return fetched.detailHash === pushed.detailHash
 }
 
-function parsePushStreak(value: unknown): PushStreak | undefined {
+export function parsePushStreak(value: unknown): PushStreak | undefined {
   const push = asRecord(value)
   if (!push || typeof push.firstFailedAt !== "string" || typeof push.consecutiveFailures !== "number") return
   const cause = Object.keys(PUSH_REASONS).find((key): key is PushStreak["cause"] => key === push.cause)
   if (!cause) return
   return {
     firstFailedAt: push.firstFailedAt, consecutiveFailures: push.consecutiveFailures, cause,
+    ...(typeof push.detailHash === "string" && /^[a-f0-9]{64}$/.test(push.detailHash) ? { detailHash: push.detailHash } : {}),
     ...(push.preflight === true ? { preflight: true } : {}),
     ...(typeof push.exitCode === "number" && Number.isInteger(push.exitCode) ? { exitCode: push.exitCode } : {}),
   }
@@ -201,14 +212,15 @@ export function pushStreak(failure: BundleSyncFailure | null): PushStreak | unde
   // A legacy pending push is the only evidence we have of its onset.
   return {
     firstFailedAt: failure.firstFailedAt, consecutiveFailures: failure.consecutiveFailures,
-    cause: pushCause(failure.error, failure.classification),
+    ...pushDiagnosis(failure.error, failure.classification),
   }
 }
 
-export function pushReason(push: PushStreak): string {
+export function pushReason(push: PushStreak, showsPushError = true): string {
   if (push.cause !== "unknown") return PUSH_REASONS[push.cause]
   const code = push.exitCode === undefined ? "" : ` (exit code ${push.exitCode})`
-  return `${PUSH_REASONS.unknown}${code}. While it is pending, ouro status shows the first line.`
+  const hint = showsPushError ? " While it is pending, ouro status shows the first line." : ""
+  return `${PUSH_REASONS.unknown}${code}.${hint}`
 }
 
 /** Advisory files live below the private inbox, never among the work files that trigger a heartbeat. */

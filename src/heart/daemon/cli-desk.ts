@@ -334,6 +334,7 @@ export async function executeDeskCommand(
     server,
     tool: command.tool,
     args: JSON.stringify(command.toolArgs),
+    turn: process.env.OURO_TURN,
     ...(command.agent ? { agent: command.agent } : {}),
   }
 

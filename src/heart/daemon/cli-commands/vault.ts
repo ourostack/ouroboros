@@ -20,7 +20,7 @@ export const VAULT_COMMANDS: readonly CliCommandDeclaration[] = [
     errors: [
       usageError("vault item get", "needs --agent <name> and --item <path>.", "Use the pipeline shown by ouro vault item status and name at most one --secret-field."),
       { code: "private-protocol-required", means: "Standard output is not a pipe.", fix: "Pipe the value directly to a command that consumes it without printing it." },
-      { code: "vault-item-denied", means: "The caller is not the linked local owner or the path is reserved.", fix: "Use your own agent and an ordinary item saved with ouro vault item set." },
+      { code: "vault-item-denied", means: "The path is reserved or invalid, or this login is neither the agent's own nor linked to exactly one active family record.", fix: "Do what the error text says for the condition that failed: use an ordinary path, or run it as the agent or its linked owner." },
       { code: "vault-item-missing", means: "The agent's vault has no item at that path.", fix: "Find its exact path with ouro vault item list." },
       { code: "vault-item-field", means: "The item has several secret fields or the selected field is absent.", fix: "Pass --secret-field with one name used when saving the item." },
       { code: "vault-read-failed", means: "The vault refused the read or the item isn't a valid ordinary record.", fix: "Check ouro vault status, then check the item was saved with ouro vault item set." },

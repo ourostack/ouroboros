@@ -179,7 +179,7 @@ export async function startShepherdAttention(options: {
   return {
     url: `${origin}/#${token}`,
     async close() {
-      try { await Promise.all([...views.values()].map(view => view.composer?.cancel())) } finally {
+      try { await Promise.all([...views.values()].map(view => view.composer?.cancel(true))) } finally {
         for (const view of views.values()) view.composer?.close()
         server.closeAllConnections()
         await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))

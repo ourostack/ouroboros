@@ -1388,6 +1388,79 @@ fn a_refused_or_lower_trust_heartbeat_does_not_authorize_a_fix() {
 }
 
 #[test]
+fn a_cancelled_habit_cannot_be_triggered_even_from_a_family_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "stopped", json!({}));
+    let file = "---\ncadence: daily\nstatus: cancelled\n---\nCheck in.\n";
+    write_file(&root, "habits/checkin.md", file);
+    let now = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+    let daemon = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::new(ManualClock::new(now)));
+    let model = Arc::new(RecordingModel::new());
+    for (session, trust, tool, reason) in [
+        (
+            "own",
+            Trust::Own,
+            r#"/tool tune_habit {"id":"checkin","status":"active"}"#,
+            "needs Family trust",
+        ),
+        (
+            "owner",
+            Trust::Family,
+            r#"/tool run_habit_now {"id":"checkin"}"#,
+            "cancelled",
+        ),
+    ] {
+        let mut req = TurnRequest::new(session, tool);
+        req.trust = trust;
+        daemon.run_turn_arc(&req, model.clone()).unwrap();
+        let (raw, err) = last_tool_result_for_session(&root, session);
+        assert!(err && raw.contains(reason), "{raw}");
+    }
+    assert!(model.habit_trusts().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(root.join("habits/checkin.md")).unwrap(),
+        file
+    );
+}
+
+#[test]
+fn a_habit_cancelled_in_its_file_cannot_be_triggered_later_in_the_same_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "just-stopped", json!({}));
+    let habit = |status: &str| format!("---\ncadence: daily\nstatus: {status}\n---\nCheck in.\n");
+    write_file(&root, "habits/checkin.md", &habit("actve"));
+    let daemon = Daemon::open(&root).unwrap();
+    let (edited, cancelled) = (root.clone(), habit("cancelled"));
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        move |_, call| {
+            if call > 0 {
+                return Ok(vec![
+                    ModelEvent::TextDelta("Done.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]);
+            }
+            write_file(&edited, "habits/checkin.md", &cancelled);
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::ToolUse {
+                    id: "run-1".into(),
+                    name: "run_habit_now".into(),
+                    input: json!({"id": "checkin"}),
+                }),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        },
+    )));
+    let mut req = TurnRequest::new("owner", "Stop the check-in.");
+    req.trust = Trust::Family;
+    daemon.run_turn_arc(&req, model.clone()).unwrap();
+    let (raw, err) = last_tool_result_for_session(&root, "owner");
+    assert!(err && raw.contains("cancelled"), "{raw}");
+    assert!(model.requests().iter().all(|r| r.lane != "inner"));
+}
+
+#[test]
 fn a_turn_cannot_trigger_a_habit_that_runs_with_more_trust_than_it_has() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "habit-guard-agent", json!({}));
@@ -1743,6 +1816,13 @@ fn the_agent_tunes_its_own_habits_rhythm() {
         Trust::Family,
     );
     assert!(raw.contains("\"next_run\":\"paused"), "{raw}");
+    // Ending it, as doctor suggests for a status it can't read, holds through a new rhythm.
+    for change in [json!({"status": "cancelled"}), json!({"cadence": "2h"})] {
+        let mut input = change;
+        input["id"] = json!("heartbeat");
+        let (raw, err) = tune(input, Trust::Family);
+        assert!(!err && raw.contains("\"next_run\":\"cancelled"), "{raw}");
+    }
     // The owner's messages here come over the CLI, so only one in a chat is activity.
     for next_run in [
         "after the next conversation settles",
@@ -2399,4 +2479,179 @@ fn a_habit_reads_its_history_at_its_present_trust() {
         }
         assert_eq!(sent.contains("body: "), whole, "{trust}: {sent}");
     }
+}
+
+/// A person's turn that is getting ready until told otherwise, then runs until it is let go.
+struct GettingReady {
+    began: std::sync::mpsc::SyncSender<CancelToken>,
+    done: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ouro_sense_host::runner::TurnRunner for GettingReady {
+    fn run(
+        &self,
+        req: &ouro_sense_host::runner::TurnRequest,
+        _: &mut dyn FnMut(&str),
+    ) -> ouro_sense_host::runner::TurnReply {
+        self.began.send(req.cancel.clone()).unwrap();
+        let _ = (self.done.lock().unwrap()).recv_timeout(Duration::from_secs(60));
+        ouro_sense_host::runner::TurnReply::Silent
+    }
+
+    fn resume(
+        &self,
+        _: &str,
+        _: &ouro_sense_host::runner::ApprovalDecision,
+        _: &CancelToken,
+    ) -> ouro_sense_host::runner::TurnReply {
+        panic!("no approval in this chat")
+    }
+}
+
+/// Takes nothing: these turns say nothing to anyone.
+struct Deaf;
+
+impl SenseHandler for Deaf {
+    fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Err(RpcError::new(
+            ouro_sense_sdk::code::INTERNAL_ERROR,
+            "not here",
+        ))
+    }
+}
+
+/// Starting beside a person's turn slows it down. What is late, or writes to someone, goes anyway.
+#[test]
+fn background_turns_let_a_persons_turn_get_ready_first() {
+    use ouro_sense_host::config::{SenseBinding, TransportBinding};
+    use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "first", json!({}));
+    let habit = "---\ntitle: Look\ncadence: 1h\nstatus: active\nlastRun: 2026-12-10T11:00:00Z\n---\nLook around.\n";
+    write_file(&root, "habits/look.md", habit);
+    let habit = "---\ntitle: New\ncadence: 1h\nstatus: active\n---\nLook around.\n";
+    write_file(&root, "habits/new.md", habit);
+    let now = parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let store = daemon.arc_store().unwrap();
+    store
+        .create_scheduled_task(&due_task("soon", now, true))
+        .unwrap();
+    store
+        .create_scheduled_task(&due_task("late", now - 5 * 60_000, true))
+        .unwrap();
+    let mut told = due_task("told", now, true);
+    told.target_sense = Some("chat".into());
+    told.target_conversation_id = Some("sam".into());
+    store.create_scheduled_task(&told).unwrap();
+
+    let (began, turns) = std::sync::mpsc::sync_channel(1);
+    let (let_go, done) = std::sync::mpsc::channel();
+    let mut config = ouro_daemon::host_config_from_daemon(&daemon, vec![]);
+    config.settle_ms = 0;
+    config.senses = vec![SenseBinding::new(
+        "chat",
+        "tok",
+        vec![TransportBinding {
+            transport: "chat".into(),
+            trust_ceiling: Trust::Friend,
+        }],
+        true,
+    )];
+    let host = Host::new(ouro_sense_host::host::HostParts {
+        config,
+        store: store.clone(),
+        friends: Arc::new(StaticFriends(vec![FriendRecord {
+            id: "sam".into(),
+            name: "Sam".into(),
+            kind: Some("human".into()),
+            admission_state: None,
+            trust_level: Trust::Friend,
+            external_ids: vec![ExternalId {
+                provider: "chat".into(),
+                external_id: "sam-1".into(),
+                tenant_id: None,
+            }],
+        }])),
+        runner: Arc::new(GettingReady {
+            began,
+            done: Mutex::new(done),
+        }),
+        clock,
+        telemetry: Arc::new(ouro_core::telemetry::MemorySink::default()),
+    });
+    daemon.attach_sense_host(host.clone());
+    let serving = host.clone();
+    let connector = move || -> std::io::Result<Connection> {
+        let (sense, end) = duplex();
+        let serving = serving.clone();
+        std::thread::spawn(move || serving.serve_connection(end));
+        Ok(sense)
+    };
+    let sense = SenseClient::start(
+        ClientConfig::new("chat", "tok", Capabilities::default()),
+        Arc::new(connector),
+        Arc::new(Deaf),
+        Arc::new(NullSink),
+    );
+    assert!(sense.wait_connected(Duration::from_secs(30)));
+    let message = json!({"idempotency_key": "k1", "transport": "chat", "conversation_id": "sam",
+        "sender_external_id": "sam-1", "sent_at": now, "transport_meta": {},
+        "content_blocks": [{"kind": "text", "text": "are you there?"}], "attachments": []});
+    let message = serde_json::from_value(message).unwrap();
+    assert!(sense.send_inbound(&message).unwrap().accepted);
+    let turn = turns.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    let status = |id: &str| store.get_scheduled_task(id).unwrap().unwrap().body.status;
+    let beside = scheduler.tick();
+    assert_eq!(beside.tasks_ran, ["late", "told"], "{beside:?}");
+    assert_eq!(beside.habits_ran, ["new"], "{beside:?}");
+    assert_eq!(status("soon"), "active");
+
+    // It has asked its model, so nothing more is held back though it still runs. The task that
+    // waited starts then, long before the next tick.
+    drop(scheduler);
+    // Late, so it runs at the first look, which is also the one that holds back `soon`.
+    store
+        .create_scheduled_task(&due_task("mark", now - 5 * 60_000, true))
+        .unwrap();
+    let finishes = |id: &str| {
+        let asked = Instant::now();
+        while status(id) != "completed" {
+            assert!(asked.elapsed() < Duration::from_secs(60), "{id} never ran");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let running = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
+        SchedulerConfig {
+            tick_interval: Duration::from_secs(3600),
+            run_on_start: true,
+            ..SchedulerConfig::default()
+        },
+    )
+    .spawn();
+    finishes("mark");
+    assert_eq!(status("soon"), "active", "the turn still gets ready");
+    turn.set_ready(true);
+    finishes("soon");
+    drop(running);
+    // Either scheduler may have been the one to run the habit.
+    BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    )
+    .tick();
+    assert_eq!(store.list_habit_receipts(Some("look")).unwrap().len(), 1);
+    let_go.send(()).unwrap();
+    assert!(host.wait_idle(Duration::from_secs(30)));
+    sense.shutdown();
 }

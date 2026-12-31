@@ -121,7 +121,18 @@ pub enum TurnReply {
     },
 }
 
-pub const REFUSAL_REPLY: &str = "Your message was received, but the model refused the turn. The turn ended before completion. Don’t send it again.";
+/// What someone is told when the model refused the turn their message started. The turn may already
+/// have written to them or started something, and what set the refusal off may not be their words, so
+/// it claims neither.
+pub const REFUSAL_REPLY: &str = "The AI model I run on refused to continue, so I stopped before finishing with your message, and I won’t try it again by myself. Anything I’d already said, done or started still stands.";
+
+/// What older builds say, which another agent may still run.
+const OLD_REFUSAL_REPLY: &str = "Your message was received, but the model refused the turn. The turn ended before completion. Don’t send it again.";
+
+/// Whether `text` is an agent's own notice of a refusal, which wants no answer.
+pub(crate) fn is_refusal_reply(text: &str) -> bool {
+    text == REFUSAL_REPLY || text == OLD_REFUSAL_REPLY
+}
 
 /// A task's prompt is visible in listings. Only name the local journal sequence and
 /// a safe label from a bound identity, never a session key or provider explanation.

@@ -358,6 +358,7 @@ pub(crate) fn instructions(servers: &[McpServerEntry]) -> Arc<str> {
 mod tests {
     use super::*;
     use crate::Daemon;
+    use ouro_mind::prompt::turn_context_of;
     use std::fs;
 
     fn skill(dir: &Path, name: &str, body: &str) {
@@ -853,6 +854,10 @@ mod tests {
         let (daemon, _bundle) = open(json!({"name": "a", "desk": false, "plugins": named}));
         let had = daemon.extensions();
         assert!(had.skills.get("listen").is_some());
+        assert_eq!(
+            daemon.status().unwrap()["plugins"],
+            json!(["people-skills"])
+        );
         assert_eq!(had.skills.get("mine").unwrap().description, "my own");
         let problems = had.plugin_problems();
         assert_eq!(problems.len(), 2);
@@ -1021,14 +1026,32 @@ mod tests {
         let home = home_with_desk();
         let away = home.path().join("away");
         fs::rename(root(home.path()), &away).unwrap();
-        let bundle = agent(json!({"name": "a"}));
+        let lane = json!({"provider": "synthetic", "model": "m"});
+        let bundle = agent(json!({"name": "a", "outward": lane, "inner": lane}));
+        // With a desk of its own, the turn would start Desk's server, which downloads the real one.
+        fs::remove_dir(bundle.path().join("desk")).unwrap();
         let daemon = Daemon::open(bundle.path()).unwrap();
         let daemon = daemon.with_desk(Some(home.path().into()));
         let has = || daemon.extensions().skills.get("start-task").is_some();
         daemon.refresh_bundle();
         assert!(!has());
+        let turn = crate::TurnRequest::new("s", "hi");
+        let system = || daemon.conversation_turn_config(&turn, "m").system;
+        let before = system();
+        daemon.run_turn(&turn, &crate::SyntheticModel).unwrap();
         fs::rename(&away, root(home.path())).unwrap();
-        daemon.refresh_bundle();
+        daemon.run_turn(&turn, &crate::SyntheticModel).unwrap();
         assert!(has());
+
+        // The conversation keeps the prompt it is cached under and is told of them in its next
+        // message. A sub-agent starts afresh, with all of them in its instructions.
+        assert_eq!(system(), before);
+        let line = "\n- start-task: from Desk";
+        let history = daemon.load_history("s").unwrap();
+        let blocks = history.iter().filter_map(turn_context_of);
+        let told: Vec<bool> = blocks.map(|block| block.contains(line)).collect();
+        assert_eq!(told, [false, true]);
+        let child = daemon.subagent_turn_config(&turn, "m", "").system;
+        assert!(child[0].text.contains(line), "{child:?}");
     }
 }

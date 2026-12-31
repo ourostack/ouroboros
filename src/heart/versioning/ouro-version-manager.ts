@@ -85,6 +85,23 @@ export function getPreviousVersion(deps: Pick<OuroVersionManagerDeps, "homeDir" 
   }
 }
 
+/**
+ * The version `previous` names when it is no longer installed, or null. `forget` removes the link, which must name only
+ * an installed version; the caller records the name first, so `ouro rollback` can still download it.
+ */
+export function getMissingPrevious(homeDir?: string): { version: string; forget: () => void } | null {
+  const version = getPreviousVersion({ homeDir })
+  const cliHome = getOuroCliHome(homeDir)
+  if (!version || fs.existsSync(path.join(cliHome, "versions", version))) return null
+  return {
+    version,
+    forget: () => {
+      fs.rmSync(path.join(cliHome, "previous"), { force: true })
+      emitNervesEvent({ component: "daemon", event: "daemon.cli_missing_previous_forgotten", message: "removed the link to a previous version that is no longer installed", meta: { version } })
+    },
+  }
+}
+
 export function buildChangelogCommand(previousVersion: string | null, currentVersion: string | null): string | null {
   if (!previousVersion || !currentVersion || previousVersion === currentVersion) {
     return null
@@ -413,7 +430,9 @@ export function pruneOldVersions(
   // command rebuilds what it needs. A command writing there now can make this fail; the next prune gets it.
   if (deleted.length > 0) {
     try { rmSync(path.join(cliHome, "cache", "node-compile"), { recursive: true, force: true }) } catch { /* next prune */ }
-    clearChosenCompileCache({ readdirSync, rmSync })
+    for (const folder of chosenCompileCache(readdirSync)) {
+      try { rmSync(folder, { recursive: true, force: true }) } catch { /* next prune */ }
+    }
   }
 
   const kept = installed.filter((v) => !deleted.includes(v))
@@ -433,19 +452,16 @@ export function pruneOldVersions(
  * NODE_COMPILE_CACHE can name any folder, so only what Node made there goes: a folder named for a Node build, holding
  * nothing but cached code.
  */
-function clearChosenCompileCache(deps: Required<Pick<OuroVersionManagerDeps, "readdirSync" | "rmSync">>): void {
+function chosenCompileCache(readdirSync: NonNullable<OuroVersionManagerDeps["readdirSync"]>): string[] {
   const chosen = process.env.NODE_COMPILE_CACHE
-  if (!chosen) return
-  try {
-    for (const entry of deps.readdirSync(chosen, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !NODE_CACHE_FOLDER.test(entry.name)) continue
-      const folder = path.join(chosen, entry.name)
-      try {
-        const inside = deps.readdirSync(folder, { withFileTypes: true })
-        if (inside.every((file) => file.isFile() && NODE_CACHE_FILE.test(file.name))) deps.rmSync(folder, { recursive: true, force: true })
-      } catch { /* next prune */ }
-    }
-  } catch { /* Nothing cached yet. */ }
+  if (!chosen) return []
+  const list = (dir: string) => {
+    try { return readdirSync(dir, { withFileTypes: true }) } catch { return null } // Nothing cached yet, or unreadable.
+  }
+  return (list(chosen) ?? [])
+    .filter((entry) => entry.isDirectory() && NODE_CACHE_FOLDER.test(entry.name))
+    .map((entry) => path.join(chosen, entry.name))
+    .filter((folder) => list(folder)?.every((file) => file.isFile() && NODE_CACHE_FILE.test(file.name)))
 }
 const NODE_CACHE_FOLDER = /^v\d+\.\d+\.\d+(-[\w.]+)?-(arm|arm64|ia32|loong64|mips|mipsel|ppc|ppc64|riscv64|s390x|x64)-[0-9a-f]{8}(-\d+)?$/
 /** Some Node versions add `.cache`, and one being written ends in six random characters. */
@@ -457,14 +473,59 @@ const NODE_CACHE_FILE = /^[0-9a-f]{8}(\.cache)?(\.\w{6})?$/
  * can't be read, every copy stays. A source checkout that finds its copy gone fetches it again (scripts/desk-vendor.cjs).
  */
 function pruneDeskCopies(keptVersionDirs: string[], home: string, deps: Required<Pick<OuroVersionManagerDeps, "readdirSync" | "rmSync">>): void {
+  try {
+    for (const copy of unusedDeskCopies(keptVersionDirs, home, deps.readdirSync)) deps.rmSync(copy, { recursive: true, force: true })
+  } catch { /* A copy that would not go: the next prune looks again. */ }
+}
+
+function unusedDeskCopies(keptVersionDirs: string[], home: string, readdirSync: NonNullable<OuroVersionManagerDeps["readdirSync"]>): string[] {
   const copies = path.join(home, ".cache", "ouroboros", "desk")
   try {
     const inUse = keptVersionDirs.map((dir) => JSON.parse(fs.readFileSync(path.join(dir, "node_modules", "@ouro.bot", "cli", "vendor", "desk", ".ouro-desk.json"), "utf8")).tree)
-    if (!inUse.every((tree) => DESK_TREE.test(tree))) return
-    for (const { name } of deps.readdirSync(copies, { withFileTypes: true })) {
-      if (DESK_TREE.test(name) && !inUse.includes(name)) deps.rmSync(path.join(copies, name), { recursive: true, force: true })
+    if (!inUse.every((tree) => DESK_TREE.test(tree))) return []
+    return readdirSync(copies, { withFileTypes: true }).filter(({ name }) => DESK_TREE.test(name) && !inUse.includes(name)).map(({ name }) => path.join(copies, name))
+  } catch {
+    return [] // No copies yet, or an unread stamp.
+  }
+}
+
+/**
+ * The disk that `pruneOldVersions` would free by removing the previous version too, in bytes: its folder, the compile
+ * caches on the same disk and the Desk copies only it runs. Versions share dependencies by hard link, and a shared file frees nothing
+ * until its last link goes, so a file counts only when every link to it goes.
+ */
+export function bytesFreedWithoutPrevious(homeDir: string, preserve: string[]): number {
+  const cliHome = getOuroCliHome(homeDir)
+  const previous = getPreviousVersion({ homeDir })
+  const current = getCurrentVersion({ homeDir })
+  const installed = listInstalledVersions({ homeDir })
+  if (!previous || previous === current || preserve.includes(previous) || !installed.includes(previous)) return 0
+  const versionDir = (version: string) => path.join(cliHome, "versions", version)
+  const disk = fs.statSync(versionDir(previous)).dev
+  const pending = [
+    versionDir(previous),
+    ...chosenCompileCache((dir, options) => fs.readdirSync(dir, options)),
+    path.join(cliHome, "cache", "node-compile"),
+    ...unusedDeskCopies(installed.filter((version) => version !== previous).map(versionDir), path.dirname(cliHome), (dir, options) => fs.readdirSync(dir, options)),
+  ]
+  const linksSeen = new Map<number, number>()
+  let bytes = 0
+  while (pending.length > 0) {
+    const file = pending.pop()!
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false })
+    if (!stat || stat.dev !== disk) continue
+    if (stat.isDirectory()) {
+      try {
+        pending.push(...fs.readdirSync(file).map((name) => path.join(file, name)))
+      } catch { /* Gone since, or unreadable: count what can be read. */ }
+    } else {
+      const seen = (linksSeen.get(stat.ino) ?? 0) + 1
+      linksSeen.set(stat.ino, seen)
+      if (seen !== stat.nlink) continue
     }
-  } catch { /* No copies yet, an unread stamp, or a copy that would not go: the next prune looks again. */ }
+    bytes += stat.blocks * 512
+  }
+  return bytes
 }
 const DESK_TREE = /^[0-9a-f]{40}$/
 

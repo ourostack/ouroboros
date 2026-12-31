@@ -11,6 +11,7 @@ import { githubToolDefinitions } from "./tools-github";
 import { bundleToolDefinitions } from "./tools-bundle";
 import type { ChannelCapabilities, ResolvedContext } from "@ouro.bot/friends"
 import { emitNervesEvent } from "../nerves/runtime";
+import { redactString } from "../nerves/redact";
 import type { ProviderCapability } from "../heart/core";
 import { guardInvocation } from "./guardrails";
 import { hiddenError, valueHider } from "./hidden-values";
@@ -658,7 +659,7 @@ export async function executeTool(
       level: "error",
       event: "tool.error",
       component: "tools",
-      message: text,
+      message: redactString(text),
       meta: { name },
     });
     return {

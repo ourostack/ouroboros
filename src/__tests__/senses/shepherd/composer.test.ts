@@ -334,8 +334,13 @@ describe("Shepherd composer", () => {
     await new Promise(resolve => setImmediate(resolve))
     expect(text).toContain("Orchid One: selected answer")
     expect(text).toContain("Type to Orchid One.")
+    input.write("one more\n")
+    await new Promise(resolve => setImmediate(resolve))
+    const left = wire.calls.filter(call => call.method === "turn.start").at(-1)!.params.turnId
     input.write("/quit\n")
     await running
+    // Leaving is no answer to a question the turn may have open, so it isn't sent as a plain stop.
+    expect(wire.calls.find(call => call.method === "turn.cancel")!.params).toEqual({ turnId: left, leaving: true })
   })
 
   it.each(["errored", "aborted"])("does not present a failed final outcome %s as an answer", async outcome => {

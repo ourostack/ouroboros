@@ -185,14 +185,17 @@ fn a_silent_server_times_out_on_every_request_not_only_the_first() {
     let server = thread::spawn(move || {
         let (mut first, _) = listener.accept().unwrap();
         read_request(&mut first);
+        // A healthy reply may take longer than the old 150 ms test budget (#5119).
+        thread::sleep(Duration::from_millis(250));
         first
             .write_all(b"HTTP/1.1 429 Too Many Requests\r\ncontent-length: 4\r\n\r\nbusy")
             .unwrap();
         // Silent from here on, whichever connection the next request comes on.
-        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        // #5119, 2026-12-29: outlast the ten-second read budget, not the healthy first reply.
+        let _ = release_rx.recv_timeout(FAILSAFE * 3);
     });
     let t = UreqTransport::new(&TransportConfig {
-        read_timeout_ms: 150,
+        read_timeout_ms: 10_000,
         ..TransportConfig::default()
     });
     let send = || t.send(HttpRequest::get(&url, vec![]));

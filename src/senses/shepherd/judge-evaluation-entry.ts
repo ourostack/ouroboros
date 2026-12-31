@@ -1,5 +1,6 @@
 import { runShepherdJudgeEvaluationCommand } from "./judge-evaluation-command"
 import { emitNervesEvent } from "../../nerves/runtime"
+import "../../heart/connect-time"
 import { redactSecrets } from "./redact"
 
 void runShepherdJudgeEvaluationCommand(process.argv.slice(2)).then(code => {

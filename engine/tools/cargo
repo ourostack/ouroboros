@@ -56,6 +56,38 @@ done
 [ -z "${RUSTFLAGS-}${RUSTUP_TOOLCHAIN-}${CARGO_BUILD_TARGET-}${OURO_BUILD_COMMIT-}" ] || here "the runner wouldn't see your build variables" "$@"
 root=$(git rev-parse --show-toplevel 2>/dev/null) || here "couldn't find the worktree" "$@"
 git cat-file -e "origin/main:.github/workflows/$workflow" 2>/dev/null || here "can't find $workflow on origin/main" "$@"
+manifest_path=
+manifest_given= manifest_error=
+for ((i = 1; i < ${#args[@]}; i++)); do
+  case "${args[i]}" in
+    --) break ;;
+    --manifest-path) manifest_given=1; manifest_path=${args[i+1]-}; break ;;
+    --manifest-path=*) manifest_given=1; manifest_path=${args[i]#*=}; break ;;
+  esac
+done
+if [ -n "$manifest_given" ]; then
+  if [ ! -f "$manifest_path" ]; then
+    manifest_error="could not find a manifest file at --manifest-path '$manifest_path'."
+  fi
+else
+  invoking_dir=$(pwd -P) || stop "couldn't read the current directory. Nothing sent."
+  manifest_dir=$invoking_dir
+  while [ ! -f "$manifest_dir/Cargo.toml" ] && [ "$manifest_dir" != / ]; do
+    manifest_dir=${manifest_dir%/*}
+    manifest_dir=${manifest_dir:-/}
+  done
+  if [ ! -f "$manifest_dir/Cargo.toml" ]; then
+    manifest_error="could not find Cargo.toml in $invoking_dir or any parent directory."
+  fi
+fi
+if [ -n "$manifest_error" ]; then
+  say "$manifest_error Nothing sent."
+  if [ -f "$root/engine/Cargo.toml" ]; then
+    printf -v engine_dir '%q' "$root/engine/"
+    say "Run from engine/: cd $engine_dir"
+  fi
+  exit 1
+fi
 if [ -n "$remote_only" ]; then
   command -v gh >/dev/null || stop "--remote-only needs gh. Nothing dispatched."
   timer=$(command -v timeout || command -v gtimeout) || stop "--remote-only needs timeout or gtimeout. Nothing dispatched."
@@ -375,7 +407,12 @@ code=$(sed -nE 's/^[^ ]+ @@cargo-end ([0-9]+).*$/\1/p' <<< "$log" | tail -1)
 [ -n "$code" ] || stop "the runner stopped before cargo finished: $url"
 sed -E 's/^[^ ]+ //; s/\r$//' <<< "$log" | awk -v root="$root" '
   /^@@cargo-end / { exit }
-  on { while (i = index($0, far)) $0 = substr($0, 1, i - 1) root substr($0, i + length(far)); print }
+  on {
+    # Once through: root can hold far, on a runner whose checkout is there too.
+    line = ""
+    while (i = index($0, far)) { line = line substr($0, 1, i - 1) root; $0 = substr($0, i + length(far)) }
+    print line $0
+  }
   /^@@cargo-begin / { on = 1; far = substr($0, 15) }'
 skipped=
 [ "$os" = macos-latest ] || skipped=" macOS-only code was not compiled: cargo ${remote_only:+--remote-only }${private:+--private }on-macos $quoted_args"

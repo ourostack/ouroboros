@@ -168,6 +168,18 @@ describe("ouro mcp CLI execution (daemon-routed)", () => {
     })
   })
 
+  it("'mcp call' and 'desk' from a turn's shell say whose turn it is", async () => {
+    sendCommand.mockResolvedValue({ ok: true, data: { content: [] } })
+    vi.stubEnv("OURO_TURN", '{"trust":"friend"}')
+    try {
+      await runOuroCli(["mcp", "call", "spoonjoy", "health"], createMockDeps({ sendCommand }))
+      await runOuroCli(["desk", "task", "list"], createMockDeps({ sendCommand }))
+    } finally {
+      vi.unstubAllEnvs()
+    }
+    expect(sendCommand.mock.calls.map(([, command]) => command.turn)).toEqual(['{"trust":"friend"}', '{"trust":"friend"}'])
+  })
+
   it("'mcp call' without args sends command without args field", async () => {
     sendCommand.mockResolvedValue({
       ok: true,

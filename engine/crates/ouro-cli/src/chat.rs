@@ -30,9 +30,8 @@ use ouro_core::{
 use ouro_daemon::control_api::{TurnStream, TurnStreamEvent};
 use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::{ControlClient, Daemon, TurnRequest};
-use ouro_mind::{ContextBudget, LaneName};
+use ouro_mind::LaneName;
 use ouro_providers::catalog::model_supports_effort;
-use ouro_providers::model_context_window;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
@@ -78,7 +77,8 @@ pub struct LaneView {
     pub effort_supported: bool,
     /// The window turns are budgeted against: the model's own, capped by `context.max_tokens`.
     pub context_window: usize,
-    /// Where the oldest messages start to be dropped: `maxTokens × (1 − contextMargin/100)`.
+    /// The size past which old tool output and then the oldest messages leave. It is higher when
+    /// the instructions and tools nearly fill the window, which only a turn knows.
     pub trims_at: usize,
 }
 
@@ -87,22 +87,17 @@ impl LaneView {
         let agent = &daemon.bundle().agent;
         let cfg = agent.lane(lane);
         let model = cfg.model.clone().unwrap_or_default();
-        // The daemon budgets turns the same way: the model's window capped by
-        // `context.max_tokens`.
-        let model_window = model_context_window(&model);
-        let context_window = agent
-            .context
-            .max_tokens
-            .map_or(model_window, |cap| cap.min(model_window));
-        let budget = ContextBudget::from_settings(context_window, &agent.context);
+        // 16,384: Claude 2026-12-28, what a turn asks for when the lane says nothing; derived.
+        let reply = cfg.max_tokens.unwrap_or(ouro_core::DEFAULT_MAX_TOKENS);
+        let budget = ouro_daemon::context_budget(&model, reply, &agent.context);
         Self {
             lane,
             provider: cfg.provider.clone(),
             model: cfg.model.clone(),
             effort: cfg.effort,
             effort_supported: model_supports_effort(&model),
-            context_window,
-            trims_at: budget.target_tokens(),
+            context_window: budget.context_window,
+            trims_at: budget.trims_past(),
         }
     }
 
@@ -2403,7 +2398,7 @@ impl<'e> Chat<'e> {
         };
         let mut out = vec![
             format!(
-                "model: {} answers the {} lane ({source}); {} window, oldest messages drop past {}",
+                "model: {} answers the {} lane ({source}); {} window, oldest messages drop past about {}",
                 self.model_label,
                 self.lane.as_str(),
                 tokens(self.lane_view.context_window),
@@ -3049,7 +3044,7 @@ fn context_line(view: &LaneView, used: Option<usize>, last_input: Option<u64>) -
         })
         .unwrap_or_default();
     format!(
-        "{usage}{last}; {} window, oldest messages drop past {}",
+        "{usage}{last}; {} window, oldest messages drop past about {}",
         tokens(view.context_window),
         tokens(view.trims_at)
     )
@@ -3272,7 +3267,7 @@ should-not-run
             "/doctor",
             "status: agent=repl-agent state=ready mode=local session=repl-main lane=outward trust=family",
             "  model: synthetic/synthetic-1; effort: provider default",
-            "  context: no messages in this session yet; 200k window, oldest messages drop past 160k",
+            "  context: no messages in this session yet; 200k window, oldest messages drop past about 183.6k",
             "  cache: no turn in this chat yet",
             "(<1% of the window); the last turn sent ",
             " input tokens; 200k window",
@@ -3280,7 +3275,7 @@ should-not-run
             " input tokens from cache (0%); this chat 0 of ",
             "  work: 0 approval(s) waiting; 0 job(s) running; 0 turn(s) running; 0 sub-agent(s) running",
             "  senses: cli configured",
-            "model: synthetic/synthetic-1 answers the outward lane (from agent.json); 200k window, oldest messages drop past 160k",
+            "model: synthetic/synthetic-1 answers the outward lane (from agent.json); 200k window, oldest messages drop past about 183.6k",
             "  inner lane: synthetic/synthetic-1",
             "  to change it: ouro-v2 models --agent repl-agent --use <model> --lane outward",
             "effort: provider default on the outward lane (synthetic/synthetic-1); agent.json sets none",
@@ -3326,7 +3321,8 @@ should-not-run
             .unwrap();
         assert_eq!(status["model"], "synthetic/synthetic-1");
         assert_eq!(status["lane"]["context_window"], 200_000);
-        assert_eq!(status["context"]["trims_at"], 160_000);
+        // The model's whole window, less the longest reply it is asked for.
+        assert_eq!(status["context"]["trims_at"], 200_000 - 16_384);
         // The count includes the turn's context, whose local time names this machine's zone.
         let sent = status["context"]["last_turn_input_tokens"]
             .as_u64()

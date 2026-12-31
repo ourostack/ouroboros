@@ -1,0 +1,1 @@
+- When one of your agent's own tools fails during a job it does in the background, or leaves out something the job needed, the agent is now told to report that before the job ends and to say so in the result, instead of only working round it.

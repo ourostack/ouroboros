@@ -44,13 +44,14 @@ jobs:
   changes:
     name: rust-v2 changes
     runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
-    timeout-minutes: 3
+    # In the merge queue it can wait for the check ahead: see "Wait for the engine tests ahead".
+    timeout-minutes: ${{ github.event_name == 'merge_group' && 115 || 3 }}
     defaults:
       run:
         shell: bash
         working-directory: .
     outputs:
-      engine: ${{ steps.detect.outputs.engine }}
+      engine: ${{ steps.wait.outputs.engine || steps.detect.outputs.engine }}
     steps:
       # A download from GitHub sometimes hangs until the job's time limit. Stop it, and download again.
       - name: Checkout
@@ -75,6 +76,7 @@ jobs:
 
       - name: Detect engine changes
         id: detect
+        timeout-minutes: 2
         env:
           GIT_NO_LAZY_FETCH: '1'
           GH_TOKEN: ${{ github.token }}
@@ -82,6 +84,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MG_BASE_REF: ${{ github.event.merge_group.base_ref }}
           MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           COMMIT_SHA: ${{ github.sha }}
@@ -171,7 +174,85 @@ jobs:
             emit "true" "matched watched paths in ${BASE}..${TARGET}"
           fi
 
+          # Once the queue merges a pull request on a later one's pass, a pass must cover every engine change that isn't on
+          # main yet, and not only this pull request's own (#3074).
+          if [ "$EVENT_NAME" = "merge_group" ]; then
+            if ! git fetch --no-tags --filter=blob:none --depth=1 origin "$MG_BASE_REF" ||
+              ! git -c core.quotePath=false diff --no-renames --name-only FETCH_HEAD "$TARGET" > "$CHANGED_FILE"; then
+              emit "true" "could not compare with ${MG_BASE_REF}; failing safe"
+            fi
+            if grep -Eq "$WATCH_PATTERN" "$CHANGED_FILE"; then
+              MAIN="$(git rev-parse FETCH_HEAD)"
+              if ! git fetch --no-tags --filter=blob:none --depth=200 origin "$TARGET"; then
+                emit "true" "could not read the queue ahead; failing safe"
+              fi
+              # The commits ahead with this very engine, nearest first. A test run of any of them has tested it.
+              SAME=()
+              for ahead in $(git rev-list --first-parent "$TARGET" "^$MAIN" | sed 1d); do
+                git -c core.quotePath=false diff --no-renames --name-only "$ahead" "$TARGET" > "$CHANGED_FILE" || continue
+                ! grep -Eq "$WATCH_PATTERN" "$CHANGED_FILE" || continue
+                SAME+=("$ahead")
+              done
+              echo "same=${SAME[*]}" >> "$GITHUB_OUTPUT"
+              emit "ahead" "only pull requests ahead of this one in the queue change watched paths"
+            fi
+          fi
+
           emit "false" "no watched paths changed in ${BASE}..${TARGET}"
+
+      # Testing the same engine again would take another Mac. Every commit in SAME has this engine, so the first pass among
+      # their own runs of this workflow counts for this one too, however many entries lie between. When none passed and none is
+      # still going, or GitHub doesn't say, everything is tested here. The runs are asked for by event: a push to main tests less.
+      # 100 minutes leaves time for the full tests within the queue's own limit of 240.
+      - name: Wait for the engine tests ahead
+        id: wait
+        if: steps.detect.outputs.engine == 'ahead'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          SAME: ${{ steps.detect.outputs.same }}
+          ASK_SECONDS: 30
+          POLL_SECONDS: 150
+          WAIT_SECONDS: 6000
+        run: |
+          decide() {
+            echo "engine=$1" >> "$GITHUB_OUTPUT"
+            echo "rust-v2 changes: engine=$1 ($2)"
+            exit 0
+          }
+
+          # One question for all of them, by commit, so a run is found however many newer ones there are.
+          {
+            echo "{ repository(owner: \"${GITHUB_REPOSITORY%/*}\", name: \"${GITHUB_REPOSITORY#*/}\") {"
+            for sha in $SAME; do
+              echo "c$sha: object(oid: \"$sha\") { ... on Commit { oid checkSuites(first: 100, filterBy: {appId: 15368}) { nodes { status conclusion workflowRun { event url workflow { resourcePath } } } } } }"
+            done
+            echo "} }"
+          } > "$RUNNER_TEMP/ask"
+
+          unanswered=0
+          while [ "$SECONDS" -lt "$WAIT_SECONDS" ]; do
+            # shellcheck disable=SC2016 # $sha is jq's.
+            runs="$(timeout "$ASK_SECONDS" gh api graphql -F query=@"$RUNNER_TEMP/ask" --jq '
+              .data.repository[] | select(.checkSuites) | .oid as $sha | .checkSuites.nodes[]
+              | select(.workflowRun.event == "merge_group" and (.workflowRun.workflow.resourcePath | endswith("/rust-v2.yml")))
+              | "\($sha) \(.status) \(.conclusion) \(.workflowRun.url)"')" || runs=""
+            passed="$(awk '$2 == "COMPLETED" && $3 == "SUCCESS" { print $4; exit }' <<< "$runs")"
+            [ -z "$passed" ] || decide "false" "the engine tests ahead passed: $passed"
+            # The entry just ahead always gets a run, so an answer without it is none yet.
+            if ! grep -q "^$MG_BASE_SHA " <<< "$runs"; then
+              unanswered=$((unanswered + 1))
+              [ "$unanswered" -lt 4 ] || decide "true" "GitHub didn't say how the engine tests ahead went"
+            else
+              unanswered=0
+              going="$(awk '$2 != "COMPLETED" { print $4 }' <<< "$runs")"
+              [ -n "$going" ] || decide "true" "the engine tests ahead didn't pass"
+              echo "Waiting for one of these:"
+              echo "$going"
+            fi
+            sleep "$POLL_SECONDS"
+          done
+          decide "true" "the engine tests ahead took too long"
 
   rust:
     name: rust (${{ matrix.os }}${{ matrix.part && format(', {0}', matrix.part) }})
@@ -272,6 +353,17 @@ jobs:
             "daemon": "-p ouro-daemon -- --skip copies::a_",
             "rest": "--workspace --exclude ouro-daemon"
           }')[matrix.part || 'all'] }} ${{ matrix.os == 'ubuntu-latest' && '-- --test-threads=16' || '' }}
+
+      # Only this disposable-database regression uses SQLite's no-sync file layer.
+      # A separate target keeps its SQLite object out of ordinary and release builds.
+      - name: Concurrent database opening with native locks and no disk syncs
+        if: ${{ !startsWith(matrix.part, 'daemon') }}
+        shell: bash
+        run: >-
+          cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"'
+          test --locked -p ouro-arc --target-dir target/arc-opening-no-sync
+          --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked
+          -- --ignored --exact
 
       - name: Start a daemon after its login keychain was set aside
         if: matrix.os == 'macos-latest'
@@ -407,7 +499,7 @@ jobs:
           exit 1
 
   # Always-reporting summary gate for required branch/merge-queue status checks.
-  # Passes immediately when `changes` reports no watched paths changed; otherwise
+  # Passes when `changes` reports nothing to test; otherwise
   # requires the cross-OS `rust` matrix, `install` and `audit` to succeed.
   gate:
     # A run by hand on one system has a name of its own, so its pass can't stand in for the required check.

@@ -26,6 +26,18 @@ pub const RECENT_OUTBOUND: usize = 3;
 /// The most characters of one message that are shown; longer ones are cut and end in `…`.
 pub const RECENT_TEXT_CHARS: usize = 280;
 
+/// How the agent gets a link another session sees without its key.
+pub(crate) const WHOLE_LINK: &str = "Where a link reads [REDACTED:link-key], its key lets anyone \
+    in; `ouro-v2 sessions --message <id>` prints that message whole. In a turn without `shell`, \
+    `hand_off` has a job run it and tell you.";
+
+/// [`WHOLE_LINK`] for a list that holds more than messages.
+pub(crate) const WHOLE_LINK_IN_RECORD: &str = "Where a link reads [REDACTED:link-key], its key \
+    lets anyone in. To read it whole: for a message, run `ouro-v2 sessions --message <id>`, or \
+    `hand_off` has a job run it if this turn has no `shell`; for a scheduled task, \
+    `list_scheduled_tasks` with its `id`; for anything else, find the message it came from with \
+    `peek_session`.";
+
 /// A one-to-one chat is a conversation when each side said at least this much within
 /// [`LIVE_WINDOW_MS`]; fewer is a question and its answer.
 const LIVE_EACH: usize = 3;
@@ -47,6 +59,31 @@ struct Said {
 /// rendered at `now_ms` and redacted. History that can't be read is said in one line.
 /// `viewer` is whose turn reads it: a guest's is given only what [`heard_by`] lets it hear.
 pub fn recent_exchange(daemon: &Daemon, session: &str, viewer: Trust, now_ms: u64) -> String {
+    exchange(daemon, session, viewer, now_ms, str::to_string)
+}
+
+/// [`recent_exchange`] for a turn that runs outside the chat: the keys in its links are hidden.
+pub fn recent_exchange_elsewhere(
+    daemon: &Daemon,
+    session: &str,
+    viewer: Trust,
+    now_ms: u64,
+) -> String {
+    let hide = ouro_core::redact::hide_link_keys;
+    let mut text = exchange(daemon, session, viewer, now_ms, hide);
+    if viewer >= Trust::Family && text.contains(ouro_core::redact::LINK_KEY) {
+        text.push_str(&format!("\n{WHOLE_LINK} `peek_session` gives its id."));
+    }
+    text
+}
+
+fn exchange(
+    daemon: &Daemon,
+    session: &str,
+    viewer: Trust,
+    now_ms: u64,
+    shown: fn(&str) -> String,
+) -> String {
     let history = daemon
         .arc_store()
         .map_err(|e| e.to_string())
@@ -61,6 +98,12 @@ pub fn recent_exchange(daemon: &Daemon, session: &str, viewer: Trust, now_ms: u6
                 messages.len(),
                 &TakenSends::of(&messages),
             );
+            let mut heard = heard.to_vec();
+            for block in heard.iter_mut().flat_map(|m| &mut m.content) {
+                if let ContentBlock::Text { text, .. } = block {
+                    *text = shown(text);
+                }
+            }
             render_recent_exchange(session, &heard, now_ms)
         }
         Err(error) => format!("Recent exchange in this chat ({session}): unreadable ({error})."),
@@ -425,7 +468,7 @@ fn when_and_who(block: &str) -> Option<String> {
 }
 
 /// The trust in a turn's opening evidence.
-fn trust_of(block: &str) -> Option<Trust> {
+pub(crate) fn trust_of(block: &str) -> Option<Trust> {
     let line = block.lines().find_map(|l| l.strip_prefix("trust: "))?;
     Trust::ALL
         .into_iter()

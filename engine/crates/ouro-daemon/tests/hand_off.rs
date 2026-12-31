@@ -5,17 +5,22 @@ use crate::lanes_reminders_checkpoints::{
     Reply, ScriptedModel, TeamsSense, call, make_bundle, ms, say,
 };
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
-use ouro_core::{Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, Role, Trust};
+use ouro_core::{
+    Clock, ContentBlock, ManualClock, Message, ModelError, ModelExecutor, ModelRequest, Role, Trust,
+};
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const WORDS: &str = "  Compare the two trams —\n\n\t\"really\" compare, fares too 🙂  ";
 const MINUTE: u64 = 60_000;
+/// Made up: it opens nothing.
+const OTHER_LINK: &str = "https://plans.example/s/Xw4nB8rKq1TzYc6JmD0gVh3PsLe9UaFoR5iQ7tN2b";
+const LINK: &str = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
 
 struct World {
     teams: Option<TeamsSense>,
@@ -63,10 +68,17 @@ fn has_result(request: &ModelRequest) -> bool {
 }
 
 fn world(model: Arc<ScriptedModel>) -> World {
+    world_with_tool(model, None)
+}
+
+fn world_with_tool(
+    model: Arc<ScriptedModel>,
+    tool: Option<Arc<dyn ouro_core::ToolExecutor>>,
+) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "handy", json!({}));
     let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
-    let (daemon, scheduler) = open(&root, &clock, &model);
+    let (daemon, scheduler) = open_with_tool(&root, &clock, &model, tool);
     let teams = Some(TeamsSense::connect(&daemon, &root));
     World {
         teams,
@@ -84,7 +96,20 @@ fn open(
     clock: &Arc<ManualClock>,
     model: &Arc<ScriptedModel>,
 ) -> (Arc<Daemon>, BackgroundScheduler) {
-    let daemon = Arc::new(Daemon::open(root).unwrap().with_clock(clock.clone()));
+    open_with_tool(root, clock, model, None)
+}
+
+fn open_with_tool(
+    root: &Path,
+    clock: &Arc<ManualClock>,
+    model: &Arc<ScriptedModel>,
+    tool: Option<Arc<dyn ouro_core::ToolExecutor>>,
+) -> (Arc<Daemon>, BackgroundScheduler) {
+    let mut daemon = Daemon::open(root).unwrap().with_clock(clock.clone());
+    if let Some(tool) = tool {
+        daemon = daemon.with_extra_tools(tool);
+    }
+    let daemon = Arc::new(daemon);
     let scheduler = BackgroundScheduler::new(
         Arc::clone(&daemon),
         Arc::clone(model) as Arc<dyn ModelExecutor>,
@@ -134,6 +159,13 @@ impl World {
         (text, result["is_error"].as_bool().unwrap_or(false))
     }
 
+    /// What job `id` wrote that the chat was shown with a key hidden, as the chat looks it up.
+    fn wrote(&self, id: &str) -> Value {
+        let (text, _) = self.tool(Trust::Family, "list_scheduled_tasks", &json!({"id": id}));
+        let found: Value = serde_json::from_str(&text).unwrap();
+        found["scheduled_tasks"][0]["wrote"].clone()
+    }
+
     /// Hands `input` off and returns the jobs' ids.
     fn hand_off(&self, input: &Value) -> Vec<String> {
         let (text, is_error) = self.hand_off_as(Trust::Family, input);
@@ -149,11 +181,15 @@ impl World {
 
     /// Lets the scheduler do all that is due now.
     fn settle(&self) {
+        self.settle_accepting("the tram site");
+    }
+
+    fn settle_accepting(&self, expected_error: &str) {
         for _ in 0..6 {
             self.clock.advance(1_000);
             let report = self.scheduler.tick();
             assert!(
-                report.errors.iter().all(|e| e.contains("the tram site")),
+                report.errors.iter().all(|e| e.contains(expected_error)),
                 "{:?}",
                 report.errors
             );
@@ -210,6 +246,239 @@ fn a_finished_strand_wakes_the_chat_that_asked() {
     }
 }
 
+fn progress_with_a_side_effect() -> Vec<ouro_core::ModelEvent> {
+    let mut step = call(
+        "follow-up",
+        "schedule_task",
+        json!({
+            "title": "Synthetic follow-up",
+            "prompt": "Check the fictional tram fares again.",
+            "in_minutes": 60,
+        }),
+    );
+    step.insert(
+        0,
+        ouro_core::ModelEvent::TextDelta("Tram A is done; B is next.".into()),
+    );
+    step
+}
+
+fn follow_ups(w: &World) -> usize {
+    w.arc()
+        .list_scheduled_tasks()
+        .unwrap()
+        .iter()
+        .filter(|t| t.title == "Synthetic follow-up")
+        .count()
+}
+
+#[test]
+fn a_blank_job_is_asked_once_more_then_reports_no_result_and_why() {
+    for progress in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let mut w = world(model(move |_, _| {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            Ok(if progress && n == 0 {
+                progress_with_a_side_effect()
+            } else {
+                say(" \n ")
+            })
+        }));
+        let id = w.hand_off(&comparison()).remove(0);
+        w.settle_accepting("the model gave no result");
+        w.clock.advance(24 * MINUTE);
+        w.settle_accepting("the model gave no result");
+        assert_eq!(calls.load(Ordering::SeqCst), 2 + usize::from(progress));
+        assert_eq!(w.status(&id), "failed");
+        assert_eq!(w.arc().list_habit_receipts(Some(&id)).unwrap().len(), 1);
+        assert_eq!(follow_ups(&w), usize::from(progress));
+        let sent = w.sent();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        for part in ["no result", "EndTurn"] {
+            assert!(sent[0].contains(part), "{part}: {}", sent[0]);
+        }
+        assert!(!sent[0].contains("It finished"), "{}", sent[0]);
+        if progress {
+            assert!(
+                sent[0].contains("The last thing it wrote:\nTram A is done; B is next."),
+                "{}",
+                sent[0]
+            );
+        }
+
+        w.teams.take().unwrap().close(&w.daemon);
+        (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
+        w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+        w.settle();
+        assert!(w.sent().is_empty(), "a restart must not tell it twice");
+        assert_eq!(calls.load(Ordering::SeqCst), 2 + usize::from(progress));
+        assert_eq!(follow_ups(&w), usize::from(progress));
+    }
+}
+
+#[test]
+fn the_one_extra_request_can_finish_without_repeating_the_jobs_tool() {
+    for progress in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let w = world(model(move |_, request| {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            Ok(if progress && n == 0 {
+                progress_with_a_side_effect()
+            } else if n == usize::from(progress) {
+                say("")
+            } else {
+                if progress {
+                    assert!(has_result(request), "the retry keeps the tool's result");
+                }
+                say("Both tram fares are in the table.")
+            })
+        }));
+        w.hand_off(&comparison());
+        w.settle();
+        assert_eq!(calls.load(Ordering::SeqCst), 2 + usize::from(progress));
+        assert_eq!(follow_ups(&w), usize::from(progress));
+        let sent = w.sent();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(
+            sent[0].contains("It finished, and says:\nBoth tram fares are in the table."),
+            "{}",
+            sent[0]
+        );
+        assert!(!sent[0].contains("B is next"), "{}", sent[0]);
+    }
+}
+
+#[test]
+fn a_job_that_deliberately_rests_is_not_asked_for_another_result() {
+    for marker in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let w = world(model(move |_, _| {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            Ok(match n {
+                0 => progress_with_a_side_effect(),
+                1 if marker => say(ouro_core::SILENT_REPLY),
+                1 => call(
+                    "rest",
+                    "rest",
+                    json!({"reason": "The comparison is already filed."}),
+                ),
+                _ => panic!("a deliberate rest must not be retried"),
+            })
+        }));
+        let id = w.hand_off(&comparison()).remove(0);
+        w.settle();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(w.status(&id), "completed");
+        assert_eq!(follow_ups(&w), 1);
+        let sent = w.sent();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(sent[0].contains(ouro_core::SILENT_REPLY), "{}", sent[0]);
+        assert!(!sent[0].contains("It stopped early"), "{}", sent[0]);
+        assert!(!sent[0].contains("B is next"), "{}", sent[0]);
+    }
+}
+
+#[test]
+fn an_approved_job_still_owes_a_result_without_repeating_the_approved_effect() {
+    use ouro_core::policy::ApprovalAnswer;
+    use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+    use ouro_mind::LaneName;
+
+    struct Step(Arc<AtomicUsize>);
+
+    impl ToolExecutor for Step {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new(
+                    "synthetic_step",
+                    "Record a fictional approved step",
+                    json!({"type": "object"}),
+                )
+                .with_effect(Effect::Consequential, true),
+            ]
+        }
+
+        fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            assert!(ctx.approved);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ToolOutcome::ok("The fictional step was recorded.")
+        }
+    }
+
+    for ending in ["blank", "answer", "rest"] {
+        let effects = Arc::new(AtomicUsize::new(0));
+        let w = world_with_tool(
+            model(|_, _| Ok(call("step", "synthetic_step", json!({})))),
+            Some(Arc::new(Step(Arc::clone(&effects)))),
+        );
+        w.hand_off(&comparison());
+        w.settle();
+        assert_eq!(effects.load(Ordering::SeqCst), 0);
+        let approvals = w.daemon.approvals_snapshot().unwrap();
+        let approval = &approvals["approvals"][0];
+        let answer = ApprovalAnswer {
+            checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+            digest: approval["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let resumed = ScriptedModel::new(move |n, request| {
+            assert!(
+                has_result(request),
+                "the approved effect is already in history"
+            );
+            Ok(match ending {
+                "rest" => call(
+                    "rest",
+                    "rest",
+                    json!({"reason": "The step is already filed."}),
+                ),
+                "answer" if n > 0 => say("The approved step is complete."),
+                _ => say(" \n "),
+            })
+        });
+        let result = w.daemon.decide_approval_arc(
+            &answer,
+            None,
+            LaneName::Outward,
+            Arc::clone(&resumed) as Arc<dyn ModelExecutor>,
+        );
+        assert_eq!(effects.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            resumed.requests().len(),
+            if ending == "rest" { 1 } else { 2 }
+        );
+        match ending {
+            "blank" => {
+                let why = result.unwrap_err().to_string();
+                assert!(
+                    why.contains("no result") && why.contains("EndTurn"),
+                    "{why}"
+                );
+            }
+            "answer" => assert_eq!(result.unwrap().text, "The approved step is complete."),
+            _ => assert!(result.unwrap().rest.is_some()),
+        }
+    }
+}
+
+#[test]
+fn a_job_is_told_to_report_what_a_tool_of_its_own_let_it_down_on() {
+    let w = world(model(|prompt, _| {
+        assert!(
+            prompt.contains("report it with report_friction"),
+            "{prompt}"
+        );
+        Ok(say("Tram A is 2 euros cheaper."))
+    }));
+    w.hand_off(&comparison());
+    w.settle();
+    assert!(w.sent()[0].contains("It finished"), "{:#?}", w.sent());
+}
+
 #[test]
 fn a_less_trusted_turn_neither_reads_nor_cancels_the_wake() {
     let w = world(model(|_, _| Ok(say("Tram A."))));
@@ -233,6 +502,29 @@ fn the_words_arrive_exactly() {
     let words = format!("in their words:\n{WORDS}\n");
     assert!(prompts[0].contains(&words), "the job: {}", prompts[0]);
     assert!(prompts[1].contains(&words), "the wake: {}", prompts[1]);
+}
+
+/// On 2026-12-29 a job started beside the plan that already covered it. The turn that handed it off
+/// had seen a link to that plan and never opened it, and nothing asked.
+#[test]
+fn a_job_starts_from_the_plan_it_is_part_of() {
+    let w = world(model(|_, _| Ok(say("Tram A is 2 euros cheaper."))));
+    let mut placed = comparison();
+    placed["part_of"] = json!("trips/lisbon, getting about");
+    let (text, _) = w.hand_off_as(Trust::Family, &placed);
+    assert!(!text.contains("which plan"), "{text}");
+    w.settle();
+    let prompts = w.model.prompts();
+    let told = "Part of: trips/lisbon, getting about\nIf that names a plan, read it first";
+    assert!(prompts[0].contains(told), "the job: {}", prompts[0]);
+    let told = "Part of: trips/lisbon, getting about\n";
+    assert!(prompts[1].contains(told), "the wake: {}", prompts[1]);
+
+    // Without one it starts all the same, and the turn that handed it off is asked to look.
+    let (text, is_error) = w.hand_off_as(Trust::Family, &comparison());
+    assert!(!is_error && text.contains("which plan"), "{text}");
+    w.settle();
+    assert_eq!(w.sent().len(), 2);
 }
 
 #[test]
@@ -294,6 +586,245 @@ fn one_that_goes_quiet_wakes_it() {
     let quiet = "no step finished for 16 minutes";
     assert!(sent.iter().any(|t| t.contains(quiet)), "{sent:#?}");
     assert!(sent.iter().any(|t| t.contains("Here at last.")));
+}
+
+const VAULT_VALUE: &str = "two\nlines \"quoted\"";
+
+/// What the asker is told of a job that goes quiet with `history` as its saved history, by its own
+/// turn or by an earlier one that was noticed `before_ms` before its own began.
+fn told_of_quiet(history: &[Message], before_ms: Option<u64>) -> String {
+    let w = world(model(|_, _| Ok(say("Not run here."))));
+    w.daemon.redactor().add_vault_value(VAULT_VALUE);
+    let id = w.hand_off(&comparison()).remove(0);
+    let scan = || {
+        w.clock.advance(1_000);
+        let found = scan(&w.daemon, w.clock.now_ms());
+        assert!(found.errors.is_empty(), "{:?}", found.errors);
+        found.fired
+    };
+    scan();
+    let arc = w.arc();
+    let claim = || {
+        let claimed = arc.claim_due_scheduled_task(w.clock.now_ms(), "test", true, &[]);
+        assert_eq!(claimed.unwrap().unwrap().task.id, id);
+    };
+    if before_ms.is_none() {
+        claim();
+    }
+    let saved = serde_json::to_string(history).unwrap();
+    let session = format!("scheduled:{id}");
+    let put = arc.put_session_history_blob_cas(&session, &saved, 0);
+    assert!(put.unwrap().is_some());
+    scan();
+    if let Some(ms) = before_ms {
+        w.clock.advance(ms);
+        claim();
+    }
+    w.clock.advance(16 * MINUTE);
+    let wake = scan().remove(0);
+    arc.get_scheduled_task(&wake).unwrap().unwrap().body.prompt
+}
+
+fn shell(id: &str, command: &str) -> ContentBlock {
+    ContentBlock::tool_use(id, "shell", json!({"command": command}))
+}
+
+#[test]
+fn a_quiet_one_names_the_call_it_is_in() {
+    let told = told_of_quiet(
+        &[
+            Message::user_text("Compare the trams."),
+            Message::assistant(vec![shell("a", "ls fares")]),
+            Message::user(vec![ContentBlock::tool_result("a", "a.csv", false)]),
+            Message::assistant(vec![
+                ContentBlock::text("Restarting it properly."),
+                shell("b", "sleep 591; grep -c done batch.log"),
+            ]),
+        ],
+        None,
+    );
+    assert!(
+        told.contains("`shell`: sleep 591; grep -c done batch.log"),
+        "{told}"
+    );
+    assert!(told.contains("Restarting it properly."), "{told}");
+    assert!(!told.contains("ls fares"), "{told}");
+    assert!(!told.contains("waiting for the model"), "{told}");
+}
+
+#[test]
+fn a_quiet_one_lists_its_open_calls_short_and_without_secrets() {
+    let secret = format!("ghp_{}", "a1B2".repeat(9));
+    let long = format!("curl -H 'Authorization: {secret}' {}", "x".repeat(400));
+    let told = told_of_quiet(
+        &[
+            Message::user_text("Compare the trams."),
+            Message::assistant(vec![
+                shell("a", "sleep 60"),
+                shell("b", &long),
+                ContentBlock::tool_use(
+                    "c",
+                    "read_file",
+                    json!({"limit": 9, "path": "fares/b.csv"}),
+                ),
+            ]),
+            Message::user(vec![ContentBlock::tool_result("a", "", false)]),
+        ],
+        None,
+    );
+    assert!(told.contains("`shell`: curl"), "{told}");
+    assert!(told.contains("`read_file`: fares/b.csv"), "{told}");
+    assert!(told.contains("can't tell which"), "{told}");
+    assert!(!told.contains("sleep 60"), "{told}");
+    assert!(!told.contains(&secret[..12]), "{told}");
+    assert!(!told.contains(&"x".repeat(200)), "{told}");
+}
+
+#[test]
+fn a_quiet_one_with_no_open_call_waits_for_the_model() {
+    let told = told_of_quiet(
+        &[
+            Message::user_text("Compare the trams."),
+            Message::assistant(vec![shell("a", "ls fares")]),
+            Message::user(vec![ContentBlock::tool_result("a", "a.csv", false)]),
+        ],
+        None,
+    );
+    assert!(told.contains("waiting for the model"), "{told}");
+    assert!(!told.contains("ls fares"), "{told}");
+}
+
+#[test]
+fn a_call_of_a_turn_that_died_is_not_what_the_next_one_is_in() {
+    let died = [
+        Message::user_text("Compare the trams."),
+        Message::assistant(vec![shell("a", "sleep 591")]),
+    ];
+    for before_ms in [1_000, 0] {
+        let told = told_of_quiet(&died, Some(before_ms));
+        assert!(told.contains("waiting for the model"), "{told}");
+        assert!(!told.contains("sleep 591"), "{told}");
+    }
+}
+
+#[test]
+fn a_quiet_ones_calls_hide_secrets_known_by_their_key_or_the_vault() {
+    let key = "aB3/".repeat(10);
+    let told = told_of_quiet(
+        &[
+            Message::user_text("Compare the trams."),
+            Message::assistant(vec![
+                ContentBlock::tool_use("a", "sign_in", json!({"aws_secret_access_key": key})),
+                ContentBlock::tool_use("b", "fill_in", json!({"fields": [VAULT_VALUE]})),
+            ]),
+        ],
+        None,
+    );
+    assert!(told.contains("`sign_in`"), "{told}");
+    assert!(told.contains("`fill_in`"), "{told}");
+    assert!(!told.contains(&key[..12]), "{told}");
+    assert!(!told.contains("quoted"), "{told}");
+}
+
+#[test]
+fn a_retry_that_goes_quiet_is_not_said_to_be_still_to_come() {
+    let running = Arc::new(OnceLock::<(Arc<Daemon>, Arc<ManualClock>)>::new());
+    let seen = Arc::clone(&running);
+    let tries = AtomicUsize::new(0);
+    let w = world(model(move |_, _| {
+        if tries.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(ModelError::Invalid("the tram site is down".into()));
+        }
+        let (daemon, clock) = seen.get().unwrap();
+        clock.advance(16 * MINUTE);
+        assert_eq!(scan(daemon, clock.now_ms()).fired.len(), 1);
+        Ok(say("Here at last."))
+    }));
+    let _ = running.set((Arc::clone(&w.daemon), Arc::clone(&w.clock)));
+    w.hand_off(&comparison());
+    for _ in 0..3 {
+        w.settle();
+        w.clock.advance(6 * MINUTE);
+    }
+    let sent = w.sent();
+    let quiet = sent.iter().find(|t| t.contains("gone quiet"));
+    let quiet = quiet.unwrap_or_else(|| panic!("{sent:#?}"));
+    assert!(quiet.contains("the tram site is down"), "{quiet}");
+    assert!(quiet.contains("waiting for the model"), "{quiet}");
+    assert!(!quiet.contains("will be tried again"), "{quiet}");
+}
+
+#[test]
+fn a_jobs_question_shows_other_sessions_no_links_key() {
+    let ask = format!("May I send Sam {LINK}?");
+    let asks = ask.clone();
+    let w = world(model(move |_, request| {
+        Ok(if has_result(request) {
+            say("Waiting.")
+        } else {
+            call("ask", "hand_off", json!({"ask": asks}))
+        })
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    assert!(w.sent()[0].contains(&ask), "{:#?}", w.sent());
+    let (own, _) = w.tool(Trust::Family, "list_scheduled_tasks", &json!({}));
+    assert!(own.contains(&ask), "{own}");
+    // Another session reads the list as the asker of a job nobody in it made.
+    let arc = w.arc();
+    let rec = arc.get_scheduled_task(&id).unwrap().unwrap();
+    let mut task = rec.body;
+    task.created_by_session = Some("cli:other".into());
+    let body = serde_json::to_value(&task).unwrap();
+    arc.cas_update(ouro_arc::KIND_SCHEDULED_TASKS, &id, rec.generation, &body)
+        .unwrap();
+    let (other, _) = w.tool(Trust::Family, "list_scheduled_tasks", &json!({}));
+    let listed: Value = serde_json::from_str(&other).unwrap();
+    let tasks = listed["scheduled_tasks"].as_array().unwrap();
+    let job = tasks.iter().find(|t| t["id"] == json!(id)).unwrap();
+    let shown = "May I send Sam https://plans.example/s/[REDACTED:link-key]?";
+    assert_eq!(job["asks"], shown, "{other}");
+    assert!(listed["hidden"].is_string(), "{other}");
+}
+
+#[test]
+fn a_quiet_jobs_own_notes_show_no_links_key_and_its_result_does() {
+    let running = Arc::new(OnceLock::<(Arc<Daemon>, Arc<ManualClock>)>::new());
+    let seen = Arc::clone(&running);
+    let w = world(model(move |_, request| {
+        if !has_result(request) {
+            let mut step = call("look", "list_scheduled_tasks", json!({}));
+            let note = say(&format!("Found {LINK} so far.")).remove(0);
+            step.insert(0, note);
+            return Ok(step);
+        }
+        let (daemon, clock) = seen.get().unwrap();
+        for minutes in [1, 16] {
+            clock.advance(minutes * MINUTE);
+            scan(daemon, clock.now_ms());
+        }
+        Ok(say(&format!("The plan: {OTHER_LINK}")))
+    }));
+    let _ = running.set((Arc::clone(&w.daemon), Arc::clone(&w.clock)));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let sent = w.sent();
+    // It has written more since, and what was quoted is still what the chat finds.
+    let kept = w.wrote(&id);
+    assert_eq!(kept.as_array().unwrap().len(), 1, "{kept}");
+    let whole = format!("Found {LINK} so far.");
+    assert!(kept[0].as_str().unwrap().ends_with(&whole), "{kept}");
+    let quiet = sent.iter().find(|t| t.contains("gone quiet")).unwrap();
+    let shown = "Found https://plans.example/s/[REDACTED:link-key] so far.";
+    assert!(quiet.contains(shown) && !quiet.contains(LINK), "{quiet}");
+    assert!(quiet.contains("whole in `wrote`"), "{quiet}");
+    let result = format!("The plan: {OTHER_LINK}");
+    assert!(sent.iter().any(|t| t.contains(&result)), "{sent:#?}");
+    // A copied database on another machine has the job as it was, so it doesn't answer for it.
+    w.arc().set_machine("mini").unwrap();
+    w.arc().set_machine("laptop").unwrap();
+    let there = w.wrote(&id);
+    assert!(there.as_str().unwrap().contains("own `machine`"), "{there}");
 }
 
 #[test]
@@ -456,6 +987,75 @@ fn a_handed_off_job_survives_a_restart() {
 }
 
 #[test]
+fn a_new_stretch_without_a_reply_does_not_report_the_previous_stretchs_answer() {
+    let w = world(model(|_, _| Ok(say("The old comparison is complete."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    w.say(&id, "Compare tram C too.");
+    std::fs::write(
+        w.root.join("hooks.json"),
+        r#"{"hooks":[{"event":"turnStart","action":{"decision":"block","reason":"paused"}}]}"#,
+    )
+    .unwrap();
+    w.settle();
+    std::fs::remove_file(w.root.join("hooks.json")).unwrap();
+    w.clock.advance(MINUTE);
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(sent[1].contains("It stopped early"), "{}", sent[1]);
+    assert!(!sent[1].contains("It finished"), "{}", sent[1]);
+    assert!(!sent[1].contains("The old comparison"), "{}", sent[1]);
+}
+
+#[test]
+fn recovery_of_an_older_blank_completion_does_not_promote_progress_to_a_result() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let w = world(model(move |_, _| {
+        Ok(if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            progress_with_a_side_effect()
+        } else {
+            say("")
+        })
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle_accepting("the model gave no result");
+    let arc = w.arc();
+    // An older build settled the task without keeping its terminal outcome.
+    let rec = arc.get_scheduled_task(&id).unwrap().unwrap();
+    let mut task = rec.body;
+    task.status = "completed".into();
+    arc.cas_update(
+        ouro_arc::KIND_SCHEDULED_TASKS,
+        &id,
+        rec.generation,
+        &serde_json::to_value(task).unwrap(),
+    )
+    .unwrap();
+    let rec = arc
+        .get_record(ouro_arc::KIND_HAND_OFFS, &id)
+        .unwrap()
+        .unwrap();
+    let mut body = rec.body;
+    body.as_object_mut().unwrap().remove("ended");
+    body["done"] = json!(false);
+    arc.cas_update(ouro_arc::KIND_HAND_OFFS, &id, rec.generation, &body)
+        .unwrap();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(sent[1].contains("no result"), "{}", sent[1]);
+    assert!(!sent[1].contains("It finished"), "{}", sent[1]);
+    assert!(
+        sent[1].contains("The last thing it wrote:\nTram A is done; B is next."),
+        "{}",
+        sent[1]
+    );
+    assert_eq!(follow_ups(&w), 1);
+}
+
+#[test]
 fn what_it_was_told_is_not_lost_with_a_turn_cut_off_after_its_last_step() {
     let w = world(model(|prompt, _| {
         Ok(say(if prompt.contains("Fares in kronor") {
@@ -580,11 +1180,72 @@ fn one_that_stops_early_says_why_and_can_go_on() {
     for part in ["It stopped early", "the tram site is down", "B is next"] {
         assert!(sent[0].contains(part), "{part}: {}", sent[0]);
     }
+    assert!(!sent[0].contains("link-key"), "{}", sent[0]);
     w.say(&id, "The site is back");
     w.settle();
     let sent = w.sent();
     assert_eq!(sent.len(), 2, "{sent:#?}");
     assert!(sent[1].contains("All fares are in."));
+}
+
+#[test]
+fn what_a_job_wrote_before_it_stopped_early_shows_no_links_key() {
+    for tries in [1, 2] {
+        let w = world(model(|prompt, request| {
+            if prompt.contains("The site is back") {
+                return Ok(say("All fares are in."));
+            }
+            if has_result(request) {
+                return Err(ModelError::Invalid("the tram site is down".into()));
+            }
+            let mut step = call("look", "list_scheduled_tasks", json!({}));
+            let note = say(&format!("Found {LINK} so far.")).remove(0);
+            step.insert(0, note);
+            Ok(step)
+        }));
+        let mut input = comparison();
+        input["tries"] = json!(tries);
+        let ids = w.hand_off(&input);
+        for _ in 0..4 {
+            w.settle();
+            w.clock.advance(6 * MINUTE);
+        }
+        let sent = w.sent();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        let shown = "Found https://plans.example/s/[REDACTED:link-key] so far.";
+        assert_eq!(sent[0].matches(shown).count(), tries, "{}", sent[0]);
+        assert!(!sent[0].contains(LINK), "{}", sent[0]);
+        assert_eq!(sent[0].matches("whole in `wrote`").count(), tries);
+        let quoted = json!([format!("Found {LINK} so far.")]);
+        for id in &ids {
+            assert_eq!(w.wrote(id), quoted);
+        }
+        w.say(&ids[0], "The site is back");
+        w.settle();
+        assert!(w.sent()[1].contains("All fares are in."));
+        assert_eq!(w.wrote(&ids[0]), quoted);
+    }
+}
+
+#[test]
+fn a_stop_kept_by_an_older_build_is_told_with_words_that_can_be_looked_up() {
+    let w = world(model(|_, _| Ok(say("All fares are in."))));
+    let mut input = comparison();
+    input["tries"] = json!(2);
+    let ids = w.hand_off(&input);
+    // The first try as an older build left it: over, and nothing said of what it hid.
+    let (arc, found) = (w.arc(), format!("Found {LINK} so far."));
+    let rec = arc.get_record("hand_offs", &ids[0]).unwrap().unwrap();
+    let mut job = rec.body;
+    job["began_ms"] = json!(1);
+    job["ended"] = json!({"stopped": "the tram site is down", "text": found});
+    arc.cas_update("hand_offs", &ids[0], rec.generation, &job)
+        .unwrap();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("whole in `wrote`") && !sent[0].contains(LINK));
+    assert_eq!(w.wrote(&ids[0]), json!([found]));
 }
 
 #[test]
@@ -703,6 +1364,7 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
                 "fetch_url",
                 "job_status",
                 "job_kill",
+                "set_effort",
             ] {
                 assert!(tools.iter().any(|t| t == name), "{sense}: {name}");
             }

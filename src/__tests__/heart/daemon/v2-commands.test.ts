@@ -77,6 +77,8 @@ describe("commands ouro-v2 does", () => {
     [["backup", "verify", "a b.db"], "backup verify"],
     [["backup", "--keep", "14"], "backup"],
     [["restart", "--json"], "restart"],
+    [["undo-later", "cp a b", "--what", "a new model", "--minutes", "10"], "undo-later"],
+    [["undo-later", "keep", "2"], "undo-later keep"],
     [["cancel", "--session", "cli"], "cancel"],
     [["senses", "--pause"], "senses"],
     [["approvals", "--json"], "approvals"],
@@ -108,6 +110,16 @@ describe("commands ouro-v2 does", () => {
     const { deps, run } = cli(bundlesRoot)
     await run(...args)
     expect(deps.runV2Command).toHaveBeenCalledWith("sessions", ["sessions", "--json", "--bundle", path.join(bundlesRoot, "slugger.ouro")])
+  })
+
+  it.each([
+    ["before the command", ["--agent", "slugger", "undo-later", "keep", "2"]],
+    ["between its words", ["undo-later", "--agent", "slugger", "keep", "2"]],
+  ])("confirms a change on the agent named %s", async (_where, args) => {
+    const bundlesRoot = home({ slugger: "v2", other: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+    await run(...args)
+    expect(deps.runV2Command.mock.calls).toEqual([["undo-later keep", ["undo-later", "keep", "2", "--bundle", path.join(bundlesRoot, "slugger.ouro")]]])
   })
 
   it.each([
@@ -568,6 +580,27 @@ describe("MCP servers and the desk of an agent on ouro-v2", () => {
     await run("mcp", "call", "mail", "search", "--args", "--json")
     const last = vi.mocked(deps.runV2Command!).mock.calls.map(([, words]) => words.at(-1))
     expect(last).toEqual(["--json", "--json", expect.stringContaining("slugger.ouro")])
+  })
+
+  it("keeps what only v1 knows of the turn whose shell it is, and leaves its trust to ouro-v2", async () => {
+    const { deps, run } = cli(home({ slugger: "v2" }), { runV2Command: vi.fn(async () => 0) })
+    try {
+      vi.stubEnv("OURO_TURN", '{"trust":"family","group":true}')
+      expect(await run("mcp", "call", "browser", "navigate")).toContain("browser/navigate did not run: browser tools are only available in 1:1 conversations")
+      expect(deps.setExitCode).toHaveBeenCalledWith(1)
+      vi.stubEnv("OURO_TURN", '{"trust":"family","tools":["shell"]}')
+      expect(await run("mcp", "call", "mail", "search", "--args", "not json")).toContain("its relationship's profile doesn't list it")
+      vi.stubEnv("OURO_TURN", '{"trust":"family","replay":true}')
+      expect(await run("mcp", "call", "media", "media_request", "--args", "{}")).toContain("Nothing ran")
+      // ouro-v2 isn't told it's a rehearsal, and a tool with no dry run would ignore being asked for one.
+      expect(await run("mcp", "call", "media", "media_quality_profile", "--args", '{"dry_run":true}')).toContain("this is a rehearsal")
+      expect(deps.runV2Command).not.toHaveBeenCalled()
+      vi.stubEnv("OURO_TURN", '{"trust":"family"}')
+      expect(await run("mcp", "call", "mail", "search")).toBe("")
+      expect(deps.runV2Command).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 
   it("asks v1's daemon for an agent on v1, and for a line that names none where one is", async () => {

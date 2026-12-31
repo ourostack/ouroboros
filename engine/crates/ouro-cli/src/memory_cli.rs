@@ -605,7 +605,9 @@ fn show_promise(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
         .map(|lanes| lanes.into_iter().flatten().map(|r| r.id).collect());
     let shown = match memory_tools(daemon, store).promise(&id) {
         // Before anything is clipped: a secret cut short no longer looks like one.
-        Ok(shown) => shown.map(|shown| redactor.redact_value(&shown)),
+        Ok(shown) => {
+            shown.map(|shown| ouro_core::redact::hide_link_keys_in(&redactor.redact_value(&shown)))
+        }
         Err(problem) => {
             return finish(store_failure("obligations", problem, daemon), "", &redactor);
         }
@@ -1154,20 +1156,36 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
     let sent = store.and_then(|s| s.timeline(&span).ok());
     // The commands that print what a user turn holds: one turn can hold several messages, each on
     // lines of its own. Longest first, so a message that quotes a shorter one is not split.
-    let mut sent: Vec<(String, String)> = sent
+    let mut sent: Vec<(String, String, bool)> = sent
         .unwrap_or_default()
         .into_iter()
-        .filter(|m| m.kind == MomentKind::Received)
-        .map(|m| {
-            let text = redactor.redact(&neutralize_turn_context_tags(&m.text));
-            (format!("\n{text}\n"), m.key)
+        .filter(|m| {
+            matches!(
+                m.kind,
+                MomentKind::Received
+                    | MomentKind::Handed
+                    | MomentKind::Sent
+                    | MomentKind::Unconfirmed
+                    | MomentKind::NotSent
+            )
         })
+        .map(|m| {
+            let said = match m.kind {
+                // Its first line says why nobody knows whether it arrived.
+                MomentKind::Unconfirmed => m.text.split_once('\n').map_or("", |(_, said)| said),
+                _ => &m.text,
+            };
+            let text = redactor.redact_elsewhere(&neutralize_turn_context_tags(said));
+            let theirs = matches!(m.kind, MomentKind::Received | MomentKind::Handed);
+            (format!("\n{text}\n"), m.key, !theirs)
+        })
+        .filter(|(text, ..)| !text.trim().is_empty())
         .collect();
-    sent.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
-    let whole = |turn: &str| -> Vec<String> {
+    sent.sort_by_key(|(text, ..)| std::cmp::Reverse(text.len()));
+    let whole = |turn: &str, by_agent: bool| -> Vec<String> {
         let mut left = format!("\n{turn}\n");
         let mut found = Vec::new();
-        for (text, key) in &sent {
+        for (text, key, _) in sent.iter().filter(|(.., own)| *own == by_agent) {
             if let Some(at) = left.find(text) {
                 // Same length, so every place found still counts from the start of the turn.
                 left.replace_range(at + 1..at + text.len() - 1, &"\0".repeat(text.len() - 2));
@@ -1183,7 +1201,8 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
         .enumerate()
         .skip(first)
         .map(|(index, m)| {
-            let full = m["text"].as_str().unwrap_or_default();
+            let said = m["text"].as_str().unwrap_or_default();
+            let full = &redactor.redact_elsewhere(said);
             let (text, clipped) = cut(full, MESSAGE_CHARS);
             let mut shown = json!({
                 "index": index,
@@ -1192,8 +1211,10 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
                 "clipped": clipped,
                 "blocks": m["blocks"],
             });
-            if clipped && m["role"] == "user" {
-                shown["whole"] = json!(whole(full));
+            if m["role"] == "user" && (clipped || full != said) {
+                shown["whole"] = json!(whole(full, false));
+            } else if full != said {
+                shown["whole"] = json!(whole(full, true));
             }
             shown
         })

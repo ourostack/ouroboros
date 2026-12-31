@@ -183,28 +183,55 @@ function linuxSecretService(deps: LocalSecretDeps): LocalSecretStore {
   )
 }
 
-const DPAPI_SCRIPT = `
+/**
+ * The same script as `DPAPI_SCRIPT` in `engine/crates/ouro-vault/src/local.rs`, which says why it is as it is, and whose
+ * tests run it on Windows. Both read each other's files.
+ */
+const DPAPI_SCRIPT = String.raw`
 $ErrorActionPreference = "Stop"
-$inputJson = [Console]::In.ReadToEnd()
-$payload = $inputJson | ConvertFrom-Json
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
 Add-Type -AssemblyName System.Security
+$user = [Security.Cryptography.DataProtectionScope]::CurrentUser
+$utf8 = New-Object Text.UTF8Encoding $false, $true
+function Mend($bytes) {
+  $text = $utf8.GetString($bytes)
+  if ($text -notmatch '[^\x00-\x7f]') { return $bytes }
+  $pages = @([Console]::OutputEncoding.CodePage, [Console]::InputEncoding.CodePage)
+  if ($pages[0] -eq 65001 -and $pages[1] -eq 65001) { return $bytes }
+  try {
+    $system = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage'
+    $pages += [int]$system.OEMCP, [int]$system.ACP
+  } catch {}
+  foreach ($page in $pages) {
+    if ($page -eq 65001) { continue }
+    try {
+      $set = [Text.Encoding]::GetEncoding($page)
+      $given = $set.GetBytes($text)
+      if (-not [string]::Equals($set.GetString($given), $text)) { continue }
+      [void]$utf8.GetString($given)
+      return $given
+    } catch {}
+  }
+  return $bytes
+}
 if ($payload.mode -eq "protect") {
-  $bytes = [Text.Encoding]::UTF8.GetBytes([string]$payload.secret)
-  $protected = [Security.Cryptography.ProtectedData]::Protect($bytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
-  [Console]::Out.Write([Convert]::ToBase64String($protected))
-} elseif ($payload.mode -eq "unprotect") {
-  $protected = [Convert]::FromBase64String([string]$payload.ciphertext)
-  $bytes = [Security.Cryptography.ProtectedData]::Unprotect($protected, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
-  [Console]::Out.Write([Text.Encoding]::UTF8.GetString($bytes))
+  $secret = [string]$payload.secret
+  $sealed = [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect($utf8.GetBytes($secret), $null, $user))
+  if ($secret -match '[^\x00-\x7f]') { $sealed = $sealed.Insert(64, "${"`"}n") }
+  [Console]::Out.Write($sealed)
 } else {
-  throw "unknown DPAPI mode"
+  $sealed = ([string]$payload.ciphertext).Trim()
+  $bytes = [Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($sealed), $null, $user)
+  if ($sealed -notmatch '\s') { $bytes = [byte[]](Mend $bytes) }
+  [Console]::Out.Write([Convert]::ToBase64String($bytes))
 }
 `
 
 function dpapi(deps: LocalSecretDeps, payload: { mode: "protect"; secret: string } | { mode: "unprotect"; ciphertext: string }): string {
-  const ran = run(deps, "powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", DPAPI_SCRIPT], JSON.stringify(payload))
+  const asked = JSON.stringify(payload).replace(/[\u0080-\uffff]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
+  const ran = run(deps, "powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", DPAPI_SCRIPT], asked)
   if (ran.status !== 0) throw new Error(`Windows DPAPI ${payload.mode} failed${ran.detail ? `: ${ran.detail}` : ""}`)
-  return ran.stdout
+  return payload.mode === "protect" ? ran.stdout : Buffer.from(ran.stdout, "base64").toString("utf8")
 }
 
 const MACHINE_IDENTITY_FILES: Record<Exclude<MachineIdentitySource, "io-platform-uuid">, string> = {

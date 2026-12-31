@@ -143,21 +143,29 @@ mod tests {
             "@echo off\r\nset /p unexpected=\r\nif not errorlevel 1 exit /b 2\r\necho [%~1][%~2][%~3]\r\n1>&2 echo %TEST_VALUE%\r\nexit /b 19\r\n",
         )
         .unwrap();
-        let args = ["/D", "/C", "check.cmd", "two words", "", r"trail\"];
-        let mut cmd = CommandSpec::new("cmd", &args, &cwd);
-        cmd.env
-            .push(("TEST_VALUE".into(), "from environment".into()));
-        let result = Sandbox::detect()
-            .run(
-                &SandboxSpec::unsandboxed("owner"),
-                &cmd,
-                &CancelToken::new(),
-                None,
-            )
-            .unwrap();
-        assert_eq!(result.exit_code, Some(19), "{result:?}");
-        assert_eq!(result.stdout.trim(), r"[two words][][trail\]");
-        assert_eq!(result.stderr.trim(), "from environment");
+        // Some shells, Copilot's among them, have `cmd` find nothing in the current folder by its
+        // bare name.
+        for only_by_path in [false, true] {
+            let args = ["/D", "/C", r".\check.cmd", "two words", "", r"trail\"];
+            let mut cmd = CommandSpec::new("cmd", &args, &cwd);
+            cmd.env
+                .push(("TEST_VALUE".into(), "from environment".into()));
+            if only_by_path {
+                let name = "NoDefaultCurrentDirectoryInExePath";
+                cmd.env.push((name.into(), "1".into()));
+            }
+            let result = Sandbox::detect()
+                .run(
+                    &SandboxSpec::unsandboxed("owner"),
+                    &cmd,
+                    &CancelToken::new(),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(result.exit_code, Some(19), "{result:?}");
+            assert_eq!(result.stdout.trim(), r"[two words][][trail\]");
+            assert_eq!(result.stderr.trim(), "from environment");
+        }
     }
 
     #[test]

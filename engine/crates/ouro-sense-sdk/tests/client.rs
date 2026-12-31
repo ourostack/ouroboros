@@ -322,6 +322,30 @@ fn a_host_that_stops_answering_heartbeats_is_dropped_unless_it_never_did() {
     client.shutdown();
 }
 
+/// The mock host's handshake says nothing is paused, as a real one does after a resume.
+#[test]
+fn a_reconnect_tells_the_handler_of_a_resume_it_missed() {
+    let (host, _c, handler, client, _s) = start("secret", Limits::default(), true);
+    assert!(client.wait_connected(T));
+    let told = |expected: &[bool]| {
+        let end = std::time::Instant::now() + T;
+        while *handler.paused.lock().unwrap() != expected {
+            assert!(
+                std::time::Instant::now() < end,
+                "told {:?}, not {expected:?}",
+                handler.paused.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert!(host.push(method::PAUSE, &json!({"paused": true}), None));
+    told(&[true]);
+    host.drop_connection();
+    told(&[true, false]);
+    assert!(!client.is_paused());
+    client.shutdown();
+}
+
 #[test]
 fn health_the_plugin_set_survives_a_reconnect() {
     let (host, _c, _h, client, _s) = start("secret", Limits::default(), true);

@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod approved_call_waits;
 mod blank_fields;
 mod boot;
 mod capabilities;
@@ -37,6 +38,7 @@ mod scheduler_config_wiring;
 mod scheduler_hot_reload;
 mod search_memory_friend;
 mod send_message_attachments;
+mod set_effort;
 #[cfg(target_os = "macos")]
 mod sign_ins;
 mod state_upkeep;

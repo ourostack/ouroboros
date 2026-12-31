@@ -247,6 +247,11 @@ const INBOUND_ACTIVITY: &str = "\
 CREATE INDEX IF NOT EXISTS inbound_activity ON inbound_journal (received_at_ms)
 WHERE json_type(payload, '$.sense_id') IS NOT NULL;";
 
+/// Finds the messages since a time without opening the older ones
+/// ([`crate::ArcStore::owed_anywhere`]). It came without a new schema version too.
+const INBOUND_RECEIVED: &str = "\
+CREATE INDEX IF NOT EXISTS inbound_received ON inbound_journal (received_at_ms);";
+
 // 512 rows: Copilot 2026-12-27, room for hundreds of recent turn boundaries and warnings; guess.
 // INSERT OR REPLACE reuses the oldest slot in one statement, even across writers and restarts.
 const DAEMON_EVENTS: &str = "
@@ -265,8 +270,9 @@ fn has_unversioned(conn: &Connection) -> Result<bool> {
     let found: usize = conn.query_row(
         "SELECT count(*) FROM pragma_table_info('jobs') j, pragma_table_info('turn_attempts') t \
          WHERE j.name = 'machine_id' AND t.name = 'machine_id' \
-         AND 3 = (SELECT count(*) FROM sqlite_master \
-                  WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_activity', 'daemon_event_slot'))",
+         AND 4 = (SELECT count(*) FROM sqlite_master \
+                  WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_activity', 'inbound_received', \
+                                                 'daemon_event_slot'))",
         [],
         |r| r.get(0),
     )?;
@@ -328,18 +334,20 @@ pub(crate) fn supported_version(conn: &Connection) -> Result<u32> {
 }
 
 pub(crate) fn migrate(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()> {
-    migrate_with_timing(conn, phase, None)
+    migrate_with_timing(conn, phase, None, || {})
 }
 
 pub(crate) fn migrate_with_timing(
     conn: &mut Connection,
     phase: &mut OpenPhase,
     timing: Option<&mut MigrationTiming>,
+    mut before_lock: impl FnMut(),
 ) -> Result<()> {
     *phase = OpenPhase::VersionRead;
     if supported_version(conn)? == SCHEMA_VERSION && has_unversioned(conn)? {
         return Ok(());
     }
+    before_lock();
     let all = migrations();
     *phase = OpenPhase::BeginImmediate;
     let begin = timing.as_ref().map(|_| Instant::now());
@@ -404,6 +412,8 @@ fn migrate_locked(
     tx.execute_batch(INBOUND_CHAT)?;
     step(OpenPhase::InboundActivityIndex);
     tx.execute_batch(INBOUND_ACTIVITY)?;
+    step(OpenPhase::InboundReceivedIndex);
+    tx.execute_batch(INBOUND_RECEIVED)?;
     step(OpenPhase::DaemonEvents);
     tx.execute_batch(DAEMON_EVENTS)?;
     step(OpenPhase::Commit(SCHEMA_VERSION));

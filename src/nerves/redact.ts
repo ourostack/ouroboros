@@ -1,5 +1,11 @@
 import type { LogEvent } from "./index"
 
+const HEADER_SPACE = String.raw`(?:[ \t]|\\+(?:t|u00(?:09|20)))`
+const BASE64_CHARACTER = String.raw`(?:[A-Za-z0-9+/=]|\\+\/|\\+u00(?:2[bBfF]|3[0-9dD]|[46][1-9a-fA-F]|[57][0-9aA]))`
+const HIDDEN_VALUE = String.raw`\[hidden: (?:authorization header\]|[^\r\n]*?; read it into a variable\])`
+// Retain the separator separately so log redaction also preserves serialized JSON structure.
+export const BASIC_AUTHORIZATION = new RegExp(String.raw`((?:(?<![\w-])|(?<=\\[rnt]))((?:proxy-)?)authorization((?:\\*["'])?${HEADER_SPACE}*:${HEADER_SPACE}*(?:\\*["'])?)(basic${HEADER_SPACE}+))((?:${BASE64_CHARACTER}|${HIDDEN_VALUE})*)`, "gi")
+
 /**
  * Lowercase key names that trigger structured redaction.
  * Matched case-insensitively against meta object keys.
@@ -22,7 +28,8 @@ export const SENSITIVE_KEYS = new Set([
  * Regex patterns for string-level fallback redaction.
  * Applied in order; each match is replaced with `[REDACTED:name]`.
  */
-export const SENSITIVE_PATTERNS: Array<{ name: string; pattern: RegExp }> = [
+export const SENSITIVE_PATTERNS: Array<{ name: string; pattern: RegExp; replacement?: string }> = [
+  { name: "basic_authorization", pattern: BASIC_AUTHORIZATION, replacement: "$2Basic sign-in$3[REDACTED:basic_authorization]" },
   { name: "anthropic_key", pattern: /sk-ant-[A-Za-z0-9_-]+/g },
   { name: "openai_key", pattern: /sk-proj-[A-Za-z0-9_-]+/g },
   { name: "telegram_bot_token", pattern: /\b[0-9]{5,}:[A-Za-z0-9_-]{30,}/g },
@@ -55,10 +62,10 @@ export function redactMeta(meta: Record<string, unknown>): Record<string, unknow
  */
 export function redactString(text: string): string {
   let result = text
-  for (const { name, pattern } of SENSITIVE_PATTERNS) {
+  for (const { name, pattern, replacement } of SENSITIVE_PATTERNS) {
     // Reset lastIndex for global regexes reused across calls
     pattern.lastIndex = 0
-    result = result.replace(pattern, `[REDACTED:${name}]`)
+    result = result.replace(pattern, replacement ?? `[REDACTED:${name}]`)
   }
   return result
 }

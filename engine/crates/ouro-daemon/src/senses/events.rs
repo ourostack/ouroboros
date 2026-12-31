@@ -356,6 +356,7 @@ pub(crate) fn relay_source(pattern: &str) -> Option<(&'static str, Option<String
     Some((source, repository))
 }
 
+#[derive(Debug, PartialEq)]
 pub(crate) enum Coverage {
     Ready,
     MissingSource,
@@ -363,11 +364,14 @@ pub(crate) enum Coverage {
     MissingRepository(String),
 }
 
-/// Only a complete list for this agent can rule out a repository. Older relays have no route.
 fn listed(relay: &Relay, token: &str, name: &str, timeout: Duration) -> Option<bool> {
     let url = format!("{}/v1/agents/{}/sources", relay.url, relay.agent);
-    let reply = relay_get(&url, token, timeout).ok()?;
-    if reply["agent"].as_str()? != relay.agent || reply["github"]["configured"] != true {
+    lists(&relay_get(&url, token, timeout).ok()?, &relay.agent, name)
+}
+
+/// Only a complete list for this agent can rule out a repository. Older relays have no route.
+fn lists(reply: &Value, agent: &str, name: &str) -> Option<bool> {
+    if reply["agent"].as_str()? != agent || reply["github"]["configured"] != true {
         return None;
     }
     let mut found = false;
@@ -402,25 +406,35 @@ pub(crate) fn coverage(
         }
         Some(_) => {}
     }
-    let unsettled = "the relay check failed";
     let url = format!("{}/v1/hooks/{}/{source}", relay.url, relay.agent);
     let started = std::time::Instant::now();
     let asked = ureq::post(&url).timeout(TIMEOUT).send_string("{}");
+    let (status, reply) = refused(asked).ok_or(UNSETTLED)?;
+    settle(source, repository, status, &reply, |name| {
+        let remaining = TIMEOUT.checked_sub(started.elapsed())?;
+        listed(relay, &token, name, remaining)
+    })
+}
+
+/// The status and body of an answer that refuses the request, as every telling one does.
+fn refused(asked: Result<ureq::Response, ureq::Error>) -> Option<(u16, Value)> {
     let Err(ureq::Error::Status(status, reply)) = asked else {
-        return Err(unsettled);
+        return None;
     };
-    let reply: Value = reply
-        .into_string()
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .ok_or(unsettled)?;
-    let why = reply["error"].as_str().unwrap_or_default();
-    match status {
-        401 if why.contains(&format!("{source} signature")) => {}
-        404 if why.contains(&format!("takes no {source} webhooks")) => {
-            return Ok(Coverage::MissingSource);
-        }
-        _ => return Err(unsettled),
+    let text = reply.into_string().ok()?;
+    Some((status, serde_json::from_str(&text).ok()?))
+}
+
+/// What the relay's answer about `source` means, asking `listed` only when a repository matters.
+fn settle(
+    source: &str,
+    repository: Option<String>,
+    status: u16,
+    reply: &Value,
+    listed: impl FnOnce(&str) -> Option<bool>,
+) -> Result<Coverage, &'static str> {
+    if !source_reply(source, status, reply)? {
+        return Ok(Coverage::MissingSource);
     }
     if source != "github" {
         return Ok(Coverage::Ready);
@@ -428,14 +442,23 @@ pub(crate) fn coverage(
     let Some(name) = repository else {
         return Ok(Coverage::UnknownRepositories);
     };
-    let listed = TIMEOUT
-        .checked_sub(started.elapsed())
-        .and_then(|remaining| listed(relay, &token, &name, remaining));
-    Ok(match listed {
+    Ok(match listed(&name) {
         Some(true) => Coverage::Ready,
         Some(false) => Coverage::MissingRepository(name),
         None => Coverage::UnknownRepositories,
     })
+}
+
+const UNSETTLED: &str = "the relay check failed";
+
+/// Whether the relay takes `source`, when its answer says so by name.
+fn source_reply(source: &str, status: u16, reply: &Value) -> Result<bool, &'static str> {
+    let why = reply["error"].as_str().unwrap_or_default();
+    match status {
+        401 if why.contains(&format!("{source} signature")) => Ok(true),
+        404 if why.contains(&format!("takes no {source} webhooks")) => Ok(false),
+        _ => Err(UNSETTLED),
+    }
 }
 
 /// What this machine keeps about the relay: its cursor, and when it last heard it or failed to.
@@ -848,4 +871,127 @@ pub(crate) fn wait_stopped(stop: &(Mutex<bool>, Condvar), wait: Duration) -> boo
         .wait_timeout_while(guard, wait, |stopped| !*stopped)
         .unwrap_or_else(PoisonError::into_inner);
     *guard
+}
+
+#[cfg(test)]
+mod source_reply_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_named_source_answer_establishes_acceptance_or_refusal() {
+        assert_eq!(
+            source_reply(
+                "desk",
+                404,
+                &json!({"error": "this agent takes no desk webhooks"})
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            source_reply(
+                "github",
+                401,
+                &json!({"error": "the github signature does not match this agent's secret"})
+            ),
+            Ok(true)
+        );
+        for (status, reply) in [
+            (404, json!({"error": "this agent takes no github webhooks"})),
+            (401, json!({"error": "private diagnostic"})),
+            (404, json!("private diagnostic")),
+            (202, json!({"accepted": true})),
+        ] {
+            assert_eq!(
+                source_reply("desk", status, &reply),
+                Err("the relay check failed"),
+                "{status}: {reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_stays_a_refusal_and_an_unclear_answer_stays_unknown() {
+        let taken = (
+            401,
+            json!({"error": "the github signature does not match this agent's secret"}),
+        );
+        let refused = (404, json!({"error": "this agent takes no github webhooks"}));
+        let unclear = (500, json!({"error": "private diagnostic"}));
+        let name = || Some("example/project".to_string());
+        let unasked = |_: &str| -> Option<bool> { panic!("asked for the list") };
+        let ask = |(status, reply): &(u16, Value), list: Option<bool>| {
+            settle("github", name(), *status, reply, |asked| {
+                assert_eq!(asked, "example/project");
+                list
+            })
+        };
+        assert_eq!(ask(&taken, Some(true)), Ok(Coverage::Ready));
+        assert_eq!(
+            ask(&taken, Some(false)),
+            Ok(Coverage::MissingRepository("example/project".into()))
+        );
+        assert_eq!(ask(&taken, None), Ok(Coverage::UnknownRepositories));
+        assert_eq!(
+            settle("github", None, taken.0, &taken.1, unasked),
+            Ok(Coverage::UnknownRepositories)
+        );
+        assert_eq!(
+            settle("github", name(), refused.0, &refused.1, unasked),
+            Ok(Coverage::MissingSource)
+        );
+        assert_eq!(
+            settle("github", name(), unclear.0, &unclear.1, unasked),
+            Err("the relay check failed")
+        );
+        let desk = json!({"error": "the desk signature does not match this agent's secret"});
+        assert_eq!(
+            settle("desk", None, 401, &desk, unasked),
+            Ok(Coverage::Ready)
+        );
+    }
+
+    /// The checks through a stand-in relay accept an unknown answer, since a slow one gives it.
+    /// So this shows that the relay's own responses do settle the question.
+    #[test]
+    fn the_relays_own_responses_settle_whether_it_takes_a_source() {
+        let answer = |status: u16, body: &str| ureq::Response::new(status, "", body).unwrap();
+        let read = |status: u16, body: &str| {
+            let asked = Err(ureq::Error::Status(status, answer(status, body)));
+            let (status, reply) = refused(asked).ok_or(UNSETTLED)?;
+            settle("desk", None, status, &reply, |_| None)
+        };
+        assert_eq!(
+            read(401, r#"{"error":"missing desk signature"}"#),
+            Ok(Coverage::Ready)
+        );
+        assert_eq!(
+            read(404, r#"{"error":"this agent takes no desk webhooks"}"#),
+            Ok(Coverage::MissingSource)
+        );
+        assert_eq!(read(404, "not found"), Err(UNSETTLED));
+        assert_eq!(refused(Ok(answer(202, "{}"))), None);
+    }
+
+    #[test]
+    fn only_a_complete_list_for_this_agent_rules_out_a_repository() {
+        let answer = |agent: &str, repositories: Value| {
+            let reply = json!({"agent": agent, "github": {"configured": true, "repositories": repositories}});
+            lists(&reply, "watcher", "example/project")
+        };
+        assert_eq!(answer("watcher", json!(["Example/Project"])), Some(true));
+        for others in [
+            json!([]),
+            json!(["another/project", "example/project-tools"]),
+        ] {
+            assert_eq!(answer("watcher", others), Some(false));
+        }
+        for unclear in [Value::Null, json!(["not a repository"]), json!([false])] {
+            assert_eq!(answer("watcher", unclear), None);
+        }
+        assert_eq!(answer("another", json!([])), None);
+        assert_eq!(
+            lists(&json!({"error": "not found"}), "watcher", "a/b"),
+            None
+        );
+    }
 }

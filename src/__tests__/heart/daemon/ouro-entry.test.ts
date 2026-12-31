@@ -199,6 +199,21 @@ describe("ouro CLI entrypoint", () => {
     argvSpy.mockRestore()
   })
 
+  it.each([["--version", false], ["status", true]])("gives slow connections more time unless it only prints its version: %s", async (command, given) => {
+    vi.resetModules()
+    let loaded = false
+    const runOuroCli = vi.fn(async () => { expect(loaded).toBe(given); return "ok" })
+    vi.doMock("../../../heart/connect-time", () => { loaded = true; return {} })
+    vi.doMock("../../../heart/daemon/daemon-cli", () => ({ runOuroCli }))
+    vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent: vi.fn() }))
+    vi.doMock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger: vi.fn() }))
+    const { runOuroEntry } = await import("../../../heart/daemon/ouro-cli-main")
+    runOuroEntry([command])
+    await vi.waitFor(() => expect(runOuroCli).toHaveBeenCalledWith([command]), 30_000)
+    expect(loaded).toBe(given)
+    vi.doUnmock("../../../heart/connect-time")
+  })
+
   it("answers the per-tool hook without loading the CLI", async () => {
     vi.resetModules()
     const runOuroCli = vi.fn(async () => "ok")

@@ -1,6 +1,7 @@
 //! Programs v2 needs that a new Mac lacks. One a person installed is used as it is; a missing one
 //! is downloaded, so an agent works on a Mac it just moved to with nobody installing anything.
 
+use crate::exec::OutputOnceEnded;
 use sha2::{Digest, Sha256};
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -267,8 +268,7 @@ impl Download {
                 Command::new("/usr/bin/tar")
                     .args(["--strip-components", "1", "-xzf"])
                     .args([&archive, Path::new("-C"), &scratch])
-                    .stdin(Stdio::null())
-                    .output()
+                    .output_once_ended()
             })
             .and_then(|out| {
                 if out.status.success() {

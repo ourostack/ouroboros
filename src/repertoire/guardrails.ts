@@ -633,22 +633,6 @@ const MCP_SERVER_TRUST: Record<string, {
   browser: { minTrust: "friend", blockGroupChat: true },
 }
 
-function checkMcpServerTrust(command: string, context: GuardContext): GuardResult {
-  const match = command.match(/^ouro\s+mcp\s+call\s+(\S+)/)
-  if (!match) return allow
-  const serverName = match[1]
-  const rules = MCP_SERVER_TRUST[serverName]
-  if (!rules) return allow // no special rules for this server
-
-  if (!trustLevelSatisfied(rules.minTrust, context.trustLevel ?? "friend")) {
-    return deny(REASONS.needsTrust)
-  }
-  if (rules.blockGroupChat && context.isGroupChat) {
-    return deny("browser tools are only available in 1:1 conversations, not group chats.")
-  }
-  return allow
-}
-
 function checkSingleShellCommandTrust(command: string, trustLevel: TrustLevel): GuardResult {
   const trimmed = command.trim()
   const tokens = trimmed.split(/\s+/)
@@ -1407,22 +1391,38 @@ function shellCommandsContainMailCacheSync(
 // v2's shell keeps the same rule and lists, with their reasons, in engine/crates/ouro-hands/src/vault_pipe.rs.
 const VAULT_ITEM_GET = /\bvault\s+(?:-.*\s)?item\s+(?:-.*\s)?get\b/
 const ONLY_MENTION = new Set(["grep", "egrep", "rg", "git", "gh"])
+const ONLY_SAY = new Set(["echo", "printf"])
+const DEFINES_FUNCTION = /^\s*\S+\s*\(\s*\)/
+const COULD_RUN_WHAT_IS_SAID = /[$`|]|[<>]\(/
 const SHOWS = new Set("awk base bat cat column cut dd echo egrep expand fmt fold gawk grep head hexdump iconv jq less more nl od openssl paste pr printf rev rg sed sort strings tac tail tee tr uniq xxd yq ! builtin busybox caffeinate command doas env eval exec nice nohup script setsid source stdbuf sudo time timeout uv uvx xargs".split(" "))
 const TAKES_SCRIPT = new Set("bash bun dash deno fish ksh node osascript perl php python ruby sh zsh".split(" "))
 
-function readsVaultItem(command: string): boolean {
+/** Whether a here-document's text may be run: a shell is on its line, or the `<<` is itself inside quotes. */
+function mayRunWrittenText(command: string): boolean {
+  return command.split("\n").some(line => {
+    const start = line.search(/<<(?!<)/)
+    return start >= 0 && (/(?:^|[\s;&|(/])(?:bash|dash|fish|ksh|sh|zsh)(?=[\s;&|<>)]|$)/.test(line)
+      || /['"]/.test(line.slice(0, start).replace(/'[^']*'|"[^"]*"/g, "")))
+  })
+}
+
+function readsVaultItem(command: string, said: boolean): boolean {
   return command.replace(/['"\\]/g, "").split(/[;&|\n`]|[$<>]\(/)
-    .some(part => VAULT_ITEM_GET.test(part) && !ONLY_MENTION.has(path.posix.basename(part.trim().split(/\s+/)[0]!)))
+    .some(part => {
+      const program = path.posix.basename(part.trim().split(/\s+/)[0]!)
+      return VAULT_ITEM_GET.test(part) && (DEFINES_FUNCTION.test(part) || (!ONLY_MENTION.has(program) && !(said && ONLY_SAY.has(program))))
+    })
 }
 
 function privateCommandGuardrail(toolName: string, args: Record<string, string>, context: GuardContext): GuardResult {
   if (toolName !== "shell") return allow
   const command = args.command ?? ""
   const executable = executableShellView(command)
+  const said = !COULD_RUN_WHAT_IS_SAID.test(command)
   // The shell captures stdout for the conversation. Its capture pipe is not a recipient for a vault value.
   // A shell joins continued lines before it reads a word, but not after a comment, so both readings count.
   const joined = command.replace(/\\\r?\n/g, "")
-  if (readsVaultItem(executable) || readsVaultItem(executableShellView(joined)) || shellContainsAmbiguousAnsiCommand(executable, ["ouro", "vault", "item", "get"])) {
+  if (readsVaultItem(executable, said) || readsVaultItem(executableShellView(joined), said) || (mayRunWrittenText(command) && readsVaultItem(command, said)) || shellContainsAmbiguousAnsiCommand(executable, ["ouro", "vault", "item", "get"])) {
     const words = literalShellTokens(normalizeShellNewlines(joined)) ?? []
     if (words[0] === "ouro" && words.every(word => typeof word === "string") && (words[1] === "help" || words.includes("--help") || words.includes("-h"))) return allow
     if (context.trustLevel !== "family" || !context.agentRoot) return deny("piping a vault item requires family trust in the owning agent's chat.")
@@ -1522,12 +1522,6 @@ function checkTrustLevelGuardrails(toolName: string, args: Record<string, string
   // First-class MCP tool trust (e.g. browser_navigate) — applies at all trust levels
   const firstClassMcpResult = checkFirstClassMcpTrust(context)
   if (!firstClassMcpResult.allowed) return firstClassMcpResult
-
-  // MCP server-specific trust via shell (e.g. ouro mcp call browser) — applies at all trust levels
-  if (toolName === "shell") {
-    const mcpResult = checkMcpServerTrust(args.command || "", context)
-    if (!mcpResult.allowed) return mcpResult
-  }
 
   // Trusted levels (family/friend) — no further trust guardrails. Undefined defaults to friend.
   if (isTrustedLevel(context.trustLevel)) return allow

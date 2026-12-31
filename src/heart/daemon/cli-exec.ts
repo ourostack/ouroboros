@@ -1272,6 +1272,20 @@ async function mcpFromV2(agent: string, command: McpCommand, deps: OuroCliDeps):
   const call = command.kind === "desk"
     ? { server: deskServer(command), tool: command.tool, args: JSON.stringify(command.toolArgs) }
     : command.kind === "mcp.call" ? command : undefined
+  // ouro-v2 reads how far the turn is trusted, and nothing else about it, so the rest is checked before it goes there.
+  const turn = process.env.OURO_TURN
+  if (call && turn !== undefined) {
+    let args: Record<string, unknown> = {}
+    try { args = JSON.parse(call.args ?? "{}") as Record<string, unknown> } catch { /* ouro-v2 says what is wrong with them */ }
+    const [{ mcpToolName }, { guardShellMcpCall }] = await Promise.all([import("../../repertoire/mcp-tools"), import("../../repertoire/mcp-write-guard")])
+    const surfacedName = mcpToolName(call.server, call.tool)
+    const { rejected } = await guardShellMcpCall({ turn, server: call.server, tool: call.tool, surfacedName, inputSchema: undefined, args })
+    if (rejected !== undefined) {
+      deps.writeStdout(rejected)
+      deps.setExitCode?.(1)
+      return rejected
+    }
+  }
   const words = call ? ["mcp", "call", call.server, call.tool] : ["mcp", "list"]
   const given = call?.args ? ["--args", call.args] : []
   const json = command.kind !== "desk" && command.json ? ["--json"] : []
@@ -1356,7 +1370,7 @@ async function listV1Models(agent: string, args: string[], deps: OuroCliDeps): P
 }
 
 /** Runs a command ouro-v2 does, on the agent named or picked, and leaves the output and exit code to ouro-v2. */
-async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" }>, deps: OuroCliDeps): Promise<string> {
+async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" | "v2.keep" }>, deps: OuroCliDeps): Promise<string> {
   const { name } = command
   const namesBundle = command.args.some((word) => word === "--bundle" || word.startsWith("--bundle="))
   const forMachine = CLI_COMMANDS.find((declared) => declared.name === name)?.v2 === "machine"
@@ -1374,7 +1388,7 @@ async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" | "v2.
   return ""
 }
 
-async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" }>, deps: OuroCliDeps): Promise<string | undefined> {
+async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" | "v2.keep" }>, deps: OuroCliDeps): Promise<string | undefined> {
   const here = await listCliAgents(deps)
   const onV2 = here.filter((agent) => runsOnV2(agent, deps))
   // `models` lists for agents on v1 too, and changes the model only for those on ouro-v2.
@@ -2481,7 +2495,7 @@ async function installPortableGitForCli(deps: OuroCliDeps, force: boolean): Prom
 // ── toDaemonCommand ──
 
 function toDaemonCommand(command: Exclude<ResolvedOuroCliCommand, import("../shepherd/operations").ShepherdOperation | { kind: "shepherd.chat" }
- | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | RollbackCliCommand | VersionCliCommand | SelfUpdateCliCommand | { kind: "update" } | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" | "v2.read" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
+ | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | RollbackCliCommand | VersionCliCommand | SelfUpdateCliCommand | { kind: "update" } | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" | "v2.read" | "v2.keep" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
   if (command.kind === "habit.probe") {
     return {
       kind: "habit.probe",
@@ -2492,6 +2506,7 @@ function toDaemonCommand(command: Exclude<ResolvedOuroCliCommand, import("../she
   }
   if (command.kind === "habit.poke") return createSchedulerFireCommand(command) ?? command
   if (command.kind === "daemon.stop") return { kind: "daemon.stop" }
+  if (command.kind === "mcp.call") return { ...command, turn: process.env.OURO_TURN }
   return command
 }
 
@@ -3229,23 +3244,22 @@ async function executeVaultCreate(
   const progress = createHumanCommandProgress(deps, "vault create")
   let store: ReturnType<typeof storeVaultUnlockSecret> | undefined
   try {
-    const result = await runCommandProgressPhase(
+    await runCommandProgressPhase(
       progress,
       "creating vault account",
-      () => createVaultAccount("Ouro credential vault", serverUrl, email, unlockSecret),
-      (created) => created.success ? "created" : "failed",
+      async () => {
+        const result = await createVaultAccount("Ouro credential vault", serverUrl, email, unlockSecret)
+        if (!result.success) {
+          throw new Error([
+            `vault create failed for ${command.agent}: ${result.error}`,
+            "",
+            "If this vault account already exists, run:",
+            `  ouro vault unlock --agent ${command.agent}`,
+          ].join("\n"))
+        }
+      },
+      () => "created",
     )
-    if (!result.success) {
-      const message = [
-        `vault create failed for ${command.agent}: ${result.error}`,
-        "",
-        "If this vault account already exists, run:",
-        `  ouro vault unlock --agent ${command.agent}`,
-      ].join("\n")
-      progress.end()
-      deps.writeStdout(message)
-      return message
-    }
     store = await runCommandProgressPhase(
       progress,
       "saving local unlock",
@@ -4167,16 +4181,31 @@ function vaultItemPipeline({ agent, item, secretField }: { agent: string; item: 
   return `ouro vault item get --agent ${shellArg(agent)} --item ${shellArg(item)}${field} | your-command`
 }
 
-async function ownsVaultItem(agent: string, deps: OuroCliDeps): Promise<boolean> {
-  if (agent === "SerpentGuide" || (deps.whoamiInfo && runtimeContextAgentName(deps) !== agent)) return false
+/** Why this login may not read `agent`'s items, and what puts it right. Nothing when it may. */
+async function vaultItemRefusal(agent: string, deps: OuroCliDeps): Promise<string | undefined> {
+  if (agent === "SerpentGuide" || (deps.whoamiInfo && runtimeContextAgentName(deps) !== agent)) {
+    return "an agent reads only its own vault, and this command isn't running as the agent it names. Pass your own name as --agent."
+  }
   const root = agentBundleRoot(agent, deps)
   const friends = path.join(root, "friends")
   // A read must not create a bundle, link a caller or raise their trust.
-  if (!fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory() || !fs.lstatSync(friends, { throwIfNoEntry: false })?.isDirectory()) return false
-  const owner = machineOwnerUsername()
+  const folders = [root, friends].map(folder => fs.lstatSync(folder, { throwIfNoEntry: false }))
+  if (!folders.every(folder => folder?.isDirectory())) {
+    return "this machine has no folder of friend records for that agent. Check the name, or run this where the agent lives."
+  }
+  const login = machineOwnerUsername()
   const records = await new FileFriendStore(friends).listAll()
-  const matches = records.filter(record => record.externalIds.some(id => isLocalMachineOwnerIdentity(id.provider, id.externalId, owner)))
-  return matches.length === 1 && matches[0]!.trustLevel === "family" && matches[0]!.kind !== "agent" && matches[0]!.admissionState !== "revoked"
+  const family = records.filter(record => record.kind !== "agent" && record.trustLevel === "family" && record.admissionState !== "revoked")
+  const namesLogin = (record: (typeof records)[number]) => record.externalIds.some(id => isLocalMachineOwnerIdentity(id.provider, id.externalId, login))
+  const linked = family.filter(namesLogin).length
+  if (linked === 1) return undefined
+  const look = `See them with ouro friend list --agent ${shellArg(agent)}`
+  if (linked > 1) return `${linked} active family records are linked to this local login, so which of them is the owner isn't clear. ${look}, then leave the link on one.`
+  if (records.some(namesLogin)) return `the records linked to this local login aren't an active family person's. ${look}, then have the owner correct the trust, or run this as the owner.`
+  // An agent with a login of its own has no record there. Its bundle's folders belong to that login, which no other login can arrange.
+  const uid = process.getuid?.()
+  if (family.length > 0 && uid !== undefined && folders.every(folder => folder!.uid === uid)) return undefined
+  return `no active family record is linked to this local login, and it isn't the agent's own login, the one its bundle belongs to. ${look}, then run this as the agent or its linked owner.`
 }
 
 function porkbunAccountForCompatibility(command: Extract<ResolvedOuroCliCommand, { kind: "vault.item.set" | "vault.item.status" }>): string | undefined {
@@ -4506,9 +4535,12 @@ async function executeVaultItemGet(
   if (deps.isTTY || !deps.writePipe) {
     throw Object.assign(new Error(`A vault value goes only to a pipe, never to a terminal or file. Run: ${vaultItemPipeline(command)}`), { code: "private-protocol-required" })
   }
-  if (!ordinaryItemPath(item) || !(await ownsVaultItem(agent, deps).catch(() => false))) {
-    throw Object.assign(new Error("Only the linked local owner can pipe an ordinary item from this agent's vault. Check the agent and path with ouro vault item list."), { code: "vault-item-denied" })
+  if (!ordinaryItemPath(item)) {
+    throw Object.assign(new Error("This path is reserved or invalid, not an ordinary item. Find an ordinary path with ouro vault item list."), { code: "vault-item-denied" })
   }
+  const refusal = await vaultItemRefusal(agent, deps)
+    .catch(() => `the agent's friend records couldn't be read. Check them with ouro friend list --agent ${shellArg(agent)}.`)
+  if (refusal) throw Object.assign(new Error(`Nothing was read: ${refusal}`), { code: "vault-item-denied" })
 
   // Neither a vault exception nor a JSON parser's excerpt can safely go to stderr or the event log.
   let record: unknown
@@ -8688,7 +8720,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   }
   let command: ResolvedOuroCliCommand = resolvedCommand.command
 
-  if (command.kind === "v2.run" || command.kind === "v2.read") return handToV2(command, deps)
+  if (command.kind === "v2.run" || command.kind === "v2.read" || command.kind === "v2.keep") return handToV2(command, deps)
   refuseV1Only(command, deps)
 
   if ((command.kind === "mcp-serve" || command.kind === "acp-serve") && runsOnV2(command.agent, deps)) return serveFromV2(command, deps)
@@ -9624,7 +9656,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     const devEntry = path.join(repoCwd, "dist", "heart", "daemon", "daemon-entry.js")
     const startDevDaemon = deps.startDaemonProcess === (await import("./cli-defaults")).defaultStartDaemonProcess
       ? async (sp: string) => {
-          const child = spawn("node", [devEntry, "--socket", sp], { detached: true, stdio: "ignore" })
+          const child = spawn("node", [devEntry, "--socket", sp], { detached: true, stdio: "ignore", env: { ...process.env, OURO_TURN: undefined } })
           child.unref()
           return { pid: child.pid ?? null }
         }

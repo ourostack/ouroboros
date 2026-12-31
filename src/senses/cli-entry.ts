@@ -4,6 +4,7 @@
 // require.main !== module in the test runner.
 export {}
 import { emitNervesEvent } from "../nerves/runtime"
+import "../heart/connect-time"
 
 // Fail fast if --agent is missing (before any src/ code tries getAgentName())
 const MISSING_AGENT = "missing-agent"

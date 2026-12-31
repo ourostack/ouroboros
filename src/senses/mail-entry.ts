@@ -13,6 +13,7 @@ if (!agentName) {
 
 import { configureDaemonRuntimeLogger } from "../heart/daemon/runtime-logging"
 import { emitNervesEvent } from "../nerves/runtime"
+import "../heart/connect-time"
 
 configureDaemonRuntimeLogger("mail")
 emitNervesEvent({

@@ -7,6 +7,7 @@
 //! one per piece of stuck work, one for the bundle and one for the build each binary runs. Each red line says what is broken and
 //! who fixes it.
 
+use crate::ax::TOOL_NAME;
 use crate::doctor_fix::STATE_PERMISSIONS_LOOSE;
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
@@ -75,6 +76,23 @@ fn add_updates(
     }
 }
 
+/// Whether BlueBubbles, at `app`, still has our fixes, for an agent that texts through this Mac.
+fn add_bluebubbles_fixes(
+    home: Option<&Path>,
+    app: &Path,
+    redact: impl Fn(&str) -> String,
+    data: &mut Value,
+) {
+    use crate::doctor_bluebubbles::{line, texts_here};
+    let home = home.filter(|_| texts_here(data));
+    if let Some(fixes) = home.and_then(|home| line(home, app, redact)) {
+        if !fixes.ok {
+            data["ok"] = json!(false);
+        }
+        data["bluebubbles_fixes"] = fixes.to_json();
+    }
+}
+
 pub(super) fn report_with(
     home: Option<&Path>,
     daemon: &Daemon,
@@ -103,7 +121,8 @@ pub(super) fn report_with(
         return data;
     }
     let status = crate::live_status_for(daemon.bundle().root());
-    let mut data = daemon.doctor();
+    let restarting = crate::auto_update::restarting_now(home);
+    let mut data = bundle_report(daemon, status.as_ref(), restarting.as_ref());
     if let Some((pid, _)) = database {
         data["database"] = json!({"pid": pid, "locked": true});
     }
@@ -251,6 +270,11 @@ pub(super) fn report_with(
             data[tool.line.area.as_str()] = tool.line.to_json();
         }
     }
+    if cfg!(target_os = "macos") {
+        let redactor = daemon.redactor();
+        let app = Path::new(crate::doctor_bluebubbles::APP);
+        add_bluebubbles_fixes(home, app, |log| redactor.redact(log), &mut data);
+    }
     let waiting = status.as_ref().map(|s| s["waiting_for_home"].clone());
     if let Some(waiting) = waiting.filter(|w| waiting_line(w).is_some()) {
         data["ok"] = json!(false);
@@ -290,7 +314,11 @@ pub(super) fn report_with(
             data["ok"] = json!(false);
         }
     }
-    data["build"] = crate::doctor_build::report(status.as_ref(), probe.then_some(github));
+    data["build"] = crate::doctor_build::report(
+        status.as_ref(),
+        probe.then_some(github),
+        restarting.as_ref(),
+    );
     // As `--agent` takes it; agent.json may call the agent something else.
     let root = daemon.bundle().root();
     let folder = root.file_stem().unwrap_or_default().to_string_lossy();
@@ -342,6 +370,24 @@ pub(super) fn report_with(
         }
     }
     data
+}
+
+/// The bundle's own findings. This binary looks for the plugins of the release it is from, so while
+/// the update job has installed it and has yet to restart the agent, one the running daemon has
+/// isn't missing.
+fn bundle_report(
+    daemon: &Daemon,
+    status: Option<&Value>,
+    restarting: Option<&crate::auto_update::Restarting>,
+) -> Value {
+    let waits = |s: &&Value| {
+        restarting.is_some_and(|r| {
+            s["installed_engine"]["commit"] == r.commit && s["engine"]["commit"] != r.commit
+        })
+    };
+    let has = status.filter(waits).and_then(|s| s["plugins"].as_array());
+    let has = has.into_iter().flatten().filter_map(Value::as_str);
+    daemon.doctor_beside(&has.collect::<Vec<_>>())
 }
 
 const DATABASE_LOCK_LOST: &str = "database_lock_lost";
@@ -654,6 +700,8 @@ pub(crate) struct Line {
     /// When a sign-in that a red line is about ends. The agent is told each such date once.
     pub ends_ms: Option<u64>,
     pub owner: Option<crate::doctor_fleet::Owner>,
+    /// This report actually completed the live lane probe.
+    pub probed: bool,
 }
 
 impl Line {
@@ -1782,6 +1830,27 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
             human,
         ));
     }
+    // Each copy reads the bot for itself, minutes apart, so either may be the one that is behind.
+    let differs = |c: &&Value| {
+        let (own, w) = (teams(view), teams(c));
+        c["alive"] == true
+            && w["bot"] == *bot
+            && w["unread"] != true
+            && (w["verdict"]["kind"] == "invalid"
+                || w["points_at"].is_string() && w["points_at"] != own["points_at"])
+    };
+    if let Some(other) = words.iter().copied().find(differs) {
+        let other = name(other);
+        return Some(red(
+            format!(
+                "{looker} and {other} read different addresses for the bot, so nobody can tell which copy holds it"
+            ),
+            format!(
+                "check again in six minutes, once both have read it again; if they still differ, compare what `az bot show` says on {looker} and on {other} for the bot their Teams setups name"
+            ),
+            agent,
+        ));
+    }
     if let Some(on) = (movers.iter()).find(|c| teams(c)["controller"] == "unknown") {
         let on = name(on);
         return Some(red(
@@ -2581,6 +2650,8 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
 
     out.extend(desk_line(&data["desk"]));
     out.extend(macos_line(&data["macos"]));
+    let kills = data["macos_kills"].as_str();
+    out.extend(kills.map(|says| Line::green(crate::launchd_check::MACOS_KILLS, says)));
     out.extend(mcp_lines(&data["mcp"]));
     let custody = |d: &Value| text(&d["code"]).starts_with("custody_");
     out.extend(
@@ -2724,7 +2795,9 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     if let Some(first) = open.next() {
         let mut line = Line::red("privacy", first);
         if let (Some(fix), more @ 1..) = (&mut line.fix, open.count()) {
-            fix.push_str(&format!(" {more} more open: `--json` names each."));
+            fix.push_str(&format!(
+                " {more} more open: `{TOOL_NAME} doctor --json` names each."
+            ));
         }
         out.push(line);
     }
@@ -2821,6 +2894,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         ("tools", "tools"),
         ("whereabouts", "whereabouts"),
         ("read_chat", "read_chat"),
+        (crate::doctor_bluebubbles::AREA, "bluebubbles_fixes"),
         ("events", "events"),
         ("update", "auto_update"),
         (crate::ouro_update::AREA, "auto_update_ouro"),
@@ -2888,6 +2962,74 @@ pub(crate) fn row(l: &Line, width: usize) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_plugin_the_running_daemon_has_is_not_red_while_an_update_waits_to_restart_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ada.ouro");
+        std::fs::create_dir(&root).unwrap();
+        let config = json!({"name": "ada", "desk": false, "plugins": ["people-skills", "wit"]});
+        std::fs::write(root.join("agent.json"), config.to_string()).unwrap();
+        // The installed release pins a Desk commit this machine has no plugins from yet.
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let installed = Daemon::open(&root).unwrap().with_desk(Some(home));
+        let update = crate::auto_update::Restarting {
+            tag: "v2-2.0.24".into(),
+            commit: "new".into(),
+            from: "old".into(),
+            at_ms: 1,
+            pid: 42,
+            back: false,
+        };
+        let status = |engine: &str, plugins: Value| {
+            json!({
+                "engine": {"commit": engine},
+                "installed_engine": {"commit": "new"},
+                "plugins": plugins,
+            })
+        };
+        // The plugins doctor calls red, and whether its check of them passed.
+        let red = |status: Option<&Value>, update| {
+            let data = bundle_report(&installed, status, update);
+            let found = data["diagnostics"].as_array().unwrap().iter();
+            let found = found.filter(|d| d["code"] == "plugin_not_loaded");
+            let said: Vec<_> = found.map(|d| d["message"].to_string()).collect();
+            let names = ["people-skills", "wit"].into_iter();
+            let names: Vec<_> = names
+                .filter(|n| said.iter().any(|s| s.contains(&format!("`{n}`"))))
+                .collect();
+            let checks = data["checks"].as_array().unwrap();
+            let check = checks
+                .iter()
+                .find(|c| c["check"] == "plugins_and_skills_valid");
+            assert_eq!(check.unwrap()["ok"], names.is_empty(), "{data}");
+            let listed = data["plugin_diagnostics"].as_array().unwrap();
+            assert_eq!(listed.len(), names.len(), "{data}");
+            names
+        };
+        let both = json!(["people-skills", "wit"]);
+        let none: [&str; 0] = [];
+
+        assert_eq!(red(Some(&status("old", both.clone())), Some(&update)), none);
+        // One the running daemon lacks is missing now.
+        let one = status("old", json!(["people-skills"]));
+        assert_eq!(red(Some(&one), Some(&update)), ["wit"]);
+        // So is every one with no update under way, after its restart, with no daemon running, or
+        // when the daemon is too old to say what it has.
+        let named = ["people-skills", "wit"];
+        assert_eq!(red(Some(&status("old", both.clone())), None), named);
+        assert_eq!(
+            red(Some(&status("new", both.clone())), Some(&update)),
+            named
+        );
+        assert_eq!(red(None, Some(&update)), named);
+        assert_eq!(red(Some(&status("old", Value::Null)), Some(&update)), named);
+        // Someone installed another build since the job did.
+        let mut other = status("old", both);
+        other["installed_engine"]["commit"] = json!("other");
+        assert_eq!(red(Some(&other), Some(&update)), named);
+    }
+
     fn slugger_vault() -> ouro_mind::VaultCoordinates {
         ouro_mind::VaultCoordinates {
             server_url: Some("https://vault.ouro.bot/".into()),
@@ -2944,6 +3086,38 @@ mod tests {
         };
         assert_eq!(read(failed.path()), (json!(false), json!(false)));
         assert_eq!(read(fine.path()), (json!(true), json!(true)));
+    }
+
+    #[test]
+    fn an_update_that_drops_our_bluebubbles_fixes_is_one_red_line_until_they_are_back() {
+        let home = tempfile::tempdir().unwrap();
+        let app = home.path().join("BlueBubbles.app");
+        let helper = app.join("Contents/Resources/appResources/private-api/macos11");
+        std::fs::create_dir_all(&helper).unwrap();
+        let read = |bytes: &str, sense: &str| {
+            std::fs::write(helper.join("BlueBubblesHelper.dylib"), bytes).unwrap();
+            let mut data = json!({"ok": true, "senses": [{"sense": sense, "ok": true}]});
+            add_bluebubbles_fixes(Some(home.path()), &app, str::to_string, &mut data);
+            let mut found = lines(&data);
+            found.retain(|l| l.area == "bluebubbles fixes");
+            assert!(found.len() < 2);
+            (data["ok"] == true, found.pop())
+        };
+        assert!(matches!(read("stock", "imessage"), (true, None)));
+
+        let folder = home
+            .path()
+            .join("Library/Application Support/ouro-bluebubbles");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("install.log"), "macOS refused the change\n").unwrap();
+        let (ok, line) = read("stock", "imessage");
+        let line = line.unwrap();
+        assert!(!ok && !line.ok && line.problem.is_some());
+        assert!(line.says.ends_with("macOS refused the change"));
+        assert!(line.fix.is_some() && line.actor.as_deref() == Some("agent-runnable"));
+        let (ok, line) = read("ouro-helper: made up", "imessage");
+        assert!(ok && line.unwrap().ok);
+        assert!(matches!(read("stock", "mail"), (true, None)));
     }
 
     #[test]
@@ -3768,6 +3942,17 @@ for line in sys.stdin:
         let (ok, actor, fix) = line(json!("lost"), "0.1.0").unwrap();
         assert_eq!((ok, actor.as_str()), (false, "agent-runnable"));
         assert!(fix.contains("ouro-v2 update --version"), "{fix}");
+    }
+
+    #[test]
+    fn a_kill_by_macos_has_a_green_line_of_its_own() {
+        let kills = "macOS's code-signing check killed ouro-v2 since this Mac started";
+        let data = json!({"macos": {"full_disk_access": "granted"}, "macos_kills": kills});
+        let said = lines(&data)
+            .into_iter()
+            .find(|l| l.area == crate::launchd_check::MACOS_KILLS);
+        let said = said.map(|l| (l.ok, l.says));
+        assert_eq!(said, Some((true, kills.to_string())));
     }
 
     #[test]
@@ -4662,6 +4847,40 @@ for line in sys.stdin:
         d["copies"] = all.clone();
         assert!(lines(&d).iter().any(|l| l.area == "teams bot" && l.ok));
 
+        // Mini and studio each read the bot as their own: neither is shown as holding it.
+        let mut split = all.clone();
+        split[1]["teams"] = word("a-studio", json!({"kind": "here"}));
+        split[1]["teams"]["points_at"] = json!("a-studio");
+        let said = line(split.clone()).unwrap();
+        assert!(!said.ok);
+        assert_eq!(
+            said.says,
+            "studio (here) and mini read different addresses for the bot, so nobody can tell which \
+             copy holds it"
+        );
+        // A third copy that read something that is no Teams address counts too.
+        let mut invalid = all.clone();
+        invalid[2]["alive"] = json!(true);
+        invalid[2]["teams"] =
+            json!({"bot": "b1", "offers": "a-attic", "verdict": {"kind": "invalid"}});
+        let said = line(invalid).unwrap();
+        assert!(
+            !said.ok
+                && said
+                    .says
+                    .starts_with("studio (here) and attic read different")
+        );
+        // A read that failed, a copy not heard from and another bot's copy say nothing about it.
+        for (field, value) in [("unread", json!(true)), ("bot", json!("b2"))] {
+            let mut other = split.clone();
+            other[0]["teams"][field] = value;
+            let says = line(other).unwrap().says;
+            assert!(!says.contains("different addresses"), "{says}");
+        }
+        split[0]["alive"] = json!(false);
+        let says = line(split).unwrap().says;
+        assert!(!says.contains("different addresses"), "{says}");
+
         // The holder is found by its machine, not by a name another copy may share.
         let mut twins = all.clone();
         twins[2]["name"] = json!("mini");
@@ -4823,8 +5042,7 @@ for line in sys.stdin:
                 late: 3,
                 longest_wait_ms: Some(660_000),
                 last_late_ms: Some(0),
-                handed_over: 0,
-                elsewhere: None,
+                ..Default::default()
             },
             ..Default::default()
         };

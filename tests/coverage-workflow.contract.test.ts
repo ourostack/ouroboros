@@ -1,4 +1,4 @@
-import { readFileSync } from "fs"
+import { readdirSync, readFileSync } from "fs"
 import { join } from "path"
 
 import { describe, expect, it } from "vitest"
@@ -17,19 +17,43 @@ describe("coverage workflow contract", () => {
     expect(workflow).not.toContain("${{ env.HOME }}/.agentstate/test-runs/ouroboros-agent-harness")
   })
 
-  it("holds a pull request's shards behind the yield job, and never waits or skips them on a push", () => {
+  it("gives merge queue builds and pushes to main a runner line that no pull request joins", () => {
+    const folder = join(process.cwd(), ".github", "workflows")
+    const jobsIn = (file: string) =>
+      readFileSync(join(folder, file), "utf8")
+        .split("\njobs:\n")[1]
+        .split(/^(?=  [a-zA-Z_][\w-]*:\n)/m)
+        .filter((job) => /^  \S+:\n/.test(job))
+        .map((job) => ({ name: `${file} ${job.trim().split(":")[0]}`, job }))
+    const everyJob = readdirSync(folder).filter((file) => file.endsWith(".yml")).flatMap(jobsIn)
+    const queueAndMain = `runs-on: \${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}\n`
+    const onlyOnPush = /^    if: github\.event_name == 'push'(?!.*\|\|)/m
+
+    const pullRequestsInTheLine = everyJob
+      .filter(({ job }) => !onlyOnPush.test(job))
+      .filter(({ job }) => job
+        .replace(queueAndMain, "")
+        .replace(/github\.event_name == 'merge_group' && [^|\n]*\|\|/, "")
+        .includes("ubuntu-26.04"))
+    expect(pullRequestsInTheLine.map(({ name }) => name)).toEqual([])
+
+    const outsideTheLine = ["coverage.yml", "ax-xray.yml", "rust-v2-sim.yml", "v2-plugins.yml"]
+      .flatMap(jobsIn)
+      .filter(({ job }) => !job.includes(onlyOnPush.test(job) ? "runs-on: ubuntu-26.04\n" : queueAndMain))
+    expect(outsideTheLine.map(({ name }) => name)).toEqual([
+      "coverage.yml integration-eval-sandbox", // needs ubuntu-24.04
+      "coverage.yml trust-canary", // runs only on the schedule
+    ])
+  })
+
+  it("starts the coverage shards without waiting for another job", () => {
     const workflow = readFileSync(
       join(process.cwd(), ".github", "workflows", "coverage.yml"),
       "utf8",
     )
-    const yieldJob = workflow.split("\n  yield:\n")[1].split("\n\n")[0]
     const shardJob = workflow.split("\n  coverage-shard:\n")[1].split("\n    steps:")[0]
 
-    expect(yieldJob).toContain("if: github.event_name == 'pull_request'")
-    expect(yieldJob).toContain("yield-to-default-branch/yield.mjs")
-    expect(yieldJob).toContain("continue-on-error: true")
-    expect(shardJob).toContain("needs: [yield]")
-    expect(shardJob).toContain("needs.yield.result == 'success' || needs.yield.result == 'skipped'")
+    expect(shardJob).not.toContain("needs:")
   })
 
   it("uses the current Node 24-compatible GitHub action majors", () => {

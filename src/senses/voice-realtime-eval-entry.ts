@@ -1,4 +1,5 @@
 import { emitNervesEvent } from "../nerves/runtime"
+import "../heart/connect-time"
 import { runVoiceRealtimeEvalCommand } from "./voice-realtime-eval-command"
 
 emitNervesEvent({

@@ -8,7 +8,7 @@ import type { McpContentPart, McpToolInfo } from "./mcp-client"
 import type { ToolDefinition, ToolDoorCard, ToolResultImage } from "./tools-base"
 import { emitNervesEvent } from "../nerves/runtime"
 import { digestJson } from "./tool-arguments"
-import { guardMcpArgs } from "./mcp-write-guard"
+import { declaresDryRun, guardMcpArgs } from "./mcp-write-guard"
 import { declaredRiskProfile, type DeclaredTool } from "./mcp-declared-tools"
 
 export class McpCallRejectedError extends Error {
@@ -50,6 +50,11 @@ export function mcpToolSchema(entry: Pick<McpServerView, "server" | "pluginId">,
       parameters: tool.inputSchema ?? { type: "object", properties: {} },
     },
   }
+}
+
+/** What the agent calls a server's tool that somebody named, such as in `ouro mcp call`. */
+export function mcpToolName(server: string, name: string): string {
+  return mcpToolSchema({ server }, { name, description: "", inputSchema: {} }).function.name
 }
 
 /** The served schema with the bundle's declared description and parameters; its name stays the served one. */
@@ -142,7 +147,7 @@ export function mcpToolsAsDefinitions(view: McpTurnView): ToolDefinition[] {
             meta: { server: entry.server, tool: tool.name },
           })
 
-          const guarded = guardMcpArgs({ toolName: tool.name, declaresDryRun: Object.hasOwn((tool.inputSchema?.properties ?? {}) as object, "dry_run"), args, ctx })
+          const guarded = guardMcpArgs({ toolName: tool.name, declaresDryRun: declaresDryRun(tool.inputSchema), args, ctx })
           if (guarded.rejected !== undefined) throw new McpCallRejectedError(guarded.rejected)
 
           try {
@@ -150,7 +155,7 @@ export function mcpToolsAsDefinitions(view: McpTurnView): ToolDefinition[] {
             const { text, images } = splitMcpContent(result.content)
 
             if (result.isError === true) {
-              throw new McpToolExecutionError("handler_failed", `[mcp error] ${entry.server}/${tool.name}: ${text}`)
+              throw new McpToolExecutionError("handler_failed", `error: [mcp error] ${entry.server}/${tool.name}: ${text}`)
             }
             let output = text
             if (images.length > 0) {

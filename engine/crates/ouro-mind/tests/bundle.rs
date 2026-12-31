@@ -256,7 +256,7 @@ fn an_invalid_context_margin_falls_back_to_the_default_with_an_error() {
         a["context"] = json!({"contextMargin": bad});
         let (_d, b) = bundle_with(a);
         assert!(b.diagnostic(codes::CONTEXT_SETTINGS_INVALID).is_some());
-        assert_eq!(b.agent.context.context_margin, 20);
+        assert_eq!(b.agent.context.context_margin, 50);
     }
 }
 
@@ -280,7 +280,7 @@ fn defaults_apply_without_context_and_provider_fallback_is_opt_in() {
     a.as_object_mut().unwrap().remove("context");
     a.as_object_mut().unwrap().remove("providerFallback");
     let (_d, b) = bundle_with(a);
-    assert_eq!(b.agent.context.context_margin, 20);
+    assert_eq!(b.agent.context.context_margin, 50);
     assert_eq!(b.agent.context.max_tokens, None);
     assert!(b.agent.provider_fallback.is_none());
 }

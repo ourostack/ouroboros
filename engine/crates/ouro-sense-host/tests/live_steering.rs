@@ -5,7 +5,7 @@
 
 use crate::common::*;
 use ouro_arc::TurnStatus;
-use ouro_core::exec::{CancelToken, Trust};
+use ouro_core::exec::{CancelToken, ManualClock, Trust};
 use ouro_core::policy::MemoryApprovalStore;
 use ouro_core::telemetry::{MemorySink, TelemetryEvent};
 use ouro_core::{
@@ -20,7 +20,7 @@ use ouro_sense_host::runner::{
 use ouro_sense_host::steer::{self, ActiveTurn, QUEUE_MODE, STEER_MODE, SteerError, SteerReceipt};
 use ouro_sense_sdk::*;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvError, TryRecvError};
 use std::sync::{Arc, Mutex};
 
@@ -750,7 +750,10 @@ fn a_turn_talked_over_between_dying_and_going_on_says_nothing() {
     });
     // 10 s: Claude 12-29, ouroboros#5098. Healthy turns stood still for up to 6 s on a busy Windows
     // machine; measured.
-    let rig = rig_with(runner.clone(), |config| config.stall_ms = 10_000);
+    let rig = rig_with(runner.clone(), |config| {
+        // Its runner asks no model, so to the host its turns are always getting ready.
+        config.ready_stall_ms = 10_000;
+    });
     let (client, rec) = connect(&rig.host, "voice", "tok-voice", Capabilities::default());
     assert!(client.wait_connected(T));
     let said = |key: &str, text: &str| inbound("phone", "call-1", "+15550100", key, text);
@@ -1952,6 +1955,131 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
         [one("m3", "three"), one("a1", "wrote"), one("", "wrote")]
     );
     assert_eq!(told.recv(), Err(RecvError), "all told");
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}
+
+/// Somebody talking over the turn that would have answered didn't make the agent choose silence,
+/// so what it owes is tried again: after a recovery talked over, and after a later try.
+#[test]
+fn an_owed_message_is_tried_again_after_somebody_talks_over_its_answer() {
+    let gate = Arc::new(Gate::default());
+    let answering = gate.clone();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    let runner = FnRunner::new(move |req, _| {
+        if req.clean_context || req.text.contains("[harness: owed]") {
+            counted.fetch_add(1, Ordering::SeqCst);
+            answering.pass();
+            return TurnReply::Silent;
+        }
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: "HTTP 400".into(),
+        }
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner.clone(), |c| {
+        c.settle_ms = 0;
+        c.outage_replay.tick = None;
+    });
+    let caps = Capabilities {
+        streaming_edits: true,
+        actions: vec!["response.cancel".into()],
+        ..Capabilities::default()
+    };
+    let (client, _rec) = connect(&rig.host, "voice", "tok-voice", caps);
+    assert!(client.wait_connected(T));
+    let said = inbound("phone", "call-1", "+15550100", "v1", "book a table");
+    client.send_inbound(&said).unwrap();
+    let later = |minutes: u64| {
+        for _ in 0..minutes {
+            clock.advance(60_000);
+            rig.host.poll_outage_replays();
+        }
+    };
+    // The recovery, then two more tries.
+    for talked_over in 1..=3 {
+        gate.wait_reached(talked_over);
+        // It had told them it was on it when somebody spoke, and that isn't an answer.
+        runner.wrote.store(true, Ordering::SeqCst);
+        client
+            .send_barge_in(&BargeIn {
+                transport: "phone".into(),
+                call_id: "call-1".into(),
+            })
+            .unwrap();
+        wait_for("barge-in handled", || {
+            host_events(&rig, "turn_barged_in").len() == talked_over
+        });
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+        later(3);
+    }
+    // Left to finish, it chooses silence, and that ends the tries.
+    gate.wait_reached(4);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    later(30);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(asked.load(Ordering::SeqCst), 4);
+    client.shutdown();
+}
+
+/// Only a turn that hasn't asked its model yet, and not for longer than the caller cares for. Once
+/// its model is done, sending the answer keeps nobody waiting for it to begin.
+#[test]
+fn someone_waits_while_their_turn_gets_ready() {
+    struct Slow(Arc<Gate>);
+    impl SenseHandler for Slow {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.0.pass();
+            Ok(DeliveryReceipt {
+                external_message_id: "m1".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+    }
+    let gate = Arc::new(Gate::default());
+    let held = Arc::clone(&gate);
+    let runner = Scripted::new(move |req, _| {
+        held.pass();
+        req.cancel.set_ready(true);
+        held.pass();
+        TurnReply::Text("yes".into())
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
+    let host = rig.host.clone();
+    let client = SenseClient::start(
+        ClientConfig::new("chat", "tok-chat", text_caps()),
+        Arc::new(move || -> std::io::Result<transport::Connection> {
+            let (sense, end) = transport::duplex();
+            let host = host.clone();
+            std::thread::spawn(move || host.serve_connection(end));
+            Ok(sense)
+        }),
+        Arc::new(Slow(Arc::clone(&gate))),
+        Arc::new(NullSink),
+    );
+    assert!(client.wait_connected(T));
+    assert!(!rig.host.someone_waits(60_000), "nobody wrote");
+    let said = inbound("chat-dm", "c1", "alice-ext", "k1", "are you there?");
+    client.send_inbound(&said).unwrap();
+    gate.wait_reached(1);
+    assert!(rig.host.someone_waits(60_000));
+    clock.advance(60_000);
+    assert!(!rig.host.someone_waits(60_000), "it has had its minute");
+    assert!(rig.host.someone_waits(60_001));
+    gate.release();
+    gate.wait_reached(2);
+    assert!(!rig.host.someone_waits(600_000), "it has asked its model");
+    gate.release();
+    gate.wait_reached(3);
+    assert!(!rig.host.someone_waits(600_000), "its answer is on the way");
     gate.release();
     assert!(rig.host.wait_idle(T));
     client.shutdown();

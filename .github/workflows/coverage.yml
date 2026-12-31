@@ -35,16 +35,17 @@ env:
   GIT_HTTP_LOW_SPEED_LIMIT: 1000
   GIT_HTTP_LOW_SPEED_TIME: 30
 
-# Merge queue builds ask for ubuntu-26.04, the image ubuntu-latest is, by its own name. Runners are handed out in a separate
-# line for each name, so the queue doesn't wait behind pull requests: a queue job waited 34 minutes in theirs (28 Dec, #3074).
-# Keep pull requests off that name. The other workflows the queue runs do the same.
+# Merge queue builds and pushes to main ask for ubuntu-26.04, the image ubuntu-latest is, by its own name. Runners are handed
+# out in a separate line for each name, so these don't wait behind pull requests: on 29 Dec, in the same 25 minutes, queue jobs
+# waited a median of 4 minutes and pushes, still in the pull requests' line, 15 (#3074). Keep pull requests off that name.
+# integration-eval-sandbox is the exception: it needs ubuntu-24.04, and pull requests use that too.
 jobs:
   # Fails in a minute or two on a release-metadata miss, a syntax error
   # anywhere in src (tests included) or deploy/*.mjs, a type error, or a broken
   # changed test file, instead of at the end of the coverage gate.
   prepass:
     if: github.event_name != 'schedule'
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -94,6 +95,29 @@ jobs:
             node .github/scripts/ci-prepass.cjs
           fi
 
+      - name: Prove disposable browser cleanup on a stand-in site
+        id: profile-cleanup
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- scripts/github-owner-browser.cjs scripts/edge-devtools.cjs src/__tests__/scripts/github-owner-browser.test.ts .github/scripts/profile-cleanup-proof.cjs .github/workflows/coverage.yml; then
+            echo "Disposable browser cleanup is unchanged."
+            exit 0
+          fi
+          command -v google-chrome
+          wrapper="$RUNNER_TEMP/profile-cleanup-browser"
+          printf '%s\n' '#!/bin/bash' 'exec google-chrome --headless=new --no-sandbox --no-proxy-server --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --host-resolver-rules="EXCLUDE 127.0.0.1, MAP * ~NOTFOUND" "$@"' > "$wrapper"
+          chmod +x "$wrapper"
+          echo "ran=true" >> "$GITHUB_OUTPUT"
+          node .github/scripts/profile-cleanup-proof.cjs "$wrapper" "$RUNNER_TEMP/evidence/profile-cleanup-5036"
+
+      - name: Keep synthetic cleanup results and browser captures
+        if: always() && steps.profile-cleanup.outputs.ran == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: profile-cleanup-proof
+          path: ${{ runner.temp }}/evidence/profile-cleanup-5036
+          if-no-files-found: error
+          retention-days: 7
+
       # A pull request that fails the pre-pass fails the shards too, so stop the
       # run now: the PR is red (a cancelled required check is not a pass) in a
       # minute instead of after the shards. Never on main, where publish runs.
@@ -109,26 +133,6 @@ jobs:
           node .github/scripts/prepass-failure-notice.cjs
           gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" || true
 
-  # A pull request's 16 shards wait here, in one cheap job beside the pre-pass, while main's CI in the org's busy
-  # repositories has a job without a runner (the org shares about 150 concurrent jobs, and pull request bursts
-  # starved main's). It never skips or fails: any API error proceeds at once, it stops waiting after 20 minutes, and
-  # it is fetched from ourostack/.github's main (tools/yield-to-default-branch). Pushes and merge queue builds never wait.
-  yield:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - name: Yield to the default branch
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          curl -fsSL --retry 2 --max-time 20 https://raw.githubusercontent.com/ourostack/.github/204693a6d7354d2bf74f144151f0d36f5c1e3798/tools/yield-to-default-branch/yield.mjs -o "$RUNNER_TEMP/yield.mjs" \
-            && node "$RUNNER_TEMP/yield.mjs" || echo "::warning::the yield step could not run; the pull request proceeds"
-
   # The vitest coverage suite split across 16 runners (about 2 to 3 minutes of
   # tests each, six runners took 4 to 5 and twelve about 3.5; one runner took 26+). A pull request
   # waits for the slowest shard, and its whole run, publish included, has to fit
@@ -137,10 +141,8 @@ jobs:
   # merged coverage, in the coverage job. The shards start with the pre-pass
   # instead of waiting for it: the coverage job still fails on a failed pre-pass.
   coverage-shard:
-    needs: [yield]
-    # A skipped yield (every push and merge queue build) must not skip the shards.
-    if: ${{ !cancelled() && (needs.yield.result == 'success' || needs.yield.result == 'skipped') && github.event_name != 'schedule' }}
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    if: github.event_name != 'schedule'
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     # A shard takes 2 minutes, and the slowest of 8,734 took 10. One whose machine is lost only ends here, or up to
     # 5 minutes later when GitHub has to force it, and the merge queue waits for it.
     timeout-minutes: 15
@@ -179,7 +181,7 @@ jobs:
   # so all of it still gates; it just no longer adds to the time after the shards.
   static-checks:
     if: github.event_name != 'schedule'
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - *checkout-full
@@ -209,7 +211,7 @@ jobs:
     # reports a failure instead of being skipped (a skipped required check
     # counts as passing).
     if: ${{ !cancelled() && github.event_name != 'schedule' }}
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - name: Stop when the pre-pass or a shard failed
@@ -260,7 +262,7 @@ jobs:
 
   integration-hermetic:
     if: github.event_name != 'schedule'
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - *checkout-full
@@ -331,7 +333,7 @@ jobs:
       - integration-hermetic
       - integration-eval-sandbox
     if: ${{ !cancelled() && github.event_name != 'schedule' }}
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Require both integration lanes
@@ -344,7 +346,7 @@ jobs:
   # required check and stands for both.
   package-e2e-npm:
     if: github.event_name != 'schedule'
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 40
     steps:
       - *checkout-full
@@ -375,7 +377,7 @@ jobs:
     needs:
       - package-e2e-npm
     if: ${{ !cancelled() && github.event_name != 'schedule' }}
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Require the package end-to-end lane
@@ -413,7 +415,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # 15 to publish, after the 50 at most that the trust check waits for the healer.
     timeout-minutes: 65
     concurrency:
@@ -596,7 +598,7 @@ jobs:
     needs:
       - publish
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.publish.outputs.release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # Room for the two exact-version waits (60 min each at most), the tarball wait (about 21 min), the install
     # and the smoke: 120 + 21 + 5 = 146 min, 34 min of slack.
     timeout-minutes: 180
@@ -680,7 +682,7 @@ jobs:
       - publish
       - verify-npm
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.publish.outputs.release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     continue-on-error: true
     # One at a time, so the latest-release check below never races another release.

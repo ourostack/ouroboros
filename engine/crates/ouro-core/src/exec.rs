@@ -73,6 +73,73 @@ pub fn find_program(cmd: &mut std::process::Command) {
     *cmd = by_path;
 }
 
+/// [`std::process::Command::output`] for a program that may run beside others.
+pub trait OutputOnceEnded {
+    /// The program's exit status and all it wrote. It reads until the program ends, not until its
+    /// output closes: macOS can't make a pipe or socket that new processes never inherit, so an
+    /// unrelated process started at that moment can hold it open for as long as it lives. What
+    /// something the program left running writes later is not read. Standard input is empty.
+    fn output_once_ended(&mut self) -> std::io::Result<std::process::Output>;
+}
+
+impl OutputOnceEnded for std::process::Command {
+    #[cfg(not(unix))]
+    fn output_once_ended(&mut self) -> std::io::Result<std::process::Output> {
+        self.stdin(std::process::Stdio::null()).output()
+    }
+
+    #[cfg(unix)]
+    fn output_once_ended(&mut self) -> std::io::Result<std::process::Output> {
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        use std::process::Stdio;
+        let (mut out, its_out) = UnixStream::pair()?;
+        let (mut err, its_err) = UnixStream::pair()?;
+        out.set_nonblocking(true)?;
+        err.set_nonblocking(true)?;
+        self.stdin(Stdio::null())
+            .stdout(OwnedFd::from(its_out))
+            .stderr(OwnedFd::from(its_err));
+        let child = self.spawn();
+        // Lets go of the program's ends, which `self` would keep.
+        self.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = child?;
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut pause = Duration::from_millis(1);
+        loop {
+            // Looked at before reading, so all the program wrote is there to read.
+            let ended = child.try_wait()?;
+            let before = stdout.len() + stderr.len();
+            read_waiting(&mut out, &mut stdout)?;
+            read_waiting(&mut err, &mut stderr)?;
+            if let Some(status) = ended {
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            if stdout.len() + stderr.len() > before {
+                pause = Duration::from_millis(1);
+                continue;
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(10));
+        }
+    }
+}
+
+/// Adds what waits in `stream` to `kept`.
+#[cfg(unix)]
+fn read_waiting(
+    stream: &mut std::os::unix::net::UnixStream,
+    kept: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    match std::io::Read::read_to_end(stream, kept) {
+        Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => Err(e),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(unix)]
 fn runs(program: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -112,6 +179,30 @@ mod tool_path_tests {
         for dir in ["/usr/sbin", "/sbin"] {
             assert!(dirs.contains(&dir.into()), "{dir} is not in {dirs:?}");
         }
+    }
+
+    /// The process the command leaves behind stands in for one macOS let inherit the output: both
+    /// hold it open without being the command.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_finished_programs_output_waits_for_no_other_process() {
+        use super::OutputOnceEnded;
+        let began = std::time::Instant::now();
+        let mut long = std::process::Command::new("/bin/sh");
+        // More than a socket holds, so it is read while the program runs too.
+        long.args([
+            "-c",
+            "sleep 30 & printf '%0300000d' 7; echo why >&2; exit 3",
+        ]);
+        let said = long.output_once_ended().unwrap();
+        assert!(began.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(said.status.code(), Some(3));
+        assert_eq!(said.stdout.len(), 300_000);
+        assert!(said.stdout.ends_with(b"07"));
+        assert_eq!(said.stderr, b"why\n");
+        let missing = std::process::Command::new("/no/such/program").output_once_ended();
+        assert!(missing.is_err());
     }
 
     #[cfg(unix)]
@@ -189,6 +280,8 @@ struct Guidance {
     sent_ms: Option<u64>,
     /// Whether it should change what the turn is about to do.
     urgent: bool,
+    /// Whether no call that changes anything may run before the turn reads it.
+    holds_changes: bool,
 }
 
 #[derive(Debug, Default)]
@@ -234,6 +327,8 @@ struct TurnSignals {
     abandoned: AtomicBool,
     approval_stop: Option<ApprovalStop>,
     steering: Mutex<Steering>,
+    /// Whether what its next model request needs has been gathered.
+    ready: AtomicBool,
     beats: AtomicU64,
     beat_at: BeatAt,
     /// Each tool call under way that can say nothing for long.
@@ -424,8 +519,23 @@ impl CancelToken {
         self.0.root().abandoned.load(Ordering::SeqCst)
     }
 
-    /// Marks progress: the turn loop beats as each tool call starts and ends, and whatever sees
-    /// a long call get on (a shell's output, a sub-agent's steps, the model's stream) beats too.
+    /// Marks progress, and says whether the turn is now ready to ask its model or call a tool. It
+    /// isn't when it begins, nor while it gathers what the next request needs.
+    pub fn set_ready(&self, ready: bool) {
+        let root = self.0.root();
+        // The beat first: whoever sees the turn ready also sees that it has only just become so.
+        root.beat();
+        root.ready.store(ready, Ordering::SeqCst);
+    }
+
+    /// Whether the turn is getting ready, step by step, to ask its model.
+    pub fn getting_ready(&self) -> bool {
+        !self.0.root().ready.load(Ordering::SeqCst)
+    }
+
+    /// Marks progress: the turn beats as each step of getting ready ends, the turn loop as each
+    /// tool call starts and ends, and whatever sees a long call get on (a shell's output, a
+    /// sub-agent's steps, the model's stream) beats too.
     pub fn beat(&self) {
         self.0.root().beat();
     }
@@ -531,6 +641,19 @@ impl CancelToken {
         self.queue(text.into(), Vec::new(), urgent, id.map(str::to_owned), None)
     }
 
+    /// An urgent [`Self::steer_note`] that also skips messages and other writes, for news that
+    /// what the turn is about to do may already have been done.
+    pub fn steer_warning(&self, text: &str, id: &str) -> bool {
+        self.push(Guidance {
+            text: text.into(),
+            note_id: Some(id.into()),
+            pictures: Vec::new(),
+            sent_ms: None,
+            urgent: true,
+            holds_changes: true,
+        })
+    }
+
     /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
     pub fn note(&self, text: impl Into<String>) {
         self.queue(text.into(), Vec::new(), false, None, None);
@@ -544,20 +667,29 @@ impl CancelToken {
         note_id: Option<String>,
         sent_ms: Option<u64>,
     ) -> bool {
-        if text.trim().is_empty() {
-            return false;
-        }
-        let mut steering = self.steering();
-        if note_id.as_deref().is_some_and(|id| steering.knows(id)) {
-            return false;
-        }
-        steering.queued.push(Guidance {
+        self.push(Guidance {
             text,
             note_id,
             pictures,
             sent_ms,
             urgent,
-        });
+            holds_changes: false,
+        })
+    }
+
+    fn push(&self, piece: Guidance) -> bool {
+        if piece.text.trim().is_empty() {
+            return false;
+        }
+        let mut steering = self.steering();
+        if piece
+            .note_id
+            .as_deref()
+            .is_some_and(|id| steering.knows(id))
+        {
+            return false;
+        }
+        steering.queued.push(piece);
         true
     }
 
@@ -577,6 +709,12 @@ impl CancelToken {
     /// a person's words, or an urgent note.
     pub fn has_steering(&self) -> bool {
         self.steering().queued.iter().any(|piece| piece.urgent)
+    }
+
+    /// True while a [`Self::steer_warning`] is not yet delivered.
+    pub(crate) fn holds_changes(&self) -> bool {
+        let steering = self.steering();
+        steering.queued.iter().any(|piece| piece.holds_changes)
     }
 
     /// [`Self::has_steering`], or a note from another session the turn should read before it rests or waits on.
@@ -1084,6 +1222,10 @@ fn asked_wait(ms: Option<u64>) -> String {
 }
 
 impl ModelError {
+    /// The provider named a category this build doesn't know. Providers add new ones, and
+    /// "it gave none" is a different answer from "it gave one we can't read".
+    pub const UNLISTED_REFUSAL: &'static str = "unlisted_category";
+
     /// Only recognized category codes can cross from a provider into the private journal.
     pub fn refusal_category(reason: &str) -> Option<&str> {
         matches!(
@@ -1096,6 +1238,13 @@ impl ModelError {
                 | "policy_violation"
                 | "copyright"
                 | "safety_policy"
+                | "cyber"
+                | "bio"
+                | "frontier_llm"
+                | "reasoning_extraction"
+                | "general_harms"
+                | "cryptanalysis"
+                | Self::UNLISTED_REFUSAL
         )
         .then_some(reason)
     }
@@ -1315,6 +1464,35 @@ impl Trust {
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|level| level.as_str() == name)
+    }
+
+    /// The environment variable a turn's shell passes on whose turn it is in. Ouro on v1 writes and
+    /// reads it too (`src/repertoire/mcp-write-guard.ts`). It prevents mistakes and isn't a security
+    /// wall: a command can change its own environment.
+    pub const SHELL_ENV: &str = "OURO_TURN";
+
+    /// What [`Self::SHELL_ENV`] holds for a command of this turn's, which Ouro stops at `until_ms`
+    /// when it has a time limit.
+    pub fn for_shell(self, until_ms: Option<u64>) -> String {
+        let mut turn = serde_json::json!({"trust": self.as_str()});
+        if let Some(until_ms) = until_ms {
+            turn["until"] = until_ms.into();
+        }
+        turn.to_string()
+    }
+
+    /// The trust [`Self::for_shell`] passed on. `Err` when `turn` is broken, or its command should
+    /// have ended by now: then the trust is a friend's at most.
+    pub fn of_shell(turn: &str, now_ms: u64) -> Result<Self, Self> {
+        let turn: Value = serde_json::from_str(turn).unwrap_or_default();
+        let trust = turn["trust"].as_str().and_then(Self::parse);
+        let ended = turn
+            .get("until")
+            .is_some_and(|until| until.as_u64().is_none_or(|until| until <= now_ms));
+        match trust {
+            Some(trust) if !ended => Ok(trust),
+            trust => Err(trust.unwrap_or(Self::Friend).min(Self::Friend)),
+        }
     }
 
     /// Whether someone below Family began the turn, so it may not read other people's words.

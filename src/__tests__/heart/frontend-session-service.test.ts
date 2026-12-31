@@ -646,8 +646,10 @@ describe("frontend session service lazy loading", () => {
     expect(authority.pendingPermissions(ref as never)).toEqual([{ requestId: "r1" }])
     expect(authority.resolvePermission("r1", "allow")).toBe(true)
     authority.cancelTurn("turn-1")
+    authority.cancelTurn("turn-2", "abandoned")
     authority.close()
     expect(real.cancelTurn).toHaveBeenCalledWith("turn-1")
+    expect(real.cancelTurn).toHaveBeenCalledWith("turn-2", "abandoned")
     expect(real.close).toHaveBeenCalledTimes(1)
   })
 
