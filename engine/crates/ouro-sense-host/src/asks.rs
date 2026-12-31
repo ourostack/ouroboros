@@ -339,8 +339,9 @@ impl Host {
         }
     }
 
-    /// Keeps the answer `reading` holds, for the scheduler to act on. The first one counts.
-    pub(super) fn keep_answer(&self, key: &str, reading: &mut AskReading) {
+    /// Keeps the answer `reading` holds, for the scheduler to act on. The first one counts. A
+    /// message that just came in is at `seq` in the journal.
+    pub(super) fn keep_answer(&self, key: &str, seq: Option<u64>, reading: &mut AskReading) {
         let Some((checkpoint_id, answer)) = &reading.answers else {
             return;
         };
@@ -353,7 +354,11 @@ impl Host {
             })
             .and_then(|()| self.ask_answer(checkpoint_id));
         match kept {
-            Ok(Some(first)) if first.approved == answer.approved => {}
+            Ok(Some(first)) if first.approved == answer.approved => {
+                if let Some(seq) = seq.filter(|_| answer.approved) {
+                    self.inner.runner.hears_yes(checkpoint_id, seq);
+                }
+            }
             Ok(_) => {
                 reading.note = "[Another answer to that request came first and counts.]".into()
             }

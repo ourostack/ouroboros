@@ -321,6 +321,10 @@ pub trait TurnRunner: Send + Sync {
     /// it mustn't wait on one.
     fn hears(&self, _session: &str, _text: &str, _from: &BoundSender, _at: Hears) {}
 
+    /// The message at `seq` in the journal said yes to what `checkpoint_id` asks. Called as it
+    /// comes in, and like [`Self::hears`] it mustn't wait on a turn.
+    fn hears_yes(&self, _checkpoint_id: &str, _seq: u64) {}
+
     /// The same for a sense that hasn't connected since this host started, from
     /// [`Host::expect`].
     fn recover_missing(&self, _host: &Host, _sense: &str, _cancel: std::sync::mpsc::Receiver<()>) {}

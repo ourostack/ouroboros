@@ -3088,7 +3088,7 @@ impl Host {
             self.inner.runner.hears(&session, text, from, at);
         }
         if let Some(ask) = &mut ask {
-            self.keep_answer(&key, ask);
+            self.keep_answer(&key, Some(seq), ask);
         }
         let waited = ask.as_ref().map(|ask| ask.note.clone());
         let steer = self.steer_guidance(sense_id, &p);
@@ -8227,7 +8227,7 @@ impl Host {
         let mut ask = (t.payload.get("ask"))
             .and_then(|ask| serde_json::from_value::<asks::AskReading>(ask.clone()).ok());
         if let Some(ask) = &mut ask {
-            self.keep_answer(&t.inbound_key, ask);
+            self.keep_answer(&t.inbound_key, None, ask);
         }
         let waited = match (&ask, waited) {
             (Some(ask), Some(waited)) => Some(format!("{waited}\n{}", ask.note)),

@@ -573,6 +573,14 @@ impl TurnRunner for DaemonTurnRunner {
         );
     }
 
+    fn hears_yes(&self, checkpoint_id: &str, seq: u64) {
+        if let Ok(arc) = self.daemon.arc_store()
+            && let Ok(Some(asked)) = arc.get(checkpoint_id)
+        {
+            hand_off::heard_yes(&arc, &asked.session_id, seq);
+        }
+    }
+
     #[cfg(windows)]
     fn wait_for_foreground(&self, session: &str) -> bool {
         if let Err(error) = self

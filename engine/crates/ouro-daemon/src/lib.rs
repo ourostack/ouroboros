@@ -8150,6 +8150,15 @@ impl Daemon {
         if let Err(error) = self.admit_foreground(&req.session, Some(mailbox.cancel_token())) {
             return early_err(error);
         }
+        // A yes given in a chat has let the job go on already, when it came.
+        let hold = (self.ensure_state().ok()).filter(|_| answer.approved);
+        let hold = hold.and_then(|shared| {
+            let in_chat = ouro_sense_host::host::answer_in(&shared.arc, &answer.checkpoint_id);
+            match in_chat {
+                Ok(None) => heart::hand_off::hold_of(&shared.arc, &req.session),
+                _ => None,
+            }
+        });
         // Until it has the model and the chat to itself.
         let on_hold = match &mailbox {
             TurnMailbox::Caller(cancel) => {
@@ -8441,8 +8450,8 @@ impl Daemon {
         cancel.beat();
         let desk = Desk::seen_by(&view, self.clock.now_ms(), &self.shelf);
         cancel.beat();
-        if answer.approved {
-            heart::hand_off::may_go_on(&shared.arc, &req.session);
+        if let Some(hold) = hold {
+            heart::hand_off::may_go_on(&shared.arc, &req.session, hold);
         }
         let handed_off = InTurn::begin(
             &shared.arc,

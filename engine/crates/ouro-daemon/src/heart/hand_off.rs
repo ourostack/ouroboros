@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 /// A job handed off, kept under the id of the scheduled task that runs it.
@@ -1386,6 +1386,16 @@ struct RunningTurn {
     pause: Arc<Pause>,
 }
 
+type Pauses = HashMap<(PathBuf, String), Vec<Weak<Pause>>>;
+
+/// What stands each session's turns still. One stays for as long as anything heeds it: a sub-agent
+/// can outlive a turn that was left behind for dead.
+fn pauses() -> MutexGuard<'static, Pauses> {
+    static PAUSES: OnceLock<Mutex<Pauses>> = OnceLock::new();
+    let pauses = PAUSES.get_or_init(Mutex::default);
+    pauses.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 type Running = HashMap<(PathBuf, String), Vec<RunningTurn>>;
 
 /// The turns running in this process, by their bundle's database and session.
@@ -1415,16 +1425,20 @@ fn runs(arc: &ArcStore, session: &str, like: impl Fn(&RunningTurn) -> bool) -> b
 
 /// Those of all turns that run in `session`. One left behind for dead may still have a command.
 fn pauses_of(arc: &ArcStore, session: &str) -> Vec<Arc<Pause>> {
-    let running = running_turns();
-    let turns = running.get(&turn_key(arc, session)).into_iter().flatten();
-    turns.map(|turn| Arc::clone(&turn.pause)).collect()
+    let pauses = pauses();
+    let all = pauses.get(&turn_key(arc, session)).into_iter().flatten();
+    all.filter_map(Weak::upgrade).collect()
 }
+
+/// The place in the journal of the newest word heard in each chat.
+type Words = HashMap<(PathBuf, String), u64>;
 
 /// Held while a word is saved and done, so that no turn that begins meanwhile acts on the record
 /// from before it.
-fn one_word_at_a_time() -> MutexGuard<'static, ()> {
-    static WORD: Mutex<()> = Mutex::new(());
-    WORD.lock().unwrap_or_else(PoisonError::into_inner)
+fn one_word_at_a_time() -> MutexGuard<'static, Words> {
+    static WORDS: OnceLock<Mutex<Words>> = OnceLock::new();
+    let words = WORDS.get_or_init(Mutex::default);
+    words.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Has the running turn of job `id` stand still or go on, whichever its record says.
@@ -1434,7 +1448,7 @@ fn keep_pace(arc: &ArcStore, id: &str) {
 }
 
 /// [`keep_pace`] for who already has `word`.
-fn keep_pace_now(arc: &ArcStore, id: &str, _word: &MutexGuard<'_, ()>) {
+fn keep_pace_now(arc: &ArcStore, id: &str, _word: &MutexGuard<'_, Words>) {
     let pauses = pauses_of(arc, &format!("scheduled:{id}"));
     if pauses.is_empty() {
         return;
@@ -1501,19 +1515,42 @@ fn stands_still(arc: &ArcStore, id: &str) -> bool {
         || (pauses_of(arc, &format!("scheduled:{id}")).iter()).any(|pause| pause.is_paused())
 }
 
-/// They said yes to what the job in `session` asks to do, which is newer than any word to wait.
-pub(crate) fn may_go_on(arc: &ArcStore, session: &str) {
+/// The number of the hold that the job in `session` is under, for [`may_go_on`].
+pub(crate) fn hold_of(arc: &ArcStore, session: &str) -> Option<u32> {
+    let job = of(arc, session.strip_prefix("scheduled:")?)?;
+    job.held.is_some().then_some(job.holds)
+}
+
+/// They said yes to what the job in `session` asks to do while it was under `hold`. One that came
+/// since is newer than their yes, and stays.
+pub(crate) fn may_go_on(arc: &ArcStore, session: &str, hold: u32) {
+    goes_on_after(arc, session, |job| job.holds == hold);
+}
+
+/// The message at `seq` in the journal said yes to what the job in `session` asks to do.
+pub(crate) fn heard_yes(arc: &ArcStore, session: &str, seq: u64) {
+    goes_on_after(arc, session, |job| {
+        let newer = seq > job.held_seq;
+        job.held_seq = job.held_seq.max(seq);
+        newer
+    });
+}
+
+fn goes_on_after(arc: &ArcStore, session: &str, newer: impl FnOnce(&mut HandOff) -> bool) {
     let Some(id) = session.strip_prefix("scheduled:") else {
         return;
     };
-    if of(arc, id).is_some_and(|job| job.held.is_some()) {
-        let _ = update(arc, id, |job, _| {
-            job.held = None;
-            job.holds += 1;
-            Ok(())
-        });
-        keep_pace(arc, id);
+    let word = one_word_at_a_time();
+    if of(arc, id).is_none() {
+        return;
     }
+    let _ = update(arc, id, |job, _| {
+        if newer(job) && job.held.take().is_some() {
+            job.holds += 1;
+        }
+        Ok(())
+    });
+    keep_pace_now(arc, id, &word);
 }
 
 /// A message in `session` said nothing but `word`, in `words`, and nobody has read it yet: the
@@ -1528,11 +1565,16 @@ pub(crate) fn heard_word(
     now_ms: u64,
 ) -> usize {
     let wait = word == WaitWord::Wait;
-    // The chat's own turn is the one that answers, so it can't stand still.
-    if wait && asker.is_none() {
-        for turn in pauses_of(arc, session) {
-            turn.stop_commands();
+    if asker.is_none() {
+        let mut words = one_word_at_a_time();
+        let newest = words.entry(turn_key(arc, session)).or_default();
+        // The chat's own turn is the one that answers, so it can't stand still.
+        if wait && seq > *newest {
+            for turn in pauses_of(arc, session) {
+                turn.stop_commands();
+            }
         }
+        *newest = seq.max(*newest);
     }
     let jobs = asked_here(arc, session, trust).into_iter();
     let jobs = jobs.filter(|(_, job)| asker.is_none_or(|friend| job.asked_for_by(friend)));
@@ -1540,15 +1582,17 @@ pub(crate) fn heard_word(
     let jobs = jobs.filter(|(_, job)| job.ended.is_none() && (!wait || job.question.is_none()));
     jobs.filter(|(id, _)| {
         let one = one_word_at_a_time();
+        if of(arc, id).is_some_and(|job| job.held_seq >= seq) {
+            return false;
+        }
         if wait {
             for turn in pauses_of(arc, &format!("scheduled:{id}")) {
                 turn.pause();
             }
         }
         let changed = update(arc, id, |job, _| {
-            let newer = seq > job.held_seq;
-            job.held_seq = job.held_seq.max(seq);
-            let changed = newer && job.held.is_some() != wait;
+            job.held_seq = seq;
+            let changed = job.held.is_some() != wait;
             if changed {
                 job.held = wait.then(|| words.into());
                 job.holds += 1;
@@ -1591,12 +1635,22 @@ impl<'a> InTurn<'a> {
         goes_on: bool,
     ) -> Self {
         let key = turn_key(arc, session);
+        let pause = Arc::default();
+        {
+            let mut pauses = pauses();
+            pauses.retain(|_, all| {
+                all.retain(|pause| pause.strong_count() > 0);
+                !all.is_empty()
+            });
+            let own = pauses.entry(key.clone()).or_default();
+            own.push(Arc::downgrade(&pause));
+        }
         let running = RunningTurn {
             turn: turn.clone(),
             trust,
             goes_on,
             heeds: None,
-            pause: Arc::default(),
+            pause,
         };
         running_turns()
             .entry(key.clone())
@@ -1973,21 +2027,22 @@ mod turn_tests {
         assert!(running_turns().get(&turn_key(&arc, "chat")).is_none());
     }
 
-    const JOB: &str = "scheduled:job";
+    const JOB: &str = "scheduled:handoff-job";
+    const ID: &str = "handoff-job";
 
     /// A job that the chat `chat` handed off, on record as `job`.
     fn handed_off(dir: &std::path::Path) -> ArcStore {
         let arc = ArcStore::open_bundle(dir).unwrap();
-        let task = arc.wake_task("job".into(), "Job".into(), "Work".into(), "family", 1);
+        let task = arc.wake_task(ID.into(), "Job".into(), "Work".into(), "family", 1);
         let task = serde_json::to_value(task).unwrap();
-        arc.put_record(KIND_SCHEDULED_TASKS, "job", &task).unwrap();
+        arc.put_record(KIND_SCHEDULED_TASKS, ID, &task).unwrap();
         let job = HandOff {
             asker: "chat".into(),
             job: "Work".into(),
             ..HandOff::default()
         };
         let job = serde_json::to_value(job).unwrap();
-        arc.put_record(KIND_HAND_OFFS, "job", &job).unwrap();
+        arc.put_record(KIND_HAND_OFFS, ID, &job).unwrap();
         arc
     }
 
@@ -2013,16 +2068,55 @@ mod turn_tests {
         let (redactor, turn) = (SecretRedactor::new(), CancelToken::new());
         let _running = works(&arc, &redactor, &turn);
         let still = || {
-            let on_record = of(&arc, "job").unwrap().held.is_some();
+            let on_record = of(&arc, ID).unwrap().held.is_some();
             assert_eq!(turn.is_paused(), on_record);
             on_record
         };
         assert_eq!(writes(&arc, WaitWord::GoOn, 2), 0);
         assert_eq!(writes(&arc, WaitWord::Wait, 1), 0);
         assert!(!still(), "the older wait won");
+        let stood = turn.paused_for();
+        assert_eq!(
+            stood,
+            Duration::ZERO,
+            "the older wait froze it for a moment"
+        );
         assert_eq!(writes(&arc, WaitWord::Wait, 4), 1);
         assert_eq!(writes(&arc, WaitWord::GoOn, 3), 0);
         assert!(still(), "the older go on won");
+    }
+
+    #[test]
+    fn an_older_wait_ends_no_command_of_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let (redactor, turn) = (SecretRedactor::new(), CancelToken::new());
+        let chat = InTurn::begin(&arc, &redactor, "chat", &turn, Trust::Family, None, false);
+        chat.heeds_its_chat(&turn, &CancelToken::new());
+        writes(&arc, WaitWord::GoOn, 2);
+        writes(&arc, WaitWord::Wait, 1);
+        assert_eq!(turn.command_stops(), 0);
+        writes(&arc, WaitWord::Wait, 3);
+        assert_eq!(turn.command_stops(), 1);
+    }
+
+    #[test]
+    fn a_yes_ends_only_the_wait_that_came_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = handed_off(dir.path());
+        assert_eq!(writes(&arc, WaitWord::Wait, 1), 1);
+        heard_yes(&arc, JOB, 2);
+        assert_eq!(hold_of(&arc, JOB), None);
+        assert_eq!(writes(&arc, WaitWord::Wait, 4), 1);
+        heard_yes(&arc, JOB, 3);
+        let hold = hold_of(&arc, JOB).expect("the older yes won");
+        // One given elsewhere is taken up, and has to wait for its turn.
+        assert_eq!(writes(&arc, WaitWord::GoOn, 5), 1);
+        assert_eq!(writes(&arc, WaitWord::Wait, 6), 1);
+        may_go_on(&arc, JOB, hold);
+        let hold = hold_of(&arc, JOB).expect("a yes from before the wait won");
+        may_go_on(&arc, JOB, hold);
+        assert_eq!(hold_of(&arc, JOB), None);
     }
 
     #[test]
@@ -2041,6 +2135,23 @@ mod turn_tests {
     }
 
     #[test]
+    fn a_sub_agent_that_outlives_its_turn_still_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = handed_off(dir.path());
+        let redactor = SecretRedactor::new();
+        let (parent, child) = (CancelToken::new(), CancelToken::new());
+        let running = works(&arc, &redactor, &parent);
+        sub_agent_heeds(&arc, JOB, &parent, &child);
+        assert_eq!(writes(&arc, WaitWord::Wait, 1), 1);
+        drop(running);
+        drop(parent);
+        let _another = works(&arc, &redactor, &CancelToken::new());
+        assert!(child.is_paused());
+        assert_eq!(writes(&arc, WaitWord::GoOn, 2), 1);
+        assert!(!child.is_paused(), "it stands still for good");
+    }
+
+    #[test]
     fn a_turn_that_begins_while_a_word_is_saved_does_not_undo_it() {
         let dir = tempfile::tempdir().unwrap();
         let arc = handed_off(dir.path());
@@ -2052,14 +2163,21 @@ mod turn_tests {
             let word = one_word_at_a_time();
             pauses_of(&arc, JOB)[0].pause();
             scope.spawn(|| drop(works(&arc, &redactor, &CancelToken::new())));
-            std::thread::sleep(Duration::from_millis(500));
+            // Listed, so what it does next is look at the record.
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while pauses_of(&arc, JOB).len() < 2 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let began = pauses_of(&arc, JOB).len() == 2;
+            std::thread::sleep(Duration::from_millis(300));
             let undone = !first.is_paused();
-            update(&arc, "job", |job, _| {
+            update(&arc, ID, |job, _| {
                 job.held = Some("wait".into());
                 Ok(())
             })
             .unwrap();
             drop(word);
+            assert!(began, "the other turn never began");
             assert!(!undone, "it went on before the word was saved");
         });
         assert!(first.is_paused());
@@ -2074,11 +2192,11 @@ mod turn_tests {
         // It stands still, and the word to go on is on record.
         pauses_of(&arc, JOB)[0].pause();
         let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(dir.path())).unwrap();
-        db.execute_batch("ALTER TABLE hand_offs RENAME TO away")
+        db.execute_batch("ALTER TABLE arc_records RENAME TO away")
             .unwrap();
-        keep_pace(&arc, "job");
+        keep_pace(&arc, ID);
         assert!(turn.is_paused(), "its record could be read");
-        db.execute_batch("ALTER TABLE away RENAME TO hand_offs")
+        db.execute_batch("ALTER TABLE away RENAME TO arc_records")
             .unwrap();
         let until = std::time::Instant::now() + Duration::from_secs(20);
         while turn.is_paused() {
