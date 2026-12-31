@@ -754,6 +754,8 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
                 if let Some(tried) = state.tried.as_mut().filter(|t| !t.put_back) {
                     tried.next_ms = 0;
                     tried.gap_ms = 0;
+                    // A failed install reads the state again.
+                    host.save(&state);
                 }
             }
             let installed = host.installed();
