@@ -3211,6 +3211,8 @@ impl Host {
             session_id: session_of(ck, p),
             sender,
             attempt,
+            afresh,
+            owed,
             sent: 0,
             notices: 0,
             asked: String::new(),
@@ -3224,8 +3226,6 @@ impl Host {
             stalled: false,
             again: self.tried_again(&job.key),
             preface: None,
-            afresh,
-            owed,
         };
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
@@ -4170,9 +4170,9 @@ impl Host {
     /// answer), stay quiet with NO_REPLY, tell its owner or record friction with its tools.
     fn recover(&self, ctx: &mut Ctx<'_>, detail: &str, streak: u32) {
         let p = &ctx.job.params;
+        self.note_unshown(p, &ctx.job.key, true);
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
-        self.note_unshown(p, &ctx.job.key, true);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
         let mut shown: Vec<String> = earlier.iter().map(|m| m.inbound_key.clone()).collect();
         // What it read later settles with it, so this turn has to know of it (ouroboros#5463).
@@ -8200,6 +8200,10 @@ struct Ctx<'a> {
     session_id: String,
     sender: BoundSender,
     attempt: u32,
+    /// Whether it starts from its message; otherwise it goes on from steps it saved.
+    afresh: bool,
+    /// What the chat was owed as the turn started, its own message apart.
+    owed: Vec<OwedMessage>,
     /// Answer messages delivered so far (`out:` keys).
     sent: u32,
     /// Notices delivered so far in this attempt (`notice:` keys).
@@ -8225,10 +8229,6 @@ struct Ctx<'a> {
     /// What the model is told before the turn's message (the chat's owed messages); never
     /// part of what a recovery turn quotes as the message.
     preface: Option<String>,
-    /// Whether it starts from its message; otherwise it goes on from steps it saved.
-    afresh: bool,
-    /// What the chat was owed as the turn started, its own message apart.
-    owed: Vec<OwedMessage>,
 }
 
 #[derive(Default)]
