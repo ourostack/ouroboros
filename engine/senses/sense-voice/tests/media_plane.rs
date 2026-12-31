@@ -38,7 +38,7 @@ const TWILIO_TOKEN: &str = "twilio-secret-key";
 const ACCOUNT_SID: &str = "AC123";
 const OPENAI_KEY: &str = "sk-test";
 const BASE_URL: &str = "https://voice.example.test";
-const WAIT: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(5);
 
 /// One Twilio REST call: (method, path, form body).

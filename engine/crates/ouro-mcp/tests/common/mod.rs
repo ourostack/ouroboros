@@ -220,7 +220,7 @@ impl Script {
 
 fn read_request(stream: &TcpStream) -> Option<Request> {
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(Duration::from_secs(60)))
         .ok()?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();

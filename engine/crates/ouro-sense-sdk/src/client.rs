@@ -989,7 +989,7 @@ mod request_tests {
 mod heartbeat_tests {
     use super::*;
 
-    const WAIT: Duration = Duration::from_secs(5);
+    const WAIT: Duration = Duration::from_secs(60);
 
     fn waiting(interval: Duration) -> (Arc<(Mutex<bool>, Condvar)>, mpsc::Receiver<bool>) {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));

@@ -21,7 +21,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const T: Duration = Duration::from_secs(10);
+const T: Duration = Duration::from_secs(60);
 const CONV: &str = "19:conv-1@thread.v2";
 /// Synthetic stand-in for the Bot Framework app secret, registered for redaction.
 const APP_SECRET: &str = "synthetic-app-secret-4242";

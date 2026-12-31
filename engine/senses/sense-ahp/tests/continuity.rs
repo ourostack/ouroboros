@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tungstenite::{Message, WebSocket};
 
-const T: Duration = Duration::from_secs(5);
+const T: Duration = Duration::from_secs(60);
 
 struct Ws {
     ws: WebSocket<TcpStream>,

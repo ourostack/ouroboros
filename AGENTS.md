@@ -47,6 +47,7 @@ This harness is built for the agent inhabiting it. Two principles guide everythi
 - Maintain complete coverage for new and modified code.
 - When you add or change a command or tool, run `npm run check:cards` before you push: seconds, no build. A card's `when` is one line of 6 to 200 characters with at least three words beyond the door's own name and description, and none of "always", "never", "do not", "use this whenever" or "you must". Each error's `means` and `fix` is one line of up to 200 (enforced: the `xray` check, by `scripts/ouro-census/cards.mts`).
 - A limit needs an origin or it doesn't gate: write beside it who chose it, when, why and how sure they were, or delete it (enforced: `scripts/limit-origins-gate.cjs`, in `npm run lint`). Limits from before the rule are in `docs/unowned-limits.json`, which only shrinks.
+- A test that waits for something allows 60 seconds, and passes as soon as it happens. A busy Windows or Mac runner can stall for more than 10, and a test that gives up sooner fails with nothing wrong and holds up the merge queue. To show that one thing doesn't wait for another, hold the first until the test has seen the second, instead of timing them.
 
 ### Safety Rules
 

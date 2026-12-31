@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const T: Duration = Duration::from_secs(5);
+const T: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Recorder {
