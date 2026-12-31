@@ -309,6 +309,18 @@ pub enum AttemptOutcome {
     Existing(SideEffectRecord),
 }
 
+/// A phone call the agent made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallMade {
+    /// Why it called, or empty.
+    pub purpose: String,
+    /// How it went, as the voice sense said it; `None` when nobody knows.
+    pub outcome: Option<String>,
+    /// The conversation it became, when they or their voicemail picked up.
+    pub session: Option<String>,
+    pub at_ms: u64,
+}
+
 /// Outcome of atomically persisting a write-once `side_effect_payloads` row and beginning its
 /// `side_effect_journal` row in one SQLite `IMMEDIATE` transaction.
 #[derive(Debug, Clone, PartialEq)]
@@ -2195,11 +2207,93 @@ impl ArcStore {
         self.record_local("rest", &format!("rest:{inbound}"), choice, now_ms)
     }
 
-    /// A stranger's message no turn answered, in the timeline as a rest under `stranger:<inbound>`.
-    /// It answers nothing the chat still owes.
-    pub fn hold_stranger(&self, inbound: &str, note: &Value, now_ms: u64) -> Result<()> {
+    /// A stranger's message no turn answered, in the timeline as a rest under `stranger:<under>`.
+    /// It answers nothing the chat still owes. The first note under a name stands, so a phone call
+    /// whose every sentence is held under the call is noted once.
+    pub fn hold_stranger(
+        &self,
+        inbound: &str,
+        under: &str,
+        note: &Value,
+        now_ms: u64,
+    ) -> Result<()> {
         self.mark_unanswered(inbound, now_ms)?;
-        self.record_local("rest", &format!("stranger:{inbound}"), note, now_ms)
+        let key = format!("stranger:{under}");
+        if self.get_side_effect(&key)?.is_some() {
+            return Ok(());
+        }
+        self.record_local("rest", &key, note, now_ms)
+    }
+
+    /// How many times the number `from` has rung, answered or not. Calls the agent placed to it
+    /// aren't among them.
+    pub fn rings_from(&self, from: &str) -> Result<u64> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT count(DISTINCT json_extract(payload, '$.params.conversation_id'))
+                 FROM inbound_journal
+                 WHERE transport = 'voice_pstn'
+                   AND json_extract(payload, '$.params.sender_external_id') = ?1
+                   AND json_extract(payload, '$.params.transport_meta.direction') = 'inbound'",
+                [from],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// The newest call the agent made to the number `to` in the `within_ms` before the call `ring`
+    /// from it came in, or before `now_ms` when nothing of that call is journaled yet. One that
+    /// never rang is cleared from the journal, so it isn't one.
+    pub fn call_before(
+        &self,
+        to: &str,
+        ring: &str,
+        now_ms: u64,
+        within_ms: u64,
+    ) -> Result<Option<CallMade>> {
+        self.read_transaction(|tx| {
+            Ok(tx
+                .conn()
+                .query_row(
+                    "WITH rang(at_ms) AS (SELECT coalesce(
+                       (SELECT received_at_ms FROM inbound_journal
+                        WHERE transport = 'voice_pstn'
+                          AND json_extract(payload, '$.params.conversation_id') = ?2
+                        ORDER BY seq LIMIT 1), ?3))
+                     SELECT coalesce(json_extract(p.payload, '$.purpose'), ''),
+                       json_extract(j.receipt, '$.outcome'),
+                       (SELECT json_extract(i.payload, '$.params.conversation_id')
+                        FROM inbound_journal i
+                        WHERE i.transport = 'voice_pstn' AND i.received_at_ms >= j.attempted_at_ms
+                          AND json_extract(i.payload, '$.params.sender_external_id') = ?1
+                          AND json_extract(i.payload, '$.params.transport_meta.direction')
+                            = 'outbound'
+                        ORDER BY i.seq LIMIT 1),
+                       j.attempted_at_ms
+                     FROM rang CROSS JOIN side_effect_journal j
+                     LEFT JOIN side_effect_payloads p USING (idempotency_key)
+                     WHERE j.action = 'voice_call' AND j.status <> 'cleared'
+                       AND j.attempted_at_ms BETWEEN rang.at_ms - ?4 AND rang.at_ms
+                       AND coalesce(json_extract(p.payload, '$.to'),
+                         json_extract(j.receipt, '$.to')) = ?1
+                     ORDER BY j.attempted_at_ms DESC LIMIT 1",
+                    params![
+                        to,
+                        ring,
+                        to_i64(now_ms, "now_ms")?,
+                        to_i64(within_ms, "within_ms")?
+                    ],
+                    |r| {
+                        Ok(CallMade {
+                            purpose: r.get(0)?,
+                            outcome: r.get(1)?,
+                            session: r.get(2)?,
+                            at_ms: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
     }
 
     /// Guidance one of the agent's sessions left for another, listed in the other's timeline
