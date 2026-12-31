@@ -1,8 +1,6 @@
 import * as fs from "fs"
 import * as path from "path"
-import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
-import { withFileLock } from "../heart/file-lock"
 import { getAgentRoot, getAgentName } from "../heart/identity"
 import { capStructuredRecordString } from "../heart/session-events"
 import { emitNervesEvent } from "../nerves/runtime"
@@ -29,7 +27,7 @@ import { advanceExternalEventFromAwait, externalEventAwaitRecordPath, getExterna
 import { advanceObligation, createObligation, fulfillObligation, readVerifiedObligations, readVerifiedPendingObligations } from "../arc/obligations"
 import { parseCadenceToMs } from "../heart/daemon/cadence"
 import { hasRelationshipRole } from "../heart/product/active"
-import { awaitDoneFilePath, awaitFilePath, isLiveAwaitPeer, readAwaitDefinition, readAwaitDoneDefinition, tickedReplayFriend } from "../heart/awaiting/await-files"
+import { awaitDoneFilePath, awaitFilePath, isLiveAwaitPeer, readAwaitDefinition, readAwaitDoneDefinition, tickedReplayFriend, withAwaitDecision } from "../heart/awaiting/await-files"
 import { awaitGuest, guestById } from "./guest-tools"
 import { SELF_FRIEND_ID } from "./relationship-authorization"
 
@@ -250,13 +248,6 @@ function recentAskCount(agentRoot: string, filer: string | null | undefined, now
 
 const askOwnerInFlight = new Set<string>()
 
-// Chats and wakes can run in different processes. Serialize filing and cancellation of
-// the same name, and corrections with the owner send. Keep lock names independent of path limits.
-function withAwaitDecision(agentRoot: string, name: string, decide: () => string | Promise<string>): Promise<string> {
-  const key = createHash("sha256").update(String(name)).digest("hex")
-  return withFileLock(path.join(agentRoot, "state", "awaits", ".locks"), key, decide)
-}
-
 type Filer = { isOwner: boolean; name: string | null }
 
 /** A friend store that cannot be read makes the filer unknown, which is never the owner; it must not fail the ask. */
@@ -333,13 +324,14 @@ async function askOwnerTool(name: string, observation: string, question: unknown
     }
 
     const askedAt = new Date().toISOString()
-    const archive = archiveAwait(agentRoot, name, {
+    const close = () => archiveAwait(agentRoot, name, {
       status: "asked_owner",
       asked_at: askedAt,
       ask_question: parsed.question,
       ask_choices: parsed.choices.join(" | "),
       resolution_observation: observation.trim(),
     }, existing)
+    const archive = selfFiled(existing) ? close() : await withAwaitDecision(agentRoot, name, close)
     if (!archive.ok) return JSON.stringify({ error: `I already asked the owner. ${archive.error}`, code: "await-changed" })
     recordAsk(agentRoot, { filer: filerId, owner: filer.isOwner, name, at: askedAt, question: parsed.question })
     if (!tellsFriend || delivered(friendNotice)) fulfillAwaitObligation(agentRoot, archive.file)
@@ -660,11 +652,12 @@ async function resolveAwaitTool(args: Record<string, string>, ctx: ToolContext |
         return [advanceExternalEventFromAwait(record.recordPath, { awaitId: name, expectedVersion: record.version, expectedGeneration: record.generation })]
       })()
     : []
-  const archive = archiveAwait(agentRoot, name, {
+  const close = () => archiveAwait(agentRoot, name, {
     status: "resolved",
     resolved_at: new Date().toISOString(),
     resolution_observation: observation.trim(),
   }, existing)
+  const archive = existing.request_id ? await withAwaitDecision(agentRoot, name, close) : close()
   if (!archive.ok) return JSON.stringify({ error: archive.error, code: "await-changed", sent: delivered(alert) })
   fulfillAwaitObligation(agentRoot, archive.file)
   if (existing.request_id) clearAwaitAlertContent(agentRoot, name)
@@ -1005,7 +998,7 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
       const resolve = () => resolveAwaitTool(a, ctx, agentRoot, agentName, authorized)
       // A self wake must check the note it saw and advance the event in the same critical section.
       // Request deliveries may wait on another service; their archive checks the instance again after sending.
-      return a.verdict === "yes" && authorized && selfFiled(authorized) ? withAwaitDecision(agentRoot, a.name, resolve) : resolve()
+      return a.verdict === "yes" && authorized && !authorized.request_id ? withAwaitDecision(agentRoot, a.name, resolve) : resolve()
     },
     ax: { id: "tool:resolve_await", group: "turn-awaits", when: "Record what you saw on a scheduled check, or flag an error in your own watch when a family peer points it out.", effect: "write", errors: [
       { code: "invalid-await-name", means: "name was empty or had characters other than letters, digits, underscores and hyphens.", fix: "Call again with a name such as dentist_reply or pr-1234-merged." },

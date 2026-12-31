@@ -44,7 +44,7 @@ import { listSessionActivity, type SessionActivityRecord } from "../heart/sessio
 import { sendProactiveBlueBubblesMessageToSession } from "./bluebubbles"
 import { buildHabitTurnMessage, type PriorHabitSessionSummaryInfo } from "./habit-turn-message"
 import { buildAwaitTurnMessage } from "./await-turn-message"
-import { readAwaitDefinition, readAwaitDoneDefinition } from "../heart/awaiting/await-files"
+import { readAwaitDefinition, readAwaitDoneDefinition, withAwaitDecision } from "../heart/awaiting/await-files"
 import { parseAwaitFile, type AwaitFile } from "../heart/awaiting/await-parser"
 import { applyAwaitRuntimeState, type AwaitRuntimeState } from "../heart/awaiting/await-runtime-state"
 import {
@@ -1424,7 +1424,12 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
             throw new Error("Relationship await authority binding is missing, stale, or ambiguous: the watch changed during this check")
           }
         }
-        const assertLiveBinding = () => {
+        const closeStale = (reason: string, broken: boolean) => withAwaitDecision(agentRoot, parsedAwait!.name, () => {
+          assertSameWatch()
+          if (broken) failBrokenAwait(agentRoot, agentName, parsedAwait!.name, reason)
+          else cancelStaleAwait(agentRoot, agentName, parsedAwait!.name, reason)
+        })
+        const assertLiveBinding = async () => {
           const binding = relationshipAwaitCoordinatesValue.channel === "external-event"
             ? parsedAwait!.wake_at && hasActiveExternalEventAwait(agentName, { recordPath: relationshipAwaitCoordinatesValue.key, awaitName: parsedAwait!.name, wakeAt: parsedAwait!.wake_at })
               ? { active: true as const }
@@ -1440,13 +1445,11 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
               now: now().getTime(),
             })
           if (!binding.active) {
-            assertSameWatch()
-            if (isBrokenBindingReason(binding.reason)) failBrokenAwait(agentRoot, agentName, parsedAwait!.name, binding.reason)
-            else cancelStaleAwait(agentRoot, agentName, parsedAwait!.name, binding.reason)
+            await closeStale(binding.reason, isBrokenBindingReason(binding.reason))
             throw new Error(`Relationship await authority binding is missing, stale, or ambiguous: ${binding.reason}`)
           }
         }
-        assertLiveBinding()
+        await assertLiveBinding()
         const store = new FileFriendStore(path.join(agentRoot, "friends"))
         // An ordinary agent's own external-event Await (filed for itself on an event turn) wakes under the same
         // ordinary authority as the event turn: its own tools and self context, no relationship registry.
@@ -1464,10 +1467,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
           try {
             return await resolve()
           } catch (error) {
-            if (error instanceof StaleRelationshipAwaitError) {
-              assertSameWatch()
-              failBrokenAwait(agentRoot, agentName, parsedAwait!.name, error.reason)
-            }
+            if (error instanceof StaleRelationshipAwaitError) await closeStale(error.reason, true)
             throw error
           }
         }
@@ -1490,7 +1490,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
             authorizedContextScopes: initial.authorization.authorizedContextScopes,
             advertisedToolNames: relationshipAwaitCoordinatesValue.channel === "external-event" ? ["resolve_await"] : initial.authorization.advertisedToolNames,
             authorizeTool: async (name: string, args: Record<string, string>) => {
-              assertLiveBinding()
+              await assertLiveBinding()
               const decision = (await resolveOrCancel()).authorization.authorizeTool(name, args)
               assertSameWatch()
               return relationshipAwaitCoordinatesValue.channel !== "external-event" || name === "resolve_await"
