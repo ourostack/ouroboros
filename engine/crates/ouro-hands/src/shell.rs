@@ -548,19 +548,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_blocked_command_names_the_psyche_only_where_it_means_the_agents_own() {
-        for (guest, editors, named) in [
-            (false, false, true),
-            (false, true, false),
-            (true, false, false),
-            (true, true, false),
-        ] {
-            let told = if_blocked(guest, editors);
-            assert_eq!(told.get("psyche").is_some(), named, "{told}");
-        }
-    }
-
-    #[test]
     fn saved_output_is_measured() {
         let raw = "--- stdout ---\none\ntwo\n--- stderr ---\noops\n";
         let saved = measure_saved_output(raw);
@@ -571,5 +558,18 @@ mod tests {
         assert_eq!(size(4 << 20), "4 MiB");
         assert_eq!(size(64 << 10), "64 KiB");
         assert_eq!(size(100), "100 bytes");
+    }
+
+    #[test]
+    fn a_blocked_command_names_the_psyche_only_where_it_means_the_agents_own() {
+        for (guest, editors, named) in [
+            (false, false, true),
+            (false, true, false),
+            (true, false, false),
+            (true, true, false),
+        ] {
+            let told = if_blocked(guest, editors);
+            assert_eq!(told.get("psyche").is_some(), named, "{told}");
+        }
     }
 }
