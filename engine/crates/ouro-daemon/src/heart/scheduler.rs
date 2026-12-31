@@ -2283,9 +2283,7 @@ impl BackgroundScheduler {
                 let stopped = outcome_str == "cancelled";
                 self.close(arc, &run_session, report, move |arc| match again {
                     Some(at_ms) => arc.retry_scheduled_task(&id, &claim, at_ms).map(|_| ()),
-                    None if unanswered => {
-                        daemon.unanswered_told(arc, &key, &id, &claim, stopped)
-                    }
+                    None if unanswered => daemon.unanswered_told(arc, &key, &id, &claim, stopped),
                     None => arc
                         .complete_scheduled_task(&id, &claim, &task_outcome)
                         .map(|_| ()),
