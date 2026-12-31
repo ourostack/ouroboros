@@ -18,6 +18,7 @@ piece waste one of them.
 """
 
 import argparse
+import calendar
 import json
 import os
 import re
@@ -30,7 +31,8 @@ import time
 
 # Run from any other branch, it's a trial: it tests and says what it found under another name, and decides nothing.
 TRIAL = not re.match(r"refs/heads/(main$|gh-readonly-queue/)", os.environ.get("GITHUB_REF", ""))
-MAC, OTHERS, WHOLE = "rust-v2 on macOS" + (" (trial)" if TRIAL else ""), "rust-v2 on Linux and Windows", "rust-v2"
+# A piece has a name of its own: a Mac that still runs the tool from before there were pieces takes a pass by the old name for all of it.
+MAC, OTHERS, WHOLE = "rust-v2 on macOS, in pieces" + (" (trial)" if TRIAL else ""), "rust-v2 on Linux and Windows", "rust-v2"
 # A required check that was skipped lets a pull request land too.
 PASS = ("SUCCESS", "SKIPPED")
 # At most this many pull requests land at once: `max_entries_to_merge` in the queue's settings.
@@ -44,6 +46,7 @@ PIECES = 8
 IN_LINE = 3 * PIECES
 # The tests' temporary files, new for each build. Short, because a Mac's socket paths can't be long.
 SCRATCH = "/tmp/queued-build/"
+STAYS = 240  # minutes a Mac goes on taking pieces
 LOOK = 60  # seconds between looks at whether the build being tested is still queued
 WAIT = 30  # seconds between looks at whether the queue changed, for a Mac with nothing to test
 LOOK_ANYWAY = 300  # and between full looks, which cost more of what a workflow may ask GitHub in an hour
@@ -141,7 +144,9 @@ def pick(builds):
     alike = lambda i: [j for j in range(len(builds)) if engine[j] == engine[i]]
     passed = lambda i, k: any(views[k][j]["passed_at"] for j in alike(i))
     going = lambda i, k: any(views[k][j]["going"] for j in alike(i))
-    failed = lambda i, k: 0 if passed(i, k) else views[k][i]["failed"]
+    # When a later one passed the piece, that one can take this along, so a failure here holds nothing up.
+    settled = lambda i, k: passed(i, k) or views[k][i]["failed"] and any(passed(j, k) and not builds[j]["out"] for j in reach if j > i)
+    failed = lambda i, k: 0 if settled(i, k) else views[k][i]["failed"]
     for i in reach:
         for k in range(PIECES):
             if failed(i, k) == 1 and not going(i, k) and not builds[i]["out"]:
@@ -152,7 +157,7 @@ def pick(builds):
     for i in reach:
         if builds[i]["out"] or broken is not None and (i >= broken or not all(passed(i, k) for k in culprits)):
             continue
-        busy = [k for k in range(PIECES) if passed(i, k) or going(i, k) or failed(i, k)]
+        busy = [k for k in range(PIECES) if settled(i, k) or going(i, k) or failed(i, k)]
         if busy and len(busy) < PIECES:
             begun.append((len(busy), i, next(k for k in range(PIECES) if k not in busy)))
     if begun:
@@ -161,13 +166,13 @@ def pick(builds):
     return min(options, default=None)
 
 
-def wanted(builds):
-    """How many more Macs would have something to test now."""
-    builds, count = [{**b, "pieces": [dict(p) for p in b["pieces"]]} for b in builds], 0
-    while count < IN_LINE and (found := pick(builds)):
-        builds[found[0]]["pieces"][found[1]]["going"] = True
-        count += 1
-    return count
+def picks(builds, most):
+    """What the next so many Macs would each test, in order."""
+    builds, found = [{**b, "pieces": [dict(p) for p in b["pieces"]]} for b in builds], []
+    while len(found) < most and (one := pick(builds)):
+        builds[one[0]]["pieces"][one[1]]["going"] = True
+        found.append(one)
+    return found
 
 
 def at_fault(builds):
@@ -192,16 +197,16 @@ def api(path, *more):
 
 REPO = lambda: f"repos/{os.environ['GITHUB_REPOSITORY']}"
 # Every check of these names on a commit, also the ones a later one replaced. Asked for one by one they'd take most of what a
-# workflow's token may ask in an hour. Each is asked for in two ways: suites found by a check's name leave out the checks that
-# workflow jobs make, and `main` has more suites than one answer holds. Seen on 31 December 2026 (#5604).
-RUNS = "checkRuns(first:60,filterBy:{checkName:%s,checkType:ALL}){nodes{databaseId status conclusion completedAt title externalId}}"
+# workflow's token may ask in an hour. The two this tool writes are found by their name. Suites found by a check's name leave out the
+# checks that workflow jobs make, so that half is looked for in all of a build's suites. Seen on 31 December 2026 (#5604).
+RUNS = "checkRuns(first:60,filterBy:{checkName:%s,checkType:ALL}){nodes{databaseId status conclusion startedAt completedAt title externalId}}"
 HALVES = ("mac", "others", "whole")
 
 
 def checks_query():
     names = {half: json.dumps(name) for half, name in zip(HALVES, (MAC, OTHERS, WHOLE))}
-    named = " ".join(f"{half}:checkSuites(first:10,filterBy:{{appId:15368,checkName:{name}}}){{nodes{{{half}:{RUNS % name}}}}}" for half, name in names.items())
-    return f"{named} any:checkSuites(first:30,filterBy:{{appId:15368}}){{nodes{{{' '.join(f'{half}:{RUNS % name}' for half, name in names.items())}}}}}"
+    named = " ".join(f"{half}:checkSuites(first:10,filterBy:{{appId:15368,checkName:{names[half]}}}){{nodes{{{half}:{RUNS % names[half]}}}}}" for half in ("mac", "whole"))
+    return f"{named} any:checkSuites(first:30,filterBy:{{appId:15368}}){{nodes{{others:{RUNS % names['others']}}}}}"
 
 
 def checks(commit):
@@ -234,15 +239,15 @@ def tested(commit):
     return run("git", "ls-tree", commit, "--", *TESTED)
 
 
-def alive(check):
-    """Whether the job that wrote this check is still on its Mac."""
-    return api(f"{REPO()}/actions/jobs/{check['externalId'].split(':')[0]}")["status"] != "completed"
+def macs(status, branch=None):
+    """The runs that have a Mac now, or wait for one."""
+    branch = branch or os.environ.get("ASK_FROM") or os.environ["GITHUB_REF_NAME"]
+    return api(f"{REPO()}/actions/workflows/rust-v2-macos.yml/runs?status={status}&event=workflow_dispatch&branch={branch}&per_page=100")["workflow_runs"]
 
 
 def of_piece(checks, piece):
-    """The checks that speak for this piece. One that names no piece is from a Mac that ran them all, and one that counts another
-    number of pieces, from before that number changed, says nothing."""
-    return [c for c in checks if c["externalId"].partition(":")[2] in ("", f"{piece + 1}/{PIECES}")]
+    """The checks that speak for this piece. One that counts another number of pieces, from before that changed, says nothing."""
+    return [c for c in checks if (c["externalId"] or "").partition(":")[2] == f"{piece + 1}/{PIECES}"]
 
 
 def fetch(*oids):
@@ -265,7 +270,7 @@ def cant_land(b):
 def read():
     builds, lately = commits(), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 30 * 60))
     fetch(*(b["commit"] for b in builds))
-    ahead = None
+    ahead, here = None, {str(r["id"]) for r in macs("in_progress")}
     for b in builds:
         b["tested"] = tested(b["commit"])
         b["same"], ahead = b["tested"] == ahead, b["tested"]
@@ -273,10 +278,12 @@ def read():
         b["pieces"] = []
         for k in range(PIECES):
             own = of_piece(b["mac"], k)
-            failures = [c["completedAt"] for c in own if c["conclusion"] == "NEUTRAL"]
-            last = max(failures, default="")
-            b["pieces"].append({"mac_passed_at": max((c["completedAt"] for c in own if c["conclusion"] in PASS), default=""), "failed": len(failures), "failed_at": min(failures, default=""),
-                                "failed_last": last, "failed_lately": last > lately, "going": any(c["status"] != "COMPLETED" and alive(c) for c in own)})
+            failures = [c for c in own if c["conclusion"] == "NEUTRAL"]
+            last = max((c["completedAt"] for c in failures), default="")
+            b["pieces"].append({"mac_passed_at": max((c["completedAt"] for c in own if c["conclusion"] in PASS), default=""), "failed": len(failures), "failed_at": min((c["completedAt"] for c in failures), default=""),
+                                # From its start: one that began before the build ahead passed says nothing about what that pass shows.
+                                "failed_last": max((c["startedAt"] for c in failures), default=""), "failed_lately": last > lately,
+                                "going": any(c["status"] != "COMPLETED" and c["externalId"].split(":")[0] in here for c in own)})
         b["out"] = any(c["conclusion"] not in (None, "SUCCESS") for c in b["others"][-1:]) or cant_land(b)
     return whole(builds)
 
@@ -298,7 +305,7 @@ def post(commit, name, status, conclusion=None, title="", summary="", job=None, 
     if conclusion:
         fields += ["-f", f"conclusion={conclusion}"]
     if job:
-        fields += ["-f", f"external_id={job}{piece}", "-f", f"details_url=https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}/job/{job}"]
+        fields += ["-f", f"external_id={os.environ['GITHUB_RUN_ID']}{piece}", "-f", f"details_url=https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}/job/{job}"]
     return api(f"{REPO()}/check-runs{f'/{check}' if check else ''}", *fields)["id"]
 
 
@@ -394,10 +401,13 @@ def test(commit, command, log, piece):
     return going.returncode == 0
 
 
-def stays():
-    """Whether this Mac waits for more, with nothing to test now: the newest ones do, as many as one build has pieces."""
-    runs = api(f"{REPO()}/actions/workflows/rust-v2-macos.yml/runs?status=in_progress&event=workflow_dispatch&per_page=100")["workflow_runs"]
-    return int(os.environ["GITHUB_RUN_ID"]) in sorted((r["id"] for r in runs), reverse=True)[:PIECES]
+def turn(builds):
+    """This Mac's place among those with nothing to test, longest here first, and how many there are. Each takes the piece at its own
+    place, so Macs that look at the same moment don't take the same one."""
+    busy = {c["externalId"].split(":")[0] for b in builds for c in b["mac"] if c["status"] != "COMPLETED"}
+    idle = sorted(r["id"] for r in macs("in_progress") if str(r["id"]) not in busy)
+    me = int(os.environ["GITHUB_RUN_ID"])
+    return (idle.index(me) if me in idle else len(idle)), len(idle)
 
 
 def work(minutes, command):
@@ -407,21 +417,35 @@ def work(minutes, command):
         if time.monotonic() > end:
             print("This Mac's time is up. Another takes the rest.")
             return
-        builds = read()
-        reconcile(builds)
-        found = pick(builds)
-        if found is None:
-            if not stays():
+        try:
+            builds = read()
+            reconcile(builds)
+            place, idle = turn(builds)
+        except Exception as error:  # a Mac took most of an hour to come, so it outlasts GitHub not answering
+            print(f"couldn't look at the queue: {error}; again in {LOOK_ANYWAY} s", file=sys.stderr)
+            time.sleep(LOOK_ANYWAY)
+            continue
+        found = picks(builds, place + 1)[place:]
+        if not found:
+            # One build's worth of Macs waits for the next. Those that came last have the most time left.
+            if idle - place > PIECES:
                 print("Nothing needs this Mac now.")
                 return
-            places, again = [b["commit"] for b in builds], time.monotonic() + LOOK_ANYWAY
-            while time.monotonic() < again and [b["commit"] for b in commits(just_places=True)] == places:
+            places, until = [b["commit"] for b in builds], time.monotonic() + LOOK_ANYWAY
+            while time.monotonic() < until:
                 time.sleep(WAIT)
+                try:
+                    if [b["commit"] for b in commits(just_places=True)] != places:
+                        break
+                except Exception as error:
+                    print(f"couldn't look at the queue: {error}", file=sys.stderr)
             continue
         show(builds)
-        if shutil.disk_usage(".").free < 10 * 2**30:
+        b, part = builds[found[0][0]], f"{found[0][1] + 1}/{PIECES}"
+        # What's wrong with one Mac's own files mustn't fail a build twice.
+        again = any(c["conclusion"] == "NEUTRAL" and c["externalId"] == f"{os.environ['GITHUB_RUN_ID']}:{part}" for c in b["mac"])
+        if again or shutil.disk_usage(".").free < 10 * 2**30:
             shutil.rmtree("engine/target", ignore_errors=True)
-        b, part = builds[found[0]], f"{found[1] + 1}/{PIECES}"
         name = f"#{b['number']}" if b["number"] else "main"
         job = this_job()
         check = post(b["commit"], MAC, "in_progress", title=f"Piece {part} is on a Mac now", job=job, piece=f":{part}")
@@ -439,22 +463,31 @@ def work(minutes, command):
             post(b["commit"], MAC, "completed", "neutral", f"Piece {part} failed, cause not known yet", what, check=check, job=job, piece=f":{part}")
 
 
-def ask(builds):
-    """How many Macs to ask for: one for each piece that has none, and enough that one build's worth is always here or on its way.
-    One with under an hour and a half left doesn't count for that, since the next may take an hour to come."""
-    runs = {status: api(f"{REPO()}/actions/workflows/rust-v2-macos.yml/runs?status={status}&event=workflow_dispatch&per_page=100")["workflow_runs"] for status in ("queued", "pending", "in_progress")}
-    in_line, here = len(runs["queued"]) + len(runs["pending"]), runs["in_progress"]
-    idle = len(here) - sum(p["going"] for b in builds for p in b["pieces"])
-    fresh = sum(r["run_started_at"] > time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 150 * 60)) for r in here)
-    more = max(wanted(builds) - max(idle, 0) - in_line, PIECES - fresh - in_line, 0)
-    return min(more, max(IN_LINE - in_line, 0)), in_line
+def minutes_here(run):
+    """How long this run has had its Mac."""
+    began = [j["started_at"] for j in api(f"{REPO()}/actions/runs/{run['id']}/jobs")["jobs"] if j["status"] == "in_progress"]
+    return (time.time() - calendar.timegm(time.strptime(began[0], "%Y-%m-%dT%H:%M:%SZ"))) / 60 if began else 0
+
+
+def ask(builds, commit):
+    """How many Macs to ask for, and how many are in line already. A build asks only for the pieces it needs itself, because all of them
+    ask at the same moment when the queue starts again. The first one, and the look every 15 minutes (`commit` is None), also keep one
+    build's worth here or on their way. A Mac with under an hour and a half left doesn't count for that: the next takes an hour."""
+    here, in_line = macs("in_progress"), len(macs("queued")) + len(macs("pending"))
+    idle = max(len(here) - sum(p["going"] for b in builds for p in b["pieces"]), 0)
+    needed = picks(builds, IN_LINE)
+    without = needed[idle + in_line:]  # the Macs that are here or on their way take the first
+    more = sum(commit in (None, builds[place]["commit"]) for place, _ in without)
+    if commit is None or len(builds) > 1 and builds[1]["commit"] == commit:
+        more = max(more, more + PIECES - len(without) - in_line - sum(minutes_here(r) < STAYS - 90 for r in here))
+    return max(min(more, IN_LINE - in_line), 0), in_line
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("what", choices=["work", "settle", "ask"])
     parser.add_argument("--commit")
-    parser.add_argument("--minutes", type=int, default=240)
+    parser.add_argument("--minutes", type=int, default=STAYS)
     parser.add_argument("command", nargs="*")
     args = parser.parse_args()
     if args.what == "work":
@@ -467,7 +500,7 @@ def main():
                 settle(b, builds)
     else:
         reconcile(builds)
-        more, in_line = ask(builds)
+        more, in_line = ask(builds, args.commit)
         print(f"{in_line} in line for a Mac, {more} more asked for.")
         for _ in range(more):
             run("gh", "workflow", "run", "rust-v2-macos.yml", "--repo", os.environ["GITHUB_REPOSITORY"], "--ref", os.environ["ASK_FROM"])

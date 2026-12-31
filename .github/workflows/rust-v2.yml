@@ -592,7 +592,8 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           ASK_FROM: main
-        run: python3 engine/tools/queue_macos.py ask
+          COMMIT: ${{ github.event.merge_group.head_sha }}
+        run: python3 engine/tools/queue_macos.py ask --commit "$COMMIT"
 
   # Says `rust-v2` for this build when a Mac has passed the same engine already, or when it failed above. Otherwise the Mac
   # that passes it says so, whichever build asked for that Mac.
