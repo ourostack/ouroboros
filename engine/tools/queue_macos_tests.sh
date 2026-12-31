@@ -22,8 +22,21 @@ export RUSTFLAGS="-C debuginfo=0" OURO_SIM_SEEDS=16
 export RUST_TEST_THREADS=12
 # engine/rust-toolchain.toml pins the exact toolchain and its components.
 rustup show active-toolchain || rustup toolchain install
+# PIECE is k/n: queue_macos.py cuts one build's tests into n pieces, so n Macs share them. The last piece is what isn't an ordinary
+# test, and cargo-nextest cuts the rest by each test's name, so together the others run every one of them once. Without PIECE this
+# runs them all.
+piece="${PIECE:-}"
+if [ -n "$piece" ] && [ "${piece%/*}" != "${piece#*/}" ]; then
+  cargo nextest run --workspace --locked --no-fail-fast --test-threads 12 --status-level fail --final-status-level fail \
+    --partition "hash:${piece%/*}/$((${piece#*/} - 1))"
+  exit
+fi
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --locked --workspace
+if [ -n "$piece" ]; then
+  cargo test --locked --workspace --doc
+else
+  cargo test --locked --workspace
+fi
 # Only this test uses SQLite's file layer that doesn't sync. A target of its own keeps that SQLite out of the other builds.
 cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"' test --locked -p ouro-arc --target-dir target/arc-opening-no-sync \
   --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked -- --ignored --exact
