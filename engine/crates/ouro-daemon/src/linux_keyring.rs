@@ -295,14 +295,17 @@ mod tests {
     const ACCOUNT: &str = "providers/anthropic";
 
     /// A `secret-tool` that keeps one item in a file. While `refuse` exists it has no D-Bus, and
-    /// while `locked` exists it answers as gnome-keyring does when locked.
+    /// while `locked` exists it answers as gnome-keyring does when locked. While `slow` exists it
+    /// doesn't answer in time.
     fn keyring(dir: &Path) -> LinuxKeyring {
         let tool = dir.join("secret-tool");
         let held = dir.join("held");
         let refuse = dir.join("refuse");
         let locked = dir.join("locked");
+        let slow = dir.join("slow");
         let script = format!(
             r#"#!/bin/sh
+[ -e '{slow}' ] && exec sleep 5
 [ -e '{refuse}' ] && {{ echo 'Cannot autolaunch D-Bus' >&2; exit 1; }}
 if [ -e '{locked}' ]; then
   case "$1" in
@@ -320,7 +323,8 @@ esac
 "#,
             held = held.display(),
             refuse = refuse.display(),
-            locked = locked.display()
+            locked = locked.display(),
+            slow = slow.display()
         );
         // Written by a child: a file this process has open for writing can be inherited by another
         // test's child, and Linux then refuses to run it.
@@ -563,6 +567,31 @@ esac
         std::fs::remove_file(dir.path().join("held")).unwrap();
         std::fs::write(&away, "").unwrap();
         assert!(look().unwrap().is_none(), "a locked keyring without one");
+    }
+
+    #[test]
+    fn a_turn_refused_the_vaults_key_takes_its_repair_from_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = keyring(dir.path());
+        kept.set(SERVICE, ACCOUNT, "sk-here").unwrap();
+        std::fs::write(dir.path().join("locked"), "").unwrap();
+        let agent = agent(kept);
+        let used = agent.resolve("anthropic", &Default::default()).unwrap();
+        assert_eq!(used.secret.as_str(), "sk-vault");
+        let look = || agent.read_kept("anthropic", crate::providers::LOOK_AGAIN);
+        assert!(look().unwrap().is_none(), "the retry goes on to the vault");
+        assert_eq!(agent.vault_instead().len(), 1);
+        std::fs::remove_file(dir.path().join("locked")).unwrap();
+        assert_eq!(look().unwrap().unwrap().secret.as_str(), "sk-here");
+    }
+
+    #[test]
+    fn a_keyring_that_does_not_answer_in_time_may_hold_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = keyring(dir.path());
+        std::fs::write(dir.path().join("slow"), "").unwrap();
+        let soon = Instant::now() + std::time::Duration::from_millis(200);
+        assert_eq!(kept.unseen(SERVICE, ACCOUNT, soon), Some(Unseen::Slow));
     }
 
     #[test]

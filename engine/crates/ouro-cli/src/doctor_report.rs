@@ -150,15 +150,7 @@ pub(super) fn report_with(
         data["ok"] = json!(false);
     }
     crate::doctor_fix::add_findings(&mut data, &unoffered);
-    // The daemon says which it uses. With none running, this look says which one would.
-    let instead = match &status {
-        Some(live) => serde_json::from_value(live["vault_instead"].clone()).unwrap_or_default(),
-        None => daemon.credentials().vault_instead(),
-    };
-    let instead: Vec<_> = instead
-        .iter()
-        .map(|v| vault_instead_finding(daemon.bundle().root(), v))
-        .collect();
+    let instead = vault_instead_findings(daemon, status.as_ref());
     crate::doctor_fix::add_findings(&mut data, &instead);
     let lane = |l: &ouro_mind::Lane| json!({"provider": l.provider, "model": l.model, "complete": l.is_complete()});
     let agent_cfg = &daemon.bundle().agent;
@@ -416,6 +408,23 @@ pub(crate) fn database_lock(root: &std::path::Path) -> Option<(u32, bool)> {
 /// The agent works on the vault's credential, so this turns nothing red.
 const VAULT_INSTEAD: &str = "credential_from_vault_instead";
 
+/// The running daemon says which it uses, whatever this shell can read. With none running, what was
+/// read here says which one an agent would use.
+pub(crate) fn vault_instead_findings(daemon: &Daemon, live: Option<&Value>) -> Vec<Diagnostic> {
+    live.map_or_else(
+        || daemon.credentials().vault_instead(),
+        agents_vault_instead,
+    )
+    .iter()
+    .map(|v| vault_instead_finding(daemon.bundle().root(), v))
+    .collect()
+}
+
+/// What the running agent uses from its vault because its machine's own couldn't be read.
+pub(crate) fn agents_vault_instead(live: &Value) -> Vec<ouro_daemon::VaultInstead> {
+    serde_json::from_value(live["vault_instead"].clone()).unwrap_or_default()
+}
+
 fn vault_instead_finding(root: &Path, v: &ouro_daemon::VaultInstead) -> Diagnostic {
     Diagnostic::new(
         if v.only_maybe {
@@ -429,18 +438,27 @@ fn vault_instead_finding(root: &Path, v: &ouro_daemon::VaultInstead) -> Diagnost
             v.provider, v.why
         ),
         RepairActor::HumanChoice,
-        vault_instead_repair(root, &v.provider),
+        vault_instead_repair(root, v),
     )
 }
 
 /// How to settle which of the two credentials is used.
-pub(crate) fn vault_instead_repair(root: &Path, provider: &str) -> String {
+pub(crate) fn vault_instead_repair(root: &Path, v: &ouro_daemon::VaultInstead) -> String {
     let bundle = shell_word(&root.display().to_string());
+    // A host like this may have nowhere to keep it, and would be told to run this again.
+    let needs = if v.only_maybe {
+        format!(" (it can be kept here only with {KEEPS_ONE})")
+    } else {
+        String::new()
+    };
     format!(
-        "to keep using the vault's, run `{TOOL_NAME} auth --provider {} --from-vault --replace --bundle {bundle}`; to use this machine's, make it readable (unlock its keyring), then run `{TOOL_NAME} restart --bundle {bundle}`",
-        crate::named(provider)
+        "to keep using the vault's, run `{TOOL_NAME} auth --provider {} --from-vault --replace --bundle {bundle}`{needs}; to use this machine's, make it readable (unlock its keyring), then run `{TOOL_NAME} restart --bundle {bundle}`",
+        crate::named(&v.provider)
     )
 }
+
+/// What lets a Linux machine keep a credential.
+pub(crate) const KEEPS_ONE: &str = "a working keyring or a readable `/etc/machine-id`";
 
 /// A credential nothing stores is only a finding when a running daemon lacks it too: a daemon
 /// handed one at `up` serves on it, and with none running there is nothing to say yet.

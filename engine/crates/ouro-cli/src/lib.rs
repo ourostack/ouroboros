@@ -63,7 +63,6 @@ use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
 use ouro_daemon::control_api::{Startup, TurnStream};
 use ouro_daemon::credentials::{
     CredentialError, CredentialLookup, CredentialManager, CredentialSource, SECOND_COPILOT,
-    VaultInstead,
 };
 use ouro_daemon::heart::launchd;
 use ouro_daemon::nerves::surface_usage::{
@@ -3774,8 +3773,14 @@ fn auth_from_vault(
     let told = ToldDaemon::tell(root, provider);
     let unasked = creds.vault_instead().iter().any(|v| v.provider == provider);
     let took = match source {
-        CredentialSource::Vault if unasked && replace => {
-            "is read from the agent's vault here, because the keyring couldn't be asked and the credential couldn't be kept in a sealed file either; if the keyring holds an older one, the agent uses that once it can be asked".to_string()
+        // Keeping it here was tried.
+        CredentialSource::Vault
+            if unasked && (replace || !ouro_vault::takes_api_key(provider)) =>
+        {
+            format!(
+                "is read from the agent's vault here, because the keyring couldn't be asked and the credential couldn't be kept in a sealed file either; if the keyring holds an older one, the agent uses that once it can be asked, and {} lets this machine keep the vault's",
+                doctor_report::KEEPS_ONE
+            )
         }
         CredentialSource::Vault if unasked => {
             "is read from the agent's vault here, because the keyring couldn't be asked; if the keyring holds one, a running agent may use that instead, and `--replace` makes it use the vault's".to_string()
@@ -4131,25 +4136,26 @@ fn run_auth(
 
     // Default or --check: inspect status without revealing any secret value.
     let status = creds.status(provider, allow_env);
-    // The agent keeps the vault's in use after this machine's can be read again.
-    let agents = if status.configured && status.vault_instead.is_none() {
-        live_status_for(root).and_then(|live| {
-            let all = serde_json::from_value::<Vec<VaultInstead>>(live["vault_instead"].clone());
-            all.ok()?.into_iter().find(|v| v.provider == provider)
-        })
-    } else {
-        None
-    };
-    let instead = match (&status.vault_instead, &agents) {
+    // A running agent looked from its own place and time, so only it knows which one it uses.
+    let live = live_status_for(root);
+    let agents = live.as_ref().and_then(|live| {
+        let mut all = doctor_report::agents_vault_instead(live).into_iter();
+        all.find(|v| v.provider == provider)
+    });
+    let instead = match (&agents, &status.vault_instead) {
         (Some(v), _) => format!(
-            " This machine's own couldn't be read ({}), and may be newer: {}.",
-            v.why,
-            doctor_report::vault_instead_repair(root, provider)
-        ),
-        (None, Some(v)) => format!(
             " The running agent uses the vault's, because this machine's own couldn't be read when it looked ({}), and may be newer: {}.",
             v.why,
-            doctor_report::vault_instead_repair(root, provider)
+            doctor_report::vault_instead_repair(root, v)
+        ),
+        (None, Some(v)) if live.is_some() => format!(
+            " This command couldn't read this machine's own ({}), so it shows the vault's. The running agent doesn't say it uses the vault's instead.",
+            v.why
+        ),
+        (None, Some(v)) => format!(
+            " This machine's own couldn't be read ({}), and may be newer: {}.",
+            v.why,
+            doctor_report::vault_instead_repair(root, v)
         ),
         (None, None) => String::new(),
     };
@@ -7807,41 +7813,97 @@ pub(crate) mod tests {
 
     #[test]
     fn a_check_says_when_the_vaults_is_used_because_this_machines_cant_be_read() {
-        struct Shut;
-        impl ouro_daemon::KeychainBackend for Shut {
-            fn get(&self, _: &str, _: &str) -> Result<Option<String>, String> {
-                Err("fixture is shut".into())
-            }
-            fn set(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
-                Err("fixture is shut".into())
-            }
-            fn delete(&self, _: &str, _: &str) -> Result<(), String> {
-                Err("fixture is shut".into())
-            }
-            fn backend_name(&self) -> &'static str {
-                "shut"
-            }
-        }
         let dir = tempfile::tempdir().unwrap();
-        let from_vault = |_: &str| Ok(Some(zeroize::Zeroizing::new("dummy-vault".to_string())));
-        let check = |creds: CredentialManager| {
-            let creds = creds.with_provider_vault(Arc::new(from_vault));
-            auth(&creds, dir.path(), &["anthropic", "--check"], "")
+        let from_vault = |_: &str| Ok(Some(Zeroizing::new("dummy-vault".to_string())));
+        let shut = || {
+            keychain_only()
+                .with_keychain(Arc::new(Shut))
+                .with_provider_vault(Arc::new(from_vault))
         };
-        let said = check(keychain_only().with_keychain(Arc::new(Shut)));
-        assert_eq!(said["exit"], EXIT_DONE);
-        assert_eq!(said["data"]["configured"], true);
+        let open = || {
+            let creds = keychain_only();
+            creds.store("anthropic", "dummy-here").unwrap();
+            creds.with_provider_vault(Arc::new(from_vault))
+        };
+        let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+        let agent = json!({"name": "ada", "outward": lane, "inner": lane});
+        let bundle = |name: &str| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+            root
+        };
+        let check = |creds, root: &Path| {
+            let said = auth(&creds, root, &["anthropic", "--check"], "");
+            assert_eq!(said["exit"], EXIT_DONE);
+            assert!(!said.to_string().contains("dummy-"), "{said}");
+            said
+        };
+        let advice = "--from-vault --replace";
+
+        let said = check(shut(), &bundle("stopped.ouro"));
         assert_eq!(said["data"]["source"], "vault");
         assert_eq!(said["data"]["vault_instead"]["why"], "fixture is shut");
         let text = said["text"].as_str().unwrap();
-        for part in ["fixture is shut", "may be newer", "--from-vault --replace"] {
+        for part in ["fixture is shut", "may be newer", advice] {
             assert!(text.contains(part), "{part}: {text}");
         }
-        assert!(!said.to_string().contains("dummy-vault"));
-
-        let quiet = check(keychain_only());
-        assert_eq!(quiet["data"]["source"], "vault");
+        let quiet = check(open(), &bundle("stopped.ouro"));
         assert!(quiet["data"].get("vault_instead").is_none(), "{quiet}");
+        assert!(
+            !quiet["text"].as_str().unwrap().contains("vault"),
+            "{quiet}"
+        );
+
+        // Which one a running agent uses is the agent's to say, whatever this shell can read.
+        for (agents, shell, uses_vaults) in [(shut(), open(), true), (open(), shut(), false)] {
+            let root = bundle(&format!("{uses_vaults}.ouro"));
+            agents
+                .resolve("anthropic", &CredentialLookup::default())
+                .unwrap();
+            let daemon = Daemon::open(&root)
+                .unwrap()
+                .with_credentials(Arc::new(agents));
+            let daemon = Arc::new(daemon);
+            let config = ControlConfig::default();
+            let _server =
+                ControlServer::start(daemon, Arc::new(SyntheticModel), None, config).unwrap();
+            let said = check(shell, &root);
+            let text = said["text"].as_str().unwrap();
+            assert_eq!(text.contains(advice), uses_vaults, "{text}");
+            assert_eq!(text.contains("running agent uses the vault's"), uses_vaults);
+            let agents = said["data"].get("agent_vault_instead");
+            assert_eq!(agents.is_some(), uses_vaults, "{said}");
+
+            let live = live_status_for(&root).unwrap();
+            let own = bundle(&format!("{uses_vaults}-doctor.ouro"));
+            let other = if uses_vaults { open() } else { shut() };
+            other
+                .resolve("anthropic", &CredentialLookup::default())
+                .unwrap();
+            let doctor = Daemon::open(&own)
+                .unwrap()
+                .with_credentials(Arc::new(other));
+            let found = |live| doctor_report::vault_instead_findings(&doctor, live).len();
+            assert_eq!(found(Some(&live)), usize::from(uses_vaults));
+            assert_eq!(found(None), usize::from(!uses_vaults));
+        }
+    }
+
+    struct Shut;
+    impl ouro_daemon::KeychainBackend for Shut {
+        fn get(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            Err("fixture is shut".into())
+        }
+        fn set(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            Err("fixture is shut".into())
+        }
+        fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("fixture is shut".into())
+        }
+        fn backend_name(&self) -> &'static str {
+            "shut"
+        }
     }
 
     #[test]

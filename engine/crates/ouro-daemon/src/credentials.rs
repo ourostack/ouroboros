@@ -1704,6 +1704,7 @@ impl CredentialManager {
     /// `None`, when it keeps none, lets a retry take the vault's: a busy Mac can be slow to answer,
     /// a locked keyring shows nothing, and the vault's copy may be older than the one it holds. A
     /// keyring that can't be asked at all is one a host never had, and that host has only its vault.
+    /// `None` too when the one it had was the vault's because the keyring is locked.
     pub(crate) fn read_kept(
         &self,
         provider: &str,
@@ -1728,6 +1729,10 @@ impl CredentialManager {
         if kept.is_none() {
             let unseen = self.keychain.unseen(&service, &item, deadline);
             self.note_unseen(provider, unseen.clone());
+            // The one refused was the vault's already, so its repair may be there too.
+            if self.from_vault().contains(provider) {
+                return Ok(None);
+            }
             if let Some(why @ (Unseen::Locked | Unseen::Slow | Unseen::Failed(_))) = unseen {
                 return Err(unread(why.to_string()));
             }
