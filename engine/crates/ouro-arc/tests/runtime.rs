@@ -1989,6 +1989,7 @@ fn side_effect_payload_approval_identity_is_atomic_write_once_and_upgrades_v3() 
              CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
              CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
              CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload, received_at_ms);
+             CREATE TABLE side_effect_journal (attempted_at_ms, resolved_at_ms);
              PRAGMA user_version = 3;",
         )
         .unwrap();
@@ -3050,6 +3051,7 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
              CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
              CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
              CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload, received_at_ms);
+             CREATE TABLE side_effect_journal (attempted_at_ms, resolved_at_ms);
              PRAGMA user_version = 5;",
         )
         .unwrap();
@@ -3142,6 +3144,7 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
              CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
              CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
              CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload, received_at_ms);
+             CREATE TABLE side_effect_journal (attempted_at_ms, resolved_at_ms);
              PRAGMA user_version = 6;",
         )
         .unwrap();
@@ -3539,6 +3542,7 @@ fn concurrent_v6_to_v7_migration_never_clobbers_reconciled_or_fresh_v7_authorita
              CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
              CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
              CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload, received_at_ms);
+             CREATE TABLE side_effect_journal (attempted_at_ms, resolved_at_ms);
              PRAGMA user_version = 6;",
         )
         .unwrap();
@@ -3618,6 +3622,7 @@ fn concurrent_v6_to_v7_migration_never_clobbers_reconciled_or_fresh_v7_authorita
              CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
              CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
              CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload, received_at_ms);
+             CREATE TABLE side_effect_journal (attempted_at_ms, resolved_at_ms);
              PRAGMA user_version = 6;",
         )
         .unwrap();
