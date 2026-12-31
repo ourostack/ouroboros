@@ -2527,9 +2527,10 @@ fn a_call_has_the_same_key_whenever_the_same_message_is_worked_on() {
 }
 
 #[test]
-fn a_message_has_the_same_key_however_its_line_is_worded() {
+fn a_message_has_the_same_key_however_its_lines_are_worded() {
     let key = |tool: &str, line: &str| {
-        let input = json!({"as_said": line, "text": "Dinner is at 7."});
+        let menu = json!({"as_seen": line, "path": "/menu.png"});
+        let input = json!({"as_said": line, "attachments": [menu], "text": "Dinner is at 7."});
         let rig = Rig::new(Scripted::new(vec![
             calls(&[("a", tool, input)]),
             say("done"),
