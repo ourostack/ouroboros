@@ -213,6 +213,9 @@ pub struct CommandSpec {
     pub cwd: PathBuf,
     /// The child sees exactly these variables plus a minimal `PATH`.
     pub env: Vec<(String, String)>,
+    /// The Windows foreground turn's deadline, including AppContainer admission.
+    #[cfg(windows)]
+    pub deadline: Option<std::time::Instant>,
     /// Stable container name so a later process can kill the container; ignored natively.
     pub container_name: Option<String>,
     #[cfg(windows)]
@@ -226,6 +229,8 @@ impl CommandSpec {
             args: args.iter().map(|a| a.to_string()).collect(),
             cwd: cwd.into(),
             env: Vec::new(),
+            #[cfg(windows)]
+            deadline: None,
             container_name: None,
             #[cfg(windows)]
             windows_shell_source: None,

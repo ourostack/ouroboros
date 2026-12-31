@@ -340,6 +340,10 @@ jobs:
         if: matrix.slice == 1
         run: cargo fmt --all --check
 
+      - name: Run the default-trust shell in a disposable AppContainer
+        if: matrix.os == 'windows-latest' && matrix.part == 'rest'
+        run: cargo test --locked --no-fail-fast -p ouro-sandbox -p ouro-hands -p ouro-cli windows_shell -- --ignored
+
       - name: Clippy
         if: matrix.slice == 1
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

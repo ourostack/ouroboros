@@ -136,9 +136,9 @@ pub use heart::scheduler::{
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
 };
-#[cfg(windows)]
-pub use ouro_sandbox::observe_foreground_exit;
 pub use ouro_sandbox::{booted_at, holds_lock, stop_foreground, stop_if_told, watch_for_stop};
+#[cfg(windows)]
+pub use ouro_sandbox::{install_windows_shell, observe_foreground_exit, uninstall_windows_shell};
 pub use ouro_sense_sdk::ActionName;
 pub use proprioception::now_board::{SessionWith, who_sessions_are_with};
 pub use providers::{
@@ -3104,7 +3104,8 @@ impl Daemon {
     }
 
     pub fn sandbox(&self) -> &Arc<Sandbox> {
-        self.sandbox.get_or_init(|| Arc::new(Sandbox::detect()))
+        self.sandbox
+            .get_or_init(|| Arc::new(Sandbox::for_bundle(self.bundle().root())))
     }
 
     pub fn telemetry_sink(&self) -> Arc<dyn TelemetrySink> {
@@ -4016,10 +4017,18 @@ impl Daemon {
             "plugin_diagnostics": plugin_problems,
             "skill_notes": self.extensions().skill_notes,
             "mcp_diagnostics": self.mcp_tools.diagnostics(),
-            "sandbox": self.sandbox().capabilities().to_json(),
+            "sandbox": self.sandbox().current_capabilities().to_json(),
             "summary": counts(&diagnostics),
             "hooks": hooks,
         });
+        #[cfg(windows)]
+        {
+            out["sandbox"]["windows"] =
+                match ouro_sandbox::windows_shell_status(self.bundle().root()) {
+                    Ok(status) => json!(status),
+                    Err(e) => json!({"error": e.to_string()}),
+                };
+        }
         if let Some(health) = imessage_health_json {
             out["imessage_health"] = health;
         }

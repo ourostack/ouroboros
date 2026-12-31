@@ -2636,6 +2636,57 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         ));
     }
 
+    // A copy with neither piece has not opted in. Plain doctor prints its setup note
+    // separately, so an intentional uninstall never becomes a recurring fleet alert.
+    if let Some(status) = data["sandbox"].get("windows")
+        && (status["profile"] != false || status["entry"] != false)
+    {
+        let native = &data["sandbox"]["native"];
+        let present = |key: &str| {
+            if status[key] == true {
+                "present"
+            } else {
+                "missing"
+            }
+        };
+        let ready = status["profile"] == true
+            && status["entry"] == true
+            && native["guarantees"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|g| g == "network denial"));
+        let mut says = match status["error"].as_str() {
+            Some(e) => {
+                format!("could not check the AppContainer profile and bundle access entry: {e}")
+            }
+            None => format!(
+                "AppContainer profile {}, bundle access entry {}",
+                present("profile"),
+                present("entry")
+            ),
+        };
+        let unread = status["error"].is_string();
+        if !ready
+            && status["profile"] == true
+            && status["entry"] == true
+            && let Some(why) = native["missing"][0].as_str()
+        {
+            says.push_str(&format!("; {why}"));
+        }
+        let fix = if unread || (status["profile"] == true && status["entry"] == true) {
+            "check this account's bundle access and Windows network isolation, then run `ouro-v2 doctor --bundle <path>` again"
+        } else {
+            "run `ouro-v2 doctor --bundle <path> --windows-shell install` in the account that runs this copy"
+        };
+        out.push(Line {
+            area: "shell".into(),
+            says,
+            ok: ready,
+            unread,
+            fix: (!ready).then(|| fix.into()),
+            actor: (!ready).then(|| "agent-runnable".into()),
+            ..Line::default()
+        });
+    }
     for s in data["senses"].as_array().unwrap_or(&empty) {
         let area = text(&s["sense"]);
         out.push(if s["ok"] == json!(true) {
