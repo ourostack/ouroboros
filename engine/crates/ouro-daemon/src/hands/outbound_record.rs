@@ -4,8 +4,8 @@
 //! through the sense host outside any turn in the conversation they reach. Unless the send is
 //! written into that conversation's history, the next turn there has no idea the agent said
 //! anything, and a reply to the agent's own message arrives with no context. So a delivered send is
-//! appended to the `{transport}:{conversation_id}` session, the one the sense host runs that
-//! conversation's inbound turns in, as the agent's message
+//! appended to the recipient session, including its thread on separate-thread transports,
+//! the one the sense host runs its inbound turns in, as the agent's message
 //! `[you sent this to this chat via <how> from <session> at <time>] <text>`. The sender is left
 //! out when there is no sending session. A send with files names each one first,
 //! `[sent attachment: <name>]`; the record never holds a file's bytes.
@@ -64,7 +64,7 @@ pub enum SessionRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProactiveSend {
     pub message_id: String,
-    /// The session the conversation's turns run in, `{transport}:{conversation_id}`.
+    /// The recipient session, including its thread on separate-thread transports.
     pub session: Option<String>,
     /// True when the idempotency key had already been used: nothing was sent again.
     pub replayed: bool,
@@ -325,10 +325,10 @@ impl OutboundRecorder {
         let delivered = deliver(host)?;
         let replayed = delivered.replayed;
         let conversation = delivered_conversation(host, idempotency_key);
-        let session = conversation.as_ref().map(|(t, c)| format!("{t}:{c}"));
+        let session = conversation.as_ref().map(|(_, _, session)| session.clone());
         let mut steered = false;
         let record = match (&conversation, session.as_deref()) {
-            (Some((transport, conversation_id)), Some(target)) => {
+            (Some((transport, conversation_id, _)), Some(target)) => {
                 if replayed {
                     SessionRecord::AlreadyRecorded
                 } else if current_session == Some(target) {
@@ -355,15 +355,20 @@ impl OutboundRecorder {
                 "the sense host journaled no payload for `{idempotency_key}`"
             )),
         };
-        let journaled = host.store().get_side_effect(idempotency_key);
-        let receipt = journaled.ok().flatten().and_then(|row| row.receipt);
+        // A journal that can't be read confirms nothing.
+        let confirmed = host
+            .store()
+            .get_side_effect(idempotency_key)
+            .is_ok_and(|row| {
+                !(row.and_then(|row| row.receipt)).is_some_and(|receipt| is_unconfirmed(&receipt))
+            });
         Ok(ProactiveSend {
             message_id: delivered.message_id,
             session,
             replayed,
             record,
             steered,
-            confirmed: !receipt.is_some_and(|receipt| is_unconfirmed(&receipt)),
+            confirmed,
         })
     }
 
@@ -458,14 +463,22 @@ impl OutboundRecorder {
     }
 }
 
-/// The delivered conversation, `(transport, conversation_id)`, read from the payload the sense
-/// host journaled for `key`, so it always names the transport the host really sent on. Its turns
-/// run in the session `{transport}:{conversation_id}`.
-fn delivered_conversation(host: &Host, key: &str) -> Option<(String, String)> {
+/// The delivered transport, conversation and recipient session, from the saved envelope.
+fn delivered_conversation(host: &Host, key: &str) -> Option<(String, String, String)> {
     let payload = host.store().side_effect_payload(key).ok().flatten()?;
     let transport = payload.get("transport")?.as_str()?;
     let conversation_id = payload.get("conversation_id")?.as_str()?;
-    Some((transport.to_string(), conversation_id.to_string()))
+    let thread = match payload.get("thread_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(thread)) => Some(thread.as_str()),
+        _ => return None,
+    };
+    let session = ouro_sense_host::host::session_for_thread(
+        &format!("{transport}:{conversation_id}"),
+        transport,
+        thread,
+    );
+    Some((transport.to_string(), conversation_id.to_string(), session))
 }
 
 /// True when a user message in `history` holds `guidance` as one of its text blocks: a running

@@ -7,7 +7,9 @@
 //! had taken is there a second time, as one of its own ([`BACK`]), and the turn that reads that one
 //! is told what the side turn wrote and did.
 //!
-//! Also here: how a running turn hears what another session sent its chat ([`Host::pass_on`]).
+//! Also here: who in a chat has heard nothing yet ([`Unheard`]), which [`Host::relay`] asks before it
+//! gives a turn another session's words, and how a running turn hears what another session sent its
+//! chat ([`Host::pass_on`]).
 
 use super::*;
 use ouro_arc::SIDE_TURN_PREFIX as SIDE;
@@ -19,6 +21,11 @@ pub const HANDED_BACK: [&str; 2] = [
     "with nothing else to say, reply NO_REPLY.]",
 ];
 
+/// How long a person may hear nothing, or a turn stand still, before another session's words go
+/// straight to the chat.
+// 30 s: this lane 12-27, ouroboros#3756's minute less the 16 s a slow reply took there and 2 s to start; measured
+pub(super) const ANSWER_AFTER: Duration = Duration::from_secs(30);
+
 /// How what a side turn is asked starts.
 pub const BRIEF: &str = "[You are answering beside yourself.";
 
@@ -28,6 +35,11 @@ const BACK: &str = "back:";
 /// The journal key a message comes in again under once the side turn that took it ends.
 pub(super) fn back_key(key: &str) -> String {
     format!("{BACK}{key}")
+}
+
+/// The journal key of the message as it first came in.
+pub(super) fn question(key: &str) -> &str {
+    key.trim_start_matches(BACK)
 }
 
 /// The key of the message that the side turn sending as `key` starts from.
@@ -56,6 +68,27 @@ fn back_note(wrote: &str, did: &str) -> String {
          they ask that isn't done, such as something they were told comes next. If they have \
          their answer and nothing is left to do, don't write to them about it again: {end}"
     )
+}
+
+/// The messages nothing has reached the chat since, with when each came, oldest first.
+#[derive(Default)]
+pub(super) struct Unheard(Vec<(u64, Job)>);
+
+impl Unheard {
+    pub(super) fn extend(&mut self, owed: Option<Job>, now: u64) {
+        self.0.extend(owed.map(|job| (now, job)));
+    }
+
+    /// Keeps the messages that are `still` waiting for a turn.
+    pub(super) fn retain(&mut self, still: impl Fn(&Job) -> bool) {
+        self.0.retain(|(_, job)| still(job));
+    }
+
+    /// When the message `key` came, once its sender has waited [`ANSWER_AFTER`].
+    pub(super) fn waiting_since(&self, key: &str, now: u64) -> Option<u64> {
+        let (came, _) = self.0.iter().find(|(_, job)| job.key == key)?;
+        (now.saturating_sub(*came) >= ANSWER_AFTER.as_millis() as u64).then_some(*came)
+    }
 }
 
 impl Mailbox {
@@ -100,6 +133,47 @@ impl Host {
         } = &mut *convs;
         // A line sent here may be the one a waiting chat has queued.
         (running.get_mut(ck).or_else(|| waiting.get_mut(ck))).map(f)
+    }
+
+    /// Whether `job` is a person's message that the agent owes a word: not a control phrase, a
+    /// reaction, an answer to a card, what another session handed over or group talk, and in a
+    /// chat that a message sent unprompted reaches.
+    pub(super) fn owes_a_word(&self, job: &Job, ck: &str) -> bool {
+        let p = &job.params;
+        let typed = (lock(&self.inner.links).get(&job.sense_id))
+            .is_some_and(|link| link.capabilities.typing);
+        let answers_card = matches!(job.bound_approval, IngressApprovalContext::Open(_));
+        typed
+            && (job.said().is_some() || !job.files.is_empty())
+            && !(answers_card || job.is_handed() || owed::is_owed_replay(&job.key))
+            && !(job.is_late_file() || job.is_control() || job.is_bare_reaction())
+            && self.reply_to(job, &session_of(ck, p)).is_some()
+            && (!identity::is_group(&p.transport, &p.transport_meta) || self.is_for_me(p))
+    }
+
+    /// Whether a group message is meant for the agent: it mentions it, names it or answers it.
+    fn is_for_me(&self, p: &InboundParams) -> bool {
+        let me = &self.inner.config.agent_id;
+        let named = |text: &str| {
+            text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '\u{2019}'))
+                .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+                .any(|word| word.eq_ignore_ascii_case(me))
+        };
+        p.transport_meta["bot_mentioned"] == true
+            || (p.content_blocks.iter())
+                .any(|b| matches!(b, ContentBlock::Text { text } if named(text)))
+            || reply_target(p)
+                .and_then(|id| sense_quote(p).or_else(|| self.recall_quote(p, &id)))
+                .is_some_and(|quote| matches!(quote.author, QuoteAuthor::Agent))
+    }
+
+    /// The chat of `job` shows something its turn wrote.
+    pub(super) fn heard(&self, job: &Job) {
+        let p = &job.params;
+        self.on_conv(&conv_key(&p.transport, &p.conversation_id), |conv| {
+            let elsewhere = |waits: &Job| waits.params.thread_id != p.thread_id;
+            conv.unheard.retain(elsewhere);
+        });
     }
 
     /// Tells the turn running in a chat what went there beside it.

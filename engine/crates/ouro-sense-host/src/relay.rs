@@ -12,8 +12,9 @@
 //! share a wake, but keep their own journal entries. A message that may not have arrived wakes it
 //! once: see [`IN_DOUBT`].
 //!
-//! With no turn in the chat, relay declines with [`Relayed::NoRunningTurn`] and journals nothing,
-//! and the caller sends the message itself.
+//! With no turn in the chat, or an authorized sender and a turn already still or a person
+//! already waiting for a word, relay declines with [`Relayed::NoRunningTurn`] and journals
+//! nothing, and the caller sends the message itself.
 //!
 //! A handed message is journaled like an inbound one, under the key its direct send would have
 //! used, so a retry or a restart never says it twice. It is marked `transport_meta.relay`, so it
@@ -48,7 +49,7 @@ pub const SEEN_TO: &str = "What another of your sessions gave you to say here, a
 pub enum Relayed {
     /// The chat's turn has it, or it goes out right after that turn.
     Handed,
-    /// No turn is running in the chat; nothing was journaled, so the caller sends it.
+    /// Nothing was journaled; the caller sends it, without waiting on the chat's turn.
     NoRunningTurn,
     /// The same item was handed over before; nothing new happened.
     AlreadyHanded,

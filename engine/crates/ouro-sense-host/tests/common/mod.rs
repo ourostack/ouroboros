@@ -11,6 +11,7 @@ use ouro_sense_host::runner::{
 };
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,11 @@ pub struct Recorder {
     /// Runs once, while the next message is being delivered.
     pub during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub outbound: Mutex<Vec<OutboundParams>>,
+    /// While set, nobody can say whether what is sent arrived.
+    pub unconfirmed: AtomicBool,
     pub refusal: Mutex<Option<RpcError>>,
+    pub next_refusal: Mutex<Option<RpcError>>,
+    pub display: Mutex<Option<Display>>,
     pub typing: Mutex<Vec<TypingState>>,
     pub paused: Mutex<Vec<bool>>,
     pub executed: Mutex<Vec<String>>,
@@ -48,13 +53,32 @@ impl SenseHandler for Recorder {
         if let Some(during) = during {
             during();
         }
-        self.outbound.lock().unwrap().push(p);
-        if let Some(error) = self.refusal.lock().unwrap().clone() {
+        self.outbound.lock().unwrap().push(p.clone());
+        let error = self
+            .next_refusal
+            .lock()
+            .unwrap()
+            .take()
+            .or_else(|| self.refusal.lock().unwrap().clone());
+        let refused = error.as_ref().is_some_and(|error| {
+            error
+                .data
+                .as_ref()
+                .and_then(|data| data["nothing_sent"].as_bool())
+                == Some(true)
+        });
+        if !refused && let Some(display) = self.display.lock().unwrap().as_mut() {
+            display.show(p);
+        }
+        if let Some(error) = error {
             return Err(error);
         }
         Ok(DeliveryReceipt {
             external_message_id: "ext-1".into(),
-            delivered_at: 1,
+            delivered_at: match self.unconfirmed.load(Ordering::SeqCst) {
+                true => DELIVERY_UNCONFIRMED,
+                false => 1,
+            },
             other_message_ids: vec![],
         })
     }
@@ -91,6 +115,36 @@ impl SenseHandler for Recorder {
     }
     fn cancel_action(&self, id: &str) {
         self.cancelled.lock().unwrap().push(id.into());
+    }
+}
+
+#[derive(Default)]
+pub struct Display {
+    pub messages: Vec<OutboundParams>,
+    streams: std::collections::HashMap<String, usize>,
+}
+
+impl Display {
+    fn show(&mut self, p: OutboundParams) {
+        match p.kind {
+            OutboundKind::StreamStart | OutboundKind::StreamUpdate | OutboundKind::StreamFinal => {
+                let final_frame = matches!(p.kind, OutboundKind::StreamFinal);
+                let id = p.stream_id.clone().expect("a stream has an id");
+                if let Some(index) = self.streams.get(&id) {
+                    if !p.text.is_empty() {
+                        self.messages[*index].text = p.text;
+                    }
+                } else if !p.text.is_empty() {
+                    self.streams.insert(id.clone(), self.messages.len());
+                    self.messages.push(p);
+                }
+                if final_frame {
+                    self.streams.remove(&id);
+                }
+            }
+            _ if !p.text.is_empty() || !p.attachments.is_empty() => self.messages.push(p),
+            _ => {}
+        }
     }
 }
 
