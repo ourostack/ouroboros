@@ -1,0 +1,1 @@
+If the computer sleeps while your agent is getting ready to answer you, your answer still comes first when it wakes: overdue tasks and habits wait for it for up to two minutes, as they do for a message that has just arrived. A turn that never gets ready stops holding them back after at most seven minutes of waking time.

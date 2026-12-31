@@ -2648,7 +2648,7 @@ impl SamsChat {
     }
 }
 
-fn sams_chat(daemon: &Arc<Daemon>, clock: Arc<ManualClock>) -> SamsChat {
+fn sams_chat(daemon: &Arc<Daemon>, clock: Arc<dyn ouro_core::Clock>) -> SamsChat {
     use ouro_sense_host::config::{SenseBinding, TransportBinding};
     use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
     let (began, turns) = std::sync::mpsc::sync_channel(1);
@@ -2979,6 +2979,137 @@ fn a_run_of_people_holds_background_turns_back_for_five_minutes_at_most() {
     sam.ends();
 }
 
+/// A turn taken up before a sleep comes first again on waking, for as long as a new one would. One
+/// that never gets ready can't use that to stop the work for good.
+#[test]
+fn a_half_ready_turn_still_comes_first_after_a_sleep() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "slept", json!({}));
+    let now = parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let store = daemon.arc_store().unwrap();
+    let sam = sams_chat(&daemon, clock.clone());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    let due = |id: &str| {
+        let at = ouro_core::Clock::now_ms(&*clock);
+        store
+            .create_scheduled_task(&due_task(id, at, true))
+            .unwrap();
+    };
+    let ran_after = |ms: u64| {
+        clock.advance(ms);
+        scheduler.tick().tasks_ran
+    };
+    const HOURS: u64 = 4 * 3_600_000;
+    let nothing: [&str; 0] = [];
+
+    let turn = sam.writes("sam", now);
+    due("first");
+    assert_eq!(ran_after(60_000), nothing);
+    assert_eq!(
+        ran_after(HOURS),
+        nothing,
+        "it woke with the turn half ready"
+    );
+    assert_eq!(ran_after(60_000), nothing);
+    turn.set_ready(true);
+    assert_eq!(ran_after(1_000), ["first"]);
+
+    // This one never gets ready, and each time the computer wakes it is only for a minute.
+    sam.writes("stuck", ouro_core::Clock::now_ms(&*clock));
+    due("second");
+    for _ in 0..5 {
+        assert_eq!(ran_after(HOURS), nothing);
+        assert_eq!(ran_after(60_000), nothing);
+    }
+    assert_eq!(ran_after(HOURS), ["second"]);
+
+    // Awake all along, it has its usual two minutes from waking.
+    sam.writes("slow", ouro_core::Clock::now_ms(&*clock));
+    due("third");
+    assert_eq!(ran_after(HOURS), nothing);
+    assert_eq!(ran_after(60_000), nothing);
+    assert_eq!(ran_after(60_000), ["third"]);
+    sam.ends();
+}
+
+/// Says which time was last read from it.
+struct Seen(Arc<ManualClock>, std::sync::atomic::AtomicU64);
+
+impl ouro_core::Clock for Seen {
+    fn now_ms(&self) -> u64 {
+        let now = self.0.now_ms();
+        self.1.store(now, Ordering::SeqCst);
+        now
+    }
+}
+
+/// With nothing due the scheduler still sees the time go by, so it doesn't take it for a sleep.
+#[test]
+fn time_awake_with_nothing_due_is_not_a_sleep() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "idle", json!({}));
+    let now = parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let store = daemon.arc_store().unwrap();
+    // Only Sam's conversation reads this clock, and nothing happens there but the scheduler's looks.
+    let seen = Arc::new(Seen(clock.clone(), Default::default()));
+    let sam = sams_chat(&daemon, seen.clone());
+    sam.writes("sam", now);
+    clock.advance(1);
+    let running = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
+        SchedulerConfig {
+            tick_interval: Duration::from_millis(100),
+            ..SchedulerConfig::default()
+        },
+    )
+    .spawn();
+    let looks = || {
+        let (asked, now) = (Instant::now(), ouro_core::Clock::now_ms(&*clock));
+        while seen.1.load(Ordering::SeqCst) != now {
+            assert!(
+                asked.elapsed() < Duration::from_secs(30),
+                "it stopped looking"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    looks();
+    for _ in 0..9 {
+        clock.advance(20_000);
+        looks();
+    }
+    let at = ouro_core::Clock::now_ms(&*clock);
+    store
+        .create_scheduled_task(&due_task("due", at, true))
+        .unwrap();
+    let asked = Instant::now();
+    while store
+        .get_scheduled_task("due")
+        .unwrap()
+        .unwrap()
+        .body
+        .status
+        != "completed"
+    {
+        assert!(
+            asked.elapsed() < Duration::from_secs(30),
+            "it was held back"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(running);
+    sam.ends();
+}
+
 /// Can't be asked while the flag is set.
 struct Out(RecordingModel, std::sync::atomic::AtomicBool);
 
@@ -3021,8 +3152,9 @@ fn a_model_outage_uses_up_no_wait_and_hides_no_late_habit() {
         SchedulerConfig::default(),
     );
     let sam = sams_chat(&daemon, clock.clone());
+    let mut turns = Vec::new();
     for minute in 0..30 {
-        sam.writes(&format!("chat-{minute}"), now);
+        turns.push(sam.writes(&format!("chat-{minute}"), now));
         let beside = scheduler.tick();
         assert_eq!((beside.tasks_ran, beside.habits_ran), (vec![], vec![]));
         clock.advance(60_000);
@@ -3036,17 +3168,18 @@ fn a_model_outage_uses_up_no_wait_and_hides_no_late_habit() {
         "{diagnostics:?}"
     );
     // It goes out again for a minute while they wait.
-    let mut turn = None;
     for minute in 30..=35 {
         let out = minute == 34;
         (model.1).store(out, std::sync::atomic::Ordering::SeqCst);
-        turn = (!out).then(|| sam.writes(&format!("chat-{minute}"), now));
+        if !out {
+            turns.push(sam.writes(&format!("chat-{minute}"), now));
+        }
         let beside = scheduler.tick();
         assert_eq!((beside.tasks_ran, beside.habits_ran), (vec![], vec![]));
         clock.advance(60_000);
         now += 60_000;
     }
-    turn.unwrap().set_ready(true);
+    turns.iter().for_each(|turn| turn.set_ready(true));
     clock.advance(3 * 60_000);
     let after = scheduler.tick();
     assert_eq!(after.tasks_ran, ["late"]);

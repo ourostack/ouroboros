@@ -72,12 +72,14 @@ pub fn ticked_ms_ago(now_ms: u64) -> Option<u64> {
     (at > 0).then(|| now_ms.saturating_sub(at))
 }
 const DEFAULT_MAX_RUNS_PER_TICK: usize = 8;
-/// How long after the host took up a person's turn new background turns still wait for it to get
-/// ready. Turns on one very busy Mac took 38 s at the median and 101 s at most, 30 December 2026.
+/// How long after the host took up a person's turn, or the computer woke, new background turns
+/// still wait for it to get ready. Turns on one very busy Mac took 38 s at the median and 101 s at
+/// most, 30 December 2026.
 const PERSON_FIRST_MS: u64 = 2 * 60 * 1000;
 /// Once background turns have been held back this long they start all the same, so a day full of
-/// chats never stops them. A reminder this late has no time left to keep. The five minutes are from
-/// 62624ec21f; ourostack/ouroboros#5891 made them count from the first wait, not from when it was due.
+/// chats never stops them, nor does one turn that never gets ready. A reminder this late has no
+/// time left to keep. The five minutes are from 62624ec21f; ourostack/ouroboros#5891 made them
+/// count from the first wait, not from when it was due.
 const LATE_ENOUGH_MS: u64 = 5 * 60 * 1000;
 const MAX_SUMMARY_CHARS: usize = 1_000;
 /// Runs a reminder with a delivery target gets before it is reported as undelivered.
@@ -1235,7 +1237,8 @@ impl BackgroundScheduler {
     /// Whether a person's turn is still getting ready. A background turn that started beside it
     /// would take the processor, memory and disk it needs.
     fn person_first(&self) -> bool {
-        (self.daemon.sense_host()).is_some_and(|host| host.someone_waits(PERSON_FIRST_MS))
+        (self.daemon.sense_host())
+            .is_some_and(|host| host.someone_waits(PERSON_FIRST_MS, LATE_ENOUGH_MS))
     }
 
     /// Since when the due tasks or habits let people's turns get ready first, if they still do.
@@ -2553,9 +2556,10 @@ impl BackgroundScheduler {
                             let now_ms = self.daemon.clock().now_ms();
                             let fired = crate::heart::monitors::scan(&self.daemon, now_ms).fired;
                             // A task that waited for a person's turn doesn't wait for the next tick too.
-                            let again = self.held_back.load(Ordering::SeqCst)
-                                && !self.person_first()
-                                && self.held_back.swap(false, Ordering::SeqCst);
+                            // Looks every time, so that a gap between looks means a sleep.
+                            let someone_waits = self.person_first();
+                            let again =
+                                !someone_waits && self.held_back.swap(false, Ordering::SeqCst);
                             if !fired.is_empty() || again {
                                 let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
                                 kicked.store(true, Ordering::SeqCst);

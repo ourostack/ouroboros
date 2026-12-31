@@ -2351,20 +2351,42 @@ fn someone_waits_while_their_turn_gets_ready() {
         Arc::new(NullSink),
     );
     assert!(client.wait_connected(T));
-    assert!(!rig.host.someone_waits(60_000), "nobody wrote");
+    assert!(!rig.host.someone_waits(60_000, 600_000), "nobody wrote");
     let said = inbound("chat-dm", "c1", "alice-ext", "k1", "are you there?");
     client.send_inbound(&said).unwrap();
     gate.wait_reached(1);
-    assert!(rig.host.someone_waits(60_000));
-    clock.advance(60_000);
-    assert!(!rig.host.someone_waits(60_000), "it has had its minute");
-    assert!(rig.host.someone_waits(60_001));
+    assert!(rig.host.someone_waits(60_000, 600_000));
+    let later = |ms: u64| {
+        clock.advance(ms);
+        rig.host.someone_waits(60_000, 150_000)
+    };
+    assert!(later(59_999));
+    assert!(!later(1), "it has had its minute");
+    assert!(later(3_600_000), "it gets another after a sleep");
+    assert!(later(59_999));
+    assert!(!later(1));
+    for _ in 0..10 {
+        assert!(!later(30_000), "nobody makes way for it now");
+    }
+    assert!(
+        later(3_600_000),
+        "so that took nothing from its next minute"
+    );
+    assert!(later(59_999));
+    assert!(!later(1));
+    assert!(!later(3_600_000), "it has had its time in all");
     gate.release();
     gate.wait_reached(2);
-    assert!(!rig.host.someone_waits(600_000), "it has asked its model");
+    assert!(
+        !rig.host.someone_waits(600_000, 600_000),
+        "it has asked its model"
+    );
     gate.release();
     gate.wait_reached(3);
-    assert!(!rig.host.someone_waits(600_000), "its answer is on the way");
+    assert!(
+        !rig.host.someone_waits(600_000, 600_000),
+        "its answer is on the way"
+    );
     gate.release();
     assert!(rig.host.wait_idle(T));
     client.shutdown();
@@ -2403,7 +2425,7 @@ fn a_chat_that_waits_for_a_place_is_not_someone_waiting() {
     send("c1", "alice-ext", "k1");
     gate.wait_reached(1);
     send("c2", "erin-ext", "k2");
-    assert!(!rig.host.someone_waits(600_000));
+    assert!(!rig.host.someone_waits(600_000, 600_000));
     gate.release();
     gate.wait_reached(2);
     gate.release();

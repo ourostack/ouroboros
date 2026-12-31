@@ -508,6 +508,36 @@ impl Conversations {
     }
 }
 
+/// How long others have made way for a turn, by [`Host::someone_waits`]'s looks.
+#[derive(Default)]
+struct Waited {
+    looked_ms: Option<u64>,
+    /// Since it was taken up, or since the computer last woke.
+    lately_ms: u64,
+    /// In all, without the time asleep.
+    in_all_ms: u64,
+}
+
+impl Waited {
+    /// Whether others still make way for it at `now_ms`: for `within_ms`, and again from each
+    /// waking until it has had `in_all_ms`. Looks come often, so `within_ms` without one means the
+    /// computer slept.
+    fn look(&mut self, started_ms: u64, now_ms: u64, within_ms: u64, in_all_ms: u64) -> bool {
+        let since = now_ms.saturating_sub(self.looked_ms.unwrap_or(started_ms));
+        self.looked_ms = Some(now_ms);
+        if since >= within_ms {
+            self.lately_ms = match self.in_all_ms < in_all_ms {
+                true => 0,
+                false => within_ms,
+            };
+        } else if self.lately_ms < within_ms {
+            self.lately_ms += since;
+            self.in_all_ms += since;
+        }
+        self.lately_ms < within_ms
+    }
+}
+
 /// The turn a conversation's worker is on, from taking up its job until it is finished.
 struct Turn {
     key: String,
@@ -519,6 +549,7 @@ struct Turn {
     session_id: String,
     attempt: Option<u32>,
     started_ms: u64,
+    waited: Waited,
     /// Open while the turn's model loop runs.
     mailbox: Option<Mailbox>,
     /// Its model loop has ended, so with no mailbox it isn't one that has yet to begin.
@@ -605,6 +636,7 @@ impl Turn {
             session_id: session_of(ck, p),
             attempt: None,
             started_ms: now_ms,
+            waited: Waited::default(),
             mailbox: None,
             closed: false,
             absorbed: Vec::new(),
@@ -1767,21 +1799,26 @@ impl Host {
     }
 
     /// Whether someone's turn is still getting ready to ask its model, `within_ms` of when the host
-    /// took it up. Another agent's doesn't count, nor what this agent's own sessions hand a chat.
-    pub fn someone_waits(&self, within_ms: u64) -> bool {
+    /// took it up or the computer last woke. Once it has had `in_all_ms`, a waking gives it no more.
+    /// Another agent's doesn't count, nor what this agent's own sessions hand a chat. Ask often:
+    /// `within_ms` without a look counts as a sleep.
+    pub fn someone_waits(&self, within_ms: u64, in_all_ms: u64) -> bool {
         let now = self.now();
-        lock(&self.inner.convs).running.values().any(|conv| {
-            let turn = &conv.turn;
+        let mut waits = false;
+        for conv in lock(&self.inner.convs).running.values_mut() {
+            let turn = &mut conv.turn;
+            let lately = (turn.waited).look(turn.started_ms, now, within_ms, in_all_ms);
             let getting_ready = match &turn.mailbox {
                 Some(mailbox) => mailbox.token.getting_ready(),
                 None => !turn.closed,
             };
-            getting_ready
+            waits |= getting_ready
                 && turn.transport != "a2a"
                 && !turn.opening.is_handed()
                 && !turn.opening.is_control()
-                && now.saturating_sub(turn.started_ms) < within_ms
-        })
+                && lately;
+        }
+        waits
     }
 
     /// Queues `message` as guidance for the turn running in a conversation: the turn sees it as
