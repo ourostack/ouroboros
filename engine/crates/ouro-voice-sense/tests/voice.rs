@@ -332,14 +332,15 @@ fn single_use_call_tokens_and_control_actions() {
     // Placing a call takes an E.164 number, and why and a retry key when given.
     let place = ActionRequest {
         action: ActionName::VoicePlaceCall,
-        args: json!({"to": " +442071838750 ", "purpose": "  ", "key": "k"}),
+        args: json!({"to": " +15550143 ", "purpose": "  ", "opening": " Hi, it's me. ", "key": "k"}),
         ..req.clone()
     };
     assert_eq!(
         decode_control_request(&place).unwrap(),
         VoiceControlCommand::VoicePlaceCall {
-            to: "+442071838750".into(),
+            to: "+15550143".into(),
             purpose: None,
+            opening: Some("Hi, it's me.".into()),
             key: Some("k".into()),
         }
     );

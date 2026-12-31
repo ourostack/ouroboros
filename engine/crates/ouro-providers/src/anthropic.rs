@@ -109,13 +109,16 @@ impl ModelExecutor for AnthropicProvider {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        run(
+        let request = &*request.for_its_fallback()?;
+        let answer = run(
             self.transport.as_ref(),
             &join_url(&self.config.base_url, "/v1/messages", &[]),
             &self.headers(),
             request,
             cancel,
-        )
+        );
+        // Not looked up: a model this key can't use is told by the one try it gets.
+        crate::refusal_fallback::naming_fallback(answer, &request.model, None)
     }
 }
 

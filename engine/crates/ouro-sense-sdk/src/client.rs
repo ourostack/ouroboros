@@ -60,6 +60,9 @@ pub struct ClientConfig {
     pub heartbeat_override: Option<Duration>,
     /// An older host can replay an in-flight send as an ordinary outbound request.
     pub require_outbound_recovery: bool,
+    /// A message with files is handled on a thread of its own, so its uploads hold up nothing
+    /// else. The handler must then keep two sends under one key apart itself.
+    pub files_beside: bool,
 }
 
 impl ClientConfig {
@@ -73,6 +76,7 @@ impl ClientConfig {
             request_timeout: Duration::from_secs(30),
             heartbeat_override: None,
             require_outbound_recovery: false,
+            files_beside: false,
         }
     }
 }
@@ -95,7 +99,7 @@ pub enum ClientError {
 
 /// The plugin's side of every host-to-plugin frame. Handlers run in order on one thread
 /// (outbound streaming edits must not reorder), so a slow one holds up those after it, and a
-/// reconnect. Reading goes on meanwhile, so answers and the connection's end still arrive.
+/// reconnect; [`ClientConfig::files_beside`] takes messages with files out of that line. Reading goes on meanwhile, so answers and the connection's end still arrive.
 pub trait SenseHandler: Send + Sync + 'static {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError>;
 
@@ -768,8 +772,28 @@ fn handle_loop(
         match frame {
             Frame::Response { .. } => {}
             Frame::Request { id, method, params } => {
-                let outcome = guarded(shared, guard, &params)
-                    .and_then(|()| handle_request(shared, &method, &params));
+                let fresh = guarded(shared, guard, &params);
+                let has_files = || {
+                    params["attachments"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty())
+                };
+                if fresh.is_ok()
+                    && shared.config.files_beside
+                    && method == method::OUTBOUND
+                    && has_files()
+                {
+                    let (shared, conn) = (Arc::clone(shared), Arc::clone(conn));
+                    std::thread::spawn(move || {
+                        let reply = match handle_request(&shared, &method, &params) {
+                            Ok(v) => Frame::Response { id, outcome: Ok(v) },
+                            Err(e) => Frame::err(id, e),
+                        };
+                        conn.send(&reply);
+                    });
+                    continue;
+                }
+                let outcome = fresh.and_then(|()| handle_request(shared, &method, &params));
                 let reply = match outcome {
                     Ok(v) => Frame::Response { id, outcome: Ok(v) },
                     Err(e) => Frame::err(id, e),

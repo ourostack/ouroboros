@@ -5919,7 +5919,7 @@ mod phone {
 
     fn phoning(from: &Copy) -> JoinHandle<Result<Value, String>> {
         let daemon = Arc::clone(&from.daemon);
-        let input = json!({"to": "+15550142", "purpose": "to say it's ready"});
+        let input = json!({"to": "+15550142", "purpose": "to say it's ready", "opening": "Hi!"});
         std::thread::spawn(move || tool_by(&daemon, "voice_call", &input))
     }
 
@@ -5935,6 +5935,7 @@ mod phone {
         let rung = phone.rung.lock().unwrap().clone();
         assert_eq!(rung.len(), 1);
         assert_eq!(rung[0]["purpose"], "to say it's ready");
+        assert_eq!(rung[0]["opening"], "Hi!");
         assert_eq!(calls_left(&w), "");
     }
 
@@ -6113,7 +6114,12 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
     let (first, second) = (w.start("mini"), w.start("studio"));
     let up = [&first, &second];
     for card in ["film", "launch", "sound"] {
-        let id = format!("site/{card}-day");
+        // The film card's name has no hyphen, which a watch on it once needed.
+        let id = if card == "film" {
+            "site/film".into()
+        } else {
+            format!("site/{card}-day")
+        };
         for machine in ["mini", "studio"] {
             let dir = w.root(machine).join("desk").join(&id);
             std::fs::create_dir_all(&dir).unwrap();
@@ -6146,12 +6152,12 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
     };
     let seen = board();
     assert!(
-        seen.contains(idle) && seen.contains("site/film-day (last update unknown); site/launch-day (last update unknown); site/sound-day"),
+        seen.contains(idle) && seen.contains("site/film (last update unknown); site/launch-day (last update unknown); site/sound-day"),
         "{seen}"
     );
 
     let named = json!({"command": "sleep 600", "wake_on": "exit",
-        "prompt": "The film lane ended. Read site/film-day and site/sound-day."});
+        "prompt": "The film lane ended. Read site/film and site/sound-day."});
     let lanes = json!({"command": "sleep 601", "wake_on": "line", "match": "ACT",
         "max_wakes": 100, "prompt": "A lane needs a move."});
     let ids = [watch(named), watch(lanes)];
@@ -6159,7 +6165,7 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
     assert!(!seen.contains(idle), "{seen}");
     assert_eq!(seen.matches("site/sound-day").count(), 1, "{seen}");
     for line in [
-        "- on site/film-day (\"on mini: The film lane ended. Read site/film-day and site/sound-day.\" wakes me)",
+        "- on site/film (\"on mini: The film lane ended. Read site/film and site/sound-day.\" wakes me)",
         "these watches name no card and may cover some: \"on mini: A lane needs a move.\". Look before starting one: site/launch-day",
     ] {
         assert!(seen.contains(line), "{seen}");

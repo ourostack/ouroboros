@@ -334,7 +334,7 @@ fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
         call_sid: sid.into(),
         from: "+15550199".into(),
     };
-    dialer.record(placed("CA-A"), "+15550142", None, Some("k".into()), 0);
+    dialer.record(placed("CA-A"), "+15550142", None, None, Some("k".into()), 0);
     assert!(dialer.is_ringing("CA-A"));
     assert_eq!(
         dialer.reusable(Some("k"), "+15550100").as_deref(),
@@ -353,13 +353,13 @@ fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
 
     // Twilio can call back before its reply to the dial is read: the status waits for the call.
     dialer.finished("CA-EARLY", "failed");
-    dialer.record(placed("CA-EARLY"), "+15550150", None, None, 0);
+    dialer.record(placed("CA-EARLY"), "+15550150", None, None, None, 0);
     assert_eq!(
         dialer.wait_outcome("CA-EARLY", soon()).unwrap()["outcome"],
         "failed"
     );
     // Picked up and hung up before the stream started.
-    dialer.record(placed("CA-HUNG"), "+15550151", None, None, 0);
+    dialer.record(placed("CA-HUNG"), "+15550151", None, None, None, 0);
     dialer.finished("CA-HUNG", "completed");
     assert_eq!(
         dialer.wait_outcome("CA-HUNG", soon()).unwrap()["outcome"],
@@ -369,7 +369,7 @@ fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
     for i in 0..70 {
         dialer.finished(&format!("CA-STRAY{i}"), "busy");
     }
-    dialer.record(placed("CA-STRAY0"), "+15550152", None, None, 0);
+    dialer.record(placed("CA-STRAY0"), "+15550152", None, None, None, 0);
     assert!(dialer.is_ringing("CA-STRAY0"));
 
     // Two requests for the same call at once dial it once.
@@ -379,7 +379,7 @@ fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
             .map(|_| {
                 s.spawn(|| {
                     dialer
-                        .place("+15550160", None, Some("race".into()), 0, || {
+                        .place("+15550160", None, None, Some("race".into()), 0, || {
                             dials.fetch_add(1, Ordering::SeqCst);
                             std::thread::sleep(Duration::from_millis(20));
                             Ok(placed("CA-RACE"))
@@ -394,14 +394,21 @@ fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
     assert!(sids.iter().all(|(sid, _)| sid == "CA-RACE"));
     assert_eq!(sids.iter().filter(|(_, dialed)| *dialed).count(), 1);
     // A refused dial records nothing.
-    let refused = dialer.place("+15550161", None, None, 0, || {
+    let refused = dialer.place("+15550161", None, None, None, 0, || {
         Err(ouro_sense_sdk::RpcError::new(-32000, "no"))
     });
     assert!(refused.is_err());
     assert!(dialer.reusable(None, "+15550161").is_none());
 
     // Ten minutes on, a new call forgets the old one.
-    dialer.record(placed("CA-B"), "+15550143", None, None, 10 * 60 * 1000);
+    dialer.record(
+        placed("CA-B"),
+        "+15550143",
+        None,
+        None,
+        None,
+        10 * 60 * 1000,
+    );
     assert!(!dialer.is_ringing("CA-A"));
     assert!(dialer.reusable(Some("k"), "+15550142").is_none());
 }

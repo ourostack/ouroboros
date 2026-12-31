@@ -1,0 +1,1 @@
+- An agent on v1 now knows its psyche is its own, and can change it unprompted at its heartbeat or in another habit, from the shell too. Before, everything but `TACIT.md` changed only when its owner asked. Turns that a guest, another agent, an outside event or the daemon's socket can start still can't change it. The Butler's starting `LORE.md` and the hatch guide say the same.

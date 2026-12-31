@@ -148,6 +148,7 @@ impl AssembledPrompt {
             max_tokens,
             thinking: None,
             effort: None,
+            fallback: None,
         }
     }
 }

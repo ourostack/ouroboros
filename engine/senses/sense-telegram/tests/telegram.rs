@@ -528,3 +528,89 @@ fn a_refused_poll_is_reported_and_clears_once_telegram_hands_over_messages() {
     refuses.store(false, Ordering::SeqCst);
     assert_eq!(reaches(HealthStatus::Running).0, HealthStatus::Running);
 }
+
+/// Other people's messages, with files or without, don't wait for a file to go up.
+#[test]
+fn a_file_going_up_holds_up_no_other_message() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (going, is_going) = std::sync::mpsc::channel::<()>();
+    let released = Arc::new(Mutex::new(Some(released)));
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let (mut s, released, going) = (s.unwrap(), Arc::clone(&released), going.clone());
+            std::thread::spawn(move || {
+                let (mut seen, mut buf) = (Vec::new(), [0; 4_096]);
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                }
+                if String::from_utf8_lossy(&seen).contains("/sendDocument ") {
+                    let first = released.lock().unwrap().take();
+                    let _ = going.send(());
+                    let _ = first.map(|r| r.recv());
+                }
+                let body = json!({"ok": true, "result": {"message_id": 5}}).to_string();
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                // Read to the end, so closing doesn't reset what was just written.
+                let _ = s.shutdown(std::net::Shutdown::Write);
+                let _ = s.read_to_end(&mut Vec::new());
+            });
+        }
+    });
+    let (host, connector) = MockHost::new("tok-tg", Limits::default(), true);
+    let mut cfg = TelegramConfig::webhook("123:BOTTOKEN", "127.0.0.1:0", "tg-hook-secret");
+    cfg.api_root = root;
+    cfg.allow_loopback_http = true;
+    let sense =
+        TelegramSense::start(cfg, "tok-tg", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bill.pdf");
+    std::fs::write(&path, b"%PDF-1.7").unwrap();
+    let send = |id: u64, chat: &str, file: bool| {
+        let file = file.then(|| ouro_sense_sdk::AttachmentRef {
+            handle: "h".into(),
+            mime: "application/pdf".into(),
+            bytes: 8,
+            name: Some("bill.pdf".into()),
+            path: Some(path.to_string_lossy().into_owned()),
+        });
+        let out = OutboundParams {
+            meta: host.meta(),
+            idempotency_key: format!("beside-{id}"),
+            transport: "telegram".into(),
+            conversation_id: chat.into(),
+            thread_id: None,
+            in_reply_to: None,
+            kind: OutboundKind::Message,
+            stream_id: None,
+            text: "hello".into(),
+            composed_ui: None,
+            attachments: file.into_iter().collect(),
+        };
+        assert!(host.push(method::OUTBOUND, &out, Some(id)));
+    };
+    send(901, "1", true);
+    send(902, "1", false);
+    send(903, "2", false);
+    is_going.recv_timeout(Duration::from_secs(10)).unwrap();
+    send(904, "2", true);
+    for id in [902, 903, 904] {
+        let answer = host.recv_response(id, Duration::from_secs(10));
+        assert!(matches!(answer, Some(Ok(_))), "{id}: {answer:?}");
+    }
+    release.send(()).unwrap();
+    let answer = host.recv_response(901, Duration::from_secs(10));
+    assert!(matches!(answer, Some(Ok(_))), "{answer:?}");
+    sense.stop();
+}

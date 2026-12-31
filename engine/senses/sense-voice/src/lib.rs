@@ -20,6 +20,7 @@ pub mod handler;
 pub mod http;
 pub mod media_stream;
 mod numbers;
+pub mod opening;
 mod outbox;
 pub mod realtime;
 pub mod server;
@@ -80,6 +81,8 @@ pub struct VoiceConfig {
     pub audio_root_dir: PathBuf,
     pub max_audio_bytes: usize,
     pub reconnect: ReconnectConfig,
+    /// What a call to the agent is answered with, before any turn. Without it, a turn answers.
+    pub greeting: Option<String>,
 }
 
 impl VoiceConfig {
@@ -98,6 +101,7 @@ impl VoiceConfig {
             audio_root_dir,
             max_audio_bytes: 10 * 1024 * 1024,
             reconnect: ReconnectConfig::default(),
+            greeting: None,
         }
     }
 }
@@ -135,6 +139,9 @@ impl VoiceSense {
             Arc::clone(&handler) as Arc<dyn ouro_sense_sdk::SenseHandler>,
             Arc::clone(&telemetry),
         ));
+        if let Some(greeting) = &cfg.greeting {
+            handler.get_ready(greeting);
+        }
         let server = VoiceHttpServer::start(
             cfg,
             Arc::clone(&pending),

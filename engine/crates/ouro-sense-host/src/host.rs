@@ -48,7 +48,8 @@ use ouro_sense_sdk::{
     ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn,
     ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
     HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, ReactionParams,
-    RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle, code, method,
+    RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle, UploadTimes,
+    code, method,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -100,15 +101,18 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const IMESSAGE_CHECK_BUDGET: Duration = Duration::from_secs(12);
 
 /// How long to wait for a message's receipt. A sense may upload its `files` one at a time.
-fn receipt_timeout(transport: &str, files: usize) -> Duration {
+fn receipt_timeout(transport: &str, attachments: &[AttachmentRef]) -> Duration {
+    let files = attachments.len();
+    if transport == "telegram" && files > 0 {
+        return UploadTimes::default().whole_message(attachments.iter().map(|a| a.bytes));
+    }
     // #4015, 2026-12-27: allow a second send for the caption if an older peer
     // declines files. One window can expire after a card lookup and two routes.
-    let sends = if transport == "a2a" && files > 0 {
-        2
-    } else {
-        1
+    let sends = match transport {
+        "a2a" if files > 0 => files.max(2),
+        _ => files.max(1),
     };
-    SEND_TIMEOUT * u32::try_from(files.max(sends)).unwrap_or(u32::MAX)
+    SEND_TIMEOUT * u32::try_from(sends).unwrap_or(u32::MAX)
 }
 
 /// A reply held while someone on the call is talking is offered again every second for a
@@ -3320,9 +3324,14 @@ impl Host {
                 ("transport", json!(p.transport)),
             ],
         );
-        // Nobody will speak on this call, so the line is not left open.
+        // Nobody else will speak on this call, so they hear why and the line is not left open.
         if self.offers(&job.sense_id, ActionName::VoiceEndCall) {
-            let ended = self.end_call(&job.sense_id, &p.conversation_id, "", "unknown caller");
+            let ended = self.end_call(
+                &job.sense_id,
+                &p.conversation_id,
+                "Sorry, I can't take calls from numbers I don't know. Goodbye.",
+                "unknown caller",
+            );
             if let Err(e) = ended {
                 self.alert("stranger_call_not_ended", &job.key, &e);
             }
@@ -4761,7 +4770,14 @@ impl Host {
         if !id_matches || !digest_matches {
             return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
         }
-        if ctx.sender.effective < pending.prompt.min_trust {
+        // As `validate_answer_against_checkpoint` has it: a "no" needs only the asker's trust.
+        let needed = match (&pending.origin, decision) {
+            (Some(asker), Decision::Denied) => {
+                (pending.prompt.min_trust).min(asker.trust.max(Trust::Friend))
+            }
+            _ => pending.prompt.min_trust,
+        };
+        if ctx.sender.effective < needed {
             return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_ABOVE_THEM, None);
         }
         let approved = Approved {
@@ -5805,13 +5821,11 @@ impl Host {
         approval: Option<ApprovalIdentity>,
         unprompted: bool,
     ) -> bool {
-        // A sense that restarted during the turn is on a new connection. It is looked up before
-        // the row is journaled, so a reconnect's recovery never sends the same row too.
-        let current = (!link.is_open()).then(|| self.link_for(&link.sense_id));
-        let link = current
-            .as_ref()
-            .and_then(|l| l.as_deref().ok())
-            .unwrap_or(link);
+        // A sense that restarted during the turn is on a new connection, whether or not the host
+        // has closed the old one yet. It is looked up before the row is journaled, so a
+        // reconnect's recovery never sends the same row too.
+        let current = self.link_for(&link.sense_id);
+        let link = current.as_deref().unwrap_or(link);
         let key = params.idempotency_key.as_str();
         let payload = serde_json::to_value(params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
@@ -6184,7 +6198,7 @@ impl Host {
         } else {
             method::OUTBOUND
         };
-        let patience = receipt_timeout(&params.transport, params.attachments.len());
+        let patience = receipt_timeout(&params.transport, &params.attachments);
         link.request_with_on_ok(method, params, patience, move |v| {
             if let Some(attempt) = recovery {
                 if let Err(error) = host.inner.store.record_attempt_receipt(&out_key, attempt, v, host.now()) {
@@ -6432,8 +6446,8 @@ impl Host {
     }
 
     /// [`Host::send_proactive`] with files [`Host::prepare_attachments`] staged. The sense
-    /// sends them before the text, and the text may be empty when there is at least one. The
-    /// journal keeps the staged copies' paths, never their bytes.
+    /// sends them before the text, or after it on Telegram, and the text may be empty when there
+    /// is at least one. The journal keeps the staged copies' paths, never their bytes.
     pub fn send_proactive_with_attachments(
         &self,
         sense_id: &str,
@@ -6852,7 +6866,7 @@ impl Host {
         );
         self.inner.runner.sending(sense_id);
         self.catch_up_pause(link);
-        let patience = receipt_timeout(&params.transport, params.attachments.len());
+        let patience = receipt_timeout(&params.transport, &params.attachments);
         let result = if imessage {
             link.send_imessage(params, patience)
         } else {
@@ -7310,7 +7324,7 @@ impl Host {
                 continue;
             };
             // Still in flight, or a reconnect's recovery is settling it: look again next tick.
-            let patience = receipt_timeout(&params.transport, params.attachments.len());
+            let patience = receipt_timeout(&params.transport, &params.attachments);
             let in_flight_ms = 2 * patience.as_millis() as u64 + longest_wait.unwrap_or(0);
             if now.saturating_sub(rec.attempted_at_ms) < in_flight_ms
                 || self.inner.recovering.load(Ordering::SeqCst) > 0
@@ -8476,12 +8490,17 @@ fn where_to_read(checkpoint_id: &str) -> String {
 }
 
 fn approval_card(p: &ApprovalPrompt, arguments: &str) -> ComposedUi {
+    // No person has `Own` trust, so in a chat only Family can answer.
+    let needs = match p.min_trust {
+        Trust::Own => Trust::Family,
+        level => level,
+    };
     ComposedUi {
         title: "Approval needed".into(),
         body: format!("{}\n\n{arguments}", p.summary),
         facts: vec![UiFact {
-            label: "Needs".into(),
-            value: format!("{:?} trust or higher", p.min_trust),
+            label: "Approval needs".into(),
+            value: format!("{needs:?} trust or higher"),
         }],
         actions: vec![
             UiAction {
@@ -8571,10 +8590,41 @@ mod card_tests {
 
     #[test]
     fn a_message_gets_a_sends_time_for_each_file() {
-        assert_eq!(receipt_timeout("a2a", 0), SEND_TIMEOUT);
-        assert_eq!(receipt_timeout("imessage", 1), SEND_TIMEOUT);
-        assert_eq!(receipt_timeout("imessage", 12), SEND_TIMEOUT * 12);
-        assert!(receipt_timeout("a2a", 1) >= SEND_TIMEOUT * 2);
+        let files = |n: usize, bytes: u64| {
+            let file = AttachmentRef {
+                handle: "h".into(),
+                mime: "image/png".into(),
+                bytes,
+                name: None,
+                path: None,
+            };
+            vec![file; n]
+        };
+        assert_eq!(receipt_timeout("a2a", &[]), SEND_TIMEOUT);
+        assert_eq!(receipt_timeout("imessage", &files(1, 9)), SEND_TIMEOUT);
+        assert_eq!(
+            receipt_timeout("imessage", &files(12, 9)),
+            SEND_TIMEOUT * 12
+        );
+        assert!(receipt_timeout("a2a", &files(1, 9)) >= SEND_TIMEOUT * 2);
+        assert_eq!(receipt_timeout("telegram", &[]), SEND_TIMEOUT);
+        // 20 MB at 2 Mbps takes 80 s, and a picture may go twice.
+        let twice = Duration::from_secs(160);
+        assert!(receipt_timeout("telegram", &files(1, 20_000_000)) > twice);
+        assert!(receipt_timeout("telegram", &files(3, 20_000_000)) > twice * 3);
+    }
+
+    #[test]
+    fn a_card_names_a_trust_a_person_can_have() {
+        let prompt = ApprovalPrompt {
+            checkpoint_id: "c1".into(),
+            digest: "d1".into(),
+            summary: "Pay Robin".into(),
+            min_trust: Trust::Own,
+            expires_at_ms: u64::MAX,
+        };
+        let card = approval_card(&prompt, "");
+        assert_eq!(card.facts[0].value, "Family trust or higher");
     }
 
     #[test]

@@ -97,6 +97,9 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
     let mut active: Option<String> = None;
     let mut attached: Option<String> = None;
     loop {
+        if let Some(call_id) = &attached {
+            st.handler.open_when_due(&st.client, call_id);
+        }
         if !drain(&mut ws, &outbox) {
             break;
         }
@@ -110,6 +113,11 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
         let Ok(frame) = serde_json::from_str::<Value>(text.as_str()) else {
             continue;
         };
+        if frame["event"] == "stop"
+            && let Some(call_id) = &active
+        {
+            st.handler.hand_over(&st.client, call_id);
+        }
         let mut inbound = None;
         let outcome = process_media_stream_frame(
             &frame,
@@ -176,6 +184,7 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
     // End the call before the socket closes, so a stream the sense closes is never seen
     // closed while the call still counts as active.
     if let Some(call_id) = active.take() {
+        st.handler.hand_over(&st.client, &call_id);
         st.handler.end_call(&call_id);
     }
     if let Some(call_id) = attached {

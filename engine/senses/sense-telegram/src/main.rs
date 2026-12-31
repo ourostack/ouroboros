@@ -3,7 +3,9 @@
 use ouro_sense_sdk::keychain::keychain_secret;
 use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
-use sense_telegram::{DEFAULT_API_ROOT, IngressMode, TelegramConfig, TelegramSense};
+use sense_telegram::{
+    DEFAULT_API_ROOT, IngressMode, OutboundConfig, TelegramConfig, TelegramSense,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -11,7 +13,7 @@ use std::sync::Arc;
 const USAGE: &str = "usage: sense-telegram (--sense-socket <path> | --stdio) --token-file <path> \\
 (--bot-token-file <path> | --bot-token-keychain <service>) \
 (--listen <addr:port> --webhook-secret-file <path> | --offset-file <path>) \\
-[--api-root <url>]";
+[--sent-file <path>] [--api-root <url>]";
 
 /// The keychain account the bot token is saved under.
 const KEYCHAIN_ACCOUNT: &str = "senses/telegram";
@@ -36,6 +38,8 @@ struct Args {
     listen: Option<String>,
     webhook_secret_file: Option<PathBuf>,
     offset_file: Option<PathBuf>,
+    /// Where how far each message with files got is kept. Beside the offset file without it.
+    sent_file: Option<PathBuf>,
     api_root: Option<String>,
 }
 
@@ -54,6 +58,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 a.webhook_secret_file = Some(val("--webhook-secret-file")?.into())
             }
             "--offset-file" => a.offset_file = Some(val("--offset-file")?.into()),
+            "--sent-file" => a.sent_file = Some(val("--sent-file")?.into()),
             "--api-root" => a.api_root = Some(val("--api-root")?),
             other => return Err(format!("unknown argument {other}")),
         }
@@ -118,7 +123,10 @@ fn run() -> Result<(), String> {
         api_root: a.api_root.unwrap_or_else(|| DEFAULT_API_ROOT.into()),
         mode,
         allow_loopback_http: false,
-        outbound: Default::default(),
+        outbound: OutboundConfig {
+            sent_file: a.sent_file,
+            ..OutboundConfig::default()
+        },
     };
     let sense = TelegramSense::start(cfg, &sense_token, connector, Arc::new(StderrSink))
         .map_err(|e| format!("cannot start: {e}"))?;
