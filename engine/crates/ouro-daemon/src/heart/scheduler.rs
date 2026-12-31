@@ -3388,6 +3388,11 @@ mod pause_comparison {
             (43_500_000, [1, 1, 1, 1, 0]),
         ] {
             clock.advance(start + elapsed - clock.now_ms());
+            // Simulate an update check immediately before each poll without touching launchd.
+            // It must not postpone the early merge or any local review deadline.
+            scheduler
+                .update_job_at_ms
+                .store(clock.now_ms(), Ordering::SeqCst);
             // One pass queues a question; the next delivers it without moving the clock.
             for _ in 0..2 {
                 let report = scheduler.tick();
