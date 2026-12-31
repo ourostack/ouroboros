@@ -1,0 +1,1 @@
+`ouro-v2 doctor --tell` no longer tells an agent that a problem with waiting messages, running turns, macOS access or its desk has cleared only because the agent's daemon was stopped or couldn't give its full status. Doctor says which of these it couldn't check, and tells the agent they cleared once the daemon answers in full without them.

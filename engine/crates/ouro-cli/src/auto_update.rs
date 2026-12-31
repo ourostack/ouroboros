@@ -1491,6 +1491,8 @@ fn begin(
             // And whether the agent's other machines can answer people: this one's own senses have
             // their own line.
             before.remove(crate::doctor_report::ANSWERING);
+            // This one goes when the daemon gives its full status again.
+            before.remove(crate::doctor_report::UNASKED);
             (a, before)
         })
         .collect();
@@ -3472,6 +3474,7 @@ pub(crate) mod tests {
             ];
             if !new {
                 lines.push((crate::launchd_check::MACOS_KILLS.into(), true));
+                lines.push((crate::doctor_report::UNASKED.into(), true));
             }
             if new && self.new_area {
                 lines.push(("new".into(), true));
