@@ -624,7 +624,7 @@ fn a_long_read_of_the_store_holds_up_neither_status_nor_a_due_task() {
                 others_done.recv_timeout(PATIENCE) == Err(mpsc::RecvTimeoutError::Disconnected)
             };
             let options = MemorySearchOptions::default();
-            store.recall_memory(Some("bulbs"), &options, &hold).unwrap()
+            store.look_up(Some("bulbs"), &options, &hold).unwrap()
         });
         read_began.recv().unwrap();
         w.daemon.status().unwrap();

@@ -219,7 +219,7 @@ fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them
         .run_turn(&TurnRequest::new("cli", "hello"), &offered)
         .unwrap();
     let tools = offered.0.into_inner().unwrap();
-    for name in ["recall_memory", "track_promise", "arc_query", "desk_search"] {
+    for name in ["look_up", "track_promise", "arc_query", "desk_search"] {
         let description = &tools
             .iter()
             .find(|tool| tool.name == name)
@@ -250,7 +250,7 @@ fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them
     );
 
     for (name, input) in [
-        ("recall_memory", json!({"query": "Robin"})),
+        ("look_up", json!({"query": "Robin"})),
         (
             "track_promise",
             json!({"action": "open", "promise": "Write"}),

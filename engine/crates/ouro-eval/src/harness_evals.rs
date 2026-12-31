@@ -365,7 +365,11 @@ pub fn eval_prompt_cache_prefix_stability_across_turns() -> EvalCaseReport {
     // digest are 100% invariant across all 4 calls!
     let base_bp1 = captured[0].system.first();
     let base_tool_digest = tool_catalog_digest(&captured[0].tools);
-    let base_tool_names: Vec<&str> = captured[0].tools.iter().map(|t| t.name.as_str()).collect();
+    let base_tool_names: Vec<_> = captured[0]
+        .tools
+        .iter()
+        .map(|t| (t.defer_loading, t.name.as_str()))
+        .collect();
     let mut sorted_names = base_tool_names.clone();
     sorted_names.sort_unstable();
     if base_bp1.is_none_or(|b| b.cache_control.is_none() || b.text.is_empty())

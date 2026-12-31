@@ -46,6 +46,22 @@ fn boots_a_synthetic_v1_bundle_with_every_directory() {
 }
 
 #[test]
+fn a_bad_front_tool_does_not_silently_drop_the_rest() {
+    let mut agent = agent_json();
+    agent["frontTools"] = json!(["shell", 7]);
+    let (_d, bundle) = bundle_with(agent);
+    assert_eq!(bundle.agent.front_tools, None);
+    let issue = bundle.diagnostic(codes::FRONT_TOOLS_INVALID).unwrap();
+    assert!(issue.repair.contains("frontTools"));
+    assert!(
+        !bundle
+            .diagnostics()
+            .iter()
+            .any(|d| d.code == codes::AGENT_JSON_KEY_UNREAD && d.message.contains("frontTools"))
+    );
+}
+
+#[test]
 fn legacy_lane_aliases_are_read_with_a_warning() {
     let (_d, b) = bundle_with(agent_json());
     assert_eq!(
