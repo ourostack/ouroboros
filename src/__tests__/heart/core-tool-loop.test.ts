@@ -2725,13 +2725,34 @@ describe("runAgent tool loop guard", () => {
       expect(toolsAsked(-1)).toEqual(["rest"])
     })
 
+    /** Three calls, the first two under one id: those can't be told apart, and the third could be sent again. */
+    const partsWithOneId = (name: string, args: (index: number) => Record<string, string>) =>
+      makeStream([makeChunk(undefined, ["same", "same", "own"].map((id, index) => ({ index, id, function: { name, arguments: JSON.stringify(args(index)) } })))])
+
+    it.each([
+      ["first", 0, true],
+      ["last", 3, false],
+    ] as const)("asks for a refused message past the budget again only while one still goes through: the %s one", async (_which, refused, again) => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      always((step) => {
+        const past = step - MAX_PROVIDER_ITERATIONS
+        return past < 0 ? probeCall(`call_${step}`, "same") : past === refused ? partsWithOneId("speak", (index) => ({ message: `part ${index}` }))
+          : past > 3 ? settleCall("one probe done") : rawCall("speak", JSON.stringify({ message: `still at it ${step}` }))
+      })
+      const result = await runWith("telegram", {})
+      const next = JSON.stringify(mockCreate.mock.calls[MAX_PROVIDER_ITERATIONS + refused]![0].messages)
+      expect(next).toContain("duplicate tool call id")
+      expect(next.includes("Retry with distinct ids")).toBe(again)
+      expect(result).toMatchObject({ outcome: "settled", completion: { answer: "one probe done" } })
+    })
+
     it.each([
       ["first", 1, true],
       ["last", 4, false],
     ] as const)("asks for a refused message again only while one still goes through: the %s one", async (_which, refused, again) => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       const execTool = vi.fn(async () => "ok")
-      const sameId = () => makeStream([makeChunk(undefined, [0, 1].map((index) => ({ index, id: "same", function: { name: "surface", arguments: JSON.stringify({ content: `part ${index}`, delegationId: "held-1" }) } })))])
+      const sameId = () => partsWithOneId("surface", (index) => ({ content: `part ${index}`, delegationId: "held-1" }))
       always((step) => {
         const past = step - MAX_PROVIDER_ITERATIONS
         return past < 0 ? probeCall(`call_${step}`, "same") : past === refused ? sameId() : past === 0 || past > 4 ? restCall("done") : surfaceHeld("held-1")

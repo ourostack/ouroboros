@@ -3040,10 +3040,17 @@ async function runCountedTurn(
               cap: NO_TOOL_CALL_MAX_RETRIES,
             },
           });
+          // This refusal lets messages through, so an effect that is itself a message can still be tried again.
+          if (stepReportIteration !== null) mayMessageInWrapUp = true
+          const stillSent = retryableHistoricalTools.filter(goesThroughInWrapUp)
+          const closed = retryableHistoricalTools.filter((name) => !stillSent.includes(name))
           rejectAttempt(msg, [{
             role: "user",
             content: stepReportIteration !== null
-              ? `this exact request failed before through ${retryableHistoricalTools.join(", ")}, and that change is still unconfirmed. It can't be tried again in this turn. Say plainly that it isn't confirmed; don't report it as done.`
+              ? [
+                closed.length > 0 ? `this exact request failed before through ${closed.join(", ")}, and that change is still unconfirmed. It can't be tried again in this turn. Say plainly that it isn't confirmed; don't report it as done.` : "",
+                stillSent.length > 0 ? `what failed before through ${stillSent.join(", ")} can still be sent in this turn: send exactly that again, and don't report it as done unless it succeeds.` : "",
+              ].filter(Boolean).join(" ")
               : `this exact request previously reached a tool that is advertised again now. Its unresolved historical effect is through ${retryableHistoricalTools.join(", ")}. Only that tool is available now. Read current state if needed, then retry the exact failed effect. Do not report completion until the effect succeeds.`,
           }]);
           continue;
@@ -3256,8 +3263,10 @@ async function runCountedTurn(
           }
           return reason === "dependency_rejected" || reason === "inadmissible" ? neverRan(text) : text
         }
-        // Asks for another try only while the next step can still make one.
-        const sendAgain = (how: string): string => stepReportIteration === null || result.toolCalls.some((call) => goesThroughInWrapUp(call.name)) ? ` ${how}` : ""
+        // Whether the next step can still make such a call. Past the budget only a few steps of messages are left, before the report and during it.
+        const messageStepsLeft = stepReportIteration === null && !deliversPastBudget ? Infinity : STEP_BUDGET_EXTENSION - deliverySteps
+        const goesThroughNext = (name: string): boolean => stepReportIteration === null ? messageStepsLeft > 0 : goesThroughInWrapUp(name)
+        const sendAgain = (how: string): string => result.toolCalls.some((call) => goesThroughNext(call.name)) ? ` ${how}` : ""
         const refusalTexts = (fallback: string) => result.toolCalls.map((call) => reportRefusal(call) ?? (refusals.size ? neverRan(fallback) : fallback))
         // Duplicate ids cannot be paired with results, even if a third call has a unique id.
         if (new Set(result.toolCalls.map((call) => call.id)).size < result.toolCalls.length) {
@@ -3691,10 +3700,13 @@ async function runCountedTurn(
           if (refusals.has(entry.call)) continue
           const args = validatedCallArguments.get(entry.call)!
           const fingerprint = effectFingerprint(entry.call.name, entry.call.arguments, toolSelection)
-          if (forcingHistoricalEffect && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
+          // In the last report the failed effect's tool may be closed, so a message no longer waits for it.
+          if (stepReportIteration === null && forcingHistoricalEffect && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
             refusals.set(entry.call, { reason: "inadmissible", text: "this turn is retrying an unresolved historical effect, and these mutation arguments do not match it. Read current state or retry the exact failed effect." })
           } else if (entry.call.name === "send_message" && args.friendId === "self" && !isPrivateRuntimeChannel && looksLikePrivateReturnRequest(latestUserMessageText(messages))) {
-            refusals.set(entry.call, { reason: "inadmissible", text: "private-return requests must use ponder, not send_message(friendId=self). Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued." })
+            refusals.set(entry.call, { reason: "inadmissible", text: "private-return requests must use ponder, not send_message(friendId=self)." + (stepReportIteration === null
+              ? " Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued."
+              : " ponder is closed for the rest of this turn, so say in the report that the private pass isn't queued.") })
           } else if (entry.call.name !== "speak" && entry.call.name !== "ponder") {
             const loop = detectToolLoop(toolLoopState, entry.call.name, args)
             if (loop.stuck) {
@@ -3707,7 +3719,9 @@ async function runCountedTurn(
           !refusals.has(call) && independentRead(call.name, validatedCallArguments.get(call)!, toolSelection)
         // Judge the calls that will run. Beside a refusal that is only the independent reads: a speak sent with them is held too.
         const runnableCalls = refusals.size ? validCalls.map((entry) => entry.call).filter(runsBesideRefusal) : result.toolCalls
-        const keepInTouchHold = keepInTouch?.hold(runnableCalls.map((call) => call.name)) ?? null
+        // A held message needs two more steps, one to speak and one to send it again. With fewer it would be lost, so it goes
+        // through; the report follows at once.
+        const keepInTouchHold = messageStepsLeft < 2 ? null : keepInTouch?.hold(runnableCalls.map((call) => call.name)) ?? null
         if (keepInTouchHold) {
           // The person has waited long enough: nothing runs until the agent tells them something in its own words.
           streamCallbackBuffer?.discard()

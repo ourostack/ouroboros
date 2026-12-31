@@ -315,6 +315,37 @@ describe("nobody is left on read (keep in touch)", () => {
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("resend only the calls that weren't refused")
   })
 
+  it.each([
+    ["earlier", 0, 1],
+    ["last", 3, 0],
+  ] as const)("in the last report, holds a message for a word to the person only while both still go through: the %s one", async (_which, spokenFirst, holds) => {
+    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    const tell = () => call("tell_sam", "send_message", { friendId: "sam", channel: "bluebubbles", content: "the folder is half sorted" })
+    const sendAt = MAX_PROVIDER_ITERATIONS + spokenFirst + 1
+    let step = 0
+    mockCreate.mockImplementation(() => {
+      step += 1
+      if (step < MAX_PROVIDER_ITERATIONS) return batch(call(`read_${step}`, "read_file", { path: "/tmp/same" }))
+      if (step === MAX_PROVIDER_ITERATIONS) return batch(call("stale", "settle", { answer: "stale", intent: "complete" }))
+      if (step < sendAt) return batch(call(`speak_${step}`, "speak", { message: `${PROGRESS} ${step}` }))
+      if (step === sendAt) { advance(6 * 60_000); return batch(tell()) }
+      if (step <= sendAt + holds) return batch(call("speak_first", "speak", { message: ACK }), { ...tell(), id: "tell_sam_again" })
+      return batch(call("settle_last", "settle", { answer: "Half of it is sorted.", intent: "complete" }))
+    })
+    const { visible, work, run } = harness({ toolMs: 0, run: {
+      tools: ["read_file", "send_message"].map((name) => ({ type: "function", function: { name, description: name, parameters: { type: "object", properties: {} } } })),
+      requiredToolCalls: { names: [], retryMessage: "unused", validateTerminalAnswer: (answer: string) => answer === "stale" ? "Use current evidence." : undefined },
+    } })
+
+    expect((await run()).outcome).toBe("settled")
+
+    expect(work.filter(({ name }) => name === "send_message")).toHaveLength(1)
+    expect(visible.filter(({ text }) => text === ACK)).toHaveLength(holds)
+    const afterMessage = JSON.stringify(mockCreate.mock.calls[sendAt]![0].messages)
+    expect(afterMessage.includes("speak-first")).toBe(holds > 0)
+    expect(afterMessage.includes("no more messages go through this turn")).toBe(holds === 0)
+  })
+
   it("stays out of group chats, where staying quiet can be the right reply", async () => {
     quietModel()
     const { visible, run } = harness({ context: { isGroupChat: true } })

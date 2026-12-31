@@ -1016,6 +1016,95 @@ describe("rest tool in runAgent", () => {
     expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I can't confirm the restart." } })
   })
 
+  const named = (name: string, properties: string[]) => ({ type: "function" as const, function: { name, description: name, parameters: { type: "object", properties: Object.fromEntries(properties.map((key) => [key, { type: "string" }])) } } })
+  const messageTool = named("send_message", ["friendId", "channel", "content"])
+  const sameStep = (id: string, name: string, args: Record<string, unknown>) => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name, arguments: JSON.stringify(args) } }])])
+  /** Uses up the step budget on the restart, then answers as given. */
+  const afterFailedRestarts = async (...next: any[]) => {
+    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    for (let step = 1; step <= MAX_PROVIDER_ITERATIONS; step += 1) mockCreate.mockReturnValueOnce(sameStep(`again_${step}`, "house_restart", { container: "flaresolverr" }))
+    for (const stream of next) mockCreate.mockReturnValueOnce(stream)
+  }
+  const requestAt = (index: number): string => JSON.stringify(mockCreate.mock.calls.at(index)![0].messages)
+  const ran = (execTool: any, name: string) => execTool.mock.calls.filter(([tool]: [string]) => tool === name).length
+
+  it("in the last report, sends again a failed file that still goes through, and calls only the closed tool's change unconfirmed", async () => {
+    const file = { path: "/tmp/log.txt" }
+    await afterFailedRestarts(
+      makeStream([makeChunk("it'll work later.", undefined)]),
+      sameStep("file_again", "send_file", file),
+      makeStream([makeChunk("it'll work later.", undefined)]),
+      makeStream(settleChunks("I sent the log. I can't confirm the restart.")),
+    )
+    const execTool = vi.fn(async (name: string) => name === "send_file" ? "sent" : "error: restart approval authority is invalid")
+    const result = await runAgent([
+      ...earlierFailedRestart.slice(0, -1),
+      { role: "assistant", tool_calls: [{ id: "file_old", type: "function", function: { name: "send_file", arguments: JSON.stringify(file) } }] },
+      { role: "tool", tool_call_id: "file_old", content: "error: the upload was cut off" },
+      { role: "user", content: restartRequest },
+    ] as any[], makeCallbacks({ settleOutputMode: "retractable_buffer" }), "telegram", undefined, { tools: [restartTool, named("send_file", ["path"])], execTool })
+
+    expect(requestAt(-3)).toContain("failed before through house_restart, and that change is still unconfirmed")
+    expect(requestAt(-3)).toContain("what failed before through send_file can still be sent in this turn")
+    expect(ran(execTool, "send_file")).toBe(1)
+    expect(requestAt(-1)).toContain("failed before through house_restart, and that change is still unconfirmed")
+    expect(requestAt(-1)).not.toContain("what failed before through")
+    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I sent the log. I can't confirm the restart." } })
+  })
+
+  it("in the last report, sends the message it invited though an earlier change is still unconfirmed", async () => {
+    await afterFailedRestarts(
+      makeStream([makeChunk("it'll work later.", undefined)]),
+      sameStep("tell_sam", "send_message", { friendId: "sam", channel: "telegram", content: "the restart isn't confirmed" }),
+      makeStream(settleChunks("I told Sam I can't confirm the restart.")),
+    )
+    const execTool = vi.fn(async (name: string) => name === "send_message" ? "delivered now" : "error: restart approval authority is invalid")
+    const result = await runAgent([...earlierFailedRestart] as any[], makeCallbacks({ settleOutputMode: "retractable_buffer" }), "telegram", undefined, { tools: [restartTool, messageTool], execTool })
+
+    expect(ran(execTool, "send_message")).toBe(1)
+    expect(requestAt(-1)).not.toContain("retry the exact failed effect")
+    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I told Sam I can't confirm the restart." } })
+  })
+
+  it("holds back another change until the failed one is tried again, while steps remain", async () => {
+    const request = "Keep Books off."
+    const chore = (key: string) => ({ action: "set_desired_state", key, value: "intentionally_off", provenance: "stated", source: request })
+    mockCreate.mockReturnValueOnce(sameStep("other", "house_chore", chore("container:sonarr")))
+    mockCreate.mockReturnValueOnce(sameStep("exact", "house_chore", chore("container:calibre")))
+    mockCreate.mockReturnValueOnce(sameStep("other_again", "house_chore", chore("container:sonarr")))
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("Both are off.")))
+    const execTool = vi.fn(async () => JSON.stringify({ ok: true }))
+    const result = await runAgent([
+      { role: "user", content: request },
+      { role: "assistant", tool_calls: [{ id: "old", type: "function", function: { name: "house_chore", arguments: JSON.stringify(chore("container:calibre")) } }] },
+      { role: "tool", tool_call_id: "old", content: "error: the lane is down" },
+      { role: "user", content: request },
+    ] as any[], makeCallbacks(), "telegram", undefined, { tools: [named("house_chore", ["action", "key", "value", "provenance", "source"])], execTool })
+
+    expect(requestAt(1)).toContain("retry the exact failed effect")
+    expect(execTool.mock.calls.map((call: any[]) => call[1].key)).toEqual(["container:calibre", "container:sonarr"])
+    expect(result.outcome).toBe("settled")
+  })
+
+  it("in the last report, says a private pass isn't queued rather than asking for the closed ponder", async () => {
+    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    const look = () => sameStep(`look_${mockCreate.mock.calls.length}`, "probe", { value: "same" })
+    for (let step = 1; step < MAX_PROVIDER_ITERATIONS; step += 1) mockCreate.mockImplementationOnce(look)
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("stale")))
+    mockCreate.mockReturnValueOnce(sameStep("self", "send_message", { friendId: "self", channel: "inner", content: "think about it" }))
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("I haven't started the private pass.")))
+    const execTool = vi.fn(async () => "ok")
+    const result = await runAgent([{ role: "user", content: "think about this privately and come back to me" }], makeCallbacks(), "telegram", undefined, {
+      tools: [named("probe", ["value"]), messageTool], execTool,
+      requiredToolCalls: { names: [], retryMessage: "unused", validateTerminalAnswer: (answer: string) => answer === "stale" ? "Use current evidence." : undefined },
+    } as any)
+
+    expect(ran(execTool, "send_message")).toBe(0)
+    expect(requestAt(-1)).toContain("ponder is closed for the rest of this turn")
+    expect(requestAt(-1)).not.toContain("Create a typed ponder packet")
+    expect(result.outcome).toBe("settled")
+  })
+
   const lapsedApprovals = ["expired", "drifted", "abandoned_before_attempt"] as const
   const restartApproval = (state: keyof typeof APPROVAL_TERMINAL_TEXT) => [
     restartCall("call_approval"),
