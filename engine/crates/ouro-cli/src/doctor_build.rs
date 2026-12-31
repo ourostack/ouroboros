@@ -913,6 +913,7 @@ mod tests {
                 at_ms: 1_766_880_000_000,
                 pid: 42,
                 back: commit == OLD,
+                ..Default::default()
             }),
             ..Default::default()
         };

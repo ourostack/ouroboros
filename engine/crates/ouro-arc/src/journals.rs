@@ -167,7 +167,8 @@ pub struct TurnAttempt {
     pub status: TurnStatus,
     pub attempts: u32,
     /// Its starts since it last finished a step ([`ArcStore::note_turn_step`]), which are what
-    /// `max_attempts` bounds.
+    /// `max_attempts` bounds. Leaves out those on a build that was on trial
+    /// ([`ArcStore::with_trial`]) and those an update cut off.
     pub fruitless: u32,
     pub last_error: Option<String>,
 }
@@ -1064,6 +1065,8 @@ impl ArcStore {
         max_attempts: u32,
         now_ms: u64,
     ) -> Result<TurnStart> {
+        // Asked before the transaction, since it may take a moment.
+        let on_trial = self.on_trial.as_ref().is_some_and(|on_trial| on_trial());
         self.transaction(|tx| {
             let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
                 kind: "turn_attempts".into(),
@@ -1101,6 +1104,10 @@ impl ArcStore {
                         Some(now_ms),
                         None,
                     )?;
+                    if on_trial {
+                        // Now, since a build that crashes gets no chance to later.
+                        spare_attempts(tx, "t.inbound_key = ?1", Some(inbound_key))?;
+                    }
                     Ok(TurnStart::Started { attempt })
                 }
             }
@@ -1264,13 +1271,22 @@ impl ArcStore {
                     detail: "the waiting attempt no longer owns the turn".into(),
                 });
             }
-            let stepped: Option<u32> = tx.conn().query_row(
-                "SELECT json_extract(payload, '$.stepped') FROM inbound_journal \
-                 WHERE idempotency_key = ?1",
+            let (stepped, spared): (Option<u32>, Option<u32>) = tx.conn().query_row(
+                "SELECT json_extract(payload, '$.stepped'), json_extract(payload, '$.spared') \
+                 FROM inbound_journal WHERE idempotency_key = ?1",
                 [key],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let counted = attempt - u32::from(stepped != Some(attempt));
+            let spared = spared == Some(attempt);
+            if spared {
+                // The next start gets this one's number, so it mustn't find it spared.
+                tx.conn().execute(
+                    "UPDATE inbound_journal SET payload = json_set(json_remove(payload, '$.spared'), \
+                     '$.stepped', nullif(json_extract(payload, '$.stepped') - 1, 0)) WHERE idempotency_key = ?1",
+                    [key],
+                )?;
+            }
+            let counted = attempt - u32::from(spared || stepped != Some(attempt));
             if counted < attempt {
                 crate::runtime::unread_chat_notes(tx.conn(), key)?;
             }
@@ -1364,9 +1380,11 @@ impl ArcStore {
     pub fn note_turn_step(&self, inbound_key: &str) -> Result<()> {
         self.transaction(|tx| {
             tx.conn().execute(
-                "UPDATE inbound_journal SET payload = json_set(payload, '$.stepped', t.attempts) \
+                "UPDATE inbound_journal SET payload = \
+                 json_set(json_remove(payload, '$.spared'), '$.stepped', t.attempts) \
                  FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1 \
-                 AND json_extract(payload, '$.stepped') IS NOT t.attempts",
+                 AND (json_extract(payload, '$.stepped') IS NOT t.attempts \
+                 OR json_extract(payload, '$.spared') IS t.attempts)",
                 params![inbound_key],
             )?;
             Ok(())
@@ -1390,22 +1408,13 @@ impl ArcStore {
 
     /// Notes that a release being installed is about to cut off the turns this machine runs. That
     /// says nothing against them, so their running attempt doesn't count towards `max_attempts`:
-    /// several releases in a row would otherwise end a turn in the middle of one long step. Starts
-    /// that ended some other way still count.
+    /// several releases in a row would otherwise end a turn in the middle of one long step. Other
+    /// starts still count, except on a build that is on trial ([`Self::with_trial`]).
     pub fn note_update_cuts_turns(&self) -> Result<()> {
         let here = self.machine();
-        self.transaction(|tx| {
-            // `spared` is the attempt this was last noted for, so noting it twice changes nothing.
-            tx.conn().execute(
-                "UPDATE inbound_journal SET payload = json_set(payload, '$.spared', t.attempts, \
-                 '$.stepped', min(t.attempts, coalesce(json_extract(payload, '$.stepped'), 0) + 1)) \
-                 FROM turn_attempts t WHERE t.inbound_key = idempotency_key \
-                 AND t.status = 'running' AND (t.machine_id IS NULL OR ?1 IS NULL OR t.machine_id = ?1) \
-                 AND json_extract(payload, '$.spared') IS NOT t.attempts",
-                params![here],
-            )?;
-            Ok(())
-        })
+        let ours =
+            "t.status = 'running' AND (t.machine_id IS NULL OR ?1 IS NULL OR t.machine_id = ?1)";
+        self.transaction(|tx| spare_attempts(tx, ours, here.as_deref()))
     }
 
     /// The turns of `session` keyed `<session>:<when>` that were cut off and wait to run again,
@@ -2579,6 +2588,24 @@ fn refused_in(tx: &Tx<'_>, key: &str) -> Result<bool> {
         [key],
         |r| r.get(0),
     )?)
+}
+
+/// Takes the last attempt of the turns the SQL condition `which` picks, with `arg` as its `?1`,
+/// out of their counted starts. `stepped` holds that in the inbound payload, which every build
+/// reads, and `spared` names the attempt, so doing it twice changes nothing. An attempt that
+/// finished a step doesn't count anyway.
+fn spare_attempts(tx: &Tx<'_>, which: &str, arg: Option<&str>) -> Result<()> {
+    tx.conn().execute(
+        &format!(
+            "UPDATE inbound_journal SET payload = json_set(payload, '$.spared', t.attempts, \
+             '$.stepped', coalesce(json_extract(payload, '$.stepped'), 0) + 1) \
+             FROM turn_attempts t WHERE t.inbound_key = idempotency_key AND {which} \
+             AND json_extract(payload, '$.spared') IS NOT t.attempts \
+             AND json_extract(payload, '$.stepped') IS NOT t.attempts"
+        ),
+        [arg],
+    )?;
+    Ok(())
 }
 
 fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {

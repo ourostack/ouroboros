@@ -46,6 +46,9 @@ const IN_CALL: &str = "mcp-v1:kitchen:1";
 const REMINDER: &str = "scheduled:rem-1:1000";
 const TURNS: [&str; 3] = [AFTER_CALL, IN_CALL, REMINDER];
 
+/// While a bundle has this file, [`start`] takes its build to be on trial.
+const ON_TRIAL: &str = "on-trial";
+
 /// Counts the turns that got stuck. A daemon with none lets every turn finish.
 struct Stuck(Option<(Mutex<usize>, Condvar)>);
 
@@ -60,10 +63,11 @@ impl Stuck {
 
     fn wait_for(&self, turns: usize) {
         let (count, changed) = self.0.as_ref().unwrap();
-        let mut count = count.lock().unwrap();
-        while *count < turns {
-            count = changed.wait(count).unwrap();
-        }
+        let count = count.lock().unwrap();
+        let (count, _) = changed
+            .wait_timeout_while(count, PATIENCE, |count| *count < turns)
+            .unwrap();
+        assert!(*count >= turns, "{count} of {turns} turns got stuck");
     }
 }
 
@@ -153,7 +157,12 @@ fn bundle(dir: &Path) -> PathBuf {
 
 fn start(root: &Path, stuck: Arc<Stuck>) -> (Arc<Daemon>, Arc<NoteModel>, ControlServer) {
     let tool = NoteTool(root.join("notes.txt"), Arc::clone(&stuck));
-    let daemon = Arc::new(Daemon::open(root).unwrap().with_tools(Box::new(tool)));
+    let trial = root.join(ON_TRIAL);
+    let daemon = Daemon::open(root)
+        .unwrap()
+        .with_tools(Box::new(tool))
+        .with_trial(Arc::new(move || trial.exists()));
+    let daemon = Arc::new(daemon);
     let model = Arc::new(NoteModel(stuck, Mutex::default()));
     let config = ControlConfig::default();
     let server = ControlServer::start(Arc::clone(&daemon), model.clone(), None, config).unwrap();
@@ -331,6 +340,69 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
         assert!(Instant::now() < give_up, "{:?}", task());
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Waits until each of `keys` is `end`, and gives how often each was started.
+fn started_until(store: &ArcStore, keys: &[&str], end: TurnStatus) -> Vec<u32> {
+    let give_up = Instant::now() + PATIENCE;
+    let ended = |key: &&str| loop {
+        let turn = store.poll_turn_attempt(key).unwrap().unwrap();
+        if turn.status == end {
+            break turn.attempts;
+        }
+        assert!(Instant::now() < give_up, "{key}: {turn:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    keys.iter().map(ended).collect()
+}
+
+const DIES: &str = "restart_resumes_turns::daemon_that_dies";
+
+#[test]
+fn a_release_that_crashes_at_every_start_ends_no_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    store.create_scheduled_task(&reminder()).unwrap();
+    // The first start is on the old build, which the update's restart cuts off.
+    killed_once_stuck(DIES, &root);
+    store.note_update_cuts_turns().unwrap();
+    std::fs::write(root.join(ON_TRIAL), "").unwrap();
+    for _ in 0..5 {
+        killed_once_stuck(DIES, &root);
+    }
+    std::fs::remove_file(root.join(ON_TRIAL)).unwrap();
+
+    let (_daemon, model, _server) = start(&root, Arc::new(Stuck(None)));
+    let started = started_until(&store, &TURNS, TurnStatus::Completed);
+    assert_eq!(started, [7; TURNS.len()]);
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    let mut noted: Vec<&str> = notes.lines().collect();
+    noted.sort_unstable();
+    assert_eq!(noted, ["desk", "kitchen", "scheduled:rem-1"]);
+    assert_eq!(model.1.lock().unwrap().len(), TURNS.len());
+    for session in noted {
+        let saved = store.session_history_blob(session).unwrap().unwrap();
+        assert_eq!(saved.matches(REPLY).count(), 1, "{saved}");
+    }
+    assert!(told(&store).is_empty());
+}
+
+#[test]
+fn a_turn_that_crashes_a_good_build_is_given_up_though_a_release_was_on_trial_at_its_first_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    store.create_scheduled_task(&reminder()).unwrap();
+    std::fs::write(root.join(ON_TRIAL), "").unwrap();
+    killed_once_stuck(DIES, &root);
+    std::fs::remove_file(root.join(ON_TRIAL)).unwrap();
+    for _ in 0..3 {
+        killed_once_stuck(DIES, &root);
+    }
+    let _running = start(&root, Arc::new(Stuck(None)));
+    let started = started_until(&store, &[AFTER_CALL, IN_CALL], TurnStatus::Abandoned);
+    assert_eq!(started, [4, 4]);
 }
 
 /// When the message below comes in.
