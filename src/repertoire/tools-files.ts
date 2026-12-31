@@ -6,7 +6,7 @@ import { fileStateCache } from "../mind/file-state";
 import { trackModifiedFile, getModifiedFileCount, getPostImplementationScrutiny } from "../mind/scrutiny";
 import type { ToolDefinition } from "./tools-base";
 import { withCode, type ToolContext } from "./tools-base";
-import { fileToolPath, psycheEditNote, psycheFileClass } from "./guardrails";
+import { fileToolPath, psycheEditNote, psycheFileClass, tacitEditNote } from "./guardrails";
 import { emitNervesEvent } from "../nerves/runtime";
 import { RESULT_WITHHELD, valueHider } from "./hidden-values";
 import { SKIP_DIRS, TOOL_MAX_CHARS, TOOL_MAX_LINES, cutNotice, looksBinary } from "./tool-limits";
@@ -23,11 +23,13 @@ function hiddenKeyRefusal(replacement: string): string {
   return withCode(`error: this text holds "${replacement}", which only stands for a saved key; writing it would replace the real one. nothing was written.`, "hidden-key")
 }
 
-/** The psyche edit note for a write that landed on one of the agent's identity files, or "" for any other file. */
+/** The note for a write that landed on one of the agent's identity files, or on TACIT in a turn with a person; "" for any other file. */
 function psycheNoteFor(resolvedPath: string, ctx: ToolContext | undefined): string {
   try {
     const agentRoot = ctx?.agentRoot ?? getAgentRoot()
-    if (psycheFileClass(resolvedPath, agentRoot) !== "identity") return ""
+    const fileClass = psycheFileClass(resolvedPath, agentRoot)
+    if (fileClass === "tacit" && ctx?.context?.friend?.name) return `\n\n${tacitEditNote(ctx.context.friend.name)}`
+    if (fileClass !== "identity") return ""
     // The note names the file that actually changed, even when the write went through a link.
     const relative = path.relative(fs.realpathSync.native(path.resolve(agentRoot, "psyche")), fs.realpathSync.native(resolvedPath))
     return `\n\n${psycheEditNote(relative.split(path.sep).join("/"))}`
