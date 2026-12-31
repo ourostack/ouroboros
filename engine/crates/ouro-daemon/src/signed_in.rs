@@ -128,6 +128,11 @@ impl<P> SignedIn<P> {
         Ok(second.insert(found).clone())
     }
 
+    /// Whether the store can't say if there is a second.
+    pub(crate) fn second_unread(&self) -> bool {
+        self.look_up_second().is_err()
+    }
+
     fn second(&self) -> Option<Arc<Held<P>>> {
         self.look_up_second().unwrap_or_else(|error| {
             let now = self.clock.now_ms();

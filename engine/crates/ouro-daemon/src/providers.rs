@@ -1065,6 +1065,8 @@ fn asked_with(
 pub struct CheckedSignIns {
     /// How GitHub took each of the two, or `None` with fewer.
     pub both: Option<Vec<Value>>,
+    /// The store couldn't be read, so there may be two.
+    pub maybe_two: bool,
     /// When each personal access token among them ends, for an agent with one too.
     pub ends: Vec<Value>,
     /// The others, for which no date can be read.
@@ -1131,14 +1133,21 @@ pub(crate) fn undated_keys(agent: &AgentConfig) -> Vec<Value> {
 /// longer takes shows before a turn needs it ([`CredentialManager::sign_ins`]), and asks when each
 /// ends.
 pub fn check_sign_ins(creds: &Arc<CredentialManager>, ctx: &BuildContext) -> CheckedSignIns {
-    let Ok(signed_in) = asked_with("github-copilot", creds, ctx) else {
-        return CheckedSignIns::default();
+    let signed_in = match asked_with("github-copilot", creds, ctx) {
+        Ok(signed_in) => signed_in,
+        Err(error) => {
+            return CheckedSignIns {
+                maybe_two: !matches!(error, DaemonError::CredentialRequired { .. }),
+                ..CheckedSignIns::default()
+            };
+        }
     };
     let both = signed_in.check_both(|settings| {
         model_catalog(settings.clone(), ctx)?.offered()?;
         Ok(())
     });
     CheckedSignIns {
+        maybe_two: both.is_none() && signed_in.second_unread(),
         both,
         ends: signed_in.ends(ctx.transport.as_ref()),
         undated: signed_in.undated(),

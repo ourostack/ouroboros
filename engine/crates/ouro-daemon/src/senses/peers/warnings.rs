@@ -113,8 +113,8 @@ struct FleetRead {
 }
 
 impl FleetRead {
-    fn last_read(&self, area: &str) -> Option<u64> {
-        self.unread.get(area).copied().unwrap_or(Some(self.at_ms))
+    fn last_read(&self, key: &str) -> Option<u64> {
+        super::last_read(&self.unread, key).unwrap_or(Some(self.at_ms))
     }
 }
 
@@ -127,12 +127,12 @@ impl FleetReads {
 
     pub fn last_clear(&self, agent: &str, id: &str) -> Option<u64> {
         let previous = self.0.get(&agent.to_lowercase())?;
-        let area = id.split_once(' ')?.1.split_once(':')?.0;
+        let key = id.split_once(' ')?.1;
         previous
             .red
             .get(id)
             .copied()
-            .unwrap_or_else(|| previous.last_read(area))
+            .unwrap_or_else(|| previous.last_read(key))
     }
 
     pub fn observe(

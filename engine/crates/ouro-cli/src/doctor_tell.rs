@@ -122,7 +122,7 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
             || lines
                 .iter()
                 .flat_map(|l| &l.unasked)
-                .any(|area| line.starts_with(&format!("{area}:")))
+                .any(|entry| peers::covers(entry, line))
     })
 }
 
@@ -1628,17 +1628,16 @@ mod tests {
         let told: BTreeMap<String, String> = areas
             .into_iter()
             .chain(["work"])
-            .map(|area| {
-                (
-                    format!("slugger {area}: it was broken"),
-                    String::from("red"),
-                )
-            })
+            .map(|area| format!("slugger {area}: it was broken"))
+            // Another problem of an area that is only partly unread.
+            .chain(["slugger copilot: it ends soon".to_string()])
+            .map(|key| (key, "red".to_string()))
             .collect();
         let cleared = |status: Option<Value>| {
             let mut data = json!({"lanes": {}, "desk": {"version": "1", "skills": 1,
                 "servers": status.as_ref().map(|s| &s["mcp_servers"]["servers"])}});
-            crate::doctor_report::add_unasked(status.as_ref(), &["lanes", "copilot"], &mut data);
+            let unsettled = ["lanes", "copilot: it was broken"].map(String::from);
+            crate::doctor_report::add_unasked(status.as_ref(), &unsettled, &mut data);
             news(
                 &[(member("slugger"), crate::doctor_report::lines(&data))],
                 &told,
@@ -1649,7 +1648,8 @@ mod tests {
         for partial in [None, Some(health)] {
             let cleared = cleared(partial);
             assert!(cleared.contains(&"slugger work: it was broken".to_string()));
-            assert_eq!(cleared.len(), if mac { 1 } else { 2 }, "{cleared:?}");
+            assert!(cleared.contains(&"slugger copilot: it ends soon".to_string()));
+            assert_eq!(cleared.len(), if mac { 2 } else { 3 }, "{cleared:?}");
         }
         assert_eq!(cleared(Some(full)).len(), told.len());
     }

@@ -9,7 +9,7 @@ use ouro_daemon::credentials::{CredentialLookup, CredentialManager, SECOND_COPIL
 use ouro_daemon::providers::{
     CheckedSignIns, build_lane_executor, check_sign_ins, renew_sign_ins, test_second_sign_in,
 };
-use ouro_daemon::{MemoryKeychain, VaultSecretBackend};
+use ouro_daemon::{KeychainBackend, MemoryKeychain, VaultSecretBackend};
 use ouro_mind::{AgentConfig, Bundle, LaneName};
 use ouro_providers::{
     BuildContext, FakeResponse, FakeTransport, HttpRequest, HttpResponse, HttpTransport,
@@ -437,6 +437,45 @@ fn the_spare_is_checked_without_asking_a_model() {
         agent.sign_in("github-copilot")["refused"]["of_listings"],
         false
     );
+}
+
+/// A keychain that can't be read for one of the two.
+struct Locked(MemoryKeychain, &'static str);
+
+impl KeychainBackend for Locked {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        if account == format!("providers/{}", self.1) {
+            return Err("the keychain is locked".into());
+        }
+        self.0.get(service, account)
+    }
+    fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+        self.0.set(service, account, secret)
+    }
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        self.0.delete(service, account)
+    }
+    fn backend_name(&self) -> &'static str {
+        "locked"
+    }
+}
+
+#[test]
+fn there_may_be_two_only_when_the_store_cannot_be_read() {
+    let alone = holding(&[("github-copilot", FIRST)], GitHub::default());
+    for agent in [two(), alone, holding(&[], GitHub::default())] {
+        assert!(!checked(&agent).maybe_two);
+    }
+    for locked in ["github-copilot", SECOND_COPILOT] {
+        let agent = two();
+        let creds = CredentialManager::new("two", Arc::new(SecretRedactor::new()))
+            .with_keychain(Arc::new(Locked(MemoryKeychain::new(), locked)));
+        if locked == SECOND_COPILOT {
+            creds.store("github-copilot", FIRST).unwrap();
+        }
+        let checked = check_sign_ins(&Arc::new(creds), &context(&agent));
+        assert!(checked.maybe_two && checked.both.is_none(), "{locked}");
+    }
 }
 
 #[test]

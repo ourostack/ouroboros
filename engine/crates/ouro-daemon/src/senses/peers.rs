@@ -236,6 +236,12 @@ pub fn problem(area: &str, problem: Option<&str>, says: &str) -> String {
     )
 }
 
+/// Whether `entry`, an area or one problem of it, covers the problem `key` ([`problem`]).
+pub fn covers(entry: &str, key: &str) -> bool {
+    key.strip_prefix(entry)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+}
+
 /// Whether a peer's red line is news to this agent. Its failed turns are its own to report, and
 /// one a person decides on, such as running on one machine, is known and not a peer's to fix.
 pub fn concerns_a_peer(area: &str, actor: Option<&str>) -> bool {
@@ -389,6 +395,12 @@ pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String
         .collect()
 }
 
+/// When `key` was last read, if one of the `unread` entries covers it.
+fn last_read(unread: &BTreeMap<String, Option<u64>>, key: &str) -> Option<Option<u64>> {
+    let found = unread.iter().find(|(entry, _)| covers(entry, key));
+    found.map(|(_, at)| *at)
+}
+
 fn red_notices(
     seen: &mut Doctor,
     lines: &[Value],
@@ -416,7 +428,7 @@ fn red_notices(
         let after_ms = if was {
             previous.and_then(|n| n.after_ms)
         } else {
-            seen.unread.get(area).copied().unwrap_or(seen.read_ms)
+            last_read(&seen.unread, &key).unwrap_or(seen.read_ms)
         };
         let local = if was {
             previous.map_or_else(|| Some(seen.said_ms.unwrap_or(now_ms)), |n| n.local_ms)
@@ -465,15 +477,14 @@ fn red_notices(
     let mut unread = BTreeMap::new();
     let whole = lines.iter().filter(|l| l["unread"] == true);
     let whole = whole.map(|l| l["area"].as_str().unwrap_or_default());
-    // Areas with no line of their own, which another line names.
+    // Areas, or problems of one, that another line names.
     let named = lines.iter().filter_map(|l| l["unasked"].as_array());
     for area in whole.chain(named.flatten().filter_map(Value::as_str)) {
         unread.insert(
             area.to_string(),
-            seen.unread.get(area).copied().unwrap_or(seen.read_ms),
+            last_read(&seen.unread, area).unwrap_or(seen.read_ms),
         );
-        let prefix = format!("{area}:");
-        red.extend(seen.red.iter().filter(|k| k.starts_with(&prefix)).cloned());
+        red.extend(seen.red.iter().filter(|k| covers(area, k)).cloned());
     }
     seen.unread = unread;
     seen.notices.retain(|k, _| red.contains(k));
@@ -1330,6 +1341,17 @@ mod tests {
         );
         turned_red(&mut seen, &[], 0);
         assert_eq!(turned_red(&mut seen, &red, 0).len(), 1, "it had cleared");
+
+        // Only the problem it names, when it names one.
+        let red = ["refused", "ends"]
+            .map(|problem| json!({"area": "copilot", "ok": false, "says": "", "problem": problem}));
+        let down = [
+            json!({"area": "daemon", "ok": true, "says": "", "unread": true,
+            "unasked": ["copilot: refused"]}),
+        ];
+        assert_eq!(turned_red(&mut seen, &red, 0).len(), 2);
+        turned_red(&mut seen, &down, 0);
+        assert_eq!(turned_red(&mut seen, &red, 0).len(), 1, "only `ends` had");
     }
 
     #[test]

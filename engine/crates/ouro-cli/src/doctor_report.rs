@@ -16,7 +16,7 @@ use ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS;
 use ouro_daemon::providers::{LaneProbe, Silence, lane_probe_diagnostics};
 use ouro_daemon::senses::peers::SIGN_IN_ENDS;
 use ouro_daemon::{Daemon, HABIT_CANNOT_RUN, HABIT_LATE, nerves::imessage_health};
-use ouro_mind::{Diagnostic, RepairActor, Severity};
+use ouro_mind::{Diagnostic, LaneName, RepairActor, Severity};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -141,7 +141,7 @@ pub(super) fn report_with(
     let mut unsettled = Vec::new();
     let mut unheld = |d: &Diagnostic| {
         if held.is_none_or(|h| !h.is_array()) {
-            unsettled = vec!["lanes"];
+            unsettled = vec!["lanes".to_string()];
         }
         unheld(held, d)
     };
@@ -370,11 +370,19 @@ pub(super) fn report_with(
     let checked = daemon.check_sign_ins();
     let here = daemon.credentials().sign_ins(daemon.clock().now_ms());
     let running = status.as_ref().map(|s| &s["sign_ins"]);
+    let lanes = [LaneName::Outward, LaneName::Inner].into_iter();
+    let mut used = lanes.flat_map(|lane| {
+        let others = ouro_daemon::parse_lane_fallbacks(agent_cfg, lane);
+        let first = agent_cfg.lane(lane).provider.clone();
+        first
+            .into_iter()
+            .chain(others.into_iter().map(|f| f.provider))
+    });
+    let copilot = used.any(|p| matches!(p.as_str(), "github-copilot" | "copilot"));
     // An ssh login can't tell whether there are two.
-    let copilot = |l: &ouro_mind::Lane| l.provider.as_deref() == Some("github-copilot");
-    let maybe_two = over_ssh && (copilot(&agent_cfg.outward) || copilot(&agent_cfg.inner));
+    let maybe_two = copilot && (over_ssh || checked.maybe_two);
     if checked.both.is_some() || maybe_two {
-        unsettled.push("copilot");
+        unsettled.extend(unsettled_refusals(&here));
     }
     add_unasked(status.as_ref(), &unsettled, &mut data);
     if let Some(sign_ins) = copilot_sign_ins(checked.both.as_deref(), &here, running, &folder) {
@@ -725,7 +733,7 @@ pub(crate) struct Line {
     /// Problems that may still be there though no line is red for them: what they are about hasn't
     /// been tried yet.
     pub untried: Vec<String>,
-    /// Other areas this line says couldn't be read.
+    /// Other areas, or single problems of one (`area: problem`), this line says couldn't be read.
     pub unasked: Vec<String>,
     /// Traffic alone can't prove delivery. Unlike an unread check, it doesn't keep a
     /// previous fault open after the sense has recovered.
@@ -955,7 +963,7 @@ fn copilot_lines(sign_ins: &Value) -> Vec<Line> {
                 format!("sign in again: {again}")
             }),
             actor: (!ok).then(|| "agent-runnable".into()),
-            problem: Some(format!("sign_in_refused {name}")),
+            problem: Some(format!("{SIGN_IN_REFUSED}{name}")),
             unread: ok && s["listed"] != true && s["answered_ms_ago"].is_null(),
             ..Line::default()
         }
@@ -2332,17 +2340,35 @@ fn lists_servers(status: Option<&Value>) -> bool {
     status.is_some_and(|s| s["mcp_servers"]["servers"].is_array())
 }
 
+/// The refusals of a Copilot sign-in that this process didn't settle. A turn met them, and only a
+/// model's answer ends one, not a listing.
+fn unsettled_refusals(here: &[Value]) -> impl Iterator<Item = String> {
+    let answered = |name: &str| {
+        let own = here.iter().find(|s| s["credential"] == name);
+        own.is_some_and(|s| !s["answered_ms_ago"].is_null())
+    };
+    ["github-copilot", SECOND_COPILOT]
+        .into_iter()
+        .filter(move |name| !answered(name))
+        .map(|name| format!("copilot: {SIGN_IN_REFUSED}{name}"))
+}
+
 /// Names what only a daemon's full status says, when `status` isn't one: `/health` answers without
 /// it when the daemon can't read its own status. `unsettled` are the areas that only sometimes
 /// need it.
-pub(super) fn add_unasked(status: Option<&Value>, unsettled: &[&str], data: &mut Value) {
+pub(super) fn add_unasked(status: Option<&Value>, unsettled: &[String], data: &mut Value) {
     if !lists_servers(status) {
         let mac = cfg!(target_os = "macos").then_some("macos");
         let areas = ["waiting", "turns"].into_iter().chain(mac);
-        let areas = areas.chain(["build"]).chain(unsettled.iter().copied());
+        let areas = areas
+            .chain(["build"])
+            .chain(unsettled.iter().map(String::as_str));
         data["unasked"] = json!(areas.collect::<Vec<_>>());
     }
 }
+
+/// Starts the problem of a Copilot sign-in that GitHub refuses, before its name.
+const SIGN_IN_REFUSED: &str = "sign_in_refused ";
 
 /// The area of the line that says which others couldn't be read.
 pub(crate) const UNASKED: &str = "daemon";
@@ -2351,18 +2377,21 @@ pub(crate) const UNASKED: &str = "daemon";
 /// there has not cleared.
 fn unasked_line(areas: &Value) -> Option<Line> {
     let areas: Vec<String> = areas.as_array()?.iter().map(text).collect();
-    let named: Vec<&str> = areas
+    let mut named: Vec<&str> = areas
         .iter()
         .map(|area| match area.as_str() {
             "waiting" => "messages waiting for an answer",
             "turns" => "running turns",
             "macos" => "macOS access",
             "build" => "installed senses",
-            "lanes" => "whether turns have the lane credential that isn't stored",
-            "copilot" => "whether models refuse a Copilot sign-in",
-            other => other,
+            "lanes" => "whether turns have the lane credential that doctor couldn't read",
+            other => match other.strip_prefix("copilot: ") {
+                Some(_) => "whether models refuse a Copilot sign-in",
+                None => other,
+            },
         })
         .collect();
+    named.dedup();
     Some(Line {
         unread: true,
         unasked: areas.clone(),
@@ -4444,6 +4473,21 @@ for line in sys.stdin:
             "not known when these end: `anthropic` (w); no end date: `github-copilot` (w)"
         );
         assert!(!says(json!([both[0]])).unwrap().unread);
+    }
+
+    #[test]
+    fn only_a_models_answer_settles_what_a_turn_was_refused() {
+        let here = [
+            json!({"credential": "github-copilot", "listed_ms_ago": 0, "answered_ms_ago": 5}),
+            json!({"credential": SECOND_COPILOT, "listed_ms_ago": 0, "answered_ms_ago": null}),
+        ];
+        let left = |here: &[Value]| unsettled_refusals(here).collect::<Vec<_>>();
+        assert_eq!(
+            left(&here),
+            ["copilot: sign_in_refused github-copilot-second"]
+        );
+        let says = unasked_line(&json!(left(&[]))).unwrap().says;
+        assert_eq!(says.matches("a Copilot sign-in").count(), 1, "{says}");
     }
 
     #[test]
