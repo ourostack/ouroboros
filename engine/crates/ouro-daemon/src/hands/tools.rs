@@ -66,7 +66,7 @@ use ouro_hands::{
     JobManager, PatchTools, Place, SearchHit, SearchKeyProvider, ShellTools, VisionTools,
     WebSearchTools, WebTools,
 };
-use ouro_mind::{DeskKind, DeskRecord};
+use ouro_mind::{ContextBudget, DeskKind, DeskRecord};
 use ouro_providers::{
     BuildContext, CopilotProvider, ProviderSettings, TransportConfig, UreqTransport,
 };
@@ -3493,6 +3493,7 @@ pub struct DaemonSubagentRuntime {
     pub telemetry: Arc<dyn TelemetrySink>,
     pub store: Arc<ArcStore>,
     pub bundle_root: PathBuf,
+    pub context_budget: ContextBudget,
     pub base: TurnConfig,
     pub max_depth: u32,
 }
@@ -3572,6 +3573,23 @@ fn run_child(
         &rt.bundle_root,
         rt.telemetry.as_ref(),
         rt.clock.as_ref(),
+    );
+    let model = crate::TrimmingExecutor::new(
+        &model,
+        rt.context_budget.clone(),
+        &cfg.session_id,
+        rt.telemetry.as_ref(),
+        rt.clock.as_ref(),
+        crate::TurnGuard {
+            start: spec.context_slice.len(),
+            attempts: Vec::new(),
+            evidence_first: false,
+        },
+        (
+            cfg.trust,
+            None,
+            crate::outbound_record::TakenSends::of(&spec.context_slice),
+        ),
     );
     let deps = TurnDeps {
         model: &model,

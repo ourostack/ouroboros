@@ -5407,6 +5407,7 @@ impl Daemon {
             telemetry: self.telemetry_sink(),
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
+            context_budget: self.budget(&cfg),
             base: cfg,
             max_depth: 2,
         });
@@ -8204,6 +8205,7 @@ impl Daemon {
             telemetry: self.telemetry_sink(),
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
+            context_budget: self.budget(&cfg_preview),
             base: cfg_preview,
             max_depth: 2,
         }));
