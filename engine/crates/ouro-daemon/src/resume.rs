@@ -12,7 +12,7 @@ use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::turn::GO_ON;
-use ouro_core::{ContentBlock, Message, ModelError, Role};
+use ouro_core::{ContentBlock, Message, Role};
 use ouro_sense_host::relay;
 use std::collections::HashMap;
 
@@ -92,36 +92,6 @@ pub(crate) fn hide_refused(
         }
     }
     Ok(())
-}
-
-/// Takes turn `key`, refused for `reason`, out of `history` itself when no journal holds the turn,
-/// such as an editor's or a habit's started by hand. [`hide_refused`] can never tell that one was
-/// refused, and every later turn would send its words again.
-pub(crate) fn remove_unrecorded(
-    store: &ArcStore,
-    history: &mut [Message],
-    key: &str,
-    reason: &str,
-    redactor: &SecretRedactor,
-) {
-    if matches!(store.turn_origin(key), Ok(Some(_))) {
-        return;
-    }
-    let mut own = false;
-    let (mut at, mut turn) = (Vec::new(), Vec::new());
-    for (i, message) in history.iter().enumerate() {
-        own = turn_key(message).map_or(own, |turn| turn == key);
-        if own && !message.proactive_outbound {
-            at.push(i);
-            turn.push(message.clone());
-        }
-    }
-    let category = ModelError::refusal_category(reason).unwrap_or("refusal");
-    let why = crate::left_out::blocked_turn(store, key, category, &turn, redactor)
-        .unwrap_or_else(|_| REFUSED.into());
-    for i in at {
-        history[i].removed = Some(why.clone());
-    }
 }
 
 /// Whether `message` is part of a turn the model refused.

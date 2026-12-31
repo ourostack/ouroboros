@@ -1418,7 +1418,7 @@ fn a_habit_started_by_hand_never_sends_what_an_earlier_run_was_refused_for() {
     assert!(sent(2).contains("Pulse checked."), "{}", sent(2));
 }
 
-/// No journal holds a run started by hand, so its saved steps have to say it was refused.
+/// No journal holds a run started by hand, so its refusal has a record of its own.
 #[test]
 fn a_habit_started_by_hand_never_sends_what_its_own_refused_run_saved() {
     let dir = tempfile::tempdir().unwrap();

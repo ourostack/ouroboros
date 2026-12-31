@@ -688,13 +688,9 @@ impl View<'_> {
     }
 
     /// The turn's history is saved, so what [`Self::board`] and [`Self::news`] showed is read.
-    pub(crate) fn saved(&self, now_ms: u64) {
-        self.steering.saved((self.session, self.whole), now_ms);
-    }
-
-    /// The turn was refused, so what it showed is still to be read.
-    pub(crate) fn unread(&self) {
-        self.steering.unread((self.session, self.whole));
+    pub(crate) fn saved(&self, turn: &str, now_ms: u64) {
+        self.steering
+            .saved((self.session, self.whole), turn, now_ms);
     }
 
     /// The sends and rests this session has not seen, newest first, and the sessions sent to.

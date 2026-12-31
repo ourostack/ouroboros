@@ -7657,7 +7657,7 @@ impl Daemon {
                 self.tell_wrote(req, key, &sent_in(turn), &wrote, false);
                 self.view(req, &shared.arc, &req.session)
                     .for_board(req)
-                    .saved(self.clock.now_ms());
+                    .saved(key, self.clock.now_ms());
             }
         };
         let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
@@ -7701,18 +7701,25 @@ impl Daemon {
         }
         let refused = match &outcome {
             Err(TurnError::Model(ModelError::Refused(reason))) => {
-                // Refused at its first step, nothing of it is saved yet, and the next turn
-                // couldn't be told that it was here. Once the refusal is settled,
-                // `resume::hide_refused` keeps its words from every later turn.
-                let mut marked = history.clone();
-                resume::remove_unrecorded(&shared.arc, &mut marked, key, reason, &self.redactor);
-                checkpoint(&marked);
-                if !private_notice {
-                    self.view(req, &shared.arc, &req.session)
-                        .for_board(req)
-                        .unread();
-                }
-                Some(self.settle_refusal(req, key, reason, &history, listing.as_mut(), false))
+                // A turn no journal holds is recorded here, before any more of it is saved.
+                // Nobody is told of a refusal that couldn't be: its words could be sent again.
+                let recorded = shared.arc.refuse_unjournaled(
+                    key,
+                    reason,
+                    &cancel.steer_notes(),
+                    self.clock.now_ms(),
+                );
+                Some(match recorded {
+                    Err(error) => Err(error.into()),
+                    Ok(_) => {
+                        // Refused at its first step, nothing of it is saved yet, and the next
+                        // turn couldn't be told that it was here. Once the refusal is settled,
+                        // `resume::hide_refused` keeps its words from every later turn.
+                        checkpoint(&history);
+                        self.steering.unread(&req.session, key);
+                        self.settle_refusal(req, key, reason, &history, listing.as_mut(), false)
+                    }
+                })
             }
             _ => None,
         };
@@ -7740,7 +7747,7 @@ impl Daemon {
         history_gen.set(new_gen);
         self.view(req, &shared.arc, &req.session)
             .for_board(req)
-            .saved(self.clock.now_ms());
+            .saved(key, self.clock.now_ms());
         if !req.clean_context {
             // A clean turn's prompt left the stored history out, so it measures none of it.
             self.save_measure(&req.session, looped.measure());
@@ -8291,26 +8298,22 @@ impl Daemon {
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
-        let approvals = if listing.is_some()
-            && let Some(key) = original_key.as_deref()
-        {
+        let approvals = if let Some(key) = original_key.as_deref() {
             let origin = match shared.arc.turn_origin(key) {
                 Ok(origin) => origin,
                 Err(error) => return early_err(error.into()),
             };
-            if let Some(origin) = origin {
-                let notice = match self.direct_notice(&shared.arc, req, key, origin) {
-                    Ok(notice) => notice,
+            let notice = match origin {
+                // The sense host settles its own turns.
+                Some(_) if listing.is_none() => None,
+                Some(origin) => match self.direct_notice(&shared.arc, req, key, origin) {
+                    Ok(notice) => Some(notice),
                     Err(error) => return early_err(error),
-                };
-                Some(
-                    shared
-                        .arc
-                        .for_direct_approval(&answer.checkpoint_id, key, notice),
-                )
-            } else {
-                None
-            }
+                },
+                None => Some(None),
+            };
+            notice
+                .map(|notice| (shared.arc).for_direct_approval(&answer.checkpoint_id, key, notice))
         } else {
             None
         };
@@ -8356,7 +8359,10 @@ impl Daemon {
                 Ok(new_gen) => {
                     history_gen.set(new_gen);
                     self.save_measure(&req.session, looped.measure());
-                    view.saved(self.clock.now_ms());
+                    view.saved(
+                        original_key.as_deref().unwrap_or_default(),
+                        self.clock.now_ms(),
+                    );
                     Ok(())
                 }
                 Err(error) => {
@@ -8461,13 +8467,7 @@ impl Daemon {
             (Err(TurnError::Model(ModelError::Refused(reason))), Some(key))
                 if resume.checkpoint_retired =>
             {
-                let mut marked = history.clone();
-                resume::remove_unrecorded(&shared.arc, &mut marked, key, reason, &self.redactor);
-                // It tells of its own failure. A turn the journal holds needs no mark.
-                if marked != history {
-                    let _ = commit_history(&marked, None);
-                }
-                view.unread();
+                self.steering.unread(&req.session, key);
                 let result = if listing.is_some() {
                     self.settle_refusal(req, key, reason, &history, listing.as_mut(), true)
                 } else {

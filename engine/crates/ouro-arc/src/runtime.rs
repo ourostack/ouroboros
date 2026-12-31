@@ -1132,7 +1132,9 @@ impl ArcStore {
                             }
                         }
                         // No reader can see a retired checkpoint and an unmarked history.
-                        Self::refuse_in(tx, &direct.key, code, notice.as_ref(), &[], notes, now)?;
+                        if !Self::refuse_unjournaled_in(tx, &direct.key, code, notes, now)? {
+                            Self::refuse_in(tx, &direct.key, code, notice.as_ref(), &[], notes, now)?;
+                        }
                     } else {
                         // A restarted sense host has a new mailbox. Keep just the IDs
                         // and their disposition here, before its recovery can run.

@@ -1203,7 +1203,7 @@ mod tests {
         });
     }
 
-    /// No journal holds an editor's turns, so the saved chat itself has to say one was blocked.
+    /// No journal holds an editor's turns, so a refusal has a record of its own.
     #[test]
     fn a_blocked_turn_is_never_sent_again() {
         let dir = tempfile::tempdir().unwrap();

@@ -766,7 +766,11 @@ impl ArcStore {
             let mut query = tx.conn().prepare(
                 "SELECT k.value, coalesce(t.last_error, 'refusal') FROM json_each(?1) k JOIN control_flags f \
                  ON f.name = 'turn-refused:' || k.value AND f.value = 1 \
-                 JOIN turn_attempts t ON t.inbound_key = k.value AND t.status = 'completed'",
+                 JOIN turn_attempts t ON t.inbound_key = k.value AND t.status = 'completed' \
+                 UNION ALL SELECT k.value, substr(f.name, length('refused-unjournaled:' || k.value) + 2) \
+                 FROM json_each(?1) k JOIN control_flags f \
+                 ON f.name > 'refused-unjournaled:' || k.value || char(10) \
+                 AND f.name < 'refused-unjournaled:' || k.value || char(11)",
             )?;
             let rows = query.query_map([serde_json::to_string(keys)?], |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1009,6 +1013,43 @@ impl ArcStore {
         now_ms: u64,
     ) -> Result<()> {
         self.transaction(|tx| Self::refuse_in(tx, key, reason, notice, absorbed, notes, now_ms))
+    }
+
+    /// Records that turn `key` was refused, when no journal holds it, such as an editor's or a
+    /// habit's started by hand. Its saved steps would otherwise be sent again with every later
+    /// turn. Returns `false`, having recorded nothing, for a turn the journal holds: that one is
+    /// settled with [`Self::refuse_turn`].
+    pub fn refuse_unjournaled(
+        &self,
+        key: &str,
+        reason: &str,
+        notes: &ouro_core::SteerNotes,
+        now_ms: u64,
+    ) -> Result<bool> {
+        self.transaction(|tx| Self::refuse_unjournaled_in(tx, key, reason, notes, now_ms))
+    }
+
+    pub(crate) fn refuse_unjournaled_in(
+        tx: &Tx<'_>,
+        key: &str,
+        reason: &str,
+        notes: &ouro_core::SteerNotes,
+        now_ms: u64,
+    ) -> Result<bool> {
+        if load_turn(tx, key)?.is_some() {
+            return Ok(false);
+        }
+        let reason = ouro_core::ModelError::refusal_category(reason).unwrap_or("refusal");
+        Self::record_refused_notes(tx, notes, now_ms)?;
+        let held =
+            (notes.read.iter().chain(&notes.unread)).map(|id| format!("refused-with:{key}\n{id}"));
+        for name in held.chain([format!("refused-unjournaled:{key}\n{reason}")]) {
+            tx.conn().execute(
+                "INSERT OR IGNORE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
+                params![name, to_i64(now_ms, "now_ms")?],
+            )?;
+        }
+        Ok(true)
     }
 
     pub(crate) fn record_refused_notes(
@@ -2487,7 +2528,9 @@ fn refused_in(tx: &Tx<'_>, key: &str) -> Result<bool> {
     Ok(tx.conn().query_row(
         "SELECT EXISTS (SELECT 1 FROM turn_attempts t JOIN control_flags f \
          ON f.name = 'turn-refused:' || t.inbound_key AND f.value = 1 \
-         WHERE t.inbound_key = ?1 AND t.status = 'completed')",
+         WHERE t.inbound_key = ?1 AND t.status = 'completed') \
+         OR EXISTS (SELECT 1 FROM control_flags WHERE name > 'refused-unjournaled:' || ?1 || char(10) \
+         AND name < 'refused-unjournaled:' || ?1 || char(11))",
         [key],
         |r| r.get(0),
     )?)

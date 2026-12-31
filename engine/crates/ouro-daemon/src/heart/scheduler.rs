@@ -2674,7 +2674,7 @@ impl HabitRunner for LiveHabitRunner {
         ) {
             Ok(new_gen) => {
                 history_gen.set(new_gen);
-                view.saved(self.clock.now_ms());
+                view.saved(&key, self.clock.now_ms());
             }
             Err(error) => {
                 self.sink.emit(
@@ -2713,17 +2713,14 @@ impl HabitRunner for LiveHabitRunner {
             crate::resume::mark(opening, &key),
             observer,
         );
+        let mut recorded = Ok(true);
         if let Err(TurnError::Model(ModelError::Refused(reason))) = &outcome {
-            let mut marked = history.clone();
-            crate::resume::remove_unrecorded(
-                &self.store,
-                &mut marked,
-                &key,
-                reason,
-                &self.redactor,
-            );
-            checkpoint(&marked);
-            view.unread();
+            let (notes, now_ms) = (cancel.steer_notes(), self.clock.now_ms());
+            recorded = (self.store).refuse_unjournaled(&key, reason, &notes, now_ms);
+            if recorded.is_ok() {
+                checkpoint(&history);
+                self.steering.unread(&session, &key);
+            }
         }
         own_jobs.end(
             &history,
@@ -2733,6 +2730,7 @@ impl HabitRunner for LiveHabitRunner {
             &history,
             outcome.as_ref().is_ok_and(crate::answered_or_waits),
         );
+        recorded.map_err(|e| e.to_string())?;
         let outcome = outcome.map_err(|e| e.to_string())?;
         let new_gen = persist_session_history_cas(
             &self.store,

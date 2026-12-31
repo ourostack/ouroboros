@@ -15,7 +15,7 @@ use ouro_core::{
     CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, ModelStream, StopReason, Trust,
 };
-use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use ouro_daemon::{Daemon, DaemonError, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::{TURN_CONTEXT_CLOSE, turn_context_of};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -3568,6 +3568,70 @@ fn a_steer_read_before_a_refusal_is_not_delivered_twice() {
     }
 }
 
+/// No journal holds a turn without a key, so the refusal's own record is all that keeps its saved
+/// steps from the next request, and all that tells of a note it had read.
+#[test]
+fn a_blocked_turn_no_journal_holds_stays_out_when_a_save_fails() {
+    use ouro_core::turn::TurnError;
+    use ouro_core::{ModelEvent::*, StopReason};
+    let history = "BEFORE UPDATE ON runtime_blobs WHEN NEW.key LIKE 'session_history:%'";
+    let record = "BEFORE INSERT ON control_flags WHEN NEW.name LIKE 'refused-unjournaled:%'";
+    for failing in [history, record] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let d = Arc::new(Daemon::open(&root).unwrap());
+        let db = ouro_arc::bundle_db_path(&root);
+        let session = "mcp:local:unkept";
+        let (sender, at) = (d.clone(), db.clone());
+        let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+            if step == 0 {
+                let note = json!({"session": session, "guidance": "HELD_NOTE"});
+                call(&sender, "cli", "steer_session", note);
+                let look = json!({"why": "the blocked words"});
+                return Ok(vec![
+                    Block(ContentBlock::tool_use("look", "sense_status", look)),
+                    Stop(StopReason::ToolUse),
+                ]);
+            }
+            let fail = format!(
+                "CREATE TRIGGER fail {failing} BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+            );
+            let conn = rusqlite::Connection::open(&at).unwrap();
+            conn.execute_batch(&fail).unwrap();
+            Err(ModelError::Refused("safety".into()))
+        }));
+        let mut req = TurnRequest::new(session, "the blocked words");
+        req.trust = Trust::Family;
+        let error = d.run_turn(&req, &model).unwrap_err();
+        let held = serde_json::to_string(&model.requests()[1].messages).unwrap();
+        assert!(held.contains("HELD_NOTE"), "{held}");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("DROP TRIGGER fail").unwrap();
+        let refused = matches!(
+            error,
+            DaemonError::Turn(TurnError::Model(ModelError::Refused(_)))
+        );
+        assert_eq!(refused, failing == history, "{failing}: {error}");
+        if !refused {
+            continue;
+        }
+
+        let next = Recording(Mutex::new(Vec::new()));
+        let mut req = TurnRequest::new(session, "next");
+        req.trust = Trust::Family;
+        d.run_turn(&req, &next).unwrap();
+        let sent = serde_json::to_string(&next.0.lock().unwrap()[0].messages).unwrap();
+        assert!(!sent.contains("the blocked words"), "{sent}");
+        assert!(sent.contains("blocked your turn"), "{sent}");
+        assert!(!sent.contains("HELD_NOTE"), "{sent}");
+        let peek = call(&d, "cli", "peek_session", json!({"session": session}));
+        let note = (peek["newest_first"].as_array().unwrap().iter())
+            .find(|e| e["kind"] == "steer_blocked")
+            .unwrap_or_else(|| panic!("{peek}"));
+        assert!(sent.contains(note["id"].as_str().unwrap()), "{sent}");
+    }
+}
+
 #[test]
 fn a_refused_turn_retires_only_its_unread_steer() {
     use ouro_core::{ModelEvent::Stop, StopReason};
@@ -4077,6 +4141,20 @@ fn only_a_turn_that_was_saved_whole_has_read_the_board() {
         assert_eq!(refused.call_count(), steps + 1);
         assert!(turn_context(&refused.requests()[0]).contains(&long(1)));
     }
+    // What an earlier attempt read is hidden with the attempt that is refused.
+    let attempts = ouro_mind::testing::ScriptedModel::new(Box::new(|_, step| match step {
+        0 => Ok(vec![
+            ModelEvent::Block(ContentBlock::tool_use("look", "sense_status", json!({}))),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]),
+        1 => Err(ModelError::Unavailable("offline".into())),
+        _ => Err(ModelError::Refused("safety".into())),
+    }));
+    let mut tried = req(Trust::Family);
+    tried.inbound_key = Some("refused-later".into());
+    d.run_turn(&tried, &attempts).unwrap_err();
+    assert!(turn_context(&attempts.requests()[0]).contains(&long(1)));
+    assert_eq!(d.run_turn(&tried, &attempts).unwrap().status, "refused");
     // Someone else's turn in the session hasn't read these messages either.
     let friend = Recording(Mutex::new(Vec::new()));
     d.run_turn(&req(Trust::Friend), &friend).unwrap();

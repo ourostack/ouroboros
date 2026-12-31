@@ -29,14 +29,18 @@ pub struct Steering {
 #[derive(Default)]
 struct Read {
     looked_ms: Option<u64>,
-    /// When a turn that looked was last saved.
-    saved_ms: Option<u64>,
-    saved: HashMap<String, u64>,
+    /// When each turn that looked was last saved, by its key.
+    turns: HashMap<Arc<str>, u64>,
+    /// What was read, and the turn that read it: a refused turn, any attempt of it, read nothing.
+    saved: HashMap<String, (u64, Arc<str>)>,
     /// Shown to the running turn, which isn't saved yet: a turn that fails showed nothing.
     shown: HashMap<String, u64>,
-    /// What the running turn's saves added to `saved`, and `saved_ms` from before it.
-    turn: HashSet<String>,
-    before_ms: Option<u64>,
+}
+
+impl Read {
+    fn saved_ms(&self) -> Option<u64> {
+        self.turns.values().copied().max()
+    }
 }
 
 impl Steering {
@@ -75,17 +79,16 @@ impl Steering {
         let old = |at: Option<u64>| at.is_none_or(|at| at < since_ms);
         let mut readers = self.read.lock().unwrap_or_else(PoisonError::into_inner);
         readers.retain(|_, read| {
-            read.saved.retain(|_, at| *at >= since_ms);
+            read.saved.retain(|_, (at, _)| *at >= since_ms);
+            read.turns.retain(|_, at| *at >= since_ms);
             read.shown.retain(|_, at| *at >= since_ms);
-            !old(read.saved_ms) || !old(read.looked_ms)
+            !read.turns.is_empty() || !old(read.looked_ms)
         });
         let read = readers.entry((reader.0.into(), reader.1)).or_default();
         if starts {
             read.shown.clear();
-            read.turn.clear();
-            read.before_ms = read.saved_ms;
         }
-        let first = old(read.saved_ms) && (starts || old(read.looked_ms));
+        let first = old(read.saved_ms()) && (starts || old(read.looked_ms));
         read.looked_ms = Some(now_ms);
         let unseen = moments
             .iter()
@@ -104,27 +107,25 @@ impl Steering {
         looked(true) > looked(false)
     }
 
-    /// The history that holds what `reader`'s turn was shown is saved: it has read it.
-    pub(crate) fn saved(&self, reader: (&str, bool), now_ms: u64) {
+    /// The history that holds what `reader`'s turn `key` was shown is saved: it has read it.
+    pub(crate) fn saved(&self, reader: (&str, bool), key: &str, now_ms: u64) {
         let mut readers = self.read.lock().unwrap_or_else(PoisonError::into_inner);
         let read = readers.entry((reader.0.into(), reader.1)).or_default();
-        read.saved_ms = Some(now_ms);
-        read.turn.extend(read.shown.keys().cloned());
-        read.saved.extend(std::mem::take(&mut read.shown));
+        let turn: Arc<str> = key.into();
+        read.turns.insert(turn.clone(), now_ms);
+        let shown = std::mem::take(&mut read.shown).into_iter();
+        (read.saved).extend(shown.map(|(moment, at)| (moment, (at, turn.clone()))));
     }
 
-    /// `reader`'s turn was refused, so no later turn sees any of it: it has read nothing after
-    /// all, not even what its finished steps were saved with.
-    pub(crate) fn unread(&self, reader: (&str, bool)) {
+    /// `session`'s turn `key` was refused, so no later turn sees any of it: it has read nothing
+    /// after all, not even what its finished steps and earlier attempts were saved with.
+    pub(crate) fn unread(&self, session: &str, key: &str) {
         let mut readers = self.read.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(read) = readers.get_mut(&(reader.0.into(), reader.1)) else {
-            return;
-        };
-        for key in std::mem::take(&mut read.turn) {
-            read.saved.remove(&key);
+        for (_, read) in readers.iter_mut().filter(|((s, _), _)| s == session) {
+            read.saved.retain(|_, (_, turn)| **turn != *key);
+            read.turns.remove(key);
+            read.shown.clear();
         }
-        read.shown.clear();
-        read.saved_ms = read.before_ms;
     }
 
     pub(crate) fn own(&self) -> MutexGuard<'_, HashMap<String, OwnTurn>> {
