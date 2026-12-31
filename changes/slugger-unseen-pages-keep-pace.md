@@ -1,0 +1,1 @@
+An agent's own sign-in to github.com or npm no longer stalls on a busy Mac. macOS ran the browser's off-screen page at its lowest priority, so on a full Mac GitHub's sign-in page could still be loading after 14 minutes; it now keeps its normal priority.
