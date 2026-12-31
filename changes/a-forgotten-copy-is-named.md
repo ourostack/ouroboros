@@ -1,0 +1,3 @@
+A copy of an agent that was started and forgotten no longer goes unseen. When it starts, each copy leaves a small record on the bundle's git remote, and `ouro-v2 doctor` on any machine names a copy that is running without sharing notes, or that hasn't been heard from: which machine, which build, when it started, when it was last heard from and how to stop it. This works without the shared key and with a stuck merge. If the remote refuses the record or can't be reached, `up` says so and the copy still answers. `ouro-v2 down --confirm-gone` records that a lost machine is gone. Copies started by an older build leave no record until they are updated.
+
+`ouro-v2 doctor` also says since when a copy's sync has been failing.

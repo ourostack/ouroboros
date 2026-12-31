@@ -2631,6 +2631,78 @@ fn a_copy_on_its_own_answers_at_once_and_knows_the_others_by_their_notes() {
 }
 
 #[test]
+fn a_day_offline_still_answers_and_a_week_of_silence_is_not_a_stop() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let remote = w.dir.path().join("remote.git");
+    let away = w.dir.path().join("away");
+    move_dir(&remote, &away);
+    a.copies.beat();
+    let since = a.copies.note_problem().unwrap().1;
+    let day = 24 * 60 * MINUTE;
+    w.clock.advance(day);
+    a.copies.beat();
+    a.hear(w.message("offline"));
+    w.pass_for_chats(MINUTE, &[&a]);
+    assert_eq!(a.sent(), 1, "the recording phone must receive the reply");
+    assert_eq!(a.copies.note_problem().unwrap().1, since);
+
+    w.clock.advance(7 * day);
+    let doctor = || ouro_daemon::heart::copies::doctor_report(&w.root("mini"), w.clock.now_ms());
+    let (recent, quiet) = doctor();
+    assert!(
+        !recent
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "studio")
+    );
+    assert!(
+        quiet
+            .iter()
+            .any(|c| c["name"] == "studio" && c["build"].is_string()),
+        "{quiet:?}"
+    );
+    move_dir(&away, &remote);
+    b.copies.beat();
+    a.copies.beat();
+    assert_eq!(a.copies.note_problem(), None);
+    let (recent, quiet) = doctor();
+    assert!(
+        recent
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "studio" && c["alive"] == true)
+    );
+    assert!(!quiet.iter().any(|c| c["name"] == "studio"));
+}
+
+#[test]
+fn a_missing_key_is_reported_before_the_first_note_and_clears_on_return() {
+    let mut w = World::new();
+    let key = w.root("mini").join("state/copies.key");
+    std::fs::rename(&key, key.with_extension("away")).unwrap();
+    let a = start_with_vault(&mut w, "mini");
+    let locked = w.dir.path().join("vault/locked");
+    std::fs::write(&locked, "").unwrap();
+    a.copies.beat();
+    let (why, since) = a.copies.note_problem().unwrap();
+    assert!(why.contains("no key"));
+    assert_eq!(since, T0);
+    assert_eq!(report(&w.root("mini"), T0), json!([]));
+    w.clock.advance(24 * 60 * MINUTE);
+    a.copies.beat();
+    assert_eq!(a.copies.note_problem(), Some((why, since)));
+    std::fs::rename(&locked, locked.with_extension("away")).unwrap();
+    w.clock.advance(16 * MINUTE);
+    a.copies.beat();
+    assert_eq!(a.copies.note_problem(), None);
+    assert_eq!(report(&w.root("mini"), w.clock.now_ms())[0]["name"], "mini");
+}
+
+#[test]
 fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor() {
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
     let mut w = World::new();
@@ -2650,6 +2722,11 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
         .args(["log", "--all", "--format=%ae %ce%n%B"])
         .output()
         .unwrap();
+    assert!(
+        out.status.success(),
+        "synthetic note log: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let said = String::from_utf8(out.stdout).unwrap();
     assert!(said.len() > 100);
     assert!(said.contains("twin@work twin@work") && !said.contains("localhost"));

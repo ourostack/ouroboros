@@ -1,0 +1,1 @@
+`ouro-v2 down` no longer calls a daemon stopped while its process is still finishing. When the daemon no longer answers but hasn't ended within three seconds, `down` says `still_running` and names the process, and doctor keeps naming that copy. Run `down` again once the process has ended.

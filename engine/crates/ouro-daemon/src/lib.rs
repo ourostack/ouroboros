@@ -112,6 +112,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 
+pub use control_api::folder_id;
 pub use control_api::{
     BackupError, ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus,
     read_descriptor, remove_descriptor, write_descriptor,
@@ -136,6 +137,7 @@ pub use heart::scheduler::{
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
 };
+pub use ouro_sandbox::inspect_process;
 #[cfg(windows)]
 pub use ouro_sandbox::observe_foreground_exit;
 pub use ouro_sandbox::{booted_at, holds_lock, stop_foreground, stop_if_told, watch_for_stop};

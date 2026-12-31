@@ -69,6 +69,7 @@ pub use seccomp::{
     FilterSpec, Insn, build as build_seccomp_filter, evaluate as evaluate_seccomp_filter,
 };
 pub use spec::*;
+pub use stop::told_to_stop;
 pub use stop::{note_foreground, stop_foreground, stop_if_told, stop_left_behind, watch_for_stop};
 #[cfg(windows)]
 pub use winfile::{

@@ -265,6 +265,60 @@ fn down_says_it_is_still_running() {
     );
 }
 
+/// What `up` says of a daemon that takes 3 seconds for each of its first `answers` replies, all of
+/// them `says`, and then goes silent.
+fn up_beside_a_slow_one(answers: usize, says: &'static str) -> (i32, Value, Duration) {
+    let slow = |root: &Path| {
+        let path = root.join("state/daemon.json");
+        let usual = std::fs::read(&path).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        record(root, std::process::id(), &addr);
+        let recorded = std::fs::read(&path).unwrap();
+        let kept = listener.try_clone().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..answers {
+                let (mut asked, _) = listener.accept().unwrap();
+                let _ = asked.read(&mut [0; 4096]).unwrap();
+                std::thread::sleep(Duration::from_secs(3));
+                let length = says.len();
+                // Whoever asked may have stopped waiting.
+                let _ = write!(
+                    asked,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{says}"
+                );
+            }
+            drop(listener.accept());
+        });
+        (path, usual, recorded, kept)
+    };
+    ask_with(
+        0,
+        &["up", "--synthetic"],
+        slow,
+        |_, (path, usual, recorded, _kept)| {
+            let now = std::fs::read(&path).unwrap();
+            assert_eq!(now, recorded, "no other daemon took its place");
+            std::fs::write(&path, usual).unwrap();
+        },
+    )
+}
+
+#[test]
+fn up_finds_a_daemon_that_is_always_slow() {
+    let (exit, v, _) = up_beside_a_slow_one(4, r#"{"ok":true}"#);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["data"]["already_running"], true, "{v}");
+}
+
+#[test]
+fn up_gives_up_on_a_slow_daemon_that_never_finishes_stopping() {
+    let (exit, v, _) = up_beside_a_slow_one(3, r#"{"ok":true,"stopping":true}"#);
+    assert_ne!(exit, 0, "{v}");
+    let problem = v["error"]["problem"].as_str().unwrap();
+    assert!(problem.contains("told to stop and still runs"), "{v}");
+}
+
 #[test]
 fn down_says_it_stopped_one_whose_last_reply_was_lost() {
     let dir = tempfile::tempdir().unwrap();
@@ -273,14 +327,18 @@ fn down_says_it_stopped_one_whose_last_reply_was_lost() {
     let addr = listener.local_addr().unwrap().to_string();
     record(&root, std::process::id(), &addr);
     let record = root.join("state/daemon.json");
+    let health = json!({"ok": true, "pid": std::process::id(), "agent": "slow-daemon-test",
+        "bundle": root})
+    .to_string();
     let daemon = std::thread::spawn(move || {
         loop {
             let (mut asked, _) = listener.accept().unwrap();
             let mut request = [0; 4096];
             let n = asked.read(&mut request).unwrap();
             let stop = request[..n].starts_with(b"POST /v1/actions/shutdown");
-            let body = if stop { "" } else { "{\"ok\":true}" };
-            let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{body}");
+            let body = if stop { "" } else { health.as_str() };
+            let length = health.len();
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}");
             asked.write_all(reply.as_bytes()).unwrap();
             if stop {
                 return std::fs::remove_file(&record).unwrap();

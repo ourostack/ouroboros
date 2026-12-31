@@ -825,7 +825,12 @@ fn binary_up_status_senses_run_turn_and_down_lifecycle_over_loopback_api() {
 
     // `down` cleanly shuts down daemon and flushes snapshots!
     let down = run_bin(&["down", "--bundle", b, "--json"]);
-    assert!(down.status.success());
+    assert!(
+        down.status.success(),
+        "down failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&down.stdout),
+        String::from_utf8_lossy(&down.stderr)
+    );
     let down_json: Value = serde_json::from_slice(&down.stdout).unwrap();
     assert_eq!(down_json["data"]["was_running"], true);
     assert!(!root.join("state/daemon.json").exists());

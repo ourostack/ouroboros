@@ -284,6 +284,26 @@ pub fn remove_descriptor(bundle_root: &Path, pid: u32) {
     }
 }
 
+/// What stays the same when the folder is moved and differs in a copy of it.
+pub fn folder_id(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let folder = std::fs::metadata(path).ok()?;
+        Some(format!("{:x}:{:x}", folder.dev(), folder.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let folder = ouro_sandbox::windows_file(path).ok()?;
+        Some(folder.id_text())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Broadcast bus delivering live JSON event frames to every connected `WS /v1/events` subscriber.
 #[derive(Default)]
 pub struct EventBus {
@@ -384,6 +404,8 @@ struct ServerState {
     events: Arc<EventBus>,
     stop: Arc<AtomicBool>,
     accept: OnceLock<AcceptLoop>,
+    /// [`folder_id`] of the bundle at the start.
+    bundle_id: Option<String>,
     write_descriptor: bool,
     scheduler: Mutex<Option<SchedulerHandle>>,
     /// The turns the Control API runs, so `POST /v1/turns/{session}/cancel` can stop them.
@@ -498,6 +520,7 @@ impl ControlServer {
             events: Arc::clone(&events),
             stop: Arc::clone(&stop),
             accept: OnceLock::new(),
+            bundle_id: folder_id(daemon.bundle().root()),
             write_descriptor: config.write_descriptor,
             scheduler: Mutex::new(None),
             turns: ApiTurns::default(),
@@ -1099,6 +1122,9 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                     "status": "ok",
                     "engine": {"name": ENGINE_NAME, "version": ENGINE_VERSION, "commit": ouro_core::build::commit()},
                     "agent": state.daemon.bundle().agent.name,
+                    "bundle": state.daemon.bundle().root(),
+                    "bundle_id": state.bundle_id,
+                    "stopping": ouro_sandbox::told_to_stop(),
                     "pid": std::process::id(),
                     "uptime_ms": now.saturating_sub(state.started_at_ms),
                     "paused": state.daemon.is_paused(),

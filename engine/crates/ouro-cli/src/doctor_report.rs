@@ -118,6 +118,7 @@ pub(super) fn report_with(
             ),
         );
         crate::doctor_fix::add_findings(&mut data, &[lost]);
+        crate::copy_inventory::add(&mut data, daemon, daemon.clock().now_ms());
         return data;
     }
     let crate::LiveStatus { status, silent } = crate::live_status_for(daemon.bundle().root());
@@ -262,6 +263,15 @@ pub(super) fn report_with(
         data["ok"] = json!(false);
     }
     data["copies"] = copies;
+    let now = daemon.clock().now_ms();
+    crate::copy_inventory::add(&mut data, daemon, now);
+    let quiet = ouro_daemon::heart::copies::doctor_report(daemon.bundle().root(), now).1;
+    data["silent_copies"] = json!(quiet);
+    data["answers"] = json!(status.is_some());
+    data["running"] = json!(status.is_some() || crate::runs(daemon.bundle().root()));
+    if !data["copies"].is_null() && !copies_line_in(&data).ok {
+        data["ok"] = json!(false);
+    }
     // An agent on the stand-in model has no work to be missing anything for.
     if cfg!(target_os = "linux") && real && agent_cfg.senses.values().any(|s| s.enabled) {
         use ouro_daemon::sense_bridge::Ffmpeg;
@@ -1293,7 +1303,10 @@ fn sync_line(sync: &Value) -> Line {
 }
 
 /// How to give every copy the key the others' notes are written with.
-const COPIES_KEY_FIX: &str = "the copies key is missing here or differs between machines. On each machine, unlock the vault with `ouro vault unlock --agent <name>`: the copy takes the vault's key by itself within 15 minutes, or at its next start. For an agent without a vault, copy `state/copies.key` in the bundle from one machine to the others";
+pub(crate) const COPIES_KEY_FIX: &str = "the copies key is missing here or differs between machines. On each machine, unlock the vault with `ouro vault unlock --agent <name>`: the copy takes the vault's key by itself within 15 minutes, or at its next start. For an agent without a vault, copy `state/copies.key` in the bundle from one machine to the others";
+
+/// How to have the others' notes come in.
+pub(crate) const NOTES_FETCH_FIX: &str = "check that `git fetch` in the bundle works from this machine and that its remote's URL is not a relative path";
 
 /// The `waiting` line: due work that belongs to another machine, left undone because this copy
 /// can't hear whether that machine is up. `None` when none waits.
@@ -1322,7 +1335,7 @@ fn waiting_line(waiting: &Value) -> Option<Line> {
     } else {
         (
             "reach the bundle's git remote for the notes of the agent's other copies",
-            "check that `git fetch` in the bundle works from this machine and that its remote's URL is not a relative path",
+            NOTES_FETCH_FIX,
             NOTES_OUT_OF_REACH,
         )
     };
@@ -1345,6 +1358,13 @@ fn waiting_line(waiting: &Value) -> Option<Line> {
 /// It is red when fewer than two copies are alive (sync off counts as one), when nothing shows
 /// the live ones run on two machines, or when this one can't tell the others what it does.
 fn copies_line(copies: &Value) -> Line {
+    copies_line_in(&json!({"copies": copies}))
+}
+
+/// [`copies_line`] with what this machine's own records add. A note of this copy's that fails
+/// comes first, with git's reason: it says why the rest may be wrong.
+fn copies_line_in(data: &Value) -> Line {
+    let copies = &data["copies"];
     use ouro_daemon::heart::copies as of;
     let empty = Vec::new();
     let ago = |s: &Value| {
@@ -1388,9 +1408,45 @@ fn copies_line(copies: &Value) -> Line {
             if here { " (here)" } else { "" }
         ));
     }
-    let says = says.join("; ");
+    let mut says = says.join("; ");
+    let running = data["running"] == true;
+    if running && data["answers"] == false && copies.is_array() {
+        says.push_str(". This copy's daemon runs but didn't answer");
+        says = says.trim_start_matches(". ").into();
+    }
     let health = of::health(copies);
     let add = "add a copy on another machine: clone the bundle there, update `ouro`, unlock the agent's vault and run `ouro-v2 up` there (the engine README's \"One agent on several machines\")";
+    let unseen = "The copies can't all see what the others do, so work may be done twice";
+    let own = crate::copy_inventory::own(data).filter(|_| health.off.is_none());
+    if let Some((why, fault)) = own.and_then(crate::copy_inventory::note_fault) {
+        return Line {
+            area: "copies".into(),
+            ok: false,
+            says: format!(
+                "{}. This copy {fault}. {unseen}",
+                if says.is_empty() {
+                    "this copy has written no note"
+                } else {
+                    says.as_str()
+                }
+            ),
+            fix: Some(if running {
+                crate::copy_inventory::note_fix(why).into()
+            } else {
+                "start it with `ouro-v2 up`".into()
+            }),
+            actor: Some("agent-runnable".into()),
+            problem: Some(
+                if why.starts_with(of::CANT_FETCH) {
+                    of::NOTES_OUT_OF_REACH
+                } else {
+                    of::COPY_NOT_HEARD
+                }
+                .into(),
+            ),
+            ..Line::default()
+        };
+    }
     let Some(problem) = health.problem else {
         let (live, hosts) = (health.live.len(), health.hosts.len());
         return Line::green(
@@ -1398,7 +1454,6 @@ fn copies_line(copies: &Value) -> Line {
             format!("{says}; {live} live copies, on {hosts} machines"),
         );
     };
-    let unseen = "The copies can't all see what the others do, so work may be done twice";
     let (says, fix, actor) = match (problem, health.off.as_deref()) {
         (of::COPY_UNREADABLE, _) => (
             format!("{says}. {unseen}"),
@@ -1420,7 +1475,14 @@ fn copies_line(copies: &Value) -> Line {
                 "{}. {unseen}",
                 if says.is_empty() { "this copy has written no note" } else { says.as_str() }
             ),
-            "start it with `ouro-v2 up`; if it runs, check that `git push` to the bundle's remote works from this machine".to_string(),
+            if running && data["answers"] == false {
+                "run `ouro-v2 doctor` again in a minute, since a busy machine makes a daemon slow to answer; if it still doesn't, `ouro-v2 restart`"
+            } else if running {
+                "its daemon runs, and there's no record here of why its note is missing. One may be on its way: run `ouro-v2 doctor` again in a minute. If this stays, look for `notes_failing` in `state/daemon.log`"
+            } else {
+                "start it with `ouro-v2 up`"
+            }
+            .to_string(),
             "agent-runnable",
         ),
         (of::COPIES_TOO_FEW, Some(_)) => (
@@ -1430,25 +1492,67 @@ fn copies_line(copies: &Value) -> Line {
         ),
         (of::COPIES_TOO_FEW, None) => {
             let alive = health.live.join(", ");
-            let others: Vec<String> = known
+            use crate::copy_inventory::{Last, last_word, only_late};
+            let others: Vec<(&Value, Last)> = known
                 .iter()
                 .filter(|c| c["here"] != true && c["unreadable"] != true)
-                .map(|c| text(&c["name"]))
+                .map(|c| (c, last_word(data, c)))
                 .collect();
+            let names = |wanted: &dyn Fn(&Value, &Last) -> bool| -> Vec<String> {
+                let found = others.iter().filter(|(c, last)| wanted(c, last));
+                found.map(|(c, _)| text(&c["name"])).collect()
+            };
+            let stopped = names(&|_, last| *last == Last::Stopped);
+            // A daemon on a busy machine or behind a slow remote is unheard too.
+            let late = names(&|c, last| *last == Last::Unheard && only_late(c));
+            let quiet = names(&|c, last| {
+                *last == Last::Unheard && !only_late(c) && c["stopped"] != true
+            });
+            let back = names(&|c, last| *last == Last::Unheard && c["stopped"] == true);
+            let only = if late.is_empty() && quiet.is_empty() && back.is_empty() {
+                format!("Only {alive} is alive, so if it goes down, the agent goes dark")
+            } else {
+                format!("Only {alive} is known to be alive. If no other copy is, the agent goes dark when it goes down")
+            };
+            let mut steps = Vec::new();
+            if !stopped.is_empty() {
+                let copies = if stopped.len() == 1 { "copy" } else { "copies" };
+                steps.push(format!(
+                    "start the {copies} on {} with `ouro-v2 up` there",
+                    and_list(&stopped)
+                ));
+            }
+            let ask = "run `ouro-v2 doctor` there: it says whether the daemon runs and what to do";
+            if !late.is_empty() {
+                steps.push(format!(
+                    "{} may be running with a late note: run `ouro-v2 doctor` again in a few minutes. If that still shows it, {ask}",
+                    and_list(&late)
+                ));
+            }
+            if !back.is_empty() {
+                steps.push(format!(
+                    "a copy on {} may be running, by a start record that is still open: run `ouro-v2 doctor` again in a few minutes. If that still shows it, {ask}",
+                    and_list(&back)
+                ));
+            }
+            if !quiet.is_empty() {
+                steps.push(format!(
+                    "{} went quiet without saying it stopped: {ask}",
+                    and_list(&quiet)
+                ));
+            }
             if others.is_empty() {
                 (
                     format!("{says}. Only this copy has ever been heard from, so if {alive} goes down, the agent goes dark"),
                     add.to_string(),
                     "human-choice",
                 )
+            } else if steps.is_empty() {
+                (format!("{says}. {only}"), add.to_string(), "human-choice")
             } else {
                 (
-                    format!("{says}. Only {alive} is alive, so if it goes down, the agent goes dark"),
-                    format!(
-                        "start the {} on {} with `ouro-v2 up` there; if that machine is gone, {add}",
-                        if others.len() == 1 { "copy" } else { "copies" },
-                        and_list(&others)
-                    ),
+                    format!("{says}. {only}"),
+                    format!("{}. If a machine is gone, {add}", steps.join(". ")),
                     "agent-runnable",
                 )
             }
@@ -2490,9 +2594,11 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         .collect();
     let mut out = Vec::new();
 
-    // Nothing else was checked.
+    // Nothing else was checked but the copies.
     if let Some(lost) = diagnostics.iter().find(|d| d["code"] == DATABASE_LOCK_LOST) {
-        return vec![Line::red("database", lost)];
+        out.push(Line::red("database", lost));
+        out.extend(crate::copy_inventory::lines(data));
+        return out;
     }
     if data["database"]["locked"] == true {
         out.push(Line::green(
@@ -2726,8 +2832,43 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         out.push(peers_line(&data["peers"]));
     }
     if data["copies"].is_array() || data["copies"].is_object() {
-        out.push(copies_line(&data["copies"]));
+        out.push(copies_line_in(data));
         out.extend(teams_bot_line(&data["copies"]));
+    }
+    out.extend(crate::copy_inventory::lines(data));
+    let remote = data["copies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["here"] != true && c["stopped"] != true && c["alive"] != true)
+        // The `copies` line has it, and a note this late is no reason to stop its copy.
+        .filter(|c| !crate::copy_inventory::only_late(c));
+    for copy in remote
+        .chain(data["silent_copies"].as_array().into_iter().flatten())
+        .filter(|c| !crate::copy_inventory::told_of(data, c))
+    {
+        let machine = if copy["unreadable"] == true {
+            text(&copy["machine"])
+        } else {
+            text(&copy["name"])
+        };
+        let build = copy["build"].as_str().unwrap_or("build unknown");
+        let seen = copy["last_seen_ms"]
+            .as_u64()
+            .map(ouro_arc::format_iso8601_utc)
+            .map(|at| format!(", last heard from {at}"))
+            .unwrap_or_default();
+        let gone = crate::copy_inventory::note_id(copy)
+            .map(|id| {
+                format!(". If that machine is gone for good: `ouro-v2 down --confirm-gone {id}`")
+            })
+            .unwrap_or_default();
+        out.push(Line {
+            unread: true,
+            ..Line::green("quiet copy", format!(
+                "{machine} ({build}){seen}: not confirmed stopped. To stop it, run `ouro-v2 doctor` there, then `ouro-v2 down --bundle <path>` there for the intended copy{gone}"
+            ))
+        });
     }
     out.extend(waiting_line(&data["waiting"]));
 
@@ -4771,6 +4912,147 @@ for line in sys.stdin:
         }
     }
 
+    /// What the `copies` line says and advises about studio, but for how to add a machine, which
+    /// has `up` in it, and how many other lines name studio.
+    fn of_studio(studio: Value, more: Value) -> (bool, String, String, usize) {
+        let mut d = data();
+        d["running"] = json!(true);
+        d["answers"] = json!(true);
+        d["copies"] = json!([
+            {"machine": "m-mini", "name": "mini", "host": "h1", "here": true, "alive": true,
+                "stopped": false, "seen_s_ago": 5},
+            {"machine": "m-studio", "name": "studio", "host": "h2", "here": false, "alive": false,
+                "stopped": false, "seen_s_ago": 300, "last_seen_ms": 1_000},
+        ]);
+        for (key, value) in studio.as_object().unwrap() {
+            d["copies"][1][key] = value.clone();
+        }
+        for (key, value) in more.as_object().unwrap() {
+            d[key] = value.clone();
+        }
+        let named = lines(&d)
+            .iter()
+            .filter(|l| ["quiet copy", "copy start"].contains(&l.area.as_str()))
+            .count();
+        let line = copies_line_in(&d);
+        let fix = line.fix.unwrap_or_default();
+        let fix = fix.split(". If a machine is gone").next().unwrap().into();
+        (line.ok, line.says, fix, named)
+    }
+
+    fn start_of_studio(stopped: bool, last_seen_ms: u64, gone: Value) -> Value {
+        json!({"copy_starts": [{"machine": "m-studio", "name": "studio", "build": "b",
+            "silent": false, "stopped": stopped, "last_seen_ms": last_seen_ms,
+            "reported_gone": gone}]})
+    }
+
+    #[test]
+    fn a_late_note_a_stop_and_a_failed_note_each_get_their_own_advice() {
+        // Late, as on 29 December 2026 when its daemon had run for five hours (#4626), with a start
+        // record and, from an older build, without.
+        for more in [start_of_studio(false, 900, Value::Null), json!({})] {
+            let (ok, says, fix, named) = of_studio(json!({}), more);
+            assert!(
+                !ok && says.contains("studio: last heard from 5 min ago"),
+                "{says}"
+            );
+            assert!(says.contains("Only mini is known to be alive"), "{says}");
+            assert!(
+                fix.contains("studio may be running with a late note"),
+                "{fix}"
+            );
+            assert!(
+                !fix.contains("ouro-v2 up") && !fix.contains("ouro-v2 down"),
+                "{fix}"
+            );
+            assert_eq!(named, 0, "no other line tells anyone to stop it");
+        }
+        // The next note clears it.
+        let (ok, _, fix, named) = of_studio(json!({"alive": true, "seen_s_ago": 5}), json!({}));
+        assert!(ok && fix.is_empty() && named == 0, "{fix}");
+        // Quiet for hours: named, so it can be found and stopped, and still not started blind.
+        let (_, _, fix, named) = of_studio(json!({"seen_s_ago": 10_800}), json!({}));
+        assert!(
+            fix.starts_with("studio went quiet without saying it stopped"),
+            "{fix}"
+        );
+        assert!(!fix.contains("ouro-v2 up"), "{fix}");
+        assert_eq!(named, 1);
+
+        // It said it stopped.
+        let up = "start the copy on studio with `ouro-v2 up` there";
+        let (ok, says, fix, named) = of_studio(json!({"stopped": true}), json!({}));
+        assert!(!ok && says.contains("studio: stopped 5 min ago"), "{says}");
+        assert_eq!((fix.as_str(), named), (up, 0));
+
+        // This copy's own note failed: git's words, whatever the other copy does.
+        let own = json!({"local_copies": [{"here": true, "running": true,
+            "note_problem": "can't publish its note: remote: not that ref",
+            "failed_since_ms": 1_797_760_800_000_u64}]});
+        let (ok, says, fix, _) = of_studio(json!({"alive": true, "seen_s_ago": 5}), own);
+        assert!(!ok && says.contains("remote: not that ref"), "{says}");
+        assert!(
+            fix.contains("refs/ouro/copies/*") && !fix.contains("ouro-v2 up"),
+            "{fix}"
+        );
+    }
+
+    #[test]
+    fn a_start_record_newer_than_the_note_decides_whether_a_copy_is_to_be_started() {
+        let up = "start the copy on studio with `ouro-v2 up` there";
+        let stopped = || json!({"stopped": true});
+        // Started again since the note that says it stopped, or another copy there still runs.
+        for seen in [2_000, 900] {
+            let (_, says, fix, _) = of_studio(stopped(), start_of_studio(false, seen, Value::Null));
+            assert!(fix.starts_with("a copy on studio may be running"), "{fix}");
+            assert!(
+                !fix.contains("ouro-v2 up") && !fix.contains("quiet"),
+                "{fix}"
+            );
+            assert!(says.contains("Only mini is known to be alive"), "{says}");
+        }
+        // One silent since before that stop doesn't undo it.
+        let mut old = start_of_studio(false, 900, Value::Null);
+        old["copy_starts"][0]["silent"] = json!(true);
+        let (_, _, fix, _) = of_studio(stopped(), old);
+        assert_eq!(fix, up);
+        // It started again after its stop, and then its machine was reported gone.
+        let gone = start_of_studio(false, 2_000, json!({"at_ms": 3_000}));
+        let (_, _, fix, _) = of_studio(stopped(), gone.clone());
+        assert!(fix.starts_with("add a copy on another machine"), "{fix}");
+        // Another copy there stopped later than that report, so the machine is back.
+        let mut both = gone;
+        let later = start_of_studio(true, 4_000, Value::Null)["copy_starts"][0].clone();
+        both["copy_starts"] = json!([both["copy_starts"][0], later]);
+        let (_, _, fix, _) = of_studio(json!({}), both);
+        assert_eq!(fix, up);
+        // It crashed, and `down` recorded the stop.
+        let (_, says, fix, _) = of_studio(json!({}), start_of_studio(true, 2_000, Value::Null));
+        assert_eq!(fix, up);
+        assert!(says.contains("Only mini is alive"), "{says}");
+        // It wrote a note after that stop.
+        let (_, _, fix, _) = of_studio(json!({}), start_of_studio(true, 900, Value::Null));
+        assert!(!fix.contains("ouro-v2 up"), "{fix}");
+        // Reported gone, by its start record or by its note: only another machine helps.
+        for more in [
+            start_of_studio(false, 900, json!({"at_ms": 2_000})),
+            json!({"reported_gone": ["m-studio-1000"]}),
+        ] {
+            let (_, _, fix, _) = of_studio(json!({}), more);
+            assert!(fix.starts_with("add a copy on another machine"), "{fix}");
+        }
+    }
+
+    #[test]
+    fn a_fresh_note_that_cannot_be_read_still_names_its_machine() {
+        let (ok, _, _, named) = of_studio(
+            json!({"unreadable": true, "name": "another copy"}),
+            json!({}),
+        );
+        assert!(!ok);
+        assert_eq!(named, 1);
+    }
+
     #[test]
     fn the_copies_line_is_green_only_for_two_live_copies_on_two_machines() {
         let mut d = data();
@@ -4783,7 +5065,7 @@ for line in sys.stdin:
             {"name": "shed", "host": "h4", "alive": false, "stopped": false,
                 "seen_s_ago": 259_200},
         ]);
-        let line = copies_line(&d["copies"]);
+        let line = copies_line_in(&d);
         assert!(line.ok);
         assert_eq!(
             line.says,
@@ -4791,9 +5073,30 @@ for line in sys.stdin:
              attic: stopped 2 h ago; shed: last heard from 3 days ago; 2 live copies, on 2 machines"
         );
         assert!(lines(&d).iter().any(|l| l.area == "copies"));
+        d["silent_copies"] = json!([{"name": "spare", "last_seen_ms": 1_700_000_000_000_u64}]);
+        let quiet: Vec<_> = lines(&d)
+            .into_iter()
+            .filter(|l| l.area == "quiet copy")
+            .collect();
+        assert_eq!(
+            quiet.len(),
+            2,
+            "neither the stopped nor the live copy needs a stop instruction"
+        );
+        assert!(quiet[0].says.starts_with("shed (build unknown)"));
+        assert!(
+            quiet[1]
+                .says
+                .starts_with("spare (build unknown), last heard from 2023")
+        );
+        assert!(
+            quiet
+                .iter()
+                .all(|l| l.unread && l.says.contains("down --bundle <path>` there"))
+        );
         d["copies"][0]["given_up"] =
             json!([{"what": "habit:pulse", "due": "2026-12-20T10:00:00Z"}]);
-        let line = copies_line(&d["copies"]);
+        let line = copies_line_in(&d);
         assert!(line.ok);
         assert!(line.says.starts_with(
             "mini (here): alive, last turn 2 min ago, gave up habit pulse due 2026-12-20T10:00:00Z \
@@ -4805,17 +5108,17 @@ for line in sys.stdin:
             line
         };
 
-        // The other live copy has gone quiet: start it, or add one elsewhere.
+        // The other live copy has gone quiet: start only the one that said it stopped.
         let mut quiet = d["copies"].clone();
         quiet[1]["alive"] = json!(false);
         let line = red(quiet);
         assert_eq!(line.problem.as_deref(), Some("copies_too_few"));
-        assert!(
-            line.says
-                .ends_with("Only mini is alive, so if it goes down, the agent goes dark")
-        );
+        assert!(line.says.contains("Only mini is known to be alive"));
         let fix = line.fix.unwrap();
-        assert!(fix.starts_with("start the copies on studio, attic and shed with `ouro-v2 up`"));
+        assert!(fix.starts_with(
+            "start the copy on attic with `ouro-v2 up` there. studio may be running with a late note"
+        ));
+        assert!(fix.contains("shed went quiet without saying it stopped"));
         assert_eq!(line.actor.as_deref(), Some("agent-runnable"));
 
         // Never another copy: which machine gets one is a person's call.
@@ -4859,6 +5162,45 @@ for line in sys.stdin:
         assert!(line.fix.unwrap().contains("ouro-v2 up"));
         let line = red(json!([]));
         assert!(line.says.starts_with("this copy has written no note."));
+
+        // Its notes fail: git's words and since when, whatever the last one still looks like.
+        let own = |why: &str, running: bool| {
+            let mut data = json!({"copies": d["copies"], "running": running});
+            data["local_copies"] = json!([{"here": true, "note_problem": why, "failed_since_ms": 1_797_760_800_000_u64}]);
+            copies_line_in(&data)
+        };
+        let line = own("can't publish its note: remote: not that ref", true);
+        assert!(!line.ok);
+        assert_eq!(line.problem.as_deref(), Some("copy_not_heard"));
+        assert!(
+            line.says.contains(
+                "This copy can't publish its note since 2026-12-20T10:00:00Z: remote: not that ref. "
+            ),
+            "{}",
+            line.says
+        );
+        let fix = line.fix.unwrap();
+        assert!(fix.contains("refs/ouro/copies/*") && !fix.contains("ouro-v2 up"));
+        let line = own("can't publish its note: remote: not that ref", false);
+        assert_eq!(line.fix.as_deref(), Some("start it with `ouro-v2 up`"));
+        let line = own("no key to read or write notes", true);
+        assert!(line.fix.unwrap().contains("ouro vault unlock"));
+        let line = own("can't fetch the other copies' notes: fatal: no", true);
+        assert_eq!(line.problem.as_deref(), Some("notes_out_of_reach"));
+        // It runs and gives no answer, so doctor takes its note for old.
+        let mut old = d["copies"].clone();
+        old[0]["alive"] = json!(false);
+        let line = copies_line_in(&json!({"copies": old, "running": true, "answers": false}));
+        assert!(
+            line.says
+                .contains("This copy's daemon runs but didn't answer")
+        );
+        let fix = line.fix.unwrap();
+        assert!(fix.contains("ouro-v2 restart") && !fix.contains("ouro-v2 up"));
+        let line = copies_line_in(&json!({"copies": [], "running": true, "answers": true}));
+        assert!(!line.says.contains("didn't answer"));
+        assert!(!line.fix.unwrap().contains("ouro-v2 up"));
+
         let line = red(json!([{"name": "x", "here": false, "unreadable": true, "seen_s_ago": 5}]));
         assert!(line.fix.unwrap().contains("ouro vault unlock"));
     }
