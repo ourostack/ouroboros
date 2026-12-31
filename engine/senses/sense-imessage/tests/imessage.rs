@@ -522,7 +522,8 @@ fn the_file_and_slow_caption_share_one_host_wait_including_the_status_check() {
         "hook",
         dir.path().into(),
     );
-    cfg.catch_up_every = Duration::from_secs(60);
+    // Its request would fail this stand-in's path check, so keep it out of the slowest run.
+    cfg.catch_up_every = Duration::from_secs(60 * 60);
     let sense =
         IMessageSense::start(cfg, "slow-caption", Arc::new(connector), Arc::new(NullSink)).unwrap();
     let wait = sense_imessage::DEFAULT_REQUEST_TIMEOUT;

@@ -153,7 +153,9 @@ fn connect_with_timeout(
         root.join("state/senses/imessage-staging"),
     );
     cfg.outbound.max_chars = 20;
-    cfg.catch_up_every = WAIT;
+    // The regular catch-up asks for every chat, which these stand-in servers refuse. An hour
+    // keeps it out of the slowest run.
+    cfg.catch_up_every = Duration::from_secs(60 * 60);
     // Use the sense's normal verdict budget for loopback HTTP, below the host's send timeout.
     cfg.request_timeout = timeout.unwrap_or(cfg.outbound.verdict_wait);
     let sense =
@@ -245,9 +247,10 @@ fn send_message_explains_an_ambiguous_reply_before_uploading_the_file() {
         assert!(refusal.contains(expected), "{refusal}");
     }
     assert!(!refusal.contains("unconfirmed"), "{refusal}");
+    let extra = server.try_recv().unwrap();
     assert!(
-        server.try_recv().unwrap().is_none(),
-        "the service saw another request"
+        extra.is_none(),
+        "the service saw another request: {extra:?}"
     );
     sense.stop();
     host.shutdown();
