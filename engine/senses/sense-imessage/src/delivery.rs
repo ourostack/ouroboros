@@ -368,9 +368,10 @@ impl Delivery<'_> {
         .map_err(storage)?;
         for (slot, part) in parts.iter().enumerate() {
             // No key or slot here: two indistinguishable interrupted sends compete for one row.
+            // Nor the spaces around the words, which the chat's list leaves out.
             let content = match part {
-                Part::Text { bubble, .. } => &bubble.text,
-                Part::File { digest, .. } => digest,
+                Part::Text { bubble, .. } => bubble.text.trim(),
+                Part::File { digest, .. } => digest.as_str(),
             };
             let identity = fingerprint((&self.p.conversation_id, reply, content))?;
             tx.execute(
@@ -447,6 +448,7 @@ impl Delivery<'_> {
                         if let Some(why) =
                             self.failed_in_chat(part, &identity, since, until, deadline)
                         {
+                            self.api.send_health().explain_failure(&error.message, &why);
                             error = RpcError {
                                 data: Some(json!({"not_sent": true})),
                                 ..RpcError::new(code::RETRYABLE, why)
@@ -490,8 +492,9 @@ impl Delivery<'_> {
 
     /// Why Messages failed to send the part posted since then, when every copy of it in the chat
     /// failed and none shows a sign of delivery. BlueBubbles doesn't say which copy is this one,
-    /// and its clock can differ from ours, so copies from around then count too. Any doubt is
-    /// `None`: calling a delivered text not sent would have it sent twice.
+    /// and its clock can differ from ours, so copies from around then count too. A failed copy
+    /// dated before the post may be an older text's, so it proves nothing, even when that clock is
+    /// only slow. Any doubt is `None`: calling a delivered text not sent would have it sent twice.
     fn failed_in_chat(
         &self,
         part: &Part,

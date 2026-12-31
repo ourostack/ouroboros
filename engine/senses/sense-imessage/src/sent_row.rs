@@ -22,9 +22,11 @@ pub enum Content {
 }
 
 impl Content {
+    /// Without the spaces and line breaks around the words: BlueBubbles drops them from the texts
+    /// it lists.
     pub(crate) fn text(text: &str) -> Self {
         Self::Text {
-            digest: hash(text.as_bytes()),
+            digest: hash(text.trim().as_bytes()),
         }
     }
 }
@@ -135,11 +137,11 @@ impl Sought<'_> {
                 return Err(unknown());
             }
             let blob = match self.content {
-                Content::Text { digest }
+                Content::Text { .. }
                     if attachments.is_empty()
                         && row["text"]
                             .as_str()
-                            .is_some_and(|text| hash(text.as_bytes()) == *digest) =>
+                            .is_some_and(|text| Content::text(text) == *self.content) =>
                 {
                     None
                 }

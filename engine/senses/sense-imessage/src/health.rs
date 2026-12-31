@@ -372,6 +372,16 @@ impl SendHealth {
         self.keep(&s);
     }
 
+    /// Gives the reason found later for the failure recorded as `err`, unless something newer has
+    /// replaced or cleared it. It's still the same one failure.
+    pub(crate) fn explain_failure(&self, err: &str, why: &str) {
+        let mut s = lock(&self.state);
+        if s.last_error == Some(sanitize_error_message(err, &s.redacted_secrets)) {
+            s.last_error = Some(sanitize_error_message(why, &s.redacted_secrets));
+            self.keep(&s);
+        }
+    }
+
     /// Records a person's message that reached the agent. One sent after the last failure shows
     /// iMessage works again; one sent before it, and only delivered now, shows nothing.
     pub fn record_received(&self, sent_at_ms: u64) {

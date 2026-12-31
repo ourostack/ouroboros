@@ -1193,8 +1193,10 @@ fn messages_error() -> Value {
 }
 
 /// The text just posted as BlueBubbles 1.9.9 lists it in its chat, with Messages' error 22.
+/// It drops the spaces around the words.
 fn failed_row(post: &Value) -> Value {
-    json!({"originalROWID": 1, "guid": "failed-1", "text": post["message"], "isFromMe": true,
+    let words = post["message"].as_str().map(str::trim);
+    json!({"originalROWID": 1, "guid": "failed-1", "text": words, "isFromMe": true,
         "error": 22, "dateCreated": ouro_sense_sdk::now_ms(), "dateDelivered": null,
         "dateRead": null, "isDelivered": false, "attachments": [], "associatedMessageGuid": null,
         "threadOriginatorGuid": null, "dateEdited": null, "dateRetracted": null,
@@ -2156,6 +2158,19 @@ fn a_failed_text_is_not_sent_only_when_its_chat_shows_that() {
         if not_sent {
             assert!(failed.message.contains("Messages error 22"), "{failed:?}");
         }
+        let health = handler.send_health().snapshot();
+        assert_eq!(health.consecutive_send_failures, 1, "{shows}");
+        let why = health.last_error.unwrap();
+        assert_eq!(
+            why.contains("Messages error 22"),
+            not_sent,
+            "{shows}: {why}"
+        );
+        assert_eq!(
+            why.contains("Delivery is unknown"),
+            !not_sent,
+            "{shows}: {why}"
+        );
         // Only a text that is known not to have gone may go again.
         let again = handler.recover_outbound(text);
         assert_eq!(again.is_ok(), not_sent, "{shows}: {again:?}");
@@ -2164,6 +2179,67 @@ fn a_failed_text_is_not_sent_only_when_its_chat_shows_that() {
             .iter()
             .filter(|(url, _)| url.starts_with("/api/v1/message/text"));
         assert_eq!(texts.count(), if not_sent { 2 } else { 1 }, "{shows}");
+    }
+}
+
+/// BlueBubbles lists a text without the spaces it starts with, such as a code line's.
+#[test]
+fn a_failed_text_that_starts_with_spaces_is_still_known() {
+    use ouro_sense_sdk::SenseHandler;
+    let code = |line: &str| format!("```\n    {line}\n```");
+    let split = format!("{}\n\n{}", "a".repeat(1_500), code(&"b".repeat(1_500)));
+    for (text, first) in [(code("let x = 1;"), 0), (split, 1)] {
+        for delivered in [false, true] {
+            let (mut texts, mut row) = (0, Value::Null);
+            let (addr, calls, _) = mock_with(move |path, ask| {
+                if path == "/api/v1/message/text" {
+                    texts += 1;
+                    if texts != first + 1 {
+                        return Some(
+                            json!({"status": 200, "data": {"guid": format!("p-{texts}")}}),
+                        );
+                    }
+                    row = failed_row(ask);
+                    return Some(messages_error());
+                }
+                let chat = path.starts_with("/api/v1/chat/") && path.ends_with("/message");
+                chat.then(|| {
+                    let mut rows = vec![row.clone()];
+                    if delivered {
+                        let mut other = row.clone();
+                        other["guid"] = json!("sent-2");
+                        other["error"] = json!(0);
+                        rows.push(other);
+                    }
+                    json!({"status": 200, "data": rows})
+                })
+            })
+            .unwrap();
+            let handler = stream_handler(addr).unwrap();
+            let mut frame = stream_frame(OutboundKind::Message, "k", &text);
+            frame.stream_id = None;
+            let failed = handler.outbound(frame.clone()).unwrap_err();
+            let known = if first == 0 {
+                "nothing_sent"
+            } else {
+                "partial"
+            };
+            let known = Some(json!({ known: true }));
+            assert_eq!(failed.data == known, !delivered, "{failed:?}");
+            let again = handler.recover_outbound(frame);
+            assert_eq!(again.is_ok(), !delivered, "{again:?}");
+            let calls = calls.lock().unwrap();
+            let sent: Vec<_> = calls
+                .iter()
+                .filter(|(url, _)| url.starts_with("/api/v1/message/text"))
+                .map(|(_, body)| body["message"].as_str().unwrap())
+                .collect();
+            assert_eq!(sent.len(), first + if delivered { 1 } else { 2 });
+            for post in &sent[first..] {
+                assert!(post.starts_with("    "), "{post:?}");
+                assert_eq!(*post, sent[first]);
+            }
+        }
     }
 }
 
