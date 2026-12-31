@@ -3,6 +3,21 @@ use ouro_core::message::Message;
 use ouro_providers::FakeTransport;
 use serde_json::Value;
 
+#[derive(Default)]
+pub struct Attempts(pub std::sync::Mutex<Vec<ouro_core::ModelCall>>);
+
+impl ouro_core::ModelCallLog for Attempts {
+    fn now_ms(&self) -> u64 {
+        1
+    }
+    fn record(&self, call: ouro_core::ModelCall, ended_ms: Option<u64>) {
+        if ended_ms.is_some() {
+            self.0.lock().unwrap().push(call);
+        }
+    }
+    fn acted(&self) {}
+}
+
 pub fn req(model: &str) -> ModelRequest {
     ModelRequest::new("outward", model, vec![Message::user_text("hi")])
 }

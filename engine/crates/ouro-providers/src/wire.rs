@@ -922,6 +922,8 @@ pub fn usage_with_cache(input_total: u64, output: u64, cached: u64) -> Usage {
 /// Turns SSE events into model events; one implementation per wire protocol.
 pub trait Decoder: Send {
     fn on_event(&mut self, event: &SseEvent) -> Result<Vec<ModelEvent>, ModelError>;
+    /// A gateway can refuse the request with a single non-streamed response.
+    fn on_json(&self, _value: &Value) {}
     /// The stream closed. Emit what is owed or fail if the stream ended prematurely.
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ModelError>;
     /// True once the terminal event arrived; the driver stops reading.
@@ -1091,8 +1093,11 @@ impl<D: Decoder + 'static> Iterator for DecodedStream<D> {
                             .into_iter::<Value>()
                             .next();
                             let error = match value {
-                                Some(Ok(value)) => json_refusal(&value)
-                                    .or_else(|| self.decoder.json_failure(&value)),
+                                Some(Ok(value)) => {
+                                    self.decoder.on_json(&value);
+                                    json_refusal(&value)
+                                        .or_else(|| self.decoder.json_failure(&value))
+                                }
                                 _ if body.limit() == 0 => Some(ModelError::Invalid(
                                     "the provider's non-streaming JSON reply exceeded the read limit; its outcome is unknown".into()
                                 )),

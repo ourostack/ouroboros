@@ -418,3 +418,21 @@ fn a_refusal_that_breaks_off_is_still_a_refusal() {
         assert_eq!(cancel.model_work().len(), worked);
     }
 }
+
+#[test]
+fn a_minimax_call_is_recorded_with_what_it_used() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(concat!(
+        "data: {\"id\":\"made-up\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],",
+        "\"usage\":{\"prompt_tokens\":17,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n"
+    )));
+    let attempts = Arc::new(Attempts::default());
+    let cancel = CancelToken::new().with_model_calls(attempts.clone());
+    let sent = minimax(&t).complete(&req("MiniMax-M3"), &cancel);
+    collect_response(sent.unwrap()).unwrap();
+    let calls = attempts.0.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].response_id.as_deref(), Some("made-up"));
+    let usage = calls[0].usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (17, 3));
+}
