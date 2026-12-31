@@ -885,6 +885,33 @@ fn stuck(rig: &Rig, params: &OutboundParams, at_ms: u64, supports_idempotency: b
 }
 
 #[test]
+fn a_recovered_unconfirmed_tool_send_is_reported_to_the_agent() {
+    let turns: Arc<Mutex<Vec<String>>> = Arc::default();
+    let rig = rig_with(streaming_runner(turns.clone()), |_| {});
+    let key = "tool:send_message:chat:c1:call:digest";
+    stuck_sending(&rig, "chat-dm", key, now_ms(), true);
+
+    let uncertain = Scripted::new(|_, _| {
+        Err(RpcError::new(
+            code::UNCONFIRMED,
+            "delivery may have completed",
+        ))
+    });
+    let client = connect_scripted(&rig, uncertain);
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("t1", "what happened?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+
+    let next = turns.lock().unwrap()[0].clone();
+    assert!(
+        next.contains("earlier message here may not have fully arrived"),
+        "{next}"
+    );
+    assert!(next.contains("delivery may have completed"), "{next}");
+    client.shutdown();
+}
+
+#[test]
 fn expiry_waits_for_the_active_imessage_attempt_but_parks_an_idle_one() {
     stalled_first(true);
 }
