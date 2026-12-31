@@ -2356,6 +2356,162 @@ fn a_message_to_another_agent_says_what_its_turn_ran() {
     assert!(!world.inbound("dm", "hi").contains("[harness: before"));
 }
 
+/// The host tries a turn again on a new token. One whose answer was already saved sends that, and
+/// says what the turn ran all the same.
+#[test]
+fn a_retry_that_finds_its_answer_saved_still_says_what_ran() {
+    use ouro_sense_host::runner::{
+        ReplyTo, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Arc::new(Daemon::open(bundle(dir.path())).unwrap());
+    let runner = ouro_daemon::DaemonTurnRunner::new(
+        Arc::clone(&daemon),
+        Arc::new(SyntheticModel),
+        LaneName::Outward,
+    );
+    let attempt = |attempt| {
+        let said = runner.run(
+            &SenseTurnRequest {
+                session_id: format!("a2a:{PEER}"),
+                text: r#"/tool read_file {"path": "psyche/SOUL.md"}"#.into(),
+                sender: ouro_sense_host::identity::BoundSender {
+                    transport: "a2a".into(),
+                    external_id: PEER.into(),
+                    friend_id: None,
+                    display_name: None,
+                    friend_trust: Trust::Friend,
+                    ceiling: Trust::Friend,
+                    effective: Trust::Friend,
+                },
+                attempt,
+                cancel: CancelToken::new(),
+                media: Vec::new(),
+                group: None,
+                reply_to: Some(ReplyTo {
+                    sense: "a2a".into(),
+                    conversation_id: PEER.into(),
+                    message_id: None,
+                    in_reply_to: None,
+                }),
+                clean_context: false,
+                inbound_key: Some("a2a:twice".into()),
+            },
+            &mut |_| {},
+        );
+        let TurnReply::Text(said) = said else {
+            panic!("no answer: {said:?}");
+        };
+        said
+    };
+    let first = attempt(1);
+    let ran = "[harness: before this, its turn ran read_file]";
+    assert!(first.ends_with(ran), "{first}");
+    assert_eq!(attempt(2), first);
+
+    // The same when another turn ran a tool in the chat before the attempt that answered.
+    let store = daemon.arc_store().unwrap();
+    let session = format!("a2a:{PEER}");
+    let saved = store.session_history_blob(&session).unwrap().unwrap();
+    let mut history: Vec<ouro_core::Message> = serde_json::from_str(&saved).unwrap();
+    let answer = history.pop().unwrap();
+    let again = history[0].clone();
+    let mut other = again.clone();
+    other.id = Some("turn:other".into());
+    let shell = ouro_core::ContentBlock::tool_use("shell-1", "shell", json!({}));
+    let done = ouro_core::ContentBlock::tool_result("shell-1", "done", false);
+    history.extend([
+        other,
+        ouro_core::Message::assistant(vec![shell]),
+        ouro_core::Message::user(vec![done]),
+        ouro_core::Message::assistant_text("Done."),
+        again,
+        answer,
+    ]);
+    let generation = store.session_history_generation(&session).unwrap();
+    let saved = serde_json::to_string(&history).unwrap();
+    store
+        .put_session_history_blob_cas_if_no_active_approval(&session, &saved, generation)
+        .unwrap();
+    assert_eq!(attempt(3), first);
+}
+
+/// Another turn can run in the chat between two attempts, and an approval can stop the second.
+#[test]
+fn a_retried_turn_says_what_all_its_attempts_ran_and_no_other_turn() {
+    use ouro_core::{ContentBlock as Block, Message, ModelEvent, StopReason};
+    for (books, ran) in [(false, "read_file"), (true, "read_file, book")] {
+        let world = World::new();
+        let host = world.daemon.sense_host().unwrap();
+        let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+        let outbox = Arc::new(Outbox::default());
+        let _plugin = connect(&host, "a2a", &token, Arc::clone(&outbox));
+        let opening = |key: &str| {
+            let mut message = Message::user_text("Tell Biscuit.");
+            message.id = Some(format!("turn:{key}"));
+            message
+        };
+        let called = |id: &str, name: &str| {
+            [
+                Message::assistant(vec![Block::tool_use(id, name, json!({}))]),
+                Message::user(vec![Block::tool_result(id, "done", false)]),
+            ]
+        };
+        let mut history = vec![opening("cut-off")];
+        history.extend(called("read-1", "read_file"));
+        history.push(opening("other"));
+        history.extend(called("shell-1", "shell"));
+        history.push(Message::assistant_text("Done."));
+        let store = world.daemon.arc_store().unwrap();
+        let saved = serde_json::to_string(&history).unwrap();
+        store
+            .put_session_history_blob_cas_if_no_active_approval("cli:one", &saved, 0)
+            .unwrap();
+
+        let model: Arc<dyn ModelExecutor> = Arc::new(ouro_mind::testing::ScriptedModel::new(
+            Box::new(move |_, step| {
+                let (block, stop) = match step + usize::from(!books) {
+                    0 => (
+                        Block::tool_use("book-1", "book", json!({})),
+                        StopReason::ToolUse,
+                    ),
+                    1 => {
+                        let to =
+                            json!({"sense": "a2a", "conversation_id": PEER, "text": "It's done."});
+                        (
+                            Block::tool_use("send-1", "send_message", to),
+                            StopReason::ToolUse,
+                        )
+                    }
+                    _ => (Block::text("Told."), StopReason::EndTurn),
+                };
+                Ok(vec![ModelEvent::Block(block), ModelEvent::Stop(stop)])
+            }),
+        ));
+        let mut req = TurnRequest::new("cli:one", "Tell Biscuit.");
+        req.trust = Trust::Family;
+        req.inbound_key = Some("cut-off".into());
+        let report = world.daemon.run_turn_arc(&req, Arc::clone(&model)).unwrap();
+        if books {
+            assert_eq!(report.status, "awaiting_approval");
+            let asked = store.list_approvals(None).unwrap().remove(0);
+            let answer = ouro_core::policy::ApprovalAnswer {
+                checkpoint_id: asked.id,
+                digest: asked.digest,
+                approved: true,
+                actor_trust: Trust::Family,
+            };
+            world
+                .daemon
+                .decide_approval_arc(&answer, None, LaneName::Outward, model)
+                .unwrap();
+        }
+        let sent = outbox.wait_for(1)[0].1.clone();
+        let mark = format!("[harness: before this, its turn ran {ran}]");
+        assert!(sent.ends_with(&mark), "{sent}");
+    }
+}
+
 /// Sends one message, about the mast to its first address and about the boat to its second, then
 /// ends its turn.
 struct Reports(&'static str, &'static str);

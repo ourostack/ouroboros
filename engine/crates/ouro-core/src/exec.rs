@@ -423,6 +423,22 @@ pub struct CancelToken(
     #[cfg(windows)] Option<Arc<ForegroundScope>>,
 );
 
+/// A turn mailbox identity that does not keep the turn alive.
+#[derive(Debug, Clone)]
+pub struct WeakTurn(std::sync::Weak<TurnSignals>);
+
+impl WeakTurn {
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    pub fn matches(&self, token: &CancelToken) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|turn| std::ptr::eq(Arc::as_ptr(&turn), token.0.root()))
+    }
+}
+
 /// The daemon session to which a running Windows command belongs. The turn's workers
 /// share the scope, including workers with their own cancellation fence.
 #[cfg(windows)]
@@ -473,6 +489,15 @@ impl CancelToken {
     /// A child can lose ownership independently, but still reads the same mailbox.
     pub fn shares_mailbox(&self, other: &Self) -> bool {
         std::ptr::eq(self.0.root(), other.0.root())
+    }
+
+    /// Identifies this mailbox without extending the lifetime of the turn or its workers.
+    pub fn weak_turn(&self) -> WeakTurn {
+        let mut root = &self.0;
+        while let Some(parent) = &root.parent {
+            root = parent;
+        }
+        WeakTurn(Arc::downgrade(root))
     }
 
     /// Returns a child token that observes cancellation from `self` and shares `self`'s

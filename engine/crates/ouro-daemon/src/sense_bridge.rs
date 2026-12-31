@@ -368,7 +368,7 @@ impl DaemonTurnRunner {
         match ran {
             Ok(report) => {
                 self.tell_answer(turn, &report, &so_far);
-                self.reply(report, turn)
+                self.reply(report, turn, &req.cancel)
             }
             Err(err) => {
                 let sent = self.daemon.saved_turn_deliveries(&turn.session, key);
@@ -459,12 +459,17 @@ impl DaemonTurnRunner {
     }
 
     /// What the sense sends for `report`. Another agent also gets what the turn ran.
-    fn reply(&self, report: crate::TurnReport, req: &TurnRequest) -> TurnReply {
+    fn reply(
+        &self,
+        report: crate::TurnReport,
+        req: &TurnRequest,
+        cancel: &CancelToken,
+    ) -> TurnReply {
         let to = req.reply_to.as_ref();
         let session = self.daemon.canonical_session(&req.session);
         let ran = to
             .filter(|to| to.sense == receipts::PEERS)
-            .and_then(|_| self.daemon.steering.ran(&session));
+            .and_then(|_| self.daemon.steering.ran(&session, cancel));
         match (reply_from_report(report, to), ran) {
             (TurnReply::Text(text), Some(ran)) => TurnReply::Text(receipts::with(&text, &ran)),
             (reply, _) => reply,
@@ -609,7 +614,7 @@ impl TurnRunner for DaemonTurnRunner {
             Ok(_) if cancel.is_abandoned() => TurnReply::Silent,
             Ok(report) => {
                 self.tell_answer(&told, &report, &so_far);
-                self.reply(report, &req)
+                self.reply(report, &req, cancel)
             }
             // The approval is still open: a replay carries on from the step that was answered.
             Err(err @ crate::DaemonError::TurnPanicked(_)) => TurnReply::Failed {
