@@ -4140,7 +4140,7 @@ mod tests {
             request: &ModelRequest,
             cancel: &CancelToken,
         ) -> std::result::Result<ModelStream, ModelError> {
-            self.0.complete(request, cancel)?;
+            drop(self.0.complete(request, cancel)?);
             Err(ModelError::InvalidRequest("made up".into()))
         }
     }
