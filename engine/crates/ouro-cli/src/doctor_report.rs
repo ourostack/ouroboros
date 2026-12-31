@@ -302,9 +302,9 @@ pub(super) fn report_with(
             ask_sign_ins(list, || client.mcp_sign_ins().ok())
         });
         // Null when the daemon couldn't be asked.
-        let (mut servers, sign_ins) = match asked.flatten() {
-            Some((servers, said)) => (servers, said),
-            None => (servers.clone(), Value::Null),
+        let (mut servers, sign_ins, changed) = match asked.flatten() {
+            Some(asked) => asked,
+            None => (servers.clone(), Value::Null, false),
         };
         let kept = daemon.bundle().root().join("state").join("mcp");
         let redactor = daemon.redactor();
@@ -320,6 +320,7 @@ pub(super) fn report_with(
         data["mcp"] = json!({"servers": servers});
         if probe {
             data["mcp"]["sign_ins"] = sign_ins;
+            data["mcp"]["changed"] = json!(changed);
         }
         if mcp_lines(&data["mcp"]).iter().any(|line| !line.ok) {
             data["ok"] = json!(false);
@@ -2318,12 +2319,12 @@ fn unlisted_servers(status: Option<&Value>, configured: &Value) -> Option<Value>
 }
 
 /// The tool servers as the daemon lists them now, and what they say of their sign-ins. The daemon
-/// may have restarted since this doctor began, and a server that isn't connected isn't asked, so
-/// what they say is null when the connected ones changed meanwhile.
+/// may have restarted since this doctor began, and a server that isn't connected may not be asked,
+/// so this also says whether the connected ones changed meanwhile: then no answer is no good news.
 fn ask_sign_ins(
     list: impl Fn() -> Option<Value>,
     ask: impl FnOnce() -> Option<Value>,
-) -> Option<(Value, Value)> {
+) -> Option<(Value, Value, bool)> {
     let connected = |servers: &Value| -> Option<Vec<String>> {
         let up = servers.as_array()?.iter();
         Some(
@@ -2335,8 +2336,8 @@ fn ask_sign_ins(
     let servers = list()?;
     let before = connected(&servers)?;
     let said = ask()?;
-    let same = list().and_then(|after| connected(&after)) == Some(before);
-    Some((servers, if same { said } else { Value::Null }))
+    let changed = list().and_then(|after| connected(&after)) != Some(before);
+    Some((servers, said, changed))
 }
 
 /// The `mcp` lines for the running daemon's MCP servers other than Desk's, which `desk` covers:
@@ -2406,7 +2407,9 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
         .count();
     // One that isn't running wasn't asked, so what it was red for has not cleared.
     let asked = mcp.get("sign_ins");
-    let unread = asked.is_some_and(|said| said.is_null() || connected < servers.len());
+    let unread = asked.is_some_and(|said| {
+        said.is_null() || connected < servers.len() || mcp["changed"] == json!(true)
+    });
     let mut unsaid = Vec::new();
     for (name, said) in asked.and_then(Value::as_object).into_iter().flatten() {
         let problem = Some(format!("mcp_signed_out:{name}"));
@@ -3903,18 +3906,28 @@ for line in sys.stdin:
 
     /// #5395: the list and the answers came from two daemons when one restarted during a probe.
     #[test]
-    fn sign_ins_count_only_when_the_servers_asked_were_connected_throughout() {
-        let list = |status: &str| json!([{"name": "web", "status": status}]);
-        let unread = |before: &str, after: &str, said: Value| {
-            let lists = std::cell::RefCell::new(vec![list(after), list(before)]);
-            let (servers, said) = ask_sign_ins(|| lists.borrow_mut().pop(), || Some(said)).unwrap();
-            mcp_lines(&json!({"servers": servers, "sign_ins": said}))[0].unread
+    fn sign_ins_are_good_news_only_when_the_servers_asked_stayed_connected() {
+        let list = |web: &str, other: &str| json!([{"name": "web", "status": web}, {"name": "other", "status": other}]);
+        let asked = |before: Value, after: Value, said: Value| {
+            let lists = std::cell::RefCell::new(vec![after, before]);
+            let (servers, said, changed) =
+                ask_sign_ins(|| lists.borrow_mut().pop(), || Some(said)).unwrap();
+            mcp_lines(&json!({"servers": servers, "sign_ins": said, "changed": changed}))
         };
-        assert!(unread("configured", "configured", json!({})));
-        assert!(unread("configured", "connected", json!({})));
-        assert!(unread("connected", "configured", json!({})));
+        let (up, waiting) = (
+            list("connected", "connected"),
+            list("configured", "connected"),
+        );
+        for (before, after) in [(&waiting, &waiting), (&waiting, &up), (&up, &waiting)] {
+            assert!(asked(before.clone(), after.clone(), json!({}))[0].unread);
+        }
         let said = json!({"web": {"authenticated": true}});
-        assert!(!unread("connected", "connected", said));
+        assert!(!asked(up.clone(), up.clone(), said)[0].unread);
+        // Asking can start a server that had stopped. What another one said is still told.
+        let said = json!({"web": {"authenticated": false}});
+        let lines = asked(list("connected", "down"), up, said);
+        assert_eq!(lines[0].problem.as_deref(), Some("mcp_signed_out:web"));
+        assert!(!lines[0].ok && lines[0].unread, "{lines:?}");
     }
 
     #[test]
