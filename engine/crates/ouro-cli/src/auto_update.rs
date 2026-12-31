@@ -2046,6 +2046,7 @@ mod tests {
                 why: "it failed".into(),
                 rolled_back: true,
                 agents: vec!["slugger".into()],
+                ..Failure::default()
             }),
             ..waits.clone()
         };
@@ -2098,6 +2099,7 @@ mod tests {
                 why: "slugger did not restart".into(),
                 rolled_back: true,
                 agents: vec!["slugger".into()],
+                ..Failure::default()
             }),
             ..State::default()
         });
