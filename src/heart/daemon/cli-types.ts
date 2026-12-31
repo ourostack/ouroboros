@@ -260,7 +260,7 @@ export interface OuroCliDeps {
   /** Installs or removes the daemon's supervised Linux service (`ouro service`). */
   linuxService?: {
     install: (request: { init: "sysv" | "systemd"; path?: string; print: boolean; supervision?: ServiceSupervision }) => { path: string; content: string; written: boolean }
-    uninstall: () => { path: string } | null
+    uninstall: () => Promise<{ path: string } | null>
   }
   /** Installs the portable git (`ouro git install`, and `ouro clone` on a host without git); unset where none exists for the platform. */
   installPortableGit?: (options: { force?: boolean }) => Promise<import("./portable-git-install").PortableGitInstallResult>

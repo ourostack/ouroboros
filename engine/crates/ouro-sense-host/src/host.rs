@@ -34,9 +34,9 @@ use crate::runner::{
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
 use ouro_arc::{
-    ApprovalStop, ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, InboundEvent,
-    InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision, ReplayTurn,
-    SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
+    ApprovalStop, ArcStore, CallMade, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS,
+    InboundEvent, InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision,
+    ReplayTurn, SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
     SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery, TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
@@ -122,6 +122,12 @@ const CALL_RETRY_MS: [u64; 60] = [1_000; 60];
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long [`Host::sent_already`] looks back for the same text to the same chat.
 pub const REPEAT_WINDOW_MS: u64 = 10 * 60 * 1000;
+/// The transport of a phone call.
+const PHONE: &str = "voice_pstn";
+/// How long someone the agent phoned may ring back without being a stranger. The agent that fixed
+/// ourostack/ouroboros#5622 chose a week on 31 December 2026, so a shop or an office that was shut
+/// over a holiday can still return a call. It is a guess: nobody has measured when people ring back.
+const RINGS_BACK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// What comes between a message to another agent and the tools its turn ran before it wrote. The
 /// agent's harness adds it, so the same words are a repeat whatever ran.
 pub const RAN_MARK: &str = "\n\n[harness: before this, its turn ran ";
@@ -1257,6 +1263,26 @@ fn inbound_key(sense_id: &str, p: &InboundParams) -> String {
 
 fn conv_key(transport: &str, conversation_id: &str) -> String {
     format!("{transport}:{conversation_id}")
+}
+
+/// Whether a call's caller ID names nobody: empty, a word, or the digits Twilio sends for a caller
+/// who withholds theirs (ANONYMOUS, RESTRICTED, UNAVAILABLE, BLOCKED and UNKNOWN on a phone's keys,
+/// and 464 for "No Caller ID"). Many people share each of them. An internet phone address, with an
+/// `@`, names somebody unless it says anonymous.
+fn hides_number(from: &str) -> bool {
+    const STAND_INS: [&str; 6] = [
+        "266696687",
+        "7378742833",
+        "86282452253",
+        "2562533",
+        "8656696",
+        "464",
+    ];
+    if from.contains('@') {
+        return from.to_ascii_lowercase().contains("anonymous");
+    }
+    let digits = from.trim_start_matches('+');
+    digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || STAND_INS.contains(&digits)
 }
 
 /// The session an inbound message belongs to: its conversation, or the thread it was sent in on
@@ -2945,7 +2971,8 @@ impl Host {
             .ok_or_else(|| RpcError::new(code::FORBIDDEN, "sense is not configured"))?;
         // The transport must be one the host bound to this plugin; nothing else is honoured.
         // A sense that checks its senders is asked once the turn starts, so here it may know them.
-        let may_vouch = || self.offers(sense_id, ActionName::PersonVouch);
+        let may_vouch =
+            || self.phoned_lately(&p).is_some() || self.offers(sense_id, ActionName::PersonVouch);
         let sender = identity::bind_inbound(binding, &self.inner.friends, &p, may_vouch)
             .map_err(|e| RpcError::new(code::FORBIDDEN, e.to_string()))?;
         let unknown = sender.friend_trust == Trust::Stranger || self.unproven(sense_id, &p);
@@ -3693,9 +3720,12 @@ impl Host {
         self.inner.friends.read_from(contacts, patience);
     }
 
-    /// Asks a sense that can check its senders whether it knows this one. `Err` says why it
-    /// couldn't tell.
+    /// Whether someone with no friend record may talk to the agent all the same: it phoned them
+    /// lately, or a sense that can check its senders knows them. `Err` says why it couldn't tell.
     fn sense_vouches(&self, sense_id: &str, p: &InboundParams) -> Result<bool, RpcError> {
+        if self.phoned_lately(p).is_some() {
+            return Ok(true);
+        }
         // Read from one link: another may take its place at any moment.
         let link = lock(&self.inner.links).get(sense_id).cloned();
         let Some(link) = link.filter(|l| l.is_open()) else {
@@ -3720,6 +3750,71 @@ impl Host {
         }
     }
 
+    /// The call the agent made to the number `p` rings or speaks from, if it made one in the week
+    /// before they rang. Judged by when they rang, so nobody is cut off as the week runs out.
+    fn phoned_lately(&self, p: &InboundParams) -> Option<CallMade> {
+        if p.transport != PHONE {
+            return None;
+        }
+        let (from, ring) = (&p.sender_external_id, &p.conversation_id);
+        let store = &self.inner.store;
+        let call = store.call_before(from, ring, self.now(), RINGS_BACK_MS);
+        call.unwrap_or_else(|e| {
+            self.alert("calls_not_read", &p.conversation_id, &e.to_string());
+            None
+        })
+    }
+
+    /// What the turn that answers someone who rang is told of a call the agent lately made to them.
+    fn rang_back(&self, p: &InboundParams) -> Option<String> {
+        if p.transport_meta["direction"] != "inbound" {
+            return None;
+        }
+        let call = self.phoned_lately(p)?;
+        let why = match call.purpose.as_str() {
+            "" => String::new(),
+            purpose => format!(" You called to: {purpose}."),
+        };
+        let went = match (&call.session, call.outcome.as_deref()) {
+            (Some(id), _) => {
+                format!("They or their voicemail picked up; that call is session `{PHONE}:{id}`.")
+            }
+            (None, Some("answered")) => "They or their voicemail picked up.".into(),
+            (None, Some("hung-up")) => {
+                "They picked up but hung up before anything was said.".into()
+            }
+            (None, Some("no-answer" | "busy" | "failed" | "canceled")) => {
+                "They didn't pick up.".into()
+            }
+            _ => "Nothing says whether they picked up.".into(),
+        };
+        Some(format!(
+            "[You phoned this number {}.{why} {went} Caller ID can be faked, so say nothing \
+             private until you know who it is.]",
+            owed::ago(self.now(), call.at_ms)
+        ))
+    }
+
+    /// The note about a call no turn answers: `who` it is, their number, whether they rang and how
+    /// often, and what becomes of such a call.
+    fn call_held(&self, who: &str, p: &InboundParams) -> String {
+        const TOLD: &str = "They get no turn, so the call is meant to end there; this note \
+                            doesn't say what they heard";
+        let number = &p.sender_external_id;
+        // On a phone call, everything said on one the agent placed is marked `admitted`.
+        if p.transport_meta["admitted"] == true {
+            return format!("{who}, {number}, picked up a call you made. {TOLD}");
+        }
+        if hides_number(number) {
+            return format!("{who} whose number doesn't show rang. {TOLD}");
+        }
+        let often = match self.inner.store.rings_from(number) {
+            Ok(rings @ 2..) => format!(" ({rings} calls from this number so far)"),
+            _ => String::new(),
+        };
+        format!("{who}, {number}, rang{often}. {TOLD}")
+    }
+
     /// Settles a stranger's message without a turn: no model, media, control or approval sees
     /// it. It stays in the journal, and the agent's own turns are told who wrote and where, and
     /// why the check of who they are failed when it did (`unchecked`).
@@ -3731,11 +3826,23 @@ impl Host {
             .inner
             .friends
             .saved_as(&p.transport, &p.sender_external_id);
+        let call = self.offers(&job.sense_id, ActionName::VoiceEndCall);
+        let shut_out = identity::shut_out(&self.inner.friends, p);
+        let kind = match shut_out {
+            true => "someone who was shut out",
+            false => "a stranger",
+        };
         let let_in = match screened {
             Some(who) if who.ends_with("(unverified)") => {
                 "nothing proves that address wrote it, so it can't be let in"
             }
             Some(_) => "`mail_sender` lets them in or turns them away",
+            None if call && hides_number(who) => {
+                "nothing lets in a caller whose number doesn't show"
+            }
+            None if shut_out => {
+                "a friend record of theirs is revoked, and no other record lets them in"
+            }
             None => {
                 "once your owner has said who they are, a friend record of acquaintance or above \
                  lets them in; one made from a group needs `set_access` admissionState `active`"
@@ -3746,7 +3853,8 @@ impl Host {
                 "{who} wrote and got no turn, because checking whether they are a colleague \
                  failed ({why}). They may be one"
             ),
-            None => format!("a stranger, {who}, wrote, and strangers don't start a turn"),
+            None if call => self.call_held(kind, p),
+            None => format!("{kind}, {who}, wrote, and strangers don't start a turn"),
         };
         let friends = &self.inner.friends;
         let record = friends.lookup_in_tenant(&p.transport, &p.sender_external_id, tenant_of(p));
@@ -3769,7 +3877,12 @@ impl Host {
             "session": session_of(ck, p),
             "reason": format!("{told}. peek_session shows what they said; {let_in}."),
         });
-        if let Err(e) = self.inner.store.hold_stranger(&job.key, &note, self.now()) {
+        let under = match call {
+            true => format!("call:{}", p.conversation_id),
+            false => job.key.clone(),
+        };
+        let store = &self.inner.store;
+        if let Err(e) = store.hold_stranger(&job.key, &under, &note, self.now()) {
             self.alert("stranger_not_recorded", &job.key, &e.to_string());
             return false;
         }
@@ -3787,7 +3900,6 @@ impl Host {
         let meta = &p.transport_meta;
         let in_group = identity::is_group(&p.transport, meta);
         let to_the_agent = !in_group || (from_a_group && identity::handles(meta).is_empty());
-        let shut_out = record.as_ref().is_some_and(|f| f.revoked());
         let maybe_known = !shut_out && (saved.is_some() || from_a_group);
         if screened.is_none() && !job.is_bare_reaction() && to_the_agent && maybe_known {
             let session = session_of(ck, p);
@@ -4022,6 +4134,9 @@ impl Host {
             }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
             ctx.preface = Some(self.owed_preface(&owed));
+        }
+        if let Some(back) = self.rang_back(p) {
+            text = format!("{back}\n{text}");
         }
         let session_id = ctx.session_id.clone();
         let pictures = ctx.job.read().filter_map(|file| file.picture.as_ref());

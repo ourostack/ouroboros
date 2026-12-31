@@ -14,7 +14,7 @@ import { configureCliRuntimeLogger } from "../nerves/cli-logging"
 import { emitNervesEvent } from "../nerves/runtime"
 import "./connect-time"
 import type { PrivateRuntimeWorkerController } from "../senses/private-runtime-worker"
-import { endHabitCommands, endHabitCommandsOnTerm } from "../repertoire/habit-commands"
+import { endCommands, endCommandsOnTerm } from "../repertoire/running-commands"
 import type { AgentProvider } from "./identity"
 
 configureCliRuntimeLogger("self")
@@ -95,9 +95,9 @@ function forwardOrBufferRuntimeMessage(message: unknown): void {
 if (!ipcState.installed) {
   process.on("message", forwardOrBufferRuntimeMessage)
   process.on("disconnect", () => {
-    void endHabitCommands().finally(() => process.exit(0))
+    void endCommands().finally(() => process.exit(0))
   })
-  endHabitCommandsOnTerm()
+  endCommandsOnTerm()
   ipcState.installed = true
 }
 

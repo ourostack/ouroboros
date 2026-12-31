@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 
 const boot = vi.hoisted(() => ({
-  wait: vi.fn(), read: vi.fn(), refresh: vi.fn(), machine: vi.fn(), settled: vi.fn(), start: vi.fn(), log: vi.fn(), configure: vi.fn(),
+  wait: vi.fn(), read: vi.fn(), refresh: vi.fn(), machine: vi.fn(), settled: vi.fn(), start: vi.fn(), log: vi.fn(), configure: vi.fn(), end: vi.fn(),
 }))
 vi.mock("../../heart/runtime-credentials", () => ({
   waitForRuntimeCredentialBootstrap: boot.wait, readRuntimeCredentialConfig: boot.read,
@@ -12,6 +12,7 @@ vi.mock("../../heart/machine-identity", () => ({ loadOrCreateMachineIdentity: ()
 vi.mock("../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger: boot.configure }))
 vi.mock("../../nerves/runtime", () => ({ emitNervesEvent: boot.log }))
 vi.mock("../../senses/telegram", () => ({ startTelegramSenseApp: boot.start }))
+vi.mock("../../repertoire/running-commands", () => ({ endCommands: boot.end }))
 const argv = process.argv
 beforeEach(() => {
   vi.resetModules()
@@ -49,6 +50,7 @@ it.each([[true, true], [false, true], [false, false]])("passes managed dependenc
   listeners.get("SIGTERM")!()
   listeners.get("SIGINT")!()
   await vi.waitFor(() => expect(app.stop).toHaveBeenCalledOnce())
+  expect(boot.end.mock.invocationCallOrder[0]).toBeLessThan(app.stop.mock.invocationCallOrder[0])
 })
 
 it("skips the machine-config vault read when the daemon's bootstrap already settled it", async () => {

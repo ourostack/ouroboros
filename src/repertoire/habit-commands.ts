@@ -1,9 +1,10 @@
 import { execFileSync } from "child_process"
 import * as fs from "fs"
 import * as path from "path"
-import { probeHabitBootIdentity, probeHabitProcessStartedAt } from "../heart/habits/habit-lifecycle"
+import { probeHabitBootIdentity } from "../heart/habits/habit-lifecycle"
 import { getOuroCliHome } from "../heart/versioning/ouro-version-manager"
 import { emitNervesEvent } from "../nerves/runtime"
+import { commandIsKept, commandStarted, markReplacingOuro, startOf } from "./running-commands"
 import { groupRemains, listProcesses, processTree, stopProcessTree } from "./stop-process-tree"
 
 /**
@@ -25,19 +26,6 @@ interface HabitCommand {
 const folder = (): string => path.join(getOuroCliHome(), "daemon", "habit-commands")
 const fileOf = (pid: number): string => path.join(folder(), `${pid}.json`)
 
-/** When `pid` started, so its number isn't mistaken for a later program's. Null when it has gone. */
-function startOf(pid: number): string | null {
-  if (process.platform === "linux") return probeHabitProcessStartedAt(pid)
-  try {
-    // `ps` words the time for its caller's language and time zone. Fixed ones let every process read the same words.
-    return execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
-      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
-    }).trim() || null
-  } catch {
-    return null
-  }
-}
-
 function currentBoot(): string {
   if (process.platform === "linux") return probeHabitBootIdentity()
   return execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8" }).trim()
@@ -53,6 +41,11 @@ function isRunning({ pid, startedAt, boot }: HabitCommand): boolean {
 /** Whether an `ouro` in the command is still replacing or stopping the daemon. */
 function isKept({ keptBy }: HabitCommand): boolean {
   return !!keptBy?.startedAt && startOf(keptBy.pid) === keptBy.startedAt
+}
+
+function isKeptNow(pid: number): boolean {
+  const noted = read(pid)
+  return !!noted && isKept(noted)
 }
 
 function save(command: HabitCommand): void {
@@ -84,13 +77,6 @@ function saved(): HabitCommand[] {
 }
 
 const running = new Map<number, { agent: string; stop: () => void; over: Promise<void> }>()
-let ownProcess = false
-let ending = false
-
-/** Whether this process is ending, so a habit may start nothing more. */
-export function habitCommandsHaveEnded(): boolean {
-  return ending
-}
 
 /** Notes a habit's command. Call what it returns when the command is over, with whether it really ended. */
 export function habitCommandStarted(agent: string, habit: string, pid: number, stop: () => void): (ended: boolean) => void {
@@ -102,12 +88,12 @@ export function habitCommandStarted(agent: string, habit: string, pid: number, s
   }
   let done!: () => void
   const over = new Promise<void>((resolve) => { done = resolve })
-  if (ownProcess && running.size === 0) process.on("SIGTERM", onTerm)
+  const commandOver = commandStarted(pid, stop, () => isKeptNow(pid))
   running.set(pid, { agent, stop, over })
   return (ended) => {
     running.delete(pid)
-    if (running.size === 0) process.removeListener("SIGTERM", onTerm)
     if (ended) forget(pid)
+    commandOver()
     done()
   }
 }
@@ -115,33 +101,10 @@ export function habitCommandStarted(agent: string, habit: string, pid: number, s
 /** Stops the commands `agent`'s habits are running here, except one that is replacing the daemon. */
 export async function stopHabitCommands(agent: string): Promise<void> {
   await Promise.all([...running].filter(([, command]) => command.agent === agent).map(([pid, command]) => {
-    const noted = read(pid)
-    if (noted && isKept(noted)) return undefined
+    if (isKeptNow(pid) || commandIsKept(pid)) return undefined
     command.stop()
     return command.over
   }))
-}
-
-/** Before a worker's own process exits: stops every habit's command, and lets none start. */
-export async function endHabitCommands(): Promise<void> {
-  ending = true
-  await Promise.all([...new Set([...running.values()].map(({ agent }) => agent))].map(stopHabitCommands))
-}
-
-function onTerm(): void {
-  if (ending) return
-  void endHabitCommands().then(() => {
-    process.removeListener("SIGTERM", onTerm)
-    process.kill(process.pid, "SIGTERM")
-  })
-}
-
-/**
- * For a worker in a process of its own: SIGTERM ends its habits' commands before it ends the worker. Nothing listens
- * while no command runs, so a stuck worker still ends at once.
- */
-export function endHabitCommandsOnTerm(): void {
-  ownProcess = true
 }
 
 /** The noted commands that this process runs in, so that stopping one would stop us too. */
@@ -152,8 +115,9 @@ function commandsAroundUs(): HabitCommand[] {
   return commands.filter((command) => processTree(command.pid, rows).has(process.pid) && isRunning(command))
 }
 
-/** Called by an `ouro` that is about to stop the daemon. If a habit's command runs it, that command is left alone. */
-export function keepHabitCommandAroundUs(): void {
+/** Called by an `ouro` that is about to stop the daemon, so the command that runs it, if any, is left alone. */
+export function keepCommandAroundUs(): void {
+  markReplacingOuro()
   try {
     for (const command of commandsAroundUs()) save({ ...command, keptBy: { pid: process.pid, startedAt: startOf(process.pid)! } })
   } catch (error) {

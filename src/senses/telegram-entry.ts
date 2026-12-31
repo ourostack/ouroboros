@@ -14,7 +14,7 @@ import { configureDaemonRuntimeLogger } from "../heart/daemon/runtime-logging"
 import { emitNervesEvent } from "../nerves/runtime"
 import "../heart/connect-time"
 import { exitSense } from "./entry-failure"
-import { leaveCommandsRunning } from "../repertoire/stop-process-tree"
+import { endCommands } from "../repertoire/running-commands"
 
 configureDaemonRuntimeLogger("telegram")
 emitNervesEvent({
@@ -43,10 +43,9 @@ Promise.all([
       await refreshMachineRuntimeCredentialConfig(agentName, machine.machineId, { preserveCachedOnFailure: true }).catch(() => undefined)
     }
     const app = await startTelegramSenseApp(agentName, true)
-    let stopping: Promise<void> | undefined
+    let stopping: Promise<unknown> | undefined
     const stop = (): void => {
-      leaveCommandsRunning()
-      stopping ??= app.stop()
+      stopping ??= Promise.all([endCommands(), app.stop()])
     }
     process.once("SIGTERM", stop)
     process.once("SIGINT", stop)

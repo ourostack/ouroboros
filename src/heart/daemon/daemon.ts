@@ -38,8 +38,8 @@ import {
 import { getAlwaysOnSenseNames } from "@ouro.bot/friends"
 import { getSharedMcpManager, shutdownSharedMcpManager } from "../../repertoire/mcp-manager"
 import { mcpToolsAsDefinitions } from "../../repertoire/mcp-tools"
-import { leaveCommandsRunning } from "../../repertoire/stop-process-tree"
 import { guardShellMcpCall } from "../../repertoire/mcp-write-guard"
+import { endCommands } from "../../repertoire/running-commands"
 import type { RuntimeMcpServers } from "../../repertoire/mcp-manager"
 import { buildAgentProviderVisibility, providerVisibilityStatusRows, type ProviderStatusRow } from "../provider-visibility"
 import { resolveEffectiveProviderBinding } from "../provider-binding-resolver"
@@ -1641,7 +1641,8 @@ export class OuroDaemon {
       meta: { socketPath: this.socketPath },
     })
 
-    leaveCommandsRunning()
+    // Before the turns are cancelled, because it settles which command runs the `ouro` that is stopping us.
+    const commandsEnded = endCommands()
     this.frontendSessionService.cancelAllTurns()
     if (this.frontendSocketServer) {
       await this.frontendSocketServer.stop()
@@ -1678,6 +1679,7 @@ export class OuroDaemon {
       this.updaterAgentWatchTimer = null
     }
     const workerStopTasks = [
+      commandsEnded,
       Promise.resolve().then(() => this.processManager.stopAll()),
       Promise.resolve().then(() => shutdownSharedMcpManager()),
     ]

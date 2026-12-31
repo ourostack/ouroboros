@@ -6,9 +6,10 @@ import { spawnBackgroundShell, getShellSession, listShellSessions, tailShellSess
 import { getAgentName, getAgentRoot, loadAgentConfig } from "../heart/identity";
 import { emitNervesEvent } from "../nerves/runtime";
 import type { ToolContext, ToolDefinition } from "./tools-base";
-import { habitCommandStarted, habitCommandsHaveEnded } from "./habit-commands";
-import { commandsAreLeftRunning, endWithUs, groupRemains, stopProcessTree } from "./stop-process-tree";
+import { habitCommandStarted } from "./habit-commands";
 import { turnEnv } from "./mcp-write-guard";
+import { commandIsKept, commandStarted, commandsHaveEnded } from "./running-commands";
+import { endWithUs, groupRemains, stopProcessTree } from "./stop-process-tree";
 import { withCode } from "./tool-error-code";
 import { valueHider } from "./hidden-values";
 import { assertRelationshipToolOwner } from "./tool-arguments";
@@ -33,7 +34,7 @@ const TASKKILL_MS = 10_000
 
 // exec can't create a private process group. Killing just its shell leaves children running with the pipes open.
 function runTurnCommand(command: string, cwd: string, env: NodeJS.ProcessEnv, timeout: number, signal: AbortSignal, habit: { agent: string; name: string } | undefined, finish: ShellCallback): void {
-  if (signal.aborted || (habit && habitCommandsHaveEnded())) {
+  if (signal.aborted || commandsHaveEnded()) {
     finish(Object.assign(new Error(), { code: "ABORT_ERR" }), "", "")
     return
   }
@@ -88,9 +89,9 @@ function runTurnCommand(command: string, cwd: string, env: NodeJS.ProcessEnv, ti
     if (orphaned || (shellEnded() && !groupRemains(pid))) return stopFailed("the shell has already exited, but something it started still holds its output open")
     stopProcessTree(pid).then(settle, stopFailed)
   }
-  const cancel = () => { if (!commandsAreLeftRunning()) stop("ABORT_ERR") }
-  // Unlike a chat's, a habit's command never outlives a planned stop.
-  const habitOver = habit && grouped && child.pid ? habitCommandStarted(habit.agent, habit.name, child.pid, () => stop("ABORT_ERR")) : undefined
+  const cancel = () => { if (!child.pid || !commandIsKept(child.pid)) stop("ABORT_ERR") }
+  const end = () => stop("ABORT_ERR")
+  const over = !child.pid ? undefined : habit && grouped ? habitCommandStarted(habit.agent, habit.name, child.pid, end) : commandStarted(child.pid, end)
   const timer = timeout === 0 ? undefined : setTimeout(() => stop("ETIMEDOUT"), timeout)
   signal.addEventListener("abort", cancel, { once: true })
   const collect = (stream: NodeJS.ReadableStream | null) => {
@@ -112,7 +113,7 @@ function runTurnCommand(command: string, cwd: string, env: NodeJS.ProcessEnv, ti
     ended?.()
     signal.removeEventListener("abort", cancel)
     if (code !== 0) failure ??= Object.assign(new Error(), { code, signal: exitSignal })
-    habitOver?.(!failure?.stopError)
+    over?.(!failure?.stopError)
     finish(failure ?? null, stdout(), stderr())
   }
   child.once("close", closed)
@@ -184,7 +185,7 @@ export const shellToolDefinitions: ToolDefinition[] = [
             },
             background: {
               type: "boolean",
-              description: "Run in background and return immediately with a process ID. Cancelling the turn stops foreground commands only. Records belong to the initiating agent and live only in process memory. Use separately authorized shell_status/shell_tail calls to monitor. Revocation does not kill a started process; runtime restart loses its record.",
+              description: "Run in background and return immediately with a process ID. Cancelling the turn stops foreground commands only; Ouro stopping or restarting ends background ones too, so start again what you still need. Records belong to the initiating agent and live only in process memory. Use separately authorized shell_status/shell_tail calls to monitor. Revocation does not kill a started process.",
             },
           },
           required: ["command"],
@@ -265,8 +266,9 @@ export const shellToolDefinitions: ToolDefinition[] = [
           else resolve(stdout)
         }
         const habitName = ctx?.habitSession?.habitName
-        const habit = habitName ? { agent: ctx.agentName ?? getAgentName(), name: habitName } : undefined
-        const signal = ctx?.signal ?? (habit ? new AbortController().signal : undefined)
+        const habit = habitName ? { agent: ctx!.agentName ?? getAgentName(), name: habitName } : undefined
+        // A turn nobody can cancel still ends with this process.
+        const signal = ctx?.signal ?? (ctx ? new AbortController().signal : undefined)
         if (signal) return runTurnCommand(a.command, runIn ?? home, env, timeout, signal, habit, finish)
         const child = exec(a.command, { encoding: "utf-8", timeout, cwd: runIn ?? home, env, maxBuffer: MAX_BUFFER }, finish)
         child.stdin?.end()
@@ -295,7 +297,7 @@ export const shellToolDefinitions: ToolDefinition[] = [
       type: "function",
       function: {
         name: "shell_status",
-        description: "Check separately authorized status of background shell processes owned by this agent. Omit id to list this agent's records. Records live only in process memory; runtime restart loses observability, and revoked access does not kill a started process.",
+        description: "Check separately authorized status of background shell processes owned by this agent. Omit id to list this agent's records. Records live only in process memory; when Ouro stops or restarts, the processes end and their records go, and revoked access does not kill a started process.",
         parameters: {
           type: "object",
           properties: {
@@ -315,7 +317,7 @@ export const shellToolDefinitions: ToolDefinition[] = [
     summaryKeys: ["id"],
     riskProfile: { mutates: "none", risk: "low" },
     ax: { id: "tool:shell_status", group: "turn-shell", when: "Pick this to learn whether a background shell you started is still running or how it ended; shell_tail shows its output.", effect: "read", idempotent: true, errors: [
-      { code: "process-not-found", means: "No background shell with that id belongs to you; a runtime restart forgets them all.", fix: "Call shell_status with no id to list yours, or start the command again." },
+      { code: "process-not-found", means: "No background shell with that id belongs to you; they end, and are forgotten, when Ouro stops or restarts.", fix: "Call shell_status with no id to list yours, or start the command again." },
       { code: "invalid-arguments", means: "id isn't text.", fix: "Call shell_status again with the id shell returned, or with no id to list them." },
     ] },
   },
@@ -324,7 +326,7 @@ export const shellToolDefinitions: ToolDefinition[] = [
       type: "function",
       function: {
         name: "shell_tail",
-        description: "Show recent output from a background shell process owned by this agent. Access is reauthorized on each call. Revocation does not kill a started process, and runtime restart loses the in-memory record.",
+        description: "Show recent output from a background shell process owned by this agent. Access is reauthorized on each call. Revocation does not kill a started process, and when Ouro stops or restarts the process ends and its record goes.",
         parameters: {
           type: "object",
           properties: {
@@ -344,7 +346,7 @@ export const shellToolDefinitions: ToolDefinition[] = [
     summaryKeys: ["id"],
     riskProfile: { mutates: "none", risk: "low" },
     ax: { id: "tool:shell_tail", group: "turn-shell", when: "Pick this to read the latest lines a background shell you started has printed; shell_status says only whether it still runs.", effect: "read", idempotent: true, errors: [
-      { code: "process-not-found", means: "That id names no background shell of yours, often because the runtime restarted since it began.", fix: "List yours with shell_status, or run the command in the background again." },
+      { code: "process-not-found", means: "That id names no background shell of yours, often because Ouro restarted since it began, which ended it.", fix: "List yours with shell_status, or run the command in the background again." },
       { code: "invalid-arguments", means: "id is missing or isn't text.", fix: "Call shell_tail again with the id shell returned." },
     ] },
   },

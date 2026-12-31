@@ -38,11 +38,11 @@ use crate::sense_bridge::voice_note_transcriber;
 use crate::signed_in::SignedIn;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
-    ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_EPISODES,
-    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, Mark,
-    Moment, MomentKind, QUERYABLE_TABLES, QueryOptions, SideEffectAttempt, Span, TABLES_IN_WORDS,
-    TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc, inspect_db_stats,
-    query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
+    ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_EPISODES, KIND_OBLIGATIONS,
+    KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind,
+    QUERYABLE_TABLES, QueryOptions, SideEffectAttempt, SideEffectWithPayloadOutcome, Span,
+    TABLES_IN_WORDS, TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc,
+    inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -1580,8 +1580,20 @@ impl DaemonTools {
             supports_idempotency: false,
             can_reconcile: false,
         };
-        let began = store.begin_side_effect(&attempt, self.clock.now_ms());
-        if let AttemptOutcome::Existing(earlier) = began.map_err(|e| e.to_string())? {
+        // Who was called and why, for the turn that hears them ring back.
+        let call = json!({"to": to, "purpose": purpose});
+        let began =
+            store.begin_side_effect_with_payload(&attempt, &call, None, self.clock.now_ms());
+        let earlier = match began.map_err(|e| e.to_string())? {
+            SideEffectWithPayloadOutcome::Started { .. } => None,
+            SideEffectWithPayloadOutcome::Existing { record, .. } => Some(record),
+            SideEffectWithPayloadOutcome::PayloadConflict { .. } => {
+                return Err(
+                    "the record of this call doesn't match it, so nobody was called".into(),
+                );
+            }
+        };
+        if let Some(earlier) = earlier {
             let mut receipt = earlier.receipt.ok_or(
                 "this call was tried before and nothing says how it ended; the phone may have rung",
             )?;

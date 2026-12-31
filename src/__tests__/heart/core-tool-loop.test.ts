@@ -214,19 +214,19 @@ describe("relationship-scoped canonical option boundaries", () => {
       await runAgent(messages, makeCallbacks(), "telegram", undefined, {
         toolContext: live,
       })
-      expect(childProcess.spawn).toHaveBeenCalledTimes(background === true ? 1 : 0)
-      expect(childProcess.exec).toHaveBeenCalledTimes(background === false || background === undefined ? 1 : 0)
+      expect(childProcess.spawn).toHaveBeenCalledTimes(background === "true" ? 0 : 1)
+      expect(childProcess.exec).not.toHaveBeenCalled()
+      expect(shellSessions.listShellSessions(owner)).toHaveLength(background === true ? 1 : 0)
       if (background === false || background === undefined) {
         expect(messages).toContainEqual(expect.objectContaining({ role: "tool", content: "owned-ready" }))
       }
       if (background === true) {
-        await vi.waitFor(() => expect(shellSessions.listShellSessions(owner)).toHaveLength(1))
         const [session] = shellSessions.listShellSessions(owner)
         await vi.waitFor(() => expect(shellSessions.tailShellSession(session.id, owner)).toContain("owned-ready"))
         expect(session.status).toBe("running")
       }
     } finally {
-      const child = vi.mocked(childProcess.spawn).mock.results[0]?.value
+      const child = background === true ? vi.mocked(childProcess.spawn).mock.results[0]?.value : undefined
       const closed = child ? new Promise<void>((resolve) => child.once("close", () => resolve())) : Promise.resolve()
       shellSessions.resetShellSessions()
       await closed

@@ -8773,7 +8773,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       return message
     }
     if (command.kind === "service.uninstall") {
-      const removed = deps.linuxService.uninstall()
+      const removed = await deps.linuxService.uninstall()
       const message = removed ? `removed the Ouro service at ${removed.path}` : "no Ouro service is installed"
       deps.writeStdout(message)
       return message
