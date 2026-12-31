@@ -2,7 +2,7 @@
 
 use ouro_sandbox::{CommandSpec, Sandbox, SandboxSpec, inspect_process};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -20,27 +20,11 @@ fn wait_for<T>(mut look: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-fn timeout() -> PathBuf {
-    [
-        PathBuf::from("/usr/bin/timeout"),
-        PathBuf::from("/opt/homebrew/bin/gtimeout"),
-        PathBuf::from("/usr/local/bin/gtimeout"),
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join("fixture-timeout"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
-    .expect("this proof needs the real GNU timeout")
-}
+#[path = "../../../test-support/escaped_command.rs"]
+mod escaped_command;
 
 fn command(dir: &Path) -> CommandSpec {
-    let script = format!(
-        r#"{} 60 /bin/sh -c 'echo "$PPID $$" > workers; exec /bin/sleep 60'; :"#,
-        timeout().display()
-    );
+    let script = escaped_command::command();
     CommandSpec::new("/bin/sh", &["-c", &script], dir)
 }
 

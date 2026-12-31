@@ -273,7 +273,7 @@ pub fn run(
         #[cfg(unix)]
         let ended = procinfo::exited(&mut child);
         #[cfg(not(unix))]
-        let ended = child.try_wait().map(|status| status.is_some());
+        let ended = ouro_core::hooks::peek_child(&mut child).map(|status| status.is_some());
         if !matches!(ended, Ok(false)) {
             break;
         }

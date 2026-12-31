@@ -2,31 +2,19 @@ use ouro_arc::{ArcStore, JobStatus};
 use ouro_core::{ToolContext, Trust};
 use ouro_hands::JobManager;
 use ouro_sandbox::{Sandbox, SandboxSpec, inspect_process, is_alive};
-use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[path = "../../../test-support/escaped_command.rs"]
+mod escaped_command;
 
 #[test]
 fn escaped_workers_job_kill() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
     let jobs = JobManager::new(store, Arc::new(Sandbox::detect()), dir.path().join("jobs"));
-    let timeout = [
-        Path::new("/usr/bin/timeout").to_path_buf(),
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join("fixture-timeout"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
-    .expect("GNU timeout fixture");
-    let script = format!(
-        r#"{} 60 /bin/sh -c 'echo "$PPID $$" > workers; exec /bin/sleep 60'; :"#,
-        timeout.display(),
-    );
+    let script = escaped_command::command();
     let ctx = ToolContext {
         bundle_id: "fixture".into(),
         session_id: "fixture".into(),

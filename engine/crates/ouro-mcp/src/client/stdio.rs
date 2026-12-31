@@ -137,7 +137,7 @@ impl StdioTransport {
         if self.group_stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        let running = matches!(child.try_wait(), Ok(None));
+        let running = matches!(ouro_core::hooks::peek_child(&mut child), Ok(None));
         if running {
             self.killed.store(true, Ordering::SeqCst);
             ouro_core::hooks::stop_process_group(&mut child);
@@ -148,6 +148,9 @@ impl StdioTransport {
         {
             ouro_core::hooks::kill_group(child.id());
         }
+        if !running {
+            let _ = child.try_wait();
+        }
     }
 
     /// How the server process ended by itself (`exit status: 3`, `signal: 9 (SIGKILL)`), or
@@ -156,7 +159,7 @@ impl StdioTransport {
         if self.killed.load(Ordering::SeqCst) {
             return None;
         }
-        lock(&self.child).try_wait().ok().flatten()
+        reap_if_ended(&mut lock(&self.child)).ok().flatten()
     }
 }
 
@@ -202,7 +205,7 @@ fn wait_for_exit(child: &Mutex<Child>, grace: Duration) -> bool {
     loop {
         // The lock is held only for each check, so `close` and status reads never queue behind
         // the wait.
-        if !matches!(lock(child).try_wait(), Ok(None)) {
+        if !matches!(reap_if_ended(&mut lock(child)), Ok(None)) {
             return true;
         }
         if Instant::now() >= deadline {
@@ -210,6 +213,16 @@ fn wait_for_exit(child: &Mutex<Child>, grace: Duration) -> bool {
         }
         std::thread::sleep(EXIT_POLL);
     }
+}
+
+fn reap_if_ended(child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if ouro_core::hooks::peek_child(child)?.is_some() {
+        ouro_core::hooks::kill_group(child.id());
+    } else {
+        return Ok(None);
+    }
+    child.try_wait()
 }
 
 impl Transport for StdioTransport {
@@ -234,7 +247,7 @@ impl Transport for StdioTransport {
         if self.killed.load(Ordering::SeqCst) {
             return Some("the server process was stopped".into());
         }
-        match lock(&self.child).try_wait() {
+        match reap_if_ended(&mut lock(&self.child)) {
             Ok(None) => None,
             Ok(Some(status)) => Some(format!("the server process exited ({status})")),
             Err(e) => Some(format!("the server process cannot be checked: {e}")),
@@ -371,37 +384,54 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn escaped_workers_mcp_close() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = format!(
-            r#"alarm 12; my $pid = fork(); defined($pid) or die $!; if (!$pid) {{ setpgrp(0, 0) or die $!; $SIG{{TERM}} = "IGNORE"; open my $f, ">", "{}" or die $!; print $f "$$\n"; close $f; sleep 12; exit; }} sleep 12;"#,
-            dir.path().join("worker").display()
-        );
-        let transport =
-            StdioTransport::spawn("/usr/bin/perl", &["-e".into(), script], &[], None).unwrap();
-        eventually("the disposable worker", || {
-            dir.path().join("worker").is_file()
-        });
-        let pid = std::fs::read_to_string(dir.path().join("worker")).unwrap();
-        let running = || {
-            let output = Command::new("/bin/ps")
-                .args(["-o", "stat=", "-p", pid.trim()])
-                .output()
-                .unwrap();
-            let state = String::from_utf8(output.stdout).unwrap();
-            !state.trim().is_empty() && !state.trim().starts_with('Z')
-        };
-        transport.close();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while running() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+        for escaped in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = format!(
+                r#"alarm 12; my $pid = fork(); defined($pid) or die $!; if (!$pid) {{ {} $SIG{{TERM}} = "IGNORE"; open my $f, ">", "{}" or die $!; print $f "$$\n"; close $f; sleep 12; exit; }} {}"#,
+                if escaped {
+                    "setpgrp(0, 0) or die $!;"
+                } else {
+                    ""
+                },
+                dir.path().join("worker").display(),
+                if escaped { "sleep 12;" } else { "exit 0;" },
+            );
+            let transport =
+                StdioTransport::spawn("/usr/bin/perl", &["-e".into(), script], &[], None).unwrap();
+            eventually("the disposable worker", || {
+                dir.path().join("worker").is_file()
+            });
+            let pid = std::fs::read_to_string(dir.path().join("worker")).unwrap();
+            if !escaped {
+                eventually("the disposable launcher's own exit", || {
+                    transport.exit_status().is_some()
+                });
+                assert_eq!(
+                    transport.exit_status().and_then(|status| status.code()),
+                    Some(0)
+                );
+            }
+            let running = || {
+                let output = Command::new("/bin/ps")
+                    .args(["-o", "stat=", "-p", pid.trim()])
+                    .output()
+                    .unwrap();
+                let state = String::from_utf8(output.stdout).unwrap();
+                !state.trim().is_empty() && !state.trim().starts_with('Z')
+            };
+            transport.close();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while running() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let survivor = running();
+            // A failed regression still waits for this exact fixture's twelve-second lifetime.
+            eventually("the disposable worker's finite exit", || !running());
+            eprintln!(
+                "test-owned MCP worker={}, survivor_after_close={survivor}",
+                pid.trim()
+            );
+            assert!(!survivor);
         }
-        let survivor = running();
-        // A failed regression still waits for this exact fixture's twelve-second lifetime.
-        eventually("the disposable worker's finite exit", || !running());
-        eprintln!(
-            "test-owned MCP worker={}, survivor_after_close={survivor}",
-            pid.trim()
-        );
-        assert!(!survivor);
     }
 }

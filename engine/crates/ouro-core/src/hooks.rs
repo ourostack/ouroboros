@@ -1121,7 +1121,7 @@ fn run_command(
             }
             early = Some(read);
         }
-        match child.try_wait() {
+        match peek_child(&mut child) {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
@@ -1145,13 +1145,15 @@ fn run_command(
             Ok(read) => read,
             Err(_) => {
                 kill_group(child.id());
+                let _ = child.wait();
                 return Err(Failure::timed_out(format!(
                     "timed out after {timeout_ms} ms: the hook exited, but a process it started kept its output open"
                 )));
             }
         },
-    }
-    .map_err(Failure::failed)?;
+    };
+    let _ = child.wait();
+    let out = out.map_err(Failure::failed)?;
     let stdout =
         crate::console::read(&out).ok_or_else(|| Failure::failed("hook output is not UTF-8"))?;
     let stderr = stderr
@@ -1214,6 +1216,13 @@ pub fn stop_process_group(child: &mut Child) {
     kill_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+pub fn peek_child(child: &mut Child) -> std::io::Result<Option<std::process::ExitStatus>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return crate::process_tree::try_wait(child);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    child.try_wait()
 }
 
 #[cfg(unix)]
