@@ -4,8 +4,8 @@
 //! [`report`] is the one place the report is put together (the `doctor` command, chat's
 //! `/doctor` and `doctor --fix` all use it). [`lines`] reads only the report's JSON, so a report
 //! fetched from another machine prints the same lines: one per sense, one for the model lanes,
-//! one per piece of stuck work, one for the bundle and one for the build each binary runs. Each red line says what is broken and
-//! who fixes it.
+//! one per piece of stuck work or failing plugin, the rest of the bundle and the build each
+//! binary runs. Each red line says what is broken and who fixes it.
 
 use crate::ax::TOOL_NAME;
 use crate::doctor_fix::STATE_PERMISSIONS_LOOSE;
@@ -19,7 +19,10 @@ use ouro_daemon::nerves::sense_checks::codes::{
 use ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS;
 use ouro_daemon::providers::{LaneProbe, NONE_REACHED, Silence, lane_probe_diagnostics};
 use ouro_daemon::senses::peers::SIGN_IN_ENDS;
-use ouro_daemon::{Daemon, HABIT_CANNOT_RUN, HABIT_LATE, nerves::imessage_health};
+use ouro_daemon::{
+    Daemon, HABIT_CANNOT_RUN, HABIT_LATE, PLUGIN_CHECK,
+    nerves::{imessage_health, plugin_health},
+};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -856,6 +859,10 @@ fn about_messages(code: &Value, says: &str) -> bool {
 impl Line {
     pub(crate) fn unproven(&self) -> bool {
         self.ok && (self.unread || self.incoming_unproven || self.settles)
+    }
+
+    pub(crate) fn plugin_fault(&self) -> bool {
+        ouro_daemon::senses::peers::plugin_fault(&self.area, self.problem.as_deref())
     }
 
     pub(crate) fn green(area: &str, says: impl Into<String>) -> Self {
@@ -2790,6 +2797,22 @@ pub(crate) fn answers_area(area: &str) -> String {
     format!("{area} answers")
 }
 
+fn plugin_lines(data: &Value, failed: bool) -> Vec<Line> {
+    plugin_health::findings(data, failed, [])
+        .into_iter()
+        .map(|f| Line {
+            area: "bundle".into(),
+            ok: f.ok,
+            problem: Some(f.problem),
+            says: f.says,
+            actor: f.fix.map(|_| "agent-runnable".into()),
+            fix: f.fix.map(Into::into),
+            unread: f.unread,
+            ..Line::default()
+        })
+        .collect()
+}
+
 /// The report's lines, read from its JSON alone.
 pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let empty = Vec::new();
@@ -3263,6 +3286,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let is_other = |d: &&Value| {
         let code = text(&d["code"]);
         !sense_codes.contains(&code.as_str())
+            && !plugin_health::plugin_error(d)
             && !custody(d)
             && !code.starts_with("imessage_")
             && !RUNTIME_CODES.contains(&code.as_str())
@@ -3307,7 +3331,9 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     if blocked && !lane_red.is_empty() {
         failing.retain(|c| c != "no_blocking_diagnostics");
     }
-    if errors.is_empty() && failing.is_empty() && !blocked {
+    let plugins = plugin_lines(data, failing.iter().any(|c| c == PLUGIN_CHECK));
+    failing.retain(|c| c != PLUGIN_CHECK);
+    if errors.is_empty() && failing.is_empty() && plugins.is_empty() && !blocked {
         out.push(Line::green(
             "bundle",
             match notes {
@@ -3316,6 +3342,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             },
         ));
     }
+    out.extend(plugins);
     out.extend(errors.iter().map(|d| Line::red("bundle", d)));
     if errors.is_empty() && !failing.is_empty() {
         out.push(Line {
@@ -5297,6 +5324,93 @@ for line in sys.stdin:
             begun.contains("its reply; no model step yet. Stop"),
             "{begun}"
         );
+    }
+
+    #[test]
+    fn plugin_lines_merge_the_two_reports_and_keep_each_reason_on_one_line() {
+        let download = "plugin `fake-1` isn't on this machine yet: it is downloading. The running agent gets it by itself, and its skills work from the first turn after that";
+        let pin = "plugin `fake-2`: tree digest mismatch: expected abc, actual def";
+        let other = "plugin `fake-3`: no manifest\n- lanes: fake line, token ghp_abcdefghijklmnopqrstuvwxyz";
+        let mut data = json!({
+            "checks":[{"check":"plugins_and_skills_valid","ok":false}],
+            "plugin_diagnostics":[download, pin, pin],
+            "diagnostics":[
+                {"code":"plugin_not_loaded","severity":"error","message":download,"repair":"VAGUE"},
+                {"code":"plugin_not_loaded","severity":"error","message":other},
+                {"code":"plugin_not_loaded","severity":"error","message":"plugin `fake-2`: VAGUE"},
+                {"code":"launchd_job_missing","severity":"error","message":"no launchd job"}
+            ]
+        });
+        let printed = render("slugger", &lines(&data));
+        assert!(printed[0].starts_with("slugger: 3 red"), "{printed:?}");
+        let row = |name: &str| printed.iter().find(|s| s.contains(name)).unwrap();
+        assert!(row("fake-1").contains("unproven") && row("fake-1").contains("downloading"));
+        assert!(row("fake-2").contains("expected abc, actual def"));
+        assert!(row("fake-2").contains("plugins.lock.json"));
+        assert!(row("fake-3").contains("no manifest - lanes: fake line, token [REDACTED:github]"));
+        assert!(row("fake-3").contains("plugins.lock.json"));
+        assert!(row("launchd").contains("no launchd job"));
+        assert!(!printed.join("\n").contains("VAGUE"));
+        data["plugin_diagnostics"].as_array_mut().unwrap().reverse();
+        data["diagnostics"].as_array_mut().unwrap().reverse();
+        assert_eq!(render("slugger", &lines(&data)), printed);
+    }
+
+    #[test]
+    fn plugin_repairs_do_not_guess_a_name_from_a_path_or_a_skill() {
+        let data = json!({
+            "checks":[{"check":"plugins_and_skills_valid","ok":false}],
+            "plugin_diagnostics":[
+                "plugin `arrived` has arrived: its skills work from the next turn",
+                "plugins.lock.json: unpinned plugin `pin`: no commit",
+                "plugin skills conflict: duplicate skill name `shared`",
+                "plugins.lock.json: invalid name `../a`: must be kebab-case",
+                "`../b` can't be a plugin's name: correct it in `plugins` in agent.json, or take it out",
+                "`../c` can't be a plugin's name: correct it in `plugins` in agent.json, or take it out",
+                "plugin `cached`: invalid skill /h/.cache/ouroboros/desk-v2/1/cached/SKILL.md: missing `name`",
+            ]
+        });
+        let printed = render("slugger", &lines(&data)).join("\n");
+        for text in [
+            "next turn",
+            "plugin `pin` doesn't match a valid pin: no commit",
+            "duplicate skill name `shared`",
+            "lockfile couldn't load: invalid name `../a`",
+            "`../b` in `plugins` in agent.json isn't a plugin's name",
+            "`../c` in `plugins`",
+            "delete that plugin's folder",
+            "correct or remove",
+        ] {
+            assert!(printed.contains(text), "{printed}");
+        }
+        assert!(!printed.contains("plugin `../"), "{printed}");
+    }
+
+    #[test]
+    fn a_download_on_its_way_does_not_hide_a_failure_nobody_could_read() {
+        let coming = "plugin `fake-1` isn't on this machine yet: it is downloading. The running agent gets it by itself, and its skills work from the first turn after that";
+        let mut data = json!({"checks":[{"check":"plugins_and_skills_valid","ok":false}],
+            "plugin_diagnostics":[coming, null]});
+        let red = |data: &Value| lines(data).iter().filter(|l| !l.ok).count();
+        assert_eq!(red(&data), 1);
+        data["plugin_diagnostics"] = json!([coming]);
+        assert_eq!(red(&data), 0);
+    }
+
+    #[test]
+    fn missing_plugin_details_stay_red_and_direct_the_reader_to_the_right_place() {
+        let mut data = json!({"checks":[{"check":"plugins_and_skills_valid","ok":false}]});
+        for details in [Value::Null, json!([]), json!(["plugin `../PRIVATE`: bad"])] {
+            data["plugin_diagnostics"] = details;
+            let printed = render("slugger", &lines(&data));
+            assert_eq!(printed[0], "slugger: 1 red");
+            let red = printed.last().unwrap();
+            assert!(
+                red.contains("plugins_and_skills_valid") && red.contains("agent.json"),
+                "{red}"
+            );
+            assert!(!red.contains("PRIVATE"));
+        }
     }
 
     #[test]

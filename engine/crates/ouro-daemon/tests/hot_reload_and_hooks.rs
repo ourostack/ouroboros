@@ -557,6 +557,79 @@ fn a_plugin_hooks_file_that_does_not_load_is_skipped_and_reported() {
 }
 
 #[test]
+fn a_repaired_pin_lockfile_or_plugin_works_from_the_next_turn_without_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let plugin = root.join("plugins/fake-1");
+    let manifest = json!({"name": "fake-1", "version": "1.0.0", "description": "test"}).to_string();
+    let skill = "---\nname: listen\ndescription: test\n---\nthe skill's own words\n";
+    write(&plugin, "plugin.json", &manifest);
+    write(&plugin, "skills/listen/SKILL.md", skill);
+    let digest = tree_digest(&plugin).unwrap();
+    let lock = |sha256: &str| {
+        let pin = json!({"source": "test", "commit": "1".repeat(40), "sha256": sha256});
+        let text = json!({"version": 1, "plugins": {"fake-1": pin}}).to_string();
+        write(&root, "plugins.lock.json", &text);
+    };
+    lock(&"2".repeat(64));
+    let d = Daemon::open(&root).unwrap();
+    let turn = || {
+        let load = TurnRequest::new("s", r#"/tool load_skill {"name":"listen"}"#);
+        let text = d.run_turn(&load, &SyntheticModel).unwrap().text;
+        (
+            text.contains("the skill's own words"),
+            d.extensions().plugin_diagnostics.join("\n"),
+        )
+    };
+    let fine = (true, String::new());
+    let (works, why) = turn();
+    assert!(!works && why.contains("tree digest mismatch"), "{why}");
+
+    // The pin is corrected; the wrong digest was just as long.
+    lock(&digest);
+    assert_eq!(turn(), fine);
+
+    // A half-saved lockfile is told of, and switches nothing off.
+    write(&root, "plugins.lock.json", "{");
+    let (works, why) = turn();
+    assert!(works && why.contains("plugins.lock.json"), "{why}");
+    lock(&digest);
+    assert_eq!(turn(), fine);
+
+    // An empty folder breaks the plugin and leaves its digest as it was.
+    std::fs::create_dir_all(plugin.join("skills/empty")).unwrap();
+    lock(&"2".repeat(64));
+    turn();
+    lock(&digest);
+    assert!(!turn().0);
+    std::fs::remove_dir(plugin.join("skills/empty")).unwrap();
+    assert_eq!(turn(), fine);
+
+    // A plugin that loaded stays when a file in its folder changes under it.
+    write(&plugin, "note.txt", "left by a hook");
+    assert_eq!(turn(), fine);
+    // A half-saved lockfile doesn't switch it off either.
+    write(&root, "plugins.lock.json", "{");
+    let (works, why) = turn();
+    assert!(works && !why.contains("fake-1"), "{why}");
+    // Once the pins are read again it doesn't match, and putting the folder right is enough, even
+    // beside an edit to agent.json that can't be used.
+    lock(&"2".repeat(64));
+    assert!(!turn().0);
+    lock(&digest);
+    let (works, why) = turn();
+    assert!(!works && why.contains("tree digest mismatch"), "{why}");
+    std::fs::remove_file(plugin.join("note.txt")).unwrap();
+    write(&root, "agent.json", "{");
+    assert_eq!(turn(), fine);
+    assert!(events(&d).contains(&BUNDLE_RELOAD_REJECTED.to_string()));
+
+    // Taken out of the lockfile, it goes.
+    write(&root, "plugins.lock.json", r#"{"version":1,"plugins":{}}"#);
+    assert_eq!(turn(), (false, String::new()));
+}
+
+#[test]
 fn a_lane_model_edit_applies_from_the_next_turn_without_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

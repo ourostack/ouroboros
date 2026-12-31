@@ -1,0 +1,1 @@
+Repairing a plugin that didn't load, or `plugins.lock.json`, takes effect on the agent's next turn, and `ouro-v2 doctor` no longer asks for a restart to finish it. While the lockfile can't be read, the agent keeps the pinned plugins it had.
