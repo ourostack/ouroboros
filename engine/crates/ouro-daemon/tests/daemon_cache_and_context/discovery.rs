@@ -471,6 +471,107 @@ fn a_later_search_still_pays_for_a_schema_after_its_older_call_leaves() {
 }
 
 #[test]
+fn a_reused_call_id_only_charges_and_cuts_the_result_that_loaded_the_schema() {
+    use ouro_mind::context::OUTPUT_LEFT;
+
+    for overflow_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(
+            dir.path(),
+            json!({
+                "desk":false, "context":{"maxTokens": if overflow_first { ROOMY } else { 20_000 }}
+            }),
+        );
+        let tool = ToolDescriptor::new(
+            "library_queue",
+            "Progress",
+            json!({"type":"object","description":"x".repeat(80_000)}),
+        );
+        let d = daemon(&root)
+            .0
+            .with_extra_tools(Arc::new(Fictional(vec![tool])));
+        let call = |name| ContentBlock::tool_use("same", name, json!({}));
+        let mut history = vec![
+            Message::user_text("Keep these results."),
+            Message::assistant(vec![call("read_file")]),
+            Message::user(vec![ContentBlock::tool_result(
+                "same",
+                "earlier step",
+                false,
+            )]),
+            Message::assistant(vec![
+                call(if overflow_first {
+                    "send_message"
+                } else {
+                    "read_file"
+                }),
+                call("find_tools"),
+            ]),
+            Message::user(vec![
+                ContentBlock::tool_result("same", "ordinary sibling", false),
+                ContentBlock::tool_result_with_media(
+                    "same",
+                    "found",
+                    false,
+                    vec![ContentBlock::ToolReference {
+                        tool_name: "library_queue".into(),
+                    }],
+                ),
+            ]),
+        ];
+        if !overflow_first {
+            // Charging both siblings would wrongly leave this listing in the request.
+            history.push(Message::assistant(vec![call("read_file")]));
+            history.push(Message::user(vec![ContentBlock::tool_result(
+                "same",
+                "y".repeat(60_000),
+                false,
+            )]));
+        }
+        history.push(Message::assistant_text("Noted."));
+        seed_history(&root, "reused", &history);
+        let model = Scripted::new(move |n, _| {
+            if overflow_first && n == 0 {
+                return Err(overflow());
+            }
+            reply("Ready.", Usage::default())
+        });
+        let report = d
+            .run_turn(&turn("reused", "Next?", "now"), model.as_ref())
+            .unwrap();
+        assert_completed(&report);
+        assert_eq!(report.trimmed_messages, 0);
+        let requests = model.requests(Call::Loop);
+        assert_eq!(requests.len(), if overflow_first { 2 } else { 1 });
+        let sent = requests.last().unwrap();
+        let saved = saved_history(&root, "reused");
+        history[4].content[1] = ContentBlock::tool_result("same", OUTPUT_LEFT, false);
+        if !overflow_first {
+            history[6].content[0] = ContentBlock::tool_result("same", OUTPUT_LEFT, false);
+        }
+        assert_eq!(
+            unmarked(&sent.messages[..history.len()]),
+            unmarked(&history)
+        );
+        assert_eq!(saved[..history.len()], history);
+        let wire = ouro_providers::responses::build_body(sent, None)
+            .unwrap()
+            .to_string();
+        assert!(wire.contains("ordinary sibling") && wire.contains("earlier step"));
+        assert!(!wire.contains("input schema:"));
+        let event = if overflow_first {
+            "context_overflow_retry"
+        } else {
+            "context_trimmed"
+        };
+        assert_eq!(
+            attr(&events(&d, event)[0], "outputs_dropped"),
+            if overflow_first { 1 } else { 2 }
+        );
+    }
+}
+
+#[test]
 fn a_short_inactive_reference_stays_when_a_later_listing_makes_room() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(

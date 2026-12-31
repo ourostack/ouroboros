@@ -50,10 +50,10 @@ pub fn estimate_sent_tokens(messages: &[Message]) -> usize {
 
 #[derive(Clone, Default)]
 struct SchemaCost {
-    outputs: HashMap<String, usize>,
+    outputs: HashMap<usize, usize>,
     call: usize,
     /// A later old result can outlive this call if replacing it saves nothing yet.
-    shared: Vec<(usize, String, usize)>,
+    shared: Vec<(usize, usize, usize)>,
 }
 
 impl SchemaCost {
@@ -71,13 +71,23 @@ fn schema_costs(sent: &[Message], tools: &[ToolDescriptor], keep_from: usize) ->
         return costs;
     }
     let mut calls = HashMap::new();
-    let mut references = HashMap::<String, Vec<(usize, String)>>::new();
+    let mut references = HashMap::<String, Vec<(usize, usize)>>::new();
     // The wire pairs results and rewrites duplicate IDs. Orphan results are
     // plain text, so their saved references load nothing.
     let mut original = HashMap::new();
     for (source, message) in ouro_core::message::sendable_with_sources(sent) {
         let Some(at) = source else { continue };
         let mut ids = sent[at].tool_uses().into_iter();
+        // The wire keeps paired results in order, converting orphans to text.
+        // Consume error results too: a sibling can reuse the same stored id.
+        let mut results = sent[at]
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+                _ => None,
+            })
+            .enumerate();
         for block in message.content {
             match block {
                 ContentBlock::ToolUse { id, name, .. } => {
@@ -92,18 +102,21 @@ fn schema_costs(sent: &[Message], tools: &[ToolDescriptor], keep_from: usize) ->
                 ContentBlock::ToolResult {
                     tool_use_id,
                     media,
-                    is_error: false,
+                    is_error,
                     ..
                 } => {
                     let Some(&stored) = original.get(&tool_use_id) else {
                         continue;
                     };
+                    let Some((result, _)) = results.find(|(_, id)| *id == stored) else {
+                        continue;
+                    };
+                    if is_error {
+                        continue;
+                    }
                     for part in media {
                         if let ContentBlock::ToolReference { tool_name } = part {
-                            references
-                                .entry(tool_name)
-                                .or_default()
-                                .push((at, stored.to_owned()));
+                            references.entry(tool_name).or_default().push((at, result));
                         }
                     }
                 }
@@ -124,16 +137,16 @@ fn schema_costs(sent: &[Message], tools: &[ToolDescriptor], keep_from: usize) ->
             costs[at].call += tool.description.len().div_ceil(4);
             if at >= keep_from || results.last().is_none_or(|(i, _)| *i < keep_from) {
                 costs[at].call += schema;
-                if let Some((later, id)) = results.pop()
+                if let Some((later, result)) = results.pop()
                     && later > at
                     && later < keep_from
                 {
-                    costs[at].shared.push((later, id, schema));
+                    costs[at].shared.push((later, result, schema));
                 }
             }
         }
-        for (at, id) in results {
-            *costs[at].outputs.entry(id).or_default() += schema;
+        for (at, result) in results {
+            *costs[at].outputs.entry(result).or_default() += schema;
         }
     }
     costs
@@ -173,34 +186,31 @@ pub struct TrimReport {
     pub outputs: OutputCuts,
 }
 
+/// Message and result ordinal. Thinking and other non-result blocks can be
+/// absent from the request, and even siblings can have the same stored id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OutputCuts(Vec<(usize, String)>);
+pub struct OutputCuts(BTreeSet<(usize, usize)>);
 
 impl OutputCuts {
     pub fn extend(&mut self, next: Self, offset: usize) {
         self.0
-            .extend(next.0.into_iter().map(|(at, id)| (at + offset, id)));
+            .extend(next.0.into_iter().map(|(at, result)| (at + offset, result)));
     }
 
     pub fn apply(&self, messages: &mut [Message], offset: usize, bundle_root: &Path) {
-        for (at, id) in &self.0 {
+        for &(at, result) in &self.0 {
             let Some(message) = at.checked_sub(offset).and_then(|i| messages.get_mut(i)) else {
                 continue;
             };
-            for block in &mut message.content {
-                if let ContentBlock::ToolResult {
-                    tool_use_id,
-                    content,
-                    media,
-                    ..
-                } = block
-                    && tool_use_id == id
-                    && !content.starts_with(OUTPUT_LEFT)
-                {
-                    *content = what_is_left(content, media, bundle_root);
-                    media.clear();
-                    break;
-                }
+            let mut results = message.content.iter_mut().filter_map(|block| match block {
+                ContentBlock::ToolResult { content, media, .. } => Some((content, media)),
+                _ => None,
+            });
+            if let Some((content, media)) = results.nth(result)
+                && !content.starts_with(OUTPUT_LEFT)
+            {
+                *content = what_is_left(content, media, bundle_root);
+                media.clear();
             }
         }
     }
@@ -211,9 +221,9 @@ impl TrimReport {
         self.messages_dropped > 0 || self.outputs_dropped > 0
     }
 
-    fn drop_output(&mut self, at: usize, id: &str) {
-        self.outputs.0.push((at, id.to_owned()));
-        self.outputs_dropped += 1;
+    fn drop_output(&mut self, at: usize, result: usize) {
+        self.outputs.0.insert((at, result));
+        self.outputs_dropped = self.outputs.0.len();
         self.outputs_before = self.outputs_before.max(at + 1);
     }
 }
@@ -336,9 +346,9 @@ pub fn trim_report_with_tools(
             if sent[at].removed.is_some() {
                 continue;
             }
-            for (id, freed) in old_outputs(sent, at, &schemas[at]) {
+            for (result, freed) in old_outputs(sent, at, &schemas[at]) {
                 *remaining -= share * freed as f64;
-                report.drop_output(at, id);
+                report.drop_output(at, result);
             }
         }
     };
@@ -358,30 +368,24 @@ pub fn trim_report_with_tools(
                 .sum::<usize>() as f64;
         let (past, kept) = schemas.split_at_mut(end);
         let mut reconsider = BTreeSet::new();
-        for &(later, ref id, tokens) in past[cut..].iter().flat_map(|cost| &cost.shared) {
-            if later < end
-                || report
-                    .outputs
-                    .0
-                    .iter()
-                    .any(|(i, key)| *i == later && key == id)
-            {
+        for &(later, result, tokens) in past[cut..].iter().flat_map(|cost| &cost.shared) {
+            if later < end || report.outputs.0.contains(&(later, result)) {
                 continue;
             }
             remaining += share * tokens as f64;
-            *kept[later - end].outputs.entry(id.clone()).or_default() += tokens;
-            reconsider.insert((later, id.as_str()));
+            *kept[later - end].outputs.entry(result).or_default() += tokens;
+            reconsider.insert((later, result));
         }
-        for (later, id) in reconsider {
+        for (later, result) in reconsider {
             if remaining <= target as f64 {
                 break;
             }
             if let Some((_, freed)) = old_outputs(sent, later, &kept[later - end])
                 .into_iter()
-                .find(|(key, _)| *key == id)
+                .find(|(ordinal, _)| *ordinal == result)
             {
                 remaining -= share * freed as f64;
-                report.drop_output(later, id);
+                report.drop_output(later, result);
             }
         }
         cut = end;
@@ -398,8 +402,8 @@ pub fn trim_report_with_tools(
 pub fn drop_tool_outputs(messages: &mut [Message], before: usize, bundle_root: &Path) {
     let mut cuts = OutputCuts::default();
     for at in 0..before.min(messages.len()) {
-        for (id, _) in old_outputs(messages, at, &SchemaCost::default()) {
-            cuts.0.push((at, id.to_owned()));
+        for (result, _) in old_outputs(messages, at, &SchemaCost::default()) {
+            cuts.0.insert((at, result));
         }
     }
     cuts.apply(messages, 0, bundle_root);
@@ -407,43 +411,48 @@ pub fn drop_tool_outputs(messages: &mut [Message], before: usize, bundle_root: &
 
 /// Outputs worth dropping, including short results that load schemas. The schema
 /// cost is accounted for separately because a later call may still need it.
-fn old_outputs<'a>(
-    messages: &'a [Message],
-    at: usize,
-    schemas: &SchemaCost,
-) -> Vec<(&'a str, usize)> {
-    let results = messages[at].content.iter();
-    results
+fn old_outputs(messages: &[Message], at: usize, schemas: &SchemaCost) -> Vec<(usize, usize)> {
+    let mut occurrences = HashMap::new();
+    messages[at]
+        .content
+        .iter()
         .filter_map(|block| match block {
             ContentBlock::ToolResult {
                 tool_use_id,
                 content,
                 media,
                 ..
-            } if !content.starts_with(OUTPUT_LEFT) && !is_send(&messages[..at], tool_use_id) => {
-                let images = media
-                    .iter()
-                    .filter(|b| matches!(b, ContentBlock::Media { .. }))
-                    .count();
-                let schema = schemas
-                    .outputs
-                    .get(tool_use_id)
-                    .copied()
-                    .unwrap_or_default();
-                let bytes = content.len() + images * INLINE_MEDIA_ESTIMATE_BYTES + schema * 4;
-                let freed = bytes.saturating_sub(OUTPUT_LEFT.len()) / 4;
-                (freed > 0).then_some((tool_use_id.as_str(), freed))
-            }
+            } => Some((tool_use_id, content, media)),
             _ => None,
+        })
+        .enumerate()
+        .filter_map(|(result, (id, content, media))| {
+            let occurrence = occurrences.entry(id).or_insert(0);
+            let send = is_send(&messages[..at], id, *occurrence);
+            *occurrence += 1;
+            if send || content.starts_with(OUTPUT_LEFT) {
+                return None;
+            }
+            let images = media
+                .iter()
+                .filter(|b| matches!(b, ContentBlock::Media { .. }))
+                .count();
+            let schema = schemas.outputs.get(&result).copied().unwrap_or_default();
+            let bytes = content.len() + images * INLINE_MEDIA_ESTIMATE_BYTES + schema * 4;
+            let freed = bytes.saturating_sub(OUTPUT_LEFT.len()) / 4;
+            (freed > 0).then_some((result, freed))
         })
         .collect()
 }
 
-/// Whether the call `id`, the latest of that id in `before`, sent a message.
-fn is_send(before: &[Message], id: &str) -> bool {
-    let mut calls = before.iter().rev().flat_map(Message::tool_uses);
-    calls
-        .find(|(call, ..)| *call == id)
+/// Repeated ids pair in order within the latest step.
+fn is_send(before: &[Message], id: &str, occurrence: usize) -> bool {
+    before
+        .iter()
+        .rev()
+        .flat_map(Message::tool_uses)
+        .filter(|(call, ..)| *call == id)
+        .nth(occurrence)
         .is_some_and(|(_, name, _)| name == SENDS)
 }
 
