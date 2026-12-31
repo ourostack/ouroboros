@@ -131,6 +131,7 @@ fn help_json_conforms_to_ouro_ax_catalog_schema() {
         "down",
         "restart",
         "cancel",
+        "sync",
         "flight",
         "peer-board",
         "doctor",

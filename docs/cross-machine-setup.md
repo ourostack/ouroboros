@@ -152,7 +152,7 @@ Ouro stores local unlock material in Keychain, DPAPI, Secret Service, a file sea
 
 If `ouro vault status --agent <agent>` says the vault locator is not configured in `agent.json`, this agent has not set up its vault yet. Run `ouro vault create --agent <agent>`, enter the new unlock secret twice when prompted, save it outside Ouro, then re-enter provider credentials with `ouro auth --agent <agent>`.
 
-When bundle sync is enabled, vault setup and guided connectors that edit `agent.json` run the existing bundle sync path after the change. Watch for the `bundle sync:` line in the command output; if it reports a push failure, the local vault action still succeeded, but the bundle change needs sync repair before another machine can see it.
+When bundle sync is enabled, vault setup and guided connectors that edit `agent.json` run the existing bundle sync path after the change; for an agent on v2 that is `ouro-v2 sync`, which takes turns with the agent's daemon. Watch for the `bundle sync:` line in the command output; if it reports a push failure, the local vault action still succeeded, but the bundle change needs sync repair before another machine can see it.
 
 On v1, `ouro status` shows a pending failure right away. Sync queues one private notice for the agent with the reason and elapsed time, and one when sync recovers, even between daemon checks. A refused SSH key is flagged on the second failed push, including refusals while checking the remote before a first push. Other repeated push failures get 15 minutes to clear. Local commit errors and waiting for first-push approval don't count toward that clock. The first recorded failure time survives restarts.
 

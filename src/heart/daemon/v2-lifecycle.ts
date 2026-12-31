@@ -247,6 +247,20 @@ export function jsonData(stdout: string): Record<string, unknown> | null {
   }
 }
 
+/** What a failed `--json` answer says went wrong. ouro-v2 prints a failure's JSON on stderr. */
+export function problemOf(answer: V2Answer): string {
+  for (const text of [answer.stderr, answer.stdout]) {
+    try {
+      const { error } = JSON.parse(text) as { error?: { problem?: string; message?: string } | null }
+      const said = error?.problem ?? error?.message
+      if (said) return said
+    } catch {
+      // Not JSON: what it printed is said as it is.
+    }
+  }
+  return (answer.stderr || answer.stdout).trim() || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing`
+}
+
 /** `ouro status --agent <name>` for an ouro-v2 agent, printed; null for any other. */
 export async function v2AgentStatus(name: string, json: boolean, deps: OuroCliDeps): Promise<string | null> {
   const all = v2AgentsHere(deps, "status")

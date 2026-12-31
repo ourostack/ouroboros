@@ -302,3 +302,46 @@ describe("CLI mutations sync through syncNow", () => {
     expect(fs.existsSync(path.join(agent, ".git", "ouro-sync.lock"))).toBe(false)
   })
 })
+
+describe("an agent on ouro-v2", () => {
+  function onV2() {
+    const made = setup()
+    write(made.agent, "bundle-meta.json", JSON.stringify({ engine: "rust-v2" }))
+    return { ...made, before: remoteHead(made.remote) }
+  }
+  const use = ["use", "--agent", AGENT, "--lane", "outward", "--provider", "anthropic", "--model", "claude-sonnet-4-6", "--force"]
+
+  it.each([0, 1])("ouro sync leaves the sync to ouro-v2 and passes on exit code %i", async (code) => {
+    const { bundlesRoot, agent, remote, before } = onV2()
+    const runV2Command = vi.fn(async () => code)
+    const { deps, exitCodes } = makeDeps(bundlesRoot, { runV2Command })
+
+    await runOuroCli(["sync", "--agent", AGENT], deps)
+
+    expect(runV2Command).toHaveBeenCalledWith("sync", ["sync", "--bundle", agent])
+    expect(exitCodes).toEqual(code === 0 ? [] : [code])
+    expect(remoteHead(remote)).toBe(before)
+  })
+
+  const failed = (text: string) => ({ exitCode: 1, stdout: "", stderr: text })
+  it.each([
+    [{ exitCode: 0, stdout: "{}", stderr: "" }, "ran post-change sync (remote: origin)"],
+    [failed(JSON.stringify({ error: { problem: "a.md changed on both sides" } })), "could not push bundle changes (a.md changed on both sides; a running daemon tries again by itself)"],
+    [failed(JSON.stringify({ error: { message: "sync: no." } })), "could not push bundle changes (sync: no.;"],
+    [failed("unknown command `sync`\n"), "could not push bundle changes (unknown command `sync`;"],
+    [failed(""), "ouro-v2 stopped with exit code 1 and said nothing"],
+    [{ exitCode: null, stdout: "", stderr: "" }, `it is still going; see how it went: ouro doctor --agent ${AGENT}`],
+    [null, `${AGENT} runs on ouro-v2, and that isn't installed here`],
+  ])("a change made with ouro is synced by ouro-v2: %j", async (answer, said) => {
+    const { bundlesRoot, agent, remote, before } = onV2()
+    const captureV2Command = vi.fn(async (args: string[]) => args[0] === "sync" ? answer : { exitCode: 0, stdout: "{}", stderr: "" })
+    const { deps } = makeDeps(bundlesRoot, { captureV2Command })
+
+    const result = await runOuroCli(use, deps)
+
+    expect(result).toContain(`bundle sync: `)
+    expect(result).toContain(said)
+    expect(captureV2Command).toHaveBeenCalledWith(["sync", "--json", "--bundle", agent], { leaveRunning: true })
+    expect(remoteHead(remote)).toBe(before)
+  })
+})

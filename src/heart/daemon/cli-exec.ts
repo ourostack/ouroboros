@@ -92,7 +92,7 @@ import { canInstallOuroV2, howToGetOuroV2, INSTALL_OURO_V2 } from "../versioning
 import { SELF_UPDATE_FAILURE_OUTCOMES } from "../versioning/update-state"
 import { isTarballNotServedYet, ReleaseInstallError } from "../versioning/release-sources"
 import { CLI_UPDATE_CHECK_TIMEOUT_MS, type CheckForUpdateResult } from "../versioning/update-checker"
-import { syncNow } from "../sync"
+import { syncNow, type SyncResult } from "../sync"
 import type { SyncConfig } from "../config"
 import { ensureMailboxRegistry, type MailroomRegistry } from "../../mailroom/core"
 import { readMailroomRegistry, resolveHostedMailAuthority, resolveMailroomReader, type MailroomRuntimeConfig } from "../../mailroom/reader"
@@ -3054,6 +3054,22 @@ export function readAgentSyncConfigForCliMutation(agent: string, deps: OuroCliDe
 export const CLI_SYNC_LOCK_WAIT_MS = 60_000
 
 /**
+ * One sync by the engine that runs the agent. An ouro-v2 agent's own daemon syncs its bundle too, and only ouro-v2 takes
+ * turns with that daemon.
+ */
+export async function syncBundleOnce(agent: string, sync: SyncConfig, deps: OuroCliDeps): Promise<SyncResult> {
+  const bundleRoot = agentBundleRoot(agent, deps)
+  if (!runsOnV2(agent, deps)) return syncNow(bundleRoot, sync, agent, deps.syncLockWaitMs ?? CLI_SYNC_LOCK_WAIT_MS)
+  const { problemOf, v2Runner } = await import("./v2-lifecycle")
+  // Left running when it is slow: stopping it could cut git off in the middle of a merge.
+  const answer = await v2Runner(deps)(["sync", "--json", "--bundle", bundleRoot], { leaveRunning: true })
+  if (answer?.exitCode === 0) return { ok: true }
+  if (!answer) return { ok: false, error: `${agent} runs on ouro-v2, and that isn't installed here` }
+  if (answer.exitCode === null) return { ok: false, error: `it is still going; see how it went: ouro doctor --agent ${shellArg(agent)}` }
+  return { ok: false, error: `${problemOf(answer)}; a running daemon tries again by itself` }
+}
+
+/**
  * Sync the bundle after a CLI change and report what actually happened. The
  * sync is awaited: a one-shot CLI that exits explicitly would otherwise kill a
  * push it had already reported.
@@ -3062,8 +3078,7 @@ async function pushAgentBundleAfterCliMutation(agent: string, deps: OuroCliDeps)
   const sync = readAgentSyncConfigForCliMutation(agent, deps)
   if (!sync.enabled) return null
 
-  const agentRoot = providerCliAgentRoot({ agent }, deps)
-  const result = await syncNow(agentRoot, sync, agent, deps.syncLockWaitMs ?? CLI_SYNC_LOCK_WAIT_MS)
+  const result = await syncBundleOnce(agent, sync, deps)
   if (result.paused) return `bundle sync: paused until ${result.pausedUntil}; nothing pushed`
   if (result.ok) {
     return `bundle sync: ran post-change sync (remote: ${sync.remote})`
@@ -3082,6 +3097,7 @@ function bundleHasRemote(agentRoot: string, remote: string): boolean {
 
 /** `ouro sync`: one fetch, merge and push, reported as it happened. Exits 1 unless the bundle synced. */
 async function executeSync(agent: string, deps: OuroCliDeps): Promise<string> {
+  if (runsOnV2(agent, deps)) return runOnV2(agent, "sync", [], "its bundle can't be synced", deps)
   const sync = readAgentSyncConfigForCliMutation(agent, deps)
   if (!sync.enabled) return returnCliFailure(deps, `sync is off for ${agent}: agent.json has no "sync": { "enabled": true }`)
   const agentRoot = providerCliAgentRoot({ agent }, deps)

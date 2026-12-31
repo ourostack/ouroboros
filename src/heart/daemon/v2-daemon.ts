@@ -179,7 +179,7 @@ export function v2AuthArgs(provider: string, from: "stdin" | "vault" | "new-in-v
  * The ouro-v2 commands whose answers are about the setup and suggest what to type next. The others print what an agent
  * said, remembers or asks approval for, which must reach the reader as it is, so only their errors are said as `ouro`'s.
  */
-const SUGGESTS = new Set(["auth", "backup", "cancel", "connect-messages", "doctor", "models", "restart", "rollback", "senses"])
+const SUGGESTS = new Set(["auth", "backup", "cancel", "connect-messages", "doctor", "models", "restart", "rollback", "senses", "sync"])
 
 /** Of those, what is about this computer or several agents, so no one agent is known. */
 const OF_NO_AGENT = new Set(["connect-messages", "doctor", "rollback"])

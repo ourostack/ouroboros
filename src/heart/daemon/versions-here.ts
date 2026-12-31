@@ -5,13 +5,12 @@ import * as path from "node:path"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { getAgentBundlesRoot } from "../identity"
 import { readMachineIdentity } from "../machine-identity"
-import { syncNow } from "../sync"
 import { pinHoldsUntil } from "../versioning/self-update"
 import { howToGetOuroV2 } from "../versioning/install-ouro-v2"
 import { readUpdateState } from "../versioning/update-state"
 import type { VersionIntent } from "../versioning/version-intent"
 import { listAllBundleAgents } from "./agent-discovery"
-import { CLI_SYNC_LOCK_WAIT_MS, providerCliHomeDir, readAgentSyncConfigForCliMutation, v2Missing, writeVersionIntentWithRecoveryLauncher } from "./cli-exec"
+import { providerCliHomeDir, readAgentSyncConfigForCliMutation, syncBundleOnce, v2Missing, writeVersionIntentWithRecoveryLauncher } from "./cli-exec"
 import { formatVersionOutput } from "./cli-render"
 import type { OuroCliCommand, OuroCliDeps } from "./cli-types"
 import { compareVersions, leavePresence, PRESENCE_FIRST_VERSION } from "./presence"
@@ -216,7 +215,7 @@ async function leaveRosters(target: string, deps: OuroCliDeps): Promise<{ left: 
     if (!fs.existsSync(path.join(agentRoot, "presence", `${identity.machineId}.json`))) continue
     const published = await leavePresence(agentRoot, identity.machineId, async () => {
       const sync = readAgentSyncConfigForCliMutation(agent, deps)
-      return !sync.enabled || (await syncNow(agentRoot, sync, agent, deps.syncLockWaitMs ?? CLI_SYNC_LOCK_WAIT_MS)).ok
+      return !sync.enabled || (await syncBundleOnce(agent, sync, deps)).ok
     })
     left.push(agent)
     if (!published) unpublished.push(agent)

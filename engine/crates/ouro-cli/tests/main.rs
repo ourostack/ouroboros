@@ -33,6 +33,7 @@ mod relative_bundle;
 mod run_turn_waits;
 mod slow_daemon;
 mod stop_ends_commands;
+mod sync_cli;
 mod time_turns;
 mod two_machines;
 mod up_after_down;

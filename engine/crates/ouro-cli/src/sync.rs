@@ -5,6 +5,9 @@
 //! error when the bundle's `.gitignore` doesn't keep that folder out. A script that is still being
 //! changed waits (see `sync/unfinished.rs`).
 //!
+//! `ouro-v2 sync` does the same once, at once (`sync_cli.rs`). Whoever syncs holds
+//! `state/bundle-sync.lock`, so the two take turns. The system lets go of it when their process ends.
+//!
 //! What happened last is in `state/bundle-sync.json`, and the step a running try is at in
 //! `state/bundle-sync-now.json`. `ouro-v2 doctor` reads both.
 
@@ -51,10 +54,10 @@ const HOLD: &str = "state/bundle-sync-hold";
 /// A failed checkout can change files without changing the index. Survives daemon restarts.
 const INTERRUPTED: &str = "state/bundle-sync-interrupted";
 
-struct Settings {
+pub(crate) struct Settings {
     agent: String,
-    remote: String,
-    branch: String,
+    pub(crate) remote: String,
+    pub(crate) branch: String,
     /// This machine's id, which names its own ref on the remote.
     machine: Option<String>,
 }
@@ -139,7 +142,7 @@ const UNTOUCHED: [&str; 5] = [
     HELD,
 ];
 
-fn settings(root: &Path) -> Option<Settings> {
+pub(crate) fn settings(root: &Path) -> Option<Settings> {
     let text = fs::read_to_string(root.join("agent.json")).ok()?;
     let sync = serde_json::from_str::<Value>(&text).ok()?["sync"].take();
     let name = |key: &str, default: &str| sync[key].as_str().unwrap_or(default).to_string();
@@ -2190,7 +2193,13 @@ fn last(root: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn lock(root: &Path, stopped: &AtomicBool) -> Result<fs::File, String> {
+/// Takes the bundle's turn to sync, which one process has at a time. `None` when another still had
+/// it after `patience`; without one, this waits until the turn is free.
+fn lock(
+    root: &Path,
+    stopped: &AtomicBool,
+    patience: Option<Duration>,
+) -> Result<Option<fs::File>, String> {
     let _ = fs::create_dir_all(root.join("state"));
     let file = fs::OpenOptions::new()
         .read(true)
@@ -2199,12 +2208,18 @@ fn lock(root: &Path, stopped: &AtomicBool) -> Result<fs::File, String> {
         .truncate(false)
         .open(sync_lock(root))
         .map_err(|e| format!("could not open the bundle sync lock: {e}"))?;
+    let since = Instant::now();
     loop {
         if stopped.load(Ordering::SeqCst) {
             return Err("the daemon stopped before this was done".into());
         }
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock)
+                if patience.is_some_and(|patience| since.elapsed() >= patience) =>
+            {
+                return Ok(None);
+            }
             Err(fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(100)),
             Err(e) => return Err(format!("could not take the bundle sync lock: {e}")),
         }
@@ -2220,10 +2235,43 @@ fn record(root: &Path, now: &Value) {
     }
 }
 
+/// How a try ended.
+pub(crate) enum Tried {
+    /// It ran and is recorded.
+    Ran {
+        /// What this try pushed, `null` for nothing.
+        pushed: Value,
+        problem: Option<String>,
+    },
+    /// Another process was still syncing the bundle when the wait ended.
+    Busy,
+    /// Cut short, not failed: the next daemon says how it stands.
+    Stopped,
+}
+
 /// Runs one try and records it. Returns whether it worked.
 fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
+    matches!(
+        sync_once(root, to, stopped, None),
+        Tried::Ran { problem: None, .. }
+    )
+}
+
+/// Runs one try and records it, once no other process syncs the bundle. The daemon waits for that
+/// as long as it takes. Somebody who asked for a sync waits for `patience`, and says what went
+/// wrong themselves. They leave the tidying, which can take long, to the daemon's next try.
+pub(crate) fn sync_once(
+    root: &Path,
+    to: &Settings,
+    stopped: &AtomicBool,
+    patience: Option<Duration>,
+) -> Tried {
     // A replacement daemon may start while this one still finishes a step.
-    let locked = lock(root, stopped);
+    let locked = match lock(root, stopped, patience) {
+        Ok(Some(held)) => Ok(held),
+        Ok(None) => return Tried::Busy,
+        Err(why) => Err(why),
+    };
     let mut before = last(root);
     if locked.is_ok() && before["maintenance"] == json!(true) {
         before["maintenance"] = json!(false);
@@ -2251,21 +2299,21 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
         )
     });
     if stopped.load(Ordering::SeqCst) {
-        // Cut short, not failed: the next daemon says how it stands.
-        return false;
+        return Tried::Stopped;
     }
-    let ok = done.is_ok();
+    let problem = done.as_ref().err().cloned();
     let mut now = match done {
         Ok(now) => now,
         Err(why) => {
             let trying_again = may_pass(&why) && before["problem"].is_null();
-            if before["problem"] != json!(why) {
+            if patience.is_none() && before["problem"] != json!(why) {
                 crate::printing::say_err!("bundle sync: {why}");
             }
             json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why, "trying_again": trying_again})
         }
     };
-    if now["pushed"].is_null() {
+    let pushed = now["pushed"].clone();
+    if pushed.is_null() {
         now["pushed"] = before["pushed"].clone();
     }
     // Also after a failure: a deletion waits from when it was first seen.
@@ -2273,7 +2321,7 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     now["at_ms"] = json!(SystemClock.now_ms());
     // For the updater: whether this try pushed and failed, other than by being cut off.
     now["push_failed"] = json!(push_failed.get());
-    let maintaining = ok && !stopped.load(Ordering::SeqCst);
+    let maintaining = patience.is_none() && problem.is_none() && !stopped.load(Ordering::SeqCst);
     now["maintenance"] = json!(maintaining);
     record(root, &now);
     if maintaining {
@@ -2290,7 +2338,7 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
         now["maintenance"] = json!(false);
         record(root, &now);
     }
-    ok
+    Tried::Ran { pushed, problem }
 }
 
 /// Keeps the bundle synced until it is told to stop.
@@ -2301,7 +2349,16 @@ pub(crate) fn start(root: &Path) -> Syncing {
         while !stop.load(Ordering::SeqCst) {
             // Read each time: sync can be turned on or off while the daemon runs.
             let ok = settings(&root).is_none_or(|to| sync(&root, &to, &stop));
-            thread::park_timeout(if ok { EVERY } else { RETRY });
+            let since = Instant::now();
+            thread::park_timeout(RETRY);
+            // A sync somebody asked for can fail meanwhile, and is then due again as soon.
+            while ok
+                && since.elapsed() < EVERY
+                && !stop.load(Ordering::SeqCst)
+                && last(&root)["problem"].is_null()
+            {
+                thread::park_timeout(RETRY.min(EVERY.saturating_sub(since.elapsed())));
+            }
         }
     });
     Syncing { stopped, thread }
@@ -2325,11 +2382,23 @@ pub(crate) fn report(root: &Path, now_ms: u64) -> Option<Value> {
         }, "stopped": !going, "unfinished_for_long": going});
     }
     last["now"] = json!(now);
-    last["kept"] = json!(fs::read_dir(kept_path(root)).is_ok_and(|mut d| d.next().is_some()));
+    last["kept"] = json!(kept_any(root));
     Some(last)
 }
 
-fn size(bytes: &Value) -> String {
+fn kept_any(root: &Path) -> bool {
+    fs::read_dir(kept_path(root)).is_ok_and(|mut d| d.next().is_some())
+}
+
+/// What to warn about after a try that worked and pushed `pushed`, and what to do about it.
+pub(crate) fn warnings_now(root: &Path, pushed: &Value) -> (String, Option<String>) {
+    let mut now = last(root);
+    now["pushed"] = pushed.clone();
+    now["kept"] = json!(kept_any(root));
+    warnings(&now)
+}
+
+pub(crate) fn size(bytes: &Value) -> String {
     let mb = bytes.as_f64().unwrap_or(0.0) / (1024.0 * 1024.0);
     if mb < 1.0 {
         format!("{:.0} KB", (mb * 1024.0).ceil())
@@ -2381,8 +2450,16 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
         None => format!("{level}; repository {}", size(&report["repo_bytes"])),
     };
     said.push_str(&now);
+    let (warnings, fix) = warnings(report);
+    (true, said + &warnings, fix)
+}
+
+/// What a try that worked still has to say, each after a full stop, and a fix for the first.
+fn warnings(report: &Value) -> (String, Option<String>) {
+    let mut said = String::new();
     let mut fix = None;
-    if pushed["bytes"].as_u64().is_some_and(|b| b > BIG_PUSH) {
+    let bytes = &report["pushed"]["bytes"];
+    if bytes.as_u64().is_some_and(|b| b > BIG_PUSH) {
         said.push_str(". Warning: that push was over 200 MB, and GitHub refuses one over 2 GB");
         fix = Some("find what grew and add it to the bundle's `.gitignore` if it needn't be kept off this machine".to_string());
     }
@@ -2414,7 +2491,7 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
             "bring what is missing back into the bundle's own files, then delete state/bundle-sync-kept".to_string()
         });
     }
-    (true, said, fix)
+    (said, fix)
 }
 
 #[cfg(test)]

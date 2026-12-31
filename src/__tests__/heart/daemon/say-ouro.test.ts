@@ -43,6 +43,7 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     ["ouro-v2 update", "ouro update"],
     ["ouro-v2 update --check", "ouro update --check"],
     ["ouro-v2 connect-messages", "ouro connect-messages"],
+    ["ouro-v2 sync", "ouro sync --agent ada"],
     ["ouro-v2 time-turns", "ouro time-turns"],
     ["ouro-v2 time-turns --count 100", "ouro time-turns --count 100"],
     ["ouro-v2 hatch --answers '/a b/hatch.json'", "ouro hatch --answers '/a b/hatch.json'"],

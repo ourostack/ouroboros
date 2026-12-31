@@ -30,6 +30,7 @@ const RENAMED: Readonly<Record<string, Translate>> = {
   "down": alone((agent) => `ouro stop --agent ${agent}`),
   "rollback": alone(() => "ouro rollback v2"),
   "status": alone((agent) => `ouro status --agent ${agent}`),
+  "sync": alone((agent) => `ouro sync --agent ${agent}`),
   "time-turns": (rest) => `ouro time-turns ${rest}`.trimEnd(),
   "up": alone((agent) => `ouro up --agent ${agent}`),
   "update": (rest) => {
