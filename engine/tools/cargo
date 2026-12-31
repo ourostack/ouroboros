@@ -26,7 +26,7 @@ stop() {
   say "$*"
   if [ -n "$remote_only" ]; then exit 1; fi
   if [ -n "$sent" ]; then
-    say "To run it on GitHub again: cargo ${private:+--private }${selector:+$selector }$quoted_args"
+    say "To run it on GitHub again, use the same command."
   else
     say "To run it on this Mac instead: cargo on-host $quoted_args"
   fi
