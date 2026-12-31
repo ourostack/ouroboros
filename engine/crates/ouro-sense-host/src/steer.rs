@@ -88,6 +88,12 @@ pub struct ActiveTurn {
     /// How long it has stood still ([`ouro_core::CancelToken::still`]); before its model loop
     /// runs, how long ago the host took it up.
     pub still_ms: u64,
+    /// How long ago it last made progress, whatever a tool call under way said it may take;
+    /// before its model loop runs, how long ago the host took it up.
+    pub since_progress_ms: u64,
+    /// Whether it only waits for something outside it, such as a refused sign-in
+    /// ([`ouro_core::CancelToken::waits`]). It isn't at work then, though it hasn't stood still.
+    pub waits: bool,
     /// Messages waiting behind the turn in progress.
     pub queued_count: usize,
     /// Whether guidance reaches the turn now: true while its model loop runs and it has not
