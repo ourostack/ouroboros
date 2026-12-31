@@ -40,7 +40,7 @@ class BB(http.server.BaseHTTPRequestHandler):
         elif path.startswith('/api/v1/chat/') and path.endswith('/message'): data = rows.get(urllib.parse.unquote(path.split('/')[4]), [])
         elif path.startswith('/api/v1/message/SENT-'):
             at, chat, _ = posts[int(path.rsplit('-', 1)[1])-1]
-            data = {"guid": path.rsplit('/', 1)[1], "error": 0, "dateDelivered": None if chat.endswith(JO) else int(at*1000)}
+            data = {"guid": path.rsplit('/', 1)[1], "error": 0, "dateDelivered": None}
         elif path == '/api/v1/server/info': data = {"private_api": True}
         elif path == '/api/v1/icloud/account': data = {"apple_id": "bot@example.com", "active_alias": "bot@example.com"}
         elif path.startswith('/api/v1/webhook'): data = [{"url": f"http://127.0.0.1:{hook}/webhook"}]
@@ -101,6 +101,7 @@ try:
         try: d = json.loads(r.stdout)['data']
         except (ValueError, KeyError): print(r.stdout[-1500:], r.stderr[-1500:]); return
         probe = d.get('self_healing', {}).get('imessage_probe') or {}
+        print('probe:', json.dumps(probe)[:900])
         print('counts:', {k: probe.get(k) for k in ('ok', 'consecutive_send_failures', 'unanswered_sends', 'last_error')})
         print('imessage line:', [(x.get('ok'), x['says']) for x in d['senses'] if x['sense'] == 'imessage'])
         for x in d['diagnostics']:
