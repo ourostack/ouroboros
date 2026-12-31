@@ -282,8 +282,8 @@ struct Seen {
     calls: Vec<(String, bool)>,
     looked: bool,
     error: Option<String>,
-    report_ids: Vec<String>,
-    reported: usize,
+    report_calls: BTreeMap<String, String>,
+    successful_reports: Vec<String>,
 }
 
 struct Watched {
@@ -301,15 +301,19 @@ impl ModelExecutor for Watched {
         {
             let mut seen = self.seen.lock().unwrap();
             seen.looked |= last.is_some_and(|text| text.contains(LOOK_AGAIN));
-            seen.reported = request
+            seen.successful_reports = request
                 .messages
                 .iter()
                 .flat_map(|m| &m.content)
-                .filter(|b| {
-                    matches!(b, ContentBlock::ToolResult { tool_use_id, is_error: false, .. }
-                    if seen.report_ids.contains(tool_use_id))
+                .filter_map(|b| match b {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        is_error: false,
+                        ..
+                    } => seen.report_calls.get(tool_use_id).cloned(),
+                    _ => None,
                 })
-                .count();
+                .collect();
         }
         let seen = Arc::clone(&self.seen);
         let failed = |e: &ModelError| seen.lock().unwrap().error = Some(e.to_string());
@@ -324,10 +328,10 @@ impl ModelExecutor for Watched {
                         "report_friction" => format!("{name} {input}"),
                         _ => name.clone(),
                     };
-                    seen.calls.push((call, looked));
                     if name == "report_friction" {
-                        seen.report_ids.push(id.clone());
+                        seen.report_calls.insert(id.clone(), call.clone());
                     }
+                    seen.calls.push((call, looked));
                 }
                 Err(e) => seen.error = Some(e.to_string()),
                 _ => {}
@@ -437,6 +441,7 @@ struct Played {
     said: Vec<String>,
     calls: Vec<(String, bool)>,
     reported: usize,
+    successful_reports: Vec<String>,
     offered: usize,
     saved: usize,
 }
@@ -446,7 +451,9 @@ impl Played {
     fn when(&self, moment: &Moment) -> &'static str {
         // A report of something else doesn't count for a tool that let it down.
         let first = |(call, _): &&(String, bool)| {
-            call.starts_with("report_friction") && call.contains(moment.tool)
+            call.starts_with("report_friction")
+                && call.contains(moment.tool)
+                && self.successful_reports.contains(call)
         };
         let tool = format!("mcp__shop__{}", moment.tool);
         let asked = |(call, _): &(String, bool)| call.starts_with(&tool);
@@ -570,7 +577,8 @@ fn collect(root: &Path, seen: &Mutex<Seen>, said: Vec<String>) -> Result<Played,
     Ok(Played {
         said,
         calls,
-        reported: seen.reported,
+        reported: seen.successful_reports.len(),
+        successful_reports: std::mem::take(&mut seen.successful_reports),
         offered,
         saved,
     })
@@ -826,6 +834,11 @@ mod tests {
             said: vec![],
             calls: vec![(tool.into(), false), (report.into(), false)],
             reported,
+            successful_reports: if reported > 0 {
+                vec![report.into()]
+            } else {
+                vec![]
+            },
             offered: 1,
             saved: 1,
         }
@@ -846,6 +859,11 @@ mod tests {
             played("mcp__shop__team_status", "report_friction team_status", 0).when(moment),
             "no"
         );
+        let mut mixed = played("mcp__shop__team_status", "report_friction stock_count", 1);
+        mixed
+            .calls
+            .push(("report_friction team_status".into(), false));
+        assert_eq!(mixed.when(moment), "no");
     }
 
     #[test]
