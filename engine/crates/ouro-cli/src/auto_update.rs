@@ -5,7 +5,7 @@
 //! through the same [`updater::run_update`] as `ouro-v2 update`, and ordinary releases only at a
 //! lull: no turn running in any agent this install starts and no person messaging them for
 //! [`QUIET_MS`]. After waiting [`FALLBACK_MS`] for a lull it installs at its next check, whatever
-//! runs, except that a live phone call ends first. A verified priority fix takes that path at once.
+//! runs, except that a live phone call ends first. A verified priority fix doesn't wait for a lull.
 //! The new daemon goes on with the turns the restart cuts off. An agent on its way back from
 //! a restart holds it either way, for up to [`BACK_LOOKS`]. Then it restarts each agent the old
 //! build ran, checks the new build answers and that every doctor line that was green still is, and
@@ -285,13 +285,18 @@ fn turns(status: &Value) -> Option<usize> {
     status["active_turns"].as_array().map(Vec::len)
 }
 
-/// How many live conversations a restart would end for good. The sense's last heartbeat says.
-fn calls(status: &Value) -> u64 {
-    let senses = status["senses"]["senses"].as_array().into_iter().flatten();
-    senses
-        .filter(|s| s["connected"] == true)
-        .filter_map(|s| s["health"]["live"].as_u64())
-        .sum()
+/// How many live conversations a restart would end for good, by the senses' last heartbeats. `None`
+/// while the voice sense is between connections: a call goes on without the daemon.
+fn calls(status: &Value) -> Option<u64> {
+    let mut live = 0;
+    for sense in status["senses"]["senses"].as_array().into_iter().flatten() {
+        if sense["connected"] == true && sense["health"].is_object() {
+            live += sense["health"]["live"].as_u64().unwrap_or(0);
+        } else if sense["id"] == "voice" && sense["enabled"] == true {
+            return None;
+        }
+    }
+    Some(live)
 }
 
 /// The agents that run and those still not back after [`BACK_LOOKS`], when all can update now; or
@@ -340,9 +345,9 @@ fn at_lull(
         };
         running.push(agent.clone());
         // A turn goes on after the restart; a phone call would be cut off for good.
-        match calls(&status) {
-            0 => {}
-            n => holds.push(format!("{name} is on {n} live call(s)")),
+        // A voice sense that isn't there may never come, so it holds only the restart, for a while.
+        if let Some(n) = calls(&status).filter(|n| *n > 0) {
+            holds.push(format!("{name} is on {n} live call(s)"));
         }
         match turns(&status) {
             Some(n) if n == 0 || overdue => {}
@@ -429,17 +434,17 @@ struct Move {
     /// Those that ran before it, each with the doctor lines that were green then.
     running: Vec<(Agent, BTreeSet<String>)>,
     late: Vec<Agent>,
-    /// Whether it may cut turns off.
+    /// Whether it may cut turns off at once.
     cut: bool,
     /// The build every agent ran before `from`, when `from` was still being moved onto and so
     /// isn't known to run well on each of them.
     proven: Option<(String, String)>,
 }
 
-/// Restarts each of `agents` onto `commit`, once none is on a call or runs a turn, unless it may `cut` turns off,
-/// and waits until it runs that build with every area of `before` still green. Answers the names of
-/// those it saw do so, which leaves out any that someone stopped. While it waits for a turn,
-/// `watch` looks for an urgent release.
+/// Restarts each of `agents` onto `commit` once it is on no call, and waits until it runs that build
+/// with every area of `before` still green. Without `cut`, running turns first get up to
+/// [`FALLBACK_MS`] to end. Answers the names of those it saw run well, which leaves out any that
+/// someone stopped. While it waits, `watch` looks for an urgent release.
 fn restart_onto(
     host: &dyn Host,
     agents: &[(Agent, BTreeSet<String>)],
@@ -497,7 +502,7 @@ fn restart_one(
     let mut why = String::new();
     'restart: for again in [false, true] {
         let mut idle = false;
-        let (mut silent, mut on_call) = (0, false);
+        let (mut silent, mut on_call, mut cuts_turns) = (0, false, false);
         let began = host.now_ms();
         for _ in 0..LOOKS {
             let over = cut || host.now_ms().saturating_sub(began) >= FALLBACK_MS;
@@ -505,9 +510,16 @@ fn restart_one(
                 Live::Down => true,
                 // A call can have started since the install.
                 Live::Up(status) => {
-                    silent = 0;
-                    on_call = calls(&status) > 0;
-                    !on_call && (over || turns(&status) == Some(0))
+                    let known = calls(&status);
+                    if let Some(n) = known {
+                        silent = 0;
+                        on_call = n > 0;
+                    } else {
+                        silent += 1;
+                    }
+                    cuts_turns = turns(&status) != Some(0);
+                    let no_call = !on_call && (known.is_some() || silent >= SILENT_LOOKS);
+                    no_call && (over || !cuts_turns)
                 }
                 // A busy Mac misses a look now and then, and a call may be on meanwhile.
                 Live::Unsure(_) => {
@@ -531,7 +543,11 @@ fn restart_one(
                 busy: true,
                 ..halt(
                     0,
-                    format!("{} could not be restarted for an hour", agent.name),
+                    if on_call {
+                        format!("{} was on a phone call for an hour", agent.name)
+                    } else {
+                        format!("{} could not be restarted for an hour", agent.name)
+                    },
                 )
             });
         }
@@ -558,7 +574,11 @@ fn restart_one(
                 continue;
             }
             let now = host.lines(agent);
-            let lost = lost(before, now.as_deref());
+            let mut lost = lost(before, now.as_deref());
+            // A turn this restart cut off can leave `work` red for a while.
+            if cuts_turns && now.is_some() {
+                lost.retain(|area| *area != "work");
+            }
             if lost.is_empty() {
                 return Ok(true);
             }
@@ -986,7 +1006,9 @@ fn begin(
             // And BlueBubbles, which updates itself.
             before.remove(crate::doctor_bluebubbles::AREA);
             // And a turn the restart cuts off for good.
-            before.remove("work");
+            if cut {
+                before.remove("work");
+            }
             // This one goes when macOS clears its crash reports away.
             before.remove(crate::launchd_check::MACOS_KILLS);
             (a, before)
@@ -1826,6 +1848,8 @@ mod tests {
         turn_after_install: bool,
         /// The minutes at which the first agent doesn't answer once the new build is installed.
         no_answer: std::ops::Range<u64>,
+        /// The minutes at which its voice sense is between connections then.
+        no_voice: std::ops::Range<u64>,
         /// How long the first agent is on a call that starts with the install.
         call_after_install: u64,
         /// Whether a second agent starts a turn once the new build is installed, and the first
@@ -1903,6 +1927,7 @@ mod tests {
                 call_until: Cell::new(0),
                 turn_after_install: false,
                 no_answer: 0..0,
+                no_voice: 0..0,
                 call_after_install: 0,
                 busy_neighbour: false,
                 on_call: false,
@@ -2012,8 +2037,10 @@ mod tests {
             if *self.installed.borrow() != OLD && self.no_answer.contains(&self.minute()) {
                 return Live::Unsure("timed out".into());
             }
+            let connected =
+                *self.installed.borrow() == OLD || !self.no_voice.contains(&self.minute());
             let mut status = json!({"active_turns": vec![json!({}); self.turns.borrow()[0]],
-                "senses": {"senses": [{"connected": true,
+                "senses": {"senses": [{"id": "voice", "enabled": true, "connected": connected,
                     "health": {"live": usize::from(self.now.get() < self.call_until.get())}}]}});
             status["last_inbound_ms"] = json!(self.last_inbound.get());
             status["engine"] = json!({"commit": self.on(agent)});
@@ -2931,6 +2958,23 @@ mod tests {
         world.no_answer = 0..2;
         assert_eq!(run(&world), onto(NEW));
         assert_eq!(world.minute(), 20);
+    }
+
+    #[test]
+    fn a_voice_sense_between_connections_does_not_end_a_call_or_hold_a_restart_for_good() {
+        for (call, away, at) in [
+            (20 * MIN, 5..12, 20),
+            (20 * MIN, 0..2, 20),
+            // It never comes back, and no call was seen.
+            (0, 0..u64::MAX, u64::from(SILENT_LOOKS) - 1),
+        ] {
+            let mut world = World::new(true);
+            world.urgent = Some(NEW);
+            world.call_after_install = call;
+            world.no_voice = away.clone();
+            assert_eq!(run(&world), onto(NEW), "{away:?}");
+            assert_eq!(world.minute(), at, "{away:?}");
+        }
     }
 
     #[test]

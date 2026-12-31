@@ -2314,6 +2314,8 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
         .handler()
         .dialer()
         .is_ringing("CA-OUT1")));
+    // An update waits for a phone that rings, too.
+    assert_eq!(ouro_sense_sdk::SenseHandler::live(&**sense.handler()), 1);
     let calls = placed_calls(&cloud);
     assert_eq!(calls.len(), 1);
     let form = &calls[0];

@@ -1325,7 +1325,7 @@ const COMMANDS: &[Command] = &[
             BUNDLE,
             Flag::bool_opt(
                 "at-lull",
-                "Set by the launchd job a daemon starts while autoUpdate is on: look for a newer release every minute, install it at a lull in every agent this install starts (at once when it is urgent, and after 3 minutes anyway, once a phone call has ended), restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
+                "Set by the launchd job a daemon starts while autoUpdate is on: look for a newer release every minute, install it at a lull in every agent this install starts (at once when it is urgent, and after 3 minutes anyway, though never during a phone call), restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
             ),
         ],
         refusals: &["unsupported_target", "rate_limited", "checksum_mismatch", "update_failed"],
