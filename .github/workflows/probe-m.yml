@@ -24,4 +24,8 @@ jobs:
         working-directory: engine
         shell: bash
         run: |
+          # `--lib` leaves this build's ouro-v2 unbuilt, and a cached one would be main's.
+          rm -f target/debug/ouro-v2
+          cargo build -p ouro-cli --bin ouro-v2
+          ls -l target/debug/ouro-v2; git rev-parse HEAD
           code=0; cargo test -p ouro-cli --lib auto_update::tests -- --include-ignored --nocapture --test-threads=1 2>&1 || code=$?; echo "@@end $code"; exit $code
