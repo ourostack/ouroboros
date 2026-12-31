@@ -1110,6 +1110,10 @@ impl SenseHandler for VoiceHandler {
         Ok(format!("calls get in: {public} reaches this phone line"))
     }
 
+    fn live(&self) -> usize {
+        self.active_calls()
+    }
+
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let response_id = format!("resp:{}", p.idempotency_key);
         let mut receipts = lock(&self.receipts);
