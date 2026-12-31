@@ -168,7 +168,7 @@ fn every_turn_is_told_its_skills_and_when_each_is_for() {
         model.system()
     };
     let skill = "---\nname: expenses\ndescription: Use when someone paid for something, or asks what they spent. Not for budgets.\n---\nAttach every receipt.\n";
-    let line = "\n- expenses: Use when someone paid for something, or asks what they spent. Not for budgets.";
+    let line = "\n- expenses: someone paid for something, or asks what…";
     let first = told("hello");
     assert!(!first.contains("expenses"));
 
@@ -193,7 +193,7 @@ fn every_turn_is_told_its_skills_and_when_each_is_for() {
         &skill.replace("paid for", "bought"),
     );
     let edited = told("hello");
-    assert!(edited.contains("Use when someone bought something"));
+    assert!(edited.contains("\n- expenses: someone bought something"));
     // A new start lists it with the rest, and says nothing more.
     let d = Daemon::open(&root).unwrap();
     d.run_turn(&TurnRequest::new("new", "hello"), &model)

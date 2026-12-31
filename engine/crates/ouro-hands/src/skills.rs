@@ -50,6 +50,19 @@ pub enum Source {
     Plugin(String),
 }
 
+/// How much of a description the instructions carry.
+// 46 characters: skills trial 2026-12-31, the right one of 87 was loaded 46 times of 51 at this
+// length, and in an earlier round 32 of 34, against 34 with whole descriptions (3,500 tokens more)
+// and 28 with names alone; measured.
+const MAX_PROMPT_CHARS: usize = 46;
+
+/// Openings so common that they tell no skill from another, taken off in this order.
+const PROMPT_LEADS: [&[&str]; 3] = [
+    &["Use ", "Invoke "],
+    &["this when ", "when ", "to ", "for "],
+    &["the human asks for ", "you are ", "you're ", "asked to "],
+];
+
 /// A parsed skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
@@ -61,9 +74,21 @@ pub struct Skill {
 }
 
 impl Skill {
-    /// Its name and when it is for, as an agent is told of it.
+    /// Its name and the first words of when it is for, as an agent is told of it. `find_tools`
+    /// gives the whole description.
     pub fn prompt_line(&self) -> String {
-        format!("- {}: {}", self.name, self.description.trim())
+        let mut when = self.description.trim();
+        for leads in PROMPT_LEADS {
+            when = leads
+                .iter()
+                .find_map(|lead| when.strip_prefix(lead))
+                .unwrap_or(when);
+        }
+        let mut short = truncate_cleanly(when, MAX_PROMPT_CHARS);
+        if short.len() < when.len() && !short.ends_with('…') {
+            short = format!("{}…", short.trim_end_matches('.'));
+        }
+        format!("- {}: {short}", self.name)
     }
 
     /// Parse a `SKILL.md` document. Errors are plain reasons.
@@ -320,14 +345,14 @@ impl SkillRegistry {
         self.skills.values()
     }
 
-    /// What a turn's instructions say of the skills: each one's name and when it is for, whole,
-    /// since a description cut short loses the cases it names last. Empty without skills.
+    /// What a turn's instructions say of the skills: a [`Skill::prompt_line`] each. Empty without
+    /// skills.
     pub fn for_prompt(&self) -> String {
         if self.skills.is_empty() {
             return String::new();
         }
         let mut text = String::from(
-            "Your skills, each with when it is for. When a task you're given, or the next step of your work, fits one, load it with load_skill, if you have that tool, and follow it before you go on. Plain chat and quick answers need none.",
+            "Your skills, each with a few words on when it's for; find_tools says the rest. When a task you're given, or the next step of your work, fits one, load it with load_skill, if you have that tool, and follow it before you go on. Plain chat and quick answers need none.",
         );
         for skill in self.list() {
             text.push('\n');
