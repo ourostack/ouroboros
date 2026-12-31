@@ -287,6 +287,8 @@ impl ShellTools {
             ));
         } else if out.cancelled {
             body["note"] = json!("stopped because the turn was cancelled");
+        } else if let Some(note) = ended_note(&out.ended) {
+            body["note"] = json!(self.redactor.redact(&note));
         }
         if ctx.trust.is_guest() && body["output_truncated"] == true {
             body["full_output_note"] = json!(
@@ -372,6 +374,27 @@ impl ShellTools {
         }
         Ok(job)
     }
+}
+
+/// Says which processes the end of a foreground call ended, or `None` when it left none running.
+fn ended_note(ended: &[(u32, String)]) -> Option<String> {
+    // 10: Copilot 2026-12-29, enough to recognise what was started, while a command that left
+    // hundreds can't fill the result; a guess, not measured.
+    const MAX_NAMED: usize = 10;
+    let mut named: Vec<String> = ended
+        .iter()
+        .take(MAX_NAMED)
+        .map(|(pid, name)| format!("{name} (pid {pid})"))
+        .collect();
+    if ended.len() > MAX_NAMED {
+        named.push(format!("{} more", ended.len() - MAX_NAMED));
+    }
+    (!named.is_empty()).then(|| {
+        format!(
+            "the command finished and left processes running, which were stopped with it: {}. To keep something running after the call, run it with background: true",
+            named.join(", ")
+        )
+    })
 }
 
 /// Measures a saved full output: its scrubbed lines and where stderr starts (the line after the
@@ -485,6 +508,15 @@ impl ToolExecutor for ShellTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crowd_of_ended_processes_is_named_in_part_and_counted() {
+        let ended: Vec<_> = (1..=12).map(|pid| (pid, "sleep".to_string())).collect();
+        let note = ended_note(&ended).unwrap();
+        assert!(note.contains("sleep (pid 10), 2 more. To keep"), "{note}");
+        assert!(!note.contains("pid 11"), "{note}");
+        assert_eq!(ended_note(&[]), None);
+    }
 
     #[test]
     fn saved_output_is_measured() {

@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-#[cfg(unix)]
 use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows_spawn::{Child, Job};
@@ -263,6 +262,72 @@ impl Foreground {
     /// Close the job before joining the readers: a descendant may still hold a pipe open.
     pub(crate) fn stop(&self) {
         self.0.stop();
+    }
+
+    /// The pid and name of each process the command left running, which [`Self::end`] will end.
+    /// One that is about to finish, such as the `cat` of `>(cat)`, gets a moment to do so.
+    /// Ask before the command is reaped. A container isn't asked: all in it ends with its command.
+    pub(crate) fn left_running(&self) -> Vec<(u32, String)> {
+        // 250 ms: Copilot 2026-12-29, the moment `end` gives workers to clean up; only a command
+        // that left something running waits for it; a guess, not measured. Tests give a busy
+        // runner longer.
+        let grace = if cfg!(test) { 2_000 } else { 250 };
+        let members = self.members_after(Duration::from_millis(grace));
+        #[cfg(target_os = "macos")]
+        let members = members
+            .into_iter()
+            .map(|(pid, name)| match name.starts_with("perl") {
+                true if procinfo::runs_timeout(pid) => (pid, "timeout".into()),
+                _ => (pid, name),
+            })
+            .collect();
+        members
+    }
+
+    /// Drops from `ended` what still runs after [`Self::end`], such as a process of another user.
+    /// Ask before the command is reaped. On Windows `finish` confirms that all of it ended.
+    #[cfg(unix)]
+    pub(crate) fn keep_only_ended(&self, mut ended: Vec<(u32, String)>) -> Vec<(u32, String)> {
+        if !ended.is_empty() {
+            // 1 s: Copilot 2026-12-29, room for a killed process to be gone on a busy machine; it
+            // is waited out only when one refuses to end; a guess, not measured.
+            let still = self.members_after(Duration::from_secs(1));
+            ended.retain(|(pid, _)| still.iter().all(|(running, _)| running != pid));
+        }
+        ended
+    }
+
+    /// What of the command still runs once `wait` is over, or none as soon as none does.
+    fn members_after(&self, wait: Duration) -> Vec<(u32, String)> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let members = self.members();
+            if members.is_empty() || Instant::now() >= deadline {
+                return members;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn members(&self) -> Vec<(u32, String)> {
+        if self.0.container.is_some() {
+            return Vec::new();
+        }
+        #[cfg(unix)]
+        let members = i32::try_from(self.0.pid)
+            .ok()
+            .and_then(procinfo::group_members);
+        #[cfg(windows)]
+        let members = self
+            .0
+            .job
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|job| crate::winjob::named_members(job).ok());
+        let mut members = members.unwrap_or_default();
+        members.retain(|(pid, _)| *pid != self.0.pid);
+        members
     }
 
     /// Ends what is left of the command once its call is over. When it was `interrupted`, or its

@@ -100,6 +100,22 @@ impl SubagentSpawner for NoChildren {
 }
 
 #[test]
+fn a_command_whose_leftovers_were_ended_says_so_and_how_to_keep_one_running() {
+    let Some((shell, _work, _state)) = sandboxed() else {
+        return;
+    };
+    let run =
+        |command: &str| body(&shell.execute(&shell_call(json!({"command": command})), &ctx()));
+    let left = run("(sleep 30 >/dev/null 2>&1 & echo $!)");
+    let pid = left["stdout"].as_str().unwrap().trim();
+    let note = left["note"].as_str().unwrap_or_default();
+    assert!(note.contains(&format!("(pid {pid})")), "{left}");
+    assert!(note.contains("background: true"), "{left}");
+    assert_eq!(left["exit_code"], 0, "{left}");
+    assert_eq!(run("sleep 0 & wait")["note"], Value::Null);
+}
+
+#[test]
 fn a_failing_command_is_an_error_result_that_keeps_its_structured_body() {
     let Some((shell, _work, _state)) = sandboxed() else {
         return;

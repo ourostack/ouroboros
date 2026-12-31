@@ -949,6 +949,27 @@ fn macos_stopping_a_call_stops_what_timeout_runs() {
     assert!(!is_alive(out.stdout.trim().parse().unwrap()));
 }
 
+/// `timeout` leaves the call's group, but what it runs still ends with the call, which says so.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_what_timeout_was_left_running_is_named_and_ended() {
+    let work = tempfile::tempdir().unwrap();
+    let spec = net_deny().writes(work.path()).timeout_ms(30_000);
+    let sb = real(&spec).expect("macOS enforces the profile");
+    let script = "(timeout 60 sh -c 'echo $$ > pid; exec sleep 60' >/dev/null 2>&1 & echo $!)
+        until [ -s pid ]; do sleep 0.01; done";
+    let out = run(&sb, &spec, work.path(), &["/bin/sh", "-c", script]);
+    let timeout = out.stdout.trim().parse().unwrap();
+    assert_eq!(out.ended, [(timeout, "timeout".to_string())], "{out:?}");
+    let pid = std::fs::read_to_string(work.path().join("pid")).unwrap();
+    let pid = pid.trim().parse().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while is_alive(pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!is_alive(pid), "what timeout ran outlived its call");
+}
+
 /// One sandboxed command can signal what it started, and nothing else of the user's.
 #[cfg(target_os = "macos")]
 #[test]
