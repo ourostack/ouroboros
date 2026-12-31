@@ -11,6 +11,7 @@ pub mod effort;
 pub mod exec;
 pub mod friend_files;
 pub mod hooks;
+pub mod look_ahead;
 pub mod macos_keychain;
 pub mod message;
 pub mod ouro_cli;

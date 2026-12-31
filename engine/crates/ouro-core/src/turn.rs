@@ -14,6 +14,7 @@ use crate::exec::{
     collect_response_streaming, offered_tools, random_hex,
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
+use crate::look_ahead;
 use crate::message::{
     ContentBlock, Effect, Message, Role, ToolDescriptor, apply_conversation_cache_checkpoint,
     cut_off_call, deed, sort_tool_descriptors, tail,
@@ -1631,6 +1632,7 @@ pub fn resume_turn_durable_with_liveness(
                         predecessor_id: Some(checkpoint.id.as_str()),
                         predecessor_disposition: None,
                         ownership_fence: Some(fence),
+                        look_ahead: None,
                     };
                     let step = process_calls(&fenced_deps, cfg, batch, &mut breaker);
                     if fence.is_lost() {
@@ -6329,6 +6331,11 @@ fn drive(
             predecessor_id: dctx.predecessor_id,
             predecessor_disposition: dctx.predecessor_disposition,
             ownership_fence: dctx.ownership_fence,
+            look_ahead: look_ahead::question(
+                &history[dctx.turn_start.min(assistant_message_index)..assistant_message_index],
+                &calls,
+            )
+            .filter(|_| steps_left),
         };
         match process_calls(deps, cfg, batch, &mut breaker).step {
             Step::Rested(results) => {
@@ -6869,6 +6876,8 @@ struct CallBatch<'a> {
     predecessor_id: Option<&'a str>,
     predecessor_disposition: Option<ApprovalDisposition>,
     ownership_fence: Option<&'a OwnershipFence<'a>>,
+    /// Asked in place of the step's `rest`, once ([`look_ahead::question`]).
+    look_ahead: Option<String>,
 }
 
 struct CallStep {
@@ -6903,6 +6912,7 @@ fn process_calls(
         predecessor_id,
         predecessor_disposition,
         ownership_fence,
+        mut look_ahead,
     } = batch;
     let descriptors = deps.tools.descriptors();
     // Unknown tools group with reads: policy refuses them before anything runs.
@@ -6946,6 +6956,15 @@ fn process_calls(
             waited || results.iter().any(failed) || !results.is_empty() && deps.cancel.has_unread();
         if is_rest(&calls[i]) && forced.is_none() && unread {
             skipped(calls, i, &mut results, NOT_RESTED);
+            break;
+        }
+        if is_rest(&calls[i])
+            && let Some(question) = look_ahead.take()
+        {
+            deps.telemetry
+                .emit(event(deps, cfg, "asked_before_rest", Level::Info));
+            skipped(calls, i, &mut results, look_ahead::NOT_YET);
+            results.push(ContentBlock::text(question));
             break;
         }
         let mut group: Vec<Prepared> = Vec::new();

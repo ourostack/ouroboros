@@ -1793,6 +1793,44 @@ fn rest_ends_the_turn_after_the_calls_beside_it() {
 }
 
 #[test]
+fn a_turn_that_leaves_something_waiting_is_asked_once_before_it_rests() {
+    let card = json!({"next_step": "Once the checks pass, get a reader."});
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[("n", "write_note", card), ("r", "rest", json!({}))]),
+        calls(&[("a", "read", json!({"tag": "a"}))]),
+        calls(&[("done", "rest", json!({}))]),
+    ]));
+    let mut config = cfg();
+    config.rest_enabled = true;
+    let mut history = Vec::new();
+    let out = rig.run(&config, &mut history);
+    assert!(
+        matches!(&out, TurnOutcome::Completed { text, steps: 3, .. } if text == ouro_core::SILENT_REPLY),
+        "{out:?}"
+    );
+    assert!(rig.tools.started("n") && !rig.tools.started("r") && rig.tools.started("done"));
+    assert!(
+        answer(&history, "r")
+            .0
+            .contains(ouro_core::look_ahead::NOT_YET)
+    );
+    let asked = |m: &Message| {
+        let said = texts(m);
+        said.iter()
+            .filter(|t| t.starts_with(ouro_core::look_ahead::LEAVES_WAITING))
+            .count()
+    };
+    let requests = rig.model.requests();
+    let question = requests[1].messages.last().unwrap();
+    assert_eq!(asked(question), 1);
+    assert!(
+        texts(question)[0].contains("- write_note: Once the checks pass, get a reader."),
+        "{question:?}"
+    );
+    assert_eq!(history.iter().map(asked).sum::<usize>(), 1);
+}
+
+#[test]
 fn rest_waits_for_the_agent_to_read_a_call_beside_it_that_failed() {
     let rig = Rig::new(Scripted::new(vec![
         calls(&[
