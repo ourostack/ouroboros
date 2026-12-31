@@ -426,6 +426,20 @@ impl ArcStore {
         matches: impl Fn(&str, &str, Option<&str>) -> bool,
         mut found: impl FnMut(u64, &Value) -> Option<T>,
     ) -> Result<Option<T>> {
+        self.find_message_with_key(friend_id, before_key, matches, |_, _, at, payload| {
+            found(at, payload)
+        })
+    }
+
+    /// Like [`Self::find_message`], keeping the journal key and transport of the very
+    /// same row as the words. Two chats can have the same message id, text and time.
+    pub fn find_message_with_key<T>(
+        &self,
+        friend_id: &str,
+        before_key: Option<&str>,
+        matches: impl Fn(&str, &str, Option<&str>) -> bool,
+        mut found: impl FnMut(&str, &str, u64, &Value) -> Option<T>,
+    ) -> Result<Option<T>> {
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(PREVIOUS_MESSAGE_SQL)?;
             let mut rows = stmt.query(params![before_key, friend_id])?;
@@ -436,7 +450,11 @@ impl ArcStore {
                 if tagged || matches(&row.get::<_, String>(1)?, &sender, tenant.as_deref()) {
                     let payload = serde_json::from_str(&row.get::<_, String>(5)?);
                     let at = u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
-                    if let Some(found) = found(at, &payload.unwrap_or(Value::Null)) {
+                    let key: String = row.get(6)?;
+                    let transport: String = row.get(1)?;
+                    if let Some(found) =
+                        found(&key, &transport, at, &payload.unwrap_or(Value::Null))
+                    {
                         return Ok(Some(found));
                     }
                 }
@@ -577,7 +595,7 @@ const PREVIOUS_MESSAGE_SQL: &str = "SELECT received_at_ms, transport,
              THEN json_object('transport', transport, 'refused', json('true'), 'params', json_object(
                  'sent_at', json_extract(payload, '$.params.sent_at'),
                  'conversation_id', json_extract(payload, '$.params.conversation_id')))
-             ELSE payload END
+             ELSE payload END, idempotency_key
     FROM inbound_journal
     WHERE seq < coalesce((SELECT seq FROM inbound_journal WHERE idempotency_key = ?1),
                          9223372036854775807)

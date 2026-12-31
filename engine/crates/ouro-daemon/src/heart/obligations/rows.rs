@@ -1,5 +1,6 @@
 //! Desk owns the work. Read its rows afresh and leave any card edits to `task_update`.
 
+use super::ask::agreed;
 use super::{card_field, read_card};
 use ouro_mind::now::{CardRow, RowState, Step};
 use serde_json::{Value, json};
@@ -189,9 +190,11 @@ fn named_after(id: &str, name: &str, number: usize) -> bool {
     name != format!("part-{number}") && (id == name || again)
 }
 
-/// Each unfinished step's row on `card`, by its id there.
-fn own_rows<'a>(card: &str, steps: &'a [Value]) -> Vec<&'a str> {
-    let left = steps.iter().filter(|s| s["done"].is_null());
+/// The row on `card` of each unfinished step that is agreed, by its id there.
+fn own_rows<'a>(card: &str, steps: &'a [Value], agreed: &dyn Fn(&str) -> bool) -> Vec<&'a str> {
+    let left = steps
+        .iter()
+        .filter(|s| s["done"].is_null() && s["step"].as_str().is_some_and(agreed));
     left.filter_map(|step| match step["keptBy"].as_str() {
         Some(by) => by.strip_prefix(card)?.strip_prefix('#'),
         None => step["step"].as_str(),
@@ -276,6 +279,7 @@ impl Cards {
 
     pub(crate) fn steps(&mut self, root: &Path, body: &Value) -> Vec<Step> {
         let steps = body["steps"].as_array().map_or(&[][..], Vec::as_slice);
+        let decided = !body["ask"].is_null();
         steps
             .iter()
             .enumerate()
@@ -284,11 +288,14 @@ impl Cards {
                     return None;
                 }
                 let text = step["step"].as_str()?;
-                // A short row id is relative to the ask's card. Never guess one from prose.
+                // A short row id is relative to the ask's card. Never guess one from prose. One word
+                // may be prose, so where a decision is kept it has a row only once `name_parts`
+                // links it.
                 let link = match step["keptBy"].as_str() {
                     Some(link) => link.split_once('#'),
                     None => body["keptBy"].as_str().and_then(|card| {
                         (card.contains('/')
+                            && (text.contains('-') || !decided)
                             && steps.iter().filter(|s| s["step"] == text).count() == 1)
                             .then_some((card, text))
                     }),
@@ -307,7 +314,8 @@ impl Cards {
     }
 
     /// Gives each unfinished part of `body` that is only in words a row of its own on the ask's card.
-    /// `taken` are the rows other open asks have, and `new` says the ask has never had a card.
+    /// `taken` are the rows other open asks have, and `new` says whether a part comes to a card for
+    /// the first time. A part nobody has agreed to yet gets nothing: it is still an idea.
     ///
     /// A new name is never one that is on the card, whatever its state: a card often has a delivered
     /// `tell-sam` from an ask that is over. The agent is shown those rows instead, to link one if it
@@ -320,14 +328,22 @@ impl Cards {
         root: &Path,
         body: &mut Value,
         taken: &HashSet<String>,
-        new: bool,
+        new: &dyn Fn(&str) -> bool,
     ) -> Named {
         let mut found = Named::default();
         let Some(card) = body["keptBy"].as_str().filter(|by| by.contains('/')) else {
             return found;
         };
         let card = card.to_string();
-        let left = self.steps(root, body);
+        let agreed = agreed(body);
+        let decided = !body["ask"].is_null();
+        let mut left = self.steps(root, body);
+        for step in &mut left {
+            let linked = !body["steps"][step.number - 1]["keptBy"].is_null();
+            if decided && !linked && step.row.is_none() && row_id(&step.text) {
+                step.row = Some(self.row(root, &card, &step.text));
+            }
+        }
         let Some(page) = self.page(root, &card).filter(|page| page.open()) else {
             return found;
         };
@@ -339,13 +355,19 @@ impl Cards {
             Some(Value::Array(cards)) => cards.iter().filter_map(Value::as_str).collect(),
             _ => Vec::new(),
         };
-        let first = new || !(was_on.is_empty() || was_on.contains(&card.as_str()));
+        let moved = !(was_on.is_empty() || was_on.contains(&card.as_str()));
         let steps = body["steps"].as_array_mut().map_or(&mut [][..], |s| s);
         let mut own = HashSet::new();
         let mut unnamed = Vec::new();
         for step in left {
             let number = step.number;
             let linked = !steps[number - 1]["keptBy"].is_null();
+            let ready = agreed(&step.text);
+            if !ready && !linked {
+                own.extend(step.row.filter(|_| step.text.contains('-')).map(|r| r.id));
+                continue;
+            }
+            let first = moved || new(&step.text);
             let Some(row) = step.row else {
                 // A link that isn't to a row stays.
                 if !linked {
@@ -381,7 +403,7 @@ impl Cards {
                 continue;
             } else if !step.text.contains('-') {
                 // One short word may only look like a row's id.
-                if missing || (first && (over || theirs)) {
+                if missing || ((first || decided) && (over || theirs)) {
                     unnamed.push((number, step.text));
                     continue;
                 }
@@ -393,7 +415,7 @@ impl Cards {
                     row.id
                 ));
             }
-            if theirs {
+            if theirs && ready {
                 found.notes.push(format!(
                     "Another open ask has {} too. If step {number} is separate work, `link` it to a \
                      new row",
@@ -419,9 +441,11 @@ impl Cards {
             let id = format!("{card}#{row}");
             steps[number - 1]["keptBy"] = json!(id);
             own.insert(id.clone());
-            found.rows.push((number, id));
+            if steps[number - 1]["step"].as_str().is_some_and(&agreed) {
+                found.rows.push((number, id));
+            }
         }
-        let mut rows = own_rows(&card, steps).into_iter();
+        let mut rows = own_rows(&card, steps, &agreed).into_iter();
         if rows.any(|id| !table.contains_key(id)) {
             found.others = table
                 .iter()
@@ -449,7 +473,11 @@ impl Cards {
     /// Whether [`Cards::updates`] would add a row, to any card, named after the words of its part.
     /// A part written with a hyphen is a row's id already, not words.
     pub(crate) fn says_words(&mut self, root: &Path, body: &Value) -> bool {
+        let agreed = agreed(body);
         self.steps(root, body).into_iter().any(|step| {
+            if !agreed(&step.text) {
+                return false;
+            }
             let Some(row) = step.row.filter(|row| row.state == RowState::Missing) else {
                 return false;
             };
@@ -485,11 +513,14 @@ impl Cards {
         }
     }
 
-    /// Suggest only the missing parts. Never overwrite a row's evidence, or copy what the person
+    /// Suggest only the missing parts, and only agreed ones: a row and its notice say a person asked
+    /// for that work. Never overwrite a row's evidence, or copy what the person
     /// said: a new row's name comes from the agent's own words for that part.
     pub(crate) fn updates(&mut self, root: &Path, body: &Value) -> Vec<Value> {
+        let agreed = agreed(body);
         self.steps(root, body)
             .into_iter()
+            .filter(|step| agreed(&step.text))
             .filter_map(|step| {
                 let row = step.row?;
                 let (card, id) = row.id.split_once('#')?;

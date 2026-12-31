@@ -24,6 +24,8 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod saved_asks;
+
 /// 2026-12-20T14:30:00Z.
 const T1430: u64 = 1_797_777_000_000;
 const MIN: u64 = 60_000;
@@ -97,6 +99,11 @@ fn inbound(d: &Daemon, id: &str, conv: &str, from: &str, chat_name: Option<&str>
 
 /// A delivered message, journaled as `send_message` journals it from `session`.
 fn delivered(d: &Daemon, key: &str, conv: &str, text: &str) {
+    delivered_at(d, key, conv, text, d.clock().now_ms());
+}
+
+/// Recovery may journal a receipt long after the original delivery.
+fn delivered_at(d: &Daemon, key: &str, conv: &str, text: &str, at: u64) {
     let arc = d.arc_store().unwrap();
     let now = d.clock().now_ms();
     arc.begin_side_effect_with_payload(
@@ -112,7 +119,7 @@ fn delivered(d: &Daemon, key: &str, conv: &str, text: &str) {
         now,
     )
     .unwrap();
-    let receipt = json!({"delivered_at": now, "external_message_id": key,
+    let receipt = json!({"delivered_at": at, "external_message_id": key,
         "other_message_ids": [format!("{key}-photo"), format!("{key}-part2")]});
     arc.record_receipt(key, &receipt, now).unwrap();
 }
@@ -898,23 +905,14 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
             Ok(serde_json::from_str::<serde_json::Value>(&out.content).unwrap())
         }
     };
-    let words = "book the boat, then tell Sam";
+    let words = "Book the boat, then tell Sam. Don't call her!";
     let open = |friend: &str, words: &str| {
         track(json!({"action": "open", "friend": friend, "words": words,
+                     "message": "imessage:imessage:bb:msg:E1", "state": "go", "owners": ["Pat"],
+                     "covers": ["book the boat", "tell Sam"],
                      "steps": ["book the boat", " ", "tell Sam"]}))
     };
-    // Only their own words count: not a paraphrase, part of a word, someone else's message,
-    // nothing at all, or an agent's.
-    for (friend, words, why) in [
-        ("Pat", "book a boat", "no message from Pat says"),
-        ("Pat", "ook the boat", "no message from Pat says"),
-        ("Sam", words, "no message from Sam says"),
-        ("Pat", "!!", "no message from Pat says"),
-        ("Bot", words, "Bot is an agent"),
-    ] {
-        let refused = open(friend, words).unwrap_err();
-        assert!(refused.contains(why), "{refused}");
-    }
+    assert!(open("Bot", words).unwrap_err().contains("Bot is an agent"));
     for (input, why) in [
         (json!({"promise": "p", "steps": ["a"]}), "go with `words`"),
         (json!({"words": words, "steps": "a"}), "a list of strings"),
@@ -929,25 +927,32 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     let id = open("Pat", words).unwrap()["id"].clone();
 
     let model = Recording(Mutex::new(Vec::new()));
-    let board = |chat: &str, friend: &str| {
+    let board = |chat: &str, friend: &str, trust: Trust| {
         clock.advance(60_000);
         let mut req = TurnRequest::new(&format!("imessage:{chat}"), "hi");
         req.transport = Some("imessage".into());
         req.friend_id = Some(friend.into());
+        req.trust = trust;
         d.run_turn(&req, &model).unwrap();
         turn_context(&model.0.lock().unwrap().pop().unwrap())
     };
-    let line = "- Pat asked: \"book the boat, then tell Sam\"";
-    // Weeks on it is still there for the requester, with no date and no lapse.
+    let line = format!("- Pat asked: \"{words}\"");
+    // Weeks on it is still there, with no date and no lapse, in their chat and Family's board.
     clock.advance(40 * 86_400_000);
     ouro_daemon::heart::obligations::sweep(&arc, &root, clock.now_ms());
-    let seen = board(OWNER_CHAT, "friend-owner");
-    let whole =
-        format!("{line}; 0 done, left: book the boat; tell Sam; nothing is set to keep it [");
-    assert!(seen.contains(&whole), "{seen}");
-    assert!(!seen.contains("nobody linked"), "{seen}");
-    assert_eq!(seen.matches("tell Sam").count(), 2, "{seen}");
-    assert!(!board("chat-sam", "friend-sam").contains(line));
+    let direct = board(OWNER_CHAT, "friend-owner", Trust::Friend);
+    assert!(
+        direct.contains(&line) && direct.contains("0 done, left: book the boat; tell Sam"),
+        "{direct}"
+    );
+    let seen = board(OWNER_CHAT, "friend-owner", Trust::Family);
+    assert!(
+        seen.contains(&line)
+            && seen.contains("0 done, nobody linked: #1 book the boat; #2 tell Sam"),
+        "{seen}"
+    );
+    assert!(seen.contains("no card or task for the whole ask"), "{seen}");
+    assert!(!board("chat-sam", "friend-sam", Trust::Friend).contains(&line));
 
     let step = |id: &serde_json::Value, step: &str| {
         track(json!({"action": "step", "id": id, "step": step, "note": "done it"}))
@@ -958,11 +963,17 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
         "{refused}"
     );
     assert_eq!(step(&id, "book the boat").unwrap()["left"], 1);
-    let seen = board(OWNER_CHAT, "friend-owner");
+    let direct = board(OWNER_CHAT, "friend-owner", Trust::Friend);
     assert!(
-        seen.contains(&format!(
-            "{line}; 1 done, left: tell Sam; nothing is set to keep it ["
-        )),
+        direct.contains(&line) && direct.contains("1 done, left: tell Sam"),
+        "{direct}"
+    );
+    let seen = board(OWNER_CHAT, "friend-owner", Trust::Family);
+    assert!(
+        seen.contains(&line)
+            && seen.contains(
+                "1 done, nobody linked: #2 tell Sam; no card or task for the whole ask ["
+            ),
         "{seen}"
     );
     let full = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
@@ -975,7 +986,8 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
         (&last["left"], &last["status"]),
         (&json!(0), &json!("kept"))
     );
-    assert!(!board(OWNER_CHAT, "friend-owner").contains(line));
+    assert!(!board(OWNER_CHAT, "friend-owner", Trust::Friend).contains(&line));
+    assert!(!board(OWNER_CHAT, "friend-owner", Trust::Family).contains(&line));
     let refused = step(&id, "tell Sam").unwrap_err();
     assert!(refused.contains("has no steps"), "{refused}");
 }
@@ -1455,6 +1467,8 @@ fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
     let open = || {
         track(
             json!({"action": "open", "friend": "Pat", "words": "look into gateways too",
+                     "message": "imessage:imessage:bb:msg:E1", "state": "go", "owners": ["Pat"],
+                     "covers": ["research gateways"],
                      "steps": ["research gateways"]}),
         )["id"]
             .clone()
@@ -2074,7 +2088,9 @@ fn a_reminder_can_cover_one_step_but_delivery_does_not_finish_the_ask() {
     inbound(&d, "lunch", OWNER_CHAT, OWNER, None, words);
     let track = |input| call(&d, "planner", "track_promise", input);
     let opened = track(
-        json!({"action":"open", "friend":"Pat", "words":words, "steps":["send menu","order lunch"]}),
+        json!({"action":"open", "friend":"Pat", "words":words, "steps":["send menu","order lunch"],
+            "message":"imessage:imessage:bb:msg:lunch", "state":"go", "owners":["Pat"],
+            "covers":["send menu","order lunch"]}),
     );
     let id = opened["id"].as_str().unwrap();
     let board = || {
@@ -2106,7 +2122,7 @@ fn a_reminder_can_cover_one_step_but_delivery_does_not_finish_the_ask() {
     let delivered = board();
     assert!(
         delivered
-            .contains("nobody linked: #1 send menu; #2 order lunch; scheduled task menu delivered"),
+            .contains("nobody linked: #1 send menu; #2 order lunch; the task didn't cover this agreement in the original chat"),
         "{delivered}"
     );
     let mut direct = TurnRequest::new("imessage:chat-owner", "hi");
@@ -2117,7 +2133,7 @@ fn a_reminder_can_cover_one_step_but_delivery_does_not_finish_the_ask() {
     d.run_turn(&direct, &model).unwrap();
     let personal = turn_context(&model.0.lock().unwrap()[0]);
     assert!(
-        personal.contains("left: send menu; order lunch; on menu")
+        personal.contains("left: send menu; order lunch; the task didn't cover this agreement")
             && !personal.contains("delivered"),
         "{personal}"
     );
@@ -2141,7 +2157,6 @@ fn a_step_they_were_told_about_stays_open_until_that_is_compared() {
     let clock = Arc::new(ManualClock::new(T1430));
     let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
     let words = "find a way to share photos and tidy the garage";
-    inbound(&d, "ask", OWNER_CHAT, OWNER, None, words);
     inbound(&d, "sam", "chat-sam", SAM, None, "hi");
     let send = |key: &str, chat: &str, text: &str| {
         clock.advance(MIN);
@@ -2149,8 +2164,12 @@ fn a_step_they_were_told_about_stays_open_until_that_is_compared() {
     };
     send("before", OWNER_CHAT, "photos are fun");
     clock.advance(MIN);
+    inbound(&d, "ask", OWNER_CHAT, OWNER, None, words);
+    clock.advance(MIN);
     let track = |input| call(&d, "planner", "track_promise", input);
     let opened = track(json!({"action":"open", "friend":"Pat", "words":words,
+        "owners":["Pat"], "message":"imessage:imessage:bb:msg:ask",
+        "state":"go", "covers":["a way to share photos","tidy the garage","tell Pat"],
         "steps":["a way to share photos","tidy the garage","tell Pat"]}));
     let id = opened["id"].as_str().unwrap();
     let promised = "you'll get your own Photos album on the new screen";
@@ -3374,7 +3393,12 @@ fn refusal_notices_keep_the_senders_trust_and_never_take_their_words() {
         let seen = notice.0.lock().unwrap();
         let context = turn_context(&seen[0]);
         assert!(context.contains(&format!("trust: {trust:?}")), "{context}");
-        assert!(seen[0].tools.iter().all(|tool| tool.name == "rest"));
+        assert!(
+            seen[0]
+                .tools
+                .iter()
+                .all(|tool| tool.name == ouro_core::turn::QUIET_MODEL_TOOL)
+        );
         let sent = serde_json::to_string(&seen[0]).unwrap();
         for private in ["PRIVATE_BODY", "PRIVATE_KEY", "UNBOUND_NAME"] {
             assert!(!sent.contains(private));
@@ -4337,7 +4361,7 @@ fn the_heartbeat_feels_its_body_and_counts_what_it_caught() {
         "{same}"
     );
     assert!(
-        same.contains("promise p-soon") && !same.contains("call rest"),
+        same.contains("promise p-soon") && !same.contains("choose no reply"),
         "{same}"
     );
     assert_eq!(arc.counter("inner.noticed.friction").unwrap(), 1);
@@ -4379,7 +4403,7 @@ fn unanswered_chats_stay_actionable_until_settled_without_echoing_failure_text()
             "{body}"
         );
         assert!(
-            !body.contains("untrusted error") && !body.contains("call rest"),
+            !body.contains("untrusted error") && !body.contains("choose no reply"),
             "{body}"
         );
         clock.advance(MIN);

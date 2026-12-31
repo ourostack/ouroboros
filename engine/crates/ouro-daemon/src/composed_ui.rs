@@ -419,7 +419,11 @@ fn build_obligations_view(snap: &ViewSnapshot) -> (Value, Value, String) {
                         .or_else(|| r["body"]["summary"].as_str())
                         .unwrap_or(rid);
                     let status = r["body"]["status"].as_str().unwrap_or("open");
-                    format!("{rid} [{status}] {title}")
+                    let decision = crate::heart::obligations::ask::view(&r["body"], true);
+                    match decision["decision"].as_str() {
+                        Some(line) => format!("{rid} [{status}] {title}: {line}"),
+                        None => format!("{rid} [{status}] {title}"),
+                    }
                 })
                 .collect();
             node(

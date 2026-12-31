@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 /// What the model is told when it ends with text in a chat it already wrote to with
 /// `send_message`.
-pub const NOT_SENT: &str = "[Not sent: you already wrote to this chat with send_message this turn, so only send_message reaches it. If that text says anything they don't have yet, send that part, then call rest.]";
+pub const NOT_SENT: &str = "[Not sent: you already wrote to this chat with send_message this turn, so only send_message reaches it. If that text says anything they don't have yet, send that part, then choose no reply.]";
 
 /// What an older version's side turn, which answered beside a chat's busy one, added to the chat's
 /// session for its own.
@@ -116,7 +116,7 @@ impl Waiting {
             None => "you have not written to them yet this turn".into(),
         };
         let voice = if wrote {
-            ". Only send_message reaches them now, so send anything more with it, then call rest"
+            ". Only send_message reaches them now, so send anything more with it, then choose no reply"
         } else {
             ""
         };
@@ -175,7 +175,7 @@ mod tests {
         wrote.wrote(220_000);
         assert_eq!(
             ari().line(400_000, &wrote, true).unwrap(),
-            "[Ari has waited 6 min for your reply; you last wrote to them 3 min ago. Only send_message reaches them now, so send anything more with it, then call rest.]"
+            "[Ari has waited 6 min for your reply; you last wrote to them 3 min ago. Only send_message reaches them now, so send anything more with it, then choose no reply.]"
         );
         let group = Waiting { who: None, ..ari() };
         assert_eq!(group.line(48_000, &ari().wait, true), None);
@@ -196,7 +196,7 @@ mod tests {
         let mut wrote = ari().wait;
         wrote.wrote(47_000);
         let line = threaded.line(48_000, &wrote, true).unwrap();
-        assert!(line.ends_with("then call rest. The message that opened this turn is in a thread, so its answer goes there: in_reply_to \"m-7\".]"), "{line}");
+        assert!(line.ends_with("then choose no reply. The message that opened this turn is in a thread, so its answer goes there: in_reply_to \"m-7\".]"), "{line}");
     }
 
     #[test]

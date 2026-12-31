@@ -14,7 +14,7 @@ use crate::hands::outbound_record::note_read;
 use crate::heart::copies::{Copies, same_chat};
 use crate::heart::monitors;
 use crate::heart::obligations::{
-    ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, rows::Cards, title, unkept, waits::Answers,
+    ASKED, DUE_SOON_MS, PROMISE_KINDS, ask, due_ms, rows::Cards, title, unkept, waits::Answers,
 };
 use crate::local_time;
 use crate::nerves::friction::{Backlog, accepted_by, offer_id, severity_rank};
@@ -292,6 +292,14 @@ impl View<'_> {
                 (self.whole || self.friend_id == Some(friend)).then(|| {
                     let steps = r.body["steps"].as_array().map_or(&[][..], Vec::as_slice);
                     let mut left = cards.steps(self.bundle_root, &r.body);
+                    let done = steps.len() - left.len();
+                    let decision = ask::view(&r.body, self.whole);
+                    let agreed = ask::agreed(&r.body);
+                    let unfinished = left.len();
+                    let parked = left
+                        .extract_if(.., |s| !agreed(&s.text))
+                        .filter_map(|s| Some(s.row?.id.split_once('#')?.0.to_string()))
+                        .collect();
                     for row in left.iter_mut().filter_map(|step| step.row.as_mut()) {
                         row.wait = answers.of(row, now_ms);
                     }
@@ -301,8 +309,11 @@ impl View<'_> {
                         friend_id: friend.to_string(),
                         who: labels.friend(friend).unwrap_or_else(|| friend.to_string()),
                         words: r.body["words"].as_str().unwrap_or_default().to_string(),
-                        done: steps.len() - left.len(),
+                        decision: decision["decision"].as_str().map(str::to_string),
+                        done,
+                        unagreed: left.len() < unfinished,
                         left,
+                        parked,
                         paused: false,
                         kept_by: match unkept(self.arc, self.bundle_root, &r.body) {
                             Some(_)
@@ -330,7 +341,9 @@ impl View<'_> {
         asked.sort_by_key(|(at, _)| *at);
         let mut since = BTreeMap::new();
         for (at, a) in &asked {
-            if let Ok(on) = &a.kept_by {
+            if let Ok(on) = &a.kept_by
+                && !on.is_empty()
+            {
                 since.entry(on.clone()).or_insert(at.unwrap_or(0));
             }
             for row in a.left.iter().filter_map(|step| step.row.as_ref()) {
@@ -349,15 +362,16 @@ impl View<'_> {
         closed.retain(|r| r.body["status"] == "kept" && r.body["told"] == false);
         let untold = closed.iter().filter_map(|r| {
             let friend = r.body["origin"]["friendId"].as_str()?;
+            let words = match r.body["words"].as_str() {
+                Some(words) => words,
+                None if !r.body["ask"].is_null() => return None,
+                None => title(&r.body).unwrap_or_default(),
+            };
             (self.whole || self.friend_id == Some(friend)).then(|| ouro_mind::now::Untold {
                 friend_id: friend.to_string(),
                 id: r.id.clone(),
                 who: labels.friend(friend).unwrap_or_else(|| friend.to_string()),
-                words: r.body["words"]
-                    .as_str()
-                    .or_else(|| title(&r.body))
-                    .unwrap_or_default()
-                    .to_string(),
+                words: words.to_string(),
                 left: crate::heart::obligations::steps_left(&r.body),
             })
         });
@@ -410,6 +424,16 @@ impl View<'_> {
         let nothing_asked = board.asked.iter().all(|a| a.left.is_empty());
         if targets.is_empty() && nothing_asked && !tasks.iter().any(|t| t.status == TASK_PAUSED) {
             return Ok(());
+        }
+        for kind in PROMISE_KINDS {
+            for r in self.arc.list(kind)? {
+                if lifecycle_open(kind, &r.body) == Some(true)
+                    && r.body["status"] != ASKED
+                    && let Some(card) = r.body["keptBy"].as_str().filter(|by| by.contains('/'))
+                {
+                    board.promised.push(card.to_string());
+                }
+            }
         }
         // A malformed row must not silently disappear and make a card look idle.
         let mut watches = HashMap::new();
@@ -951,7 +975,7 @@ fn people_times(
 }
 
 /// The session an inbound journal row's turn runs in.
-fn session_of(transport: &str, payload: &Value) -> Option<String> {
+pub(crate) fn session_of(transport: &str, payload: &Value) -> Option<String> {
     if let Some(session) = payload["session"].as_str() {
         return Some(session.to_string());
     }

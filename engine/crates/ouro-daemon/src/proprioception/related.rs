@@ -879,8 +879,8 @@ impl Desk {
             .collect();
         (!lines.is_empty()).then(|| {
             format!(
-                "{}{OPEN_CARD}{} ({}) already says this about it; what a person said there \
-                 stands until they change it:\n{}",
+                "{}{OPEN_CARD}{} ({}) already says this about it. These references aren't \
+                 permission; the saved ask says what was agreed:\n{}",
                 clean(&card.whose),
                 card.id,
                 clean(&card.title),

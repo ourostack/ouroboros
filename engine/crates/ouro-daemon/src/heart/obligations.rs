@@ -19,6 +19,7 @@ use ouro_mind::{DeskKind, DeskRecord};
 use serde_json::{Value, json};
 use std::path::Path;
 
+pub(crate) mod ask;
 pub(crate) mod rows;
 pub(crate) mod waits;
 
@@ -206,13 +207,18 @@ pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keepe
 /// Why the promise in `body` is the agent's to act on now, or `None` while something is set to
 /// keep it.
 pub(crate) fn unkept(arc: &ArcStore, bundle_root: &Path, body: &Value) -> Option<String> {
+    if !ask::has_work(body) {
+        return None;
+    }
     match body["keptBy"].as_str() {
         None => Some("nothing is set to keep it".into()),
         Some(by) => match keeper(arc, bundle_root, by) {
             Keeper::Gone(why) => Some(format!("nothing is set to keep it now: {why}")),
             Keeper::Done(work) => {
                 let steps = body["steps"].as_array().map_or(&[][..], Vec::as_slice);
-                let next = if steps.iter().any(|s| s["done"].is_null()) {
+                let next = if !body["ask"].is_null() {
+                    "finish only the agreed steps left and mark them with `step`"
+                } else if steps.iter().any(|s| s["done"].is_null()) {
                     "finish each step left and mark it with `step`"
                 } else if body["origin"]["friendId"].is_string() {
                     "tell them if you haven't, then `close` it"
@@ -220,6 +226,9 @@ pub(crate) fn unkept(arc: &ArcStore, bundle_root: &Path, body: &Value) -> Option
                     "`close` it with how it ended"
                 };
                 Some(format!("{work}: {next}"))
+            }
+            Keeper::Told(_) if !ask::task_told(arc, body, by) => {
+                Some("the task didn't cover this agreement in the original chat".into())
             }
             Keeper::Told(_) | Keeper::Working => None,
         },
@@ -321,12 +330,15 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
             if unfinished_ask(&body) {
                 continue;
             }
-            let Some(Keeper::Told(evidence)) = body["keptBy"]
-                .as_str()
-                .map(|by| keeper(arc, bundle_root, by))
-            else {
+            let Some(by) = body["keptBy"].as_str() else {
                 continue;
             };
+            let Keeper::Told(evidence) = keeper(arc, bundle_root, by) else {
+                continue;
+            };
+            if !ask::task_told(arc, &body, by) {
+                continue;
+            }
             let promise = title(&body).unwrap_or_default().to_string();
             let Some(obj) = body.as_object_mut() else {
                 continue;

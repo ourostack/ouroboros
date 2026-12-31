@@ -254,3 +254,139 @@ fn a_chat_somebody_below_family_reads_cannot_list_everyones_promises() {
     assert!(seen.contains("nobody below Family reads"), "{seen}");
     assert!(!seen.contains("repaired before the summer"), "{seen}");
 }
+
+/// Nine open asks, so covered ones are counted. Those nobody agreed to in full say so everywhere.
+#[test]
+fn a_busy_board_and_the_list_keep_the_decision_of_every_ask_not_agreed_in_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(NOW));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let arc = d.arc_store().unwrap();
+    for card in ["shed", "garden"] {
+        let dir = root.join(format!("desk/home/{card}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+    }
+    let put = |id: &str, card: &str, ask: Value| {
+        let body = json!({"status": "asked", "words": format!("about the {id} one"),
+            "keptBy": card, "dueAt": null, "origin": {"friendId": "pat", "key": "cli:elsewhere"},
+            "steps": [{"step": "measure", "done": null}, {"step": "varnish", "done": null}],
+            "ask": ask});
+        arc.put_record(ouro_arc::KIND_OBLIGATIONS, id, &body)
+            .unwrap();
+    };
+    let decided = |state: &str, covers: Value, needs: Value| {
+        json!({"owners": ["pat"], "reversible": false, "why": null, "needs": needs,
+            "ready_since_ms": null, "decisions": [{"state": state, "words": "as we said",
+                "source": {"who": "pat", "message": "m1", "session": "cli:elsewhere", "at_ms": NOW - 1000},
+                "covers": covers, "standing": false}]})
+    };
+    let both = json!(["measure", "varnish"]);
+    let question =
+        json!([{"question": "which colour", "of": "Pat", "by": "Friday", "if_no_answer": "wait"}]);
+    let parked = [
+        ("talking", "no go to start work"),
+        ("later", "later: wait for a new go"),
+        ("stopped", "stopped: don't resume on a result"),
+        (
+            "question",
+            "covers: measure; varnish; wait for answers before starting; Pat by Friday: which colour",
+        ),
+        ("unreadable", "unreadable decision: no go"),
+    ];
+    for state in ["talking", "later", "stopped"] {
+        put(state, "home/shed", decided(state, json!([]), json!([])));
+    }
+    put(
+        "question",
+        "home/shed",
+        decided("go", both.clone(), question),
+    );
+    put("unreadable", "home/shed", json!({"owners": 1}));
+    for id in ["partial", "gap"] {
+        put(
+            id,
+            "home/garden",
+            decided("go", json!(["measure"]), json!([])),
+        );
+    }
+    put("agreed", "home/garden", decided("go", both, json!([])));
+    put("older", "home/garden", Value::Null);
+    for (id, steps) in [
+        ("partial", &[1][..]),
+        ("agreed", &[1, 2][..]),
+        ("older", &[1, 2][..]),
+    ] {
+        for step in steps {
+            let task = format!("look-{id}-{step}");
+            let body = json!({"id": task, "title": "Look", "status": "active", "enabled": true,
+                "prompt": format!("Look.\nPromise-Step: {id}#{step}"), "schedule": "once",
+                "one_shot": true, "next_run_ms": NOW + 86_400_000});
+            arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, &task, &body)
+                .unwrap();
+        }
+    }
+
+    let views = || {
+        [
+            turn(&d, CHAT, Trust::Family, "hi").0,
+            list(&d, CHAT, Trust::Family, Value::Null),
+        ]
+    };
+    let line = |text: &str, id: &str| {
+        let end = format!("[{id}]");
+        let found = text.lines().find(|l| l.ends_with(&end));
+        found
+            .unwrap_or_else(|| panic!("no {id}: {text}"))
+            .to_string()
+    };
+    let [board, whole] = views();
+    for text in [&board, &whole] {
+        for (id, decision) in parked {
+            let line = line(text, id);
+            assert!(line.contains(&format!("\"about the {id} one\"")), "{line}");
+            assert!(line.contains(decision), "{line}");
+            assert!(
+                !line.contains("nobody linked") && !line.contains(" done"),
+                "{line}"
+            );
+        }
+        for id in ["partial", "gap"] {
+            let line = line(text, id);
+            assert!(line.contains("covers: measure;"), "{line}");
+            assert!(!line.contains("varnish"), "{line}");
+        }
+        assert!(line(text, "gap").contains("nobody linked: "), "{text}");
+        // Only undecided work uses this card.
+        assert!(!text.contains("home/shed (last update"), "{text}");
+    }
+    assert!(
+        line(&board, "partial").contains("0 done, 1 covered"),
+        "{board}"
+    );
+    assert!(
+        line(&whole, "partial").contains("task look-partial-1"),
+        "{whole}"
+    );
+    assert!(
+        board.contains("2 more asks with live work on every step (Pat 2)")
+            && !board.contains("[agreed]")
+            && !board.contains("[older]"),
+        "{board}"
+    );
+    assert!(
+        line(&whole, "agreed").contains("covers: measure; varnish"),
+        "{whole}"
+    );
+    line(&whole, "older");
+
+    let promise = json!({"status": "pending", "content": "Send Sam the photos",
+        "keptBy": "home/shed", "dueAt": "2027-03-01",
+        "origin": {"friendId": "sam", "key": "cli:sam"}});
+    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "photos", &promise)
+        .unwrap();
+    for text in views() {
+        assert!(text.contains("home/shed (last update unknown)"), "{text}");
+    }
+}

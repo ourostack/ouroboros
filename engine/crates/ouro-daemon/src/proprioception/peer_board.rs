@@ -62,7 +62,7 @@ pub(crate) struct Board {
 }
 
 /// Whether this record is another agent's. An older record has no `kind`; a DID is an agent's.
-pub(super) fn is_agent(friend: &FriendRecord) -> bool {
+pub(crate) fn is_agent(friend: &FriendRecord) -> bool {
     match friend.kind.as_deref() {
         Some(kind) => kind == "agent",
         None => dids(friend).next().is_some(),

@@ -11,7 +11,7 @@ use crate::friend_context::{
 };
 use crate::hands::tools::CopiesSlot;
 use crate::heart::obligations::{
-    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, rows, steps_left, title,
+    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, ask, close_obligation, keeper, rows, steps_left, title,
     unfinished_ask, unkept,
 };
 use crate::proprioception::now_board::View;
@@ -33,9 +33,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod decisions;
+
 /// Upper bound on a summary, reason, promise or note written by these tools.
 const MAX_MEMORY_TEXT_CHARS: usize = 2_000;
-const PROMISE_ACTIONS: &[&str] = &["open", "step", "link", "close", "list"];
+const PROMISE_ACTIONS: &[&str] = &["open", "ask", "decide", "step", "link", "close", "list"];
 /// What `told` says when the person needs no message.
 const NOT_NEEDED: &str = "not needed";
 /// Messages a finished step shows.
@@ -283,7 +285,7 @@ impl MemoryTools {
             .collect()
     }
 
-    fn hit_json(&self, hit: &MemoryHit) -> Value {
+    fn hit_json(&self, hit: &MemoryHit) -> Result<Value, String> {
         let mut obj = Map::new();
         obj.insert("cite".into(), json!(cite(hit)));
         obj.insert("kind".into(), json!(hit.kind));
@@ -313,10 +315,25 @@ impl MemoryTools {
         if !hit.friend_ids.is_empty() {
             obj.insert("friend_ids".into(), json!(hit.friend_ids));
         }
-        Value::Object(obj)
+        if hit.kind == KIND_OBLIGATIONS
+            && hit.status.as_deref() == Some(ASKED)
+            && let Some(record) = self
+                .store
+                .get_record(&hit.kind, &hit.id)
+                .map_err(|e| e.to_string())?
+            && let Value::Object(decision) = ask::view(&record.body, true)
+        {
+            obj.extend(decision);
+        }
+        Ok(Value::Object(obj))
     }
 
-    fn recall_memory(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn recall_memory(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        exclude: Option<(&str, &str)>,
+    ) -> Result<Value, String> {
         ctx.needs_own("recall_memory")?;
         let query = optional_str(input, "query")?;
         let also = parse_also(input)?;
@@ -347,7 +364,8 @@ impl MemoryTools {
             .sync_memory_index(Some(&self.bundle_root), now_ms)
             .map_err(|e| e.to_string())?;
         let keep = |hit: &MemoryHit| {
-            status.as_ref().is_none_or(|s| s.accepts(hit))
+            exclude != Some((hit.kind.as_str(), hit.id.as_str()))
+                && status.as_ref().is_none_or(|s| s.accepts(hit))
                 && friend.as_ref().is_none_or(|f| roster.links(f, hit))
                 && since.is_none_or(|from| hit.updated_at_ms >= from)
                 && until.is_none_or(|to| hit.updated_at_ms > 0 && hit.updated_at_ms <= to)
@@ -399,7 +417,11 @@ impl MemoryTools {
         payload.insert("hit_count".into(), json!(hits.len()));
         payload.insert(
             "hits".into(),
-            Value::Array(hits.iter().map(|h| self.hit_json(h)).collect()),
+            Value::Array(
+                hits.iter()
+                    .map(|h| self.hit_json(h))
+                    .collect::<Result<_, _>>()?,
+            ),
         );
         if query.is_some() && also.is_empty() {
             payload.insert("searched".into(), json!(LESSER_SEARCH));
@@ -412,13 +434,19 @@ impl MemoryTools {
                 ),
             );
         }
-        Ok(self.redacted_json(&Value::Object(payload)))
+        Ok(Value::Object(payload))
     }
 
     fn track_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         ctx.needs_own("track_promise")?;
-        match required_str(input, "action", "`open`, `step`, `link`, `close` or `list`")? {
+        match required_str(
+            input,
+            "action",
+            "`open`, `ask`, `decide`, `step`, `link`, `close` or `list`",
+        )? {
             "open" => self.open_promise(input, ctx),
+            "ask" => self.ask(input, ctx),
+            "decide" => self.decide(input, ctx),
             "step" => self.finish_step(input, ctx),
             "link" => self.link_promise(input),
             "close" => self.close_promise(input),
@@ -473,6 +501,35 @@ impl MemoryTools {
             "friend",
             "who the promise is to: a friend id, a handle, or a name only one friend has",
         )?)?;
+        let requested = optional_str(input, "words")?;
+        let steps = steps(input)?;
+        if requested.is_none() && !steps.is_empty() {
+            return Err("`steps` go with `words`, what the person asked for".into());
+        }
+        if requested.is_none() && optional_str(input, "state")?.is_some() {
+            return Err("an ask needs the person's `words`; a reference alone isn't a go".into());
+        }
+        let ask = requested
+            .map(|_| self.new_ask(input, ctx, &friend.id, &steps))
+            .transpose()?;
+        let source = ask
+            .as_ref()
+            .and_then(ask::Ask::request)
+            .and_then(|d| d.source.as_ref());
+        // Origin lookup accepts a quote from any chat, but only the selected
+        // message above can establish a decision. Don't attribute a paraphrase.
+        let mut reading;
+        let input = if let Some(text) = requested
+            && (!text.chars().any(char::is_alphanumeric)
+                || (source.is_none() && !self.has_quote(&friend.id, text)?))
+        {
+            reading = input.clone();
+            reading["words"] = Value::Null;
+            reading["promise"] = json!(optional_str(input, "promise")?.unwrap_or(text));
+            &reading
+        } else {
+            input
+        };
         let words = optional_str(input, "words")?;
         let quoted = words
             .map(|words| self.check_words(&friend.id, words))
@@ -481,10 +538,6 @@ impl MemoryTools {
             Some(words) => optional_str(input, "promise")?.unwrap_or(words),
             None => required_str(input, "promise", "what I promised, in a sentence")?,
         };
-        let steps = steps(input)?;
-        if words.is_none() && !steps.is_empty() {
-            return Err("`steps` go with `words`, what the person asked for".into());
-        }
         let now_ms = self.clock.now_ms();
         let now = format_iso8601_utc(now_ms);
         let due = match optional_str(input, "due")? {
@@ -492,12 +545,12 @@ impl MemoryTools {
                 parse_when("due", raw, false)?;
                 Some(raw.trim().to_string())
             }
-            None if words.is_some() => None,
+            None if ask.is_some() => None,
             None => Some(format_iso8601_utc(
                 now_ms + crate::heart::obligations::DEFAULT_DUE_MS,
             )),
         };
-        let status = words.map_or("pending", |_| ASKED);
+        let status = if ask.is_some() { ASKED } else { "pending" };
         let kept_by = self.kept_by(input)?;
         if let Some(by) = &kept_by
             && let Keeper::Done(evidence) | Keeper::Told(evidence) =
@@ -511,20 +564,21 @@ impl MemoryTools {
             "{now_ms}-{}",
             self.short_hash(now_ms, &[promise, &friend.id, &ctx.session_id])
         );
-        let channel = ctx
-            .session_id
+        let session = source.map_or(ctx.session_id.as_str(), |s| s.session.as_str());
+        let channel = session
             .split_once(':')
             .map_or("session", |(channel, _)| channel);
         let mut body = json!({
             "id": id,
-            "origin": {"friendId": friend.id, "channel": channel, "key": ctx.session_id},
+            "origin": {"friendId": friend.id, "channel": channel, "key": session},
             "sourceProvenance": {
                 "kind": "agent_promise",
                 "source": "track_promise",
                 "ref": ctx.session_id
             },
             "content": bounded_text(promise),
-            "words": words,
+            "words": ask.as_ref().and_then(ask::Ask::request).map(|d| &d.words),
+            "ask": ask,
             "steps": steps,
             "status": status,
             "createdAt": now,
@@ -532,7 +586,7 @@ impl MemoryTools {
             "dueAt": due,
             "keptBy": kept_by,
         });
-        let named = self.name_parts(&id, &mut body, true)?;
+        let named = self.name_parts(&id, &mut body, &|_| true)?;
         let source = match quoted {
             Some(source) => source,
             None => self
@@ -551,10 +605,13 @@ impl MemoryTools {
             "friend": friend_json(&friend),
             "promise": bounded_text(promise),
             "due": due,
-            "kept_by": kept_by.as_deref().unwrap_or(
+            "kept_by": kept_by.as_deref().unwrap_or(if ask.is_some() {
+                "nothing linked"
+            } else {
                 "nothing yet, so it is on every turn's now board until I `link` the card or task doing it or `close` it"
-            ),
+            }),
         });
+        ask::annotate(&mut payload, &body);
         self.card_updates(&mut payload, &body, &named);
         Ok(self.redacted_json(&payload))
     }
@@ -568,21 +625,31 @@ impl MemoryTools {
                 continue;
             }
             let card = ask.body["keptBy"].as_str().unwrap_or_default();
+            let decided = !ask.body["ask"].is_null();
+            let agreed = ask::agreed(&ask.body);
             let steps = ask.body["steps"].as_array().map_or(&[][..], Vec::as_slice);
             for step in steps.iter().filter(|s| s["done"].is_null()) {
                 taken.extend(match (step["keptBy"].as_str(), step["step"].as_str()) {
                     (Some(row), _) => Some(row.to_string()),
-                    (None, Some(row)) => Some(format!("{card}#{row}")),
-                    (None, None) => None,
+                    // An idea has no row yet, and one word has none until it's linked.
+                    (None, Some(row)) if !decided || (row.contains('-') && agreed(row)) => {
+                        Some(format!("{card}#{row}"))
+                    }
+                    (None, _) => None,
                 });
             }
         }
         Ok(taken)
     }
 
-    /// Gives the parts of the ask `id` that are only in words rows of their own on its card. `new`
-    /// says it has never had a card.
-    fn name_parts(&self, id: &str, body: &mut Value, new: bool) -> Result<rows::Named, String> {
+    /// Gives the agreed parts of the ask `id` that are only in words rows of their own on its card.
+    /// `new` says whether a part comes to a card for the first time.
+    fn name_parts(
+        &self,
+        id: &str,
+        body: &mut Value,
+        new: &dyn Fn(&str) -> bool,
+    ) -> Result<rows::Named, String> {
         if !unfinished_ask(body) {
             return Ok(rows::Named::default());
         }
@@ -731,22 +798,31 @@ impl MemoryTools {
                 "`{id}` is not an open promise in a person's `words`, so it has no steps"
             ));
         }
+        let ask = ask::Ask::read(&body)?;
         let steps = body["steps"].as_array().map_or(&[][..], |s| s);
         let left = |s: &Value| s["done"].is_null();
         let number = step_number(input, &id, steps)?;
         let step = &steps[number - 1];
         let (wanted, compared) = (step["step"].clone(), &step["compared"]);
+        if ask.is_some_and(|a| !wanted.as_str().is_some_and(|name| a.ready(name))) {
+            return Err(format!(
+                "`{wanted}` isn't ready. Check the decision and questions with `ask` before marking it done"
+            ));
+        }
         // Up to when this session has compared what they were told.
         let seen = compared["newest"].as_u64();
         let seen = seen.filter(|_| compared["in"] == ctx.session_id.as_str());
+        let seen_messages = compared["messages"].as_array().filter(|_| seen.is_some());
         let now = format_iso8601_utc(self.clock.now_ms());
-        if let Some(told) = self.told_about(&body, &wanted, seen)?
-            && seen < Some(told.newest)
+        if let Some(told) =
+            self.told_about(&body, &wanted, seen, seen_messages.map(Vec::as_slice))?
+            && told.unseen
         {
-            body["steps"][number - 1]["compared"] =
-                json!({"in": ctx.session_id, "newest": told.newest});
+            body["steps"][number - 1]["compared"] = json!({
+                "in": ctx.session_id, "newest": told.newest, "messages": told.messages
+            });
             body["updatedAt"] = json!(now);
-            let named = self.name_parts(&id, &mut body, false)?;
+            let named = self.name_parts(&id, &mut body, &|_| false)?;
             self.store
                 .cas_update(kind, &id, record.generation, &body)
                 .map_err(|e| e.to_string())?;
@@ -773,7 +849,7 @@ impl MemoryTools {
         } else {
             Value::Null
         };
-        let named = self.name_parts(&id, &mut body, false)?;
+        let named = self.name_parts(&id, &mut body, &|_| false)?;
         self.store
             .cas_update(kind, &id, record.generation, &body)
             .map_err(|e| e.to_string())?;
@@ -791,6 +867,9 @@ impl MemoryTools {
                 "{row} still says `{state}`{shared}. If all its work is finished, set it to \
                  `delivered` through Desk, with the proof as its evidence"
             ));
+        }
+        if open > 0 {
+            ask::annotate(&mut reply, &body);
         }
         self.card_updates(&mut reply, &body, &named);
         Ok(self.redacted_json(&reply))
@@ -861,6 +940,9 @@ impl MemoryTools {
             if !unfinished_ask(&body)
                 && let Keeper::Told(evidence) = keeper(&self.store, &self.bundle_root, kept_by)
             {
+                if !ask::task_told(&self.store, &body, kept_by) {
+                    return Err("the task must tell the original chat after the whole ask is agreed. Check it with `ask`".into());
+                }
                 return self.close_promise(&json!({
                     "id": id, "outcome": "kept", "note": evidence, "told": NOT_NEEDED
                 }));
@@ -880,12 +962,13 @@ impl MemoryTools {
             body["keptBy"] = json!(kept_by);
             reply["next"] = json!(unkept(&self.store, &self.bundle_root, &body));
         }
-        let named = self.name_parts(&id, &mut body, new)?;
+        let named = self.name_parts(&id, &mut body, &|_| new)?;
         body["updatedAt"] = json!(format_iso8601_utc(self.clock.now_ms()));
         self.store
             .cas_update(kind, &id, record.generation, &body)
             .map_err(|e| e.to_string())?;
         self.after_write();
+        ask::annotate(&mut reply, &body);
         self.card_updates(&mut reply, &body, &named);
         Ok(self.redacted_json(&reply))
     }
@@ -931,6 +1014,10 @@ impl MemoryTools {
             .map(|id| friend_json(&FriendRoster::load(&self.bundle_root).identity_for_turn(id)));
         let keeping = body["keptBy"].as_str().map(|by| {
             let (state, how) = match keeper(&self.store, &self.bundle_root, by) {
+                Keeper::Told(_) if !ask::task_told(&self.store, &body, by) => (
+                    "done",
+                    "the task didn't cover this agreement in the original chat".into(),
+                ),
                 Keeper::Told(evidence) => ("told", evidence),
                 Keeper::Done(evidence) => ("done", evidence),
                 Keeper::Working => ("working", format!("{by}, still under way")),
@@ -938,7 +1025,7 @@ impl MemoryTools {
             };
             json!({"by": by, "state": state, "how": how})
         });
-        Ok(Some(json!({
+        let mut shown = json!({
             "id": record.id,
             "lane": if kind == KIND_OBLIGATIONS_INNER { "inner" } else { "outward" },
             "kind": kind,
@@ -949,7 +1036,9 @@ impl MemoryTools {
             "friend": friend,
             "kept_by": keeping,
             "record": body,
-        })))
+        });
+        ask::annotate(&mut shown, &body);
+        Ok(Some(shown))
     }
 
     /// Closes a promise with its outcome. Closing a closed one corrects its outcome.
@@ -960,6 +1049,9 @@ impl MemoryTools {
             return Err(format!("`outcome` is {what}, not `{outcome}`"));
         }
         let (kind, record) = self.find_promise(input)?;
+        if outcome == "kept" && !ask::can_keep(&record.body) {
+            return Err("the whole ask isn't agreed or is waiting for answers. Check it with `ask` before closing as kept".into());
+        }
         let id = record.id.clone();
         let note = optional_str(input, "note")?;
         let now_ms = self.clock.now_ms();
@@ -1071,8 +1163,15 @@ impl MemoryTools {
         }
         let made = body["createdAt"].as_str();
         let made = made.and_then(|at| parse_iso8601_utc_ms(at).ok());
-        let theirs = |m: &Moment| self.in_their_chat(person, m);
-        let since = |m: &Moment| m.kind == MomentKind::Sent && made.is_none_or(|at| m.at_ms > at);
+        let ask = ask::Ask::read(body)?;
+        let mut chats = std::collections::BTreeMap::new();
+        let mut theirs = |m: &Moment| match &ask {
+            Some(ask) => ask.told_by(&self.store, m),
+            None => self.in_their_chat(person, m, &mut chats),
+        };
+        let since = |m: &Moment| {
+            m.kind == MomentKind::Sent && (ask.is_some() || made.is_none_or(|at| m.at_ms > at))
+        };
         let named = match given {
             Some(id) => self.store.moments_named(id, None),
             None => Ok(Vec::new()),
@@ -1082,7 +1181,9 @@ impl MemoryTools {
         let name = &person.name;
         let read = "read the two together: if it doesn't tell them, tell them now, then `close` \
                     this again with that message as `told`";
-        let words = body["words"].as_str().or_else(|| title(body));
+        let words = body["words"]
+            .as_str()
+            .or_else(|| if ask.is_none() { title(body) } else { None });
         let mut said = json!({"they_asked": words, "steps_left": steps_left(body)});
         if let Some(m) = named {
             said["you_sent"] = json!(m.text);
@@ -1090,17 +1191,14 @@ impl MemoryTools {
             body["told"] = json!(m.key);
             return Ok(said);
         }
-        let span = Span {
-            since: made.map(Mark::at),
-            own: true,
-            ..Span::default()
+        let sent = self.sent_candidates(ask.as_ref(), made)?;
+        let last = if let Some(ask) = &ask {
+            sent.into_iter()
+                .filter(|m| since(m) && theirs(m))
+                .max_by_key(|m| ask.delivered_at(&self.store, m))
+        } else {
+            sent.into_iter().find(|m| since(m) && theirs(m))
         };
-        let sent = self.store.timeline(&span).map_err(|e| e.to_string())?;
-        // One chat has many messages, so each chat is looked up once.
-        let mut chats = std::collections::BTreeMap::new();
-        let last = sent
-            .into_iter()
-            .find(|m| since(m) && *chats.entry(m.session.clone()).or_insert_with(|| theirs(m)));
         let why = given.map_or_else(
             || "no message is named as telling them".to_string(),
             |id| format!("`{id}` is not a message sent to {name} since this promise"),
@@ -1131,22 +1229,57 @@ impl MemoryTools {
             .filter(|f| f.kind.as_deref() != Some("agent"))
     }
 
-    /// Whether a message went to a chat `person` has written in. Agents speak for people over MCP.
-    fn in_their_chat(&self, person: &FriendRecord, m: &Moment) -> bool {
-        let Some((transport, conv)) = m.session.split_once(':') else {
-            return false;
-        };
-        let chat = conv.split_once('#').map_or(conv, |(chat, _)| chat);
-        let wrote = self.store.find_message(
-            &person.id,
-            None,
-            |transport, sender, tenant| {
-                let mut ids = person.external_ids.iter();
-                ids.any(|e| e.matches(transport, sender, tenant))
+    /// Legacy promises infer the recipient from chats the person has written in.
+    fn in_their_chat(
+        &self,
+        person: &FriendRecord,
+        m: &Moment,
+        chats: &mut std::collections::BTreeMap<String, bool>,
+    ) -> bool {
+        *chats.entry(m.session.clone()).or_insert_with(|| {
+            let Some((transport, conv)) = m.session.split_once(':') else {
+                return false;
+            };
+            let chat = conv.split_once('#').map_or(conv, |(chat, _)| chat);
+            let wrote = self.store.find_message(
+                &person.id,
+                None,
+                |transport, sender, tenant| {
+                    let mut ids = person.external_ids.iter();
+                    ids.any(|e| e.matches(transport, sender, tenant))
+                },
+                |_, payload| (payload["params"]["conversation_id"] == chat).then_some(()),
+            );
+            transport != "mcp" && matches!(wrote, Ok(Some(())))
+        })
+    }
+
+    fn sent_candidates(
+        &self,
+        ask: Option<&ask::Ask>,
+        made: Option<u64>,
+    ) -> Result<Vec<Moment>, String> {
+        let source = ask
+            .and_then(ask::Ask::request)
+            .and_then(|d| d.source.as_ref());
+        // A recovered delivery can retain an attempt timestamp from before the request.
+        let span = Span {
+            session: source.map(|s| s.session.as_str()),
+            since: if ask.is_none() {
+                made.map(Mark::at)
+            } else {
+                None
             },
-            |_, payload| (payload["params"]["conversation_id"] == chat).then_some(()),
-        );
-        transport != "mcp" && matches!(wrote, Ok(Some(())))
+            own: true,
+            ..Span::default()
+        };
+        Ok(self
+            .store
+            .timeline(&span)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|m| m.kind == MomentKind::Sent)
+            .collect())
     }
 
     /// What the person has been told about `step` since they asked: a step's own words can be met
@@ -1156,46 +1289,70 @@ impl MemoryTools {
         body: &Value,
         step: &Value,
         seen: Option<u64>,
+        seen_messages: Option<&[Value]>,
     ) -> Result<Option<ToldAbout>, String> {
         let Some(person) = self.asker(body) else {
             return Ok(None);
         };
-        let made = body["createdAt"].as_str();
-        let made = made.and_then(|at| parse_iso8601_utc_ms(at).ok());
+        let ask = ask::Ask::read(body)?;
+        let source = ask
+            .as_ref()
+            .and_then(ask::Ask::request)
+            .and_then(|d| d.source.as_ref());
+        let made = source.map(|s| s.at_ms).or_else(|| {
+            body["createdAt"]
+                .as_str()
+                .and_then(|at| parse_iso8601_utc_ms(at).ok())
+        });
+        let mut known: std::collections::BTreeSet<_> = seen_messages
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
         let about = telling_words(step.as_str().unwrap_or_default());
-        let span = Span {
-            since: made.map(Mark::at),
-            own: true,
-            ..Span::default()
-        };
-        let sent = self.store.timeline(&span).map_err(|e| e.to_string())?;
+        let sent = self.sent_candidates(ask.as_ref(), made)?;
         let mut chats = std::collections::BTreeMap::new();
-        let mut hits: Vec<(usize, Moment)> = (sent.into_iter())
-            .filter(|m| m.kind == MomentKind::Sent && made.is_none_or(|at| m.at_ms > at))
-            .map(|m| (shared_words(&about, &telling_words(&m.text)), m))
-            .filter(|(shared, m)| {
-                *shared > 0
-                    && *(chats.entry(m.session.clone()))
-                        .or_insert_with(|| self.in_their_chat(&person, m))
+        let mut hits: Vec<(usize, u64, Moment)> = (sent.into_iter())
+            .filter_map(|m| {
+                let at = match &ask {
+                    Some(ask) => ask.delivered_at(&self.store, &m),
+                    None => self
+                        .in_their_chat(&person, &m, &mut chats)
+                        .then_some(m.at_ms),
+                }?;
+                let shared = shared_words(&about, &telling_words(&m.text));
+                (shared > 0 && made.is_none_or(|made| at > made)).then_some((shared, at, m))
             })
             .collect();
-        let Some(newest) = hits.iter().map(|(_, m)| m.at_ms).max() else {
+        let Some((_, newest, latest)) = hits.iter().max_by_key(|(_, at, _)| *at) else {
             return Ok(None);
         };
-        // The newest is always among them: it can be what holds the step open.
-        hits.sort_by_key(|(shared, m)| {
-            let at = m.at_ms;
-            std::cmp::Reverse((at == newest, Some(at) > seen, *shared, at))
+        let (newest, newest_key) = (*newest, latest.key.clone());
+        let unseen = hits.iter().any(|(_, _, m)| !known.contains(m.key.as_str()));
+        // Keep the latest receipt and prioritize messages this session hasn't considered.
+        hits.sort_by_key(|(shared, at, m)| {
+            std::cmp::Reverse((
+                m.key == newest_key,
+                !known.contains(m.key.as_str()),
+                Some(*at) > seen,
+                *shared,
+                *at,
+            ))
         });
         hits.truncate(MAX_TOLD);
-        hits.sort_by_key(|(_, m)| m.at_ms);
+        known.extend(hits.iter().map(|(_, _, m)| m.key.clone()));
+        let messages = known.into_iter().collect();
+        hits.sort_by_key(|(_, at, _)| *at);
         let said: Vec<Value> = (hits.iter())
-            .map(|(_, m)| json!({"at": format_iso8601_utc(m.at_ms), "text": bounded_text(&m.text)}))
+            .map(|(_, at, m)| json!({"at": format_iso8601_utc(*at), "text": bounded_text(&m.text)}))
             .collect();
         let name = &person.name;
         Ok(Some(ToldAbout {
             said,
             newest,
+            messages,
+            unseen,
             next: format!(
                 "not ticked yet: compare what you told {name} with your `note`. If it gives them \
                  all of that, call `step` again the same way. If it gives them less or something \
@@ -1213,15 +1370,18 @@ struct ToldAbout {
     said: Vec<Value>,
     /// When the newest of them was sent.
     newest: u64,
+    messages: Vec<String>,
+    unseen: bool,
     next: String,
 }
 
-/// The words of `text` long enough to say what it is about.
+/// The case-insensitive words naming or describing a step.
 fn telling_words(text: &str) -> std::collections::BTreeSet<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        // 4: Copilot session on #4693, 2026-12-28, leaves out "the", "and", "to"; guess, not measured
-        .filter(|w| w.chars().count() >= 4)
-        .map(str::to_lowercase)
+    let apostrophe = |c| matches!(c, '\'' | '\u{2019}');
+    text.split(|c: char| !c.is_alphanumeric() && !apostrophe(c))
+        .map(|word| word.trim_matches(apostrophe))
+        .filter(|w| !w.is_empty())
+        .map(|word| word.to_lowercase().replace('\u{2019}', "'"))
         .collect()
 }
 
@@ -1230,11 +1390,63 @@ fn shared_words(
     about: &std::collections::BTreeSet<String>,
     text: &std::collections::BTreeSet<String>,
 ) -> usize {
+    fn base(word: &str) -> &str {
+        word.strip_suffix("'s").unwrap_or(word)
+    }
+    let subject = |word: &String| {
+        !matches!(
+            base(word),
+            "a" | "an"
+                | "and"
+                | "as"
+                | "at"
+                | "be"
+                | "by"
+                | "do"
+                | "for"
+                | "he"
+                | "i"
+                | "if"
+                | "in"
+                | "is"
+                | "it"
+                | "me"
+                | "my"
+                | "of"
+                | "on"
+                | "or"
+                | "so"
+                | "the"
+                | "to"
+                | "us"
+                | "we"
+                | "you"
+        )
+    };
+    if !about.iter().any(subject) {
+        return about
+            .iter()
+            .filter(|a| text.iter().any(|w| base(a) == base(w)))
+            .count();
+    }
+    let form = |word: &str, stem: &str| {
+        let stem = base(stem);
+        base(word).strip_prefix(stem).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "" | "s" | "es" | "ed" | "ing" | "ion" | "ions" | "ment" | "ments"
+            ) ||
+                // 4: Copilot, #3804, 2026-12-30: retain #4693's long-word matching,
+                // but not incidental short prefixes (tax/taxi). Existing heuristic, not measured.
+                (stem.chars().count() >= 4 && !suffix.starts_with('\''))
+        })
+    };
     let same = |a: &String| {
         text.iter()
-            .any(|w| w.starts_with(a.as_str()) || a.starts_with(w.as_str()))
+            .filter(|word| subject(word))
+            .any(|w| form(w.as_str(), a.as_str()) || form(a.as_str(), w.as_str()))
     };
-    about.iter().filter(|a| same(a)).count()
+    about.iter().filter(|a| subject(a) && same(a)).count()
 }
 
 /// Resolve a step against the original list. Retrying a label after one of two
@@ -1300,11 +1512,25 @@ fn steps(input: &Value) -> Result<Vec<Value>, String> {
         Value::Array(steps) => steps,
         _ => return Err("`steps` is a list of strings".into()),
     };
-    let step = |s: &Value| Some(json!({"step": bounded_text(s.as_str()?.trim()), "done": null}));
+    let step = |s: &Value| Some(json!({"step": s.as_str()?.trim(), "done": null}));
     // Some models fill every field, so a blank entry is no step.
     let named = |s: &&Value| s.as_str().is_none_or(|s| !s.trim().is_empty());
-    let steps = given.iter().filter(named).map(step).collect::<Option<_>>();
-    steps.ok_or_else(|| "each of `steps` is a few words".into())
+    let steps = given
+        .iter()
+        .filter(named)
+        .map(step)
+        .collect::<Option<Vec<_>>>()
+        .ok_or("each of `steps` is a few words")?;
+    let mut seen = std::collections::HashSet::new();
+    for s in &steps {
+        let name = s["step"].as_str().unwrap_or_default();
+        if !seen.insert(name) || name.chars().count() > MAX_MEMORY_TEXT_CHARS {
+            return Err(
+                "give each step a short, unique name so a decision covers exactly that step".into(),
+            );
+        }
+    }
+    Ok(steps)
 }
 
 impl ToolExecutor for MemoryTools {
@@ -1358,21 +1584,31 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask outlasting this turn, give their exact `words` and its `steps`; run any `card_updates` through Desk. Check the result, then finish each `step` by original number; the last closes it. `kept_by`, or `link` later, names a card or task. Delivery closes it only with no steps left. After a card is done, tell them, then `close`. `list` shows all open ones in full. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
+                "Track my `promise` or a person's ask. `open` with their whole `words`, why, steps and owners. An instruction is a `go` for exactly those steps; thinking aloud is `talking`. A reference never grants permission. `decide` updates the same ask. Gather facts first; `ask` checks past answers and attempts before asking, without sending. `link` work, mark each agreed `step` done by its original number or `close` with the true outcome. Apply `card_updates` via Desk. Delivery closes only with no steps left. `list` shows every open one. Tell the requester where they asked. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, finish a `step` of it, `link` it to the work that keeps it, `close` it, or `list` every open one with who has each step. If I've since sent them messages about a step, `step` first shows me those and leaves it open; call again to finish it."},
+                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` once. Use the same id to look up the `ask`, `decide`, finish a `step`, `link` or `close`. `list` every open one with its decision and who has each step. For an agreed step, newer relevant sent messages are shown first and leave it open; compare before calling again."},
                         "friend": {"type": "string", "description": "For `open`: who the promise is to; for `list`: only this person's. As a friend id, a `transport:handle`, or a name only one friend has."},
                         "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence; optional with `words`."},
-                        "words": {"type": "string", "description": "For `open`: what the person asked, copied exactly from a message they sent me."},
-                        "steps": {"type": "array", "items": {"type": "string"}, "description": "For `open` with `words`: each thing they asked for, in order. A few words each, or the exact id of a row that is already on the card in `kept_by`, e.g. [\"book-boat\", \"tell Sam\"]. Each one in words gets its own row there; the reply has the `card_updates` that add them. To show who has a step, put `Promise-Step: id#number` on its own line in the session brief or task/watch prompt."},
                         "step_number": {"type": "integer", "minimum": 1, "description": "For `step` or `link`: its original number, starting at 1, not its place among the steps left. For `step`, give the promise `id` and a `note` saying what was done."},
                         "step": {"type": "string", "description": "For `step` or `link`, instead of `step_number`: the exact words of a step with a unique name."},
+                        "words": {"type": "string", "description": "For `open` or `decide`: the person's complete message, including limits. Unmatched words on open are my reading only."},
+                        "state": {"type":"string","enum":["talking","go","later","stopped"],"description":"For `open` (default talking) or `decide`. Record what the person decided; a result or a reaction isn't a decision."},
+                        "why": {"type":"string","description":"For `open`: what they want to achieve."},
+                        "owners": {"type":"array","items":{"type":"string"},"description":"Whose thing or money this is. Name all owners on `open`, or on `decide` if not yet known. Use separate asks for different ownership."},
+                        "reversible": {"type":"boolean","description":"For `open`: true if any one co-owner can agree because the work can be undone. Otherwise all must agree."},
+                        "who": {"type":"string","description":"For `decide`: who said it, if not the requester."},
+                        "message": {"type":"string","description":"The source message id or journal key. Omit only for that person's latest message here."},
+                        "standing": {"type":"boolean","description":"For a standing go, name its original `message` and `words`."},
+                        "covers": {"type":"array","items":{"type":"string"},"description":"For `go`: only the exact unfinished step names agreed to. Exclude other ideas."},
+                        "needs": {"type":"array","description":"For `open` or `decide`: questions still to answer before starting. Once answered, give an empty list.","items":{"type":"object","required":["question","of","by","if_no_answer"],"properties":{"question":{"type":"string"},"of":{"type":"string"},"by":{"type":"string"},"if_no_answer":{"type":"string"}}}},
+                        "query": {"type":"string","description":"For `ask`: what to look up before asking, by default the request."},
+                        "steps": {"type": "array", "items": {"type": "string"}, "description": "Give each step a unique name on `open`, or on `decide` if there was no plan yet. A few words each, or the exact id of a row already on the card in `kept_by`, e.g. [\"book-boat\", \"tell Sam\"]. Each one in words gets its own row there; the reply has the `card_updates` that add them. To assign it, put `Promise-Step: id#number` on its own line in the session brief or task/watch prompt."},
                         "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`)."},
-                        "kept_by": {"type": "string", "description": "For `open` or `link`: a desk card's `track/slug` or a one-time scheduled task's id. To `link` one step, give `step_number` and track/slug#row. A task that sends to their chat closes the promise on delivery. One that only wakes you doesn't: tell them, then `close` it. While a row waits, end its Evidence with a sentence that says for what, and the now board says when it has happened: `waits for owner/repo#12` (closed, merged or not), `waits for owner/repo#12 to merge`, `waits for owner/repo#12 to be released in v2-*` (the pull request, and how its releases' tags start) or `waits for 2027-01-04`."},
-                        "id": {"type": "string", "description": "For `step`, `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
+                        "kept_by": {"type": "string", "description": "For `open` or `link`: a desk card's `track/slug` or a one-time scheduled task's id. To `link` one step, give `step_number` and track/slug#row. A task's original-chat delivery counts only after all remaining steps are agreed and no questions remain; it closes only with no steps left. One that only wakes you doesn't: tell them, then `close` it. While a row waits, end its Evidence with a sentence that says for what: `waits for owner/repo#12`, `waits for owner/repo#12 to merge`, `waits for owner/repo#12 to be released in v2-*` or `waits for 2027-01-04`. The now board reports when it has happened."},
+                        "id": {"type": "string", "description": "Except for `open`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "told": {"type": "string", "description": "For `close` as `kept`, and the last `step`: the id of the message that told them, or `not needed`. Without it the promise still closes, and the now board shows it as done, not told."},
                         "outcome": {"type": "string", "enum": OUTCOMES, "description": "For `close`: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown` (I cannot tell whether it was kept)."},
                         "note": {"type": "string", "description": "For `step` and `close`: what happened, in a sentence. `step` needs one."}
@@ -1386,7 +1622,9 @@ impl ToolExecutor for MemoryTools {
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
         let result = match call.name.as_str() {
-            "recall_memory" => self.recall_memory(&call.input, ctx),
+            "recall_memory" => self
+                .recall_memory(&call.input, ctx, None)
+                .map(|reply| self.redacted_json(&reply)),
             "track_promise" => self.track_promise(&call.input, ctx),
             other => Err(format!("unknown tool `{other}`")),
         };

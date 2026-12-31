@@ -1915,7 +1915,7 @@ fn a_no_reply_answer_is_silence_the_agent_was_told_about() {
     let [(id, name, args)] = next[1].tool_uses()[..] else {
         panic!("{next:?}")
     };
-    assert_eq!(name, "rest");
+    assert_eq!(name, ouro_core::turn::QUIET_MODEL_TOOL);
     assert!(
         args["reason"]
             .as_str()
@@ -1929,6 +1929,75 @@ fn a_no_reply_answer_is_silence_the_agent_was_told_about() {
         system.contains(&format!("reply with exactly {SILENT_REPLY}")),
         "{system}"
     );
+}
+
+#[test]
+fn quiet_guidance_uses_available_reply_routes_without_forcing_a_reply() {
+    struct NoSender;
+    impl ToolExecutor for NoSender {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            Vec::new()
+        }
+
+        fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+            panic!("the no-sender turn must not dispatch an external tool");
+        }
+    }
+
+    let step = AtomicUsize::new(0);
+    let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |req, _| {
+        assert!(!req.tools.iter().any(|tool| tool.name == "send_message"));
+        let quiet = req
+            .tools
+            .iter()
+            .find(|tool| tool.name == ouro_core::turn::QUIET_MODEL_TOOL)
+            .unwrap();
+        assert!(!quiet.description.contains("send_message"));
+        assert!(
+            quiet.description.find("you are listening").unwrap()
+                < quiet.description.find("NO_REPLY").unwrap()
+        );
+        if step.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::tool_use(
+                    "quiet",
+                    &quiet.name,
+                    json!({"reason":"listening as requested"}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        } else {
+            Ok(vec![
+                ModelEvent::TextDelta(
+                    "A catalogue lets customers browse, a basket holds their order, and collection means picking it up at the shop. Nothing has been built.".into(),
+                ),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    let daemon = Daemon::open(&root).unwrap().with_tools(Box::new(NoSender));
+    let quiet = daemon
+        .run_turn(
+            &TurnRequest::new("quiet-request", "Please just listen without replying."),
+            &model,
+        )
+        .unwrap();
+    assert_eq!(quiet.status, "completed");
+    assert!(ouro_core::is_silent_reply(&quiet.text));
+    assert!(quiet.rest.is_some());
+    let answer = daemon
+        .run_turn(
+            &TurnRequest::new("answer-request", "What would click and collect look like?"),
+            &model,
+        )
+        .unwrap();
+    assert_eq!(answer.status, "completed");
+    assert!(answer.text.contains("A catalogue lets customers browse"));
+    assert!(answer.text.contains("Nothing has been built"));
+    assert!(answer.rest.is_none());
+    assert_eq!(model.requests().len(), 2);
 }
 
 #[test]
