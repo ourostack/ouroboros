@@ -323,6 +323,32 @@ fn reconnects_after_host_drop_with_backoff() {
     assert!(client.counters().get("reconnects").copied().unwrap_or(0) >= 2);
 }
 
+/// The host came back while the client waits to try again, and the sense is about to stop.
+#[test]
+fn a_client_in_a_hurry_does_not_wait_out_its_backoff() {
+    let (host, connector) = MockHost::new("secret", Limits::default(), true);
+    let mut cfg = ClientConfig::new("voice", "secret", caps());
+    cfg.reconnect = ReconnectPolicy {
+        base: Duration::from_millis(500),
+        max: Duration::from_secs(3_600),
+    };
+    MockHost::refuse_next(&connector, 3);
+    let handler = Arc::new(Recorder::default());
+    let sink = Arc::new(MemorySink::default());
+    let client = SenseClient::start(cfg, Arc::new(connector), handler, sink);
+    let refused = || client.counters().get("reconnects").copied();
+    let end = std::time::Instant::now() + T;
+    while refused() < Some(3) {
+        assert!(std::time::Instant::now() < end, "never refused");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // It waits two seconds now.
+    client.hurry();
+    assert!(client.wait_connected(Duration::from_secs(1)));
+    assert!(host.is_connected());
+    client.shutdown();
+}
+
 /// A frozen daemon keeps its socket open and sends nothing. One built before daemons answered
 /// heartbeats sends nothing either, and stays connected.
 #[test]
