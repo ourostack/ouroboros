@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -1013,14 +1013,14 @@ impl MessagesTools {
             input[QUESTION] = json!(question);
             input[ASK] = json!(ask);
         }
-        let first_ms = self.clock.now_ms();
-        let mut last_ms = first_ms;
+        let first = next_turn();
+        let mut last;
         let mut reading = Reading::default();
         // Why each Mac that is done had no answer: asked again, it would read all over.
         let mut told = BTreeMap::new();
         let there = loop {
             let tool = For::ReadChat;
-            last_ms = self.clock.now_ms().max(last_ms);
+            last = next_turn();
             let there = match copies.ask_the_rest(tool, from, ctx.trust, &input, &mut told, cancel)
             {
                 Ok(said) => break Ok(said),
@@ -1036,22 +1036,22 @@ impl MessagesTools {
             }
         };
         let now_ms = self.clock.now_ms();
-        let took_from = |id: &str, name: &str, at_ms| FromMac {
+        let took_from = |id: &str, name: &str, turn| FromMac {
             id: id.into(),
             name: name.into(),
             ask: ask.clone(),
-            at_ms,
+            turn,
         };
         let mut used = used.lock().unwrap_or_else(PoisonError::into_inner);
         match there {
             Ok(((id, on), said)) => {
-                used.macs.push(took_from(&id, &on, last_ms));
+                used.macs.push(took_from(&id, &on, last));
                 Ok((on, said))
             }
             Err(there) => {
                 // One that asks which chat is meant names its chats. It may have said so first.
                 for u in there.iter().filter(|u| u.said && u.why.contains(CHOOSE)) {
-                    let from = u.machine.iter().map(|id| took_from(id, &u.name, first_ms));
+                    let from = u.machine.iter().map(|id| took_from(id, &u.name, first));
                     used.macs.extend(from);
                 }
                 if !reading.lost.is_empty() || any_missed(&there) {
@@ -1064,15 +1064,15 @@ impl MessagesTools {
     }
 
     /// Why what came from `kept` may not be given now, if so, and whether that may change without
-    /// another read. A Mac asked since `asked_ms`, when this ask began, has just checked.
+    /// another read. A Mac asked after this call's own `turn` has just checked.
     fn may_give(
         &self,
         kept: &Sources,
-        asked_ms: u64,
+        turn: u64,
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> Result<(), (String, bool)> {
-        for mac in kept.macs.iter().filter(|mac| mac.at_ms < asked_ms) {
+        for mac in kept.macs.iter().filter(|mac| mac.turn < turn) {
             let Some(copies) = self.copies.get() else {
                 return Err(("this Mac no longer knows your others".into(), false));
             };
@@ -1171,7 +1171,7 @@ impl ToolExecutor for MessagesTools {
         if far && call.input[MAY_GIVE] == true {
             return self.may_still_give(text(&call.input, ASK).unwrap_or_default());
         }
-        let asked_ms = self.clock.now_ms();
+        let turn = next_turn();
         let asker = match text(&call.input, QUESTION) {
             Some(question) if far => {
                 Asker::Far(question, text(&call.input, ASK).unwrap_or(question))
@@ -1202,7 +1202,7 @@ impl ToolExecutor for MessagesTools {
                 let failed = answer.is_err();
                 let kept = Kept::unpacked(answer.unwrap_or_else(|why| why));
                 // It may have waited here since a login, here or there, stopped letting this one in.
-                match self.may_give(&kept.from, asked_ms, ctx, cancel) {
+                match self.may_give(&kept.from, turn, ctx, cancel) {
                     Ok(()) => {}
                     Err((why, true)) => {
                         carry_on::keep_for(&asked, &ctx.session_id);
@@ -1251,6 +1251,13 @@ impl ToolExecutor for MessagesTools {
             "Still reading {what}, {so_far} s so far; nothing has gone wrong. {then}"
         ))
     }
+}
+
+/// A number above every one before it. A clock can stand still or go back, so it can't say which
+/// of two calls came first. Answers are kept only while Ouro runs, and so is this.
+fn next_turn() -> u64 {
+    static TURN: AtomicU64 = AtomicU64::new(1);
+    TURN.fetch_add(1, Ordering::SeqCst)
 }
 
 /// What a read came to, kept with whose leave it needs.

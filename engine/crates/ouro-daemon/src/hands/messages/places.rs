@@ -249,8 +249,8 @@ pub(super) struct FromMac {
     pub(super) name: String,
     /// The ask it answered.
     pub(super) ask: String,
-    /// When it was asked. It checks whose leave it needs after that.
-    pub(super) at_ms: u64,
+    /// The turn it was asked on, from `next_turn`. It checks whose leave it needs after that.
+    pub(super) turn: u64,
 }
 
 pub(super) type Used = Mutex<Sources>;
