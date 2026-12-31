@@ -16,7 +16,6 @@ use ouro_core::turn::ApprovalDisposition;
 use ouro_sense_sdk::{ComposedUi, OutboundParams};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
 use std::fmt::Display;
 
 /// Exact approval card identity carried across outbound journaling, delivery confirmation,
@@ -140,6 +139,11 @@ enum Card {
         min_trust: Trust,
         expires_at_ms: u64,
         ui: ComposedUi,
+        #[serde(default = "first_reply")]
+        first: usize,
+        /// Zero when none was kept, so it counts as open for as long as anything else.
+        #[serde(default)]
+        opened_at_ms: u64,
     },
 }
 
@@ -150,6 +154,11 @@ pub(super) struct Place {
     pub thread: Option<String>,
     /// The message its answer goes under.
     pub under: Option<String>,
+}
+
+/// The number a card's replies start at when none was kept.
+pub(super) fn first_reply() -> usize {
+    1
 }
 
 /// Approval changes who can authorize the tool, not whose message the turn answers.
@@ -282,6 +291,8 @@ impl Decisions<'_> {
             min_trust: p.min_trust,
             expires_at_ms: p.expires_at_ms,
             ui: pending.ui.clone(),
+            first: pending.first,
+            opened_at_ms: pending.opened_at_ms,
         })?;
         Ok(())
     }
@@ -380,6 +391,25 @@ impl Decisions<'_> {
         Ok(Some(serde_json::from_value(raw)?))
     }
 
+    /// The answers to cards in a chat whose turns aren't settled: running, or waiting to go on.
+    /// Each comes with its turn's key.
+    pub fn in_progress(
+        &self,
+        transport: &str,
+        conversation: &str,
+    ) -> Result<Vec<(String, Approved)>> {
+        let turns = &self.0;
+        let answers = turns.unsettled_turns_with(transport, conversation, &fact("turn", ""))?;
+        answers
+            .into_iter()
+            .filter(|(_, raw)| raw["kind"] != "choice")
+            .map(|(key, raw)| {
+                let Decided::Approval(approved) = serde_json::from_value(raw)?;
+                Ok((key, approved))
+            })
+            .collect()
+    }
+
     /// Records that the turn `turn_key` is about to invoke `runner.resume` for its approval.
     /// Written before `runner.resume` runs so a crash between checkpoint consumption and
     /// [`Self::resumed`] is distinguishable on recovery. The first record stands.
@@ -442,14 +472,16 @@ impl Decisions<'_> {
     }
 
     /// The cards still open at `now_ms`, read from the first card not yet settled. On the way,
-    /// it settles the cards that expired, an approval a newer one in its conversation replaced,
+    /// it settles the cards that expired, an approval a newer card in its conversation replaced,
     /// and any card that no longer reads back, then moves the settled mark up to the first card
-    /// still open.
-    pub fn restore(&self, now_ms: u64) -> Result<Restored> {
+    /// still open. A card that expired after another request still waiting in its conversation was
+    /// made stays, since a word may be for it until the chat hears so. `asked` says whether one
+    /// of a job's, made before a time, waits there.
+    pub fn restore(&self, now_ms: u64, asked: impl Fn(&str, u64) -> bool) -> Result<Restored> {
         let last = self.0.counter(OPENED)?;
         let settled = self.0.counter(SETTLED)?;
-        let mut approvals: HashMap<String, PendingApproval> = HashMap::new();
-        let mut stale = Vec::new();
+        let mut approvals: Vec<(String, PendingApproval)> = Vec::new();
+        let (mut stale, mut ran_out) = (Vec::new(), Vec::new());
         for id in settled.saturating_add(1)..=last {
             if self.0.side_effect_payload(&fact("closed", id))?.is_some() {
                 continue;
@@ -470,7 +502,9 @@ impl Decisions<'_> {
                     min_trust,
                     expires_at_ms,
                     ui,
-                }) if expires_at_ms > now_ms => {
+                    first,
+                    opened_at_ms,
+                }) => {
                     let delivered = self.is_delivered(id, &checkpoint_id, &digest, &out_key)?;
                     let pending = PendingApproval {
                         id,
@@ -485,26 +519,48 @@ impl Decisions<'_> {
                             expires_at_ms,
                         },
                         ui,
+                        first,
+                        opened_at_ms,
                         delivered,
                     };
-                    if let Some(older) = approvals.insert(conversation, pending) {
-                        stale.push((older.id, "replaced"));
+                    if pending.expired(now_ms) {
+                        ran_out.push((conversation, pending));
+                        continue;
                     }
+                    approvals.retain(|(chat, older)| {
+                        let replaced = *chat == conversation
+                            && (pending.replaces(older) || pending.shares_numbers(older));
+                        if replaced {
+                            stale.push((older.id, "replaced"));
+                        }
+                        !replaced
+                    });
+                    approvals.push((conversation, pending));
                 }
-                Ok(_) => stale.push((id, "expired")),
                 Err(_) => stale.push((id, "unreadable")),
             }
         }
+        let (kept, gone): (Vec<_>, Vec<_>) = ran_out.into_iter().partition(|(chat, old)| {
+            let until = old.prompt.expires_at_ms;
+            asked(chat, until)
+                || approvals.iter().any(|(live_in, live)| {
+                    live_in == chat
+                        && live.opened_at_ms < until
+                        && !live.replaces(old)
+                        && !live.shares_numbers(old)
+                })
+        });
+        stale.extend(gone.iter().map(|(_, card)| (card.id, "expired")));
+        approvals.extend(kept);
+        approvals.sort_by_key(|(_, card)| card.id);
         for (id, reason) in &stale {
             self.close(*id, reason)?;
         }
-        let first_open = approvals.values().map(|p| p.id).min();
+        let first_open = approvals.first().map(|(_, p)| p.id);
         let now_settled = first_open.map_or(last, |id| id.saturating_sub(1));
         if now_settled > settled {
             self.0.incr_counter(SETTLED, now_settled - settled)?;
         }
-        let mut approvals: Vec<(String, PendingApproval)> = approvals.into_iter().collect();
-        approvals.sort_by_key(|(_, p)| p.id);
         Ok(Restored {
             approvals,
             settled: stale.len(),

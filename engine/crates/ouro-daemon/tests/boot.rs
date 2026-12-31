@@ -653,6 +653,107 @@ fn a_consequential_tool_waits_for_a_digest_bound_approval_then_resumes() {
     );
 }
 
+fn answer_to(approval: &Value, approved: bool) -> ApprovalAnswer {
+    ApprovalAnswer {
+        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+        digest: approval["digest"].as_str().unwrap().into(),
+        approved,
+        actor_trust: Trust::Family,
+    }
+}
+
+/// A guest reads what people said in the chat, but not the call it led to or that it waits.
+fn assert_not_told_of_the_call(heard: &str) {
+    for private in ["Waiting for approval", "called `wire_money`", "tool_use"] {
+        assert!(!heard.contains(private), "{heard}");
+    }
+}
+
+#[test]
+fn an_approval_answered_after_another_message_still_settles_its_call_once() {
+    for approved in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = synthetic_bundle(dir.path(), &agent(json!({})));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let d = Daemon::open(&root)
+            .unwrap()
+            .with_tools(Box::new(Danger(ran.clone())));
+        let mut req = TurnRequest::new("s3", r#"/tool wire_money {"amount":5}"#);
+        req.trust = Trust::Family;
+        let approval = d.run_turn(&req, &SyntheticModel).unwrap().approval.unwrap();
+
+        let model = Heard(Mutex::new(String::new()));
+        let mut meanwhile = TurnRequest::new("s3", "is it raining?");
+        meanwhile.trust = Trust::Family;
+        let reply = d.run_turn(&meanwhile, &model).unwrap();
+        assert_eq!(reply.status, "completed");
+        let heard = model.0.lock().unwrap().clone();
+        assert!(
+            heard.contains("Waiting for approval: the `wire_money` call"),
+            "{heard}"
+        );
+        let mut guest = TurnRequest::new("s3", "anything new?");
+        guest.trust = Trust::Acquaintance;
+        d.run_turn(&guest, &model).unwrap();
+        let heard = model.0.lock().unwrap().clone();
+        assert_not_told_of_the_call(&heard);
+
+        let answer = answer_to(&approval, approved);
+        assert!(d.resume(&req, &answer, &Stopped).is_err());
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "a stopped turn runs nothing");
+        let done = d.resume(&req, &answer, &model).unwrap();
+        assert_eq!(done.status, "completed");
+        assert_eq!(ran.load(Ordering::SeqCst), usize::from(approved));
+        let heard = model.0.lock().unwrap().clone();
+        assert!(heard.contains("is it raining?"), "{heard}");
+        assert!(d.resume(&req, &answer, &model).is_err(), "single use");
+        assert_eq!(ran.load(Ordering::SeqCst), usize::from(approved));
+
+        // The moved step still belongs to the trust that asked for it.
+        d.run_turn(&guest, &model).unwrap();
+        let heard = model.0.lock().unwrap().clone();
+        assert_not_told_of_the_call(&heard);
+        d.run_turn(&meanwhile, &model).unwrap();
+        let heard: Vec<Value> = serde_json::from_str(&model.0.lock().unwrap()).unwrap();
+        let last = heard.last().unwrap().to_string();
+        assert!(!last.contains("Waiting for approval"), "{last}");
+    }
+}
+
+#[test]
+fn two_calls_waiting_in_one_session_are_answered_in_either_order() {
+    for order in [[0, 1], [1, 0]] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = synthetic_bundle(dir.path(), &agent(json!({})));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let d = Daemon::open(&root)
+            .unwrap()
+            .with_tools(Box::new(Danger(ran.clone())));
+        let asks = [5, 7].map(|amount| {
+            let text = format!(r#"/tool wire_money {{"amount":{amount}}}"#);
+            let req = TurnRequest::new("s3", &text);
+            let approval = d.run_turn(&req, &SyntheticModel).unwrap().approval.unwrap();
+            (req, answer_to(&approval, true))
+        });
+        for (done, i) in order.into_iter().enumerate() {
+            let (req, answer) = &asks[i];
+            let model = Heard(Mutex::new(String::new()));
+            let report = d.resume(req, answer, &model).unwrap();
+            assert_eq!(report.status, "completed", "{order:?}");
+            // It goes on knowing whether the other call still waits.
+            let heard: Vec<Value> = serde_json::from_str(&model.0.lock().unwrap()).unwrap();
+            let last = heard.last().unwrap().to_string();
+            assert_eq!(last.contains("Waiting for approval"), done == 0, "{last}");
+            let mut guest = TurnRequest::new("s3", "anything new?");
+            guest.trust = Trust::Acquaintance;
+            d.run_turn(&guest, &model).unwrap();
+            let heard = model.0.lock().unwrap().clone();
+            assert_not_told_of_the_call(&heard);
+            assert_eq!(ran.load(Ordering::SeqCst), done + 1, "{order:?}");
+        }
+    }
+}
+
 /// The model of a turn stopped while it waited to start.
 struct Stopped;
 

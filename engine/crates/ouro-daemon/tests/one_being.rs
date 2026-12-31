@@ -11,9 +11,11 @@
 //! taps it with `steer_session`; the group's turn sees the hold before its next step.
 
 use ouro_arc::{InboundEvent, SideEffectAttempt};
+use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelExecutor,
-    ModelRequest, ModelStream, Trust,
+    CancelToken, Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelExecutor,
+    ModelRequest, ModelStream, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+    Trust,
 };
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::{TURN_CONTEXT_CLOSE, turn_context_of};
@@ -1907,6 +1909,71 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
         );
     });
     assert!(board(Trust::Family).contains("nobody linked: #1 finish; on site/launch [launch]"));
+}
+
+/// A tool that only runs once someone approves it.
+struct Deploy;
+
+impl ToolExecutor for Deploy {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new("deploy", "Deploy the site.", json!({"type": "object"}))
+                .with_effect(Effect::Consequential, true),
+        ]
+    }
+
+    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        ToolOutcome::ok("deployed")
+    }
+}
+
+#[test]
+fn a_session_keeps_its_step_when_its_call_is_approved_after_another_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(clock.clone())
+        .with_tools(Box::new(Deploy));
+    let ask = json!({"status": "asked", "words": "do the launch", "keptBy": "site/launch",
+        "steps": [{"step": "finish", "done": null}], "createdAt": "2026-12-20T10:00:00Z",
+        "origin": {"friendId": "friend-owner"}});
+    let arc = d.arc_store().unwrap();
+    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "launch", &ask)
+        .unwrap();
+    let family = |session: &str, text: &str| {
+        let mut req = TurnRequest::new(session, text);
+        req.trust = Trust::Family;
+        req
+    };
+    let lane = family("props", "/tool deploy {}\nPromise-Step: launch#1");
+    let waiting = d.run_turn(&lane, &SyntheticModel).unwrap();
+    let approval = waiting.approval.unwrap();
+    let answer = ApprovalAnswer {
+        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+        digest: approval["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    // A turn's key holds its time, so at the same moment this would repeat the first message.
+    clock.advance(MIN);
+    let later = d
+        .run_turn(&family("props", "is it raining?"), &SyntheticModel)
+        .unwrap();
+    assert!(later.text.contains("is it raining?"), "{}", later.text);
+
+    let (model, started, release) = drafting();
+    std::thread::scope(|s| {
+        let turn = s.spawn(|| d.resume(&lane, &answer, &model));
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
+        let observer = Recording(Mutex::new(Vec::new()));
+        d.run_turn(&family("cli", "hi"), &observer).unwrap();
+        let seen = turn_context(&observer.0.lock().unwrap()[0]);
+        release.send(()).unwrap();
+        turn.join().unwrap().unwrap();
+        assert!(seen.contains("session props: #1 finish"), "{seen}");
+    });
 }
 
 /// A person should not have to ask which part of their request fell through.
