@@ -2913,9 +2913,8 @@ fn a_job_made_beside_a_busy_chat_asks_in_that_chat() {
     assert_eq!(world.outbox.wait_for(1)[0].0, "ari");
 }
 
-#[test]
-fn a_cancelled_job_asks_nothing_more_and_never_goes_on() {
-    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+/// The chat that made the job `dinner` cancels it.
+fn cancel_dinner(world: &World, clock: &Arc<ouro_core::ManualClock>) {
     let store = world.daemon.arc_store().unwrap();
     let tools = ouro_daemon::ScheduleTools::new(store.into(), clock.clone());
     let ctx = ToolContext {
@@ -2933,6 +2932,12 @@ fn a_cancelled_job_asks_nothing_more_and_never_goes_on() {
     };
     let done = tools.execute(&call, &ctx);
     assert!(!done.is_error, "{done:?}");
+}
+
+#[test]
+fn a_cancelled_job_asks_nothing_more_and_never_goes_on() {
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    cancel_dinner(&world, &clock);
     let before = world.job_said("dinner");
     scheduler.tick();
     assert_eq!(world.waiting(), 0);
@@ -3081,26 +3086,33 @@ fn a_job_whose_daemon_stopped_during_the_approved_call_goes_on() {
 }
 
 /// A job's turn went on after the yes, and its daemon stopped: while it ran when `running`, else
-/// once it had failed. The next daemon goes on with that same turn, whose model first fails
-/// `fails` more times, and nothing else runs or tells of it.
-fn check_stopped_as_it_went_on(running: bool, fails: usize) {
+/// once it had failed. Its model fails as often as the count says, and the job asked with the id.
+fn stopped_as_it_went_on(
+    running: bool,
+) -> (
+    World,
+    Arc<ouro_core::ManualClock>,
+    ouro_daemon::BackgroundScheduler,
+    Arc<AtomicUsize>,
+    String,
+) {
     let (world, clock) = World::at_send_time();
     let left = Arc::new(AtomicUsize::new(usize::MAX));
     let scheduler = jobs_made_in("imessage:ari", &["dinner"], &world, &clock, left.clone());
     let store = world.daemon.arc_store().unwrap();
     let id = store.list_approvals(None).unwrap()[0].id.clone();
-    let turn = |round: u32| {
-        let turn = store.turn_attempt(&format!("asks_owed:{id}:{round}"));
+    let turn = || {
+        let turn = store.turn_attempt(&format!("asks_owed:{id}:0"));
         turn.unwrap().map(|t| t.status)
     };
     world.ari_says("approve 101");
     for _ in 0..4 {
-        if turn(0).is_none() {
+        if turn().is_none() {
             scheduler.tick();
             clock.advance(60 * 60 * 1000);
         }
     }
-    assert_eq!(turn(0), Some(ouro_arc::TurnStatus::Pending));
+    assert_eq!(turn(), Some(ouro_arc::TurnStatus::Pending));
 
     // As the daemon that ran it left it.
     let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&world.root)).unwrap();
@@ -3119,7 +3131,18 @@ fn check_stopped_as_it_went_on(running: bool, fails: usize) {
         );
         assert_eq!(changed.unwrap(), 1);
     }
+    (world, clock, scheduler, left, id)
+}
 
+/// The next daemon goes on with that same turn, whose model first fails `fails` more times, and
+/// nothing else runs or tells of it.
+fn check_stopped_as_it_went_on(running: bool, fails: usize) {
+    let (world, clock, scheduler, left, id) = stopped_as_it_went_on(running);
+    let store = world.daemon.arc_store().unwrap();
+    let turn = |round: u32| {
+        let turn = store.turn_attempt(&format!("asks_owed:{id}:{round}"));
+        turn.unwrap().map(|t| t.status)
+    };
     left.store(fails, Ordering::SeqCst);
     let resumed = world.daemon.interrupted_turns().unwrap();
     assert!(resumed.is_empty(), "run beside the scheduler: {resumed:?}");
@@ -3152,6 +3175,20 @@ fn a_job_cut_off_as_it_went_on_that_then_fails_is_finished_once() {
 #[test]
 fn a_job_that_failed_before_its_daemon_stopped_is_finished_once() {
     check_stopped_as_it_went_on(false, 0);
+}
+
+#[test]
+fn a_job_cancelled_after_a_restart_cut_it_off_never_goes_on() {
+    let (world, clock, scheduler, left, _) = stopped_as_it_went_on(true);
+    left.store(0, Ordering::SeqCst);
+    assert!(world.daemon.interrupted_turns().unwrap().is_empty());
+    cancel_dinner(&world, &clock);
+    scheduler.tick();
+    let resumed = world.daemon.interrupted_turns().unwrap();
+    assert!(resumed.is_empty(), "run at the next start: {resumed:?}");
+    clock.advance(60 * 60 * 1000);
+    scheduler.tick();
+    assert!(!world.job_said("dinner").contains("Done with the table."));
 }
 
 #[test]

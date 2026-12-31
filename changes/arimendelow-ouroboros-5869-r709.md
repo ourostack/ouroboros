@@ -1,1 +1,1 @@
-If Ouro restarts while a scheduled job is going on after your yes or no, the job goes on once. Before, if that attempt failed, the agent could be told the job was over while the job was also run again.
+If Ouro restarts while a scheduled job is going on after its question was answered or ran out of time, only the scheduler goes on with it. Before, if that attempt failed, the agent could be told the job was over while the job was also run again. A job you cancel after such a restart stays cancelled.
