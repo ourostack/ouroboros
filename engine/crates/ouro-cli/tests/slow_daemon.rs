@@ -301,6 +301,13 @@ fn a_refusal_is_printed_before_it_is_counted() {
     }
 }
 
+/// Records this process as the agent's daemon, listening at `addr`.
+fn record_own_daemon(root: &Path, addr: &str) {
+    let desc = json!({"pid": std::process::id(), "addr": addr, "token": "t",
+        "agent": "slow-daemon-test", "started_at_ms": 1});
+    std::fs::write(root.join("state/daemon.json"), desc.to_string()).unwrap();
+}
+
 #[test]
 fn failed_status_is_counted_after_the_answer() {
     for (status_code, body, problem, json_mode) in [
@@ -325,7 +332,7 @@ fn failed_status_is_counted_after_the_answer() {
             .unwrap();
         let root = bundle_in(dir.path());
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        record_daemon(&root, &server.server_addr().to_string());
+        record_own_daemon(&root, &server.server_addr().to_string());
         let (sent, received) = std::sync::mpsc::channel();
         let daemon = std::thread::spawn(move || {
             while let Some(mut request) = server.recv_timeout(Duration::from_secs(3)).unwrap() {
@@ -419,7 +426,7 @@ fn failed_local_status_is_counted_when_daemon_is_slow() {
     db.execute_batch("BEGIN EXCLUSIVE; CREATE TABLE boot(x);")
         .unwrap();
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    record_daemon(&root, &server.server_addr().to_string());
+    record_own_daemon(&root, &server.server_addr().to_string());
     let (sent, received) = std::sync::mpsc::channel();
     let daemon = std::thread::spawn(move || {
         while let Some(mut request) = server.recv_timeout(Duration::from_secs(10)).unwrap() {
@@ -481,7 +488,7 @@ fn failed_status_does_not_wait_for_a_slow_usage_reply() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle_in(dir.path());
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    record_daemon(&root, &server.server_addr().to_string());
+    record_own_daemon(&root, &server.server_addr().to_string());
     let daemon = std::thread::spawn(move || {
         while let Some(request) = server.recv_timeout(Duration::from_secs(3)).unwrap() {
             match request.url() {
@@ -590,7 +597,7 @@ fn slow_daemon_counts_a_successful_local_status() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle_in(dir.path());
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    record_daemon(&root, &server.server_addr().to_string());
+    record_own_daemon(&root, &server.server_addr().to_string());
     let (sent, received) = std::sync::mpsc::channel();
     let daemon = std::thread::spawn(move || {
         while let Some(mut request) = server.recv_timeout(Duration::from_secs(5)).unwrap() {
