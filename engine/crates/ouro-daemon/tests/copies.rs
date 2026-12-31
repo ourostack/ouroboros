@@ -17,8 +17,8 @@ use ouro_core::{
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
-    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health,
-    left_lock, report, report_at, turn_of,
+    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
+    report_at, turn_of,
 };
 use ouro_daemon::sense_bridge::{DaemonTurnRunner, host_config_from_daemon};
 use ouro_daemon::senses::peers;
@@ -653,19 +653,15 @@ mod left_lock {
     }
 
     #[test]
-    fn an_old_one_on_its_own_note_is_removed_and_the_due_task_starts() {
+    fn an_old_lock_is_not_removed_just_because_a_fetch_fails() {
         let w = World::new();
         let (a, b) = (w.start("mini"), w.start("studio"));
         a.remind("bins", T0 + 10 * MINUTE);
         w.pass(2 * MINUTE, &[&a, &b]);
         let lock = leave(&w, "mini", Duration::from_secs(60 * 60));
-        // What doctor names until the daemon reads the notes again.
-        let named = "state/copies.git/refs/ouro/copies/mini.lock";
-        assert_eq!(left_lock(&w.root("mini")).as_deref(), Some(named));
         w.pass(9 * MINUTE, &[&a, &b]);
-        assert!(!lock.exists());
-        assert_eq!(left_lock(&w.root("mini")), None);
-        assert!(a.copies.observing(), "the notes are read again");
+        assert!(lock.exists());
+        assert!(!a.copies.observing());
         assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 0));
     }
 
@@ -679,25 +675,8 @@ mod left_lock {
         let lock = leave(&w, "mini", Duration::ZERO);
         w.pass(9 * MINUTE, &[&a, &b]);
         assert!(lock.exists());
-        assert_eq!(left_lock(&w.root("mini")), None);
         assert!(!a.copies.observing(), "every read of the notes fails");
         assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 0));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn none_is_removed_through_a_link_to_another_repository() {
-        let w = World::new();
-        let (a, b) = (w.start("mini"), w.start("studio"));
-        w.pass(2 * MINUTE, &[&a, &b]);
-        let repo = w.root("mini").join("state/copies.git");
-        let other = w.root("mini").join("state/other.git");
-        std::fs::rename(&repo, &other).unwrap();
-        std::os::unix::fs::symlink(&other, &repo).unwrap();
-        let lock = leave(&w, "mini", Duration::from_secs(60 * 60));
-        assert_eq!(left_lock(&w.root("mini")), None);
-        w.pass(2 * MINUTE, &[&a, &b]);
-        assert!(lock.exists());
     }
 }
 

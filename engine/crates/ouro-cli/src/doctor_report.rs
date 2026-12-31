@@ -251,10 +251,6 @@ pub(super) fn report_with(
     if !copies_line(&copies).ok {
         data["ok"] = json!(false);
     }
-    if let Some(lock) = ouro_daemon::heart::copies::left_lock(daemon.bundle().root()) {
-        data["ok"] = json!(false);
-        data["copies_lock"] = json!(lock);
-    }
     if teams_bot_line(&copies).is_some_and(|line| !line.ok) {
         data["ok"] = json!(false);
     }
@@ -1333,24 +1329,6 @@ fn waiting_line(waiting: &Value) -> Option<Line> {
         problem: Some(problem.into()),
         ..Line::default()
     })
-}
-
-/// `line`, red and with the fix for it when a lock a git left behind is in the way of the notes.
-fn past_lock(mut line: Line, lock: &Value) -> Line {
-    let Some(lock) = lock.as_str() else {
-        return line;
-    };
-    line.ok = false;
-    line.says = format!(
-        "a git that died left `{lock}` in the bundle, so git can't update that note. {}",
-        line.says
-    );
-    line.fix = Some(format!(
-        "delete `{lock}` in the bundle; a running daemon also removes it once a fetch fails on it (`ouro-v2 up` if it isn't running)"
-    ));
-    line.actor = Some("agent-runnable".into());
-    line.problem.get_or_insert_with(|| "copies_lock".into());
-    line
 }
 
 /// The `copies` line: when each copy of the agent was last heard from and last started a turn,
@@ -2740,13 +2718,10 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         out.push(peers_line(&data["peers"]));
     }
     if data["copies"].is_array() || data["copies"].is_object() {
-        out.push(past_lock(
-            copies_line(&data["copies"]),
-            &data["copies_lock"],
-        ));
+        out.push(copies_line(&data["copies"]));
         out.extend(teams_bot_line(&data["copies"]));
     }
-    out.extend(waiting_line(&data["waiting"]).map(|line| past_lock(line, &data["copies_lock"])));
+    out.extend(waiting_line(&data["waiting"]));
 
     for d in diagnostics
         .iter()
@@ -4776,24 +4751,6 @@ for line in sys.stdin:
             assert!(line.says.starts_with(work), "{}", line.says);
             assert!(line.fix.as_ref().unwrap().contains(fix));
             assert_eq!(line.problem.as_deref(), Some(why));
-        }
-    }
-
-    #[test]
-    fn a_left_lock_is_named_with_its_fix_on_the_lines_it_breaks() {
-        let mut d = data();
-        d["copies"] = json!([{"name": "mini", "host": "h1", "here": true, "alive": true,
-            "seen_s_ago": 5}, {"name": "studio", "host": "h2", "alive": true, "seen_s_ago": 9}]);
-        d["waiting"] = json!([{"what": "task", "title": "Bins", "home": "studio",
-            "why": "notes_out_of_reach"}]);
-        let lock = "state/copies.git/refs/ouro/copies/m.lock";
-        d["copies_lock"] = json!(lock);
-        let all = lines(&d);
-        for area in ["copies", "waiting"] {
-            let line = all.iter().find(|l| l.area == area).unwrap();
-            assert!(!line.ok && line.says.contains(lock), "{}", line.says);
-            let fix = line.fix.as_ref().unwrap();
-            assert!(fix.starts_with(&format!("delete `{lock}`")), "{fix}");
         }
     }
 
