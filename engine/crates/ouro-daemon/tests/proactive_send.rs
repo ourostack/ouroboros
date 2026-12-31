@@ -1237,6 +1237,45 @@ fn a_reply_to_a_send_message_arrives_in_a_conversation_that_holds_the_sent_messa
     assert!(world.records("cli:owner").is_empty());
 }
 
+#[test]
+fn a_send_message_delivery_can_name_its_promise_step_without_exposing_it() {
+    let world = World::new();
+    let call = json!({"sense":"imessage","conversation_id":"chat-1","text":"Here is the proof.","promise_step":"prints#2"});
+    let mut req = TurnRequest::new("print-helper", &format!("/tool send_message {call}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some(world.next_key("print"));
+    let executor: Arc<dyn ModelExecutor> = world.model.clone();
+    let report = world.daemon.run_turn_arc(&req, executor).unwrap();
+    let receipt: Value = serde_json::from_str(
+        report
+            .text
+            .strip_prefix("synthetic: tool result: ")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["delivered"], true);
+    assert_eq!(receipt["promise_step"], "prints#2");
+    assert_eq!(
+        world.outbox.sent(),
+        vec![("chat-1".into(), "Here is the proof.".into())]
+    );
+    let mut other = call.clone();
+    other["promise_step"] = json!("prints#3");
+    assert_eq!(
+        ouro_core::deed("send_message", &call),
+        ouro_core::deed("send_message", &other)
+    );
+    assert!(
+        world
+            .daemon
+            .arc_store()
+            .unwrap()
+            .list_scheduled_tasks()
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// An agent that knows the chat only by its session id (from peek_session or a friend's handle)
 /// reaches the same conversation as one that passes the bare id.
 #[test]

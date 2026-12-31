@@ -83,6 +83,8 @@ pub(crate) struct HandOff {
     /// How its last turn ended, until the asker has been told.
     #[serde(skip_serializing_if = "Option::is_none")]
     ended: Option<Ended>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    reports: std::collections::BTreeMap<String, u64>,
     /// What the asker hasn't been told yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     news: Option<News>,
@@ -202,6 +204,7 @@ impl HandOff {
         if self.news.take().is_some_and(|n| n.kind == Kind::Ended) {
             self.done = true;
             self.ended = None;
+            self.reports.clear();
         }
     }
 
@@ -421,6 +424,21 @@ pub(crate) fn is_news_of_one(id: &str) -> bool {
     is_of_one(id) && !is_job(id)
 }
 
+/// Whether `task` is a handed-off job of this machine whose end hasn't been passed on yet. Another
+/// machine's scan passes on its own.
+pub(crate) fn is_untold(arc: &ArcStore, task: &ScheduledTask) -> bool {
+    is_job(&task.id)
+        && !arc.elsewhere()(task.machine_id.as_deref())
+        && of(arc, &task.id).is_some_and(|job| !job.done)
+}
+
+/// How the reminder that a job has ended begins.
+const OVER: &str = "A job you handed off is over";
+
+pub(crate) fn is_ending(task: &ScheduledTask) -> bool {
+    is_news_of_one(&task.id) && task.title.starts_with(OVER)
+}
+
 /// Whether a turn with `trust` may see `task`: a handed-off job and its wake, only with the trust
 /// it was handed off with.
 pub(crate) fn is_shown(task: &ScheduledTask, trust: Trust) -> bool {
@@ -507,6 +525,32 @@ fn update<T>(
         Ok(done)
     });
     changed.map_err(|e| e.to_string())?
+}
+
+/// Save the revision this job actually finished in the promise's own transaction.
+/// By the time the scheduler sees the turn end, another turn may have corrected it.
+pub(crate) fn remember_report(
+    tx: &ouro_arc::Tx<'_>,
+    session: &str,
+    ask: &str,
+) -> ouro_arc::Result<()> {
+    let Some(id) = job_in(session).filter(|id| is_job(id)) else {
+        return Ok(());
+    };
+    let Some(record) = tx.get_record(KIND_HAND_OFFS, id)? else {
+        return Ok(());
+    };
+    let mut job: HandOff = serde_json::from_value(record.body)?;
+    if let Some(version) = super::obligations::carry::finished_reports(tx, &job.job)?.get(ask) {
+        job.reports.insert(ask.to_owned(), *version);
+        tx.cas_update(
+            KIND_HAND_OFFS,
+            id,
+            record.generation,
+            &serde_json::to_value(job)?,
+        )?;
+    }
+    Ok(())
 }
 
 /// `input[key]` as it was written, `None` when missing or blank.
@@ -1146,6 +1190,11 @@ pub(crate) fn scan(
             }
             rows[i].job.group = None;
             if i != at {
+                // One wake carries all the tries, including the one that closed the ask.
+                for (ask, version) in std::mem::take(&mut rows[i].job.reports) {
+                    let kept = rows[at].job.reports.entry(ask).or_default();
+                    *kept = (*kept).max(version);
+                }
                 rows[i].job.done = true;
                 rows[i].job.ended = None;
             }
@@ -1353,6 +1402,11 @@ fn save(arc: &ArcStore, rows: &[&Row], wake: Option<&ScheduledTask>) -> ouro_arc
             tx.cas_update(KIND_HAND_OFFS, &row.id, row.generation, &body)?;
         }
         if let Some(wake) = wake {
+            if is_ending(wake) {
+                for row in rows {
+                    super::obligations::carry::bind_reminder(tx, wake, &row.kept.reports)?;
+                }
+            }
             tx.put_record(KIND_SCHEDULED_TASKS, &wake.id, &serde_json::to_value(wake)?)?;
         }
         Ok(())
@@ -1372,7 +1426,7 @@ fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc
     let what = match news.kind {
         Kind::Asks => "A job you handed off asks something",
         Kind::Quiet => "A job you handed off has gone quiet",
-        Kind::Ended => "A job you handed off is over",
+        Kind::Ended => OVER,
     };
     let mut wake = arc.wake_task(
         format!("wake-{}-{}", row.id, row.job.news_n),

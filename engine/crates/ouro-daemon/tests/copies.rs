@@ -1750,6 +1750,603 @@ fn genuine_loss_takes_over_at_the_same_time_but_unstarted_work_has_no_takeover_n
 }
 
 #[test]
+fn two_copies_start_one_follow_up() {
+    for (source_disappears, helper_running) in [(false, false), (true, false), (true, true)] {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        w.pass(3 * MINUTE, &[&a, &b]);
+        if source_disappears {
+            w.clock.advance(8 * MINUTE);
+            assert!(!a.copies.observing());
+        }
+        for (i, copy) in [&a, &b].into_iter().enumerate() {
+            copy.store
+                .put_record(
+                    ouro_arc::KIND_OBLIGATIONS,
+                    "proof",
+                    &json!({
+                        "status":"asked", "words":"Bring the proofs and let me know.",
+                        "origin":{"friendId":"asker", "key":"imessage:synthetic-chat"},
+                        "steps":[{"step":"bring the proofs", "done":null}],
+                        "createdAt":"2026-12-10T00:00:00Z"
+                    }),
+                )
+                .unwrap();
+            let mut task = copy.store.wake_task(
+                "old-helper".into(),
+                "old-helper".into(),
+                "Promise-Step: proof#1".into(),
+                "own",
+                T0,
+            );
+            task.status = "completed".into();
+            task.enabled = false;
+            task.next_run_ms = None;
+            copy.store.create_scheduled_task(&task).unwrap();
+            if i == 0 {
+                let payload = json!({
+                    "session": if helper_running { "helper" } else { "scheduled:old-helper" },
+                    "message":task.prompt, "trust":"own"
+                });
+                copy.store
+                    .record_inbound(
+                        &ouro_arc::InboundEvent {
+                            transport: "scheduler",
+                            idempotency_key: "old-helper-began",
+                            payload: &payload,
+                        },
+                        T0,
+                    )
+                    .unwrap();
+                copy.store.begin_turn("old-helper-began", 3, T0).unwrap();
+                copy.store.note_turn_step("old-helper-began").unwrap();
+                if !helper_running {
+                    copy.store.complete_turn("old-helper-began").unwrap();
+                }
+            }
+            copy.store
+                .record_habit_receipt(&ouro_arc::HabitReceipt::new(
+                    "old-helper-result",
+                    "old-helper",
+                    "scheduled_task",
+                    T0,
+                    "completed",
+                    2,
+                    "begun",
+                    false,
+                ))
+                .unwrap();
+            let mut turn =
+                ouro_daemon::TurnRequest::new("carry-check", "Check previously begun work.");
+            turn.trust = Trust::Own;
+            copy.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        }
+        *w.tool.lock().unwrap() = Some((
+            "track_promise",
+            json!({
+                "action":"step", "id":"proof", "step_number":1, "note":"Delivered the synthetic proofs.",
+                "told":"not needed"
+            }),
+        ));
+        if source_disappears {
+            for _ in 0..4 {
+                w.clock.advance(15 * SECOND);
+                a.copies.beat();
+                b.copies.beat();
+            }
+            b.copies.take_in_tasks().unwrap();
+            assert!(b.store.turn_attempt("old-helper-began").unwrap().is_none());
+            let carries = b.store.list("promise_carries").unwrap();
+            assert_eq!(carries.len(), 1);
+            assert_eq!(carries[0].body["round"], 0);
+            assert!(carries[0].body["task"].is_null());
+            assert_eq!(
+                total(&[&a, &b], "The helper for this previously begun part ended"),
+                0
+            );
+            drop(a);
+            w.pass(5 * MINUTE, &[&b]);
+            assert_eq!(
+                b.asked("The helper for this previously begun part ended"),
+                1
+            );
+            drop(b);
+            let b = w.start("studio");
+            w.pass(3 * MINUTE, &[&b]);
+            assert_eq!(
+                b.asked("The helper for this previously begun part ended"),
+                0
+            );
+        } else {
+            w.pass(3 * MINUTE, &[&a, &b]);
+            assert_eq!(
+                total(&[&a, &b], "The helper for this previously begun part ended"),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn two_copies_start_one_follow_up_only_after_the_chat_finishes() {
+    let w = World::new();
+    let a = w.start("mini");
+    w.pass(3 * MINUTE, &[&a]);
+    let hangs = w.hang_next();
+    a.hear(w.message("proof"));
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while a.asked("question proof") == 0 {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let session = a.host.active_turns_snapshot()[0].session_id.clone();
+    for id in ["owed", "reported"] {
+        a.store
+            .put_record(
+                ouro_arc::KIND_OBLIGATIONS,
+                id,
+                &json!({
+                    "status":"kept","told":false,"words":"Check the proofs.",
+                    "origin":{"key":session}, "steps":[{"step":"proof","done":"checked"}]
+                }),
+            )
+            .unwrap();
+    }
+    let tick = a.scheduler.tick();
+    let queued = a.store.list_scheduled_tasks().unwrap();
+    let record = a
+        .store
+        .get_record(ouro_arc::KIND_OBLIGATIONS, "reported")
+        .unwrap()
+        .unwrap();
+    let mut body = record.body;
+    body["told"] = json!("synthetic-receipt");
+    a.store
+        .cas_update(
+            ouro_arc::KIND_OBLIGATIONS,
+            "reported",
+            record.generation,
+            &body,
+        )
+        .unwrap();
+    hangs.store(false, SeqCst);
+    assert!(tick.tasks_ran.is_empty());
+    assert!(queued.iter().all(|t| !t.id.starts_with("promise-carry-")));
+    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let tasks = a.store.list_scheduled_tasks().unwrap();
+        let reports: Vec<_> = tasks
+            .iter()
+            .filter(|t| t.id.starts_with("promise-carry-"))
+            .collect();
+        if !reports.is_empty() {
+            assert_eq!(reports.len(), 1);
+            assert!(reports[0].prompt.contains("Ask: \"owed\""));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "chat ended with no follow-up"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn two_copies_start_one_follow_up_without_starving_its_resolver_or_other_work() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    // One shared resolver has one home, even when both copies know it is due.
+    let review = a.store.wake_task(
+        "review-proof".into(),
+        "Review".into(),
+        "Review the proofs.\nPromise-Step: proof#1".into(),
+        "own",
+        w.clock.now_ms(),
+    );
+    for copy in [&a, &b] {
+        copy.store.put_record(ouro_arc::KIND_OBLIGATIONS, "proof", &json!({
+            "status":"asked","words":"Bring the proofs.","steps":[{"step":"bring","done":null}]
+        })).unwrap();
+        let mut turn = TurnRequest::new("proof-helper", "Promise-Step: proof#1");
+        turn.trust = Trust::Own;
+        copy.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        copy.store.create_scheduled_task(&review).unwrap();
+    }
+    a.remind("other-work", w.clock.now_ms() + 2 * MINUTE);
+    *w.tool.lock().unwrap() = Some((
+        "track_promise",
+        json!({
+            "action":"step","id":"proof","step_number":1,"note":"Delivered.","told":"not needed"
+        }),
+    ));
+    w.pass(4 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "Review the proofs."), 1);
+    assert_eq!(total(&[&a, &b], "remember other-work"), 1);
+    assert_eq!(
+        total(&[&a, &b], "The helper for this previously begun part ended"),
+        0
+    );
+}
+
+#[test]
+fn two_copies_start_one_follow_up_without_using_the_resolvers_only_thread_slot() {
+    for (peer_gone, last_write_after_read) in [(false, false), (true, false), (true, true)] {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        a.copies.beat();
+        b.copies.beat();
+        w.clock.advance(2 * MINUTE);
+        if last_write_after_read {
+            a.copies.beat();
+            b.copies.beat();
+        } else {
+            b.copies.beat();
+            a.copies.beat();
+        }
+        if peer_gone {
+            drop(b);
+            // Age the last note from when this copy actually read it.
+            a.copies.beat();
+            w.clock.advance(61 * MINUTE);
+            a.copies.beat();
+            // A copy returning from sleep waits for another exchange before acting alone.
+            w.clock.advance(2 * MINUTE);
+            a.copies.beat();
+        }
+        assert_eq!(a.copies.alone(), peer_gone);
+        a.store.put_record(ouro_arc::KIND_OBLIGATIONS, "proof", &json!({
+            "status":"asked", "words":"Bring the proofs.", "steps":[{"step":"bring","done":null}]
+        })).unwrap();
+        let mut turn = TurnRequest::new("proof-helper", "Promise-Step: proof#1");
+        turn.trust = Trust::Own;
+        a.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        let carry = a
+            .store
+            .list_scheduled_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|task| task.id.starts_with("promise-carry-") && task.enabled)
+            .unwrap();
+        let resolver = a.store.wake_task(
+            "review-proof".into(),
+            "Review".into(),
+            "Review the proofs.\nPromise-Step: proof#1".into(),
+            "own",
+            w.clock.now_ms(),
+        );
+        a.store.create_scheduled_task(&resolver).unwrap();
+        // One asynchronous admission pass: a worker returning early cannot free this slot.
+        let running = BackgroundScheduler::new(
+            a.daemon.clone(),
+            a.model.clone(),
+            SchedulerConfig {
+                max_runs_per_tick: 1,
+                run_on_start: true,
+                tick_interval: Duration::from_secs(3600),
+            },
+        )
+        .spawn();
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while a.asked("Review the proofs.") == 0 {
+            assert!(
+                std::time::Instant::now() < until,
+                "resolver starved; peer gone: {peer_gone}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        running.stop();
+        assert_eq!(a.asked("Review the proofs."), 1);
+        assert_eq!(
+            a.asked("The helper for this previously begun part ended"),
+            0
+        );
+        assert!(
+            a.store
+                .list_habit_receipts(Some(&carry.id))
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn two_copies_start_one_follow_up_only_after_a_remote_expiry_resolver_is_lost() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    for copy in [&a, &b] {
+        copy.store
+            .put_record(
+                ouro_arc::KIND_OBLIGATIONS,
+                "proof",
+                &json!({
+                    "status":"asked", "words":"Bring the synthetic proofs.",
+                    "steps":[{"step":"bring the proofs", "done":null}]
+                }),
+            )
+            .unwrap();
+    }
+    a.store.record_inbound(&ouro_arc::InboundEvent {
+        transport:"cli", idempotency_key:"begun",
+        payload:&json!({"session":"helper", "message":"Promise-Step: proof#1", "trust":"own"}),
+    }, T0).unwrap();
+    a.store.begin_turn("begun", 3, T0).unwrap();
+    a.store.note_turn_step("begun").unwrap();
+    a.store.complete_turn("begun").unwrap();
+    let task = a.store.wake_task(
+        "expiry-resolver".into(),
+        "expiry-resolver".into(),
+        "Promise-Step: proof#1".into(),
+        "own",
+        w.clock.now_ms(),
+    );
+    a.store.create_scheduled_task(&task).unwrap();
+    a.store
+        .put_record(
+            ouro_arc::KIND_JOB_MONITORS,
+            &task.id,
+            &json!({
+                "job_id":"synthetic-job", "command":"synthetic", "cwd":".", "wake_on":"exit",
+                "expires_at_ms":T0, "max_wakes":1,
+                "wake":{"reason":"expired", "last":true, "at_ms":T0}
+            }),
+        )
+        .unwrap();
+    let mut turn = TurnRequest::new("carry-check", "Check previously begun work.");
+    turn.trust = Trust::Own;
+    a.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    for _ in 0..4 {
+        w.clock.advance(15 * SECOND);
+        a.copies.beat();
+        b.copies.beat();
+    }
+    b.copies.take_in_tasks().unwrap();
+    assert!(b.store.get_scheduled_task(&task.id).unwrap().is_none());
+    assert!(!b.store.list("promise_carries").unwrap().is_empty());
+    b.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    w.pass(MINUTE, &[&b]);
+    assert!(
+        b.store
+            .list_scheduled_tasks()
+            .unwrap()
+            .iter()
+            .all(|task| { !task.id.starts_with("promise-carry-") })
+    );
+    assert_eq!(
+        b.asked("The helper for this previously begun part ended"),
+        0
+    );
+    *w.tool.lock().unwrap() = Some((
+        "track_promise",
+        json!({
+            "action":"step", "id":"proof", "step_number":1,
+            "note":"Delivered the synthetic proofs.", "told":"not needed"
+        }),
+    ));
+    drop(a);
+    w.pass(5 * MINUTE, &[&b]);
+    assert_eq!(
+        b.asked("The helper for this previously begun part ended"),
+        1
+    );
+}
+
+#[test]
+fn two_copies_start_one_follow_up_but_not_past_a_lost_approval() {
+    for (interrupted, before_first_publish) in [(false, false), (true, false), (true, true)] {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        w.pass(3 * MINUTE, &[&a, &b]);
+        for copy in [&a, &b] {
+            copy.store
+                .put_record(
+                    ouro_arc::KIND_OBLIGATIONS,
+                    "proof",
+                    &json!({
+                        "status":"asked", "words":"Bring the synthetic proofs.",
+                        "origin":{"key":"imessage:synthetic-chat"},
+                        "steps":[{"step":"bring the proofs", "done":null}]
+                    }),
+                )
+                .unwrap();
+        }
+        a.store.record_inbound(&ouro_arc::InboundEvent {
+            transport:"cli", idempotency_key:"begun",
+            payload:&json!({"session":"helper", "message":"Promise-Step: proof#1", "trust":"own"}),
+        }, T0).unwrap();
+        a.store.begin_turn("begun", 3, T0).unwrap();
+        a.store.note_turn_step("begun").unwrap();
+        a.store.complete_turn("begun").unwrap();
+        let mut turn = TurnRequest::new("carry-check", "Check previously begun work.");
+        turn.trust = Trust::Own;
+        a.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        let task = a
+            .store
+            .list_scheduled_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|task| task.id.starts_with("promise-carry-"))
+            .unwrap();
+        w.clock.advance(8 * MINUTE);
+        assert!(!a.copies.observing());
+        let checkpoint = ouro_core::policy::ApprovalCheckpoint::new(
+            &ouro_core::SeqRng::default(),
+            "synthetic",
+            &format!("scheduled:{}", task.id),
+            &ouro_core::ToolCall {
+                id: "synthetic-call".into(),
+                name: "synthetic_action".into(),
+                input: json!({"private":"synthetic-private-input"}),
+            },
+            w.clock.now_ms(),
+            SECOND,
+            0,
+            vec![],
+        );
+        ouro_core::policy::ApprovalStore::put(&a.store, &checkpoint).unwrap();
+        let mut ending = TurnRequest::new(
+            &format!("scheduled:{}", task.id),
+            "The synthetic action awaits its original approval.",
+        );
+        ending.trust = Trust::Own;
+        a.daemon.run_turn(&ending, &SyntheticModel).unwrap();
+        assert!(
+            a.store
+                .list("promise_carries")
+                .unwrap()
+                .iter()
+                .all(|record| record.body["approvals"].get(&checkpoint.id).is_none())
+        );
+        let record = a
+            .store
+            .get_record(ouro_arc::KIND_SCHEDULED_TASKS, &task.id)
+            .unwrap()
+            .unwrap();
+        let mut body = record.body;
+        body["status"] = json!("failed");
+        body["enabled"] = json!(false);
+        a.store
+            .cas_update(
+                ouro_arc::KIND_SCHEDULED_TASKS,
+                &task.id,
+                record.generation,
+                &body,
+            )
+            .unwrap();
+        if before_first_publish {
+            a.store
+                .retire_approval_with_disposition(
+                    &checkpoint.id,
+                    ouro_core::policy::ApprovalDisposition::InterruptedUnknown,
+                )
+                .unwrap();
+        }
+        a.copies.beat();
+        let facts = a.store.list("promise_carries").unwrap();
+        assert!(
+            facts
+                .iter()
+                .any(|record| record.body["approvals"].get(&checkpoint.id).is_some())
+        );
+        assert!(
+            facts
+                .iter()
+                .all(|record| !record.body.to_string().contains("synthetic-private-input"))
+        );
+        if interrupted && !before_first_publish {
+            a.store
+                .retire_approval_with_disposition(
+                    &checkpoint.id,
+                    ouro_core::policy::ApprovalDisposition::InterruptedUnknown,
+                )
+                .unwrap();
+            a.copies.beat();
+        }
+        b.copies.beat();
+        b.copies.take_in_tasks().unwrap();
+        drop(a);
+        for _ in 0..20 {
+            w.clock.advance(15 * SECOND);
+            b.copies.beat();
+            let report = b.scheduler.tick();
+            assert!(
+                report
+                    .tasks_ran
+                    .iter()
+                    .all(|id| !id.starts_with("promise-carry-")),
+                "{:?}",
+                report.tasks_ran
+            );
+        }
+        assert_eq!(
+            b.asked("The helper for this previously begun part ended"),
+            0
+        );
+    }
+}
+
+#[test]
+fn two_copies_start_one_follow_up_but_retire_a_notification_completed_while_unsure() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    for (i, copy) in [&a, &b].into_iter().enumerate() {
+        copy.store
+            .put_record(
+                ouro_arc::KIND_OBLIGATIONS,
+                "proof",
+                &json!({
+                    "status": if i == 0 { "kept" } else { "asked" },
+                    "told":false, "words":"Bring the synthetic proofs.",
+                    "origin":{"friendId":"asker", "key":"imessage:synthetic-chat"},
+                    "steps":[{"step":"bring the proofs", "done":"Delivered the synthetic proofs."}]
+                }),
+            )
+            .unwrap();
+    }
+    let mut turn = TurnRequest::new("carry-check", "Check previously finished work.");
+    turn.trust = Trust::Own;
+    a.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    for _ in 0..4 {
+        w.clock.advance(15 * SECOND);
+        a.copies.beat();
+        b.copies.beat();
+    }
+    b.copies.take_in_tasks().unwrap();
+    assert!(!b.store.list("promise_carries").unwrap().is_empty());
+    w.clock.advance(8 * MINUTE);
+    assert!(!a.copies.observing());
+    *w.tool.lock().unwrap() = Some((
+        "track_promise",
+        json!({
+            "action":"close", "id":"proof", "outcome":"kept", "told":"not needed"
+        }),
+    ));
+    let mut ending = TurnRequest::new(
+        "notification-completed",
+        "Record that the result needs no further message.",
+    );
+    ending.trust = Trust::Own;
+    a.daemon.run_turn(&ending, a.model.as_ref()).unwrap();
+    assert_eq!(
+        a.store
+            .get_record(ouro_arc::KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap()
+            .body["told"],
+        "not needed"
+    );
+    a.copies.beat();
+    b.copies.beat();
+    b.copies.take_in_tasks().unwrap();
+    drop(a);
+    for _ in 0..20 {
+        w.clock.advance(15 * SECOND);
+        b.copies.beat();
+        let report = b.scheduler.tick();
+        assert!(
+            report
+                .tasks_ran
+                .iter()
+                .all(|id| !id.starts_with("promise-carry-")),
+            "{:?}",
+            report.tasks_ran
+        );
+    }
+    assert_eq!(b.asked("The work is finished, but nobody has been told"), 0);
+    assert!(
+        b.store
+            .list("promise_carries")
+            .unwrap()
+            .iter()
+            .all(|record| record.body["closed"] == true)
+    );
+}
+
+#[test]
 fn one_live_copy_is_first_to_do_what_all_of_them_share() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));

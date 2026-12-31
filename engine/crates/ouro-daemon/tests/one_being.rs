@@ -1973,7 +1973,32 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
             "{seen}"
         );
     });
-    assert!(board(Trust::Family).contains("nobody linked: #1 finish; on site/launch [launch]"));
+    // The finished helper hands its step to one wake. The queued brief never began.
+    let seen = board(Trust::Family);
+    let tasks = arc.list_scheduled_tasks().unwrap();
+    let assigned: Vec<_> = tasks
+        .iter()
+        .filter(|task| task.enabled && task.prompt.lines().any(|l| l == "Promise-Step: launch#1"))
+        .collect();
+    assert_eq!(assigned.len(), 1, "{seen}");
+    assert!(
+        assigned[0]
+            .next_run_ms
+            .is_some_and(|at| at <= clock.now_ms())
+    );
+    assert!(assigned[0].prompt.contains("do the launch"));
+    assert!(
+        seen.contains(&format!(
+            "task {}: #1 finish; on site/launch [launch]",
+            assigned[0].id
+        )),
+        "{seen}"
+    );
+    assert!(!seen.contains("session props: #1 finish"), "{seen}");
+    assert!(
+        seen.contains("nobody linked: #1 finish; on site/film [film]"),
+        "{seen}"
+    );
 }
 
 /// A person should not have to ask which part of their request fell through.

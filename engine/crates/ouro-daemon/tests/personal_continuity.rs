@@ -1572,6 +1572,94 @@ struct CapturingSynthetic {
     seen: Mutex<Vec<ModelRequest>>,
 }
 
+fn carry_ask(store: &ArcStore, status: &str) {
+    store
+        .put_record(
+            KIND_OBLIGATIONS,
+            "carry-proof",
+            &json!({
+                "status": status, "words": "Please bring the proofs and tell me.",
+                "content": "Bring the proofs", "createdAt": "2026-12-10T00:00:00Z",
+                "origin": {"friendId": "friend-jordan", "key": "imessage:chat-jordan"},
+                "steps": [{"step": "bring the proofs", "done": null}],
+                "told": false
+            }),
+        )
+        .unwrap();
+}
+
+#[test]
+fn an_idle_promise_check_leaves_an_untouched_bundle_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let scheduler = ouro_daemon::heart::scheduler::BackgroundScheduler::new(
+        daemon,
+        Arc::new(SyntheticModel),
+        Default::default(),
+    );
+    let db = ouro_arc::bundle_db_path(&root);
+    assert!(!db.exists());
+    let report = scheduler.tick();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(!db.exists());
+}
+
+#[test]
+fn a_turn_that_leaves_a_part_with_nobody_is_followed_by_one_that_carries_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(NOW + 1_000));
+    let daemon = Daemon::open(&root)
+        .unwrap()
+        .with_clock(clock as Arc<dyn Clock>);
+    let store = ArcStore::open_bundle(&root).unwrap();
+    carry_ask(&store, "asked");
+    let mut turn = TurnRequest::new(
+        "proof-helper",
+        "Bring the proofs.\nPromise-Step: carry-proof#1",
+    );
+    turn.trust = Trust::Own;
+    daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    let tasks = store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 1, "the helper ended; nobody will carry on");
+    assert!(tasks[0].prompt.contains("Promise-Step: carry-proof#1"));
+    assert!(
+        tasks[0]
+            .prompt
+            .contains("Please bring the proofs and tell me.")
+    );
+}
+
+#[test]
+fn done_and_not_told_is_a_part_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let daemon = Daemon::open(&root).unwrap();
+    let store = ArcStore::open_bundle(&root).unwrap();
+    carry_ask(&store, "kept");
+    let mut turn = TurnRequest::new("proof-helper", "Check whether anything is left to tell.");
+    turn.trust = Trust::Own;
+    daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    let tasks = store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 1, "the result is finished but nobody was told");
+    assert!(tasks[0].prompt.contains("tell"));
+    assert!(!tasks[0].prompt.contains("Promise-Step:"));
+}
+
+#[test]
+fn a_part_still_being_talked_through_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let daemon = Daemon::open(&root).unwrap();
+    let store = ArcStore::open_bundle(&root).unwrap();
+    carry_ask(&store, "asked");
+    let mut turn = TurnRequest::new("proof-discussion", "An idea: bring the proofs.");
+    turn.trust = Trust::Own;
+    daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    assert!(store.list_scheduled_tasks().unwrap().is_empty());
+}
+
 impl ModelExecutor for CapturingSynthetic {
     fn complete(
         &self,

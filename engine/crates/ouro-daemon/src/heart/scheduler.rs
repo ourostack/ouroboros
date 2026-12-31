@@ -1155,6 +1155,8 @@ impl BackgroundScheduler {
             ..TickReport::default()
         };
         if let Some(arc) = self.ready(now_ms, &mut report) {
+            // Let existing watch resolvers wake first; retry scans held while copies settle.
+            self.daemon.carry_promises();
             self.run_tasks(&arc, now_ms, start, &mut report);
         } else {
             self.waits(TASKS, None);
@@ -1210,15 +1212,24 @@ impl BackgroundScheduler {
 
     /// The due tasks that let a person's turn get ready first. One that writes to someone keeps to
     /// its time.
-    fn held_back(&self, tasks: &[ScheduledTask], now_ms: u64) -> Vec<String> {
+    fn held_back(&self, arc: &ArcStore, now_ms: u64) -> ouro_arc::Result<Vec<String>> {
         if !self.person_first() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
+        let tasks = arc.list_scheduled_tasks()?;
         let held = tasks.iter().filter(|t| {
             t.enabled
                 && t.status == "active"
                 && reminder_target(t).is_none()
-                && (t.next_run_ms).is_some_and(|due| due <= now_ms && !late_enough(due, now_ms))
+                && t.next_run_ms.is_some_and(|due| {
+                    // A carry uses zero to name the same occurrence on every copy, not as its age.
+                    let since = if super::obligations::carry::is_carry(&t.id) {
+                        t.created_at_ms.unwrap_or(due)
+                    } else {
+                        due
+                    };
+                    due <= now_ms && !late_enough(since, now_ms)
+                })
         });
         let held: Vec<String> = held.map(|t| t.id.clone()).collect();
         if !held.is_empty() && !self.held_back.swap(true, Ordering::SeqCst) {
@@ -1227,7 +1238,7 @@ impl BackgroundScheduler {
                     .attr("tasks", held.len() as u64),
             );
         }
-        held
+        Ok(held)
     }
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
@@ -1506,11 +1517,30 @@ impl BackgroundScheduler {
             }
             // Asked again before each run: the one before may have taken a while.
             let mut skipped_task_ids = seen_task_ids.clone();
-            let held = self.held_back(&tasks, now_ms);
             skipped_task_ids.extend(kept_elsewhere.iter().cloned());
+            let held = match copies
+                .map_or(Ok(()), |c| c.take_in_tasks())
+                .and_then(|()| self.held_back(arc, now_ms))
+            {
+                Ok(ids) => ids,
+                Err(e) => {
+                    report.errors.push(e.to_string());
+                    return;
+                }
+            };
             let left = copies.map_or(Ok(Vec::new()), |c| {
-                c.take_in_tasks()?;
-                c.tasks_to_leave(&held)
+                c.tasks_to_leave_if(&held, |task| {
+                    if seen_task_ids.contains(&task.id) {
+                        return false;
+                    }
+                    match super::obligations::carry::ready(&self.daemon, task, now_ms) {
+                        Ok(ready) => ready,
+                        Err(e) => {
+                            report.errors.push(e.to_string());
+                            false
+                        }
+                    }
+                })
             });
             skipped_task_ids.extend(held);
             match left {
@@ -1579,6 +1609,11 @@ impl BackgroundScheduler {
                 runs += usize::from(self.run_task(arc, claimed, now_ms, report));
                 continue;
             };
+            // A lone copy bypasses peer arbitration. Don't spend a start slot on a
+            // blocked follow-up: its resolver may be next in this same pass.
+            if !self.ready_to_run(arc, &claimed, now_ms, report) {
+                continue;
+            }
             if let Err(e) = start(arc, &claimed, now_ms) {
                 let _ = arc.release_scheduled_task_claim(&claimed);
                 self.emit(
@@ -1591,6 +1626,14 @@ impl BackgroundScheduler {
             }
             runs += 1;
         }
+    }
+
+    fn report_chat(&self, sense: &str, chat: &str) -> String {
+        let Some(host) = self.daemon.sense_host() else {
+            return format!("{sense}:{chat}");
+        };
+        let (transport, conversation) = host.goes_to(sense, chat);
+        format!("{transport}:{conversation}")
     }
 
     /// A relay either sends the line, hears it in the chat's answer, or finishes without
@@ -1629,7 +1672,8 @@ impl BackgroundScheduler {
         if !reclaimed && saved.is_none() {
             return Ok(false);
         }
-        let Some(relay) = arc.reminder_handoffs(&run)?.outcome else {
+        let handoffs = arc.reminder_handoffs(&run)?;
+        let Some(relay) = handoffs.outcome else {
             return Ok(false);
         };
         // Recovery can release an old sender after the hand-off receipt was saved.
@@ -1669,8 +1713,21 @@ impl BackgroundScheduler {
             receipt.outcome = "undelivered".into();
             receipt.summary = truncate_summary(&format!("Not delivered: {diagnostic}"));
         }
-        if !arc.finish_handed_reminder(claim, &receipt)? {
-            return Ok(true);
+        {
+            let to = handoffs
+                .session
+                .unwrap_or_else(|| self.report_chat(sense, chat));
+            let _publication = super::obligations::carry::publication_lock()?;
+            if !arc.finish_handed_reminder_with(claim, &receipt, |tx| {
+                super::obligations::carry::settle_report(
+                    tx,
+                    task,
+                    &to,
+                    delivered.then_some("the busy chat sent it"),
+                )
+            })? {
+                return Ok(true);
+            }
         }
         self.daemon.mark_snapshots_dirty();
         let now = self.daemon.clock().now_ms();
@@ -1709,8 +1766,41 @@ impl BackgroundScheduler {
         );
     }
 
-    /// Runs the turn of a claimed task and settles the task by how it went. False when its session
-    /// turned out busy and the claim was released.
+    fn ready_to_run(
+        &self,
+        arc: &ArcStore,
+        claimed: &ClaimedScheduledTask,
+        now_ms: u64,
+        report: &mut TickReport,
+    ) -> bool {
+        match super::obligations::carry::ready(
+            &self.daemon,
+            &claimed.task,
+            self.daemon.clock().now_ms(),
+        ) {
+            Ok(true) => true,
+            ready => {
+                if let Err(e) = ready {
+                    self.emit(
+                        TelemetryEvent::new("scheduler", "run_not_started", Level::Warn, now_ms)
+                            .attr("task_id", claimed.task.id.as_str())
+                            .attr("error", e.to_string()),
+                    );
+                    report.errors.push(e.to_string());
+                }
+                if let Err(e) = arc.release_scheduled_task_claim(claimed) {
+                    report.errors.push(e.to_string());
+                }
+                self.emit(
+                    TelemetryEvent::new("scheduler", "promise_carry_held", Level::Debug, now_ms)
+                        .attr("task_id", claimed.task.id.as_str()),
+                );
+                false
+            }
+        }
+    }
+
+    /// Recheck at execution: another copy may have answered while the worker started.
     fn run_task(
         &self,
         arc: &ArcStore,
@@ -1718,6 +1808,9 @@ impl BackgroundScheduler {
         now_ms: u64,
         report: &mut TickReport,
     ) -> bool {
+        if !self.ready_to_run(arc, &claimed, now_ms, report) {
+            return false;
+        }
         // A peer that changed its key since the task was made is reached at its DID now.
         let root = self.daemon.bundle().root();
         let address = |conv: &str| BundleFriends::new(root).current_did(conv);
@@ -1840,6 +1933,11 @@ impl BackgroundScheduler {
             &monitor,
         );
         let mut req = TurnRequest::new(&run_session, &prompt);
+        req.scheduled_steps = Some(
+            crate::heart::monitors::assigned_steps(&claimed.task)
+                .map(str::to_owned)
+                .collect(),
+        );
         req.lane = scheduler_lane(&self.daemon);
         req.trust = resolve_task_trust(&claimed.task);
         req.transport = Some("scheduler".into());
@@ -1933,13 +2031,15 @@ impl BackgroundScheduler {
         } else {
             false
         };
-        let verdict = target.as_ref().map(|(sense, conv)| {
-            // The turn may still name it by the DID its notes hold.
-            let there = |d: &Delivered| {
+        // The turn may still name it by the DID its notes hold.
+        let there = |d: &Delivered| {
+            target.as_ref().is_some_and(|(sense, conv)| {
                 d.is_to(sense, conv)
                     || address(&d.conversation_id)
                         .is_some_and(|now| d.sense == *sense && now == *conv)
-            };
+            })
+        };
+        let verdict = target.as_ref().map(|(sense, conv)| {
             if !handed && delivered.iter().any(there) {
                 return ReminderVerdict::Delivered;
             }
@@ -2023,6 +2123,38 @@ impl BackgroundScheduler {
                 }
             }
         });
+
+        if hand_off::is_ending(&claimed.task)
+            && let (
+                Some((sense, conv)),
+                Some(
+                    verdict @ (ReminderVerdict::Delivered
+                    | ReminderVerdict::Rested(_)
+                    | ReminderVerdict::Handed),
+                ),
+            ) = (&target, &verdict)
+            && (!handed || delivered.iter().any(|d| there(d) && !d.confirmed))
+        {
+            let to = delivered
+                .iter()
+                .filter(|d| there(d))
+                .find_map(|d| d.session.clone())
+                .unwrap_or_else(|| self.report_chat(sense, conv));
+            let told = match verdict {
+                ReminderVerdict::Rested(_) => Some("not needed"),
+                _ => delivered.iter().filter(|d| there(d)).try_fold(
+                    "the job's reminder",
+                    |last, d| {
+                        d.confirmed
+                            .then_some(d.message_id.as_deref().unwrap_or(last))
+                    },
+                ),
+            };
+            if let Err(e) = super::obligations::carry::reminder_told(arc, &claimed.task, &to, told)
+            {
+                report.errors.push(e.to_string());
+            }
+        }
 
         // A reminder's state follows its delivery, not just how the turn ended.
         let task_outcome = match verdict {
@@ -2151,10 +2283,13 @@ impl BackgroundScheduler {
             None | Some(ReminderVerdict::Delivered | ReminderVerdict::Rested(_)) => {
                 // A task that runs once and tells no one gets the retries a reminder gets, and
                 // waits out a model that can't answer: its line reaches no one else.
-                let again = (task_outcome == "failed" && claimed.task.one_shot && !no_result)
-                    .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
-                    .flatten()
-                    .copied();
+                let again = (task_outcome == "failed"
+                    && claimed.task.one_shot
+                    && !no_result
+                    && !super::obligations::carry::is_carry(&claimed.task.id))
+                .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
+                .flatten()
+                .copied();
                 let again = out_wait_ms
                     .or(again)
                     .map(|wait_ms| finished_ms.saturating_add(wait_ms));
@@ -2232,6 +2367,7 @@ impl BackgroundScheduler {
             finished_ms,
         );
         report.tasks_ran.push(claimed.task.id);
+        self.daemon.carry_promises();
         true
     }
 

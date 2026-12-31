@@ -1389,7 +1389,7 @@ impl Copies {
             let send = sent_key(&call.session, &call.id, &call.input)
                 .ok_or_else(|| call.tool.unknown("could not identify the handed message"))?;
             self.store
-                .forward_reminder(run, &call.to, &send, None)
+                .forward_reminder_to(run, &call.to, &send, None, receipt["session"].as_str())
                 .map_err(|e| call.tool.unknown(e))?;
         }
         receipt["via"] = json!(call.to_name);
@@ -1787,23 +1787,40 @@ impl Copies {
             let was_handed = host.as_ref()?.was_handed(sense, &key).ok()?;
             Some(!was_handed && self.store.send_never_left(&key).ok()?)
         };
-        let said = said.map_err(|why| {
-            if again {
-                return NoReceipt {
-                    why,
-                    never_sent: false,
-                };
-            }
-            let why = why.trim_end_matches('.');
-            if untried() == Some(true) {
-                // Its sender takes it back, so the key still finds the message it was for.
-                call.tool.undone(why)
-            } else if made_before.is_some() && call.tool == For::SendMessage {
-                call.tool.blocked(why.into())
-            } else {
-                call.tool.unknown(why)
-            }
-        });
+        let said = said
+            .and_then(|said| {
+                if forwarded.is_some()
+                    && let Some(host) = &host
+                {
+                    let mut receipt: Value =
+                        serde_json::from_str(&said).map_err(|e| e.to_string())?;
+                    if receipt["session"].is_null() {
+                        let dest = destination(&call.input)?;
+                        let (transport, conversation) =
+                            host.goes_to(dest.sense, dest.conversation_id);
+                        receipt["session"] = json!(format!("{transport}:{conversation}"));
+                        return Ok(receipt.to_string());
+                    }
+                }
+                Ok(said)
+            })
+            .map_err(|why| {
+                if again {
+                    return NoReceipt {
+                        why,
+                        never_sent: false,
+                    };
+                }
+                let why = why.trim_end_matches('.');
+                if untried() == Some(true) {
+                    // Its sender takes it back, so the key still finds the message it was for.
+                    call.tool.undone(why)
+                } else if made_before.is_some() && call.tool == For::SendMessage {
+                    call.tool.blocked(why.into())
+                } else {
+                    call.tool.unknown(why)
+                }
+            });
         if let Some((_, send)) = forwarded
             && said.as_ref().is_err_and(|error| error.never_sent)
             && let Err(e) = self.store.set_flag(
@@ -2528,6 +2545,56 @@ mod tests {
             begin(&copy, &call.key),
             SideEffectWithPayloadOutcome::Started { .. }
         ));
+    }
+
+    #[test]
+    fn a_forwarded_reminder_recovers_the_receivers_chat_without_the_call_reply() {
+        for chat in ["test-chat", "teams:test-chat"] {
+            let dir = tempfile::tempdir().unwrap();
+            let copy = copy(dir.path());
+            let mut call = message();
+            let run = "scheduled:wake-handoff-late-1:10";
+            call.input["conversation_id"] = json!(chat);
+            call.session = abroad("scheduled:wake-handoff-late-1");
+            call.reminder = Some(run.into());
+            copy.store
+                .put_record(KIND_CALLS, &call.id, &json!(call))
+                .unwrap();
+            copy.recover_forwarded_reminder(run).unwrap();
+            let pending = copy.store.reminder_handoffs(run).unwrap();
+            let (machine, send, _) = &pending.forwarded[0];
+            let dest = destination(&call.input).unwrap();
+            let target = format!("chat-dm:{}", dest.conversation_id);
+            copy.store
+                .settle_forwarded_reminder_in(
+                    machine,
+                    send,
+                    ouro_arc::ReminderRelay::Delivered,
+                    Some(&target),
+                )
+                .unwrap();
+            let settled = copy.store.reminder_handoffs(run).unwrap();
+            assert_eq!(settled.session.as_deref(), Some("chat-dm:test-chat"));
+            assert_eq!(settled.outcome, Some(ouro_arc::ReminderRelay::Delivered));
+        }
+    }
+
+    #[test]
+    fn the_sender_keeps_the_forwarded_reminders_actual_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let mut call = message();
+        let run = "scheduled:wake-handoff-test-1:10";
+        call.session = abroad("scheduled:wake-handoff-test-1");
+        call.reminder = Some(run.into());
+        let result = json!({"handed":true, "sense":"teams", "conversation_id":"test-chat","session":"chat-dm:test-chat"});
+        assert!(
+            copy.keep_receipt(&call, &call.key, &result.to_string())
+                .is_ok()
+        );
+        let pending = copy.store.reminder_handoffs(run).unwrap();
+        assert_eq!(pending.session.as_deref(), Some("chat-dm:test-chat"));
+        assert_eq!(pending.outcome, Some(ouro_arc::ReminderRelay::Waiting));
     }
 
     #[test]

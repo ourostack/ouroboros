@@ -383,6 +383,9 @@ pub trait TurnRunner: Send + Sync {
     /// next one start without waiting for it.
     fn abandon(&self, _session: &str) {}
 
+    /// The host has settled the reply and released the conversation's active turn.
+    fn turn_finished(&self) {}
+
     /// `sense` is about to be handed a message to send; what goes with it can be readied here.
     fn sending(&self, _sense: &str) {}
 

@@ -920,13 +920,17 @@ pub const REPEATABLE: &str = "repeatable";
 /// It is written for the agent's own sake: nobody receives it, and nothing checks it.
 pub const AS_SAID: &str = "as_said";
 
-/// `input` as what the call does: a `send_message` without its [`AS_SAID`], which is worded
-/// afresh each time, so the same message is still the same call.
+/// A send's explanation and promise attribution are private metadata. Changing them
+/// cannot make the same delivery a different call.
 pub fn deed<'a>(tool: &str, input: &'a Value) -> Cow<'a, Value> {
     match input.as_object() {
-        Some(args) if tool == "send_message" && args.contains_key(AS_SAID) => {
+        Some(args)
+            if tool == "send_message"
+                && (args.contains_key(AS_SAID) || args.contains_key("promise_step")) =>
+        {
             let mut args = args.clone();
             args.remove(AS_SAID);
+            args.remove("promise_step");
             Cow::Owned(args.into())
         }
         _ => Cow::Borrowed(input),

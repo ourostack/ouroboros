@@ -2198,7 +2198,14 @@ impl Host {
             .is_some(),
         };
         if said {
+            // An accepted but unconfirmed line must not be echoed or used as proof
+            // that another copy can retire the reminder.
             if handed.from.starts_with("scheduled:")
+                && says(&sent(
+                    "j.receipt IS NOT NULL AND coalesce(json_extract(j.receipt, '$.delivered_at'), 1) != 0 \
+                    AND coalesce(json_extract(j.receipt, '$.confirmed'), 1) != 0 \
+                    AND json_extract(j.receipt, '$.attachment_error') IS NULL",
+                ))
                 && let Err(error) = store.confirm_relay(&job.key, self.now())
             {
                 self.alert("relay_receipt_failed", &job.key, &error.to_string());
@@ -3356,6 +3363,9 @@ impl Host {
             // key, still at work.
             if !job.is_handed() && !goes_on {
                 self.release(&key);
+            }
+            if following.is_none() {
+                self.inner.runner.turn_finished();
             }
             next = following;
         }
