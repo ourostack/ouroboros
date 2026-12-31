@@ -25,11 +25,10 @@ pub(crate) struct Outbox {
     waiting: Mutex<HashMap<String, VecDeque<InboundParams>>>,
     /// The calls going on, from their first message to their end.
     lines: Mutex<HashMap<String, Line>>,
-    /// Where a call that was given up on waits, because an update that keeps the host away starts
-    /// the sense again too.
+    /// What the host hasn't answered for, by call, oldest first. It is on disk too, in `folder`,
+    /// because an update that keeps the host away starts the sense again too.
+    unanswered: Mutex<HashMap<String, Vec<InboundParams>>>,
     folder: OnceLock<PathBuf>,
-    /// The last message kept there for each call. Once the host has answered for it, the file goes.
-    kept: Mutex<HashMap<String, String>>,
     /// Woken when a call has nothing left to send.
     settled: Condvar,
     telemetry: Arc<dyn TelemetrySink>,
@@ -38,8 +37,8 @@ pub(crate) struct Outbox {
 
 struct Line {
     first: InboundParams,
-    /// What the host hasn't answered for, oldest first, and since when it waits.
-    untaken: VecDeque<(Instant, InboundParams)>,
+    /// The keys of what the host hasn't taken, oldest first, and since when each waits.
+    untaken: VecDeque<(Instant, String)>,
     away: Option<Away>,
 }
 
@@ -53,7 +52,7 @@ impl Line {
     fn new(first: &InboundParams) -> Self {
         Self {
             first: first.clone(),
-            untaken: VecDeque::from([(Instant::now(), first.clone())]),
+            untaken: VecDeque::from([(Instant::now(), first.idempotency_key.clone())]),
             away: None,
         }
     }
@@ -64,10 +63,6 @@ impl Line {
         let away = self.away.as_ref().map(|away| away.since);
         untaken.into_iter().chain(away).min()
     }
-
-    fn untaken(self) -> Vec<InboundParams> {
-        self.untaken.into_iter().map(|(_, said)| said).collect()
-    }
 }
 
 impl Outbox {
@@ -76,7 +71,7 @@ impl Outbox {
             waiting: Mutex::new(HashMap::new()),
             lines: Mutex::new(HashMap::new()),
             folder: OnceLock::new(),
-            kept: Mutex::new(HashMap::new()),
+            unanswered: Mutex::new(HashMap::new()),
             settled: Condvar::new(),
             telemetry,
             shutdown,
@@ -88,8 +83,10 @@ impl Outbox {
         if opens_call(&params) {
             lock(&self.lines).insert(call_id, Line::new(&params));
         } else if let Some(line) = lock(&self.lines).get_mut(&call_id) {
-            line.untaken.push_back((Instant::now(), params.clone()));
+            let key = params.idempotency_key.clone();
+            line.untaken.push_back((Instant::now(), key));
         }
+        self.keep(&params);
         self.queue(client, params);
     }
 
@@ -105,8 +102,8 @@ impl Outbox {
         std::thread::spawn(move || outbox.drain(&client, &call_id));
     }
 
-    /// Gives up on a call the host has left alone too long, or at once if the sense is `stopping`,
-    /// so its line can end. While `busy`, with somebody talking, nobody hears a silence yet. What
+    /// Gives up on a call the host has left alone too long, or that `must_end` now because the
+    /// sense is stopping, so its line can end. While `busy`, with somebody talking, nobody hears a silence yet. What
     /// comes back tells the agent so. It is a message of its own because the host may have had the
     /// others and lost only the answer, and it ignores a key it has seen.
     pub(crate) fn give_up(
@@ -114,7 +111,7 @@ impl Outbox {
         client: &SenseClient,
         call_id: &str,
         busy: bool,
-        stopping: bool,
+        must_end: bool,
     ) -> Option<InboundParams> {
         let connected = client.wait_connected(Duration::ZERO);
         let mut lines = lock(&self.lines);
@@ -135,15 +132,17 @@ impl Outbox {
         }
         let patience = if busy { LIMIT } else { HOST_WAIT };
         let alone = line.alone_since();
-        if !stopping && alone.is_none_or(|since| since.elapsed() < patience) {
+        if !must_end && alone.is_none_or(|since| since.elapsed() < patience) {
             return None;
         }
         let line = lines.remove(call_id)?;
         let mut told = line.first.clone();
-        let mut kept = line.untaken();
-        let why = match kept.iter().any(opens_call) {
-            true => "You couldn't be reached when this call connected, so",
-            false => "This call broke off because you couldn't be reached:",
+        let opened = &line.first.idempotency_key;
+        let unopened = line.untaken.iter().any(|(_, key)| key == opened);
+        let why = match (must_end, unopened) {
+            (true, _) => "This call broke off because your voice sense was stopping:",
+            (_, true) => "You couldn't be reached when this call connected, so",
+            (_, false) => "This call broke off because you couldn't be reached:",
         };
         told.idempotency_key = format!("voice:unreached:{call_id}");
         told.sent_at = now_ms();
@@ -156,32 +155,46 @@ impl Outbox {
                  reply on it.]"
             ),
         }];
-        kept.push(told.clone());
-        self.keep(&kept);
         Some(told)
     }
 
-    /// The call is over. Nobody is waiting any more, so there is no hurry; what the host hasn't
-    /// taken is kept, so the agent still learns that they rang and what they said.
+    /// The call is over, so nobody is waiting any more and there is no hurry.
     pub(crate) fn over(&self, call_id: &str) {
-        let mut lines = lock(&self.lines);
-        if let Some(line) = lines.remove(call_id) {
-            self.keep(&line.untaken());
+        lock(&self.lines).remove(call_id);
+    }
+
+    /// Keeps a message until the host has answered for it, so the agent still learns that they
+    /// rang and what they said.
+    fn keep(&self, params: &InboundParams) {
+        let mut unanswered = lock(&self.unanswered);
+        let messages = unanswered.entry(params.conversation_id.clone());
+        let messages = messages.or_default();
+        messages.push(params.clone());
+        self.save(params, messages);
+    }
+
+    /// The host has answered for this message.
+    fn settle(&self, params: &InboundParams) {
+        let mut unanswered = lock(&self.unanswered);
+        let Some(messages) = unanswered.get_mut(&params.conversation_id) else {
+            return;
+        };
+        messages.retain(|m| m.idempotency_key != params.idempotency_key);
+        self.save(params, messages);
+        if messages.is_empty() {
+            unanswered.remove(&params.conversation_id);
         }
     }
 
-    /// Keeps the messages of one call until the host has answered for the last.
-    fn keep(&self, messages: &[InboundParams]) {
-        let Some(last) = messages.last() else {
+    /// Brings the file of the call that `params` is part of up to date.
+    fn save(&self, params: &InboundParams, messages: &[InboundParams]) {
+        let Some(file) = self.file(&params.conversation_id) else {
             return;
         };
-        let call_id = &last.conversation_id;
-        let Some(file) = self.file(call_id) else {
-            return;
-        };
-        lock(&self.kept).insert(call_id.clone(), last.idempotency_key.clone());
-        if let Err(e) = save(&file, messages) {
-            self.log("unreached_not_saved", Level::Error, last, &e.to_string());
+        if messages.is_empty() {
+            let _ = std::fs::remove_file(file);
+        } else if let Err(e) = save(&file, messages) {
+            self.log("unreached_not_saved", Level::Error, params, &e.to_string());
         }
     }
 
@@ -189,8 +202,7 @@ impl Outbox {
     fn taken(&self, params: &InboundParams) {
         if let Some(line) = lock(&self.lines).get_mut(&params.conversation_id) {
             let key = &params.idempotency_key;
-            line.untaken
-                .retain(|(_, said)| said.idempotency_key != *key);
+            line.untaken.retain(|(_, said)| said != key);
         }
         self.settle(params);
     }
@@ -213,13 +225,14 @@ impl Outbox {
             let messages = std::fs::read(file.path()).ok();
             let messages: Option<Vec<InboundParams>> =
                 messages.and_then(|m| serde_json::from_slice(&m).ok());
-            for message in messages.into_iter().flatten() {
-                let (call, key) = (&message.conversation_id, &message.idempotency_key);
-                lock(&self.kept).insert(call.clone(), key.clone());
-                kept.push(message);
-            }
+            let Some(first) = messages.as_ref().and_then(|m| m.first()) else {
+                continue;
+            };
+            let call_id = first.conversation_id.clone();
+            let messages = messages.unwrap_or_default();
+            kept.extend(messages.clone());
+            lock(&self.unanswered).insert(call_id, messages);
         }
-        // Nothing is sent until every key is known, or an early answer would leave its file here.
         for message in kept {
             self.queue(client, message);
         }
@@ -232,18 +245,6 @@ impl Outbox {
             .collect();
         name.push_str(".json");
         Some(self.folder.get()?.join(name))
-    }
-
-    /// The host has answered for this message. If it is the last one kept for its call, the file
-    /// goes.
-    fn settle(&self, params: &InboundParams) {
-        let mut kept = lock(&self.kept);
-        if kept.get(&params.conversation_id) == Some(&params.idempotency_key)
-            && let Some(file) = self.file(&params.conversation_id)
-        {
-            kept.remove(&params.conversation_id);
-            let _ = std::fs::remove_file(file);
-        }
     }
 
     /// Waits until nothing is left to send. After a shutdown, that is once it is all logged.
@@ -301,7 +302,9 @@ impl Outbox {
             };
             // A call the host won't take has nobody to answer it, so it stays untaken and ends.
             match (opens_call(params), passing) {
-                (false, true) if matches!(error, ClientError::Rejected(_)) => {
+                (false, true)
+                    if matches!(error, ClientError::Rejected(_) | ClientError::Backpressure) =>
+                {
                     self.wanted_later(params);
                 }
                 (false, false) => self.taken(params),

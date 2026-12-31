@@ -25,7 +25,6 @@ use ouro_voice_sense::reconnect::{AudioChunk, LinkState, RealtimeSessionManager,
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -259,6 +258,15 @@ fn still_open(why: &str) -> RpcError {
 /// `bridge.rs`. Chosen by the session that wrote the probe, 2026-12-25; moderately sure.
 const OWN_ADDRESS_WAIT: Duration = Duration::from_secs(10);
 
+/// How long a stopping sense lets whoever is talking finish. The agent that fixed
+/// ourostack/ouroboros#5939 chose it on 31 December 2026, as a guess: most sentences fit, and with
+/// [`TOLD`] it stays well inside the 20 seconds launchd gives a job to stop.
+const LAST_WORDS: Duration = Duration::from_secs(3);
+
+/// How long it then waits for Twilio to ask what to say on the calls it ended. Chosen with
+/// [`LAST_WORDS`]; fairly sure, because Twilio asks as soon as the stream closes.
+const TOLD: Duration = Duration::from_secs(3);
+
 pub struct VoiceHandler {
     public_base_url: String,
     /// Tells this process from another agent's or another Mac's, which may hold the same Twilio
@@ -280,8 +288,8 @@ pub struct VoiceHandler {
     /// `call_ended` means no attempt at that reply was ever spoken.
     receipts: Mutex<VecDeque<DeliveryReceipt>>,
     outbox: Arc<Outbox>,
-    /// The sense is stopping: no call can go on.
-    stopping: AtomicBool,
+    /// Since when the sense is stopping, if it is: no call can go on.
+    stopping: OnceLock<Instant>,
     /// The calls whose stream is open, or that we ended and Twilio has yet to ask what to say on.
     lines: Mutex<HashSet<String>>,
     line_over: Condvar,
@@ -311,7 +319,7 @@ impl VoiceHandler {
             ended: Mutex::new(VecDeque::new()),
             receipts: Mutex::new(VecDeque::new()),
             outbox: Arc::new(outbox),
-            stopping: AtomicBool::new(false),
+            stopping: OnceLock::new(),
             lines: Mutex::new(HashSet::new()),
             line_over: Condvar::new(),
         }
@@ -436,11 +444,18 @@ impl VoiceHandler {
         let busy = lock(&self.calls).get(call_id).is_some_and(|c| {
             c.floor.active_response_id().is_some() || c.floor.owner() == VoiceFloorOwner::Caller
         });
-        self.outbox.give_up(client, call_id, busy, stopping)
+        let must_end = stopping && (!busy || self.out_of_time());
+        self.outbox.give_up(client, call_id, busy, must_end)
     }
 
     pub(crate) fn is_stopping(&self) -> bool {
-        self.stopping.load(Ordering::SeqCst)
+        self.stopping.get().is_some()
+    }
+
+    /// Whether a stopping sense has waited long enough for people to finish talking.
+    pub(crate) fn out_of_time(&self) -> bool {
+        let since = self.stopping.get();
+        since.is_some_and(|since| since.elapsed() >= LAST_WORDS)
     }
 
     pub(crate) fn line_open(&self, call_id: &str) {
@@ -453,13 +468,14 @@ impl VoiceHandler {
         self.line_over.notify_all();
     }
 
-    /// Ends every call and takes no more. Waits up to `within` until each caller is told why.
-    pub(crate) fn end_lines(&self, within: Duration) {
-        self.stopping.store(true, Ordering::SeqCst);
+    /// Takes no more calls and ends those going on, each once nobody is talking. Waits until each
+    /// caller is told why.
+    pub(crate) fn end_lines(&self) {
+        let _ = self.stopping.set(Instant::now());
         let lines = lock(&self.lines);
         let _told = self
             .line_over
-            .wait_timeout_while(lines, within, |lines| !lines.is_empty());
+            .wait_timeout_while(lines, LAST_WORDS + TOLD, |lines| !lines.is_empty());
     }
 
     /// Sends what an earlier run of the sense couldn't, and keeps what this one can't in `folder`.

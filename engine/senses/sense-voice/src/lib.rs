@@ -106,11 +106,6 @@ impl VoiceConfig {
     }
 }
 
-/// How long a stopping sense waits for Twilio to ask what to say on the calls it ended. Twilio asks
-/// as soon as the stream closes. The agent that fixed ourostack/ouroboros#5939 chose it on
-/// 31 December 2026; fairly sure, and launchd gives a job longer than this to stop.
-const LAST_WORDS: Duration = Duration::from_secs(3);
-
 pub struct VoiceSense {
     client: Arc<SenseClient>,
     handler: Arc<VoiceHandler>,
@@ -205,7 +200,7 @@ impl VoiceSense {
 
     /// Ends the calls going on, each with a word of why, then the sense.
     pub fn stop(mut self) {
-        self.handler.end_lines(LAST_WORDS);
+        self.handler.end_lines();
         if let Some(s) = self.server.take() {
             s.stop();
         }

@@ -116,7 +116,7 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
             we_ended_it = true;
             break;
         }
-        if st.handler.is_stopping() {
+        if st.handler.out_of_time() || (active.is_none() && st.handler.is_stopping()) {
             break;
         }
         let text = match ws.read() {
@@ -158,6 +158,8 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
                         client: Arc::downgrade(&st.client),
                     }),
                 };
+                // Before the model is reached, which takes a moment a stopping sense must wait for.
+                st.handler.line_open(&call_id);
                 if let Err(e) = st.handler.attach_media(leg) {
                     st.telemetry.emit(
                         TelemetryEvent::new(
@@ -172,7 +174,6 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
                     break;
                 }
                 attached = Some(call_id.clone());
-                st.handler.line_open(&call_id);
                 st.telemetry.emit(
                     TelemetryEvent::new("sense_voice", "call_connected", Level::Info, now_ms())
                         .attr("call_id", call_id.as_str()),

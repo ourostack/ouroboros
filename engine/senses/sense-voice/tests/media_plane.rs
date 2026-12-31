@@ -6,7 +6,7 @@ use crate::support::{RefusingAddress, recv_response, voiced_frames, wait_until};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::polled::PolledStream;
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockConnector, MockHost};
 use ouro_sense_sdk::{
     ActionAuthorize, ActionName, ActionRequest, Decision, Frame, Limits, MemorySink, NullSink,
     OutboundKind, OutboundParams, RpcError, code, method, now_ms,
@@ -1962,13 +1962,17 @@ fn a_model_that_cannot_be_reached_ends_the_call_instead_of_leaving_dead_air() {
 }
 
 /// A sense that keeps its files in `folder`, for a test that starts it again, and what makes its
-/// host refuse connections.
-fn start_in(folder: &std::path::Path, cloud: SocketAddr) -> (VoiceSense, MockHost, MockConnector) {
+/// host refuse connections. The host takes every message itself if `takes_all`.
+fn start_in(
+    folder: &std::path::Path,
+    cloud: SocketAddr,
+    takes_all: bool,
+) -> (VoiceSense, MockHost, MockConnector) {
     let telemetry = Arc::new(MemorySink::default());
     let bridge = TwilioRealtimeBridge::new(bridge_config(cloud), Arc::clone(&telemetry) as _);
     let folder = folder.to_path_buf();
     let cfg = VoiceConfig::new("assistant", "127.0.0.1:0", BASE_URL, TWILIO_TOKEN, folder);
-    let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
+    let (host, connector) = MockHost::new("tok-voice", Limits::default(), takes_all);
     let doors = connector.share();
     let connector = Arc::new(connector);
     let sense =
@@ -1992,7 +1996,7 @@ fn hears_sorry(listen: SocketAddr, call_id: &str) {
 fn a_caller_the_host_cannot_be_told_of_hears_so_and_the_agent_learns_they_rang() {
     let (_cloud, cloud_addr) = FakeCloud::start();
     let audio = tempfile::tempdir().unwrap();
-    let start = || start_in(audio.path(), cloud_addr);
+    let start = || start_in(audio.path(), cloud_addr, true);
     let (sense, host, doors) = start();
     let listen = sense.local_addr().unwrap();
     let hang_up = |refusals| {
@@ -2055,7 +2059,7 @@ fn a_caller_the_host_cannot_be_told_of_hears_so_and_the_agent_learns_they_rang()
 fn a_call_that_loses_the_host_ends_with_a_word_and_the_agent_has_what_was_said() {
     let (cloud, cloud_addr) = FakeCloud::start();
     let audio = tempfile::tempdir().unwrap();
-    let (sense, host, doors) = start_in(audio.path(), cloud_addr);
+    let (sense, host, doors) = start_in(audio.path(), cloud_addr, true);
     let listen = sense.local_addr().unwrap();
     let host_goes = |refusals| {
         MockHost::refuse_next(&doors, refusals);
@@ -2097,12 +2101,15 @@ fn a_call_that_loses_the_host_ends_with_a_word_and_the_agent_has_what_was_said()
     cloud.writes_down("i1", "Can you make it three?");
     cloud.starts_talking("i2");
     assert!(!caller.closed_within(Duration::from_secs(6)));
+    // It is on disk while the call goes on, in case the sense is killed.
+    let kept = std::fs::read_to_string(audio.path().join("unreached/CATALKS.json"));
+    assert!(kept.unwrap().contains("Can you make it three?"));
     cloud.writes_down("i2", "Four would do too.");
     assert!(caller.closed());
 
     // An update starts the sense again before the host has heard any of it.
     sense.stop();
-    let (sense, host, _doors) = start_in(audio.path(), cloud_addr);
+    let (sense, host, _doors) = start_in(audio.path(), cloud_addr, true);
     assert_eq!(inbound_text(&host), "Can you make it three?");
     assert_eq!(inbound_text(&host), "Four would do too.");
     let note = inbound_text(&host);
@@ -2111,20 +2118,55 @@ fn a_call_that_loses_the_host_ends_with_a_word_and_the_agent_has_what_was_said()
 }
 
 #[test]
-fn a_stopping_sense_tells_its_callers_so_before_it_goes() {
-    let (_cloud, cloud_addr) = FakeCloud::start();
+fn a_host_that_is_there_but_busy_does_not_end_the_call() {
+    let (cloud, cloud_addr) = FakeCloud::start();
     let audio = tempfile::tempdir().unwrap();
-    let (sense, host, _doors) = start_in(audio.path(), cloud_addr);
+    let (sense, host, _doors) = start_in(audio.path(), cloud_addr, false);
+    let asked = |within| match host.recv_method(method::INBOUND, within) {
+        Some(Frame::Request { id, .. }) => id,
+        other => panic!("no message: {other:?}"),
+    };
+    let taken = json!({"accepted": true, "duplicate": false, "seq": 1});
+    let mut caller = dial_in(sense.local_addr().unwrap(), "CA-BUSY");
+    assert!(host.answer(asked(WAIT), &taken));
+    let on = || cloud.sessions.load(Ordering::SeqCst) == 1;
+    assert!(wait_until(WAIT, on));
+    cloud.writes_down("i1", "Can you make it three?");
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(7) {
+        let busy = RpcError::new(code::BACKPRESSURE, "all turns busy");
+        assert!(host.refuse(asked(WAIT), busy));
+    }
+    assert!(host.answer(asked(WAIT), &taken));
+    assert!(!caller.closed_within(Duration::from_secs(1)));
+    sense.stop();
+}
+
+#[test]
+fn a_stopping_sense_tells_its_callers_so_before_it_goes() {
+    let (cloud, cloud_addr) = FakeCloud::start();
+    let audio = tempfile::tempdir().unwrap();
+    let (sense, host, _doors) = start_in(audio.path(), cloud_addr, true);
     let listen = sense.local_addr().unwrap();
     let mut caller = dial_in(listen, "CA-OPEN");
     assert_eq!(inbound_text(&host), "[call connected]");
+    let on = || cloud.sessions.load(Ordering::SeqCst) == 1;
+    assert!(wait_until(WAIT, on));
+    cloud.starts_talking("i1");
+    // The sense tells the host so once it knows.
+    assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
+    // As it is told to stop: they finish their sentence first.
+    sense.shutdown_signal().trigger();
     let stopping = std::thread::spawn(move || sense.stop());
+    assert!(!caller.closed_within(Duration::from_secs(1)));
+    cloud.writes_down("i1", "Can you make it three?");
     assert!(caller.closed());
     let rings = [("CallSid", "CA-NEW"), ("From", "+15550101")];
     let twiml = webhook(listen, "/incoming", &rings);
     assert!(twiml.contains("I can&apos;t talk right now"), "{twiml}");
     hears_sorry(listen, "CA-OPEN");
     stopping.join().unwrap();
+    assert_eq!(inbound_text(&host), "Can you make it three?");
     let note = inbound_text(&host);
     assert!(note.contains("This call broke off"), "{note}");
 }
