@@ -112,6 +112,9 @@ pub struct SenseVerdict {
     pub runs_on: Option<String>,
     /// The daemon runs but didn't answer, so nothing says whether the sense works.
     pub unknown: bool,
+    /// Connected, but whether it is paused couldn't be read. A paused sense answers nobody, so this
+    /// isn't proof that it works.
+    pub pause_unread: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,7 +138,7 @@ impl SenseVerdict {
                 None => "unproven",
             }
         });
-        json!({
+        let mut shown = json!({
             "sense": self.sense,
             "ok": (!self.unknown).then_some(self.ok()),
             "says": self.says,
@@ -152,7 +155,11 @@ impl SenseVerdict {
             "latest_turn": a.latest_turn,
             "activity_error": a.unread,
             "runs_on": self.runs_on,
-        })
+        });
+        if self.pause_unread {
+            shown["unread"] = json!(true);
+        }
+        shown
     }
 
     /// The red verdict as a doctor finding.
@@ -273,6 +280,7 @@ fn verdict(
         activity: activity.clone(),
         runs_on: None,
         unknown: false,
+        pause_unread: false,
     };
     let Some(live) = live else {
         return red(
@@ -300,6 +308,7 @@ fn verdict(
             activity,
             runs_on: None,
             unknown: true,
+            pause_unread: false,
         };
     }
     if entry["connected"] != json!(true) {
@@ -383,7 +392,9 @@ fn verdict(
         );
     }
     let mut says = connected_says(&activity, now_ms);
-    if live.get("paused") == Some(&Value::Null) || entry.get("paused") == Some(&Value::Null) {
+    let pause_unread =
+        live.get("paused") == Some(&Value::Null) || entry.get("paused") == Some(&Value::Null);
+    if pause_unread {
         says += "; whether it is paused couldn't be read";
     }
     if let Some(detail) = entry["health"]["detail"].as_str() {
@@ -396,6 +407,7 @@ fn verdict(
         activity,
         runs_on: None,
         unknown: false,
+        pause_unread,
     }
 }
 
@@ -1366,6 +1378,7 @@ mod tests {
         };
         let shown = v.to_json();
         assert_eq!(shown["ok"], true, "connected, so not a fault: {shown}");
+        assert_eq!(shown["unread"], true, "nor proof that it works: {shown}");
         assert!(shown["unconfirmed_sends"].is_null(), "{shown}");
         assert!(
             shown["activity_error"]

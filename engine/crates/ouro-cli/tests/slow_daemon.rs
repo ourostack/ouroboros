@@ -164,6 +164,17 @@ fn status_does_not_call_a_silent_daemons_senses_down() {
 /// `status` of an agent whose daemon answers with a status its own time limit cut short, with
 /// `also` named as unread too, and the whole status it should have been.
 fn ask_partial(also: Option<&str>) -> (i32, Value, Value) {
+    ask_partial_with("status", also, |_| (), |_| ())
+}
+
+/// The same for `command`, once `before` has set the agent up and `edit` has changed what the
+/// daemon answers.
+fn ask_partial_with(
+    command: &str,
+    also: Option<&str>,
+    before: impl FnOnce(&ouro_daemon::Daemon),
+    edit: impl FnOnce(&mut Value),
+) -> (i32, Value, Value) {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle_in(dir.path());
     with_mail(&root);
@@ -179,6 +190,7 @@ fn ask_partial(also: Option<&str>) -> (i32, Value, Value) {
     let turn = turn.map(String::from);
     assert_eq!(run(&turn, &mut Cursor::new(Vec::new())).exit, 0);
     let daemon = ouro_daemon::Daemon::open(&root).unwrap();
+    before(&daemon);
     let full = daemon.status().unwrap();
     let mut partial = {
         let _budget = ouro_arc::ReadBudget::enter(Duration::ZERO, || false);
@@ -187,6 +199,7 @@ fn ask_partial(also: Option<&str>) -> (i32, Value, Value) {
     assert_eq!(partial["status"], "partial", "{partial}");
     let unread = partial["state"]["unread"].as_array_mut().unwrap();
     unread.extend(also.map(|part| json!(part)));
+    edit(&mut partial);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     record(&root, std::process::id(), &addr);
@@ -212,10 +225,30 @@ fn ask_partial(also: Option<&str>) -> (i32, Value, Value) {
             let _ = asked.write_all(reply.as_bytes());
         }
     });
-    let args = ["status", "--bundle", bundle, "--json"].map(String::from);
+    let args = [command, "--bundle", bundle, "--json"].map(String::from);
     let out = run(&args, &mut Cursor::new(Vec::new()));
     let v = serde_json::from_str(&format!("{}{}", out.stdout, out.stderr)).unwrap();
     (out.exit, v, full)
+}
+
+#[test]
+fn doctor_reads_a_pause_a_busy_daemon_had_no_time_to() {
+    let connect = |partial: &mut Value| {
+        for sense in partial["senses"]["senses"].as_array_mut().unwrap() {
+            if sense["id"] == "mail" {
+                sense["connected"] = json!(true);
+                sense["paused"] = Value::Null;
+            }
+        }
+    };
+    let pause = |daemon: &ouro_daemon::Daemon| {
+        daemon.set_sense_paused("mail", true).unwrap();
+    };
+    let (_, v, _) = ask_partial_with("doctor", None, pause, connect);
+    let senses = v["data"]["senses"].as_array().unwrap();
+    let mail = senses.iter().find(|s| s["sense"] == "mail").unwrap();
+    assert_eq!(mail["ok"], false, "{mail}");
+    assert_eq!(mail["code"], "sense_paused", "{mail}");
 }
 
 #[test]

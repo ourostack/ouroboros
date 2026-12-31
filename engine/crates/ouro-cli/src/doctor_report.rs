@@ -120,7 +120,16 @@ pub(super) fn report_with(
         crate::doctor_fix::add_findings(&mut data, &[lost]);
         return data;
     }
-    let status = crate::live_status_for(daemon.bundle().root());
+    let mut status = crate::live_status_for(daemon.bundle().root());
+    // A busy daemon may have had no time to read whether it is paused.
+    if let Some(status) = &mut status
+        && status["state"]["read_error"].is_string()
+    {
+        let _budget = ouro_arc::ReadBudget::enter(ouro_arc::STATUS_READ_LIMIT, || false);
+        if let Ok(here) = daemon.status() {
+            crate::fill_unread(status, &here);
+        }
+    }
     let restarting = crate::auto_update::restarting_now(home);
     let mut data = bundle_report(daemon, status.as_ref(), restarting.as_ref());
     if let Some((pid, _)) = database {
@@ -2511,6 +2520,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         let area = text(&s["sense"]);
         out.push(if s["ok"] == json!(true) {
             Line {
+                unread: s["unread"] == true,
                 incoming_unproven: matches!(s["incoming"].as_str(), Some("quiet" | "unproven")),
                 ..Line::green(&area, text(&s["says"]))
             }
@@ -4557,6 +4567,19 @@ for line in sys.stdin:
         let fix = "run `ouro connect voice --agent 'my agent'`";
         assert_eq!(d["senses"][5]["fix"], fix);
         assert_eq!(d["ok"], json!(false));
+    }
+
+    #[test]
+    fn a_sense_whose_pause_could_not_be_read_is_unproven() {
+        let mut d = data();
+        d["senses"] = json!([
+            {"sense":"mail","ok":true,"unread":true,"incoming":"usual","says":"connected"}
+        ]);
+        d["diagnostics"] = json!([]);
+        let report = lines(&d);
+        assert!(report[0].ok && report[0].unread);
+        let printed = render("sample", &report);
+        assert!(printed[1].contains("unproven  connected"), "{printed:?}");
     }
 
     #[test]

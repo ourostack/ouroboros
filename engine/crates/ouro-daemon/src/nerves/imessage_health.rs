@@ -2740,6 +2740,7 @@ mod tests {
             activity: Default::default(),
             runs_on: None,
             unknown: false,
+            pause_unread: false,
         };
         diagnostics.extend(teams.diagnostic());
         // The same code twice is one breach.
