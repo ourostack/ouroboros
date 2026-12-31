@@ -51,7 +51,7 @@ pub const CUT_CALL_PROMPT: &str = "[harness: cut off] Your last call was cut off
 pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them, until they have the reply you owe.]";
 
 /// Opens it instead when the daemon let the turn go between two steps, so nothing was cut off.
-pub const LET_GO: &str = "[The daemon restarted between two of your steps, so that cut nothing off: your last calls have their results above. Go on from there without repeating them, until they have the reply you owe.]";
+pub const LET_GO: &str = "[The daemon restarted between two of your steps, so that cut nothing off: any calls you made have their results above. Go on from there without repeating them, until they have the reply you owe.]";
 
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
 const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with it";

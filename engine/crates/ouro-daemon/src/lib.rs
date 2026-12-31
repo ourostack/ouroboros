@@ -4500,8 +4500,7 @@ impl Daemon {
     }
 
     /// Has every turn leave at the end of the step it is in, for the daemon that replaces this one
-    /// to go on with. It can't be taken back: a turn that starts after it leaves before its first
-    /// step. Sub-agents and approved calls run on, since nothing could go on with those.
+    /// to go on with, and starts no other. It can't be taken back. Sub-agents and approved calls run on, since nothing could go on with those.
     pub(crate) fn let_turns_go(&self) {
         self.leaving.cancel();
     }
@@ -6104,8 +6103,12 @@ impl Daemon {
     /// Waits while `lane`'s model can't be asked yet, however long that takes, and looks again at
     /// an edited `agent.json` too. Called before a turn starts, so the wait uses none of its
     /// attempts and a restart takes it up as new. Over at once when the turn is stopped. False when
-    /// the daemon stops first.
+    /// the daemon stops first, or lets its turns go.
     pub(crate) fn wait_for_model(&self, lane: LaneName, model: &dyn ModelExecutor) -> bool {
+        // It is for the next daemon, which finds it as it came in.
+        if self.leaving.is_cancelled() {
+            return false;
+        }
         // Dropping the last look's wait only after the next one is noted keeps when it began.
         let mut _waiting = None;
         while !model.stopped() {

@@ -434,7 +434,9 @@ fn daemon_that_lets_go() {
         in_call(&gate, 2);
         let asked = Instant::now();
         let letting = s.spawn(|| server.client().let_go(Duration::from_secs(5)).unwrap());
-        std::thread::sleep(Duration::from_millis(300));
+        while !server.is_letting_go() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(!letting.is_finished(), "it waits for the call");
         open(&gate);
         let mut said = letting.join().unwrap();
@@ -519,7 +521,9 @@ fn daemon_that_lets_go_of_a_chat() {
     in_call(&gate, 1);
     std::thread::scope(|s| {
         let letting = s.spawn(|| server.client().let_go(PATIENCE).unwrap());
-        std::thread::sleep(Duration::from_millis(300));
+        while !server.is_letting_go() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(!letting.is_finished(), "it waits for the call");
         // Another message comes while it does. It is taken in, and nothing answers it here.
         say(&sense, "m2", "and the red one", NOON + MIN);

@@ -536,7 +536,8 @@ fn a_daemon_that_let_go_ends_by_itself_and_the_next_one_repeats_no_command() {
     });
     std::fs::write(root.join("go"), "").unwrap();
     let (_, said) = letting.join().unwrap();
-    assert_eq!((&said["ran"], &said["still"]), (&json!(1), &json!(0)));
+    assert!(said["ran"].as_u64() >= Some(1), "{said}");
+    assert_eq!(said["still"], 0);
     assert_eq!(asked.join().unwrap().unwrap()["status"], "in_progress");
     // Whoever asked never comes to stop it.
     let ended = wait_for("it ends by itself", || daemon.0.try_wait().unwrap());

@@ -71,9 +71,13 @@ fn let_go(bundle: &Path) {
     let Some(desc) = read_descriptor(bundle) else {
         return;
     };
-    if let Ok(answer) = ControlClient::from_descriptor(&desc).let_go(STEPS_END)
-        && let Some(said) = steps_ended(&answer)
-    {
+    let said = match ControlClient::from_descriptor(&desc).let_go(STEPS_END) {
+        Ok(answer) => steps_ended(&answer),
+        Err(why) => Some(format!(
+            "The turns that run are cut off, since the daemon could not let them finish a step: {why}"
+        )),
+    };
+    if let Some(said) = said {
         log(bundle, &said);
     }
 }
@@ -466,7 +470,7 @@ impl Restart<'_> {
             (self.let_go)();
             // It ended by itself, as when this process was held up for long, and launchd has
             // started the next one: stopping that would cut off the turns it goes on with.
-            if (self.started)() > before {
+            if (self.started)() > before.max(old) {
                 return Ok(service.target());
             }
         }

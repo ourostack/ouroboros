@@ -594,6 +594,11 @@ impl ControlServer {
         self.state.stop.load(Ordering::SeqCst)
     }
 
+    /// Whether this daemon was asked to let its turns go, so that it starts nothing new.
+    pub fn is_letting_go(&self) -> bool {
+        self.state.daemon.leaving.is_cancelled()
+    }
+
     /// Whether this daemon let its turns go for a restart that then never stopped it. It takes no
     /// work any more, so whoever runs it should end it, for launchd to start the next one.
     pub fn is_left_over(&self) -> bool {
@@ -1725,6 +1730,10 @@ fn let_go(state: &ServerState, within: Duration, ends_in: Duration) -> Value {
         chats.max(state.turns.running().len())
     };
     let ran = running();
+    // Before anything is let go, so that whatever happens below this daemon ends. A restart that
+    // asks again gets its whole time.
+    let ends_after = |time: Duration| *lock(&state.ends_at) = Instant::now().checked_add(time);
+    ends_after(within.saturating_add(ends_in));
     // What falls due now is the next daemon's.
     if let Some(scheduler) = &*lock(&state.scheduler) {
         scheduler.ask_to_stop();
@@ -1737,7 +1746,7 @@ fn let_go(state: &ServerState, within: Duration, ends_in: Duration) -> Value {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    *lock(&state.ends_at) = Some(Instant::now() + ends_in);
+    ends_after(ends_in);
     let waited_ms = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
     state.daemon.telemetry_sink().emit(
         TelemetryEvent::new(
