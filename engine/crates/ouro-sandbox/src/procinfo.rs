@@ -479,18 +479,23 @@ pub(crate) fn try_kill_group(pid: u32) -> std::io::Result<bool> {
 }
 
 /// Freezes the group `pid` leads and every group its descendants run in, as `timeout` gives its
-/// command one. Returns the groups, for [`thaw`].
+/// command one. Returns the groups, for [`thaw`]. Before it freezes any but the first, `note` is
+/// given each process in them with its group.
 #[cfg(unix)]
-pub(crate) fn freeze(pid: u32) -> Vec<u32> {
+pub(crate) fn freeze(pid: u32, mut note: impl FnMut(&[[u32; 2]])) -> Vec<u32> {
     let mut frozen = vec![pid];
     let _ = signal_group(pid, libc::SIGSTOP);
     // One that hadn't stopped yet may have started another since it was listed.
     loop {
-        let mut more = groups_under(&processes(), &frozen, std::process::id());
+        let all = processes();
+        let groups = groups_under(&all, &frozen, std::process::id());
+        let mut more = groups.clone();
         more.retain(|group| !frozen.contains(group));
         if more.is_empty() {
             return frozen;
         }
+        let theirs = all.iter().filter(|p| groups.contains(&p[2]));
+        note(&theirs.map(|p| [p[0], p[2]]).collect::<Vec<_>>());
         for group in &more {
             let _ = signal_group(*group, libc::SIGSTOP);
         }

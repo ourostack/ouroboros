@@ -287,6 +287,10 @@ fn unstretched(word: &str) -> String {
 /// What `text` says when it is nothing but such words, in any case and however often. `me` is
 /// what the agent is called.
 pub fn wait_word(text: &str, me: &str) -> Option<WaitWord> {
+    // Quoted, somebody else said it.
+    if text.lines().any(|line| line.trim_start().starts_with('>')) {
+        return None;
+    }
     let words = |text: &str| -> Vec<String> {
         let text = text.to_lowercase();
         let words = text.split(|c: char| !c.is_alphanumeric());
@@ -344,6 +348,9 @@ mod tests {
             "Arrête !",
         ] {
             assert_eq!(wait_word(text, "pip"), Some(WaitWord::Wait), "{text}");
+        }
+        for text in ["> stop", "> go on", "Ann wrote:\n> wait"] {
+            assert_eq!(wait_word(text, "pip"), None, "{text}");
         }
         for text in ["carry on", "ok, go ahead", "Continúa", "תמשיך", "继续"] {
             assert_eq!(wait_word(text, "pip"), Some(WaitWord::GoOn), "{text}");

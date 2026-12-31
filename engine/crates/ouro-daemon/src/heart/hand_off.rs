@@ -188,7 +188,7 @@ impl HandOff {
     fn hold_body(&self, id: &str) -> String {
         let job = &self.job;
         let Some(words) = &self.held else {
-            return format!("They said to go on, so it does, from where it was. The job: {job}");
+            return format!("They let it go on, so it does, from where it was. The job: {job}");
         };
         let command = if cfg!(windows) {
             "A command or a call to a service that it had begun"
@@ -566,13 +566,18 @@ fn say(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Resul
         }
         // To one that asked something, or is over, the same words are an answer or more to do.
         let works = job.question.is_none() && job.ended.is_none() && !job.done;
+        // Whoever says it here knows it, so its chat needs no word of it.
+        job.holds_told = job.holds;
         if works && word == Some(WaitWord::Wait) {
             job.held.get_or_insert_with(|| words.into());
-            return Ok((
+            let next = if cfg!(windows) {
+                "It starts nothing more, and what it has done is kept. A command it had begun \
+                 still ends by itself. `say` with \"go on\" lets it go on from there."
+            } else {
                 "It stands still where it is, and what it has done is kept. `say` with \"go on\" \
-                 lets it go on from there.",
-                None,
-            ));
+                 lets it go on from there."
+            };
+            return Ok((next, None));
         }
         job.held = None;
         job.moved_ms = if was_held { now_ms } else { job.moved_ms };

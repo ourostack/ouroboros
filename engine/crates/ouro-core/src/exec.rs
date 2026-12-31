@@ -393,6 +393,8 @@ struct TurnSignals {
     cancelled: AtomicBool,
     /// What can pause it, and how long that had been paused when it was attached.
     pause: OnceLock<(Arc<Pause>, Duration)>,
+    /// How often commands had been stopped when the turn last took up its calls.
+    stops_seen: AtomicU64,
     abandoned: AtomicBool,
     approval_stop: Option<ApprovalStop>,
     before_change: OnceLock<ChangeGate>,
@@ -581,7 +583,10 @@ impl CancelToken {
     /// Has `pause` freeze the turn, and what runs in it. The first one set stays.
     pub fn heed_pause(&self, pause: &Arc<Pause>) {
         let paused = (Arc::clone(pause), pause.total());
-        let _ = self.0.root().pause.set(paused);
+        let stops = pause.state().stops;
+        if self.0.root().pause.set(paused).is_ok() {
+            self.0.root().stops_seen.store(stops, Ordering::SeqCst);
+        }
     }
 
     fn pause(&self) -> Option<&(Arc<Pause>, Duration)> {
@@ -604,14 +609,44 @@ impl CancelToken {
         self.pause().map_or(0, |(pause, _)| pause.state().stops)
     }
 
-    /// Returns once the turn isn't paused, or is cancelled or its daemon stops.
+    fn gate_says(&self, what: BeforeChange) -> bool {
+        let gate = self.0.root().before_change.get();
+        gate.is_some_and(|ChangeGate(gate)| gate() == what)
+    }
+
+    /// Whether the daemon stops, and leaves the turn to the next one.
+    pub fn must_stop(&self) -> bool {
+        self.gate_says(BeforeChange::Stop)
+    }
+
+    /// Whether the turn was told something it hasn't read.
+    pub(crate) fn has_words_to_read(&self) -> bool {
+        self.gate_says(BeforeChange::Reread)
+    }
+
+    /// Returns once the turn isn't paused, or is cancelled or its daemon stops. The calls it takes
+    /// up next are ended only by what is said from now on.
     pub(crate) fn wait_while_paused(&self) {
+        self.stand_still();
+        let stops = self.command_stops();
+        self.0.root().stops_seen.store(stops, Ordering::SeqCst);
+    }
+
+    /// Waits to start a command until the turn isn't paused, and answers the
+    /// [`Self::command_stops`] to end it at once that changes. `None` when it mustn't start: it
+    /// was already told to end, or the turn is still paused as it ends.
+    pub fn may_start_command(&self) -> Option<u64> {
+        let seen = self.0.root().stops_seen.load(Ordering::SeqCst);
+        self.stand_still();
+        (self.command_stops() == seen && !self.is_paused()).then_some(seen)
+    }
+
+    fn stand_still(&self) {
         if !self.is_paused() {
             return;
         }
-        let gate = self.0.root().before_change.get();
         while self.is_paused() && !self.is_cancelled() {
-            if gate.is_some_and(|ChangeGate(gate)| gate() == BeforeChange::Stop) {
+            if self.must_stop() {
                 return;
             }
             for _ in 0..10 {
