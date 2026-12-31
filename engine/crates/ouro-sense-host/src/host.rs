@@ -3335,6 +3335,9 @@ impl Host {
                 self.settle_absorbed(&key, settled, &absorbed);
             }
             let (goes_on, following) = self.finish_turn(&ck, &unseen);
+            if settled && let Some(copies) = self.inner.copies.get() {
+                copies.chat_changed();
+            }
             for steer in absorbed {
                 self.release(&steer.key);
             }

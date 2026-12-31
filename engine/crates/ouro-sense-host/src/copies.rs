@@ -37,6 +37,8 @@ pub enum Say {
 pub trait Copies: Send + Sync {
     /// A sense connected here: the other copies are told at once.
     fn connected(&self) {}
+    /// A chat turn settled, including its delivery receipts.
+    fn chat_changed(&self) {}
     /// Whether no other copy is around, so there is nothing to ask.
     fn alone(&self) -> bool;
     /// A returning sense may still have told another copy to answer without it.

@@ -207,7 +207,8 @@ pub struct RecentTurn {
     pub went_out: Option<bool>,
 }
 
-fn recent_turns_sql() -> String {
+/// `which` picks the messages, by the journal row `i`.
+fn recent_turns_sql(which: &str) -> String {
     let answered = crate::owed::answered_sql("i.idempotency_key");
     format!(
         "\
@@ -232,8 +233,8 @@ SELECT i.idempotency_key,
         WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
         AND j.idempotency_key < 'out:' || i.idempotency_key || ';')
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
-WHERE i.received_at_ms >= ?1
-ORDER BY i.seq DESC LIMIT ?2"
+WHERE {which}
+ORDER BY i.seq DESC LIMIT ?1"
     )
 }
 
@@ -698,9 +699,42 @@ impl ArcStore {
     /// the agent needs to know them.
     pub fn recent_turns(&self, since_ms: u64, limit: u32) -> Result<Vec<RecentTurn>> {
         let since = to_i64(since_ms, "since_ms")?;
+        self.turns_where("i.received_at_ms >= ?2", &[&limit, &since])
+    }
+
+    /// The newest turns of one chat, newest first and at most `limit`.
+    pub fn recent_chat_turns(
+        &self,
+        transport: &str,
+        conversation_id: &str,
+        limit: u32,
+    ) -> Result<Vec<RecentTurn>> {
+        let which = "i.transport = ?2 AND json_extract(i.payload, '$.params.conversation_id') = ?3";
+        self.turns_where(which, &[&limit, &transport, &conversation_id])
+    }
+
+    /// The transport and conversation id of every chat a message came from, and how many did, the
+    /// chat heard from last first. It reads the index `inbound_chat`, not the messages. The id is
+    /// a `max` though it's the same in the whole group: as a bare column, SQLite would open a
+    /// message each time `newest` rises.
+    pub fn chats_by_newest(&self) -> Result<Vec<(String, String, u32)>> {
         self.read_transaction(|tx| {
-            let mut stmt = tx.conn().prepare(&recent_turns_sql())?;
-            let rows = stmt.query_map(params![since, limit], |r| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT transport, max(json_extract(payload, '$.params.conversation_id')) AS chat,
+                        count(*), max(seq) AS newest
+                 FROM inbound_journal
+                 GROUP BY transport, json_extract(payload, '$.params.conversation_id')
+                 HAVING chat IS NOT NULL ORDER BY newest DESC",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
+    fn turns_where(&self, which: &str, bind: &[&dyn rusqlite::ToSql]) -> Result<Vec<RecentTurn>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(&recent_turns_sql(which))?;
+            let rows = stmt.query_map(bind, |r| {
                 Ok(RecentTurn {
                     key: r.get(0)?,
                     chat: r.get(1)?,
