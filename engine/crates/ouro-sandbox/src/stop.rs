@@ -20,6 +20,9 @@ static RUNNING: Mutex<Vec<Arc<Running>>> = Mutex::new(Vec::new());
 struct Running {
     pid: u32,
     container: Option<ContainerHandle>,
+    /// The process groups that are frozen now.
+    #[cfg(unix)]
+    frozen: Mutex<Vec<u32>>,
     #[cfg(windows)]
     job: Mutex<Option<Job>>,
 }
@@ -34,10 +37,19 @@ impl Running {
                 .take(),
         );
         #[cfg(unix)]
-        procinfo::kill_group(self.pid);
+        {
+            procinfo::kill_group(self.pid);
+            let frozen = std::mem::take(&mut *self.frozen());
+            frozen.into_iter().for_each(procinfo::kill_group);
+        }
         if let Some(container) = &self.container {
             remove_container(container);
         }
+    }
+
+    #[cfg(unix)]
+    fn frozen(&self) -> MutexGuard<'_, Vec<u32>> {
+        self.frozen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -279,10 +291,17 @@ impl Foreground {
     ) -> std::io::Result<()> {
         #[cfg(unix)]
         if self.0.container.is_none() {
+            // They stay listed until they are killed, in case the daemon is stopped before that.
+            let frozen = self.0.frozen().clone();
             if interrupted || output_open() {
                 // A refusal counts only if the kill below is refused too: Linux also refuses to
                 // signal a root command that has just ended and whose output is still being read.
                 let _ = procinfo::signal_group(self.0.pid, libc::SIGTERM);
+                // Only once they go on do frozen groups hear it, so each is told before that.
+                for group in frozen.iter().filter(|group| **group != self.0.pid) {
+                    let _ = procinfo::signal_group(*group, libc::SIGTERM);
+                }
+                procinfo::thaw(&frozen);
                 // 250 ms: Copilot, 2026-12-22, the grace the MCP client gives a server it stops,
                 // enough for a short handler without making a cancelled turn wait (an estimate).
                 // Tests give a busy runner longer.
@@ -292,11 +311,29 @@ impl Foreground {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
+            let frozen = std::mem::take(&mut *self.0.frozen());
+            frozen.into_iter().for_each(procinfo::kill_group);
             return procinfo::signal_group(self.0.pid, libc::SIGKILL);
         }
         let _ = (interrupted, output_open);
         self.stop();
         Ok(())
+    }
+
+    /// Freezes the command where it is, or lets it go on. Windows can't: there it runs on.
+    pub(crate) fn freeze(&self, freeze: bool) {
+        #[cfg(unix)]
+        {
+            let mut frozen = self.0.frozen();
+            procinfo::thaw(&std::mem::take(&mut *frozen));
+            if freeze {
+                *frozen = procinfo::freeze(self.0.pid);
+            }
+        }
+        if let Some(container) = &self.0.container {
+            let verb = if freeze { "pause" } else { "unpause" };
+            let _ = crate::exec::on_container(container, &[verb]);
+        }
     }
 
     #[cfg(windows)]
