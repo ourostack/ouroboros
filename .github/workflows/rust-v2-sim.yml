@@ -309,13 +309,16 @@ jobs:
             engine/target
           key: ${{ steps.cargo.outputs.cache-primary-key }}
 
-  # Always-reporting summary gate for required branch/merge-queue status checks.
-  # Passes immediately when `changes` reports no watched paths changed; otherwise
-  # requires both `sim-and-eval` and `lived-in` to succeed.
+  # Summary gate for required branch/merge-queue status checks. It passes when `changes` reports no
+  # watched paths changed, or when `sim-and-eval` and `lived-in` succeed. A pass is a skip, which
+  # needs no machine: rust-v2.yml's gate says why, and why the name is plain text.
   gate:
     name: rust-v2-sim
     needs: [changes, sim-and-eval, lived-in]
-    if: always()
+    if: >-
+      always() && !(needs.changes.result == 'success' && (needs.changes.outputs.engine == 'false' ||
+      (needs.changes.outputs.engine == 'true' && needs.sim-and-eval.result == 'success' &&
+      needs.lived-in.result == 'success')))
     runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 3
     defaults:
