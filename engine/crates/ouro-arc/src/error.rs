@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ArcError {
+    #[error("{reason}; retry `ouro-v2 status --json`")]
+    ReadStopped { reason: &'static str },
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("io error at {}: {source}", path.display())]

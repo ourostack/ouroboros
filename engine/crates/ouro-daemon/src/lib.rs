@@ -3206,6 +3206,51 @@ fn lane_sampler(
     )
 }
 
+/// What the status budget left unread: why, and the values, by their names in the status.
+#[derive(Default)]
+struct Unread {
+    why: Option<String>,
+    parts: Vec<&'static str>,
+}
+
+impl Unread {
+    /// What `read` found, or `None` when the budget stopped it. Any other error is the caller's.
+    fn note<T>(&mut self, part: &'static str, read: ouro_arc::Result<T>) -> Result<Option<T>> {
+        match read {
+            Err(stopped @ ouro_arc::ArcError::ReadStopped { .. }) => {
+                self.why.get_or_insert_with(|| stopped.to_string());
+                self.leave(part);
+                Ok(None)
+            }
+            read => Ok(Some(read?)),
+        }
+    }
+
+    /// The same, of an opened `store`: `empty` where the agent has no database yet.
+    fn ask<T>(
+        &mut self,
+        part: &'static str,
+        store: &Option<Option<ArcStore>>,
+        empty: T,
+        read: impl FnOnce(&ArcStore) -> ouro_arc::Result<T>,
+    ) -> Result<Option<T>> {
+        match store {
+            Some(Some(arc)) => self.note(part, read(arc)),
+            Some(None) => Ok(Some(empty)),
+            None => {
+                self.leave(part);
+                Ok(None)
+            }
+        }
+    }
+
+    fn leave(&mut self, part: &'static str) {
+        if !self.parts.contains(&part) {
+            self.parts.push(part);
+        }
+    }
+}
+
 impl Daemon {
     pub fn open(bundle_dir: impl AsRef<Path>) -> Result<Self> {
         let bundle = Bundle::load(bundle_dir)?;
@@ -4295,7 +4340,12 @@ impl Daemon {
         self.status_with_host(None)
     }
 
+    /// What the daemon knows in memory is always here. A value whose read the status budget
+    /// stopped is null (`last_inbound_ms` is left out, as null says nobody wrote), and
+    /// `state.unread` names it.
     pub fn status_with_host(&self, sense_host: Option<&Host>) -> Result<Value> {
+        let _budget = ouro_arc::ReadBudget::enter(ouro_arc::DAEMON_STATUS_READ_LIMIT, || false);
+        let mut unread = Unread::default();
         let attached = if sense_host.is_none() {
             self.sense_host()
         } else {
@@ -4303,43 +4353,99 @@ impl Daemon {
         };
         let effective_host = sense_host.or(attached.as_ref());
         let db = bundle_db_path(self.bundle().root());
-        let mut records = serde_json::Map::new();
-        let mut pending_approvals = 0usize;
-        let mut running_jobs = 0usize;
+        let store = unread.note("db_present", self.report_store())?;
+        let records = unread.ask("records", &store, serde_json::Map::new(), |arc| {
+            TYPED_KINDS
+                .iter()
+                .map(|kind| Ok(((*kind).to_string(), json!(arc.count(kind)?))))
+                .collect()
+        })?;
+        let now_ms = self.clock.now_ms();
+        let pending_approvals = unread.ask("pending_approvals", &store, 0, |arc| {
+            Ok(arc.list_approvals(Some(now_ms))?.len())
+        })?;
+        let running_jobs = unread.ask("running_jobs", &store, 0, ArcStore::running_job_count)?;
         // When a person last messaged the agent (null: nobody has), left out when unreadable.
-        let mut last_inbound = Some(Value::Null);
-        let store = self.report_store()?;
-        let mut paused = false;
-        let mut paused_senses = BTreeSet::new();
-        if let Some(arc) = &store {
-            for kind in TYPED_KINDS {
-                records.insert((*kind).into(), json!(arc.count(kind)?));
-            }
-            pending_approvals = arc.list_approvals(Some(self.clock.now_ms()))?.len();
-            running_jobs = arc.running_job_count()?;
-            last_inbound = arc.last_person_inbound_ms().ok().map(|at| json!(at));
-            paused = arc.flag(PAUSE_CONTROL_FLAG)?;
-            if !paused {
-                for name in self.bundle().agent.senses.keys() {
-                    if arc.flag(&format!("{PAUSE_CONTROL_FLAG}:{name}"))? {
-                        paused_senses.insert(name.as_str());
-                    }
-                }
+        let last_inbound = unread.ask(
+            "last_inbound_ms",
+            &store,
+            Some(Value::Null),
+            |arc| match arc.last_person_inbound_ms() {
+                Err(stopped @ ouro_arc::ArcError::ReadStopped { .. }) => Err(stopped),
+                read => Ok(read.ok().map(|at| json!(at))),
+            },
+        )?;
+        let paused = unread.ask("paused", &store, false, |arc| arc.flag(PAUSE_CONTROL_FLAG))?;
+        let mut sense_pauses = BTreeMap::new();
+        if paused != Some(true) {
+            for name in self.bundle().agent.senses.keys() {
+                let flag = unread.ask("senses.paused", &store, false, |arc| {
+                    arc.flag(&format!("{PAUSE_CONTROL_FLAG}:{name}"))
+                })?;
+                sense_pauses.insert(name.as_str(), flag);
             }
         }
+        let waiting_for_home = match self.copies() {
+            Some(copies) => {
+                // A habit whose due time the budget stopped is left out of the list, not an error.
+                let waiting = copies
+                    .waiting()
+                    .and_then(|waits| ouro_arc::ReadBudget::stopped().map_or(Ok(waits), Err));
+                Some(unread.note("waiting_for_home", waiting)?)
+            }
+            None => None,
+        };
+        let habit_process_waits = unread.ask("habit_process_waits", &store, Vec::new(), |arc| {
+            let habits = arc.list(KIND_HABITS)?.into_iter().map(|habit| habit.id);
+            Ok(habits
+                .filter(|id| {
+                    self.is_session_in_doubt(&self.canonical_session(&format!("habit:{id}")))
+                })
+                .collect())
+        })?;
+        let habit_process_waits = unread.ask("habit_process_waits", &store, Vec::new(), |arc| {
+            let habits = arc.list(KIND_HABITS)?.into_iter().map(|habit| habit.id);
+            Ok(habits
+                .filter(|id| {
+                    self.is_session_in_doubt(&self.canonical_session(&format!("habit:{id}")))
+                })
+                .collect())
+        })?;
+        let habit_copy_waits = match self.copies() {
+            Some(copies) => Some(unread.note("habit_copy_waits", copies.habit_waits())?),
+            None => None,
+        };
+        let recent_turn_failures =
+            imessage_health::recent_turn_failures(&db, self.clock.now_ms(), &self.redactor);
+        if recent_turn_failures["error"].is_string()
+            && let Some(stopped) = ouro_arc::ReadBudget::stopped()
+        {
+            unread.note::<()>("recent_turn_failures", Err(stopped))?;
+        }
         let snapshot_dirty = self.state.get().is_some_and(|s| s.exporter.is_dirty());
-        let ready = !self.bundle().has_errors();
-        let status_label = if !ready {
+        let sound = !self.bundle().has_errors();
+        let ready = sound && unread.why.is_none();
+        let status_label = if unread.why.is_some() {
+            "partial"
+        } else if !sound {
             "needs_attention"
-        } else if paused {
+        } else if paused == Some(true) {
             "paused"
         } else {
             "ready"
         };
-        let message = if ready {
+        let message = if let Some(why) = &unread.why {
             format!(
-                "Agent `{}` is {status_label} ({pending_approvals} pending approval(s), {running_jobs} running job(s)).",
-                self.bundle().agent.name
+                "Agent `{}` was only partly read: {why}. Not read: {}.",
+                self.bundle().agent.name,
+                unread.parts.join(", ")
+            )
+        } else if ready {
+            format!(
+                "Agent `{}` is {status_label} ({} pending approval(s), {} running job(s)).",
+                self.bundle().agent.name,
+                pending_approvals.unwrap_or(0),
+                running_jobs.unwrap_or(0)
             )
         } else {
             format!(
@@ -4348,19 +4454,6 @@ impl Daemon {
             )
         };
         let running_habits = self.running_habits();
-        let habit_process_waits = match &store {
-            Some(arc) => arc
-                .list(KIND_HABITS)?
-                .into_iter()
-                .filter(|habit| {
-                    self.is_session_in_doubt(
-                        &self.canonical_session(&format!("habit:{}", habit.id)),
-                    )
-                })
-                .map(|habit| habit.id)
-                .collect::<Vec<_>>(),
-            None => Vec::new(),
-        };
         let shared = providers::backups_on_the_same_sign_in(&self.bundle().agent);
         let message = shared
             .iter()
@@ -4379,7 +4472,7 @@ impl Daemon {
             "ready": ready,
             "paused": paused,
             "diagnostics": counts(self.bundle().diagnostics()),
-            "state": {"db_present": store.is_some(), "records": records},
+            "state": {"db_present": store.as_ref().map(Option::is_some), "records": records},
             "lanes_complete": {
                 "outward": self.bundle().agent.outward.is_complete(),
                 "inner": self.bundle().agent.inner.is_complete(),
@@ -4394,7 +4487,7 @@ impl Daemon {
             "pending_approvals": pending_approvals,
             "running_jobs": running_jobs,
             "snapshot_dirty": snapshot_dirty,
-            "senses": sense_bridge::senses_with_pauses(self, effective_host, paused, |name| paused_senses.contains(name)),
+            "senses": sense_bridge::senses_with_pauses(self, effective_host, paused, |name| sense_pauses.get(name).copied().flatten()),
             "mcp_servers": self.mcp_tools.status_snapshot(),
             "active_turns": self.active_turns(effective_host),
             "habit_workers": self.habit_runs.lock().unwrap_or_else(PoisonError::into_inner).clone(),
@@ -4404,21 +4497,25 @@ impl Daemon {
             "running_habits_elsewhere": self.copies().map(|c| c.running_habits()).unwrap_or_default(),
             "habit_process_waits": habit_process_waits,
             "scheduler_tick_ms": self.scheduler_tick_ms.load(Ordering::Relaxed),
-            "recent_turn_failures": imessage_health::recent_turn_failures(
-                &db,
-                self.clock.now_ms(),
-                &self.redactor,
-            ),
+            "recent_turn_failures": recent_turn_failures,
         });
         if !shared.is_empty() {
             status["backups_share_sign_in"] = json!(shared);
         }
+        if let Some(why) = unread.why {
+            status["state"]["read_error"] = json!(why);
+            status["state"]["unread"] = json!(unread.parts);
+        }
+        if let Some(waiting) = waiting_for_home {
+            status["waiting_for_home"] = json!(waiting);
+        }
+        if let Some(waits) = habit_copy_waits {
+            status["habit_copy_waits"] = json!(waits);
+        }
         if let Some(copies) = self.copies() {
-            status["waiting_for_home"] = json!(copies.waiting()?);
-            status["habit_copy_waits"] = json!(copies.habit_waits()?);
             status["habit_copies_take_ms"] = json!(copies.habits_take_ms());
         }
-        if let Some(at) = last_inbound {
+        if let Some(at) = last_inbound.flatten() {
             status["last_inbound_ms"] = at;
         }
         self.add_last_interruption(&mut status);
@@ -4429,7 +4526,7 @@ impl Daemon {
                 status["waiting_for_foreground_exit"] = json!(waiting);
             }
         }
-        (status["can_answer"], status["cannot_answer"]) = if ready {
+        (status["can_answer"], status["cannot_answer"]) = if sound {
             self.live_lanes()
                 .can_answer()
                 .told(self.clock.now_ms(), |why| self.redactor.redact(why))
@@ -5611,11 +5708,21 @@ impl Daemon {
         view: &str,
         sense_host: Option<&Host>,
     ) -> std::result::Result<Value, String> {
+        let status = self
+            .status_with_host(sense_host)
+            .map_err(|e| e.to_string())?;
+        self.composed_ui_view_of(view, sense_host, status)
+    }
+
+    fn composed_ui_view_of(
+        &self,
+        view: &str,
+        sense_host: Option<&Host>,
+        status: Value,
+    ) -> std::result::Result<Value, String> {
         let snap = ViewSnapshot {
             agent: self.bundle().agent.name.clone(),
-            status: self
-                .status_with_host(sense_host)
-                .map_err(|e| e.to_string())?,
+            status,
             conversations: self.list_conversations().map_err(|e| e.to_string())?,
             obligations: self.obligations_snapshot().map_err(|e| e.to_string())?,
             senses: self.senses_snapshot(sense_host),
@@ -5918,10 +6025,17 @@ impl Daemon {
                 }))
             }
             "status" | "get_status" => {
+                let _budget =
+                    ouro_arc::ReadBudget::enter(ouro_arc::DAEMON_STATUS_READ_LIMIT, || false);
                 let data = self.status_with_host(sense_host)?;
-                let view = self.composed_ui_view("status", sense_host).ok();
+                let whole = data["state"]["read_error"].is_null();
+                // The view has no words for a count that wasn't read, so there is none without them all.
+                let view = whole
+                    .then(|| self.composed_ui_view_of("status", sense_host, data.clone()))
+                    .and_then(std::result::Result::ok)
+                    .filter(|_| ouro_arc::ReadBudget::stopped().is_none());
                 Ok(json!({
-                    "ok": true,
+                    "ok": whole,
                     "action": action,
                     "status": data["status"],
                     "data": data,
@@ -5931,9 +6045,9 @@ impl Daemon {
                         "effect": "private",
                         "audience": {"only": true, "who": "only you"},
                         "target": {"kind": "agent", "id": agent},
-                        "state": "done",
-                        "summary": format!("Agent {agent} status retrieved."),
-                        "postcondition": {"checked": true, "holds": true, "how": "read live bundle and arc state"},
+                        "state": if whole { "done" } else { "uncertain" },
+                        "summary": if whole { json!(format!("Agent {agent} status retrieved.")) } else { data["message"].clone() },
+                        "postcondition": {"checked": true, "holds": whole, "how": "read live bundle and arc state"},
                         "receipt": null,
                         "next": [],
                     },

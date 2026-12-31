@@ -211,6 +211,8 @@ describe("ouro connect for an agent on ouro-v2", () => {
     expect(row(await fresh(), "Teams")).toMatch(/attached last heard 2m ago/)
     const { connect: usual } = connect({ senses: [working("teams", { incoming: "usual" })] })
     expect(row(await usual(), "Teams")).toMatch(/ready last heard 2m ago/)
+    const { connect: pause } = connect({ senses: [working("teams", { incoming: "usual", unread: true, says: "connected; whether it is paused couldn't be read" })] })
+    expect(row(await pause(), "Teams")).toMatch(/attached connected; whether it is paused couldn't be read/)
   })
 
   it("says when a channel is on and doctor doesn't mention it", async () => {
