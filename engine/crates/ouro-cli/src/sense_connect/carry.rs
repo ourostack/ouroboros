@@ -517,7 +517,8 @@ impl Connect<'_> {
             let by_hand = self.command();
             let old = self.stopped_on(None);
             let fix = if let Some(last) = old.first() {
-                // Started on one only, since each would answer. The line deletes what the vault's copy is made from, so it comes second.
+                // Started on one only, since each would answer. The line deletes what the vault's
+                // copy is made from, so it comes second.
                 format!(
                     "on {}, start the agent again with `ouro-v2 up --agent {}`, run `ouro update`, wait two minutes, and run `{again}` here again. Or set it up here by hand: on {}, paste this in Terminal, or both could answer the same person once `{}` runs there again: `{}`. Then run `{by_hand}` here",
                     last,
