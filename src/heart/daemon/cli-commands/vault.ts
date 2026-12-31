@@ -15,7 +15,7 @@ export const VAULT_COMMANDS: readonly CliCommandDeclaration[] = [
   { name: "vault item set", effect: "private", summary: "Set a vault item's secret field.", ax: { id: "cli:vault item set", group: "vault", effect: "write", when: "Save an ordinary credential with hidden prompts, or pipe one --secret-field with --secret-stdin. Public fields and notes are optional.", errors: [usageError("vault item set", "needs --item <path> and at least one --secret-field or a --template.", "With --secret-stdin, name exactly one --secret-field and omit --template. Otherwise use the hidden prompts."), needsTerminal("vault item set", "Pipe one secret with --secret-field <name> --secret-stdin, or run the command in a terminal for hidden prompts."), unknownFlag("vault item set"), ...agentErrors("vault item set")] } },
   { name: "vault item get", effect: "private", summary: "Pipe one saved value from your own ordinary vault item into a command.", ax: {
     id: "cli:vault item get", group: "vault", effect: "consequential",
-    when: "Use a value saved with vault item set without displaying it. Pipe directly to the command that needs it; for several secrets, select one with --secret-field.",
+    when: "Pipe a plain password (not a JSON object or array) or a field saved with vault item set directly to the command that needs it.",
     confirm: "Pass this one secret to the receiving command?",
     errors: [
       usageError("vault item get", "needs --agent <name> and --item <path>.", "Use the pipeline shown by ouro vault item status and name at most one --secret-field."),
@@ -23,7 +23,8 @@ export const VAULT_COMMANDS: readonly CliCommandDeclaration[] = [
       { code: "vault-item-denied", means: "The path is reserved or invalid, or this login is neither the agent's own nor linked to exactly one active family record.", fix: "Do what the error text says for the condition that failed: use an ordinary path, or run it as the agent or its linked owner." },
       { code: "vault-item-missing", means: "The agent's vault has no item at that path.", fix: "Find its exact path with ouro vault item list." },
       { code: "vault-item-field", means: "The item has several secret fields or the selected field is absent.", fix: "Pass --secret-field with one name used when saving the item." },
-      { code: "vault-read-failed", means: "The vault refused the read or the item isn't a valid ordinary record.", fix: "Check ouro vault status, then check the item was saved with ouro vault item set." },
+      { code: "vault-read-failed", means: "The vault refused the read.", fix: "Check access with ouro vault status." },
+      { code: "vault-item-format", means: "The item has an unsupported structured format or invalid secret field.", fix: "Check the item with its vault client." },
       { code: "vault-pipe-failed", means: "The receiving command didn't take the whole value.", fix: "Check the receiving command before retrying." },
       unknownFlag("vault item get"),
     ],
