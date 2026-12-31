@@ -983,6 +983,7 @@ fn a_running_turn_keeps_its_thinking_when_the_harness_adds_text() {
             cfg.waiting = Some(Waiting {
                 who: Some("Sam".into()),
                 wait: ouro_core::waiting::Wait::since(0),
+                no_word_yet: None,
                 sense: "teams".into(),
                 conversation_id: "chat-1".into(),
                 thread: None,

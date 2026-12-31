@@ -5,12 +5,13 @@ use crate::{
 };
 use ouro_arc::{ArcStore, REPLY_UNCONFIRMED, SideEffectStatus};
 use ouro_core::redact::SecretRedactor;
+use ouro_core::waiting::NO_WORD_YET;
 use ouro_core::{
     CancelToken, Clock, Effect, Message, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust,
 };
 use ouro_mind::prompt::neutralize_turn_context_tags;
-use ouro_sense_host::host::{Host, OWED_WINDOW_MS, split_headings};
+use ouro_sense_host::host::{Host, OWED_WINDOW_MS, Unanswered, split_headings};
 use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::ActionName;
 use serde_json::{Value, json};
@@ -36,6 +37,8 @@ pub(crate) struct Rest {
     redactor: Arc<SecretRedactor>,
     clock: Arc<dyn Clock>,
     host: Option<Host>,
+    /// Where the host is asked what has had no word.
+    chat: Option<Chat>,
     reply: Option<ReplyTo>,
     /// The phone call this turn is on. Whoever is on the line, the agent may leave it.
     call: Option<ReplyTo>,
@@ -46,7 +49,73 @@ pub(crate) struct Rest {
     decision: OnceLock<RestDecision>,
 }
 
+/// The chat a turn answers, as the host knows it.
+pub(crate) struct Chat {
+    host: Host,
+    transport: String,
+    conversation_id: String,
+}
+
+impl Chat {
+    pub(crate) fn of(daemon: &Daemon, req: &TurnRequest) -> Option<Self> {
+        let to = req.reply_to.as_ref()?;
+        Some(Self {
+            host: daemon.sense_host()?,
+            transport: req.transport.as_deref().unwrap_or(&to.sense).into(),
+            conversation_id: to.conversation_id.clone(),
+        })
+    }
+
+    pub(crate) fn unanswered(&self) -> Vec<Unanswered> {
+        self.host.unanswered(&self.transport, &self.conversation_id)
+    }
+
+    fn answers_there(&self, id: &str, to: &str) -> bool {
+        self.host
+            .answers_there(&self.transport, &self.conversation_id, id, to)
+    }
+}
+
+/// How much of a message is quoted to name it beside its id.
+// 80 characters: this lane 12-28, ouroboros#4251's "a few of its words"; guess, not measured
+const NAMED_CHARS: usize = 80;
+
+/// A few words of `m` and its id, as the wait line and `rest` name it.
+pub(crate) fn named(m: &Unanswered, redactor: &SecretRedactor) -> String {
+    let words = excerpt(&m.text, NAMED_CHARS, redactor);
+    let id = m.message_id.as_ref().map(|id| format!("message_id {id}"));
+    let sent = m
+        .unsure
+        .then(|| "a reply may have arrived, so check the chat before sending again".to_string());
+    let about: Vec<_> = id.into_iter().chain(sent).collect();
+    match about.as_slice() {
+        [] => format!("\"{words}\""),
+        about => format!("\"{words}\" ({})", about.join("; ")),
+    }
+}
+
+fn no_word_yet(left: &[Unanswered], redactor: &SecretRedactor) -> Option<String> {
+    let left: Vec<_> = left.iter().map(|m| named(m, redactor)).collect();
+    (!left.is_empty()).then(|| {
+        format!(
+            "{NO_WORD_YET} (leave any that need none): {}",
+            left.join("; ")
+        )
+    })
+}
+
+fn excerpt(text: &str, chars: usize, redactor: &SecretRedactor) -> String {
+    let text = redactor.redact(text);
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    redactor
+        .redact(&neutralize_turn_context_tags(&flat))
+        .chars()
+        .take(chars)
+        .collect()
+}
+
 /// A reminder for this turn only. Nothing here settles the host's recovery journal.
+#[derive(Clone)]
 pub(crate) struct Owed {
     message_id: Option<String>,
     /// Every message a burst joined, by the headings the host gave them.
@@ -84,13 +153,16 @@ impl Owed {
     }
 
     fn excerpt(&self, redactor: &SecretRedactor) -> String {
-        let text = redactor.redact(&self.text);
-        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        redactor
-            .redact(&neutralize_turn_context_tags(&flat))
-            .chars()
-            .take(180)
-            .collect()
+        excerpt(&self.text, 180, redactor)
+    }
+
+    fn ids(&self) -> impl Iterator<Item = &String> {
+        self.message_id.iter().chain(&self.joined)
+    }
+
+    fn is(&self, m: &Unanswered) -> bool {
+        self.inbound_key.as_ref() == Some(&m.inbound_key)
+            || (m.message_id.as_ref()).is_some_and(|id| self.ids().any(|own| own == id))
     }
 }
 
@@ -239,9 +311,14 @@ impl Rest {
         };
         let mut owed = self.owed.lock().unwrap_or_else(PoisonError::into_inner);
         owed.retain_mut(|m| {
+            // A reply to another message in the same thread answers there too.
+            let there = |own: &String| {
+                let chat = self.chat.as_ref();
+                chat.is_some_and(|chat| chat.answers_there(own, to.in_reply_to.unwrap_or_default()))
+            };
             if let Some(id) = to.in_reply_to
-                && m.message_id.as_deref() != Some(id)
-                && !m.joined.iter().any(|joined| joined == id)
+                && !m.ids().any(|own| own == id)
+                && !(confirmed && m.ids().any(there))
             {
                 return true;
             }
@@ -277,6 +354,7 @@ impl Rest {
             redactor,
             key,
             host: None,
+            chat: None,
             reply: None,
             call: None,
             words_failed: AtomicBool::new(false),
@@ -344,6 +422,12 @@ impl Rest {
         for (_, line) in reminders(&owed, &daemon.redactor, true) {
             push_line(evidence, &line);
         }
+        let chat = Chat::of(daemon, req);
+        let mut left = chat.as_ref().map_or_else(Vec::new, Chat::unanswered);
+        left.retain(|m| m.carried && !owed.iter().any(|owed| owed.is(m)));
+        if let Some(line) = no_word_yet(&left, &daemon.redactor) {
+            push_line(evidence, &line);
+        }
         let journal = owed.split_off(questions);
         // The opening context stays as it was. For rest, reconstruct the questions before
         // this turn spoke, then apply only its own sends, even if another turn ran between tries.
@@ -387,6 +471,7 @@ impl Rest {
         let rest = Self {
             call: req.reply_to.clone().filter(on_call),
             host,
+            chat,
             reply: req.reply_to.clone().filter(|_| req.trust >= Trust::Friend),
             owed: Mutex::new(owed),
             has_copies: daemon.copies().is_some(),
@@ -544,14 +629,29 @@ impl ToolExecutor for Rest {
         } else if self.call.is_some() {
             result.push_str("; you didn't hang up");
         }
-        let owed = self.owed.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut owed = self
+            .owed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut left = (self.chat.as_ref()).map_or_else(Vec::new, Chat::unanswered);
+        // Each message once: by its id, unless its answer may have arrived.
+        left.retain(|m| !(owed.iter()).any(|owed| owed.reply == Reply::Unconfirmed && owed.is(m)));
+        owed.retain(|owed| !left.iter().any(|m| owed.is(m)));
+        let mut still = Vec::new();
         for (reply, line) in reminders(&owed, &self.redactor, false) {
-            if reply == Reply::None {
-                receipt["owed"] = json!(line);
-            }
             result.push_str(&format!("; {line}"));
+            if reply == Reply::None {
+                still.push(line);
+            }
         }
-        drop(owed);
+        if let Some(line) = no_word_yet(&left, &self.redactor) {
+            result.push_str(&format!("; {line}"));
+            still.push(line);
+        }
+        if !still.is_empty() {
+            receipt["owed"] = json!(still.join("; "));
+        }
         receipt["call_id"] = json!(call.id);
         receipt["result"] = json!(self.redactor.redact(&result));
         if let Err(e) = self
