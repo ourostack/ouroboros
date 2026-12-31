@@ -2161,7 +2161,56 @@ struct TrimmingExecutor<'a> {
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
     /// The sends come from the stored history: a request's messages don't hold their ids.
     viewer: (Trust, Option<&'a ReplyTo>, outbound_record::TakenSends),
+    resumed_imessage: Option<ResumedImessageEvidence<'a>>,
     state: Mutex<TrimState>,
+}
+
+struct ResumedImessageEvidence<'a> {
+    daemon: &'a Daemon,
+    req: &'a TurnRequest,
+    shared: &'a SharedState,
+    sends: &'a [ouro_arc::Moment],
+    opening: usize,
+    history_trust: Trust,
+}
+
+impl ResumedImessageEvidence<'_> {
+    fn refresh(
+        &self,
+        messages: &[Message],
+        dropped: usize,
+    ) -> std::result::Result<Option<Vec<Message>>, ModelError> {
+        let news = self
+            .daemon
+            .imessage_news(
+                self.req,
+                self.shared,
+                self.sends,
+                messages,
+                self.history_trust,
+                true,
+            )
+            .map_err(|error| ModelError::Invalid(error.to_string()))?;
+        if news.is_empty() {
+            return Ok(None);
+        }
+        let invalid = || {
+            ModelError::Invalid(
+                "the resumed iMessage turn lost its opening evidence during trimming; run `ouro-v2 doctor`"
+                    .into(),
+            )
+        };
+        let opening = self.opening.checked_sub(dropped).ok_or_else(invalid)?;
+        let mut messages = messages.to_vec();
+        let message = messages.get_mut(opening).ok_or_else(invalid)?;
+        if turn_context_of(message).is_none() {
+            return Err(invalid());
+        }
+        if let ContentBlock::Text { text, .. } = &mut message.content[0] {
+            text.insert_str(text.len() - TURN_CONTEXT_CLOSE.len(), &format!("{news}\n"));
+        }
+        Ok(Some(messages))
+    }
 }
 
 #[derive(Default)]
@@ -2287,6 +2336,7 @@ impl<'a> TrimmingExecutor<'a> {
             guard,
             earlier_measure: None,
             viewer,
+            resumed_imessage: None,
             state: Mutex::new(TrimState::default()),
         }
     }
@@ -2387,6 +2437,15 @@ impl<'a> TrimmingExecutor<'a> {
         cancel: &CancelToken,
         state: &mut TrimState,
     ) -> std::result::Result<ModelStream, ModelError> {
+        // Approval resumes start the guard after the saved opening. Refresh that opening, not
+        // guard.start, against exactly the history this request still carries.
+        let refreshed = match &self.resumed_imessage {
+            Some(imessage) => {
+                imessage.refresh(messages.unwrap_or(&request.messages), state.dropped)?
+            }
+            None => None,
+        };
+        let messages = refreshed.as_deref().or(messages);
         let carried = messages.unwrap_or(&request.messages);
         // A provider can count more thinking than it shows, and the next turn sends none of it.
         let thinks = |m: &Message| m.content.iter().any(ContentBlock::is_thinking);
@@ -7191,6 +7250,76 @@ impl Daemon {
         }
     }
 
+    fn imessage_news(
+        &self,
+        req: &TurnRequest,
+        shared: &SharedState,
+        sends: &[ouro_arc::Moment],
+        history: &[Message],
+        history_trust: Trust,
+        resuming: bool,
+    ) -> Result<String> {
+        let told = evidence_sent(req, history_trust, history);
+        let mut news = String::new();
+        for send in sends.iter().rev() {
+            let at = format_utc_iso8601(send.at_ms);
+            let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
+            let settled = send.kind != ouro_arc::MomentKind::Unconfirmed;
+            let status = match &send.message_id {
+                _ if send.kind == ouro_arc::MomentKind::NotSent => {
+                    "not sent after all: it reached nobody".into()
+                }
+                Some(id) => format!("now confirmed (message {id})"),
+                None => format!(
+                    "delivery unconfirmed. {}",
+                    ouro_sense_host::host::CHECK_IMESSAGE
+                ),
+            };
+            let clean =
+                |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
+            // A file's name, why a part failed and the sending session aren't a guest's.
+            let (from, said) = if req.trust.is_guest() {
+                let (_, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
+                let said = stored
+                    .map(|s| said_in(&s.payload, &Value::Null))
+                    .unwrap_or_default();
+                let parts = (!settled).then(|| parts_in(&send.text)).flatten();
+                (String::new(), parts.unwrap_or_default() + &said)
+            } else {
+                (format!(" from {from}"), send.text.clone())
+            };
+            let attempt = clean(&format!("[Outgoing iMessage{from} at {at}: "));
+            let header = format!("{attempt}{}]", clean(&status));
+            let words = clean(&said);
+            let seen = |prefix: &str| {
+                told.iter()
+                    .any(|text| text.contains(prefix) && text.contains(&words))
+            };
+            if settled && seen(&attempt) {
+                // The earlier turn already holds the actual words. Only add
+                // the change of verdict, not another copy of the message.
+                if !told.iter().any(|text| text.contains(&header)) {
+                    push_line(&mut news, &header);
+                }
+            } else if !seen(&header) {
+                let on_record = || {
+                    let when = format!(" at {at}: ");
+                    history.iter().filter_map(turn_context_of).any(|text| {
+                        text.lines().any(|line| {
+                            line.starts_with("[Outgoing iMessage") && line.contains(&when)
+                        })
+                    })
+                };
+                let old = self.clock.now_ms().saturating_sub(send.at_ms) > SETTLED_NEWS_MS;
+                // A resumed turn can still rely on words in an older opening it just trimmed.
+                if resuming || !stale_news(send.kind, old, on_record) {
+                    push_line(&mut news, &format!("{header} {words}"));
+                }
+            }
+        }
+        Ok(news)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attempt(
         &self,
@@ -7295,62 +7424,10 @@ impl Daemon {
                 Some(host) => host.check_imessage_sends(&req.session)?,
                 None => shared.arc.checked_sends(&req.session)?,
             };
-            let told = evidence_sent(req, history_trust, &history);
-            for send in sends.iter().rev() {
-                let at = format_utc_iso8601(send.at_ms);
-                let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
-                let settled = send.kind != ouro_arc::MomentKind::Unconfirmed;
-                let status = match &send.message_id {
-                    _ if send.kind == ouro_arc::MomentKind::NotSent => {
-                        "not sent after all: it reached nobody".into()
-                    }
-                    Some(id) => format!("now confirmed (message {id})"),
-                    None => format!(
-                        "delivery unconfirmed. {}",
-                        ouro_sense_host::host::CHECK_IMESSAGE
-                    ),
-                };
-                let clean =
-                    |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
-                // A file's name, why a part failed and the sending session aren't a guest's.
-                let (from, said) = if req.trust.is_guest() {
-                    let (_, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
-                    let said = stored
-                        .map(|s| said_in(&s.payload, &Value::Null))
-                        .unwrap_or_default();
-                    let parts = (!settled).then(|| parts_in(&send.text)).flatten();
-                    (String::new(), parts.unwrap_or_default() + &said)
-                } else {
-                    (format!(" from {from}"), send.text.clone())
-                };
-                let attempt = clean(&format!("[Outgoing iMessage{from} at {at}: "));
-                let header = format!("{attempt}{}]", clean(&status));
-                let words = clean(&said);
-                let seen = |prefix: &str| {
-                    told.iter()
-                        .any(|text| text.contains(prefix) && text.contains(&words))
-                };
-                if settled && seen(&attempt) {
-                    // The earlier turn already holds the actual words. Only add
-                    // the change of verdict, not another copy of the message.
-                    if !told.iter().any(|text| text.contains(&header)) {
-                        push_line(&mut evidence, &header);
-                    }
-                } else if !seen(&header) {
-                    let on_record = || {
-                        let when = format!(" at {at}: ");
-                        history.iter().filter_map(turn_context_of).any(|text| {
-                            text.lines().any(|line| {
-                                line.starts_with("[Outgoing iMessage") && line.contains(&when)
-                            })
-                        })
-                    };
-                    let old = self.clock.now_ms().saturating_sub(send.at_ms) > SETTLED_NEWS_MS;
-                    if !stale_news(send.kind, old, on_record) {
-                        push_line(&mut evidence, &format!("{header} {words}"));
-                    }
-                }
-            }
+            push_line(
+                &mut evidence,
+                &self.imessage_news(req, shared, &sends, &history, history_trust, false)?,
+            );
         }
         let view = self.view(req, &shared.arc, &req.session);
         let now_ms = self.clock.now_ms();
@@ -8266,6 +8343,24 @@ impl Daemon {
             .as_deref()
             .and_then(|key| resume::span(&history, key))
             .map_or(opened, |(first, _, _)| first);
+        let imessage_sends = if req.session.starts_with("imessage:") {
+            match shared.arc.checked_sends(&req.session) {
+                Ok(sends) => Some(sends),
+                Err(error) => return early_err(error.into()),
+            }
+        } else {
+            None
+        };
+        looped.resumed_imessage = imessage_sends
+            .as_deref()
+            .map(|sends| ResumedImessageEvidence {
+                daemon: self,
+                req,
+                shared,
+                sends,
+                opening: opened,
+                history_trust,
+            });
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
@@ -8591,7 +8686,8 @@ mod approval_durability_tests {
         fn descriptors(&self) -> Vec<ToolDescriptor> {
             vec![
                 ToolDescriptor::new("deploy", "Deploy a release", json!({"type": "object"}))
-                    .with_effect(Effect::Consequential, true),
+                    .with_effect(Effect::Consequential, true)
+                    .in_chat(),
             ]
         }
 
@@ -9026,6 +9122,197 @@ mod approval_durability_tests {
             assert!(store.list_scheduled_tasks().unwrap().is_empty());
             assert_eq!(runs.load(Ordering::SeqCst), 1);
             assert_eq!(refusing.call_count(), 1);
+        }
+    }
+
+    #[test]
+    fn an_approval_overflow_retry_keeps_the_imessage_words_and_latest_verdict() {
+        for (trust, settled_before_approval, refused, age_ms) in [
+            (Trust::Family, true, false, 0),
+            (Trust::Friend, false, false, 0),
+            (Trust::Friend, false, true, 0),
+            (Trust::Family, true, false, SETTLED_NEWS_MS + 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = make_test_bundle(dir.path());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let daemon = Daemon::open(&root)
+                .unwrap()
+                .with_tools(Box::new(DeployOnceTool(calls.clone())));
+            let store = daemon.arc_store().unwrap();
+            let key = "send_message:private-job:map";
+            let now = daemon.clock().now_ms();
+            store
+                .begin_side_effect_with_payload(
+                    &ouro_arc::SideEffectAttempt {
+                        idempotency_key: key,
+                        action: "sense.outbound",
+                        digest: "synthetic-send",
+                        supports_idempotency: false,
+                        can_reconcile: true,
+                    },
+                    &json!({
+                        "transport":"imessage", "conversation_id":"chat",
+                        "text":"Map attached.", "attachments":[{"name":"PRIVATE.png"}]
+                    }),
+                    None,
+                    now - age_ms,
+                )
+                .unwrap();
+            store
+                .unconfirmed_send(key, "Accepted: file 1. Unconfirmed: text 1.", true, now)
+                .unwrap();
+            let settle = || {
+                if refused {
+                    store.refuse_unconfirmed(key, now + 1).unwrap();
+                } else {
+                    store
+                        .record_receipt(key, &json!({"external_message_id":"message-2"}), now + 1)
+                        .unwrap();
+                }
+            };
+            let mut first = TurnRequest::new("imessage:chat", "Which map?");
+            first.trust = trust;
+            first.transport = Some("imessage".into());
+            first.inbound_key = Some("before-approval".into());
+            let noted = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+                Ok(vec![
+                    ModelEvent::TextDelta("Noted.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ])
+            }));
+            daemon.run_turn(&first, &noted).unwrap();
+            if settled_before_approval {
+                settle();
+            }
+            let mut req = TurnRequest::new("imessage:chat", "Deploy the update.");
+            req.trust = trust;
+            req.transport = Some("imessage".into());
+            req.inbound_key = Some("paused-imessage".into());
+            let paused = SuspendThenOutageModel {
+                outage: AtomicBool::new(false),
+            };
+            let approval = daemon.run_turn(&req, &paused).unwrap().approval.unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            let saved: Vec<Message> =
+                serde_json::from_str(&store.session_history_blob(&req.session).unwrap().unwrap())
+                    .unwrap();
+            let opened = resume::opened(&saved);
+            if !settled_before_approval {
+                settle();
+            }
+            let answer = ApprovalAnswer {
+                checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+                digest: approval["digest"].as_str().unwrap().into(),
+                approved: true,
+                actor_trust: Trust::Family,
+            };
+            let model = ouro_mind::testing::ScriptedModel::new(Box::new(|_, step| {
+                if step == 0 {
+                    return Err(ModelError::ContextOverflow("too long".into()));
+                }
+                Ok(vec![
+                    ModelEvent::TextDelta("Deployed.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ])
+            }));
+            let ended = daemon
+                .decide_approval(&answer, None, LaneName::Outward, &model)
+                .unwrap();
+            assert_eq!(ended.status, "completed", "{ended:?}");
+            assert_eq!(ended.overflow_retries, 1, "{ended:?}");
+            assert!(ended.trimmed_messages > 0, "{ended:?}");
+            let requests = model.requests();
+            assert_eq!(requests.len(), 2);
+            if settled_before_approval {
+                assert_eq!(
+                    turn_context_of(&requests[0].messages[opened]),
+                    turn_context_of(&saved[opened]),
+                    "an opening that needs no news must stay byte-identical"
+                );
+            }
+            let verdict = if refused {
+                "not sent after all: it reached nobody"
+            } else {
+                "now confirmed (message message-2)"
+            };
+            for request in &requests {
+                let context = request
+                    .messages
+                    .iter()
+                    .filter_map(turn_context_of)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert_eq!(context.matches("Map attached.").count(), 1, "{context}");
+                assert!(context.contains(verdict), "{context}");
+                assert_eq!(
+                    context.contains("PRIVATE.png"),
+                    !trust.is_guest(),
+                    "{context}"
+                );
+                assert_eq!(
+                    context.contains("[Outgoing iMessage from "),
+                    !trust.is_guest(),
+                    "{context}"
+                );
+                assert!(
+                    request
+                        .messages
+                        .iter()
+                        .any(|message| message.text().contains("Deploy the update.")),
+                    "the saved opening must remain in view"
+                );
+            }
+            assert!(
+                requests[0]
+                    .messages
+                    .iter()
+                    .any(|message| message.text().contains("Which map?"))
+            );
+            assert!(
+                requests[1]
+                    .messages
+                    .iter()
+                    .all(|message| !message.text().contains("Which map?")),
+                "the retry must trim the opening that originally carried the words"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(store.get_side_effect(key).unwrap().unwrap().attempts, 1);
+        }
+    }
+
+    #[test]
+    fn resumed_imessage_news_requires_the_saved_opening_not_the_guard_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(make_test_bundle(dir.path())).unwrap();
+        let req = TurnRequest::new("imessage:chat", "Go on.");
+        let sends = [ouro_arc::Moment {
+            kind: ouro_arc::MomentKind::Sent,
+            key: "synthetic-send".into(),
+            message_id: Some("message-2".into()),
+            session: req.session.clone(),
+            sender: None,
+            text: "Map attached.".into(),
+            at_ms: daemon.clock().now_ms(),
+        }];
+        let evidence = ResumedImessageEvidence {
+            daemon: &daemon,
+            req: &req,
+            shared: daemon.ensure_state().unwrap(),
+            sends: &sends,
+            opening: 0,
+            history_trust: Trust::Family,
+        };
+        for (history, dropped) in [
+            (Vec::new(), 0),
+            (vec![Message::user_text("No harness evidence.")], 0),
+            (vec![Message::user_text("Already trimmed.")], 1),
+        ] {
+            let error = evidence.refresh(&history, dropped).unwrap_err();
+            assert!(
+                error.to_string().contains("lost its opening evidence"),
+                "{error}"
+            );
         }
     }
 

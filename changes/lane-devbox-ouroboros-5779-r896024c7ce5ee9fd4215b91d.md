@@ -1,0 +1,1 @@
+When a turn resumes after an approval and the provider says its request is too long, the retry keeps an outgoing iMessage's words and latest recorded delivery verdict even if older context is trimmed. The approved call still runs once, and the retry neither sends another message nor checks its receipt again.
