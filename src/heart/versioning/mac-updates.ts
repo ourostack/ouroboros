@@ -24,7 +24,7 @@ export type MacUpdates =
 // 4 days: this session for #3238 12-23, a guess, the same as STOPPED_AFTER_MS in ouro_update.rs so both programs agree.
 const STOPPED_AFTER_MS = 4 * 24 * 60 * 60 * 1000
 
-// 3 passes: this session for #3986 12-27, match doctor's lost connection and slow check rule; derived from TRANSIENT_IS_RED in ouro_update.rs.
+// 3 passes: this session for #4732 12-28, match doctor's combined slow streak; derived from TRANSIENT_IS_RED in ouro_update.rs.
 const TRANSIENT_IS_RED = 3
 
 export function macUpdates(homeDir: string, v1JobLoaded: () => boolean): MacUpdates {
@@ -54,9 +54,10 @@ function readMacUpdates(homeDir: string, v1JobLoaded: () => boolean): MacUpdates
 function ouroV2LastRun(homeDir: string): { works: boolean; lastRun?: string } {
   try {
     const file = path.join(homeDir, ".ouro-cli", "auto-update-ouro.json")
-    const last = JSON.parse(fs.readFileSync(file, "utf-8")) as { at_ms: number; ok: boolean; says: string; unreachable: number; check_timeouts?: number; held?: string | null }
+    const last = JSON.parse(fs.readFileSync(file, "utf-8")) as { at_ms: number; ok: boolean; says: string; unreachable: number; check_timeouts?: number; install_timeouts?: number; held?: string | null }
     if (!(Date.now() - last.at_ms < STOPPED_AFTER_MS)) return { works: false }
-    const streak = Math.max(last.unreachable, last.check_timeouts ?? 0)
+    // New jobs write the combined streak under the oldest key, `unreachable`.
+    const streak = Math.max(last.unreachable, last.check_timeouts ?? 0, last.install_timeouts ?? 0)
     return (last.ok && !last.held) || (streak > 0 && streak < TRANSIENT_IS_RED) ? { works: true } : { works: false, lastRun: last.says }
   } catch {
     return { works: false }

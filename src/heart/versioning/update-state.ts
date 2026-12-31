@@ -15,6 +15,7 @@ export type SelfUpdateOutcome =
   | "pinned"
   | "unreachable"
   | "install-failed"
+  | "install-timed-out"
   | "check-timed-out"
   | "rejected"
   | "rolled-back"
@@ -22,7 +23,7 @@ export type SelfUpdateOutcome =
   | "deferred"
 
 export const SELF_UPDATE_FAILURE_OUTCOMES: ReadonlySet<SelfUpdateOutcome | "busy"> = new Set<SelfUpdateOutcome>([
-  "unreachable", "install-failed", "check-timed-out", "rejected", "rolled-back",
+  "unreachable", "install-failed", "install-timed-out", "check-timed-out", "rejected", "rolled-back",
 ])
 
 export interface SelfUpdateState {

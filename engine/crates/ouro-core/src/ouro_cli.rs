@@ -28,12 +28,24 @@ pub fn output_fed_until(
     input: Option<Zeroizing<Vec<u8>>>,
     stop: &dyn Fn() -> bool,
 ) -> std::io::Result<std::process::Output> {
+    output_with_partial(cmd, input, stop, &mut None)
+}
+
+/// Like [`output_fed_until`], but returns any output collected while reaping a stopped
+/// process through `partial`. The result is still `TimedOut`, even if the process exited.
+pub fn output_with_partial(
+    cmd: &mut Command,
+    input: Option<Zeroizing<Vec<u8>>>,
+    stop: &dyn Fn() -> bool,
+    partial: &mut Option<std::process::Output>,
+) -> std::io::Result<std::process::Output> {
+    *partial = None;
     if stop() {
         return Err(std::io::ErrorKind::TimedOut.into());
     }
     cmd.env("PATH", crate::exec::tool_path());
     crate::exec::find_program(cmd);
-    capture(cmd, input, stop)
+    capture(cmd, input, stop, partial)
 }
 
 /// The vault's Linux fixture supplies an absolute stand-in and its own isolated PATH.
@@ -56,13 +68,14 @@ pub fn output_for_stand_in(
     {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    capture(cmd, input, stop)
+    capture(cmd, input, stop, &mut None)
 }
 
 fn capture(
     cmd: &mut Command,
     input: Option<Zeroizing<Vec<u8>>>,
     stop: &dyn Fn() -> bool,
+    partial: &mut Option<std::process::Output>,
 ) -> std::io::Result<std::process::Output> {
     use std::io::{ErrorKind, Write};
     use std::process::Stdio;
@@ -95,7 +108,10 @@ fn capture(
             Err(_) => {
                 crate::hooks::kill_group(pid);
                 // The thread reaps it, at once unless something it started left the group.
-                let _ = rx.recv_timeout(Duration::from_secs(1));
+                *partial = rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .ok()
+                    .and_then(Result::ok);
                 return Err(ErrorKind::TimedOut.into());
             }
         }

@@ -1,8 +1,8 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it, onTestFinished, vi } from "vitest"
 
 import { runOuroCli } from "../../../heart/daemon/daemon-cli"
 import { PIN_MAX_AGE_MS, runSelfUpdate, type SelfUpdateDeps } from "../../../heart/versioning/self-update"
-import { createDefaultSelfUpdateDeps } from "../../../heart/versioning/self-update-defaults"
+import { createDefaultSelfUpdateDeps, releaseSourceDeps } from "../../../heart/versioning/self-update-defaults"
 import { sendDaemonCommand } from "../../../heart/daemon/socket-client"
 import { requestPrivateTurnDecision } from "../../../heart/private-runtime"
 import { drainPending, getPrivateRuntimePendingDir, hasPendingMessages } from "../../../mind/pending"
@@ -69,6 +69,32 @@ function machine(options: {
     acquireLock: () => (options.locked ? null : release),
   }
   return { deps, release, get state() { return state }, get intent() { return intent }, get current() { return current } }
+}
+
+function unattendedPass(deps: SelfUpdateDeps, output: string[], setExitCode?: (code: number) => void) {
+  return runOuroCli(["self-update", "--unattended"], {
+    socketPath: "/fake/daemon.sock", sendCommand: vi.fn(), startDaemonProcess: vi.fn(),
+    checkSocketAlive: vi.fn(), cleanupStaleSocket: vi.fn(), fallbackPendingMessage: vi.fn(),
+    runSelfUpdate: () => runSelfUpdate(deps), setExitCode, writeStdout: line => output.push(line),
+  })
+}
+
+/** Keep the real staging and child-error handling; only the npm processes and download are simulated. */
+function simulateInstalls(deps: SelfUpdateDeps, failedSource?: number, download?: ReleaseSourceDeps["download"]) {
+  const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-install-"))
+  onTestFinished(() => {
+    runCommand.mockReset()
+    fs.rmSync(cliHome, { recursive: true, force: true })
+  })
+  deps.install = (version, found, beforeNpm, beforeUnpack) => installRelease(version, found, cliHome, {
+    beforeNpm, beforeUnpack, execFile: releaseSourceDeps.execFile, download,
+  })
+  let index = 0
+  runCommand.mockImplementation((_file, _args, _options, done) => {
+    const stopped = index++ !== failedSource
+    const error = Object.assign(new Error("Command failed"), { killed: stopped, code: stopped ? null : 1, signal: stopped ? "SIGTERM" : null })
+    done(error, "", "npm error code ETIMEDOUT\nwas stopped after 600 s without finishing")
+  })
 }
 
 describe("runSelfUpdate", () => {
@@ -633,16 +659,10 @@ describe("runSelfUpdate", () => {
     }).mockImplementationOnce((_file, _args, _options, done) => done(null, latest, ""))
 
     const output: string[] = []
-    const pass = () => runOuroCli(["self-update", "--unattended"], {
-      socketPath: "/fake/daemon.sock", sendCommand: vi.fn(), startDaemonProcess: vi.fn(),
-      checkSocketAlive: vi.fn(), cleanupStaleSocket: vi.fn(), fallbackPendingMessage: vi.fn(),
-      runSelfUpdate: () => runSelfUpdate(m.deps),
-      writeStdout: (line) => output.push(line),
-    })
     vi.useFakeTimers({ now: NOW })
     try {
       m.deps.now = () => Date.now()
-      const first = pass()
+      const first = unattendedPass(m.deps, output)
       await vi.advanceTimersByTimeAsync(60_000)
       await first
       expect(output).toEqual([expect.stringMatching(/^self-update: check-timed-out: .*next pass/)])
@@ -652,7 +672,7 @@ describe("runSelfUpdate", () => {
       expect(m.intent).toBeNull()
 
       vi.setSystemTime(NOW + 3_600_000)
-      await pass()
+      await unattendedPass(m.deps, output)
       expect(output[1]).toMatch(/^self-update: updated: /)
       expect(m.deps.install).toHaveBeenCalledTimes(1)
       expect(m.deps.validate).toHaveBeenCalledTimes(2)
@@ -743,6 +763,144 @@ describe("runSelfUpdate", () => {
 
     expect(result.outcome).toBe("install-failed")
     expect(m.state).toMatchObject({ failedVersions: [], detail: "could not install 0.1.0-alpha.896 from any source" })
+  })
+
+  it("retries an install after every source times out and keeps the active release until success", async () => {
+    const latest = "0.1.0-alpha.896"
+    const m = machine({ daemonRunning: true, latest })
+    const output: string[] = []
+    const exit = vi.fn()
+    m.deps.lookupLatest = async () => lookup(latest, { answers: [{ source: "npmjs", version: latest }] })
+    simulateInstalls(m.deps)
+    let now = NOW
+    m.deps.now = () => now
+    for (const attempt of [1, 2, 3]) {
+      await unattendedPass(m.deps, output, exit)
+      expect(output.at(-1)).toMatch(/^self-update: install-timed-out: .*staying on 0\.1\.0-alpha\.805/)
+      expect(m.state).toMatchObject({
+        currentVersion: "0.1.0-alpha.805", latestVersion: latest, consecutiveFailures: attempt,
+        failedVersions: [], deferredSince: new Date(NOW).toISOString(),
+      })
+      expect(m.state?.detail).toMatch(/npm-registry: .*stopped after 600 s.*npmjs: .*stopped after 600 s/)
+      expect(m.deps.activate).not.toHaveBeenCalled()
+      expect(m.deps.restartDaemon).not.toHaveBeenCalled()
+      expect(m.intent).toBeNull()
+      now += 3_600_000
+    }
+    runCommand.mockImplementationOnce((_file, _args, _options, done) => done(null, "", ""))
+    await unattendedPass(m.deps, output, exit)
+    expect(exit.mock.calls).toEqual([[1], [1], [1]])
+    expect(m.state).toMatchObject({ outcome: "updated", currentVersion: latest, consecutiveFailures: 0, failedVersions: [] })
+    expect(m.state?.deferredSince).toBeUndefined()
+    if (process.env.GITHUB_ACTIONS) process.stdout.write(`${output[0]}\n${output.at(-1)}\n`)
+  })
+
+  it.each([
+    ["1", "npm error code ETIMEDOUT\nnpm error path /private/path", ["self-update attempt failed: npm-registry: ETIMEDOUT\n"]],
+    ["1", "npm error code ETARGET", ["self-update attempt missing: npm-registry: ETARGET\n"]],
+    ["1", "npm ERR! code EACCES\nnpm ERR! path /private/path\nnpm ERR! one\nnpm ERR! two\nnpm ERR! three\nnpm ERR! four", ["self-update attempt failed: npm-registry: EACCES\n"]],
+    ["1", "permission denied: /private/path", ["self-update attempt failed: npm-registry\n"]],
+    [undefined, "npm error code ETIMEDOUT", []],
+  ] as const)("reports a completed npm error to the watchdog before waiting on the next source (%#)", async (unattended, message, expected) => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-attempt-"))
+    vi.stubEnv("OURO_UNATTENDED", unattended)
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true)
+    const metadata = vi.spyOn(releaseSourceDeps, "fetchJson").mockRejectedValue(new DOMException("deadline", "TimeoutError"))
+    try {
+      const version = "0.1.0-alpha.896"
+      const install = createDefaultSelfUpdateDeps({ homeDir }).install
+      let beforeRetry: string[] = []
+      runCommand.mockImplementationOnce((_cmd, _args, _opts, done) => {
+        done(Object.assign(new Error("npm failed"), { code: 1 }), "", message)
+      }).mockImplementationOnce((_cmd, _args, _opts, done) => {
+        beforeRetry = stderr.mock.calls.map(([line]) => String(line))
+        done(null, "", "")
+      })
+      await expect(install(version, { latestVersion: version, answers: [] }, () => {}, () => {})).resolves.toBe("npmjs")
+      expect(beforeRetry).toEqual(expected)
+    } finally {
+      metadata.mockRestore()
+      stderr.mockRestore()
+      runCommand.mockReset()
+      vi.unstubAllEnvs()
+      fs.rmSync(homeDir, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps a missing release followed by a timeout distinct from all sources missing it", async () => {
+    const m = machine()
+    const latest = "0.1.0-alpha.896"
+    m.deps.lookupLatest = async () => lookup(latest, { answers: [{ source: "npmjs", version: latest }] })
+    simulateInstalls(m.deps)
+    const missing = (_file: string, _args: string[], _options: { timeout: number }, done: CommandDone) =>
+      done(Object.assign(new Error("not served"), { code: 1 }), "", "npm error code ETARGET")
+    runCommand.mockImplementationOnce(missing)
+    expect((await runSelfUpdate(m.deps)).outcome).toBe("install-failed")
+    runCommand.mockImplementation(missing)
+    expect((await runSelfUpdate(m.deps)).outcome).toBe("deferred")
+  })
+
+  it.each([0, 1, 2])("keeps a completed error at source %i visible among install timeouts", async failed => {
+    const m = machine()
+    simulateInstalls(m.deps, failed)
+    const result = await runSelfUpdate(m.deps)
+    expect(result.outcome).toBe("install-failed")
+    expect(result.summary).toContain("npm error code ETIMEDOUT")
+    expect(m.state).toMatchObject({ currentVersion: "0.1.0-alpha.805", failedVersions: [], consecutiveFailures: 1 })
+    expect(m.deps.activate).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [new DOMException("The operation timed out", "TimeoutError"), "install-timed-out"],
+    [new DOMException("Interrupted", "AbortError"), "install-failed"],
+    [new Error("download timed out"), "install-failed"],
+  ] as const)("counts only an actual download deadline at the GitHub source (%#)", async (error, outcome) => {
+    const latest = "0.1.0-alpha.896"
+    const m = machine({ latest, current: null })
+    m.deps.lookupLatest = async () => lookup(latest, {
+      answers: [{ source: "github", version: latest, tarballUrl: "https://example.test/cli.tgz", sha256: "a".repeat(64) }],
+    })
+    simulateInstalls(m.deps, undefined, async () => { throw error })
+    expect((await runSelfUpdate(m.deps)).outcome).toBe(outcome)
+    expect(m.state).toMatchObject({ currentVersion: null, failedVersions: [] })
+  })
+
+  it("keeps a failed digest check visible when every subsequent attempt times out", async () => {
+    const latest = "0.1.0-alpha.896"
+    const m = machine({ latest })
+    m.deps.lookupLatest = async () => lookup(latest, {
+      answers: [{ source: "github", version: latest, tarballUrl: "https://example.test/cli.tgz", sha256: "a".repeat(64) }],
+    })
+    const download = vi.fn()
+      .mockImplementationOnce(async (_url, file) => fs.writeFileSync(file, "wrong bytes"))
+      .mockRejectedValue(new DOMException("The operation timed out", "TimeoutError"))
+    simulateInstalls(m.deps, undefined, download)
+    const result = await runSelfUpdate(m.deps)
+    expect(result.outcome).toBe("install-failed")
+    expect(result.summary).toContain("does not match the release digest")
+    expect(m.state).toMatchObject({ currentVersion: "0.1.0-alpha.805", failedVersions: [] })
+  })
+
+  it.each([true, false])("recognizes a stopped download after headers only when its deadline elapsed (%s)", async elapsed => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-download-"))
+    const timer = new AbortController()
+    const signal = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timer.signal)
+    const interrupted = new DOMException("Body stopped", "AbortError")
+    const deadline = new DOMException("Deadline elapsed", "TimeoutError")
+    vi.stubGlobal("fetch", async () => new Response(new ReadableStream({
+      pull(controller) {
+        if (elapsed) timer.abort(deadline)
+        controller.error(interrupted)
+      },
+    })))
+    try {
+      await expect(releaseSourceDeps.download!("https://example.test/cli.tgz", path.join(dir, "cli.tgz"), 600_000))
+        .rejects.toBe(elapsed ? deadline : interrupted)
+    } finally {
+      signal.mockRestore()
+      vi.unstubAllGlobals()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it.each([
