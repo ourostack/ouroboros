@@ -550,7 +550,11 @@ impl CancelToken {
         )
     }
 
+    /// One left behind stops nothing: the attempt in its place still answers.
     pub(crate) fn stop_refused_approval(&self) -> Result<(), String> {
+        if self.is_abandoned() {
+            return Ok(());
+        }
         if let Some(ApprovalStop(record)) = &self.0.root().approval_stop {
             record()?;
         }
@@ -2077,5 +2081,25 @@ pub trait SubagentSpawner: Send + Sync {
             std::thread::sleep(pause.min(left));
             pause = (pause * 2).min(Duration::from_millis(200));
         }
+    }
+}
+
+#[cfg(test)]
+mod approval_stop_tests {
+    use super::*;
+
+    #[test]
+    fn an_attempt_left_behind_cannot_stop_the_answer_in_its_place() {
+        let stops = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&stops);
+        let attempt = CancelToken::for_approval(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        attempt.child().stop_refused_approval().unwrap();
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        attempt.abandon();
+        attempt.child().stop_refused_approval().unwrap();
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
     }
 }
