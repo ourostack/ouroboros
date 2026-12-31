@@ -55,10 +55,13 @@ fn add_updates(
         .ok()
         .and_then(|exe| ouro_daemon::installation::Record::read(&exe))
         .and_then(|record| record.tag);
+    let mut state = crate::auto_update::read_state(home);
+    // Only what launchd's job is doing now, not what one that died left there.
+    state.restarting = crate::auto_update::restarting(state.clone(), launchctl);
     let update = crate::auto_update::line(
         daemon.bundle().agent.auto_update,
         installed.as_deref(),
-        &crate::auto_update::read_state(home),
+        &state,
         crate::updater::default_install_dir()
             .ok()
             .and_then(|dir| crate::previous::hold(&dir, daemon.clock().now_ms()))
