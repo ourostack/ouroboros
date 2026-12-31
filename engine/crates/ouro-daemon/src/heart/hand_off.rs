@@ -1169,7 +1169,8 @@ fn heeds(arc: &ArcStore, id: &str, read: Arc<AtomicU64>, cancel: &CancelToken) {
             return BeforeChange::Go;
         };
         // Before what it was told, which the chat's turn saves before it is over.
-        let unfinished = arc.unfinished_messages(&job.asker, task.body.created_at_ms.unwrap_or(0));
+        let since = task.body.created_at_ms.unwrap_or(0);
+        let unfinished = arc.has_unfinished_message(&job.asker, since);
         let (Some(job), Ok(Some(task))) = (of(&arc, &id), arc.get_scheduled_task(&id)) else {
             return BeforeChange::Go;
         };
@@ -1177,62 +1178,12 @@ fn heeds(arc: &ArcStore, id: &str, read: Arc<AtomicU64>, cancel: &CancelToken) {
             return BeforeChange::Reread;
         }
         // A journal that can't be read now may hold the word that stops this.
-        let Ok(unfinished) = unfinished else {
-            return BeforeChange::Wait;
-        };
-        let chat = turn_key(&arc, &job.asker);
-        let carrying = carrying();
-        let read_already = |key: &String| {
-            let mut held = carrying.iter();
-            held.any(|c| c.chat == chat && c.messages.contains(key))
-        };
-        if unfinished.iter().all(|(key, _)| read_already(key)) {
-            BeforeChange::Go
-        } else {
+        if unfinished.unwrap_or(true) {
             BeforeChange::Wait
+        } else {
+            BeforeChange::Go
         }
     });
-}
-
-struct Carry {
-    n: u64,
-    chat: (PathBuf, String),
-    messages: Vec<String>,
-}
-
-/// The jobs that a chat's own turn carries on now, and the messages that turn has read.
-fn carrying() -> MutexGuard<'static, Vec<Carry>> {
-    static CARRYING: Mutex<Vec<Carry>> = Mutex::new(Vec::new());
-    CARRYING.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// A yes in a chat has the turn it opened there carry its job on, for as long as that takes. The
-/// yes has been read by then, so until this is dropped it holds up none of the chat's jobs.
-pub(crate) struct Carried(u64);
-
-impl Carried {
-    pub(crate) fn begin(arc: &ArcStore, session: &str) -> Option<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = session.strip_prefix("scheduled:")?;
-        let (job, task) = (of(arc, id)?, arc.get_scheduled_task(id).ok()??);
-        let since = task.body.created_at_ms.unwrap_or(0);
-        let unfinished = arc.unfinished_messages(&job.asker, since).ok()?;
-        // One that hasn't begun came after the yes, and nobody has read it.
-        let begun = unfinished.into_iter().filter(|(_, begun)| *begun);
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        carrying().push(Carry {
-            n,
-            chat: turn_key(arc, &job.asker),
-            messages: begun.map(|(key, _)| key).collect(),
-        });
-        Some(Self(n))
-    }
-}
-
-impl Drop for Carried {
-    fn drop(&mut self) {
-        carrying().retain(|c| c.n != self.0);
-    }
 }
 
 /// What a running turn in `session` hasn't read yet: the news of the jobs its chat handed off,
