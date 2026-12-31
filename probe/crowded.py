@@ -12,6 +12,8 @@ os.makedirs(WORK)
 START = time.time()
 BACKPRESSURE = -32012
 MARK = re.compile(r"\b(?:FU|HOLD|ASK)-[a-z]*\d+\b")
+# What the agent is told about its other chats (this block, and later "- " lines) quotes them, so this chat didn't say it.
+CONTEXT = re.compile(r"<turn_context\b.*?</turn_context>", re.S)
 FOLLOW_UPS = [f"FU-{n:03}" for n in range(1, 101)]
 
 
@@ -76,7 +78,7 @@ class Model:
                 with model.lock:
                     model.n += 1
                     n = model.n
-                    model.asked.append({"n": n, "heard": heard, "new": new})
+                    model.asked.append({"n": n, "heard": heard, "new": new, "last": "\n".join(text for role, text in turns[last + 1:] if role == "user")[-1500:]})
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
                 self.end_headers()
@@ -105,9 +107,9 @@ class Model:
 
 
 def words(content):
-    if isinstance(content, str):
-        return content
-    return "\n".join(b.get("text", "") for b in content or [] if isinstance(b, dict))
+    if not isinstance(content, str):
+        content = "\n".join(b.get("text", "") for b in content or [] if isinstance(b, dict))
+    return "\n".join(line for line in CONTEXT.sub("", content).splitlines() if not line.startswith("- "))
 
 
 class Sense:
@@ -508,7 +510,7 @@ except Exception as e:
     say("FAILED", CASE, type(e).__name__, e)
 finally:
     for a in MODEL.asked[-6:]:
-        say("model request", a["n"], "heard", len(a["heard"]), "new", a["new"][:4], "of", len(a["new"]))
+        say("model request", a["n"], "heard", len(a["heard"]), "new", a["new"][:4], "of", len(a["new"]), json.dumps(a["last"][-700:]))
     twin.kill()
     for name in sorted(os.listdir(WORK)):
         if name.endswith(".log"):
