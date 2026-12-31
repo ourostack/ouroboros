@@ -278,9 +278,10 @@ struct Seen {
     gone: Option<Gone>,
 }
 
-/// Whether this copy leaves start records: one whose agent keeps `sync` off doesn't.
+/// Whether this copy leaves start records: a test copy doesn't, nor one whose agent keeps `sync`
+/// off.
 pub(super) fn shares(start: &Start) -> bool {
-    !start.copy_id.is_empty() && crate::sync::remote(&start.bundle).is_some()
+    !start.test_copy && !start.copy_id.is_empty() && crate::sync::remote(&start.bundle).is_some()
 }
 
 /// Puts what this machine knows of the copy in `bundle` on the remote, unless the remote has it
@@ -291,7 +292,7 @@ pub(super) fn publish(bundle: &Path, limit: Duration, ending: Arc<AtomicBool>) -
     let Some(start) = known()? else {
         return Ok(());
     };
-    if start.copy_id.is_empty() {
+    if start.test_copy || start.copy_id.is_empty() {
         return Ok(());
     }
     let Some(remote) = crate::sync::remote(bundle) else {

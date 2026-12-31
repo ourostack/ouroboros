@@ -646,7 +646,14 @@ fn a_copy_whose_record_can_t_be_kept_or_is_damaged_still_starts_and_answers() {
         .find(|p| p.extension().is_some_and(|e| e == "json"))
         .unwrap();
     let record = std::fs::read_to_string(&path).unwrap();
-    for (was, stop) in [(record.as_str(), "[]"), ("{", "{")] {
+    // The last also says that a test copy was in this folder before.
+    let mut test: Value = serde_json::from_str(&record).unwrap();
+    test["test_copy"] = json!(true);
+    for (was, stop) in [
+        (record.as_str(), "[]"),
+        ("{", "{"),
+        (&test.to_string(), "[]"),
+    ] {
         std::fs::write(&path, was).unwrap();
         std::fs::write(path.with_extension("stopped"), stop).unwrap();
         b.start_with(&flags);
@@ -782,6 +789,7 @@ fn doctor_finds_a_sibling_without_notes_until_down_confirms_its_stop() {
     assert_eq!(record["name"], "desk.local");
     assert!(record["build"].as_str().unwrap().contains("ouro-v2"));
     assert_eq!(record["silent"], false);
+    assert_eq!(record["test_copy"], false);
     assert!(record["stopped_ms"].is_null());
     assert!(
         record["stop"]
@@ -790,12 +798,24 @@ fn doctor_finds_a_sibling_without_notes_until_down_confirms_its_stop() {
             .contains(root.to_str().unwrap())
     );
     assert_eq!(first["copies"]["off"], "no_remote");
+    assert_eq!(
+        run(&home, &root, &["up", "--test-copy"])["error"]["code"],
+        "test_copy"
+    );
     std::fs::create_dir_all(sibling.join("state")).unwrap();
     std::fs::copy(
         root.join("state/daemon.json"),
         sibling.join("state/daemon.json"),
     )
     .unwrap();
+    // A mark is no proof of what a daemon that already runs does.
+    #[cfg(unix)]
+    {
+        std::fs::write(sibling.join("state/test-copy"), "").unwrap();
+        let status = run(&home, &sibling, &["status"]);
+        assert_eq!(status["error"]["code"], "test_copy_unconfirmed");
+        assert!(doctor()["test_copy_unconfirmed"].is_string());
+    }
     assert_eq!(
         run(&home, &sibling, &["down"])["error"]["code"],
         "stop_failed"
@@ -827,6 +847,67 @@ fn doctor_finds_a_sibling_without_notes_until_down_confirms_its_stop() {
         copy.daemon.as_ref().unwrap().id()
     );
     assert!(back["local_copies"][0]["stopped_ms"].is_null());
+    assert_eq!(run(&home, &root, &["down"])["ok"], true);
+    assert!(copy.daemon.take().unwrap().wait().unwrap().success());
+}
+
+#[test]
+fn test_copy_never_connects_senses_publishes_notes_or_runs_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = private_remote(dir.path());
+    let mut copy = Machine::new(dir.path(), "test", "test");
+    let root = copy.root();
+    let config = root.join("agent.json");
+    let mut agent: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    agent["senses"] = json!({"imessage": {"enabled": true}, "teams": {"enabled": true}});
+    std::fs::write(&config, agent.to_string()).unwrap();
+    copy.start_with(&["--test-copy"]);
+    let desc = read_descriptor(&root).unwrap();
+    let client = ControlClient::from_descriptor(&desc);
+    assert!(desc.sense_socket.is_none());
+    assert_eq!(client.health().unwrap()["test_copy"], true);
+    assert_eq!(client.status().unwrap()["ready"], false);
+    assert_eq!(client.status().unwrap()["can_answer"], false);
+    let attempt = json!({"message": "/tool send_message {}", "trust":"family"});
+    for error in [
+        client.post_message("test", &attempt).unwrap_err(),
+        client.stream_turn(&attempt).unwrap_err(),
+    ] {
+        assert!(error.starts_with("HTTP 403: test copy"), "{error}");
+    }
+    let ask = |args: &[&str]| run(&copy.home, &root, args);
+    let data = &ask(&["doctor"])["data"];
+    assert_eq!(data["test_copy"], true);
+    assert_eq!(data["local_copies"][0]["test_copy"], true);
+    assert_eq!(ask(&["status"])["data"]["test_copy"], true);
+    assert_eq!(
+        ask(&["run-turn", "--local", "--session", "x", "--message", "hi"])["error"]["code"],
+        "test_copy"
+    );
+    assert_eq!(ask(&["down"])["ok"], true);
+    assert!(copy.daemon.take().unwrap().wait().unwrap().success());
+    assert!(ask(&["doctor"])["data"]["local_copies"][0]["stopped_ms"].is_u64());
+    assert_eq!(ask(&["up", "--synthetic"])["error"]["code"], "test_copy");
+    assert_eq!(ask(&["chat", "--local"])["error"]["code"], "test_copy");
+    assert!(bare(&remote, &["for-each-ref", "refs/ouro/"], "").is_empty());
+    for path in [
+        "state/sense.sock",
+        "state/copies.git",
+        "state/bundle-sync.json",
+    ] {
+        assert!(!root.join(path).exists(), "{path}");
+    }
+}
+
+#[test]
+fn a_test_copy_starts_however_long_its_path_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path().join("a-long-folder-name-".repeat(6));
+    std::fs::create_dir(&world).unwrap();
+    private_remote(&world);
+    let mut copy = Machine::new(&world, "test", "test");
+    copy.start_with(&["--test-copy"]);
+    let (home, root) = (copy.home.clone(), copy.root());
     assert_eq!(run(&home, &root, &["down"])["ok"], true);
     assert!(copy.daemon.take().unwrap().wait().unwrap().success());
 }

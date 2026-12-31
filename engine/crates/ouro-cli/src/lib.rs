@@ -47,6 +47,7 @@ mod serve;
 mod serve_v1;
 mod startup;
 mod sync;
+mod test_copy;
 mod time_turns;
 mod undo;
 pub mod updater;
@@ -304,6 +305,10 @@ const COMMANDS: &[Command] = &[
                 "check",
                 "Check whether the daemon can start without starting it; use doctor to check stored credentials",
             ),
+            Flag::bool_opt(
+                "test-copy",
+                "Try startup and shutdown with a fresh clone of a bundle, given as --bundle: it runs no senses, turns, scheduled work or sync, and later starts need this flag too",
+            ),
             LANE,
             SYNTHETIC,
             CRED_FILE,
@@ -317,6 +322,7 @@ const COMMANDS: &[Command] = &[
             "provider_unsupported",
             "control_api_error",
             "inventory_error",
+            "test_copy",
         ],
         example: "ouro-v2 up --bundle ~/AgentBundles/me.ouro --synthetic --json",
     },
@@ -2640,6 +2646,10 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
 
 /// The refusal for a sense socket path longer than this system allows.
 fn socket_path_refusal(p: &Parsed, root: &Path) -> Option<Box<OutcomeBuilder>> {
+    // A test copy makes no sense socket.
+    if has(p, "test-copy") {
+        return None;
+    }
     let path = flag(p, "sense-socket")
         .map(PathBuf::from)
         .unwrap_or_else(|| default_sense_socket_path(root));
@@ -2656,6 +2666,11 @@ fn socket_path_refusal(p: &Parsed, root: &Path) -> Option<Box<OutcomeBuilder>> {
 fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> ExecResult {
     let root = daemon.bundle().root().to_path_buf();
     let agent = daemon.bundle().agent.name.clone();
+    let test_copy = has(p, "test-copy");
+    let kind = if test_copy { "test copy" } else { "daemon" };
+    if test_copy && let Some(refusal) = test_copy::cannot_start(p, &root, &agent) {
+        return refusal;
+    }
     let explicit_model =
         has(p, "synthetic") || has(p, "credential-stdin") || has(p, "credential-file");
     if has(p, "check") {
@@ -2672,7 +2687,8 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             outcome: Box::new(out),
         };
     }
-    let uses_synthetic = has(p, "synthetic")
+    let uses_synthetic = test_copy
+        || has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
     // Only an agent kept where agents live changes this machine, never a throwaway or synthetic one.
     let kept = !uses_synthetic
@@ -2751,14 +2767,17 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         (format!("{startup_message}{minder}{said}"), backup)
     };
     if let Some((desc, client)) = running {
-        let warning = copy_inventory::Start::observed(&daemon, &desc, &client)
-            .unwrap_or_else(|e| Some(copy_inventory::unrecorded(&e)));
+        let warning = match copy_inventory::Start::observed(&daemon, &desc, &client, test_copy) {
+            Ok(warning) => warning,
+            Err(e) if test_copy => return refused(copy_inventory::unconfirmed(&e)),
+            Err(e) => Some(copy_inventory::unrecorded(&e)),
+        };
         let (how, backup) = finish();
         let how = format!("{}{how}", copy_inventory::unsaid(warning.as_deref()));
         let mut out = OutcomeBuilder::done(
             "up",
             format!(
-                "Daemon for `{agent}` is already running at http://{}.{how}",
+                "{kind} for `{agent}` is already running at http://{}.{how}",
                 desc.addr
             ),
         );
@@ -2783,6 +2802,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             "startup": startup_message.trim(),
             "first_backup": backup,
             "start_warning": warning,
+            "test_copy": test_copy,
         }));
         out.next = vec![
             next_step(
@@ -2796,7 +2816,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         ];
         return ExecResult::Outcome {
             text: format!(
-                "daemon {agent} already running at http://{}{}",
+                "{kind} {agent} already running at http://{}{}",
                 desc.addr,
                 after(how.trim_end_matches('.'))
             ),
@@ -2816,7 +2836,10 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 )));
             }
         };
-        let mut inventory = match copy_inventory::Start::register(&daemon) {
+        if test_copy {
+            return test_copy::serve(p, daemon, starting);
+        }
+        let mut inventory = match copy_inventory::Start::register(&daemon, false) {
             Ok(record) => Some(record),
             // The record only informs. An agent that can't keep one still answers people.
             Err(e) => {
@@ -3150,13 +3173,17 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
     let deadline = Instant::now() + UP_ANSWERS;
     while Instant::now() < deadline {
         if let Some((desc, client)) = live_client_for(&root) {
-            let warning = copy_inventory::Start::observed(&daemon, &desc, &client)
-                .unwrap_or_else(|e| Some(copy_inventory::unrecorded(&e)));
+            let warning = match copy_inventory::Start::observed(&daemon, &desc, &client, test_copy)
+            {
+                Ok(warning) => warning,
+                Err(e) if test_copy => return refused(copy_inventory::unconfirmed(&e)),
+                Err(e) => Some(copy_inventory::unrecorded(&e)),
+            };
             let (setup, backup) = finish();
             let how = format!("{how}{}{setup}", copy_inventory::unsaid(warning.as_deref()));
             let mut out = OutcomeBuilder::done(
                 "up",
-                format!("Started daemon for `{agent}` at http://{}.{how}", desc.addr),
+                format!("Started {kind} for `{agent}` at http://{}.{how}", desc.addr),
             );
             out.target = Some(AxRef {
                 kind: "daemon".into(),
@@ -3176,6 +3203,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 "sense_socket": desc.sense_socket,
                 "already_running": false,
                 "start_warning": warning,
+                "test_copy": test_copy,
                 "launch_agent": launch_agent,
                 "systemd_unit": systemd_unit,
                 "startup": startup_message.trim(),
@@ -3193,7 +3221,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             ];
             return ExecResult::Outcome {
                 text: format!(
-                    "daemon {agent} up at http://{} (pid {}){}",
+                    "{kind} {agent} up at http://{} (pid {}){}",
                     desc.addr,
                     desc.pid,
                     after(&how)
@@ -3271,7 +3299,8 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
 const SOCKET_CLOSES_WITHIN: Duration = Duration::from_secs(5);
 
 /// `up`'s flags that ask for a daemon other than the one a LaunchAgent runs.
-const UP_SETUP: [&str; 7] = [
+const UP_SETUP: [&str; 8] = [
+    "test-copy",
     "addr",
     "sense-socket",
     "lane",
@@ -3305,6 +3334,9 @@ fn build_background_up_args(
     }
     if has(p, "synthetic") {
         bg_args.push("--synthetic".into());
+    }
+    if has(p, "test-copy") {
+        bg_args.push("--test-copy".into());
     }
     if has(p, "allow-env") {
         bg_args.push("--allow-env".into());
@@ -3509,12 +3541,19 @@ fn after(sentence: &str) -> String {
     format!("{stop}{sentence}")
 }
 
-fn run_down(daemon: &Daemon) -> ExecResult {
+fn run_down(daemon: &Daemon, test_copy: bool) -> ExecResult {
     let root = daemon.bundle().root();
     undo::stays_down(root);
     let agent = &daemon.bundle().agent.name;
     let answered = !matches!(Reached::look(root, SOON), Reached::Gone);
-    let systemd_unit = match startup::stop(agent, root) {
+    let up = if test_copy { "up --test-copy" } else { "up" };
+    // No service starts a test copy.
+    let unit = if test_copy {
+        Ok(None)
+    } else {
+        startup::stop(agent, root)
+    };
+    let systemd_unit = match unit {
         Ok(unit) => unit,
         Err(problem) => {
             let fix = format!(
@@ -3525,13 +3564,17 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         }
     };
     // First, because launchd starts a daemon that only stops again within seconds.
-    let unloaded = launchd::stop(
-        &launchd::system,
-        &launchd::agents_dir(),
-        agent,
-        root,
-        Duration::from_secs(1),
-    );
+    let unloaded = if test_copy {
+        Ok(None)
+    } else {
+        launchd::stop(
+            &launchd::system,
+            &launchd::agents_dir(),
+            agent,
+            root,
+            Duration::from_secs(1),
+        )
+    };
     let launch_agent = match unloaded {
         Ok(label) => label,
         Err(problem) => {
@@ -3554,7 +3597,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
             " launchd ({label}) won't start it until `{TOOL_NAME} up {}` or the next login.",
             shortest_name(root)
         )
-    } else if startup::at_sign_in(agent, root) {
+    } else if !test_copy && startup::at_sign_in(agent, root) {
         format!(
             " Windows starts it again at the next sign-in, unless Task Manager's Startup apps has it off. To start it before then: `{TOOL_NAME} up {}`.",
             shortest_name(root)
@@ -3571,7 +3614,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
             json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent, "systemd_unit": systemd_unit}),
         );
         out.next = vec![next_step(
-            format!("{TOOL_NAME} up --bundle {} --json", root.display()),
+            format!("{TOOL_NAME} {up} --bundle {} --json", root.display()),
             "start the daemon",
         )];
         return ExecResult::Outcome {
@@ -3650,7 +3693,9 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     ouro_daemon::remove_descriptor(root, desc.pid);
     let mut out = OutcomeBuilder::done(
         "down",
-        if was_running {
+        if test_copy && was_running {
+            format!("Stopped test copy of `{agent}` (pid {}).", desc.pid)
+        } else if was_running {
             format!(
                 "Stopped daemon for `{agent}` (pid {}) and flushed snapshots.{stays}",
                 desc.pid
@@ -3680,7 +3725,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         "systemd_unit": systemd_unit,
     }));
     out.next = vec![next_step(
-        format!("{TOOL_NAME} up --bundle {} --json", root.display()),
+        format!("{TOOL_NAME} {up} --bundle {} --json", root.display()),
         "start the daemon again",
     )];
     ExecResult::Outcome {
@@ -5246,6 +5291,9 @@ fn execute(
         }
         Err(Err(usage)) => return Err(usage),
     };
+    if let Some(refusal) = test_copy::not_allowed(p, &bundle_dir) {
+        return Ok(refusal);
+    }
     // Before the bundle is opened: a frozen daemon may hold its database.
     if p.command == "mind" {
         return Ok(minder::command(&bundle_dir, flag(p, "wait")));
@@ -5349,7 +5397,10 @@ fn execute_for_bundle(
     if p.command == "status" && Startup::in_progress(daemon.bundle().root()) {
         return Ok(starting_status(&daemon, agent));
     }
-    let offline = has(p, "synthetic")
+    let test_copy =
+        has(p, "test-copy") || test_copy::is_marked(daemon.bundle().root()).unwrap_or(true);
+    let offline = test_copy
+        || has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
     let daemon = if offline || (p.command == "up" && has(p, "foreground") && !has(p, "check")) {
         daemon
@@ -5421,11 +5472,34 @@ fn execute_for_bundle(
                             json!({"outward": lanes[0].to_json(), "inner": lanes[1].to_json()}),
                         );
                     }
+                    if test_copy {
+                        let confirmed = match &reached {
+                            Reached::Live(..) => data["test_copy"] == true,
+                            Reached::Silent(..) => false,
+                            Reached::Gone => true,
+                        };
+                        if !confirmed {
+                            return Ok(refused(Box::new(failure(
+                                "status",
+                                "test_copy_unconfirmed",
+                                test_copy::UNCONFIRMED.into(),
+                                test_copy::unconfirmed_fix(root),
+                            ))));
+                        }
+                        data["test_copy"] = json!(true);
+                        data["ready"] = json!(false);
+                    }
                     let ready = data["ready"] == json!(true);
                     let headline = format!(
                         "agent {}: {}{}",
                         data["agent"].as_str().unwrap_or(&agent),
-                        if ready { "ready" } else { "not ready" },
+                        if test_copy {
+                            "test copy, reaches no one"
+                        } else if ready {
+                            "ready"
+                        } else {
+                            "not ready"
+                        },
                         match &reached {
                             Reached::Live(desc, _) => format!(" (daemon up at {})", desc.addr),
                             Reached::Silent(desc, _) =>
@@ -5548,7 +5622,7 @@ fn execute_for_bundle(
             }
         }
         "up" => run_up(p, daemon, lane, stdin),
-        "down" => copy_inventory::down(&daemon),
+        "down" => copy_inventory::down(&daemon, test_copy),
         "restart" => restart_cli::run(p, &daemon),
         "cancel" => cancel_cli::run(p, &daemon),
         "flight" => flight_cli::run(p, &daemon, stdout),
@@ -5561,7 +5635,11 @@ fn execute_for_bundle(
             if let Some(sense) = flag(p, "sense").filter(|_| !has(p, "probe")) {
                 doctor_report::probe_sense(&mut data, daemon.bundle().root(), sense);
             }
-            let repairs = doctor_fix::extend_doctor(&daemon, &mut data);
+            let repairs = if test_copy {
+                0
+            } else {
+                doctor_fix::extend_doctor(&daemon, &mut data)
+            };
             let lines = doctor_report::lines(&data);
             let red = lines.iter().filter(|l| !l.ok).count();
             data["ok"] = json!(red == 0);
@@ -8194,6 +8272,14 @@ mod tests {
         let bg_no_fwd =
             build_background_up_args(&parsed, Path::new("/tmp/a.ouro"), LaneName::Inner, false);
         assert!(!bg_no_fwd.contains(&"--credential-stdin".to_string()));
+
+        let test = ["up", "--bundle", "/tmp/a.ouro", "--test-copy"].map(String::from);
+        let Ok(test) = parse(&test) else {
+            panic!("expected valid test copy args");
+        };
+        let bg =
+            build_background_up_args(&test, Path::new("/tmp/a.ouro"), LaneName::Outward, false);
+        assert!(bg.contains(&"--test-copy".to_string()));
     }
 
     #[test]
