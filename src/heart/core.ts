@@ -2300,8 +2300,9 @@ async function runCountedTurn(
   const heldCallsFrom = Math.max(0, messages.length - (options?.pausedHeldCalls?.messages ?? 0))
   let offeredTools: ToolSelection | undefined
   const heldCallsOwed = () => heldCallsNotRun(messages.slice(heldCallsFrom), (name, args) =>
-    // The shell's risk profile only knows a few risky commands, so any command that doesn't plainly only read counts.
-    name === "shell" ? !shellCommandOnlyReads(String(args.command)) : riskProfileForToolName(name, args, offeredTools)?.mutates !== "none")
+    // The shell's risk profile only knows a few risky commands, and most MCP tools have a changing one, so what only looks is asked first.
+    name === "shell" ? !shellCommandLooksUp(String(args.command))
+      : !resolveToolDefinition(name, offeredTools)?.looksUp && riskProfileForToolName(name, args, offeredTools)?.mutates !== "none")
   // An answer went back over a held call. Until another ends the turn, or a speak comes after the last piece of work, the person
   // has been told nothing that takes its place.
   let heldAnswerWentBack = options?.pausedHeldCalls?.answerOwed ?? false

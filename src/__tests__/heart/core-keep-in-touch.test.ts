@@ -469,12 +469,23 @@ describe("nobody is left on read (keep in touch)", () => {
     it.each([
       ["file", call("read_1", "read_file", { path: "/tmp/a" })],
       ["command that only reads", call("shell_1", "shell", { command: "cat /tmp/a" })],
+      ["look at a pull request's checks", call("shell_1", "shell", { command: "gh pr checks 12" })],
+      ["page fetched by a command", call("shell_1", "shell", { command: "curl -s https://example.com/ports" })],
+      ["search on a server that doesn't say it only reads", call("search_1", "guests_search_guests", { query: "robin" })],
     ])("sends the answer straight away when a newer message only came before a lookup: a %s", async (_what, look) => {
+      const { makeMcpView, shutdownMcpFixtures } = await import("../repertoire/mcp-fixture")
+      const mcpManager = makeMcpView([{ server: "guests", tools: [{ name: "search_guests", description: "Guests", inputSchema: { type: "object", properties: { query: { type: "string" } } } }] }])
       script([2_000, [look]], [2_000, settle("settle_2", "It's port 8080.")])
-      const { callbacks, run } = harness({ run: writesDuringFirstCall("never mind that, which port?") })
+      const { work, callbacks, run } = harness({ run: { ...writesDuringFirstCall("never mind that, which port?"), mcpManager } })
 
-      expect((await run()).outcome).toBe("settled")
+      try {
+        expect((await run()).outcome).toBe("settled")
+      } finally {
+        await shutdownMcpFixtures()
+      }
 
+      expect(lastSent(1)).toContain("newer-message-first")
+      expect(work).toEqual([])
       expect(nudges()).toBe(0)
       expect(answered(callbacks)).toBe("It's port 8080.")
     })
