@@ -4,7 +4,7 @@
 //! guess it.
 
 use crate::credentials::is_copilot;
-use crate::heart::git::{SYNC_STALE_MS, git_in, run_until};
+use crate::heart::git::{SYNC_STALE_MS, git_in, run_until, tidying};
 use crate::heart::sync_now;
 use crate::providers::{LiveLanes, parse_lane_fallbacks};
 use ouro_arc::format_iso8601_utc;
@@ -241,7 +241,9 @@ fn sync(bundle: &Path, now_ms: u64, guest: bool) -> Value {
     let last = json_file(&bundle.join("state/bundle-sync.json"));
     let age = last["at_ms"].as_u64().map(|at| now_ms.saturating_sub(at));
     let now = sync_now::says(bundle);
+    let tidying = tidying(bundle, &last);
     let problem = match age {
+        _ if tidying => None,
         None if now.is_some() => Some("its first sync hasn't finished yet".to_string()),
         None => Some("it hasn't run yet".to_string()),
         Some(age) if age > SYNC_STALE_MS => Some(format!(
@@ -257,7 +259,7 @@ fn sync(bundle: &Path, now_ms: u64, guest: bool) -> Value {
             false => why.into(),
         }),
     };
-    json!({
+    let mut said = json!({
         "on": true,
         "to": push_url(bundle, remote).map_or("not known: git names no address for it", |url| git_host(&url)),
         "copies": "the agent's files: its notes, friend records and `arc/` snapshots. Notes can hold what was said in a chat. The chat database itself is not pushed. When the agent runs on more machines, sealed messages between them pass through the same repository. Who can open that repository isn't known here, so don't call it private",
@@ -265,7 +267,12 @@ fn sync(bundle: &Path, now_ms: u64, guest: bool) -> Value {
         "last_pushed": when(&last["pushed"]["at_ms"]),
         "problem": problem,
         "now": now,
-    })
+    });
+    if tidying {
+        said["now"] =
+            "tidying the repository; changes made since `last_tried` are pushed after that".into();
+    }
+    said
 }
 
 /// Where git pushes to for `remote`, a name or an address, with git's own rewriting applied.
