@@ -720,7 +720,9 @@ impl MemoryTools {
     }
 
     /// Marks one step of what a person asked as done; the last one closes it as kept. One
-    /// they've been told about since stays open until this session has compared it with that.
+    /// they've been told about since is shown with that first, once in each session. It isn't shown
+    /// again for what is said meanwhile: in a chat somebody is texted in every few minutes, that
+    /// would keep it open for good.
     fn finish_step(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         let done = required_str(input, "note", "what was done, in a sentence")?;
         let (kind, record) = self.find_promise(input)?;
@@ -740,8 +742,9 @@ impl MemoryTools {
         let seen = compared["newest"].as_u64();
         let seen = seen.filter(|_| compared["in"] == ctx.session_id.as_str());
         let now = format_iso8601_utc(self.clock.now_ms());
-        if let Some(told) = self.told_about(&body, &wanted, seen)?
-            && seen < Some(told.newest)
+        let told_since = self.told_about(&body, &wanted, seen)?;
+        if let Some(told) = &told_since
+            && seen.is_none()
         {
             body["steps"][number - 1]["compared"] =
                 json!({"in": ctx.session_id, "newest": told.newest});
@@ -781,6 +784,9 @@ impl MemoryTools {
         let mut reply = json!({
             "done": wanted, "step_number": number, "left": open, "status": body["status"], "id": id, "told": told,
         });
+        if let Some(told) = told_since {
+            reply["you_told_them_since"] = json!(told.said);
+        }
         if let Some((row, state)) = on_card {
             let shared = if self.taken_rows(&id)?.contains(&row) {
                 ", and another open ask has it too"
@@ -1149,8 +1155,8 @@ impl MemoryTools {
         transport != "mcp" && matches!(wrote, Ok(Some(())))
     }
 
-    /// What the person has been told about `step` since they asked: a step's own words can be met
-    /// with less than a later message said they'd get. Those sent after `seen` come first.
+    /// What the person has been told about `step` since they asked, or since `seen`: a step's own
+    /// words can be met with less than a later message said they'd get.
     fn told_about(
         &self,
         body: &Value,
@@ -1162,6 +1168,7 @@ impl MemoryTools {
         };
         let made = body["createdAt"].as_str();
         let made = made.and_then(|at| parse_iso8601_utc_ms(at).ok());
+        let made = made.max(seen);
         let about = telling_words(step.as_str().unwrap_or_default());
         let span = Span {
             since: made.map(Mark::at),
@@ -1182,11 +1189,8 @@ impl MemoryTools {
         let Some(newest) = hits.iter().map(|(_, m)| m.at_ms).max() else {
             return Ok(None);
         };
-        // The newest is always among them: it can be what holds the step open.
-        hits.sort_by_key(|(shared, m)| {
-            let at = m.at_ms;
-            std::cmp::Reverse((at == newest, Some(at) > seen, *shared, at))
-        });
+        // The newest is always among them: it can take back what the others said.
+        hits.sort_by_key(|(shared, m)| std::cmp::Reverse((m.at_ms == newest, *shared, m.at_ms)));
         hits.truncate(MAX_TOLD);
         hits.sort_by_key(|(_, m)| m.at_ms);
         let said: Vec<Value> = (hits.iter())

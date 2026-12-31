@@ -1,0 +1,1 @@
+- `track_promise` shows what the person was told about a step once in each session, and the next call finishes it, with anything sent meanwhile. Each newer message used to start that over, so in a chat somebody is texted in every few minutes a finished step could never be ticked: 17 of 17 stayed open.

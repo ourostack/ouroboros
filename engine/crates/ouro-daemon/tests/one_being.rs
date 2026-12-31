@@ -2170,35 +2170,35 @@ fn a_step_they_were_told_about_stays_open_until_that_is_compared() {
     assert_eq!(told[0]["text"], promised);
     assert!(held["next"].as_str().unwrap().contains("told Pat"));
 
-    // What was said after that comparison, and another session's note, haven't been compared.
-    let texts = |held: &serde_json::Value| -> Vec<String> {
-        let told = held["you_told_them"].as_array().unwrap().iter();
+    // Another session hasn't compared any of it, and the newest is among what it's shown even when
+    // older messages are closer to the step's words.
+    let texts = |told: &serde_json::Value| -> Vec<String> {
+        let told = told.as_array().unwrap().iter();
         told.map(|m| m["text"].as_str().unwrap().into()).collect()
     };
-    let less = "i can email you a photo for now, the album is still coming";
-    send("less", OWNER_CHAT, less);
-    assert_eq!(texts(&step(1)), [promised, less]);
-    assert_eq!(texts(&step_in("later", 1)), [promised, less]);
-    // Older messages closer to the step's words don't hide the new ones.
     for n in 1..=5 {
         send(&format!("near-{n}"), OWNER_CHAT, "a way to share photos");
     }
-    step_in("later", 1);
+    let less = "a photo by email for now, the album is still coming";
+    send("less", OWNER_CHAT, less);
+    let held = texts(&step_in("later", 1)["you_told_them"]);
+    assert_eq!((held.len(), held[4].as_str()), (5, less));
+
+    // They are texted about it again before the second call. That finishes the step all the same
+    // and says what was sent meanwhile, or a busy chat would keep it open for good.
     send("frame", OWNER_CHAT, "a frame for your photos too");
-    send("newest", OWNER_CHAT, "photos next week");
-    let held = texts(&step_in("later", 1));
-    assert_eq!(held.len(), 5);
+    let done = step_in("later", 1);
+    assert_eq!(done["left"], 2, "{done}");
     assert_eq!(
-        held[3..],
-        ["a frame for your photos too", "photos next week"]
+        texts(&done["you_told_them_since"]),
+        ["a frame for your photos too"]
     );
-    assert_eq!(step_in("later", 1)["left"], 2);
     assert_eq!(step(2)["left"], 1, "nothing was said about the garage");
 
     // The last step closes the promise, so it is compared too.
     let told_all = "i'll tell you when it's all done";
     send("all", OWNER_CHAT, told_all);
-    assert_eq!(texts(&step(3)), [told_all]);
+    assert_eq!(texts(&step(3)["you_told_them"]), [told_all]);
     assert_eq!(step(3)["status"], "kept");
 }
 
