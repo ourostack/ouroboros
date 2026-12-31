@@ -59,6 +59,9 @@ jobs:
         working-directory: ${{ inputs.dir }}
         env:
           ARGS: ${{ inputs.args }}
+          # Read-only. Mac runners share an address, whose limit for unsigned GitHub requests is
+          # often used up, and tests that download a release then fail.
+          GITHUB_TOKEN: ${{ github.token }}
           SIM_SEED: ${{ inputs.sim-seed }}
           SIM_SEEDS: ${{ inputs.sim-seeds }}
         run: |
