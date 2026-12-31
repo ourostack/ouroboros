@@ -33,12 +33,12 @@ fn support(program: &Path) -> Result<Option<u32>, String> {
     if schema.is_some() {
         return Ok(schema);
     }
-    // #5030's release census, 2026-12-30: exactly these 52 releases all use schema 7.
-    // No inference from the version of an untagged, alpha, or later unstamped build.
+    // #5030, 2026-12-31: every v2-2.0.N before this stamp opens schema 7, however many ship first.
+    // One that lost its stamp later opens 7 or more, so 7 can only refuse it, never let it in.
     let tag = Record::read(program).and_then(|r| r.tag);
     Ok(tag.and_then(|tag| {
         let patch = tag.strip_prefix("v2-2.0.")?.parse::<u32>().ok()?;
-        (patch <= 51 && tag == format!("v2-2.0.{patch}")).then_some(7)
+        (tag == format!("v2-2.0.{patch}")).then_some(7)
     }))
 }
 
@@ -339,16 +339,14 @@ mod tests {
     }
 
     #[test]
-    fn only_the_censused_legacy_tags_have_an_unstamped_schema_allowance() {
+    fn only_numbered_releases_have_an_unstamped_schema_allowance() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("engine");
         for (tag, expected) in [
             ("v2-2.0.0", Some(7)),
             ("v2-2.0.47", Some(7)),
-            ("v2-2.0.48", Some(7)),
-            ("v2-2.0.50", Some(7)),
-            ("v2-2.0.51", Some(7)),
-            ("v2-2.0.52", None),
+            ("v2-2.0.70", Some(7)),
+            ("v2-2.0.1000", Some(7)),
             ("v2-2.0.047", None),
             ("v2-alpha.47", None),
             ("v2-2.0.47-extra", None),

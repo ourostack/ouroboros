@@ -1553,8 +1553,8 @@ pub(crate) mod tests {
             fn on_hold(&self) -> Option<Hold> {
                 self.world.on_hold()
             }
-            fn install(&self) -> Result<Option<String>, String> {
-                let tag = self.world.install()?;
+            fn install(&self, tag: &str, commit: Option<&str>) -> Result<Option<String>, String> {
+                let tag = self.world.install(tag, commit)?;
                 if tag.is_some() {
                     data::install(self.dir.path(), NEW, ouro_arc::SCHEMA_VERSION)?;
                     if self.migrate {
