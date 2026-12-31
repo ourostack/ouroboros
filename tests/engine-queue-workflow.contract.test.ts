@@ -200,6 +200,33 @@ else {
   })
 })
 
+describe("the slices of the engine's tests", () => {
+  const text = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2.yml"), "utf8")
+  const match = (pattern: RegExp): string => {
+    const found = pattern.exec(text)
+    if (!found) throw new Error(`rust-v2.yml has no ${pattern}`)
+    return found[1]!
+  }
+
+  // With one missing its tests would never run, and nothing would say so.
+  it.each(["ubuntu-latest", "macos-latest", "windows-latest"])("%s has a job for each one", (os) => {
+    const listed = JSON.parse(match(/\n {8}slice: (\[.*\])\n/)) as number[]
+    const excluded = match(/\n {8}exclude:\n((?: {10}.*\n)+)/)
+      .trimEnd()
+      .split("\n")
+      .map((line) => /^ {10}- \{ os: ((?:ubuntu|macos|windows)-latest), slice: (\d+) \}$/.exec(line) ?? expect.fail(`can't read "${line}"`))
+      .filter((entry) => entry[1] === os)
+      .map((entry) => Number(entry[2]))
+    const count = match(/\n {6}SLICES: \$\{\{ (.*) \}\}\n/).replaceAll("matrix.os", JSON.stringify(os)).replaceAll("==", "===")
+    const slices = new Function(`return ${count}`)() as number
+    expect(listed.filter((slice) => !excluded.includes(slice))).toEqual(Array.from({ length: slices }, (_, at) => at + 1))
+  })
+
+  it("are dealt out by the numbers the jobs have", () => {
+    expect(match(/( cargo nextest run .*)\n/)).toBe(' cargo nextest run --workspace --locked --partition "hash:${{ matrix.slice }}/$SLICES"')
+  })
+})
+
 describe.each([
   // In the merge queue `rust-v2` also needs a Mac's pass, which this job hasn't seen. A skip would let the change land without it.
   ["rust-v2.yml", "rust-v2", ["rust", "install", "audit"], "passes"],
