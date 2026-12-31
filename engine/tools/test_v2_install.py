@@ -215,8 +215,7 @@ class LocalInstall(unittest.TestCase):
                 binary.replace(sense)
             for action in ("status", "doctor"):
                 args = (self.installed, action, "--bundle", "../lab.ouro")
-                result = self.run_in_repo(*args, "--json", check=False)
-                build = json.loads(result.stdout)["data"]["build"]
+                result, build = self.ask_for_build(*args)
                 self.assertEqual(build["ok"], not stale, build)
                 text = self.run_in_repo(*args, check=False).stdout
                 self.assertEqual("older than the daemon" in text, stale, text)
@@ -332,6 +331,17 @@ esac
             else:
                 self.assertTrue(obj["daemon_running"])
                 self.assertEqual(obj["engine"]["commit"], branch)
+
+    def ask_for_build(self, *args):
+        # `status` leaves `build` out while the daemon is starting or slow to answer.
+        deadline = time.monotonic() + 60
+        while True:
+            result = self.run_in_repo(*args, "--json", check=False)
+            build = (json.loads(result.stdout).get("data") or {}).get("build")
+            if build is not None:
+                return result, build
+            self.assertLess(time.monotonic(), deadline, result.stdout + result.stderr)
+            time.sleep(0.2)
 
     def start_daemon(self, name="lab"):
         bundle = self.root / f"{name}.ouro"
