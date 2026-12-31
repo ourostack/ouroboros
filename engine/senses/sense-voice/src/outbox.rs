@@ -5,13 +5,17 @@ use crate::handler::{ShutdownSignal, lock};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{ClientError, InboundParams, ReconnectPolicy, SenseClient, now_ms};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
+
+type TurnedDown = Box<dyn Fn(&str) + Send + Sync>;
 
 pub(crate) struct Outbox {
     /// Words not yet sent, by call. A call is here exactly while a thread is sending for it.
     waiting: Mutex<HashMap<String, VecDeque<InboundParams>>>,
     /// Woken when a call has nothing left to send.
     settled: Condvar,
+    /// Told the call whose words the host took but runs no turn for.
+    turned_down: OnceLock<TurnedDown>,
     telemetry: Arc<dyn TelemetrySink>,
     shutdown: Arc<ShutdownSignal>,
 }
@@ -21,9 +25,14 @@ impl Outbox {
         Self {
             waiting: Mutex::new(HashMap::new()),
             settled: Condvar::new(),
+            turned_down: OnceLock::new(),
             telemetry,
             shutdown,
         }
+    }
+
+    pub(crate) fn when_turned_down(&self, tell: impl Fn(&str) + Send + Sync + 'static) {
+        let _ = self.turned_down.set(Box::new(tell));
     }
 
     pub(crate) fn send(self: &Arc<Self>, client: &Arc<SenseClient>, params: InboundParams) {
@@ -60,23 +69,30 @@ impl Outbox {
             let Some(params) = next else {
                 return;
             };
-            if let Err(error) = self.send_until_taken(client, &params) {
-                self.log("inbound_refused", Level::Error, &params, &error);
+            match self.send_until_taken(client, &params) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let Some(tell) = self.turned_down.get() {
+                        tell(call_id);
+                    }
+                }
+                Err(error) => self.log("inbound_refused", Level::Error, &params, &error),
             }
         }
     }
 
     /// Sends one message until the host takes it, turns it down for good, or the sense stops.
     /// The host ignores a key it has seen, so sending again is safe when an answer was lost.
+    /// Returns whether the sender gets a turn.
     fn send_until_taken(
         &self,
         client: &Weak<SenseClient>,
         params: &InboundParams,
-    ) -> Result<(), ClientError> {
+    ) -> Result<bool, ClientError> {
         let mut told = false;
         loop {
             let error = match client.upgrade().map(|c| c.send_inbound(params)) {
-                Some(Ok(_)) => return Ok(()),
+                Some(Ok(ack)) => return Ok(ack.accepted),
                 Some(Err(error)) => error,
                 None => return Err(ClientError::NotConnected),
             };

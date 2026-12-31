@@ -67,7 +67,8 @@ pub fn bind_in_tenant(
 ///   the agent placed, a program on this machine) or `peer` (a DID in the A2A peers file);
 /// - they call from a number a known friend has. Caller ID can be faked, so the call is answered
 ///   but not bound to that friend;
-/// - `vouched`, asked only of someone who would otherwise stay a stranger, says so.
+/// - `vouched`, asked only of someone who would otherwise stay a stranger, says so: the agent
+///   phoned them lately, or the sense knows them.
 ///
 /// A friend record that was revoked is never raised.
 pub fn bind_inbound(
@@ -121,7 +122,7 @@ pub fn let_in(sense_id: &str, vouches: bool) -> String {
     let known = "people the agent has a friend record for, at acquaintance or above";
     let also = match sense_id {
         "voice" => {
-            "and, as an acquaintance at most, whoever answers a call the agent placed or calls from a known friend's number. Caller ID can be faked"
+            "and, as an acquaintance at most, whoever answers a call the agent placed, or calls from a number it phoned in the last week or a known friend's number. Caller ID can be faked. Anybody else who rings hears who this is and that the agent can't take their call, then the line ends"
         }
         "a2a" => {
             "those not in its peers file as a friend at most; and, as an acquaintance at most, agents in its peers file"

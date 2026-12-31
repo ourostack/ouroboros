@@ -106,6 +106,10 @@ impl RpcError {
     }
 }
 
+/// The `reason` a host gives with `voice_end_call` for a caller it runs no turn for. The voice
+/// sense tells them who they reached and that it can't take their call before the line ends.
+pub const UNKNOWN_CALLER: &str = "unknown caller";
+
 impl std::fmt::Display for RpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} ({})", self.message, self.code)
