@@ -11,9 +11,13 @@
 //   package-public <org>/<name>
 //                         make a container package public (GitHub has no API for this). It can't be made private again.
 //   device <code>         approve a gh (OAuth device flow) sign-in code, so `gh auth login` needs no phone
+//   copilot-token <token name> <SECRET_NAME> <owner>/<repo>... [--org]
+//                         make a token that can only use Copilot and save it as an Actions secret in each repository, or
+//                         with --org as one secret of their organization that only they can use. It only ever adds.
 //
 // Each run signs in in a new profile and deletes it afterwards, so no GitHub session is left on disk.
 
+const { execFile } = require("child_process")
 const fs = require("fs")
 const os = require("os")
 const path = require("path")
@@ -261,14 +265,28 @@ function loadSharedPasskey() {
   return (rpId) => mod.sharedPasskeySignIn(VAULT_AGENT, rpId)
 }
 
+// 25 and 4 seconds: from #4989, where a read of the passkey failed four times in a row and then worked; guess with room to spare
+const PASSKEY_READS = 25
+const PASSKEY_READ_AGAIN_MS = 4_000
+
+/** The shared passkey. A vault that can't be reached is asked again: nothing has been pressed yet, so that is safe. */
+async function readSharedPasskey(read, rpId, wait) {
+  for (let left = PASSKEY_READS - 1; ; left--) {
+    try { return await read(rpId) } catch (error) {
+      if (left <= 0 || !/^vault request to /.test(error.message)) throw error
+    }
+    await wait(PASSKEY_READ_AGAIN_MS)
+  }
+}
+
 /**
  * Runs `run(tab, who)` signed in with the passkey the owner shares in Bitwarden, in a fresh Edge profile that is
  * deleted afterwards. Resolves the passkey (feature-detecting the installed CLI and refusing a bad counter) and checks
  * it carries a username before any browser opens, so a stop leaves nothing on screen. Before closing — even when `run`
  * fails — it raises the vault counter to whatever the key reached, so the vault is never left behind GitHub.
  */
-async function withSharedTab(run, { sharedPasskey = loadSharedPasskey, rpId = "github.com", launch = edge.launchEdge, cleanup = removeProfile, say = (line) => process.stderr.write(`${line}\n`) } = {}) {
-  const signin = await sharedPasskey()(rpId)
+async function withSharedTab(run, { sharedPasskey = loadSharedPasskey, rpId = "github.com", launch = edge.launchEdge, cleanup = removeProfile, say = (line) => process.stderr.write(`${line}\n`), drive: { wait = edge.sleep } = {} } = {}) {
+  const signin = await readSharedPasskey(sharedPasskey(), rpId, wait)
   if (!signin.username) throw new Error(`the shared login for ${rpId} has no username; add one to the shared item`)
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "github-shared-"))
   let browser
@@ -412,6 +430,274 @@ function approveDevice(code, options = {}) {
   }, options)
 }
 
+const TOKENS = "https://github.com/settings/personal-access-tokens"
+const COPILOT_TOKEN_USAGE = "copilot-token <token name> <SECRET_NAME> <owner>/<repo>... [--org]"
+// 365: Copilot 2026-12-29, what the tokens made by hand for the same job were given, and GitHub allows 366; nobody asked for less
+const TOKEN_DAYS = 365
+// 90 looks a second apart: Copilot 2026-12-29, a token took over 8 seconds to show on a busy Mac; guess with room to spare
+const PAGE_LOOKS = 90
+
+// 20 looks 3 seconds apart: Copilot 2026-12-29, for a secret GitHub took and doesn't list yet; guess, not measured
+const SAVED_LOOKS = 20
+
+/** Runs gh, handing it `input`: { ok, out, error }. Never rejects. */
+const runGh = (args, input = "") => new Promise((resolve) => {
+  const child = execFile("gh", args, { timeout: 120_000 }, (error, out, err) => resolve({ ok: !error, out, error: (err.trim() || error?.message || "").replace(/\s+/g, " ") }))
+  child.stdin.on("error", () => {}) // gh stopped before it read it; its own error says why
+  child.stdin.end(input)
+})
+
+const TOKEN_LIST = `(() => document.readyState === "complete" && {
+  names: [...document.querySelectorAll("h3 a")].filter((a) => /\\/personal-access-tokens\\/\\d+$/.test(a.getAttribute("href"))).map((a) => a.innerText.trim()),
+  more: !!document.querySelector("a[rel=next]"),
+})()`
+
+// true, or why the token form isn't the one the address asked for.
+const tokenFormIsRight = (name, username) => `(() => {
+  const at = (selector) => document.querySelector(selector)
+  if (at("#user_programmatic_access_name")?.value !== ${JSON.stringify(name)}) return "its name box doesn't hold the name"
+  if ((at("#resource-owner-select-panel-button")?.innerText || "").trim() !== ${JSON.stringify(username)}) return "its resource owner isn't ${username}"
+  if (!at("#install_target_none")?.checked) return "it doesn't stop at public repositories"
+  return true
+})()`
+
+// The page and its dialog each have a "Generate token". Only the dialog's makes the token, and it says what the token can do.
+// The page's own only opens the dialog, and does nothing until its script has loaded, so it is pressed until the dialog is open.
+const TOKEN_DIALOG = `(() => {
+  const dialog = document.querySelector("dialog#fgpat-confirmation-dialog")
+  if (dialog && dialog.open) return dialog.innerText.replace(/\\s+/g, " ").trim()
+  document.querySelector("button.js-integrations-install-form-submit")?.click()
+  return ""
+})()`
+const MAKE_TOKEN = `(() => {
+  const button = [...document.querySelectorAll("dialog#fgpat-confirmation-dialog button[type=submit]")].find((e) => !e.disabled && e.innerText.trim() === "Generate token")
+  if (button) button.click()
+  return !!button
+})()`
+const NEW_TOKEN = `document.querySelector("input#new-access-token")?.value || ""`
+
+const orgSecretsPath = (org) => `/organizations/${org}/settings/secrets/actions`
+const ORG_SECRET_LIST = `document.readyState === "complete" && [...document.querySelectorAll('code[data-testid$="-name"]')].map((e) => e.innerText.trim())`
+// GitHub's page names each repository's box by the repository's number.
+const inOrgSecretForm = (ids, body) => `(() => {
+  const form = document.querySelector("form.js-encrypt-submit")
+  if (!form) return ""
+  const ids = ${JSON.stringify(ids)}
+  const boxes = [...form.querySelectorAll('input[name="repository_ids[]"]')]
+  const wanted = boxes.filter((b) => ids.some((id) => b.id.endsWith("--" + id)))
+  const selected = form.querySelector('input[name="visibility"][value="VISIBILITY_SELECTED_REPOSITORIES"]');
+  ${body}
+})()`
+
+/** Asks the page for `expression` until it gives something, and returns that, or its last answer. A page that is changing can fail to answer. */
+async function until(tab, expression, { wait = edge.sleep, enough = Boolean } = {}) {
+  let answer
+  for (let look = 0; look < PAGE_LOOKS; look++) {
+    answer = await tab.evaluate(expression).catch(() => answer)
+    if (enough(answer)) return answer
+    await wait(1000)
+  }
+  return answer
+}
+
+/** Opens a page of the signed-in account's settings, once `ready(state)` holds, answering "confirm access" on the way. */
+function openSettings(tab, url, ready, how) {
+  const here = new URL(url)
+  return drive(tab, { url, steps: PASSKEY_STEPS, ...how, done: (s) => new URL(s.url).pathname === here.pathname && !s.sudo && !s.passwordForm && ready(s) })
+}
+
+async function tokenNames(tab, how) {
+  const names = []
+  for (let page = 1; ; page++) {
+    await openSettings(tab, `${TOKENS}?page=${page}`, (s) => /Fine-grained personal access tokens/.test(s.visible) && s.url.endsWith(`page=${page}`), how)
+    const list = await until(tab, TOKEN_LIST, how)
+    if (!list) throw new Error("GitHub's list of tokens did not finish loading")
+    names.push(...list.names)
+    if (!list.more) return names
+  }
+}
+
+/** Fills in and sends the organization's form for a new secret. Nothing is sent unless exactly `ids` are chosen. */
+async function addOrgSecret(tab, org, secret, token, ids, how) {
+  await openOrgSecretForm(tab, org, ids, how)
+  await tab.evaluate(fill("form.js-encrypt-submit #name", secret))
+  await tab.evaluate(fill("form.js-encrypt-submit #secret_value", token))
+  await tab.evaluate(inOrgSecretForm(ids, "(selected.closest('label') || selected).click()"))
+  const step = async (body, or) => { if (!await until(tab, inOrgSecretForm(ids, body), how)) throw new Error(or) }
+  await step("return selected.checked && !form.querySelector('.js-repository-items-dialog').hidden", 'the page did not take "Selected repositories"')
+  await tab.evaluate(inOrgSecretForm(ids, `form.querySelector("#selected-repos-summary").click()
+    for (const box of wanted) if (!box.checked) box.click()`))
+  await step(`const button = [...form.querySelectorAll("button.js-btn-select-repositories")].find((e) => !e.disabled)
+    if (button) button.click()
+    return !!button`, 'the page did not offer "Update selection"')
+  await step(`const button = [...form.querySelectorAll("button[type=submit]")].find((e) => !e.disabled && e.innerText.trim() === "Add secret")
+    if (!button || !selected.checked || boxes.filter((b) => b.checked).length !== ids.length || !wanted.every((b) => b.checked)) return false
+    button.click()
+    return true`, '"Add secret" was not pressed: the page did not show exactly the chosen repositories')
+  if (!await until(tab, `location.pathname === ${JSON.stringify(orgSecretsPath(org))}`, how)) {
+    const said = (await tab.evaluate(READ_PAGE))?.trouble
+    throw new Error(`"Add secret" was pressed, and GitHub ${said ? `said "${said}"` : "did not answer"}`)
+  }
+}
+
+async function openOrgSecretForm(tab, org, ids, how) {
+  await openSettings(tab, `https://github.com${orgSecretsPath(org)}/new`, (s) => s.inputs.includes("name"), how)
+  const found = await until(tab, inOrgSecretForm(ids, `return document.readyState === "complete" && { offered: ids.filter((id) => wanted.some((b) => b.id.endsWith("--" + id))) }`), how)
+  const missing = ids.length - (found?.offered.length ?? 0)
+  if (missing) throw new Error(`${org}'s page for a new secret doesn't offer ${missing} of the chosen repositories`)
+}
+
+const and = (list) => list.join(", ").replace(/, ([^,]*)$/, " and $1")
+
+/**
+ * Makes a fine-grained token that can only use Copilot, saves it as an Actions secret and reads the secret back by name in
+ * each repository. All it can check is checked before the token is made; it stops if the token's name or the secret is
+ * already there, and never changes or deletes one. The token goes from GitHub's page to the secret through memory alone.
+ */
+async function copilotToken(args, { gh = runGh, fetch = globalThis.fetch, launch = edge.launchHeadless, ...options } = {}) {
+  const org = args.includes("--org")
+  const [name = "", asked = "", ...repos] = args.filter((arg) => arg !== "--org")
+  const secret = asked.toUpperCase() // as GitHub keeps it
+  if (!/^[^\s-]\S*( \S+)*$/.test(name) || !/^(?!GITHUB_)[A-Z_][A-Z0-9_]*$/.test(secret) || !repos.length || !repos.every((repo) => /^[\w.-]+\/[\w.-]+$/.test(repo))) {
+    throw new Error(`usage: github-owner-browser.cjs ${COPILOT_TOKEN_USAGE}\n  for example: copilot-token my-app-ci COPILOT_GITHUB_TOKEN my-org/my-app\n  a secret's name has letters, digits and _, and doesn't start with a digit or GITHUB_`)
+  }
+  const how = options.drive ?? {}
+  const wait = how.wait ?? edge.sleep
+  const names = async (repo, kind) => {
+    const listed = await gh(["api", "--paginate", `repos/${repo}/actions/${kind}`, "--jq", ".secrets[].name"])
+    if (!listed.ok) throw new Error(`the Actions secrets of ${repo} can't be listed: ${listed.error}`)
+    return listed.out.split("\n").filter(Boolean)
+  }
+
+  const saved = async (repo) => ((await names(repo, "secrets")).includes(secret) ? "secret" : (await names(repo, "organization-secrets")).includes(secret) ? "organization secret" : "")
+  const refuseSaved = async () => {
+    for (const repo of all) {
+      const kind = await saved(repo)
+      if (kind) throw new Error(`${repo} already has the ${kind} ${secret}, and this never replaces one. Give this one another secret name; to renew that one, delete it first`)
+    }
+  }
+
+  const nothing = (error) => { error.message = `Nothing was made: ${error.message}`; throw error }
+  let owner
+  let targets
+  let all
+  try {
+    targets = await Promise.all(repos.map(async (repo) => {
+      const read = await gh(["api", `repos/${repo}`, "--jq", "{id, full_name, admin: .permissions.admin, owner: .owner.login, type: .owner.type}"])
+      if (!read.ok) throw new Error(`${repo} can't be read: ${read.error}`)
+      const found = JSON.parse(read.out)
+      if (!found.admin) throw new Error(`gh's account isn't an admin of ${repo}, so it can't add a secret there`)
+      return found
+    }))
+    targets = targets.filter((target, i) => targets.findIndex((other) => other.id === target.id) === i)
+    owner = targets[0].owner
+    if (org && !targets.every((t) => t.type === "Organization" && t.owner === owner)) throw new Error("--org makes one secret for repositories of one organization, and these aren't")
+    all = targets.map((target) => target.full_name)
+    await refuseSaved()
+  } catch (error) { nothing(error) }
+
+  const ids = targets.map((target) => target.id)
+  let token = ""
+  let pressed = false
+  let result = ""
+  const hide = (value) => (token ? JSON.parse(JSON.stringify(value).replaceAll(token, "<token>")) : value)
+  try {
+    return await withSharedTab(async (tab, who) => {
+      try {
+        await drive(tab, { url: "https://github.com/login", done: signedInAs(who.username), steps: PASSKEY_STEPS, ...how })
+        if ((await tokenNames(tab, how)).includes(name)) throw new Error(`${who.username} already has a token called "${name}". Give this one another name`)
+        if (org) {
+          await openSettings(tab, `https://github.com${orgSecretsPath(owner)}`, (s) => /Organization secrets/.test(s.visible), how)
+          const listed = await until(tab, ORG_SECRET_LIST, how)
+          if (!listed) throw new Error(`${owner}'s list of secrets did not finish loading`)
+          if (listed.includes(secret)) throw new Error(`${owner} already has an organization secret ${secret}, for other repositories, and this never changes one. Give this one another name`)
+          await openOrgSecretForm(tab, owner, ids, how)
+        }
+        const form = new URLSearchParams({ name, description: `Copilot only. For the Actions secret ${secret} of ${and(all)}.`, target_name: who.username, expires_in: String(TOKEN_DAYS), user_copilot_requests: "read" })
+        await openSettings(tab, `${TOKENS}/new?${form}`, (s) => s.inputs.includes("user_programmatic_access[name]"), how)
+        const right = await until(tab, tokenFormIsRight(name, who.username), { wait, enough: (answer) => answer === true })
+        if (right !== true) throw new Error(`GitHub's form for a new token isn't as asked: ${right}`)
+        const onlyCopilot = (text) => !!text?.endsWith(` ${name} grants you 1 account permission: Copilot Requests Read-only Cancel Generate token`)
+        const dialog = await until(tab, TOKEN_DIALOG, { wait, enough: onlyCopilot })
+        if (!onlyCopilot(dialog)) throw new Error(`GitHub's dialog doesn't say the token can only use Copilot. It says: ${dialog || "nothing"}`)
+        await refuseSaved() // again: signing in can take minutes, and another agent may have saved one meanwhile
+        pressed = true
+        if (!await tab.evaluate(MAKE_TOKEN)) {
+          pressed = false
+          throw new Error('the dialog has no "Generate token" to press')
+        }
+        token = await until(tab, NEW_TOKEN, how)
+        if (!token) throw new Error("GitHub showed no token")
+
+        let answer
+        for (let tries = 0; tries < 5 && !answer?.ok; tries++) {
+          if (tries) await wait(3000)
+          answer = await fetch("https://api.githubcopilot.com/models", { headers: { Authorization: `Bearer ${token}` } }).catch((error) => ({ status: error.message }))
+        }
+        if (!answer.ok) throw new Error(`Copilot didn't take the token (${answer.status})`)
+
+        const why = []
+        const taken = []
+        if (org) await addOrgSecret(tab, owner, secret, token, ids, how).catch((error) => why.push(error.message))
+        else for (const repo of all) {
+          // GitHub has no "only if it is new", so this looks once more right before it saves.
+          const there = await saved(repo).catch((error) => error.message)
+          if (there) {
+            taken.push(repo)
+            why.push(/secret$/.test(there) ? `someone else saved the ${there} ${secret} in ${repo} meanwhile, and it was left alone` : there)
+            continue
+          }
+          const set = await gh(["secret", "set", secret, "--repo", repo], token)
+          if (!set.ok) why.push(`${repo}: ${set.error}`)
+        }
+        // What each repository lists decides, not what the save answered: one that said it failed may have landed.
+        let missing = all.filter((repo) => !taken.includes(repo))
+        const looks = why.length ? 5 : SAVED_LOOKS
+        const unread = new Set()
+        for (let tries = 0; tries < looks && missing.length; tries++) {
+          if (tries) await wait(3000)
+          const left = []
+          for (const repo of missing) {
+            unread.delete(repo)
+            const listed = await names(repo, org ? "organization-secrets" : "secrets").catch((error) => { unread.add(repo); why.push(error.message); return [] })
+            if (!listed.includes(secret)) left.push(repo)
+          }
+          missing = left
+        }
+        missing = [...taken, ...missing]
+        const ends = /It will expire on (.+?)\. /.exec(dialog)?.[1]
+        const made = `Made the token "${name}", which can only use Copilot${ends ? ` and ends on ${ends}` : ""}.`
+        if (missing.length) {
+          const has = all.filter((repo) => !missing.includes(repo))
+          const absent = missing.filter((repo) => !unread.has(repo))
+          throw Object.assign(new Error([made,
+            absent.length && `It is NOT saved as ${secret} in ${and(absent)}.`,
+            unread.size && `Whether it is saved as ${secret} in ${and([...unread])} could not be read.`,
+            has.length && `It is saved in ${and(has)}.`,
+            why.length && `Why: ${[...new Set(why)].join("; ")}.`,
+            org && (has.length || unread.size || !why.length)
+              ? `The organization secret may be there all the same: look at its repositories at https://github.com${orgSecretsPath(owner)} before anything else.`
+              : "The token can't be read again. For what is missing, run this again with another token name" + (has.length || unread.size ? "." : `, and delete "${name}" at ${TOKENS}.`),
+          ].filter(Boolean).join(" ")), { told: true })
+        }
+        result = `${made} It is saved as ${org ? `${owner}'s organization secret` : "the secret"} ${secret}, and ${and(all)} ${all.length > 1 ? "list" : "lists"} it.`
+        return result
+      } catch (error) {
+        if (!error.page) error.page = pageShown(await tab.evaluate(READ_PAGE).catch(() => null), [], TOKENS)
+        throw error
+      }
+    }, { ...options, launch })
+  } catch (error) {
+    if (result) error.message = `${result} After that: ${error.message}`
+    else if (token && !error.told) error.message = `The token "${name}" was made, but it was not saved as a secret: ${error.message}. Run this again with another token name, and delete "${name}" at ${TOKENS}`
+    else if (pressed && !token) error.message = `"Generate token" was pressed for "${name}" and nothing was saved: ${error.message}. The token may exist: look at ${TOKENS}, delete it there if it does, and run this again`
+    else if (!pressed) error.message = `Nothing was made: ${error.message}`
+    error.message = hide(error.message)
+    if (error.page) error.page = hide(error.page)
+    throw error
+  }
+}
+
 /**
  * One time: signs in with the vault's password, waits up to ten minutes for the owner's GitHub Mobile approval
  * (printing the digits to pick), adds the passkey, names it, and keeps it in the vault item.
@@ -481,15 +767,16 @@ function saveStop(page, dir = os.tmpdir()) {
 }
 
 async function main(argv) {
-  const [command, arg] = argv
+  const [command, arg, ...more] = argv
   const options = { drive: { say: sayLine } }
   const run = {
     enrol: () => enrol(options),
     check: () => check(options),
     "package-public": () => packagePublic(arg ?? "", options),
     device: () => approveDevice(arg ?? "", options),
+    "copilot-token": () => copilotToken([arg ?? "", ...more], options),
   }[command]
-  if (!run) throw new Error("usage: github-owner-browser.cjs enrol | check | package-public <org>/<name> | device <code>")
+  if (!run) throw new Error(`usage: github-owner-browser.cjs enrol | check | package-public <org>/<name> | device <code> | ${COPILOT_TOKEN_USAGE}`)
   sayLine(await run())
 }
 
@@ -501,4 +788,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { approveDevice, check, drive, enrol, main, packagePublic, readOwner, removeProfile, saveStop, storePasskey, typeDeviceCode, withOwnerTab, withSharedTab, FIND_AUTHORIZE, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }
+module.exports = { approveDevice, check, copilotToken, drive, enrol, main, packagePublic, readOwner, removeProfile, saveStop, storePasskey, typeDeviceCode, withOwnerTab, withSharedTab, FIND_AUTHORIZE, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }

@@ -141,6 +141,8 @@ pub fn prepare(spec: &SandboxSpec, cmd: &CommandSpec) -> Result<Launch, SandboxE
         .envs(cmd.env.iter().map(|(k, v)| (k, v)));
     Ok(Launch {
         command,
+        #[cfg(windows)]
+        windows_shell_source: None,
         backend: BackendKind::Seatbelt,
         container: None,
     })

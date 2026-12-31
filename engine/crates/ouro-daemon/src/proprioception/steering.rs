@@ -6,12 +6,14 @@
 use crate::OwnTurn;
 use crate::nerves::surface_usage::LedgerSink;
 use ouro_arc::Moment;
-use ouro_core::exec::Progress;
+use ouro_core::exec::{CancelToken, Progress, WeakTurn};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+type TurnTools = (WeakTurn, Vec<String>);
 
 pub struct Steering {
     /// The turns running on tokens the daemon made, by canonical session.
@@ -21,8 +23,8 @@ pub struct Steering {
     /// What each session has read of the others, whole and as the gist. Kept in memory: after a
     /// restart a session starts over with the board's first look.
     read: Mutex<HashMap<(String, bool), Read>>,
-    /// The tools each session's latest turn ran up to its last finished step.
-    ran: Mutex<HashMap<String, Vec<String>>>,
+    /// The tools each live turn ran up to its last finished step.
+    ran: Mutex<HashMap<String, Vec<TurnTools>>>,
 }
 
 /// Journal keys, and when each happened.
@@ -47,16 +49,28 @@ impl Steering {
         }
     }
 
-    /// Notes that `session`'s turn has run these tools so far.
-    pub(crate) fn note_ran(&self, session: &str, tools: Vec<String>) {
+    /// Notes what this turn has run; its workers can outlive the turn itself.
+    pub(crate) fn note_ran(&self, session: &str, turn: &CancelToken, tools: Vec<String>) {
         let mut ran = self.ran.lock().unwrap_or_else(PoisonError::into_inner);
-        ran.insert(session.into(), tools);
+        ran.retain(|_, turns| {
+            turns.retain(|(turn, _)| turn.is_alive());
+            !turns.is_empty()
+        });
+        let turns = ran.entry(session.into()).or_default();
+        if let Some((_, noted)) = turns.iter_mut().find(|(noted, _)| noted.matches(turn)) {
+            *noted = tools;
+        } else {
+            turns.push((turn.weak_turn(), tools));
+        }
     }
 
-    /// What `session`'s latest turn has run, or `None` when this daemon saw no turn there.
-    pub(crate) fn ran(&self, session: &str) -> Option<Vec<String>> {
+    /// What this turn has run, or `None` when this daemon saw no such turn.
+    pub(crate) fn ran(&self, session: &str, turn: &CancelToken) -> Option<Vec<String>> {
         let ran = self.ran.lock().unwrap_or_else(PoisonError::into_inner);
-        ran.get(session).cloned()
+        ran.get(session)?
+            .iter()
+            .find(|(noted, _)| noted.matches(turn))
+            .map(|(_, tools)| tools.clone())
     }
 
     /// Shows `moments` to `session`'s turn, which `starts` or is running, and returns the keys the
@@ -209,5 +223,37 @@ impl Steering {
             }
         }
         Err(SteerError::NotSteerable(session.to_string()))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::proprioception::receipts;
+
+    #[test]
+    fn a_late_message_reports_its_own_turn() {
+        let steering = Steering::new(Default::default(), Default::default());
+        let older = CancelToken::new();
+        let worker = older.child();
+        let identity = older.weak_turn();
+        steering.note_ran("chat", &older, vec!["read_file".into()]);
+        let late_send = || receipts::with("Report.", &steering.ran("chat", &worker).unwrap());
+        drop(older);
+        let newer = CancelToken::new();
+        steering.note_ran("chat", &newer, vec!["shell".into()]);
+        assert_eq!(
+            late_send(),
+            "Report.\n\n[harness: before this, its turn ran read_file]"
+        );
+        assert_eq!(steering.ran("chat", &newer).unwrap(), ["shell"]);
+        assert!(steering.ran("another chat", &newer).is_none());
+        drop(worker);
+        assert!(!identity.is_alive());
+        assert!(!identity.matches(&newer));
+        assert!(steering.ran("chat", &CancelToken::new()).is_none());
+        steering.note_ran("chat", &newer, Vec::new());
+        assert_eq!(steering.ran.lock().unwrap()["chat"].len(), 1);
     }
 }

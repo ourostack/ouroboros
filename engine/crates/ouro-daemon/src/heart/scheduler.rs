@@ -2869,7 +2869,7 @@ impl HabitRunner for LiveHabitRunner {
                 );
             }
         };
-        let handed_off = InTurn::begin(&self.store, &self.redactor, &session, trust);
+        let handed_off = InTurn::begin(&self.store, &self.redactor, &session, &cancel, trust);
         let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
         let mut news = |history: &[Message]| {
             let news = view.news(self.clock.now_ms());
@@ -2882,6 +2882,7 @@ impl HabitRunner for LiveHabitRunner {
             on_delta: None,
             on_step_complete: Some(&mut checkpoint),
             news: Some(&mut news),
+            turn_id: None,
         };
         let outcome = run_turn_observed(
             &deps,

@@ -866,10 +866,12 @@ fn group_chat_resolves_participants_through_bundle_friends() {
             name: Some("Trip".into()),
             participants: vec![
                 Participant {
+                    saved: None,
                     handle: "+15550100289".into(),
                     friend: Some(("Ari".into(), "ari".into())),
                 },
                 Participant {
+                    saved: None,
                     handle: "+15550102204".into(),
                     friend: None,
                 },
@@ -984,6 +986,70 @@ fn a_sender_two_friend_files_claim_gets_the_lowest_access_whatever_the_files_are
             assert_eq!((found.id.as_str(), found.trust_level), ("noa", trust));
         }
     }
+}
+
+/// The first engine made a record from a group's member list. Beside another file with the number it
+/// gives the lower access, an acquaintance's, and hides nobody whom the other file vouches for.
+#[test]
+fn a_record_from_a_group_lowers_a_friends_access_but_makes_no_stranger_of_them() {
+    let file = |id: &str, provider: &str, trust, state: Option<&str>, group: bool| {
+        let id_of = |external_id: &str| ExternalId {
+            provider: provider.into(),
+            external_id: external_id.into(),
+            tenant_id: None,
+        };
+        let mut external_ids = vec![id_of("+15550100004")];
+        external_ids.extend(group.then(|| id_of("group:any;+;g1")));
+        FriendRecord {
+            kind: None,
+            admission_state: state.map(Into::into),
+            id: id.into(),
+            name: id.into(),
+            trust_level: trust,
+            external_ids,
+        }
+    };
+    let grouped = || {
+        file(
+            "grouped",
+            "imessage-handle",
+            Trust::Acquaintance,
+            None,
+            true,
+        )
+    };
+    let other = |provider, trust, state| file("other", provider, trust, state, false);
+    let trust = |transport: &str, files: Vec<FriendRecord>| {
+        let family = TransportBinding {
+            transport: transport.into(),
+            trust_ceiling: Trust::Family,
+        };
+        let binding = SenseBinding::new("s", "t", vec![family], true);
+        let p = crate::common::inbound(transport, "c", "+15550100004", "k", "hi");
+        let trusts = [files.clone(), files.into_iter().rev().collect()].map(|files| {
+            let sender = bind_inbound(&binding, &StaticFriends(files), &p, || false);
+            sender.unwrap().effective
+        });
+        assert_eq!(trusts[0], trusts[1], "whichever file comes first");
+        trusts[0]
+    };
+    for (transport, provider) in [("imessage", "imessage-handle"), ("voice_pstn", "phone")] {
+        assert_eq!(trust(transport, vec![grouped()]), Trust::Stranger);
+        for (vouched, state, expected) in [
+            (Trust::Friend, Some("active"), Trust::Acquaintance),
+            (Trust::Friend, None, Trust::Acquaintance),
+            (Trust::Stranger, None, Trust::Stranger),
+            (Trust::Family, Some("revoked"), Trust::Stranger),
+        ] {
+            let files = vec![grouped(), other(provider, vouched, state)];
+            let found = trust(transport, files);
+            assert_eq!(found, expected, "{transport} {vouched:?} {state:?}");
+        }
+    }
+    assert_eq!(
+        trust("imessage", vec![grouped(), grouped()]),
+        Trust::Stranger
+    );
 }
 
 /// An address or a key in two files is one sender on every channel, and a group they are in isn't.

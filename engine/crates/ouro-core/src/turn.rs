@@ -211,6 +211,9 @@ pub struct TurnObserver<'a> {
     /// Asked before each model step, with the history the step goes on from, for what the turn
     /// should know that happened since the last one. It joins the history with the step's results; it never skips a tool call or waits.
     pub news: Option<News<'a>>,
+    /// What its `turn_start` and `turn_end` records carry, for a host whose own records point to
+    /// them. `None` for a new one.
+    pub turn_id: Option<i64>,
 }
 
 impl TurnObserver<'_> {
@@ -723,11 +726,16 @@ fn event(deps: &TurnDeps, cfg: &TurnConfig, name: &str, level: Level) -> Telemet
         .attr("lane", cfg.lane.as_str())
 }
 
-// Pair overlapping turns without putting a session identifier in the diagnostic store.
-fn begin_turn_trace(deps: &TurnDeps, cfg: &TurnConfig) -> i64 {
+/// A number for a turn's records, which says nothing about it.
+pub fn new_turn_id() -> i64 {
     let mut bytes = [0; 8];
     crate::OsRng.fill(&mut bytes);
-    let id = i64::from_ne_bytes(bytes);
+    i64::from_ne_bytes(bytes)
+}
+
+// Pair overlapping turns without putting a session identifier in the diagnostic store.
+fn begin_turn_trace(deps: &TurnDeps, cfg: &TurnConfig, id: Option<i64>) -> i64 {
+    let id = id.unwrap_or_else(new_turn_id);
     deps.telemetry
         .emit(event(deps, cfg, "turn_start", Level::Info).attr("turn_id", id));
     deps.cancel.set_ready(true);
@@ -898,7 +906,7 @@ pub fn run_turn_observed(
     user: Message,
     mut observer: TurnObserver<'_>,
 ) -> Result<TurnOutcome, TurnError> {
-    let trace = begin_turn_trace(deps, cfg);
+    let trace = begin_turn_trace(deps, cfg, observer.turn_id);
     let turn_start = history.len();
     history.push(user);
     let mut usage = Usage::default();
@@ -974,7 +982,7 @@ pub fn resume_turn_durable(
     observer: TurnObserver<'_>,
     commit_history: Option<OnHistoryCommit<'_>>,
 ) -> ResumeReport {
-    let trace = begin_turn_trace(deps, cfg);
+    let trace = begin_turn_trace(deps, cfg, None);
     let report = resume_turn_durable_with_liveness(
         deps,
         cfg,

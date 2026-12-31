@@ -103,19 +103,36 @@ fn identity_at(_: &Path, _: &Path) -> Option<String> {
 // Background and direct publishers share this directory lock, including the ones that
 // stage a send before they have a database connection. Never lock the database file:
 // a raw open/close of it can release SQLite's own POSIX locks.
-pub fn history_writer(state: &Path) -> std::io::Result<Option<File>> {
+pub struct HistoryLock(File);
+
+impl Drop for HistoryLock {
+    fn drop(&mut self) {
+        // A fork can retain a copy of the description after this scope ends.
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn history_writer(state: &Path) -> std::io::Result<Option<HistoryLock>> {
     #[cfg(unix)]
     {
         fs::create_dir_all(state)?;
         let guard = File::open(state)?;
         guard.lock_shared()?;
-        Ok(Some(guard))
+        Ok(Some(HistoryLock(guard)))
     }
     #[cfg(not(unix))]
     {
         let _ = state;
         Ok(None)
     }
+}
+
+fn no_history_writers(state: &Path) -> Result<HistoryLock> {
+    let guard = File::open(state).map_err(|e| io_err(state, e))?;
+    guard
+        .try_lock()
+        .map_err(|_| invalid("exclusive access to history publishers unavailable"))?;
+    Ok(HistoryLock(guard))
 }
 
 /// Which database this machine has been writing, so that one put back from a copy is never taken
@@ -1081,12 +1098,7 @@ fn compact(
     }
     let apply = confirmation.is_some();
     let _publishers = if apply {
-        let state = root.join("state");
-        let guard = File::open(&state).map_err(|e| io_err(&state, e))?;
-        guard
-            .try_lock()
-            .map_err(|_| invalid("exclusive access to history publishers unavailable"))?;
-        Some(guard)
+        Some(no_history_writers(&root.join("state"))?)
     } else {
         None
     };
@@ -1307,6 +1319,65 @@ fn acknowledge(db: &Connection, session: &str, target: &str) -> Result<()> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_history_locks_release_with_copied_files_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = history_writer(dir.path()).unwrap().unwrap();
+        let first_copy = first.0.try_clone().unwrap();
+        let second = history_writer(dir.path()).unwrap().unwrap();
+        let second_copy = second.0.try_clone().unwrap();
+        let observer = File::open(dir.path()).unwrap();
+        assert!(matches!(
+            observer.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let independent = tempfile::tempdir().unwrap();
+        let other = File::open(independent.path()).unwrap();
+        other.try_lock().unwrap();
+        other.unlock().unwrap();
+        drop(first);
+        assert!(matches!(
+            observer.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(second);
+        observer.try_lock().unwrap();
+        drop(first_copy);
+        drop(second_copy);
+        let contender = File::open(dir.path()).unwrap();
+        assert!(matches!(
+            contender.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        observer.unlock().unwrap();
+        contender.try_lock().unwrap();
+        contender.unlock().unwrap();
+    }
+
+    #[test]
+    fn exclusive_history_lock_releases_with_a_copied_file_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = no_history_writers(dir.path()).unwrap();
+        let copy = owner.0.try_clone().unwrap();
+        let observer = File::open(dir.path()).unwrap();
+        assert!(matches!(
+            observer.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert!(no_history_writers(dir.path()).is_err());
+        assert!(matches!(
+            observer.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(owner);
+        observer.try_lock().unwrap();
+        drop(copy);
+        assert!(no_history_writers(dir.path()).is_err());
+        observer.unlock().unwrap();
+        drop(no_history_writers(dir.path()).unwrap());
+        observer.try_lock().unwrap();
+    }
 
     #[test]
     fn an_outside_publisher_winning_after_the_last_check_keeps_its_entry() {

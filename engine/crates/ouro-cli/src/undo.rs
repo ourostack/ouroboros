@@ -180,12 +180,28 @@ fn file(bundle: &Path) -> PathBuf {
     bundle.join("state/undo.json")
 }
 
+struct UndoLock(std::fs::File);
+
+impl UndoLock {
+    fn wait(bundle: &Path) -> std::io::Result<Self> {
+        let file = private(&bundle.join("state/undo.lock"), false)?;
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for UndoLock {
+    fn drop(&mut self) {
+        // A fork can retain a copy of the description after this scope ends.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Changes what is kept, with every other `ouro-v2` waiting meanwhile, so never for long.
 fn with<T>(bundle: &Path, change: impl FnOnce(&mut Kept) -> T) -> Result<T, String> {
     let path = file(bundle);
     let io = |e: std::io::Error| format!("{} can't be written: {e}", path.display());
-    let lock = private(&bundle.join("state/undo.lock"), false).map_err(io)?;
-    lock.lock().map_err(io)?;
+    let _lock = UndoLock::wait(bundle).map_err(io)?;
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -815,6 +831,22 @@ mod tests {
             let tasks = store.list_scheduled_tasks().unwrap();
             tasks.into_iter().map(|task| task.prompt).collect()
         }
+    }
+
+    #[test]
+    fn undo_lock_releases_with_a_copied_file_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("state")).unwrap();
+        let owner = UndoLock::wait(dir.path()).unwrap();
+        let copy = owner.0.try_clone().unwrap();
+        let observer = private(&dir.path().join("state/undo.lock"), false).unwrap();
+        assert!(matches!(
+            observer.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(owner);
+        observer.try_lock().unwrap();
+        drop(copy);
     }
 
     #[test]

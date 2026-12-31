@@ -581,6 +581,9 @@ fn a_turn_runs_end_to_end_and_the_session_continues_across_runs() {
         1,
         "a replayed key never calls the model"
     );
+    let got_ready = d.telemetry().into_iter();
+    let got_ready = got_ready.filter(|event| event.name == "turn_preparation");
+    assert_eq!(got_ready.count(), 2, "asking again gets no turn ready");
 }
 
 #[test]
@@ -1504,6 +1507,7 @@ fn sense_bridge_renders_group_chat_into_turn_context_never_system() {
         effective: Trust::Family,
     };
     let participant = |handle: &str, friend: Option<(&str, &str)>| Participant {
+        saved: None,
         handle: handle.into(),
         friend: friend.map(|(n, id)| (n.into(), id.into())),
     };

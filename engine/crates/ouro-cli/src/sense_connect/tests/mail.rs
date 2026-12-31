@@ -420,6 +420,7 @@ struct Locks {
     takes: AtomicUsize,
     /// How many tries fail before it is unlocked again.
     fails: AtomicUsize,
+    stall: Mutex<Option<Duration>>,
 }
 
 impl KeychainBackend for Locks {
@@ -430,6 +431,9 @@ impl KeychainBackend for Locks {
         let one_less =
             |of: &AtomicUsize| of.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
         if !one_less(&self.takes) && one_less(&self.fails) {
+            if let Some(stall) = self.stall.lock().unwrap().take() {
+                std::thread::sleep(stall);
+            }
             return Err("it is locked".into());
         }
         self.inner.set(service, account, secret)
@@ -447,19 +451,29 @@ fn a_new_key_the_keychain_does_not_take_is_tried_again_and_never_lost_in_silence
     for (fails, state) in [(2, "done"), (usize::MAX, "failed")] {
         let service = Service::new();
         let mac = service.mac();
-        let keychain = Locks {
-            inner: MemoryKeychain::new(),
-            takes: 1.into(),
-            fails: fails.into(),
-        };
         let listen = free();
         let (now, said) = mac.set_up(&MAIL, |here| {
+            let keychain = Locks {
+                inner: MemoryKeychain::new(),
+                takes: 1.into(),
+                fails: fails.into(),
+                stall: Mutex::new((fails == 2).then_some(here.limit)),
+            };
             let here = Connect {
                 keychain: &keychain,
                 asked: String::new(),
+                wait_for_mail_key: |_, _, attempt| (0..3).any(|_| attempt()),
                 ..*here
             };
-            here.mail(SERVICE_TOKEN, &at(&listen))
+            let result = here.mail(SERVICE_TOKEN, &at(&listen));
+            if state == "done" {
+                assert_eq!(
+                    keychain.get("ouroboros-v2.ada", "senses/mail-key/mail_k1"),
+                    Ok(Some(ON_ONE_LINE.into()))
+                );
+                assert_eq!(keychain.fails.load(SeqCst), 0);
+            }
+            result
         });
         assert_eq!(now, state, "{said}");
         if state == "failed" {

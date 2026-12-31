@@ -487,6 +487,8 @@ On a machine with ouro-v2 installed and no agent on v1, the same commands hatch 
 - ouro-v2 keeps the credential on this machine, so a direct hatch creates a vault only with `--secret-file`. `ouro vault create --agent <name>` adds one later.
 - It starts the agent on ouro-v2 and never starts v1's daemon.
 
+The file can also hold the rest of what `ouro-v2 hatch` asks: `"helpWith"`, `"manner"`, `"computer"`, `"model"` and `"talk"`. With any of these in it, `ouro` hands the whole file to `ouro-v2 hatch --answers`, whichever engine the machine's other agents run on. ouro-v2 then needs every answer it requires in the file, so no other hatch flag goes beside it except `--no-chat`, no chat opens afterwards, and the answers have to be in an ordinary file, not a pipe. A file with only the four answers above works as before. An answer neither program knows is refused by name.
+
 ### Vault account registration
 
 Hatch and `ouro vault create` register the vault account with the current Bitwarden/Vaultwarden flow: `POST /identity/accounts/register/send-verification-email` with `{ email, name, receiveMarketingEmails: false }` returns a verification token, and `POST /identity/accounts/register/finish` creates the account with that `emailVerificationToken`. Vaultwarden 2026.x removed the old single-step `POST /identity/accounts/register`; Ouro uses it only when a server returns 404 for the verification step.

@@ -24,7 +24,7 @@ use ouro_sense_host::host::Host;
 use ouro_sense_host::identity::BoundSender;
 use ouro_sense_host::relay::{Handed, IN_DOUBT, Relayed};
 use ouro_sense_host::runner::{
-    Omission, OmissionBatcher, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
+    Omission, OmissionBatcher, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner, Unplaced,
 };
 use ouro_sense_host::steer::SteerError;
 use ouro_sense_sdk::transport::{Connection, duplex};
@@ -565,6 +565,45 @@ fn a_steer_reaches_a_sense_turn_before_its_next_step() {
         w.steer("and a window seat"),
         Err(SteerError::NotSteerable(SAM_SESSION.into()))
     );
+}
+
+/// The agent can see how long a chat's turn took to get ready, from when the sense host took it up.
+#[test]
+fn how_long_a_chats_turn_took_to_get_ready_is_recorded() {
+    let w = SenseWorld::new();
+    w.sam_writes("k1", "find a table for tonight and book it");
+    w.gate.wait_reached(1);
+    w.gate.release();
+    w.outbox.wait_for(1);
+    assert!(w.host.wait_idle(WAIT));
+    let started = events(&w.daemon, "engine", "turn_start");
+    let ready = events(&w.daemon, "daemon", "turn_preparation");
+    assert_eq!((started.len(), ready.len()), (1, 1));
+    assert_eq!(ready[0].attrs["turn_id"], started[0].attrs["turn_id"]);
+    assert_eq!(ready[0].attrs["finished"], true, "{ready:?}");
+    assert!(ready[0].attrs["phases_ms"]["host"].is_u64(), "{ready:?}");
+}
+
+/// A stall before the engine has the turn is counted, and named.
+#[test]
+fn time_the_host_took_before_the_engine_had_the_turn_is_counted() {
+    let w = SenseWorld::with(Arc::new(quick_model()), Arc::new(ManualClock::new(NOW)));
+    let cancel = CancelToken::new();
+    let took = Duration::from_secs(5);
+    cancel.set_taken_at(Instant::now().checked_sub(took).unwrap());
+    let model: Arc<dyn ModelExecutor> = Arc::new(quick_model());
+    let turn = TurnRequest::new("terminal", "hello");
+    (w.daemon
+        .run_turn_unjournaled_arc_streaming(&turn, model, cancel, &mut |_| {}))
+    .unwrap();
+    let ready = events(&w.daemon, "daemon", "turn_preparation");
+    assert_eq!(ready.len(), 1);
+    assert!(ready[0].attrs["phases_ms"]["host"].as_u64().unwrap() >= 5_000);
+    assert!(ready[0].attrs["elapsed_ms"].as_u64().unwrap() >= 5_000);
+}
+
+fn quick_model() -> ScriptedModel {
+    ScriptedModel::new(Box::new(|_, _| Ok(says("Hello."))))
 }
 
 /// Steers Sam's turn, which is about to book, with `note` from a background session.
@@ -1738,6 +1777,49 @@ fn a_one_word_line_is_not_called_said_for_turning_up_in_another_answer() {
     };
     assert!(!woken.prompt.contains("most likely have it"), "{woken:?}");
     assert!(woken.prompt.contains("something else"), "{woken:?}");
+}
+
+/// Someone the owner may know got no turn: the agent is woken to ask who they are, once however
+/// often they write that day.
+#[test]
+fn the_agent_is_woken_once_to_ask_who_someone_is() {
+    let chat = Conversation::new(&[]);
+    let kit = Unplaced {
+        sense: "imessage",
+        conversation_id: "any;-;+15550100001",
+        session: "imessage:any;-;+15550100001",
+        address: "+15550100001",
+        saved: Some("saved as Kit in Pat's contacts"),
+        record: Some("f-1"),
+        from_a_group: true,
+    };
+    for _ in 0..3 {
+        assert_eq!(chat.runner.unplaced(&kit), Ok(()));
+    }
+    let lee = Unplaced {
+        address: "+15550100002",
+        record: None,
+        from_a_group: false,
+        ..kit
+    };
+    assert_eq!(chat.runner.unplaced(&lee), Ok(()));
+    let woken = chat.daemon.arc_store().unwrap().list_scheduled_tasks();
+    let woken = woken.unwrap();
+    assert_eq!(woken.len(), 2, "{woken:?}");
+    let asked = woken.iter().find(|t| t.title.contains("0001")).unwrap();
+    let new = woken.iter().find(|t| t.title.contains("0002")).unwrap();
+    assert!(new.prompt.contains("`resolve_party`"), "{}", new.prompt);
+    assert!(!new.prompt.contains("f-1"), "{}", new.prompt);
+    assert_eq!(asked.trust.as_deref(), Some(Trust::Family.as_str()));
+    for said in [
+        "saved as Kit in Pat's contacts",
+        "f-1",
+        "ask your owner",
+        "`unlink_identity`",
+        "admissionState `active`",
+    ] {
+        assert!(asked.prompt.contains(said), "{said}: {}", asked.prompt);
+    }
 }
 
 /// The turn that judges a left-out line is trusted as much as the session that wrote it, and only

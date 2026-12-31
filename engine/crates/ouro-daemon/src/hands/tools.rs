@@ -1346,7 +1346,7 @@ impl DaemonTools {
         // Another agent also gets what this turn ran before it wrote; a retry, what went first.
         let ran = (self.steering.as_ref())
             .filter(|_| sense == receipts::PEERS)
-            .and_then(|steering| steering.ran(&ctx.session_id));
+            .and_then(|steering| steering.ran(&ctx.session_id, cancel));
         let earlier = host.store().get_side_effect_and_payload(&idempotency_key);
         let earlier = earlier.ok().and_then(|(_, sent)| sent);
         let tried = earlier.is_some();
@@ -2216,7 +2216,7 @@ impl ToolExecutor for DaemonTools {
                     "type": "object",
                     "properties": {
                         "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. What you promised: `SELECT status, content FROM obligations`. Background commands: `SELECT command, status, exit_code FROM jobs`. Mutually exclusive with `table`."},
-                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings and turn boundaries, read `daemon_events` (newest first, paired by `turn_id`). Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
+                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings, turn boundaries and how long chat, scheduled and command turns took to get ready (`preparation`; its `host` step is waiting for a model, checking the sender, reading attachments and, on Windows, a foreground command in the session; `friends` is telling the friends server, and starting the MCP servers for it), read `daemon_events` (newest first, matched by `turn_id`). Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
                         "id": {"type": "string", "description": "With `table`: only the row with this id."},
                         "lane": {"type": "string", "enum": ["outward", "inner"], "description": "With `table`: only rows in this lane (`obligations`)."},
                         "kind": {"type": "string", "description": "With `table`: only rows of this kind."},
@@ -3144,13 +3144,14 @@ pub fn build_base_tools_with_credentials(
         DaemonTools::new(spec.bundle_root.to_path_buf(), Arc::clone(&spec.clock))
             .with_redactor(Arc::clone(&spec.redactor))
             .with_store(Arc::clone(&spec.store))
-            .with_sense_host(spec.sense_host)
+            .with_sense_host(Arc::clone(&spec.sense_host))
             .with_session_locks(spec.session_locks)
             .with_steering(spec.steering.clone())
             .with_copies(Arc::clone(&spec.copies))
             .with_mcp_tools(Arc::clone(&spec.mcp_tools))
             .with_runtime_info(spec.runtime_info);
     let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))
+        .with_sense_host(spec.sense_host)
         .with_jobs(Arc::clone(&jobs))
         .with_redactor(Arc::clone(&spec.redactor))
         .with_runner_slot(habit_runner)

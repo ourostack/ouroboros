@@ -188,9 +188,10 @@ function suggestsFor(args: string[]): string | undefined {
 
 /**
  * Runs one `ouro-v2` command line in this terminal and resolves with its exit code, or null when ouro-v2 isn't installed.
- * `input` goes to its stdin in place of the terminal's, so a secret stays out of its arguments.
+ * `input` goes to its stdin in place of the terminal's, so a secret stays out of its arguments. `aboutAgent` names the
+ * agent for a command that takes no `--bundle`, so its answer can suggest `ouro` commands too.
  */
-export async function runV2Command(name: string, args: string[], lookup: OuroV2Lookup & { input?: string } = {}): Promise<number | null> {
+export async function runV2Command(name: string, args: string[], lookup: OuroV2Lookup & { input?: string; aboutAgent?: string } = {}): Promise<number | null> {
   const binary = findOuroV2Binary(lookup)
   if (!binary) return null
   // The arguments stay out of the log: a memory search's words can be private.
@@ -200,7 +201,7 @@ export async function runV2Command(name: string, args: string[], lookup: OuroV2L
     message: "handed a command to ouro-v2",
     meta: { command: name, binary },
   })
-  return await runInTerminal(binary, args, lookup.input, suggestsFor(args))
+  return await runInTerminal(binary, args, lookup.input, lookup.aboutAgent ?? suggestsFor(args))
 }
 
 /** How a captured `ouro-v2` command ended. */

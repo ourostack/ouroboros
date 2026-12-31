@@ -185,6 +185,85 @@ fn sink_records_tool_calls_and_surface_uses_and_keeps_recent_events() {
 }
 
 #[test]
+fn preparation_persists_only_fixed_numeric_phases_and_flags() {
+    let (dir, store) = store();
+    let sink = LedgerSink::default();
+    sink.attach(UsageLedger::new(Arc::clone(&store)));
+    sink.emit(
+        TelemetryEvent::new("daemon", "turn_preparation", Level::Info, T0)
+            .attr("turn_id", 17_i64)
+            .attr("elapsed_ms", 250_u64)
+            .attr("finished", true)
+            .attr("session_id", "private-session")
+            .attr("message", "private-message")
+            .attr(
+                "phases_ms",
+                json!({"desk": 5, "board": 10, "session_start_hooks": 235,
+                    "turn_start_hooks": "private-content", "private-phase": 99}),
+            ),
+    );
+    let events = sink.events();
+    let safe = &events[0];
+    assert_eq!(safe.attrs.len(), 4);
+    assert_eq!(safe.attrs["turn_id"], 17);
+    assert_eq!(
+        safe.attrs["phases_ms"],
+        json!({"desk": 5, "board": 10, "session_start_hooks": 235})
+    );
+    drop((sink, store));
+    let reopened = ArcStore::open_bundle(dir.path()).unwrap();
+    let rows = reopened
+        .query_table_readonly(
+            "daemon_events",
+            &TableLookupFilter::default(),
+            QueryOptions::default(),
+        )
+        .unwrap();
+    let stored = serde_json::to_string(&rows.rows).unwrap();
+    assert!(stored.contains("session_start_hooks"), "{stored}");
+    assert!(!stored.contains("private"), "{stored}");
+}
+
+/// An agent's database from before the timings gains their column, keeps its rows, and still takes
+/// those an older build writes.
+#[test]
+fn a_database_from_before_the_timings_keeps_its_rows_and_takes_new_ones() {
+    let (dir, store) = store();
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    db.execute_batch("ALTER TABLE daemon_events DROP COLUMN preparation")
+        .unwrap();
+    let before = "INSERT OR REPLACE INTO daemon_events (ts_ms, level, component, kind, turn_id) \
+                  VALUES (1, 'warn', 'daemon', 'older', NULL)";
+    db.execute_batch(before).unwrap();
+    drop((db, store));
+    let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+    let sink = LedgerSink::default();
+    sink.attach(UsageLedger::new(Arc::clone(&store)));
+    sink.emit(
+        TelemetryEvent::new("daemon", "turn_preparation", Level::Info, T0)
+            .attr("turn_id", 17_i64)
+            .attr("phases_ms", json!({"desk": 5})),
+    );
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    db.execute_batch(before).unwrap();
+    let mut rows = db
+        .prepare("SELECT kind, preparation IS NOT NULL FROM daemon_events ORDER BY seq")
+        .unwrap();
+    let rows: Vec<(String, bool)> = rows
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let had = |kind: &str, ready| (kind.to_string(), ready);
+    let expected = [
+        had("older", false),
+        had("turn_preparation", true),
+        had("older", false),
+    ];
+    assert_eq!(rows, expected);
+}
+
+#[test]
 fn startup_warnings_and_turns_are_searchable_without_payloads_after_reopen() {
     let (dir, store) = store();
     let sink = LedgerSink::default();
@@ -233,10 +312,10 @@ fn startup_warnings_and_turns_are_searchable_without_payloads_after_reopen() {
     assert_eq!(
         found.rows,
         [
-            json!({"seq":4, "ts_ms":T0, "level":"error", "component":"unknown", "kind":"unknown", "turn_id":null}),
-            json!({"seq":3, "ts_ms":T0+1_001, "level":"info", "component":"engine", "kind":"turn_end", "turn_id":42}),
-            json!({"seq":2, "ts_ms":T0+1_001, "level":"info", "component":"engine", "kind":"turn_start", "turn_id":42}),
-            json!({"seq":1, "ts_ms":T0, "level":"warn", "component":"daemon", "kind":"bundle_unreadable", "turn_id":null}),
+            json!({"seq":4, "ts_ms":T0, "level":"error", "component":"unknown", "kind":"unknown", "turn_id":null, "preparation":null}),
+            json!({"seq":3, "ts_ms":T0+1_001, "level":"info", "component":"engine", "kind":"turn_end", "turn_id":42, "preparation":null}),
+            json!({"seq":2, "ts_ms":T0+1_001, "level":"info", "component":"engine", "kind":"turn_start", "turn_id":42, "preparation":null}),
+            json!({"seq":1, "ts_ms":T0, "level":"warn", "component":"daemon", "kind":"bundle_unreadable", "turn_id":null, "preparation":null}),
         ]
     );
 }

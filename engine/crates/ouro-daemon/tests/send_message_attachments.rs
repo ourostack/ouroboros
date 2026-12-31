@@ -866,6 +866,7 @@ fn rest_after_approval_remembers_the_group_and_the_question_answered_before_the_
         req.group = Some(GroupChat {
             name: Some("Dinner".into()),
             participants: vec![Participant {
+                saved: None,
                 handle: "Pat".into(),
                 friend: None,
             }],

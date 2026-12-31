@@ -215,7 +215,19 @@ mod tool_path_tests {
         for (place, mode) in [(&first, 0o644), (&second, 0o755)] {
             std::fs::create_dir_all(place).unwrap();
             let tool = place.join("ouro-tool");
-            std::fs::write(&tool, "#!/bin/sh\necho \"$1 $KEPT ${GONE-gone} $PWD\"\n").unwrap();
+            // Only the child opens the script for writing. Otherwise a parallel test's fork can
+            // hold it open until its exec, and Linux refuses to run the script (ETXTBSY).
+            let wrote = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh"])
+                .arg("#!/bin/sh\necho \"$1 $KEPT ${GONE-gone} $PWD\"\n")
+                .arg(&tool)
+                .status()
+                .unwrap();
+            assert!(
+                wrote.success(),
+                "writing {} failed: {wrote}",
+                tool.display()
+            );
             std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(mode)).unwrap();
         }
         let start = |program: &str| {
@@ -323,6 +335,10 @@ impl std::fmt::Debug for ApprovalStop {
 
 #[derive(Debug, Default)]
 struct TurnSignals {
+    /// When its host took the turn up, where one said so.
+    taken_at: std::sync::OnceLock<Instant>,
+    /// How long of the time since then went on telling the `friends` server.
+    told_friends: std::sync::OnceLock<Duration>,
     cancelled: AtomicBool,
     /// Cancelled while the turn itself went on. Cancelling the turn later doesn't undo it.
     dropped: AtomicBool,
@@ -478,6 +494,22 @@ pub struct CancelToken(
     #[cfg(windows)] Option<Arc<ForegroundScope>>,
 );
 
+/// A turn mailbox identity that does not keep the turn alive.
+#[derive(Debug, Clone)]
+pub struct WeakTurn(std::sync::Weak<TurnSignals>);
+
+impl WeakTurn {
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    pub fn matches(&self, token: &CancelToken) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|turn| std::ptr::eq(Arc::as_ptr(&turn), token.0.root()))
+    }
+}
+
 /// The daemon session to which a running Windows command belongs. The turn's workers
 /// share the scope, including workers with their own cancellation fence.
 #[cfg(windows)]
@@ -530,6 +562,15 @@ impl CancelToken {
         std::ptr::eq(self.0.root(), other.0.root())
     }
 
+    /// Identifies this mailbox without extending the lifetime of the turn or its workers.
+    pub fn weak_turn(&self) -> WeakTurn {
+        let mut root = &self.0;
+        while let Some(parent) = &root.parent {
+            root = parent;
+        }
+        WeakTurn(Arc::downgrade(root))
+    }
+
     /// Returns a child token that observes cancellation from `self` and shares `self`'s
     /// steering queue, while allowing local cancellation (such as ownership-fence loss)
     /// without cancelling `self`.
@@ -553,6 +594,24 @@ impl CancelToken {
     #[cfg(windows)]
     pub fn foreground_scope(&self) -> Option<&ForegroundScope> {
         self.1.as_deref()
+    }
+
+    /// Says when its host took the turn up, before the engine had it.
+    pub fn set_taken_at(&self, at: Instant) {
+        let _ = self.0.root().taken_at.set(at);
+    }
+
+    pub fn taken_at(&self) -> Option<Instant> {
+        self.0.root().taken_at.get().copied()
+    }
+
+    /// Says how long its host waited for the `friends` server before the engine had the turn.
+    pub fn set_told_friends(&self, took: Duration) {
+        let _ = self.0.root().told_friends.set(took);
+    }
+
+    pub fn told_friends(&self) -> Option<Duration> {
+        self.0.root().told_friends.get().copied()
     }
 
     pub fn cancel(&self) {
