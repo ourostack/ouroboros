@@ -1,0 +1,1 @@
+The tests of the editor connection (`ouro-v2 acp-serve`) give a healthy turn 60 seconds for each reply instead of 10, so a busy Windows test machine no longer fails them and drops an unrelated pull request from the merge queue.

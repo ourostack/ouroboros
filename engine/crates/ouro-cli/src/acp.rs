@@ -644,6 +644,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
+    /// How long the test's editor waits for its next line before calling the driver stuck. It
+    /// stands in for "never": 10 s failed healthy turns on busy Windows runners on 30 and 31
+    /// December 2026, so an agent chose six times that. It's a guess, not a measurement.
+    const STUCK: Duration = Duration::from_secs(60);
+
     fn bundle(dir: &Path) -> PathBuf {
         let root = dir.join("acp-agent.ouro");
         std::fs::create_dir_all(root.join("psyche")).unwrap();
@@ -688,7 +693,7 @@ mod tests {
     }
 
     /// Replies "Hel", "lo ", "there." in pieces. Told to `wait`, it writes "Working on it" and
-    /// then waits until the turn is cancelled. Told to `fail`, it rejects the request. Told to
+    /// then waits until the turn is cancelled, for longer than the editor would. Told to `fail`, it rejects the request. Told to
     /// `look`, it says so and calls `read_balance`, then finds the provider down.
     struct Pieces;
 
@@ -746,7 +751,7 @@ mod tests {
             }
             let cancel = cancel.clone();
             let wait = std::iter::once_with(move || {
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + STUCK * 2;
                 while !cancel.is_cancelled() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -931,9 +936,7 @@ mod tests {
                 serve(driver, &mut reader, Box::new(conn)).unwrap();
             });
             let stream = TcpStream::connect(addr).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
+            stream.set_read_timeout(Some(STUCK)).unwrap();
             let mut editor = Editor {
                 lines: BufReader::new(stream.try_clone().unwrap()),
                 stream,
@@ -975,16 +978,12 @@ mod tests {
                 first["params"]["update"]["content"]["text"],
                 "Working on it"
             );
-            let asked = Instant::now();
             let session = editor.session.clone();
             editor.send(json!({"jsonrpc": "2.0", "method": "session/cancel",
                 "params": {"sessionId": session}}));
+            // A model that isn't stopped outlasts the editor's wait, so this read fails.
             let (done, after) = editor.until(id);
             assert_eq!(done["result"]["stopReason"], "cancelled", "{done}");
-            assert!(
-                asked.elapsed() < Duration::from_secs(5),
-                "the model was stopped"
-            );
             assert!(
                 texts(&after).is_empty(),
                 "nothing is sent after the cancel: {after:?}"
