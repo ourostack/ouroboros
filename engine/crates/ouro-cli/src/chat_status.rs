@@ -21,8 +21,8 @@ pub(super) enum Report {
     Idle,
     /// Running a turn; the tool it is using, if any.
     Working(Option<String>),
-    /// Waiting for the person's approval of this call.
-    Approval(String),
+    /// Waiting for the person's approval: its checkpoint, and the call.
+    Approval(String, String),
     /// The turn ended with this reply.
     Done(String),
     Failed(String),
@@ -69,14 +69,15 @@ impl Report {
     pub(super) fn approval(asked: &Value) -> Self {
         let tool = asked["tool"].as_str().unwrap_or("tool");
         let call = super::tool_label(tool, &asked["arguments"]);
-        Self::Approval(format!("Approval needed: {call}"))
+        let id = asked["checkpoint_id"].as_str().unwrap_or("");
+        Self::Approval(id.into(), format!("Approval needed: {call}"))
     }
 
     fn sequence(&self, title: &str) -> String {
         let (state, message) = match self {
             Self::Idle => ("idle", None),
             Self::Working(message) => ("working", message.as_ref()),
-            Self::Approval(message) => ("blocked:kind=permission", Some(message)),
+            Self::Approval(_, message) => ("blocked:kind=permission", Some(message)),
             Self::Done(message) => ("done", Some(message)),
             Self::Failed(message) => ("error", Some(message)),
             Self::Closed => return "\x1b]7501;state=clear\x1b\\".into(),
@@ -108,6 +109,8 @@ pub(super) struct ProgramStatus {
     on: bool,
     working: bool,
     asking: bool,
+    /// The approval reported last, until a report other than working follows it.
+    asked: Option<Report>,
     last: String,
 }
 
@@ -131,13 +134,36 @@ impl ProgramStatus {
         self.asking
     }
 
+    /// The approval last reported, if it still waits; else one `session` waits for. `list` is
+    /// every approval that waits. When it can't be read, the last one counts as waiting.
+    pub(super) fn approval_left(
+        &self,
+        list: Result<Value, String>,
+        session: &str,
+    ) -> Option<Report> {
+        let Ok(list) = list else {
+            return self.asked.clone();
+        };
+        let list = list["approvals"].as_array()?;
+        let last = |a: &&Value| match &self.asked {
+            Some(Report::Approval(id, _)) => a["checkpoint_id"].as_str() == Some(id.as_str()),
+            _ => false,
+        };
+        let here = |a: &&Value| a["session_id"].as_str() == Some(session);
+        let left = list.iter().find(last).or_else(|| list.iter().find(here));
+        left.map(Report::approval)
+    }
+
     /// What to write for `report`; `None` when the terminal reads none or already knows.
     pub(super) fn tell(&mut self, report: &Report, title: &str) -> Option<String> {
         if !self.on {
             return None;
         }
         self.working = matches!(report, Report::Working(_));
-        self.asking = matches!(report, Report::Approval(_));
+        self.asking = matches!(report, Report::Approval(..));
+        if !self.working {
+            self.asked = self.asking.then(|| report.clone());
+        }
         let sequence = report.sequence(title);
         if sequence == self.last {
             return None;
@@ -199,6 +225,23 @@ mod tests {
             ended(json!({"status": "loop_broken", "text": "same call"})),
             Report::Failed("The turn repeated itself and was stopped: same call".into())
         );
+    }
+
+    #[test]
+    fn an_approval_waits_until_it_is_known_to_be_gone() {
+        let asked = |id: &str, session: &str| json!({"checkpoint_id": id, "session_id": session, "tool": id, "arguments": {}});
+        let list = |asked: &[Value]| Ok(json!({"approvals": asked}));
+        let mut status = ProgramStatus::of(true, |_| Some("Orca".into()));
+        let pay = Report::approval(&asked("pay", "bills"));
+        status.tell(&pay, "a");
+        status.tell(&Report::Working(None), "a");
+        let both = [asked("other", "chat"), asked("pay", "bills")];
+        assert_eq!(status.approval_left(list(&both), "chat"), Some(pay.clone()));
+        let down = Err("the daemon is restarting".into());
+        assert_eq!(status.approval_left(down, "chat"), Some(pay));
+        let other = Report::approval(&both[0]);
+        assert_eq!(status.approval_left(list(&both[..1]), "chat"), Some(other));
+        assert_eq!(status.approval_left(list(&both[..1]), "bills"), None);
     }
 
     #[test]
