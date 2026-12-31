@@ -29,6 +29,7 @@ export class TuiStore {
   }
   private _spinnerStart = 0
   private _hadTool = false
+  private _errorIsPassing = false
   private _turnId = 0
   private _listeners = new Set<Listener>()
   private _headerShown = false
@@ -113,7 +114,8 @@ export class TuiStore {
   }
 
   toolEnd(name: string, argSummary: string, success: boolean): void {
-    if (name === "settle" && success) this.keepStreamedText()
+    // These two say their words to the person, and the next model step clears what isn't kept.
+    if (success && (name === "settle" || name === "speak")) this.keepStreamedText()
     // Move tool result to completed messages (so it renders via Static)
     this._completed = [...this._completed, {
       id: `tool-${this._turnId}-${Date.now()}`,
@@ -129,7 +131,9 @@ export class TuiStore {
     this.notify()
   }
 
-  setError(msg: string): void {
+  /** A passing error, such as a retry notice, goes when the turn ends. Any other stays until the next message or model step. */
+  setError(msg: string, passing = false): void {
+    this._errorIsPassing = passing
     this._live = { ...this._live, loading: false, errorMessage: msg }
     this.notify()
   }
@@ -178,7 +182,7 @@ export class TuiStore {
       ...this._live,
       loading: false,
       activeTool: null,
-      errorMessage: null,
+      errorMessage: this._errorIsPassing ? null : this._live.errorMessage,
       kickMessage: null,
     }
     this.notify()
@@ -194,6 +198,7 @@ export class TuiStore {
       role: "user",
       content: text,
     }]
+    this._live = { ...this._live, errorMessage: null }
     this._inputHistory.push(text)
     this.notify()
   }
@@ -271,7 +276,8 @@ export function createTuiCallbacks(store: TuiStore): ChannelCallbacks & { flushM
     onToolStart: (name: string, args: Record<string, string>) => { store.toolStart(name, args) },
     onToolEnd: (name: string, argSummary: string, success: boolean) => { store.toolEnd(name, argSummary, success) },
     onError: (error: Error, severity: "transient" | "terminal") => {
-      store.setError(severity === "terminal" ? formatError(error) : error.message)
+      if (severity === "terminal") store.setError(formatError(error))
+      else store.setError(error.message, true)
     },
     onKick: () => { store.setKick() },
     flushMarkdown: () => { store.commitAssistantMessage() },

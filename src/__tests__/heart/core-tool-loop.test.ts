@@ -2969,8 +2969,13 @@ describe("runAgent tool loop guard", () => {
     it("ends a turn whose last report only ever answers the follow-up with an error the person is told", async () => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       always((step) => step <= MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same") : sideAnswer())
-      const callbacks = makeCallbacks()
+      let onScreen = ""
+      const callbacks = Object.assign(makeCallbacks(), {
+        onTextChunk: vi.fn((text: string) => { onScreen += text }),
+        onClearText: vi.fn(() => { onScreen = "" }),
+      })
       expect((await runWith("cli", followedUp, callbacks)).outcome).toBe("errored")
+      expect(onScreen).not.toBe("")
       expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 3)
       expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(/iteration limit exhausted/) }), "terminal")
     })

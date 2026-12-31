@@ -94,6 +94,32 @@ describe("TuiStore edge cases", () => {
       expect(store.live.streamingText).toBe("")
     })
 
+    it("keeps what speak said when the next model step starts", () => {
+      const callbacks = createTuiCallbacks(store)
+      callbacks.onModelStart()
+      callbacks.onToolStart("speak", { message: "Still looking." })
+      callbacks.onTextChunk("Still looking.")
+      callbacks.onToolEnd("speak", "", true)
+      callbacks.onModelStart()
+
+      expect(store.completedMessages.filter(m => m.role === "assistant").map(m => m.content)).toEqual(["Still looking."])
+    })
+
+    it("keeps the error a turn ended with until the next message, and drops a retry notice", () => {
+      const callbacks = createTuiCallbacks(store)
+      callbacks.onModelStart()
+      callbacks.onError(new Error("it broke"), "terminal")
+      callbacks.flushMarkdown()
+      expect(store.live.errorMessage).toContain("it broke")
+      store.addUserMessage("try again")
+      expect(store.live.errorMessage).toBeNull()
+
+      callbacks.onError(new Error("retrying in 2s"), "transient")
+      expect(store.live.errorMessage).toBe("retrying in 2s")
+      callbacks.flushMarkdown()
+      expect(store.live.errorMessage).toBeNull()
+    })
+
     it("handles rapid tool start/end cycles without losing text", () => {
       store.modelStart()
       store.appendText("Before tools.")
