@@ -1,0 +1,1 @@
+`view_image` reports when it can't decode a picture. If a provider refuses one picture, the agent can still see others and open more in the same turn, including after approval. A repaired request can keep running while the chat gets a first word; a later refusal does not permanently hide a good picture tried alongside the damaged one.

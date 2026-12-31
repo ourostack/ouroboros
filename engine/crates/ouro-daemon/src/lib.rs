@@ -133,7 +133,7 @@ use sha2::{Digest, Sha256};
 use startup::{Phase, Preparation, timed};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
@@ -2452,6 +2452,9 @@ pub(crate) struct SessionMediaExecutor<'a> {
     loaded: Mutex<HashMap<String, std::result::Result<String, &'static str>>>,
     /// The most image bytes a request carries, lowered to what a refusing provider then took.
     image_bytes: AtomicUsize,
+    /// The messages of the last request with pictures the provider refused for what it holds, as
+    /// they went out. An overflow leaves out more than a fresh cut to `image_bytes` would tell.
+    refused: Mutex<Vec<Message>>,
 }
 
 impl<'a> SessionMediaExecutor<'a> {
@@ -2468,6 +2471,7 @@ impl<'a> SessionMediaExecutor<'a> {
             clock,
             loaded: Mutex::new(HashMap::new()),
             image_bytes: AtomicUsize::new(MAX_REQUEST_IMAGE_BYTES),
+            refused: Mutex::default(),
         }
     }
 
@@ -2507,6 +2511,31 @@ impl<'a> SessionMediaExecutor<'a> {
                 }
             }
         }
+    }
+
+    fn materialized_request<'r>(&self, request: &'r ModelRequest) -> (Cow<'r, ModelRequest>, bool) {
+        let mut request = Cow::Borrowed(request);
+        // Completed effects remain in the audit history, not in the provider's refused span.
+        if request.messages.iter().any(resume::left_out) {
+            let sent = request.to_mut();
+            resume::note_refused(&mut sent.messages);
+            sent.messages.retain(|m| !resume::left_out(m));
+        }
+        let has_pictures = request
+            .messages
+            .iter()
+            .flat_map(Message::media_handles)
+            .next()
+            .is_some();
+        if has_pictures {
+            request
+                .to_mut()
+                .messages
+                .iter_mut()
+                .flat_map(Message::media_blocks_mut)
+                .for_each(|block| self.materialize(block));
+        }
+        (request, has_pictures)
     }
 
     /// Leaves the oldest inline images out of `messages` once they add up to more than `limit`
@@ -2549,33 +2578,36 @@ impl<'a> SessionMediaExecutor<'a> {
 }
 
 impl ModelExecutor for SessionMediaExecutor<'_> {
+    fn picture_handles(&self, request: &ModelRequest) -> Vec<String> {
+        // A size-limited picture can fit again after another is omitted.
+        let (request, _) = self.materialized_request(request);
+        self.inner.picture_handles(&request)
+    }
+
+    fn held_back_pictures(&self, request: &ModelRequest) -> Vec<String> {
+        let (request, _) = self.materialized_request(request);
+        let mut pictures = self.inner.picture_handles(&request);
+        let refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+        // A picture that is in the history twice still goes out while its newer copy does.
+        let sent: HashSet<_> = refused.iter().flat_map(Message::media_handles).collect();
+        pictures.retain(|handle| !sent.contains(handle.as_str()));
+        pictures
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> std::result::Result<ModelStream, ModelError> {
-        // Keep completed effects in the audit history without exposing a refused span to
-        // media materialization, a different executor, or a new turn in the same session.
-        let filtered = request.messages.iter().any(resume::left_out).then(|| {
-            let mut sent = request.clone();
-            resume::note_refused(&mut sent.messages);
-            sent.messages.retain(|m| !resume::left_out(m));
-            sent
-        });
-        let request = filtered.as_ref().unwrap_or(request);
-        let mut handles = request.messages.iter().flat_map(Message::media_handles);
-        if handles.next().is_none() {
+        let (request, has_pictures) = self.materialized_request(request);
+        if !has_pictures {
             return self
                 .inner
-                .complete(request, cancel)
+                .complete(&request, cancel)
                 .map(|stream| request.explain_stream_overflow(&request.messages, stream))
                 .map_err(|e| request.explain_overflow(&request.messages, e));
         }
-        let mut request = request.clone();
-        let blocks = request.messages.iter_mut();
-        blocks
-            .flat_map(Message::media_blocks_mut)
-            .for_each(|block| self.materialize(block));
+        let mut request = request.into_owned();
         let mut limit = self.image_bytes.load(Ordering::SeqCst);
         let mut sent = self.fit(&mut request.messages, limit);
         loop {
@@ -2603,13 +2635,21 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
                     };
                 }
                 answer => {
-                    // A blocked request goes to the older model with no more images than it had.
+                    // A request refused for what it holds wasn't too big, and a blocked one goes to
+                    // the older model with no more images than it had.
                     let fits = matches!(
                         answer,
-                        Ok(_) | Err(ModelError::Refused(_) | ModelError::RefusedForNow { .. })
+                        Ok(_)
+                            | Err(ModelError::InvalidRequest(_)
+                                | ModelError::Refused(_)
+                                | ModelError::RefusedForNow { .. })
                     );
                     if fits && sent > 0 {
                         self.image_bytes.store(limit, Ordering::SeqCst);
+                    }
+                    if matches!(answer, Err(ModelError::InvalidRequest(_))) {
+                        *self.refused.lock().unwrap_or_else(PoisonError::into_inner) =
+                            request.messages.clone();
                     }
                     // Only here is it known which images the refused request still had.
                     return answer
@@ -2977,6 +3017,18 @@ impl<'a> TrimmingExecutor<'a> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn heard<'h>(&self, guarded: &'h [Message]) -> Cow<'h, [Message]> {
+        let (trust, room, sends) = &self.viewer;
+        recent_exchange::left_in(
+            *trust,
+            *room,
+            guarded,
+            self.guard.start,
+            sends,
+            &self.guard.attempts,
+        )
+    }
+
     /// `history` as it should be checkpointed and saved: defused, without what a step trimmed.
     fn saved<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
         let state = self.state();
@@ -3026,6 +3078,16 @@ impl<'a> TrimmingExecutor<'a> {
         self.guard.start.max(newest.unwrap_or_default())
     }
 
+    /// `request` with only the messages and outputs its turn still sends.
+    fn visible(&self, request: &ModelRequest) -> ModelRequest {
+        let guarded = self.guard.apply(&request.messages);
+        let heard = self.heard(&guarded);
+        ModelRequest {
+            messages: self.trimmed(&self.state(), &heard),
+            ..request.clone()
+        }
+    }
+
     /// How many of the loop's messages its steps have dropped.
     fn dropped(&self) -> usize {
         self.state().dropped
@@ -3065,9 +3127,12 @@ impl<'a> TrimmingExecutor<'a> {
                         .get(n)?
                         .0
                 })
-                .map(|i| {
+                .and_then(|i| {
                     let whole = stored.and_then(|h| h.get(first + i));
-                    (whole.unwrap_or(&sent[i]).clone(), first + i)
+                    let message = whole.unwrap_or(&sent[i]).clone();
+                    // Looked up in saved history, which carries no cache marks.
+                    let message = without_cache_marks(vec![message]).pop()?;
+                    Some((message, first + i))
                 }),
             _ => None,
         };
@@ -3173,6 +3238,14 @@ impl<'a> TrimmingExecutor<'a> {
 }
 
 impl ModelExecutor for TrimmingExecutor<'_> {
+    fn picture_handles(&self, request: &ModelRequest) -> Vec<String> {
+        self.inner.picture_handles(&self.visible(request))
+    }
+
+    fn held_back_pictures(&self, request: &ModelRequest) -> Vec<String> {
+        self.inner.held_back_pictures(&self.visible(request))
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
@@ -3200,15 +3273,8 @@ impl TrimmingExecutor<'_> {
         // The loop's history with the sender's look-alike tags defused and what an earlier step
         // trimmed left out; sent in place of the request's own messages when that changed them.
         let guarded = self.guard.apply(&request.messages);
-        let (trust, room, sends) = &self.viewer;
-        let mut history = recent_exchange::left_in(
-            *trust,
-            *room,
-            &guarded,
-            self.guard.start,
-            sends,
-            &self.guard.attempts,
-        );
+        let (trust, room, _) = &self.viewer;
+        let mut history = self.heard(&guarded);
         // Added evidence and a hidden name leave nothing out, so such a request still measures the
         // history.
         state.partial = matches!(history, Cow::Owned(_));
