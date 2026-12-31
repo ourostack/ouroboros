@@ -13460,11 +13460,85 @@ fn watch_on(copy: &Copy, command: &str) -> (String, String) {
 }
 
 /// Task `id`, whole, as `copy` shows it while `up` go on.
-#[cfg(unix)]
 fn whole_on(w: &World, up: &[&Copy], copy: &Copy, id: &str) -> Result<Value, String> {
     let (daemon, input) = (Arc::clone(&copy.daemon), json!({"id": id}));
     let ask = std::thread::spawn(move || tool_by(&daemon, "list_scheduled_tasks", &input));
     until_sent(w, up, ask)
+}
+
+#[test]
+fn a_note_only_watch_detail_keeps_the_owners_daemon_pause() {
+    let w = World::new();
+    let (owner, observer) = (w.start("mini"), w.start("studio"));
+    let up = [&owner, &observer];
+    w.pass(2 * MINUTE, &up);
+    let card = observer.daemon.bundle().root().join("desk/build/proof");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+    let made = tool_on(
+        &owner,
+        "schedule_task",
+        json!({
+            "title":"Wait for the build", "prompt":"Read build/proof", "on_event":"ping"
+        }),
+    )
+    .unwrap();
+    let id = made["watch_id"].as_str().unwrap();
+    for (daemon_paused, watch_paused, status) in [
+        (false, false, "watching"),
+        (true, false, "held"),
+        (true, true, "paused"),
+        (false, true, "paused"),
+        (false, false, "watching"),
+    ] {
+        owner.daemon.set_paused(false).unwrap();
+        tool_on(
+            &owner,
+            "tune_watch",
+            json!({
+                "id":id, "status":if watch_paused { "paused" } else { "watching" }
+            }),
+        )
+        .unwrap();
+        owner.daemon.set_paused(daemon_paused).unwrap();
+        w.pass(MINUTE, &up);
+        assert!(observer.store.get_scheduled_task(id).unwrap().is_none());
+        let list = tool_on(&observer, "list_scheduled_tasks", json!({})).unwrap();
+        let row = list["scheduled_tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!(row["status"], status, "{list}");
+        let whole = whole_on(&w, &up, &observer, id).unwrap();
+        assert_eq!(whole["on"], "mini", "{whole}");
+        assert_eq!(whole["scheduled_tasks"][0]["status"], status, "{whole}");
+        let mut req = TurnRequest::new("cli:board", "What is watching?");
+        req.trust = Trust::Family;
+        observer
+            .daemon
+            .run_turn_arc(&req, observer.model.clone())
+            .unwrap();
+        let last = observer
+            .model
+            .asked
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .last
+            .unwrap();
+        let board = ouro_mind::prompt::turn_context_of(&last).unwrap();
+        assert_eq!(
+            board.contains("1 idle cards ("),
+            status != "watching",
+            "{board}",
+        );
+        if status == "held" {
+            assert!(board.contains("held;"), "{board}");
+        }
+    }
 }
 
 /// Cancels task `id` on `copy` while `up` go on.
@@ -13531,7 +13605,20 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
         let there = tool_on(from, "list_scheduled_tasks", json!({"id": id})).unwrap();
         assert_eq!(whole["on"], json!(from.machine));
         let (whole, there) = (&whole["scheduled_tasks"][0], &there["scheduled_tasks"][0]);
-        assert_eq!(whole, there);
+        let mut received = whole.clone();
+        let mut current = there.clone();
+        let earlier = received["observation"]["last_scan_ms"].take().as_u64();
+        let later = current["observation"]["last_scan_ms"].take().as_u64();
+        assert!(earlier <= later, "{whole} then {there}");
+        if earlier.is_none() {
+            assert_eq!(received["observation"]["state"], "waiting");
+            assert!(matches!(
+                current["observation"]["state"].as_str(),
+                Some("waiting" | "checked")
+            ));
+            received["observation"]["state"] = current["observation"]["state"].clone();
+        }
+        assert_eq!(received, current);
         assert_eq!(whole["watch"]["done"], json!(false), "{whole}");
         let done = cancelled_on(&w, &up, to, &id).unwrap();
         assert_eq!(done["job"], format!("stopped on {}", from.machine));
@@ -14309,8 +14396,10 @@ fn a_card_that_a_watch_on_the_other_machine_names_is_not_idle() {
             std::fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
         }
     }
-    let watch = |input: Value| {
+    let mut jobs = super::monitors::WatchCleanup::new(&first.daemon);
+    let mut watch = |input: Value| {
         let made = tool_on(&first, "shell", input).unwrap();
+        jobs.keep(made["job_id"].as_str().unwrap());
         let id = made["watch_id"].as_str();
         id.unwrap_or_else(|| panic!("{made}")).to_string()
     };
@@ -14336,6 +14425,21 @@ fn a_card_that_a_watch_on_the_other_machine_names_is_not_idle() {
     let ids = [watch(named), watch(lanes)];
     let seen = board();
     assert!(seen.contains(&idle(1)), "{seen}");
+
+    let list = tool_on(&second, "list_scheduled_tasks", json!({})).unwrap();
+    for id in &ids {
+        let task = list["scheduled_tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == *id)
+            .unwrap();
+        let checked = task["observation"]["last_scan_ms"].as_u64().unwrap();
+        assert!(
+            seen.contains(&ouro_arc::format_iso8601_utc(checked)),
+            "{seen}"
+        );
+    }
 
     // Once they are over, nothing is.
     for id in &ids {

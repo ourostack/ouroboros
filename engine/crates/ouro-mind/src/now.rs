@@ -383,6 +383,7 @@ pub struct NowBoard {
     pub remote_unknown: bool,
     /// These explain a deliberate gap in coverage, even without an open card.
     pub paused_watches: Vec<(String, String)>,
+    pub watches: Vec<WatchLine>,
     pub waiting: Vec<Waiting>,
     /// The people the board mentions, in their own time: `Sam: Sun 20 Dec 6:30am, morning, ...`.
     pub people: Vec<String>,
@@ -394,6 +395,13 @@ pub struct NowBoard {
     pub session: Option<String>,
     /// What this turn was asked. A turn in flight that fits it may have the job already.
     pub asked: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchLine {
+    pub id: String,
+    pub what: String,
+    pub observation: String,
 }
 
 impl NowBoard {
@@ -568,6 +576,20 @@ impl NowBoard {
             out.push(format!(
                 "- paused watches: {}. `list_scheduled_tasks {{}}` lists them.",
                 self.paused_watches.len()
+            ));
+        }
+        for watch in self.watches.iter().take(SHOWN) {
+            out.push(format!(
+                "- watch {} \"{}\": {}",
+                clean(&watch.id),
+                gist(&watch.what),
+                clean(&watch.observation)
+            ));
+        }
+        if self.watches.len() > SHOWN {
+            out.push(format!(
+                "- {} more watches. `list_scheduled_tasks {{}}` shows their last checks.",
+                self.watches.len() - SHOWN
             ));
         }
         if self.idle > 0 && self.remote_unknown {
@@ -931,6 +953,28 @@ fn clean(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_watch_prompt_cannot_hide_its_last_check_or_leak_to_a_guest_board() {
+        let mut board = NowBoard {
+            all_family: true,
+            watches: vec![WatchLine {
+                id: "build on studio".into(),
+                what: "wait ".repeat(GIST_CHARS),
+                observation: "held; event log checked 2026-12-21T17:00:02Z".into(),
+            }],
+            ..NowBoard::default()
+        };
+        let seen = board.render().unwrap();
+        assert!(seen.contains("build on studio"), "{seen}");
+        assert!(
+            seen.contains("held; event log checked 2026-12-21T17:00:02Z"),
+            "{seen}"
+        );
+        assert!(seen.contains(CUT), "{seen}");
+        board.all_family = false;
+        assert!(board.render().is_none());
+    }
 
     #[test]
     fn a_turn_in_flight_that_may_have_the_job_comes_first_and_never_waits() {

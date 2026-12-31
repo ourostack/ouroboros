@@ -30,7 +30,7 @@ use ouro_arc::{
 use ouro_core::{Message, Role, Trust};
 use ouro_mind::now::{
     Elsewhere, FamilyAsk, Named, NowBoard, Problems, Rested, RestedThere, Sent, Silence, Since,
-    Working, gist,
+    WatchLine, Working, gist,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::host::Host;
@@ -569,9 +569,12 @@ impl View<'_> {
         watch: Option<&JobMonitor>,
         paused: bool,
         now_ms: u64,
+        seen: monitors::Observation,
     ) -> bool {
         let over = |m: &JobMonitor| {
-            !self.keeps(t, m) || monitors::deadline(m).is_some_and(|at| now_ms >= at)
+            !self.keeps(t, m)
+                || seen.stopped()
+                || monitors::deadline(m, seen).is_some_and(|at| now_ms >= at)
         };
         monitors::live_on_board(t, watch, paused) && !watch.is_some_and(over)
     }
@@ -587,9 +590,14 @@ impl View<'_> {
         let theirs = |t: &ScheduledTask| elsewhere(t.machine_id.as_deref());
         let others: Vec<_> = tasks.iter().filter(|t| theirs(t)).cloned().collect();
         let owned = hand_off::owned(self.arc, &others)?;
+        let groups = ouro_hands::jobs::JobGroups::default();
         tasks.retain(|t| {
             let stays = || owned.contains(&t.id) || hand_off::keeps_record(self.arc, &t.id);
-            self.is_live(t, watches.get(&t.id), paused, now_ms)
+            let watch = watches.get(&t.id);
+            let seen = watch
+                .map(|m| monitors::Observation::here(self.arc, &groups, &t.id, m, now_ms))
+                .unwrap_or_default();
+            self.is_live(t, watch, paused, now_ms, seen)
                 && !is_check_between_runs(t)
                 && !(theirs(t) && (hand_off::is_job(&t.id) || stays()))
         });
@@ -633,12 +641,47 @@ impl View<'_> {
                     .paused_watches
                     .push((w.id.clone(), place(on, &w.what)));
             }
-            !w.paused && !w.held && w.expires_at_ms.is_none_or(|at| now_ms < at)
+            let unexpired = w.expires_at_ms.is_none_or(|at| now_ms < at);
+            if unexpired {
+                let held = if w.held && !w.paused { "held; " } else { "" };
+                board.watches.push(WatchLine {
+                    id: format!("{} on {on}", w.id),
+                    what: w.what.clone(),
+                    observation: format!("{held}{}", w.observation.words()),
+                });
+            }
+            !w.paused && !w.held && unexpired && !w.observation.stopped()
         });
-        if open.ids.is_empty() && !tasks.iter().any(|t| t.status == TASK_PAUSED) {
-            return Ok(BTreeSet::new());
+        let mut watches = self.watches()?;
+        let groups = ouro_hands::jobs::JobGroups::default();
+        let mut observations = HashMap::new();
+        for task in &mut tasks {
+            let Some(watch) = watches.get_mut(&task.id) else {
+                continue;
+            };
+            if monitors::kept_by(self.arc, task, watch).is_some() {
+                continue;
+            }
+            monitors::after_turn(task, watch, now_ms);
+            if watch.done || task.status == "cancelled" || !self.shown.task(self.arc, &task.id) {
+                continue;
+            }
+            let obs = monitors::Observation::here(self.arc, &groups, &task.id, watch, now_ms);
+            let prefix = match task.status.as_str() {
+                TASK_PAUSED => "",
+                "running" if watch.wake.is_some() => "wake running; ",
+                "active" if watch.wake.is_some() => "wake queued; ",
+                _ if paused => "held; ",
+                _ if obs.wake_due() => "wake due; ",
+                _ => "",
+            };
+            board.watches.push(WatchLine {
+                id: task.id.clone(),
+                what: task.prompt.clone(),
+                observation: format!("{prefix}{}", obs.words()),
+            });
+            observations.insert(task.id.clone(), obs);
         }
-        let watches = self.watches()?;
         tasks.retain(|t| {
             let ours = |m: &JobMonitor| self.keeps(t, m);
             let watch = watches.get(&t.id);
@@ -648,7 +691,8 @@ impl View<'_> {
             {
                 board.paused_watches.push((t.id.clone(), t.prompt.clone()));
             }
-            self.is_live(t, watch, paused, now_ms) && !besides(t)
+            let seen = observations.get(&t.id).copied().unwrap_or_default();
+            self.is_live(t, watch, paused, now_ms, seen) && !besides(t)
         });
         if open.ids.is_empty() {
             return Ok(BTreeSet::new());
