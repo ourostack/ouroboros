@@ -4047,6 +4047,37 @@ fn a_message_the_wake_is_telling_of_is_not_shown_again_to_its_senders_next_turn(
 }
 
 #[test]
+fn a_wake_someone_stops_is_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.model.held.store(true, Ordering::SeqCst);
+    // The reply isn't over when the stop comes, so the turn ends between two steps.
+    world.model.rambling.store(true, Ordering::SeqCst);
+    let session = format!("scheduled:{}", world.wakes()[0].id);
+    std::thread::scope(|s| {
+        s.spawn(|| world.wait_and_tick());
+        let give_up = Instant::now() + PATIENCE;
+        while world.lists().is_empty() {
+            assert!(Instant::now() < give_up);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stopped = server.client().cancel_turn(&session).unwrap();
+        world.model.go.store(true, Ordering::SeqCst);
+        assert_eq!(stopped["cancelled"], true, "{stopped}");
+    });
+    assert_eq!(world.status("permit"), TurnStatus::Pending);
+    assert_eq!(world.wakes()[0].status, "active");
+    world.model.rambling.store(false, Ordering::SeqCst);
+    world.wait_and_tick();
+    assert_eq!(world.lists().len(), 2, "{:?}", world.lists());
+    assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+    assert_eq!(world.wakes()[0].status, "completed");
+}
+
+#[test]
 fn a_message_sent_under_one_key_until_it_is_given_up_is_told_once() {
     let dir = tempfile::tempdir().unwrap();
     let world = OutageWorld::new(&bundle(dir.path()));
