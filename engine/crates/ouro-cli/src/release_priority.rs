@@ -383,7 +383,7 @@ mod tests {
         };
         let range = Metadata(range);
         let ordinary = RefCell::default();
-        let mut look = || super::check(&range, &metadata, OLD, TAG, &ordinary);
+        let look = || super::check(&range, &metadata, OLD, TAG, &ordinary);
         assert!(look().is_err());
         assert_eq!(asked.replace(0), 29);
         for _ in 0..30 {
