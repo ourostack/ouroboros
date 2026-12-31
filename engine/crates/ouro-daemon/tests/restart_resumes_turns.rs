@@ -3047,9 +3047,12 @@ enum Act {
     Down,
     /// Says nothing for [`QUIET`], then answers.
     Think(&'static str),
+    /// What it says, wherever it stands in the scene, when a slow call has it asked for a word.
+    /// Without one it says none is needed.
+    Word(&'static str),
 }
 
-/// Answers its requests in turn, and any more with the last.
+/// Answers its requests in turn, and any more with the last. A request for a word isn't one of them.
 struct Scene(Vec<Act>, Mutex<Vec<String>>, Mutex<Vec<Option<Effort>>>);
 
 impl Scene {
@@ -3069,13 +3072,27 @@ impl Scene {
 
 impl ModelExecutor for Scene {
     fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let last = req.messages.last().unwrap().text();
+        let word = last.contains("you haven't written to them since they wrote");
         let nth = {
             let mut asked = self.1.lock().unwrap();
-            asked.push(serde_json::to_string(&req.messages).unwrap());
-            self.2.lock().unwrap().push(req.effort);
-            asked.len() - 1
+            if !word {
+                asked.push(serde_json::to_string(&req.messages).unwrap());
+                self.2.lock().unwrap().push(req.effort);
+            }
+            asked.len().saturating_sub(1)
         };
-        let act = self.0.get(nth).or(self.0.last()).unwrap().clone();
+        let mut words = self.0.iter().filter(|act| matches!(act, Act::Word(_)));
+        let mut acts = self.0.iter().filter(|act| !matches!(act, Act::Word(_)));
+        let act = if word {
+            words
+                .next_back()
+                .cloned()
+                .unwrap_or(Act::Call("rest", json!({})))
+        } else {
+            let last = acts.clone().next_back();
+            acts.nth(nth).or(last).unwrap().clone()
+        };
         let said = |words: &str| {
             vec![
                 ModelEvent::TextDelta(words.into()),
@@ -3087,7 +3104,7 @@ impl ModelExecutor for Scene {
                 ModelEvent::Block(ContentBlock::tool_use(format!("call_{nth}"), name, input)),
                 ModelEvent::Stop(StopReason::ToolUse),
             ],
-            Act::Say(words) => said(words),
+            Act::Say(words) | Act::Word(words) => said(words),
             Act::Down => return Err(ModelError::Unavailable("the model is down".into())),
             Act::Think(words) => {
                 std::thread::sleep(QUIET);
@@ -3658,6 +3675,20 @@ fn a_running_command_is_never_stopped_however_quiet() {
     let (sent, asked, ran, starts) = played(vec![Act::Call("command", json!({})), Act::Say(REPLY)]);
     assert_eq!((sent, ran), (vec![REPLY.into()], vec!["command".into()]));
     assert_eq!((asked.len(), starts), (2, 1));
+}
+
+#[test]
+fn a_person_hears_a_word_while_a_command_runs() {
+    let (sent, asked, ran, starts) = played(vec![
+        Act::Word("Running it now."),
+        Act::Call("command", json!({})),
+        Act::Call("rest", json!({"reason": "answered"})),
+    ]);
+    assert_eq!(sent, ["Running it now."]);
+    // It goes on from the word and the command's result, and the command ran once.
+    assert!(asked[1].contains("Running it now.") && asked[1].contains("command is done"));
+    assert_eq!((asked.len(), starts), (2, 1));
+    assert_eq!(ran, ["command"]);
 }
 
 #[test]
