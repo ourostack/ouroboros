@@ -3,12 +3,12 @@
 //! write, so nothing has to be copied anywhere for a session to know what another one just did.
 
 use crate::error::Result;
-use crate::query::leave_out_blocked;
+use crate::query::Blocked;
 use crate::store::ArcStore;
 use crate::util::to_i64;
 use rusqlite::{OptionalExtension, Row, ToSql, params};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MomentKind {
@@ -389,29 +389,47 @@ impl ArcStore {
         if answers.iter().all(Option::is_none) {
             return Ok(vec![None; answers.len()]);
         }
-        let wanted: Vec<_> = (answers.iter().enumerate())
-            .filter_map(|(at, a)| a.map(|a| (at, &a.transport, &a.conversation, &a.id)))
-            .collect();
+        let ids: HashSet<_> = answers.iter().flatten().map(|a| &a.id).collect();
+        let rows = self.spanned(
+            &Span::default(),
+            "SELECT transport, conv, message_id, also, said FROM spanned
+             WHERE message_id IN (SELECT value FROM json_each(?7)) OR EXISTS (
+               SELECT 1 FROM json_each(also) a WHERE a.value IN (SELECT value FROM json_each(?7)))
+             ORDER BY refused, at",
+            &json!(ids).to_string(),
+            |r| {
+                let also: Option<String> = r.get(3)?;
+                let also =
+                    also.and_then(|ids| serde_json::from_str::<Vec<Option<String>>>(&ids).ok());
+                let mut ids = also.unwrap_or_default();
+                ids.push(r.get(2)?);
+                let place: (Option<String>, Option<String>) = (r.get(0)?, r.get(1)?);
+                Ok((place, ids, r.get::<_, String>(4)?))
+            },
+        )?;
         // The last row for a message counts: a blocked one if there is any, else the newest.
-        let held: HashMap<usize, String> = self
-            .spanned(
-                &Span::default(),
-                "SELECT json_extract(w.value, '$[0]'), said FROM spanned s JOIN json_each(?7) w
-                   ON s.transport = json_extract(w.value, '$[1]')
-                  AND s.conv = json_extract(w.value, '$[2]')
-                  AND (s.message_id = json_extract(w.value, '$[3]')
-                    OR json_extract(w.value, '$[3]') IN (SELECT value FROM json_each(s.also)))
-                 ORDER BY s.refused, s.at",
-                &json!(wanted).to_string(),
-                |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)),
-            )?
-            .into_iter()
-            .filter_map(|(at, said)| Some((usize::try_from(at).ok()?, said)))
-            .collect();
-        let said = (answers.iter().enumerate())
-            .map(|(at, a)| (held.get(&at).cloned()).or_else(|| a.and_then(|a| a.quoted.clone())))
-            .collect();
-        self.read_transaction(|tx| leave_out_blocked(tx.conn(), said))
+        let mut held = HashMap::new();
+        for ((transport, conversation), ids, said) in rows {
+            for id in ids.into_iter().flatten() {
+                held.insert((transport.clone(), conversation.clone(), id), said.clone());
+            }
+        }
+        self.read_transaction(|tx| {
+            let blocked = Blocked::read(tx.conn())?;
+            let said = answers.iter().map(|a| {
+                let a = (*a)?;
+                let (transport, conversation) = (a.transport.clone(), a.conversation.clone());
+                let said = held
+                    .get(&(Some(transport), Some(conversation), a.id.clone()))
+                    .or_else(|| a.quoted.as_ref().filter(|quoted| !blocked.has(quoted)))?;
+                Some(
+                    blocked
+                        .left_out(said, false)
+                        .unwrap_or_else(|| said.clone()),
+                )
+            });
+            Ok(said.collect())
+        })
     }
 
     /// What the inbound message journaled as `key` answers.

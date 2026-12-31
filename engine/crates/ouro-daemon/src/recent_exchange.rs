@@ -10,6 +10,7 @@
 use crate::outbound_record::{TakenSends, hide_sessions};
 use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
+use ouro_core::redact::SecretRedactor;
 use ouro_core::turn::{CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT};
 use ouro_core::{ContentBlock, Message, Role, Trust};
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
@@ -87,7 +88,7 @@ fn exchange(
     let history = daemon
         .arc_store()
         .map_err(|e| e.to_string())
-        .and_then(|arc| chat_history(&arc, daemon.bundle().root(), session));
+        .and_then(|arc| chat_history(&arc, daemon.bundle().root(), session, &daemon.redactor()));
     let text = match history {
         Ok(messages) => {
             let room = room_in(session);
@@ -118,7 +119,7 @@ fn exchange(
 /// read.
 pub(crate) fn calls_of(daemon: &Daemon, session: &str, key: &str) -> Option<Vec<String>> {
     let arc = daemon.arc_store().ok()?;
-    let history = chat_history(&arc, daemon.bundle().root(), session).ok()?;
+    let history = chat_history(&arc, daemon.bundle().root(), session, &daemon.redactor()).ok()?;
     let (start, _, end) = crate::resume::span(&history, key)?;
     let calls = history[start..end].iter().flat_map(Message::tool_uses);
     Some(
@@ -152,7 +153,12 @@ fn room_in(session: &str) -> Option<ReplyTo> {
 
 /// The chat's stored history, read without changing anything: the SQLite copy when there is
 /// one (a legacy copy is at worst a little behind), otherwise the on-disk mirror.
-fn chat_history(arc: &ArcStore, bundle_root: &Path, session: &str) -> Result<Vec<Message>, String> {
+fn chat_history(
+    arc: &ArcStore,
+    bundle_root: &Path,
+    session: &str,
+    redactor: &SecretRedactor,
+) -> Result<Vec<Message>, String> {
     // A chat whose peer changed its key goes on from the one under the key before.
     let past = crate::past_sessions(bundle_root, session);
     for id in std::iter::once(session).chain(past.iter().map(String::as_str)) {
@@ -162,7 +168,7 @@ fn chat_history(arc: &ArcStore, bundle_root: &Path, session: &str) -> Result<Vec
             None => read_session_history(&session_history_path(bundle_root, id))?,
         };
         if !messages.is_empty() {
-            crate::resume::hide_refused(arc, &mut messages).map_err(|e| e.to_string())?;
+            crate::resume::hide_refused(arc, &mut messages, redactor).map_err(|e| e.to_string())?;
             return Ok(messages);
         }
     }
@@ -835,13 +841,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         assert_eq!(
-            chat_history(&arc, dir.path(), "teams:c").unwrap(),
+            chat_history(&arc, dir.path(), "teams:c", &SecretRedactor::new()).unwrap(),
             Vec::new()
         );
         let path = session_history_path(dir.path(), "teams:c");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "not json").unwrap();
-        assert!(chat_history(&arc, dir.path(), "teams:c").is_err());
+        assert!(chat_history(&arc, dir.path(), "teams:c", &SecretRedactor::new()).is_err());
     }
 
     #[test]

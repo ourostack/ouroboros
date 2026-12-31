@@ -1254,7 +1254,12 @@ mod tests {
         let mut saved = load_session_history_authoritative(&store, session, root)
             .unwrap()
             .messages;
-        crate::resume::hide_refused(&store, &mut saved).unwrap();
+        crate::resume::hide_refused(
+            &store,
+            &mut saved,
+            &ouro_core::redact::SecretRedactor::new(),
+        )
+        .unwrap();
         let sent = ouro_core::message::sendable_messages(&saved);
         assert!(sent[0].text().starts_with(ouro_core::message::LEFT_OUT));
         assert!(!sent[0].text().contains("private"), "{}", sent[0].text());

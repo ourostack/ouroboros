@@ -10,6 +10,7 @@ use crate::{Delivered, TurnRequest, deliveries, hands::tools};
 use ouro_arc::ArcStore;
 use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
+use ouro_core::redact::SecretRedactor;
 use ouro_core::turn::GO_ON;
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_sense_host::relay;
@@ -49,7 +50,11 @@ pub(crate) fn needs_journal(message: &Message) -> bool {
 /// Checkpoints can predate the refusal. Project the journal's decision on every read,
 /// rather than relying on a second, fallible history write. A later attempt may follow
 /// unrelated turns in the same session, so each opening starts a new span.
-pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_arc::Result<()> {
+pub(crate) fn hide_refused(
+    store: &ArcStore,
+    history: &mut [Message],
+    redactor: &SecretRedactor,
+) -> ouro_arc::Result<()> {
     let keys: Vec<_> = history.iter().filter_map(turn_key).collect();
     let mut whys = HashMap::new();
     for (key, category) in store.refused_keys(&keys)? {
@@ -61,7 +66,7 @@ pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_ar
             })
             .cloned()
             .collect();
-        let why = crate::left_out::blocked_turn(store, &key, &category, &turn)?;
+        let why = crate::left_out::blocked_turn(store, &key, &category, &turn, redactor)?;
         whys.insert(key, why);
     }
     let of = |m: &Message| turn_key(m).map(|key| whys.get(key).cloned());
@@ -481,7 +486,7 @@ mod tests {
         let mut saved: Vec<Message> =
             serde_json::from_str(&reopened.session_history_blob("mcp:test").unwrap().unwrap())
                 .unwrap();
-        hide_refused(&reopened, &mut saved).unwrap();
+        hide_refused(&reopened, &mut saved, &SecretRedactor::new()).unwrap();
         let visible: Vec<_> = saved
             .iter()
             .filter(|m| m.removed.is_none())

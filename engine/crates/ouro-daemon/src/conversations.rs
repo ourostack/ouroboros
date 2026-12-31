@@ -98,7 +98,7 @@ impl Daemon {
             detail,
         })?;
         if let Some(store) = store {
-            resume::hide_refused(store, &mut messages)?;
+            resume::hide_refused(store, &mut messages, &self.redactor)?;
         } else if messages.iter().any(resume::needs_journal) {
             return Err(DaemonError::History {
                 path: path.into(),

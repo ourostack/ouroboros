@@ -5592,7 +5592,7 @@ impl Daemon {
             let mut loaded =
                 load_session_history_authoritative(&shared.arc, session, self.bundle().root())
                     .map_err(|detail| DaemonError::History { path, detail })?;
-            resume::hide_refused(&shared.arc, &mut loaded.messages)?;
+            resume::hide_refused(&shared.arc, &mut loaded.messages, &self.redactor)?;
             return Ok(loaded);
         }
         let messages =

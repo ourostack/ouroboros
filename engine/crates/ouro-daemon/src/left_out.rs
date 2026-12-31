@@ -7,11 +7,12 @@
 
 use crate::{recent_exchange::evidence_of, resume::REFUSED, sent_to};
 use ouro_arc::{ArcStore, BlockedRuns};
+use ouro_core::redact::SecretRedactor;
 use ouro_core::turn::{
     HOOK_BLOCKED_TOOL_RESULT_PREFIX, INTERRUPTED_TOOL_RESULT_PREFIX, SKIPPED_TOOL_RESULT_PREFIX,
 };
 use ouro_core::{ContentBlock, Message, ModelError};
-use ouro_mind::prompt::turn_context_of;
+use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
 use ouro_sense_host::host::snippet;
 use ouro_sense_host::runner::{ReplyTo, is_refusal_reply};
 
@@ -41,6 +42,7 @@ pub(crate) fn blocked_turn(
     key: &str,
     category: &str,
     turn: &[Message],
+    redactor: &SecretRedactor,
 ) -> ouro_arc::Result<String> {
     let context = turn.first().and_then(turn_context_of).unwrap_or_default();
     let (at, who, _) = evidence_of(context);
@@ -60,7 +62,7 @@ pub(crate) fn blocked_turn(
     why += ", so that turn isn't shown here. Such blocks can be mistakes, and the harness has asked the other models it may, so don't resend it, reword it or pass it on to get it through. If the same work keeps being blocked, stop, say so, and find a properly different way or a person for that part.";
 
     let blocked = store.words_of_blocked(key)?;
-    why += &answered(store, key, "It", &blocked)?;
+    why += &answered(store, key, "It", &blocked, redactor)?;
     let joined = store.joined_to(key)?;
     let joined: Vec<_> = joined.iter().map(String::as_str).collect();
     let refused = store.refused_keys(&joined)?;
@@ -70,7 +72,7 @@ pub(crate) fn blocked_turn(
         n => why += &format!(" {n} more messages had joined it."),
     }
     for key in joined.iter().filter(|key| refused.contains_key(**key)) {
-        why += &answered(store, key, "One that joined", &blocked)?;
+        why += &answered(store, key, "One that joined", &blocked, redactor)?;
     }
 
     let room = line("reply_to: ").and_then(|to| serde_json::from_str::<ReplyTo>(to).ok());
@@ -134,12 +136,15 @@ fn answered(
     key: &str,
     which: &str,
     blocked: &[String],
+    redactor: &SecretRedactor,
 ) -> ouro_arc::Result<String> {
     let Some(to) = store.answers_of(key)? else {
         return Ok(String::new());
     };
     let said = store.answered(&[Some(&to)])?.pop().flatten();
-    let said = match said.as_deref().map(|said| (said, snippet(said))) {
+    // Hidden before the cut, which could leave half a key. Other sessions can read this note.
+    let short = |said: &str| snippet(&redactor.redact_elsewhere(said));
+    let said = match said.as_deref().map(|said| (said, short(said))) {
         Some((whole, _)) if quotes(whole, blocked) => {
             "it repeats what was blocked, so its words are left out too".into()
         }
@@ -151,7 +156,8 @@ fn answered(
     } else {
         "answered"
     };
-    Ok(format!(" {which} {how} message {}: {said}.", to.id))
+    let told = format!(" {which} {how} message {}: {said}.", to.id);
+    Ok(neutralize_turn_context_tags(&told).into_owned())
 }
 
 /// Whether `text` repeats any of the `blocked` words, a line of them or a long piece, which would
@@ -258,7 +264,7 @@ mod tests {
         opening.content.insert(0, ContentBlock::text(block));
         let mut history = vec![opening];
         history.extend(steps);
-        crate::resume::hide_refused(&store, &mut history).unwrap();
+        crate::resume::hide_refused(&store, &mut history, &SecretRedactor::new()).unwrap();
         let sent = ouro_core::message::sendable_messages(&history);
         assert_eq!(sent.len(), 1, "one note for the whole turn: {sent:?}");
         let note = sent[0].text();

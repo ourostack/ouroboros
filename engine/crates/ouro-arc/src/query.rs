@@ -476,27 +476,21 @@ fn validate_readonly_sql(raw: &str) -> Result<String> {
 
 const BLOCKED: &str = "[words left out: the model provider blocked a turn on this]";
 
-/// `texts` without any words the model provider blocked.
-pub(crate) fn leave_out_blocked(
-    conn: &Connection,
-    mut texts: Vec<Option<String>>,
-) -> Result<Vec<Option<String>>> {
-    let blocked = Blocked::read(conn)?;
-    for text in texts.iter_mut().flatten() {
-        if let Some(left) = blocked.left_out(text, false) {
-            *text = left;
-        }
-    }
-    Ok(texts)
+/// `text` in lower case with single spaces, as transports may quote it.
+fn plain(text: &str) -> String {
+    let words: Vec<_> = text.split_whitespace().collect();
+    words.join(" ").to_lowercase()
 }
 
 /// What turns the model provider blocked held.
 #[derive(Default)]
-struct Blocked {
+pub(crate) struct Blocked {
     /// The words too short for `runs`, and each as it reads inside JSON.
     words: Vec<(String, String)>,
     /// Any longer piece of them.
     runs: BlockedRuns,
+    /// All of them, as [`Self::has`] compares them.
+    plain: Vec<String>,
     keys: std::collections::HashSet<String>,
 }
 
@@ -504,7 +498,7 @@ impl Blocked {
     /// Shorter words could be anybody's, so they are left out only of their own record.
     const TELLING: usize = 12;
 
-    fn read(conn: &Connection) -> Result<Self> {
+    pub(crate) fn read(conn: &Connection) -> Result<Self> {
         let mut query = conn.prepare(
             "WITH blocked(whose, payload) AS (SELECT i.idempotency_key, i.payload \
              FROM main.control_flags f JOIN main.inbound_journal i \
@@ -527,6 +521,7 @@ impl Blocked {
             let Some(words) = words.filter(|w| !w.trim().is_empty()) else {
                 continue;
             };
+            found.plain.push(plain(&words));
             if words.chars().count() < BlockedRuns::CHARS {
                 let inside = in_json(&words);
                 found.words.push((words, inside));
@@ -538,10 +533,17 @@ impl Blocked {
         Ok(found)
     }
 
+    /// Whether `quote`, however short, may be a piece of one. Only for words a transport says are
+    /// quoted from a message nobody here holds: anybody's own few words could be in one by chance.
+    pub(crate) fn has(&self, quote: &str) -> bool {
+        let quote = plain(quote.trim_end_matches(['.', '\u{2026}']));
+        self.plain.iter().any(|words| words.contains(&quote))
+    }
+
     /// `text` without them, or any long piece of them. `own` is whether it stands in the record
     /// of a blocked turn. Inside JSON, each string is read as what it says, however deep, so what
     /// is left is still JSON.
-    fn left_out(&self, text: &str, own: bool) -> Option<String> {
+    pub(crate) fn left_out(&self, text: &str, own: bool) -> Option<String> {
         if self.keys.is_empty() {
             return None;
         }

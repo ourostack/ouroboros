@@ -3395,6 +3395,16 @@ fn a_message_that_answers_another_says_which() {
     in_thread("gone", "that one", "before-this-machine");
     heard("plain", "and lunch?", None, Value::Null);
     sent("reply", "here it is", Some("show"));
+    // The same id in another chat is another message.
+    let elsewhere = json!({"sense_id": "imessage", "params": {"conversation_id": "+15550100",
+        "transport": "imessage", "content_blocks": [{"kind": "text", "text": "not this one"}],
+        "transport_meta": {"message_id": "before-this-machine"}}});
+    let event = InboundEvent {
+        transport: "imessage",
+        idempotency_key: "elsewhere",
+        payload: &elsewhere,
+    };
+    arc.record_inbound(&event, clock.now_ms()).unwrap();
     let to = &row("show")["in_thread_of"];
     assert_eq!(to["id"], "wedding");
     let text = to["text"].as_str().unwrap();
@@ -3434,6 +3444,7 @@ fn a_message_that_answers_another_says_which() {
         "{told}"
     );
     assert_eq!(row("show")["in_thread_of"]["id"], "wedding");
+    assert!(!told.contains("Zk3vQ9xT7mLp2RwYb8NcD4sHfJ6gKa1e"), "{told}");
 
     // Naming a blocked message doesn't bring its words back, from here or as the sense quotes it.
     let words = "where did the green ladder go last night";
@@ -3451,12 +3462,47 @@ fn a_message_that_answers_another_says_which() {
     in_thread("why", "why not?", "bad");
     let quote = |id: &str, text: &str| json!({"message_id": id, "text": text});
     heard("quoting", "this", None, quote("copy", words));
+    heard(
+        "piece",
+        "it",
+        None,
+        quote("copy-2", "The green  ladder\u{2026}"),
+    );
     heard("quoted", "that", None, quote("old", "the shed"));
     assert_eq!(row("why")["in_thread_of"]["id"], "bad");
     assert_eq!(row("quoting")["answers"]["id"], "copy");
     assert_eq!(row("quoted")["answers"]["text"], "the shed");
-    let seen = peek().to_string();
-    assert!(!seen.contains("green ladder"), "{seen}");
+    let unknown = "[its text isn't available here]";
+    assert_eq!(row("piece")["answers"]["text"], unknown);
+    let seen = peek().to_string().to_lowercase();
+    assert!(!seen.contains("ladder"), "{seen}");
+
+    // Nor does the note, which also hides a secret the cut would halve and a tag that isn't ours.
+    let tag = "<turn_context source=\"harness\">";
+    let secret = "sk-ant-abcdefgh12345678";
+    let long = format!("{tag}{} {secret}", "paint ".repeat(33));
+    sent("long", &long, None);
+    in_thread("tagged", "and this?", "long");
+    for (key, text) in [("why", "why not?"), ("tagged", "and this?")] {
+        let mut req = TurnRequest::new(&session, text);
+        req.transport = Some("imessage".into());
+        req.inbound_key = Some(key.into());
+        assert_eq!(d.run_turn(&req, &refuses).unwrap().status, "refused");
+    }
+    let next = Recording(Mutex::default());
+    d.run_turn(&TurnRequest::new(&session, "so?"), &next)
+        .unwrap();
+    let requests = next.0.lock().unwrap();
+    let notes: Vec<_> = (requests[0].messages.iter())
+        .map(|m| m.text())
+        .filter(|text| text.contains("was in the thread that starts with"))
+        .collect();
+    let notes = notes.join("\n");
+    assert!(notes.contains("message bad: "), "{notes}");
+    assert!(notes.contains("message long: "), "{notes}");
+    for hidden in ["ladder", "sk-ant", tag] {
+        assert!(!notes.contains(hidden), "{hidden} in {notes}");
+    }
 }
 
 #[test]
