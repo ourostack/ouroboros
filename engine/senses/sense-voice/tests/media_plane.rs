@@ -68,7 +68,7 @@ enum Said {
     BrokenOff,
     /// An outage, once the test says so.
     LateOutage(Receiver<()>),
-    /// A few samples now and then, for as long as anyone listens.
+    /// An audible opening, then a few samples now and then while anyone listens.
     Trickle,
     /// Sent on to this address.
     Elsewhere(String),
@@ -292,6 +292,8 @@ impl FakeCloud {
             }
             Some(Said::Trickle) => {
                 stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                // This case tests falling behind after speech, not retrying before any is heard.
+                stream.write_all(now).unwrap();
                 while stream.write_all(&[0, 64, 0, 64, 0, 64]).is_ok() {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -1656,6 +1658,90 @@ fn a_late_host_receipt_does_not_delay_stopping_an_unheard_speech_reply() {
 #[test]
 fn a_retry_before_interruption_does_not_retry_afterwards() {
     speech_model_readback(false, true);
+}
+
+#[test]
+fn a_late_first_sound_retries_only_the_next_reply_not_the_stopped_one() {
+    let (cloud, addr) = FakeCloud::start();
+    let telemetry = Arc::new(MemorySink::default());
+    let mut cfg = bridge_config(addr);
+    cfg.on_azure(&format!("http://{addr}"));
+    cfg.realtime_model = "rt".into();
+    cfg.speech_model = Some("tts".into());
+    let bridge = Arc::new(TwilioRealtimeBridge::new(cfg, Arc::clone(&telemetry) as _));
+    let (host, sense, _audio) = start_sense(bridge, Arc::clone(&telemetry));
+    let mut caller = dial_in(sense.local_addr().unwrap(), "CA-LATE");
+    assert_eq!(inbound_text(&host), "[call connected]");
+
+    let (arrived, arrivals) = mpsc::channel();
+    let (receipt, delayed_receipt) = mpsc::channel();
+    *cloud.held_speech.lock().unwrap() = Some(HeldSpeech {
+        arrived,
+        release: delayed_receipt,
+    });
+    let (finish_stopped, stopped) = mpsc::channel();
+    cloud
+        .speech_answers
+        .lock()
+        .unwrap()
+        .push_back(Said::LateOutage(stopped));
+    assert!(host.push(
+        method::OUTBOUND,
+        &outbound(&host, "CA-LATE", "stopped", "One more thing."),
+        Some(1),
+    ));
+    arrivals.recv_timeout(WAIT).unwrap();
+    let interrupted = Instant::now();
+    cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "interrupt"}));
+    assert!(host.recv_response(1, WAIT).unwrap().is_ok());
+    assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
+    assert!(interrupted.elapsed() < WAIT);
+    assert!(
+        telemetry
+            .events()
+            .iter()
+            .any(|e| { e.name == "reply_stopped" && e.attrs["response_id"] == "resp:stopped" })
+    );
+    cloud.push(
+        json!({"type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "interrupt", "transcript": "Yes?"}),
+    );
+    assert_eq!(inbound_text(&host), "Yes?");
+
+    // Keep the next reply silent through the real speech timeout. Its retry is legitimate;
+    // neither that request nor its answer may be mistaken for a retry of the stopped reply.
+    let (finish_late, late) = mpsc::channel();
+    cloud
+        .speech_answers
+        .lock()
+        .unwrap()
+        .extend([Said::LateOutage(late), Said::Whole]);
+    assert!(host.push(
+        method::OUTBOUND,
+        &outbound(&host, "CA-LATE", "next", "Nearly done."),
+        Some(2),
+    ));
+    assert!(wait_until(WAIT, || cloud.speech.lock().unwrap().len() >= 2));
+    receipt.send(()).unwrap();
+    finish_stopped.send(()).unwrap();
+    assert!(recv_response(&host, 2, WAIT).is_ok());
+    assert!(caller.hear_within(2 * WAIT, |h| heard_mark(h, "resp:next")));
+    assert_eq!(played(&caller.heard), spoken().len() / 2 / 3);
+    assert!(!heard_mark(&caller.heard, "resp:stopped"));
+    caller.acknowledge_mark(&host);
+    finish_late.send(()).unwrap();
+    let requests: Vec<_> = cloud
+        .speech
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r["input"].clone())
+        .collect();
+    assert_eq!(
+        requests,
+        ["One more thing.", "Nearly done.", "Nearly done."]
+    );
+    sense.stop();
 }
 
 #[test]
