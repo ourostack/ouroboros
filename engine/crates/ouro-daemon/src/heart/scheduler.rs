@@ -1946,6 +1946,7 @@ impl BackgroundScheduler {
         let mut wrote = None;
         let mut failed = None;
         let mut no_result = false;
+        let mut blocked = false;
         // Its turn has ended, so its receipt closes it. One still in progress isn't over.
         let mut finished = false;
         let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
@@ -1955,6 +1956,7 @@ impl BackgroundScheduler {
             Ok(Some(r)) => {
                 finished = r.status != "in_progress";
                 let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
+                blocked = r.blocked;
                 let paid = report_is_paid_turn(&r);
                 if job.is_some() && r.status != "duplicate" {
                     wrote = Some(self.daemon.redactor().redact(&r.text));
@@ -2280,7 +2282,7 @@ impl BackgroundScheduler {
                         .extend(told.and_then(std::result::Result::err));
                 }
                 let daemon = Arc::clone(&self.daemon);
-                let stopped = outcome_str == "cancelled";
+                let stopped = blocked || outcome_str == "cancelled";
                 self.close(arc, &run_session, report, move |arc| match again {
                     Some(at_ms) => arc.retry_scheduled_task(&id, &claim, at_ms).map(|_| ()),
                     None if unanswered => daemon.unanswered_told(arc, &key, &id, &claim, stopped),
@@ -4275,6 +4277,41 @@ mod tests {
             let left = store.get_scheduled_task(&wake.id).unwrap().unwrap().body;
             assert_eq!(left.next_run_ms.is_some(), !grows, "{left:?}");
         }
+    }
+
+    #[test]
+    fn a_wake_that_a_hook_blocked_told_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("blocked-wake.ouro");
+        bundle(&root, false);
+        let hooks = root.join("hooks.json");
+        std::fs::write(
+            &hooks,
+            r#"{"hooks":[{"event":"turnStart","action":{"decision":"block","reason":"paused"}}]}"#,
+        )
+        .unwrap();
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+        let store = daemon.arc_store().unwrap();
+        message(&store, "ann", "ann-1", true);
+        let wake = wake_for_failed(&store, clock.now_ms());
+        store.create_local_task(&wake, None).unwrap();
+        let model = Arc::new(CountingModel(AtomicUsize::new(0)));
+        let scheduler = BackgroundScheduler::new(
+            Arc::clone(&daemon),
+            model.clone() as Arc<dyn ModelExecutor>,
+            SchedulerConfig::default(),
+        );
+        let status = || store.turn_attempt("ann-1").unwrap().unwrap().status;
+        assert_eq!(scheduler.tick().tasks_ran, [wake.id.as_str()]);
+        assert_eq!(model.0.load(Ordering::SeqCst), 0);
+        assert_eq!(status(), TurnStatus::Pending, "nobody was told of it");
+
+        std::fs::remove_file(&hooks).unwrap();
+        clock.advance(600_000);
+        assert_eq!(scheduler.tick().tasks_ran, [wake.id.as_str()]);
+        assert_eq!(model.0.load(Ordering::SeqCst), 1);
+        assert_eq!(status(), TurnStatus::Abandoned);
     }
 
     #[test]

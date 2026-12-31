@@ -494,6 +494,8 @@ impl TurnRequest {
 pub struct TurnReport {
     /// Private bridge metadata; never part of the public reply or JSON.
     pub(crate) refusal_code: Option<String>,
+    /// A `turnStart` hook kept it from the model, which saw nothing of it.
+    pub(crate) blocked: bool,
     /// `completed`, `awaiting_approval`, `loop_broken`, `cancelled`,
     /// `budget_exceeded`, `timed_out`, `duplicate`, `in_progress`, `refused` or `abandoned`.
     pub status: String,
@@ -2655,6 +2657,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
 fn report(key: &str, status: &str, text: &str) -> TurnReport {
     TurnReport {
         refusal_code: None,
+        blocked: false,
         status: status.into(),
         text: text.into(),
         steps: 0,
@@ -7772,6 +7775,7 @@ impl Daemon {
             let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
             let mut report = self.render(key, ouro_core::turn::blocked_turn(&reason), 0);
             report.undelivered_guidance = undelivered;
+            report.blocked = true;
             return Ok(self.finish(&cfg, report));
         }
         if !private_notice {
