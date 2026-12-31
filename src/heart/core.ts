@@ -1335,14 +1335,15 @@ function privateReturnAckLeakError(answer: string | undefined, heldTokens: Reado
 function claimsPrivateReturnQueued(answer: string | undefined): boolean {
   if (!answer) return false
   const normalized = answer.toLowerCase()
+  if (/\b(?:can't|cannot|won't|will not)\s+(?:promise|claim|say|guarantee|return|queue)\b/.test(normalized)) return false
   return /\b(queued|queue|will return|return when|when .*complete|when .*completes|private pass|private runtime completes|inner dialog completes|later)\b/.test(normalized)
     && /\b(private|inner|return|queued|later)\b/.test(normalized)
 }
 
-/** For a turn with no `ponder`, as every guest's is: nothing it says is queued will ever run, so it must answer now. */
-function nothingQueuedThisTurn(canAwait: boolean): string {
+/** For a step without `ponder`: answer now, but allow for a later step to reopen it. */
+function nothingQueuedThisStep(canAwait: boolean): string {
   const wait = canAwait ? " or file await_condition if something has to happen first;" : ""
-  return `this turn can't queue private work, so nothing was queued. say what you can do for them now, or plainly that you can't do it;${wait} then settle without saying it is queued.`
+  return `no private work was queued. say what you can do for them now, or plainly that you can't do it;${wait} if a later step offers ponder, create its packet before promising a private return; then settle without saying it is queued.`
 }
 
 /** "(or a, b)" from the ways to end this turn that it was really offered, or nothing when there are none. */
@@ -1355,14 +1356,14 @@ function privateReturnMissingPonderError(input: {
   latestUserRequest: string
   answer: string | undefined
   sawPonder: boolean
-  /** What a turn with no `ponder` is told, or null for a turn that has it. */
+  /** What a step without `ponder` is told, or null for a step that has it. */
   withoutPonder: string | null
 }): string | null {
   if (input.sawPonder) return null
   if (!looksLikePrivateReturnRequest(input.latestUserRequest)) return null
   if (!claimsPrivateReturnQueued(input.answer)) return null
   if (input.withoutPonder !== null) return input.withoutPonder
-  return "private-return acknowledgement claimed work was queued, but no ponder packet was created this turn. Call ponder(action=create, ...) first so the return has a packet, return obligation, and private-runtime wake; then settle with only a queued acknowledgement. If you cannot create the packet, ask a blocking clarification without saying it is queued."
+  return "private-return acknowledgement claimed work was queued, but no ponder packet was created this turn. If ponder is available on your next step, call ponder(action=create, ...) first so the return has a packet, return obligation, and private-runtime wake; then settle with only a queued acknowledgement. If it is not available, do not call it or claim the work is queued: answer honestly now. If a later step offers ponder, create its packet before promising a private return."
 }
 
 function activeReturnObligationId(agentName: string, obligationId: string | undefined): string | null {
@@ -2237,13 +2238,16 @@ async function runCountedTurn(
   // a hard no-tool guard: a text-only "queued" acknowledgement is false unless
   // a ponder packet created the return obligation in this turn.
   let noToolCallRetries = 0;
-  // A turn without ponder can't do what the private-return refusal is for, and its wording match is loose ("later" is
-  // enough), so it is told once and never on the last step: after that the person gets the answer as written.
+  // The wording match is loose ("later" is enough), so a step without ponder is corrected once; after that the answer goes out.
   let toldNothingQueued = false;
-  const privateReturnRefusal = (answer: string, withoutPonder: string | null): string | null =>
-    withoutPonder !== null && (toldNothingQueued || stepReportIteration !== null)
-      ? null
-      : privateReturnMissingPonderError({ latestUserRequest: latestUserMessageText(messages), answer, sawPonder, withoutPonder })
+  const privateReturnRefusal = (answer: string, withoutPonder: string | null): string | null => {
+    if (withoutPonder !== null && toldNothingQueued) return null
+    const refusal = privateReturnMissingPonderError({ latestUserRequest: latestUserMessageText(messages.slice(0, turnStartLength)), answer, sawPonder, withoutPonder })
+    if (refusal !== null && withoutPonder !== null && stepReportIteration !== null) {
+      stepReportIteration = providerIterations + 1
+    }
+    return refusal
+  }
   const NO_TOOL_CALL_MAX_RETRIES = 2;
   let unresolvedHistoricalEffects: HistoricalFailedEffect[] = [];
   let historicalToolFailureRetries = 0;
@@ -2655,10 +2659,8 @@ async function runCountedTurn(
       ? []
       : ordinaryActiveTools;
     const candidateToolNames = new Set(candidateActiveTools.map((tool) => tool.function.name))
-    const offersPonder = candidateToolNames.has("ponder")
     // await_condition usually waits behind find_tools, but calling it by name works, so ask the full list.
-    const nothingQueued = nothingQueuedThisTurn(scopedOrdinaryActiveTools.some((tool) => tool.function.name === "await_condition"))
-    const withoutPonder = offersPonder ? null : nothingQueued
+    const nothingQueued = nothingQueuedThisStep(scopedOrdinaryActiveTools.some((tool) => tool.function.name === "await_condition"))
     turnTally.offer(candidateActiveTools, deferralPool, ordinaryDefinitionsByName)
     budgetNoteToolNames = candidateToolNames
     const unadvertisedRequiredTool = requiredToolCallNames.find((name) => !candidateToolNames.has(name))
@@ -2680,6 +2682,8 @@ async function runCountedTurn(
         : forcedHistoricalToolNames.has(tool.function.name))
       : candidateActiveTools
     const activeToolNames = new Set(activeTools.map((tool) => tool.function.name));
+    const offersPonder = activeToolNames.has("ponder")
+    const withoutPonder = offersPonder ? null : nothingQueued
     const steeringFollowUps = options?.drainSteeringFollowUps?.() ?? [];
     if (steeringFollowUps.length > 0) {
       const hasSupersedingFollowUp = steeringFollowUps.some((followUp) => followUp.effect === "clear_and_supersede");
