@@ -310,8 +310,9 @@ pub(crate) fn find(
     key: &str,
     history: &mut Vec<Message>,
 ) -> ouro_arc::Result<Found> {
-    // Read by every attempt, so that none finds what was noted before an earlier one.
-    let let_go = store.take_let_go(key)?;
+    // Read by every attempt, so that none finds what was noted before an earlier one. It only
+    // chooses the words, so a turn goes on without it.
+    let let_go = store.take_let_go(key).unwrap_or(false);
     // A clean turn answers for a turn that failed on its own steps, so it leaves them out.
     let found = span(history, key).filter(|_| !req.clean_context);
     let Some((start, latest, mut end)) = found else {

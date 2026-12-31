@@ -74,7 +74,7 @@ fn let_go(bundle: &Path) {
     let said = match ControlClient::from_descriptor(&desc).let_go(STEPS_END) {
         Ok(answer) => steps_ended(&answer),
         Err(why) => Some(format!(
-            "The turns that run are cut off, since the daemon could not let them finish a step: {why}"
+            "Any turn still running is cut off, since the daemon could not let it finish a step: {why}"
         )),
     };
     if let Some(said) = said {
@@ -462,11 +462,7 @@ impl Restart<'_> {
         // while it downloads; with none answering, nobody should wait for that.
         if (self.started)() > 0 {
             (self.prepare)();
-            // Another one may have come up while that was fetched, and has nothing to let go for.
             let before = (self.started)();
-            if before > old {
-                return Ok(service.target());
-            }
             (self.let_go)();
             // It ended by itself, as when this process was held up for long, and launchd has
             // started the next one: stopping that would cut off the turns it goes on with.

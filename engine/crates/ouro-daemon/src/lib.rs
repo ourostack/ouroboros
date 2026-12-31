@@ -7480,6 +7480,10 @@ impl Daemon {
                 ])),
             )
         };
+        let active_tools: Arc<dyn ToolExecutor> = Arc::new(hands::last_calls::LastCalls {
+            tools: active_tools,
+            leaving: self.leaving.clone(),
+        });
         if cut_off.is_some() {
             resume::restore_imessage_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
@@ -8364,11 +8368,11 @@ impl Daemon {
         let approved = checkpoint
             .as_ref()
             .filter(|cp| answer.approved && cp.stage.is_pending());
+        // The next daemon takes the answer, rather than this one starting what the stop cuts off.
+        if self.leaving.is_cancelled() && !cancel.is_cancelled() {
+            return early_err(DaemonError::ApprovalStillWaits);
+        }
         let active_tools = match approved {
-            // The next daemon runs the call, rather than this one starting what the stop cuts off.
-            Some(_) if self.leaving.is_cancelled() && !cancel.is_cancelled() => {
-                return early_err(DaemonError::ApprovalStillWaits);
-            }
             Some(cp) => {
                 let ready = hands::approved_call::once_started(
                     &self.mcp_tools,
@@ -8783,8 +8787,15 @@ mod approval_durability_tests {
             actor_trust: Trust::Family,
         };
         daemon.let_turns_go();
-        let said = daemon.resume_approval(&answer, "sess-late", LaneName::Outward, model, |_| {});
-        assert!(matches!(said, Err(DaemonError::ApprovalStillWaits)));
+        for approved in [true, false] {
+            let answer = ApprovalAnswer {
+                approved,
+                ..answer.clone()
+            };
+            let outward = LaneName::Outward;
+            let said = daemon.resume_approval(&answer, "sess-late", outward, model.clone(), |_| {});
+            assert!(matches!(said, Err(DaemonError::ApprovalStillWaits)));
+        }
         assert_eq!(runs.load(Ordering::SeqCst), 0);
         assert_eq!(daemon.turns_unsettled(None), 0);
         let store = daemon.arc_store().unwrap();

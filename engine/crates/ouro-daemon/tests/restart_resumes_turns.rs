@@ -344,15 +344,18 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
     }
 }
 
+#[cfg(unix)]
 /// Notes what it is told, then stays in the call until it may return. One in `kitchen` never does.
 struct GatedNote(PathBuf, Arc<(Mutex<(usize, bool)>, Condvar)>);
 
+#[cfg(unix)]
 impl GatedNote {
     fn new(root: &Path) -> Self {
         Self(root.join("notes.txt"), Arc::default())
     }
 }
 
+#[cfg(unix)]
 /// Waits until `calls` calls run.
 fn in_call(gate: &(Mutex<(usize, bool)>, Condvar), calls: usize) {
     let (state, changed) = gate;
@@ -361,12 +364,14 @@ fn in_call(gate: &(Mutex<(usize, bool)>, Condvar), calls: usize) {
     assert!(!waited.unwrap().1.timed_out(), "the calls never began");
 }
 
+#[cfg(unix)]
 /// Lets the calls return.
 fn open(gate: &(Mutex<(usize, bool)>, Condvar)) {
     gate.0.lock().unwrap().1 = true;
     gate.1.notify_all();
 }
 
+#[cfg(unix)]
 impl ToolExecutor for GatedNote {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         NoteTool(self.0.clone(), Arc::new(Stuck(None))).descriptors()
@@ -384,12 +389,16 @@ impl ToolExecutor for GatedNote {
     }
 }
 
+#[cfg(unix)]
 /// What a daemon that lets go prints before what it answered.
 const LET_GO_SAID: &str = "let go: ";
+#[cfg(unix)]
 const LATE: &str = "mcp-v1:late:1";
+#[cfg(unix)]
 /// Long enough for the other call to be saved on a busy machine. The test waits it out.
 const LET_GO_WITHIN: Duration = Duration::from_secs(15);
 
+#[cfg(unix)]
 /// Runs the helper `named` on `root` until it ends, and answers what it said when it let go.
 fn let_go_by(named: &str, root: &Path) -> Value {
     let mut leaving = Command::new(std::env::current_exe().unwrap())
@@ -407,6 +416,7 @@ fn let_go_by(named: &str, root: &Path) -> Value {
     serde_json::from_str(&said.expect("the helper let go")).unwrap()
 }
 
+#[cfg(unix)]
 /// Re-entered by the test below: a daemon asked to let go while one call is about to return and
 /// another never does, and asked something new after that. It then ends as if it was killed.
 #[test]
@@ -452,6 +462,7 @@ fn daemon_that_lets_go() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn a_daemon_that_lets_go_finishes_steps_and_the_next_one_goes_on_from_them() {
     let dir = tempfile::tempdir().unwrap();
@@ -498,6 +509,7 @@ fn a_daemon_that_lets_go_finishes_steps_and_the_next_one_goes_on_from_them() {
     assert!(!told("late").contains(cut) && !told("late").contains(whole));
 }
 
+#[cfg(unix)]
 /// Re-entered by the test below: a daemon asked to let go in the middle of a chat turn's call.
 #[test]
 #[ignore = "child-process helper; run by the test below"]
@@ -549,6 +561,7 @@ fn daemon_that_lets_go_of_a_chat() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn a_chat_turn_that_was_let_go_is_answered_once_by_the_next_daemon() {
     let dir = tempfile::tempdir().unwrap();

@@ -6,6 +6,7 @@ pub(crate) mod approved_call;
 pub(crate) mod chat_history;
 pub mod desk;
 mod friction_issue;
+pub(crate) mod last_calls;
 pub mod mcp_client;
 pub mod memory_tools;
 pub mod messages;
