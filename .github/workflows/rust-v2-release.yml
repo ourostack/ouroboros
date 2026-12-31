@@ -540,8 +540,14 @@ jobs:
             if [ "${b##*/}" = ouro-v2 ]; then
               ENTITLEMENTS=(--entitlements "$GITHUB_WORKSPACE/engine/crates/ouro-cli/ouro-v2.entitlements")
             fi
-            codesign --force --options runtime ${ENTITLEMENTS[@]+"${ENTITLEMENTS[@]}"} --timestamp --identifier "bot.ouro.${b##*/}" \
-              --sign "Developer ID Application: Ari Mendelow (743GT2AJ24)" "$b"
+            # Apple's timestamp server doesn't always answer, and a Mac takes most of an hour to come again.
+            for pause in 10 30 60 stop; do
+              codesign --force --options runtime ${ENTITLEMENTS[@]+"${ENTITLEMENTS[@]}"} --timestamp --identifier "bot.ouro.${b##*/}" \
+                --sign "Developer ID Application: Ari Mendelow (743GT2AJ24)" "$b" && break
+              [ "$pause" != stop ] || exit 1
+              echo "Signing $b failed; trying again in $pause seconds."
+              sleep "$pause"
+            done
             codesign --verify --strict "$b"
             codesign -d -r- "$b" 2>/dev/null | tee "$RUNNER_TEMP/requirement.txt"
             grep -qxF "designated => identifier \"bot.ouro.${b##*/}\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"743GT2AJ24\"" "$RUNNER_TEMP/requirement.txt"
