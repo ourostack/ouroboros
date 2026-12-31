@@ -525,14 +525,23 @@ impl Cards {
         going: &HashSet<String>,
     ) -> Vec<String> {
         let agreed = agreed(body);
+        let steps = self.steps(root, body);
+        let mut seen = HashSet::new();
         let mut notes = Vec::new();
-        for step in self.steps(root, body) {
-            let (was, is) = (before(&step.text), agreed(&step.text));
-            let linked = !body["steps"][step.number - 1]["keptBy"].is_null();
-            let Some(row) = step.row.filter(|_| was != is || (linked && !is)) else {
+        // Several parts can share a row, so each row gets one answer for all of them.
+        for row in steps.iter().filter_map(|step| step.row.as_ref()) {
+            if !seen.insert(&row.id) {
                 continue;
-            };
-            let Some((card, id)) = row.id.split_once('#') else {
+            }
+            let parts = steps
+                .iter()
+                .filter(|step| step.row.as_ref().is_some_and(|r| r.id == row.id));
+            let (go, held): (Vec<_>, Vec<_>) = parts.partition(|step| agreed(&step.text));
+            let changed = go.iter().any(|step| !before(&step.text))
+                || held.iter().any(|step| {
+                    before(&step.text) || !body["steps"][step.number - 1]["keptBy"].is_null()
+                });
+            let Some((card, id)) = row.id.split_once('#').filter(|_| changed) else {
                 continue;
             };
             let line = notice(id);
@@ -542,10 +551,22 @@ impl Cards {
             if !noticed || matches!(&row.state, RowState::Recorded(state) if finished(state)) {
                 continue;
             }
-            notes.push(if is {
+            let numbers = |steps: &[&Step]| {
+                let numbers: Vec<_> = steps.iter().map(|step| step.number.to_string()).collect();
+                numbers.join(", ")
+            };
+            notes.push(if held.is_empty() {
                 format!(
                     "{} has a go. If its card says otherwise, correct that through Desk",
                     row.id
+                )
+            } else if !go.is_empty() {
+                format!(
+                    "{} has a go for step_number {}, and none for step_number {}. Say on its card, \
+                     through Desk, which part of it to leave for now",
+                    row.id,
+                    numbers(&go),
+                    numbers(&held)
                 )
             } else if going.contains(&row.id) {
                 format!(
