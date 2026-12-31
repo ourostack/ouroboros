@@ -234,6 +234,7 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         thread: to.in_reply_to.clone(),
         streams: chat.is_some_and(|(_, streams, _)| *streams),
         wrote: false,
+        tried: false,
     })
 }
 
@@ -590,10 +591,13 @@ impl Delivered {
     }
 }
 
-/// Has a turn that goes on know it already wrote to the chat it answers, if `sent` says so.
-fn wrote_already(cfg: &mut TurnConfig, sent: &[Delivered]) {
+/// Has a turn that goes on know whether its `earlier` steps wrote, or tried to write, to the chat
+/// it answers.
+fn wrote_already(cfg: &mut TurnConfig, earlier: &[&[Message]]) {
     if let Some(w) = &mut cfg.waiting {
-        w.wrote = (sent.iter()).any(|d| d.is_to(&w.sense, &w.conversation_id));
+        let mut sent = earlier.iter().flat_map(|steps| deliveries(steps));
+        w.wrote = sent.any(|d| d.is_to(&w.sense, &w.conversation_id));
+        w.tried = earlier.iter().any(|steps| w.tried_in(steps));
     }
 }
 
@@ -7422,7 +7426,7 @@ impl Daemon {
         };
         if cut_off.is_some() {
             resume::restore_imessage_calls(&history, key, &cfg);
-            wrote_already(&mut cfg, &resume::delivered(&history, key));
+            wrote_already(&mut cfg, &resume::steps_of(&history, key));
             if let (Some(w), Some(wait)) = (&mut cfg.waiting, resume::waited(&history, key)) {
                 w.wait = wait;
             }
@@ -8207,7 +8211,7 @@ impl Daemon {
         if let Some(w) = &mut cfg.waiting {
             w.thread = None;
         }
-        wrote_already(&mut cfg, &deliveries(&history[opened..]));
+        wrote_already(&mut cfg, &[&history[opened..]]);
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
             model,
@@ -10456,6 +10460,26 @@ mod waiting_tests {
             waiting(&unnamed, 0).unwrap().who.as_deref(),
             Some("The person")
         );
+    }
+
+    /// The words of a send that failed may have arrived, so a turn that goes on knows it was tried.
+    #[test]
+    fn a_turn_that_goes_on_knows_an_unconfirmed_send_was_tried_here() {
+        let told = |chat: &str, answer: &str, failed: bool| {
+            let input = json!({"sense": "imessage", "conversation_id": chat, "text": "At six"});
+            let earlier = [
+                Message::assistant(vec![ContentBlock::tool_use("id", "send_message", input)]),
+                Message::user(vec![ContentBlock::tool_result("id", answer, failed)]),
+            ];
+            let mut cfg = TurnConfig::new("b", "imessage:chat-1", "outward", "m");
+            cfg.waiting = waiting(&dm("imessage"), 0);
+            wrote_already(&mut cfg, &[&earlier[..]]);
+            let w = cfg.waiting.unwrap();
+            (w.wrote, w.tried)
+        };
+        let unconfirmed = "iMessage delivery unconfirmed. Do not resend.";
+        assert_eq!(told("chat-1", unconfirmed, true), (false, true));
+        assert_eq!(told("chat-2", unconfirmed, true), (false, false));
     }
 
     #[test]

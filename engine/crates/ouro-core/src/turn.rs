@@ -5925,6 +5925,9 @@ fn drive(
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
     let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
+    // Whether it tried to, even if that failed: the words may have arrived all the same.
+    let mut tried = (cfg.waiting.as_ref())
+        .is_some_and(|w| w.tried || w.tried_in(&history[history.len().saturating_sub(2)..]));
     // An earlier attempt's word that its steps don't time.
     if let Some(wait) = wait.as_mut().filter(|_| wrote) {
         wait.replied |= wait.last_word_ms.is_none();
@@ -5999,8 +6002,10 @@ fn drive(
         {
             let sent = if wrote {
                 "send_message reported success for this chat earlier in this turn; that alone does not say whether the question was answered."
+            } else if tried {
+                "No send_message has reported success for this chat in this turn."
             } else {
-                "No send_message has reported success for this chat in this turn, and an answer doesn't need it: what you write as your final text is sent to this chat."
+                "No send_message has reported success for this chat in this turn. To answer in the main chat, write the answer as your final text, which is sent there. A message headed `replying to` gets its answer in its thread, with send_message and in_reply_to."
             };
             rest.description = format!("{sent} {}", rest.description);
         }
@@ -6383,6 +6388,7 @@ fn drive(
                 ran_tool = true;
                 if let (Some(w), Some(wait)) = (&cfg.waiting, &mut wait) {
                     let now = deps.clock.now_ms();
+                    tried |= calls.iter().any(|call| w.reaches_them(call));
                     if spoke_to(w, &calls, &results) {
                         wait.wrote(now);
                         wrote = true;
