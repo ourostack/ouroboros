@@ -9,8 +9,8 @@
 use crate::patience::{PATIENCE as WAIT, until as wait_for};
 use ouro_arc::OWED_REPLAY_PREFIX;
 use ouro_core::{
-    CancelToken, Clock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StopReason,
+    CancelToken, Clock, ContentBlock as Block, ManualClock, Message, ModelError, ModelEvent,
+    ModelExecutor, ModelRequest, ModelStream, StopReason,
 };
 use ouro_daemon::{Daemon, DaemonTurnRunner, ensure_sense_token, host_config_from_daemon};
 use ouro_mind::LaneName;
@@ -35,6 +35,7 @@ const JUNO: &str = "+15550100200";
 const GROUP: &str = "chat-book-club";
 const THEO_CHAT: &str = "chat-theo";
 const POISON: &str = "POISONED-STORED-ITEM";
+const NOTE: &str = "On it, one moment.";
 const ANSWER: &str = "Sorry Juno, I'm here now: yes, Thursday works for the reading list.";
 
 fn write(root: &Path, rel: &str, text: &str) {
@@ -109,6 +110,8 @@ fn seen(req: &ModelRequest) -> String {
 /// The provider, as each build meets it.
 struct Provider {
     fixed: bool,
+    /// What this build sends the group with `send_message` before anything else.
+    sends: Option<&'static str>,
     requests: Mutex<Vec<String>>,
 }
 
@@ -116,6 +119,27 @@ impl ModelExecutor for Provider {
     fn complete(&self, r: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         let text = seen(r);
         self.requests.lock().unwrap().push(text.clone());
+        // The broken build says it once. The fixed one says it whatever it is shown.
+        let results = (r.messages.last().iter().flat_map(|m| &m.content))
+            .any(|b| matches!(b, Block::ToolResult { .. }));
+        let done = |words: &str| match self.fixed {
+            true => results,
+            false => text.contains(words),
+        };
+        if let Some(words) = self.sends.filter(|words| !done(words)) {
+            let note = json!({"sense": "imessage", "conversation_id": GROUP, "text": words});
+            return Ok(Box::new(
+                vec![
+                    Ok(ModelEvent::Block(Block::tool_use(
+                        "note",
+                        "send_message",
+                        note,
+                    ))),
+                    Ok(ModelEvent::Stop(StopReason::ToolUse)),
+                ]
+                .into_iter(),
+            ));
+        }
         // The broken build gets nothing through in the group: the poisoned history is refused,
         // and (as before #2763) so is anything it tries instead.
         if !self.fixed && (text.contains(POISON) || text.contains("chat: group (Book club)")) {
@@ -140,6 +164,8 @@ impl ModelExecutor for Provider {
 
 #[derive(Default)]
 struct Outbox {
+    /// Whether iMessage never says that a message arrived.
+    unconfirmed: std::sync::atomic::AtomicBool,
     sent: Mutex<Vec<(String, String)>>,
     /// Runs before the next send, which is then refused as by a paused sense.
     pauses: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -158,7 +184,10 @@ impl SenseHandler for Outbox {
         sent.push((p.conversation_id, p.text));
         Ok(DeliveryReceipt {
             external_message_id: format!("imsg-{}", sent.len()),
-            delivered_at: 1_000,
+            delivered_at: match self.unconfirmed.load(std::sync::atomic::Ordering::SeqCst) {
+                true => ouro_sense_sdk::DELIVERY_UNCONFIRMED,
+                false => 1_000,
+            },
             other_message_ids: vec![],
         })
     }
@@ -195,6 +224,17 @@ struct Running {
 }
 
 fn start(root: &Path, build: &str, fixed: bool, now_ms: u64) -> Running {
+    start_with(root, build, fixed, None, Arc::default(), now_ms)
+}
+
+fn start_with(
+    root: &Path,
+    build: &str,
+    fixed: bool,
+    sends: Option<&'static str>,
+    outbox: Arc<Outbox>,
+    now_ms: u64,
+) -> Running {
     let clock = Arc::new(ManualClock::new(now_ms));
     let daemon = Arc::new(
         Daemon::open(root)
@@ -203,6 +243,7 @@ fn start(root: &Path, build: &str, fixed: bool, now_ms: u64) -> Running {
     );
     let provider = Arc::new(Provider {
         fixed,
+        sends,
         requests: Mutex::default(),
     });
     // As `build_sense_host` builds it, on the build named.
@@ -222,8 +263,8 @@ fn start(root: &Path, build: &str, fixed: bool, now_ms: u64) -> Running {
         clock: daemon.clock(),
         telemetry: Arc::new(ouro_core::telemetry::MemorySink::default()),
     });
+    daemon.attach_sense_host(host.clone());
     let (_, token) = ensure_sense_token(root, "imessage").unwrap();
-    let outbox = Arc::new(Outbox::default());
     let h = host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (plugin_end, host_end) = duplex();
@@ -280,6 +321,7 @@ impl Running {
     fn stop(self) {
         self.plugin.shutdown();
         self.host.shutdown();
+        self.daemon.detach_sense_host();
     }
 
     fn requests(&self) -> Vec<String> {
@@ -371,6 +413,90 @@ fn the_group_is_answered_once_the_fixed_build_starts_with_no_new_message() {
     let last = d.requests().last().unwrap().clone();
     let this_turn = last.rsplit("time_utc:").next().unwrap();
     assert!(!this_turn.contains("owed answers"), "{this_turn}");
+    d.stop();
+}
+
+/// A try sent something with `send_message` and then failed. The next build is shown those words,
+/// and whether they are known to have arrived, and gives the answer. Here the model says its answer
+/// whatever it is shown, and one that may be there already isn't sent a second time.
+#[test]
+fn what_a_failed_try_sent_is_shown_to_the_next_build() {
+    for (sent, unconfirmed, on_replay) in [
+        (NOTE, false, false),
+        (NOTE, true, false),
+        (NOTE, false, true),
+        (ANSWER, false, false),
+        (ANSWER, true, false),
+        (ANSWER, true, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let mut now = T15;
+        if on_replay {
+            let d = start(&root, "older", false, now);
+            d.writes(GROUP, JUNO, "e1", "Does Thursday work?");
+            assert!(d.outbox.to(GROUP).is_empty());
+            d.stop();
+            now += HOUR;
+        }
+        let outbox = Arc::new(Outbox::default());
+        let lost = &outbox.unconfirmed;
+        lost.store(unconfirmed, std::sync::atomic::Ordering::SeqCst);
+        let d = start_with(&root, "broken", false, Some(sent), outbox, now);
+        if !on_replay {
+            d.writes(GROUP, JUNO, "e1", "Does Thursday work?");
+        }
+        wait_for("something sent", || !d.outbox.to(GROUP).is_empty());
+        assert!(d.host.wait_idle(WAIT));
+        assert_eq!(d.outbox.to(GROUP), [sent]);
+        d.stop();
+
+        let d = start(&root, "fixed", true, now + HOUR);
+        let owed_turn = || {
+            let mut requests = d.requests().into_iter();
+            requests.find(|r| r.contains("[harness: owed]"))
+        };
+        wait_for("another try", || owed_turn().is_some());
+        assert!(d.host.wait_idle(WAIT));
+        let again = d.outbox.to(GROUP);
+        match sent {
+            NOTE => assert_eq!(again, [ANSWER]),
+            _ => assert!(again.is_empty(), "said twice: {again:?}"),
+        }
+        // Repeating what it had sent isn't choosing silence: that may have been only a promise.
+        let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+        let owed = store.owed_inbound(0).unwrap().len();
+        assert_eq!(owed, usize::from(sent == ANSWER));
+        let brief = owed_turn().unwrap();
+        let shown = format!("before it failed: \\\"{sent}\\\"");
+        assert!(brief.contains(&shown), "{brief}");
+        let doubt = format!("{shown} (it may not have arrived");
+        assert_eq!(brief.contains(&doubt), unconfirmed, "{brief}");
+        assert_eq!(brief.contains("Do not resend"), unconfirmed, "{brief}");
+        d.stop();
+    }
+}
+
+/// The next build is shown that its whole answer arrived, and still sends it with `send_message`.
+/// The person gets it once.
+#[test]
+fn an_answer_that_arrived_is_not_sent_again_with_the_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = start_with(&root, "broken", false, Some(ANSWER), Arc::default(), T15);
+    d.writes(GROUP, JUNO, "e1", "Does Thursday work?");
+    assert_eq!(d.outbox.to(GROUP), [ANSWER]);
+    d.stop();
+
+    let now = T15 + HOUR;
+    let d = start_with(&root, "fixed", true, Some(ANSWER), Arc::default(), now);
+    let refused = || {
+        let mut requests = d.requests().into_iter();
+        requests.any(|r| r.contains("your earlier try at this message already sent these words"))
+    };
+    wait_for("the tool's answer", refused);
+    assert!(d.host.wait_idle(WAIT));
+    assert!(d.outbox.to(GROUP).is_empty(), "said twice");
     d.stop();
 }
 
