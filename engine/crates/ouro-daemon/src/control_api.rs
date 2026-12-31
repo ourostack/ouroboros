@@ -134,6 +134,15 @@ impl DaemonDescriptor {
     /// Keep a new daemon from publishing a replacement between the comparison and removal.
     #[cfg(windows)]
     pub fn remove_if_current(&self, root: &Path) -> std::io::Result<()> {
+        self.remove_if_current_with(root, |path| std::fs::remove_file(path))
+    }
+
+    #[cfg(windows)]
+    fn remove_if_current_with(
+        &self,
+        root: &Path,
+        remove: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         let path = Self::path_for(root);
         match path.try_exists() {
             Ok(false) => return Ok(()),
@@ -156,7 +165,7 @@ impl DaemonDescriptor {
             }
             return Err(std::io::Error::other("the daemon record changed"));
         }
-        if let Err(error) = std::fs::remove_file(&path)
+        if let Err(error) = remove(&path)
             && path.try_exists()?
         {
             return Err(error);
@@ -3518,11 +3527,52 @@ mod tests {
             assert!(desc.remove_if_current(dir.path()).is_err());
             drop(starting);
             assert_eq!(read_descriptor(dir.path()), Some(desc.clone()));
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                let _held = std::fs::File::options()
+                    .read(true)
+                    // Share reads and writes, but not deletion.
+                    .share_mode(1 | 2)
+                    .open(DaemonDescriptor::path_for(dir.path()))
+                    .unwrap();
+                let error = desc.remove_if_current(dir.path()).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(32));
+                assert_eq!(read_descriptor(dir.path()), Some(desc.clone()));
+            }
         }
         remove_descriptor(dir.path(), 8);
         assert_eq!(read_descriptor(dir.path()), Some(desc));
         remove_descriptor(dir.path(), 7);
         assert_eq!(read_descriptor(dir.path()), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_accepts_a_record_removed_while_its_file_is_still_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let desc = DaemonDescriptor {
+            pid: 7,
+            addr: "127.0.0.1:1".into(),
+            token: "t".into(),
+            agent: "keeper".into(),
+            started_at_ms: T0,
+            windows_process: None,
+            sense_socket: None,
+            sense_socket_id: None,
+        };
+        let path = write_descriptor(dir.path(), &desc).unwrap();
+        let held = std::fs::File::open(&path).unwrap();
+        desc.remove_if_current_with(dir.path(), |path| {
+            // The daemon deletes it after down checked ownership but before down deletes it.
+            std::fs::remove_file(path).unwrap();
+            let error = std::fs::remove_file(path).unwrap_err();
+            assert!(!path.try_exists().unwrap());
+            Err(error)
+        })
+        .unwrap();
+        assert!(held.metadata().unwrap().len() > 0);
+        assert!(!path.try_exists().unwrap());
+        desc.remove_if_current(dir.path()).unwrap();
     }
 
     #[test]

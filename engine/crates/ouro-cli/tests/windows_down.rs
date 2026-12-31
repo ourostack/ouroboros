@@ -1,7 +1,8 @@
-use ouro_daemon::DaemonDescriptor;
+use ouro_daemon::{ControlClient, DaemonDescriptor, read_descriptor};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn bundle(dir: &Path) -> PathBuf {
     let root = dir.join("held.ouro");
@@ -32,6 +33,15 @@ impl Drop for DownGuard {
 
 #[test]
 fn down_succeeds_when_the_daemon_removes_its_open_record() {
+    down_with_open_record(false);
+}
+
+#[test]
+fn down_succeeds_after_the_daemon_has_deleted_its_still_open_record() {
+    down_with_open_record(true);
+}
+
+fn down_with_open_record(removed_before_down: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let root_text = root.to_str().unwrap();
@@ -49,12 +59,25 @@ fn down_succeeds_when_the_daemon_removes_its_open_record() {
     let _guard = DownGuard(root.clone());
     let descriptor_path = DaemonDescriptor::path_for(&root);
     let held_open = std::fs::File::open(&descriptor_path).unwrap();
+    if removed_before_down {
+        let desc = read_descriptor(&root).unwrap();
+        ControlClient::from_descriptor(&desc).shutdown().unwrap();
+        let deadline = Instant::now() + ControlClient::DEFAULT_READ_TIMEOUT;
+        while descriptor_path.try_exists().unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "daemon did not remove its record"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     let down = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
         .args(["down", "--bundle", root_text, "--json"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
+    assert!(held_open.metadata().unwrap().len() > 0);
     drop(held_open);
 
     assert!(
@@ -64,6 +87,9 @@ fn down_succeeds_when_the_daemon_removes_its_open_record() {
         String::from_utf8_lossy(&down.stderr)
     );
     let result: Value = serde_json::from_slice(&down.stdout).unwrap();
-    assert_eq!(result["data"]["was_running"], true, "{result}");
+    assert_eq!(
+        result["data"]["was_running"], !removed_before_down,
+        "{result}"
+    );
     assert!(!descriptor_path.exists());
 }
