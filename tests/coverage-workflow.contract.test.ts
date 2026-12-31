@@ -41,6 +41,7 @@ describe("coverage workflow contract", () => {
       .flatMap(jobsIn)
       .filter(({ job }) => !job.includes(onlyOnPush.test(job) ? "runs-on: ubuntu-26.04\n" : queueAndMain))
     expect(outsideTheLine.map(({ name }) => name)).toEqual([
+      "coverage.yml integration-windows-friends", // needs Windows
       "coverage.yml integration-eval-sandbox", // needs ubuntu-24.04
       "coverage.yml trust-canary", // runs only on the schedule
     ])
