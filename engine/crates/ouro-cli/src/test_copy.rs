@@ -31,12 +31,20 @@ pub(crate) fn mark(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// What a real agent leaves in its folder and a clone doesn't bring: v2's store, which every build
+/// has kept, and v1's conversations. A test copy's own store comes after its mark.
+const USED: [&str; 2] = ["state/ouro.db", "state/sessions"];
+
 fn not_yet_real(root: &Path) -> io::Result<()> {
     let root = root.canonicalize()?;
-    if Start::was_real(&root)? || root.join("state/copies.git").try_exists()? {
-        return Err(io::Error::other(
-            "a real copy has already run in this folder",
-        ));
+    let mut real = Start::was_real(&root)? || root.join("state/copies.git").try_exists()?;
+    if !real && !is_marked(&root)? {
+        for used in USED {
+            real |= root.join(used).try_exists()?;
+        }
+    }
+    if real {
+        return Err(io::Error::other("an agent has already used this folder"));
     }
     Ok(())
 }

@@ -849,6 +849,15 @@ fn doctor_finds_a_sibling_without_notes_until_down_confirms_its_stop() {
     assert!(back["local_copies"][0]["stopped_ms"].is_null());
     assert_eq!(run(&home, &root, &["down"])["ok"], true);
     assert!(copy.daemon.take().unwrap().wait().unwrap().success());
+
+    // An agent last run by a build that kept no start records.
+    std::fs::remove_dir_all(home.join(".ouro-cli/copies")).unwrap();
+    assert!(!root.join("state/copies.git").exists());
+    assert_eq!(
+        run(&home, &root, &["up", "--test-copy"])["error"]["code"],
+        "test_copy"
+    );
+    assert!(!root.join("state/test-copy").exists());
 }
 
 #[test]
@@ -916,16 +925,18 @@ fn test_copy_never_connects_senses_publishes_notes_or_runs_a_turn() {
 }
 
 #[test]
-fn a_test_copy_starts_however_long_its_path_is() {
+fn a_test_copy_starts_and_starts_again_however_long_its_path_is() {
     let dir = tempfile::tempdir().unwrap();
     let world = dir.path().join("a-long-folder-name-".repeat(6));
     std::fs::create_dir(&world).unwrap();
     private_remote(&world);
     let mut copy = Machine::new(&world, "test", "test");
-    copy.start_with(&["--test-copy"]);
     let (home, root) = (copy.home.clone(), copy.root());
-    assert_eq!(run(&home, &root, &["down"])["ok"], true);
-    assert!(copy.daemon.take().unwrap().wait().unwrap().success());
+    for _again in 0..2 {
+        copy.start_with(&["--test-copy"]);
+        assert_eq!(run(&home, &root, &["down"])["ok"], true);
+        assert!(copy.daemon.take().unwrap().wait().unwrap().success());
+    }
 }
 
 #[test]
