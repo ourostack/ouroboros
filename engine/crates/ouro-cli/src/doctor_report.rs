@@ -52,6 +52,7 @@ pub(crate) fn report_in(home: Option<&Path>, daemon: &Daemon, agent: &str, probe
             sign_ins: &daemon.sign_in_context(),
         },
         &crate::doctor_build::gh_api,
+        &crate::doctor_progress::checking,
     )
 }
 
@@ -142,6 +143,9 @@ pub(super) struct ProviderChecks<'a, Offers, AskModels> {
     pub sign_ins: &'a ouro_providers::BuildContext,
 }
 
+/// [`report`] with its live calls handed in.
+/// `checking` hears each check as it starts, with what was found before it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn report_with(
     home: Option<&Path>,
     daemon: &Daemon,
@@ -153,12 +157,14 @@ pub(super) fn report_with(
         impl FnOnce(&Daemon) -> Vec<ouro_daemon::providers::LaneProbe>,
     >,
     github: crate::doctor_build::Github<'_>,
+    checking: &dyn Fn(&str, &Value),
 ) -> Value {
     let ProviderChecks {
         offers,
         ask_models,
         sign_ins,
     } = providers;
+    checking("its running daemon", &Value::Null);
     let database = database_lock(daemon.bundle().root());
     if let Some((pid, false)) = database {
         let mut data = json!({"ok": false, "database": {"pid": pid, "locked": false}});
@@ -179,6 +185,7 @@ pub(super) fn report_with(
     }
     let crate::LiveStatus { status, silent } = crate::live_status_for(daemon.bundle().root());
     let restarting = crate::auto_update::restarting_now(home);
+    checking("its bundle, senses and stuck work", &Value::Null);
     let mut data = bundle_report(daemon, status.as_ref(), restarting.as_ref());
     if let Some((pid, _)) = database {
         data["database"] = json!({"pid": pid, "locked": true});
@@ -188,6 +195,7 @@ pub(super) fn report_with(
         .map(|_| json!({"senses": {"daemon_silent": true}}));
     let live = status.as_ref().or(unasked.as_ref());
     imessage_health::extend_doctor(daemon, live, &mut data);
+    checking("its launchd job", &data);
     let update_job =
         crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), home, &mut data);
     crate::push_line_check::extend_doctor(&mut data);
@@ -197,9 +205,11 @@ pub(super) fn report_with(
         }
         crate::doctor_fix::add_findings(&mut data, &[failed]);
     }
+    checking("for updates", &data);
     add_updates(daemon, home, live, update_job, &launchd::system, &mut data);
     let held = status.as_ref().map(|s| &s["credentials_held"]);
     let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
+    checking("which models are offered", &data);
     let unoffered: Vec<_> = offers(daemon)
         .into_iter()
         .filter(|d| match d.code.as_str() {
@@ -223,6 +233,7 @@ pub(super) fn report_with(
         data["lanes"][shared.lane]["backups_share_sign_in"] = json!(shared.says());
     }
     if probe {
+        checking("where its sign-ins are kept", &data);
         let mut found = crate::doctor_custody::probe(daemon, sign_ins, &mut data);
         // After the probe opened the vault, which makes the second copy.
         if let Some(kept) = UnlockKept::find(
@@ -245,6 +256,7 @@ pub(super) fn report_with(
     }
     use ouro_daemon::senses::peers::this_kvm;
     if probe {
+        checking("that each model answers", &data);
         let probes = ask_models(daemon);
         // A model never asked for want of a credential already has that credential's finding.
         let said = |p: &LaneProbe| {
@@ -271,11 +283,13 @@ pub(super) fn report_with(
         })).collect::<Vec<_>>()});
         if let Some((_, client)) = crate::live_client_for(daemon.bundle().root()) {
             let word = agent_word(daemon.bundle().root());
+            checking("that each sense answers", &data);
             probe_senses(&mut data, &word, |id| client.ask_sense(id, "probe"));
         }
     }
     let here = ouro_core::turn::read_local_machine_id();
     use ouro_daemon::senses::peers;
+    checking("its peers", &data);
     if let Some(peers) = peers::report(
         daemon,
         here.as_deref(),
@@ -287,6 +301,7 @@ pub(super) fn report_with(
         }
         data["peers"] = peers;
     }
+    checking("its events, sync, memory and copies", &data);
     if let Some(events) = ouro_daemon::senses::events::doctor(daemon) {
         if events["ok"] == json!(false) {
             data["ok"] = json!(false);
@@ -374,6 +389,7 @@ pub(super) fn report_with(
         data["tools"]["missing"] = missing;
     }
     if cfg!(target_os = "macos") && real {
+        checking("this machine's tools", &data);
         let missing = crate::doctor_tools::missing(daemon, home);
         let one_mac =
             crate::doctor_tools::one_mac(daemon, home, status.as_ref(), &data["copies"], probe);
@@ -390,6 +406,7 @@ pub(super) fn report_with(
     if cfg!(target_os = "macos") {
         let redactor = daemon.redactor();
         let app = Path::new(crate::doctor_bluebubbles::APP);
+        checking("our fixes to BlueBubbles", &data);
         add_bluebubbles_fixes(home, app, |log| redactor.redact(log), &mut data);
     }
     let waiting = status.as_ref().map(|s| s["waiting_for_home"].clone());
@@ -397,6 +414,7 @@ pub(super) fn report_with(
         data["ok"] = json!(false);
         data["waiting"] = waiting;
     }
+    checking("its Desk and tool servers", &data);
     if !agent_cfg.desk {
         data["desk"] = json!({"off": true});
     } else if let Some(desk) = daemon.desk() {
@@ -444,6 +462,7 @@ pub(super) fn report_with(
             data["ok"] = json!(false);
         }
     }
+    checking("the build it runs", &data);
     data["build"] = crate::doctor_build::report(
         status.as_ref(),
         silent.as_deref(),
@@ -477,6 +496,7 @@ pub(super) fn report_with(
         data["credential_waits"] = json!(waits);
     }
     // After the models were asked, since this process then knows how each sign-in was taken too.
+    checking("when its sign-ins end", &data);
     let checked = daemon.check_sign_ins_with_context(sign_ins);
     let here = daemon.credentials().sign_ins(daemon.clock().now_ms());
     let running = status.as_ref().map(|s| &s["sign_ins"]);
@@ -908,6 +928,8 @@ pub(crate) struct Line {
     pub owner: Option<crate::doctor_fleet::Owner>,
     /// This report actually completed the live lane probe.
     pub probed: bool,
+    /// Of the line of a doctor that ran out of time: how many checks it had started.
+    pub got_to: u64,
     /// On a report's first line: how long its daemon had been up. An older build doesn't say.
     pub up_ms: Option<u64>,
     /// Each red is about messages of its own, so perhaps about another person than the last one.

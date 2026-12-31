@@ -669,10 +669,9 @@ fn write_then_rename(
     fs::rename(temp, path)
 }
 
-/// Adds the hygiene findings the bundle loader does not report to a doctor report and recounts
-/// its summary. Returns how many repairs `--fix` would make.
-pub(crate) fn extend_doctor(daemon: &Daemon, report: &mut Value) -> usize {
-    let scan = Scan::of(daemon.bundle().root());
+/// Adds the hygiene findings of `scan`, which the bundle loader does not report, and recounts
+/// the report's summary. Returns how many repairs `--fix` would make.
+pub(crate) fn extend_doctor(scan: &Scan, report: &mut Value) -> usize {
     add_findings(report, &scan.diagnostics);
     scan.repairs.len()
 }
@@ -850,6 +849,7 @@ fn left_note(skipped: &[Value]) -> String {
 }
 
 fn doctor_report(daemon: &Daemon, scan: &Scan, agent: &str, probe: bool) -> Value {
+    crate::doctor_progress::scanned(&scan.diagnostics);
     let mut data = crate::doctor_report::report(daemon, agent, probe);
     add_findings(&mut data, &scan.diagnostics);
     data
@@ -884,6 +884,11 @@ fn repair_senses(daemon: &Daemon) -> Vec<Value> {
     let live = client.status().ok();
     repairs(
         &ouro_daemon::nerves::sense_checks::check_senses(daemon, live.as_ref()),
+        |id, mended| {
+            crate::doctor_progress::repaired(&receipts(mended, sense_receipt));
+            let step = format!("what it can repair in its {id} sense");
+            crate::doctor_progress::checking(&step, &Value::Null);
+        },
         |id| client.ask_sense(id, "repair"),
         |id| ouro_daemon::heart::launchd::restart_sense(root, id),
         || crate::restart_cli::restart_and_wait(root),
@@ -895,9 +900,11 @@ fn repair_senses(daemon: &Daemon) -> Vec<Value> {
 /// time to reconnect (`back`). When it is the daemon that has no socket for them, the daemon is
 /// restarted once for them all (`anew`), since restarting a sense changes nothing then. Each connected one is asked to put right its own wiring (`ask`,
 /// `sense.repair`: a BlueBubbles webhook for iMessage). One that runs on another machine, or may,
-/// is left alone. One receipt per sense that said or did something.
+/// is left alone. One receipt per sense that said or did something. `next` hears each sense before its
+/// repair, with the receipts so far, because one slow sense can use up the doctor's time.
 fn repairs(
     verdicts: &[ouro_daemon::nerves::sense_checks::SenseVerdict],
+    next: impl Fn(&str, &[Value]),
     ask: impl Fn(&str) -> Result<Value, String>,
     restart: impl Fn(&str) -> Result<String, String>,
     anew: impl Fn() -> Result<String, String>,
@@ -912,6 +919,7 @@ fn repairs(
         .iter()
         .filter(|v| v.runs_on.is_none() && !v.may_run_elsewhere)
     {
+        next(&v.sense, &out);
         let code = v.problem.as_ref().map(|p| p.code);
         let restarted = match code {
             Some(codes::SENSE_DISCONNECTED) => Some(restart(&v.sense)),
@@ -976,8 +984,17 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
     if dry_run {
         return plan(daemon, agent, &scan);
     }
+    crate::doctor_progress::scanned(&scan.diagnostics);
+    crate::doctor_progress::checking("what it can repair in its senses", &Value::Null);
     let senses = repair_senses(daemon);
+    // Said as soon as each is done: what comes next can run out of time.
+    let mut mended = receipts(&senses, sense_receipt);
+    crate::doctor_progress::repaired(&mended);
+    crate::doctor_progress::checking("whether its sign-ins can be renewed", &Value::Null);
     let mut sign_ins = daemon.renew_sign_ins(true);
+    mended.extend(receipts(&sign_ins, sign_in_receipt));
+    crate::doctor_progress::repaired(&mended);
+    crate::doctor_progress::checking("what else it can repair", &Value::Null);
     for renewed in sign_ins.iter_mut().filter(|s| s["ok"] == true) {
         let told = crate::ToldDaemon::tell(&root, text_of(&renewed["credential"]));
         if told.state == "needs-restart" {
@@ -1029,6 +1046,14 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
         held
     });
 
+    let did: Vec<String> = applied
+        .iter()
+        .map(|r| r.describe(true))
+        .chain(receipts(&senses, sense_receipt))
+        .chain(receipts(&sign_ins, sign_in_receipt))
+        .collect();
+    crate::doctor_progress::repaired(&did);
+
     let mut data = doctor_report(&reloaded, &after, &agent, probe);
     let lines = judge(&mut data);
     let mut skipped = skipped_manual(&after, &data, &lines);
@@ -1038,18 +1063,6 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
         }
     }
     let ok = data["ok"] == json!(true);
-    let mended = senses.iter().filter(|s| s["ok"] == true);
-    let did: Vec<String> = applied
-        .iter()
-        .map(|r| r.describe(true))
-        .chain(mended.map(|s| format!("sense {}: {}", text_of(&s["sense"]), text_of(&s["did"]))))
-        .chain(
-            sign_ins
-                .iter()
-                .filter(|s| s["ok"] == true)
-                .map(sign_in_receipt),
-        )
-        .collect();
     data["fix"] = json!({
         "dry_run": false,
         "did": did,
@@ -1139,6 +1152,21 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
     };
     out.data = Some(data);
     outcome_for(agent, out, text)
+}
+
+/// The repairs among `made` that took, each as a line.
+fn receipts(made: &[Value], line: fn(&Value) -> String) -> Vec<String> {
+    let took = made.iter().filter(|m| m["ok"] == true);
+    took.map(line).collect()
+}
+
+/// One of [`repair_senses`]'s receipts, as a line.
+fn sense_receipt(mended: &Value) -> String {
+    format!(
+        "sense {}: {}",
+        text_of(&mended["sense"]),
+        text_of(&mended["did"])
+    )
 }
 
 /// A receipt of [`Daemon::renew_sign_ins`] or [`Daemon::mend_vault_copies`], as a line.
@@ -1323,8 +1351,10 @@ mod tests {
                 ..v("unsure", Some(codes::SENSE_DISCONNECTED))
             },
         ];
+        let said = std::cell::RefCell::new(Vec::new());
         let got = super::repairs(
             &verdicts,
+            |id, mended| said.borrow_mut().push((id.to_string(), mended.len())),
             |id| match id {
                 "imessage" => Ok(json!({"ok": true, "says": "webhook registered again"})),
                 "mail" => Ok(json!({"ok": false, "error": "401"})),
@@ -1347,6 +1377,22 @@ mod tests {
                 json!({"sense": "voice", "ok": false, "did": "restarted bot.ouro.sense-voice; it hasn't reconnected yet"}),
                 json!({"sense": "a2a", "ok": false, "did": "no launchd job runs sense-a2a for this bundle"}),
                 json!({"sense": "mail", "ok": false, "did": "repair failed: 401"}),
+            ]
+        );
+        // Before each one on this machine, with what the ones before it did.
+        let said = said.into_inner();
+        let said: Vec<_> = said.iter().map(|(id, n)| (id.as_str(), *n)).collect();
+        assert_eq!(
+            said,
+            [
+                ("imessage", 0),
+                ("teams", 1),
+                ("voice", 2),
+                ("a2a", 3),
+                ("mail", 4),
+                ("cli", 5),
+                ("old", 5),
+                ("quiet", 5),
             ]
         );
     }

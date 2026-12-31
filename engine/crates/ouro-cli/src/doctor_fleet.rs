@@ -24,9 +24,10 @@ use ouro_daemon::senses::doctor_owners::{Red, is_reference, listed_in, owners_of
 use ouro_daemon::senses::peers::OWNER_DECIDES;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long one machine gets to answer before its agent's line says it didn't.
@@ -279,27 +280,62 @@ pub(crate) fn lines_of_outcome(m: &Member, outcome: &Value) -> Vec<Line> {
     lines
 }
 
-/// Runs `program args` and gives its stdout, or why it failed, within `limit`.
-fn run_with_limit(program: &str, args: &[String], limit: Duration) -> Result<String, String> {
+/// What a program that ended in time did and said, without its progress lines.
+pub(crate) struct Ran {
+    status: std::process::ExitStatus,
+    pub(crate) out: String,
+    err: String,
+}
+
+/// Why a program has no answer.
+pub(crate) enum NoAnswer {
+    /// It was stopped at its limit, with the progress it said last ([`crate::doctor_progress`])
+    /// and how long before that was.
+    OutOfTime(Option<(Value, Duration)>),
+    Failed(String),
+}
+
+/// Runs `program args`, stopped at `limit`.
+pub(crate) fn run_within(program: &str, args: &[String], limit: Duration) -> Result<Ran, NoAnswer> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("couldn't start {program}: {e}"))?;
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let reader = std::thread::spawn(move || {
+        .map_err(|e| NoAnswer::Failed(format!("couldn't start {program}: {e}")))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out = std::thread::spawn(move || {
         let mut out = String::new();
-        let mut err = String::new();
-        if let Some(s) = stdout.as_mut() {
+        if let Some(mut s) = stdout {
             let _ = s.read_to_string(&mut out);
         }
-        if let Some(s) = stderr.as_mut() {
-            let _ = s.read_to_string(&mut err);
+        out
+    });
+    let last = Arc::new(Mutex::new(None));
+    let heard = last.clone();
+    let err = std::thread::spawn(move || {
+        let mut err = String::new();
+        let mut step = 0;
+        for line in stderr
+            .into_iter()
+            .flat_map(|s| BufReader::new(s).split(b'\n'))
+        {
+            let Ok(line) = line else { break };
+            let line = String::from_utf8_lossy(&line);
+            match crate::doctor_progress::read(&line) {
+                Some(mut said) => {
+                    // Those before anything was read differ with `--fix`.
+                    step += u64::from(said["found"].is_object());
+                    said["step"] = step.into();
+                    *heard.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some((said, Instant::now()));
+                }
+                None => err = err + &line + "\n",
+            }
         }
-        (out, err)
+        err
     });
     let began = Instant::now();
     let status = loop {
@@ -309,12 +345,25 @@ fn run_with_limit(program: &str, args: &[String], limit: Duration) -> Result<Str
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("no answer in {} s", limit.as_secs()));
+                // The readers aren't waited for: what it started may still hold the pipes open.
+                let last = last.lock().unwrap_or_else(PoisonError::into_inner).take();
+                return Err(NoAnswer::OutOfTime(
+                    last.map(|(said, at)| (said, at.elapsed())),
+                ));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(NoAnswer::Failed(e.to_string())),
         }
     };
-    let (out, err) = reader.join().unwrap_or_default();
+    Ok(Ran {
+        status,
+        out: out.join().unwrap_or_default(),
+        err: err.join().unwrap_or_default(),
+    })
+}
+
+/// The JSON doctor `program args` prints within `limit`, or why there is none.
+fn run_doctor(program: &str, args: &[String], limit: Duration) -> Result<String, NoAnswer> {
+    let Ran { status, out, err } = run_within(program, args, limit)?;
     // doctor exits 3 when it has findings: that is an answer, not a failure.
     if out.trim_start().starts_with('{') {
         return Ok(out);
@@ -324,10 +373,40 @@ fn run_with_limit(program: &str, args: &[String], limit: Duration) -> Result<Str
         .rev()
         .find(|l| !l.trim().is_empty())
         .unwrap_or("");
-    Err(format!(
+    Err(NoAnswer::Failed(format!(
         "{status}{}{why}",
         if why.is_empty() { "" } else { ": " }
-    ))
+    )))
+}
+
+/// The lines of the agent `m` here, from its own doctor run as `program args --progress`.
+fn read_apart(
+    m: &Member,
+    root: &Path,
+    program: &str,
+    args: &[String],
+    limit: Duration,
+) -> Result<Vec<Line>, Box<Line>> {
+    let args = [args, &["--progress".into()]].concat();
+    let why = match run_doctor(program, &args, limit) {
+        Ok(out) => match serde_json::from_str::<Value>(out.trim()) {
+            Ok(outcome) => return reported(m, &outcome),
+            Err(e) => e.to_string(),
+        },
+        Err(NoAnswer::OutOfTime(last)) => {
+            let busy = crate::doctor_progress::Busy::now();
+            return Ok(crate::doctor_progress::ran_out(&m.agent, limit, last, busy.as_ref()));
+        }
+        Err(NoAnswer::Failed(why)) => why,
+    };
+    Err(red(
+        "doctor",
+        format!("doctor couldn't run for {}: {why}", m.agent),
+        format!(
+            "run `ouro-v2 doctor --bundle {} --fix` and read what it prints",
+            ouro_core::ouro_cli::path_word(root)
+        ),
+    ).into())
 }
 
 /// One member's lines, with every command in them naming the member: the lines of several agents
@@ -409,24 +488,11 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Result<Vec<Line>,
         if mode.fix || mode.apart {
             let mut args = vec!["doctor".to_string(), "--bundle".into()];
             args.push(root.to_string_lossy().into_owned());
-            args.push("--json".into());
+            args.extend(["--json".into()]);
             args.extend(mode.flags().into_iter().map(String::from));
             let me = std::env::current_exe().unwrap_or_else(|_| "ouro-v2".into());
-            return match run_with_limit(&me.to_string_lossy(), &args, time_to_answer(mode))
-                .and_then(|out| {
-                    serde_json::from_str::<Value>(out.trim()).map_err(|e| e.to_string())
-                }) {
-                Ok(outcome) => reported(m, &outcome),
-                Err(why) => Err(red(
-                    "doctor",
-                    format!("doctor couldn't run for {}: {why}", m.agent),
-                    format!(
-                        "run `ouro-v2 doctor --bundle {} --fix` and read what it prints",
-                        ouro_core::ouro_cli::path_word(&root)
-                    ),
-                )
-                .into()),
-            };
+            let me = me.to_string_lossy();
+            return read_apart(m, &root, &me, &args, time_to_answer(mode));
         }
         return match ouro_daemon::Daemon::open(&root) {
             Ok(daemon) => {
@@ -458,7 +524,12 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Result<Vec<Line>,
         host.clone(),
         remote_command(m, mode),
     ];
-    match run_with_limit("ssh", &args, time_to_answer(mode)) {
+    let limit = time_to_answer(mode);
+    let answer = run_doctor("ssh", &args, limit).map_err(|why| match why {
+        NoAnswer::OutOfTime(_) => format!("no answer in {} s", limit.as_secs()),
+        NoAnswer::Failed(why) => why,
+    });
+    match answer {
         Ok(out) => match serde_json::from_str::<Value>(out.trim()) {
             Ok(outcome) => reported(m, &outcome),
             Err(e) => Err(red(
@@ -1108,6 +1179,92 @@ mod tests {
             printed[1],
             "  butler  senses  red    butler runs v1 on sanctuary, so its senses aren't checked. Fix (agent-runnable): check the migration plan before moving butler to v2"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_doctor_stopped_at_its_limit_keeps_what_it_found_and_names_its_check() {
+        let m = member("slugger", None);
+        let run = |script: &str, limit: Duration| {
+            let args = ["-c".into(), script.into()];
+            read_apart(&m, Path::new("/x/slugger.ouro"), "sh", &args, limit)
+        };
+        let lane = r#"{"provider":"p","model":"m","complete":true}"#;
+        let said = format!(
+            r#"echo '{{"checking":"for updates","found":{{"lanes":{{}}}}}}' >&2; echo '{{"checking":"that each model answers","found":{{"lanes":{{"outward":{lane},"inner":{lane}}}}}}}' >&2;"#
+        );
+        // `sh -c` has the first word after the script as `$0`.
+        let lines = run(
+            &format!(r#"[ "$0" = --progress ] || exit 1; {said} sleep 60"#),
+            Duration::from_secs(3),
+        );
+        assert!(lines.iter().any(|l| l.area == "lanes" && l.ok));
+        let last = lines.last().unwrap();
+        assert_eq!(
+            (last.area.as_str(), last.ok, last.got_to),
+            ("doctor", false, 2)
+        );
+        assert!(
+            last.says.contains("checking that each model answers"),
+            "{}",
+            last.says
+        );
+
+        let failed = run(
+            &format!("echo broken >&2; {said} exit 1"),
+            Duration::from_secs(60),
+        );
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].says.ends_with(": broken"), "{}", failed[0].says);
+    }
+
+    #[test]
+    fn a_model_that_never_answers_costs_only_the_checks_from_it_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("me.ouro");
+        std::fs::create_dir_all(&root).unwrap();
+        let lane = json!({"provider": "synthetic", "model": "m"});
+        let agent = json!({"name": "me", "outward": lane, "inner": lane});
+        std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+        let (said, heard) = std::sync::mpsc::channel();
+        let (stuck, is_stuck) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let doctor = std::thread::spawn(move || {
+            let daemon = ouro_daemon::Daemon::open(&root).unwrap();
+            doctor_report::report_with(
+                None,
+                &daemon,
+                "me",
+                true,
+                |_| Vec::new(),
+                |_| {
+                    stuck.send(()).unwrap();
+                    let _ = released.recv();
+                    Vec::new()
+                },
+                &|_, _| Err(crate::doctor_build::NoAnswer::NotNow("offline".into())),
+                &|check, found| {
+                    let _ = said.send(json!({"checking": check, "found": found}));
+                },
+            )
+        });
+        is_stuck.recv().unwrap();
+        let last = heard.try_iter().last().unwrap();
+        let limit = Duration::from_secs(210);
+        let lines =
+            crate::doctor_progress::ran_out("me", limit, Some((last, Duration::ZERO)), None);
+        let says = &lines.last().unwrap().says;
+        assert!(says.contains("checking that each model answers"), "{says}");
+        let red: Vec<_> = lines.iter().filter(|l| !l.ok).collect();
+        // This machine's own login and updates are read before the models are.
+        let read = ["custody", "update", crate::ouro_update::AREA, "doctor"];
+        assert!(
+            red.iter().all(|l| read.contains(&l.area.as_str())),
+            "a check that never ran is no fault: {red:?}"
+        );
+        assert!(lines.iter().any(|l| l.area == "lanes" && l.ok));
+        drop(release);
+        doctor.join().unwrap();
     }
 
     #[test]
