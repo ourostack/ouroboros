@@ -6,12 +6,14 @@ use crate::inbound::{Stager, build_inbound, candidates, idempotency_key};
 use crate::jwt::{AuthError, JwtValidator};
 use crate::waiting::{Message, WaitingRoom};
 use ouro_sense_sdk::telemetry::{Level, TelemetrySink};
-use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, RpcError, code, now_ms};
+use ouro_sense_sdk::{
+    AttachmentRef, ClientError, InboundAck, InboundParams, RpcError, code, now_ms, panics,
+};
 use serde_json::{Value, json};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const MESSAGES_PATH: &str = "/api/messages";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -24,6 +26,8 @@ const RETRY_BUSY_MS: u64 = 5_000;
 /// without them. Set by the agent that wrote this on 2026-12-31: a machine that has just started
 /// has its network by then, and the person hears back within about a minute. A guess.
 const FETCH_FOR_MS: u64 = 60_000;
+/// How often a message may hit a bug here before it is left for the next start.
+const MOST_PANICS: u32 = 3;
 /// What the envelope around a message may add to it.
 const ENVELOPE_BYTES: usize = 1024;
 
@@ -116,6 +120,7 @@ impl Webhook {
                 telemetry,
                 seen: Mutex::new(seen),
                 waiting,
+                started: Instant::now(),
             }),
         };
         for (path, e) in unread {
@@ -261,6 +266,8 @@ impl Webhook {
             activity,
             ready,
             since_ms: None,
+            fetched: BTreeMap::new(),
+            panics: 0,
         };
         let wants_files = act.kind == "message" && !candidates(&act).is_empty();
         let kept = if wants_files {
@@ -320,6 +327,7 @@ struct Worker {
     telemetry: Arc<dyn TelemetrySink>,
     seen: Mutex<Bounded<()>>,
     waiting: WaitingRoom,
+    started: Instant,
 }
 
 impl Worker {
@@ -327,14 +335,29 @@ impl Worker {
         emit(self.telemetry.as_ref(), name, level, attrs);
     }
 
+    /// The time waits are counted in, which nobody can set back.
+    fn now(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
     fn work(&self) {
-        while let Some(message) = self.waiting.take(now_ms) {
-            let key = message.key.clone();
-            let ran = catch_unwind(AssertUnwindSafe(|| self.step(*message)));
-            if ran.is_err() {
-                // The panic is on stderr. One bad message must not end the others' worker.
-                self.put_back(&key, RETRY_BUSY_MS);
+        while let Some(message) = self.waiting.take(|| self.now()) {
+            let mut kept = message.clone();
+            // Caught, or it would end the sense, and the next start would try it again at once.
+            let Err(said) = panics::catch(|| self.step(*message)) else {
+                continue;
+            };
+            kept.panics += 1;
+            if kept.panics < MOST_PANICS {
+                self.put_back(&kept, RETRY_BUSY_MS);
+                continue;
             }
+            self.waiting.set_aside(&kept.key);
+            let attrs = [
+                ("idempotency_key", kept.key.into()),
+                ("reason", said.into()),
+            ];
+            self.emit("inbound_set_aside", Level::Error, &attrs);
         }
     }
 
@@ -357,7 +380,7 @@ impl Worker {
             Err(ClientError::NotConnected | ClientError::Disconnected) => RETRY_AWAY_MS,
             Err(_) => RETRY_BUSY_MS,
         };
-        self.put_back(&message.key, limit_ms);
+        self.put_back(&message, limit_ms);
     }
 
     fn fetch(&self, mut message: Message) {
@@ -365,15 +388,18 @@ impl Worker {
             Ok(act) => act,
             Err(e) => return self.give_up(&message.key, &e.to_string()),
         };
-        let staged = self.stager.stage(&act);
+        let is_here = |r: &AttachmentRef| r.path.as_deref().is_some_and(|p| Path::new(p).is_file());
+        message.fetched.retain(|_, r| is_here(r));
+        let not_staged = self.stager.stage(&act, &mut message.fetched);
         let since = message.since_ms.unwrap_or(0);
-        if staged.may_pass && now_ms().saturating_sub(since) < FETCH_FOR_MS {
-            return self.put_back(&message.key, RETRY_BUSY_MS);
+        if not_staged.may_pass && self.now().saturating_sub(since) < FETCH_FOR_MS {
+            return self.put_back(&message, RETRY_BUSY_MS);
         }
-        for e in &staged.errors {
+        for e in &not_staged.errors {
             self.emit("attachment_skipped", Level::Warn, &[("detail", e.clone())]);
         }
-        let (refs, errors) = (staged.refs, staged.errors);
+        let refs = message.fetched.values().cloned().collect();
+        let errors = not_staged.errors;
         message.ready = build_inbound(&act, &self.hub, message.received_ms, refs, errors);
         if message.ready.is_none() {
             // The bot's own message, or one with no sender.
@@ -401,9 +427,9 @@ impl Worker {
         self.sink.send_inbound(params)
     }
 
-    fn put_back(&self, key: &str, limit_ms: u64) {
-        if self.waiting.put_back(key, now_ms(), limit_ms) {
-            let key = [("idempotency_key", key.into())];
+    fn put_back(&self, message: &Message, limit_ms: u64) {
+        if self.waiting.put_back(message, self.now(), limit_ms) {
+            let key = [("idempotency_key", message.key.clone().into())];
             self.emit("inbound_still_waiting", Level::Error, &key);
         }
     }
