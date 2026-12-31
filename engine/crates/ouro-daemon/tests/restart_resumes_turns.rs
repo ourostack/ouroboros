@@ -3360,10 +3360,14 @@ const UNSAVED: &str = "These words are never saved.";
 
 /// Fails each save of a history that holds [`UNSAVED`], as a full disk would.
 fn fail_the_unsaved(root: &Path) {
+    fail_saves_of(root, UNSAVED);
+}
+
+fn fail_saves_of(root: &Path, unsaved: &str) {
     let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(root)).unwrap();
     let trigger = format!(
         "CREATE TRIGGER unsaved BEFORE UPDATE ON runtime_blobs \
-         WHEN NEW.key LIKE 'session_history:%' AND instr(NEW.body, '{UNSAVED}') > 0 \
+         WHEN NEW.key LIKE 'session_history:%' AND instr(NEW.body, '{unsaved}') > 0 \
          BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
     );
     db.execute_batch(&trigger).unwrap();
@@ -3465,6 +3469,56 @@ fn an_approved_turn_that_goes_on_after_another_answers_for_its_own_sends_only() 
             sense.shutdown();
             host.shutdown();
         }
+    }
+}
+
+/// The approved call ran, but saving its result failed and another message was answered since. The
+/// turn still goes on from that result, also when a full chat has dropped the step that asked.
+#[test]
+fn an_approved_call_whose_result_was_not_saved_still_gets_its_answer() {
+    let long = "dinner ".repeat(9_000);
+    for (note, other) in [
+        ("", vec![Act::Say("Jo is.")]),
+        ("", vec![quiet_after(vec![sends("sam", "Jo is.")])]),
+        (long.as_str(), vec![Act::TooLong, Act::Say("Jo is.")]),
+    ] {
+        println!("long: {}, other: {other:?}", !note.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let root = chat_bundle(dir.path());
+        let retry = 1 + other.len();
+        let mut acts = vec![Act::Call("sign", json!({"note": note}))];
+        acts.extend(other);
+        acts.push(Act::Say(REPLY));
+        let model = Scene::new(acts);
+        let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+        let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let (_daemon, host, sense, outbox, clock) = connected_with(&root, hands, brain, NOON, None);
+        let notes = || std::fs::read_to_string(root.join("notes.txt")).unwrap_or_default();
+        fail_saves_of(&root, "noted by call_0");
+        say(&sense, "m1", "When is dinner?", clock.now_ms());
+        until("the call to sign", &root, || model.asked().len() == 1);
+        assert!(host.wait_idle(PATIENCE));
+        say(&sense, "m2", "approve", clock.now_ms());
+        until("the approved call", &root, || !notes().is_empty());
+        assert!(host.wait_idle(PATIENCE));
+        say(&sense, "m3", "Who is coming?", clock.now_ms());
+        until("the other answer", &root, || model.asked().len() >= retry);
+        assert!(host.wait_idle(PATIENCE));
+        assert_eq!(model.asked().len(), retry, "the approved turn waits");
+        let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+        db.execute_batch("DROP TRIGGER unsaved;").unwrap();
+        replay(&host, &clock, &root, || model.asked().len() > retry);
+        let asked = model.asked();
+        assert_eq!(asked.len(), retry + 1);
+        assert!(asked[retry].contains("noted by call_0"), "{}", asked[retry]);
+        let went = outbox.0.lock().unwrap().clone();
+        for text in [REPLY, "Jo is."] {
+            let times = went.iter().filter(|sent| *sent == text).count();
+            assert_eq!(times, 1, "{text}: {went:?}");
+        }
+        assert_eq!(notes().lines().count(), 1, "what they approved ran once");
+        sense.shutdown();
+        host.shutdown();
     }
 }
 

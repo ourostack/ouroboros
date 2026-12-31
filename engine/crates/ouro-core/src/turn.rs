@@ -51,8 +51,7 @@ pub const CUT_CALL_PROMPT: &str = "[harness: cut off] Your last call was cut off
 pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them, until they have the reply you owe.]";
 
 /// Added to it when another message was answered since.
-const ANSWERED_SINCE: &str =
-    "Since then you answered another message. This is about the call that was approved before it.";
+const ANSWERED_SINCE: &str = "Since then you answered another message. Go on with what you were doing before it: the call that waited for an answer has its result beside it.";
 
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
 const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with it";
@@ -2063,6 +2062,10 @@ pub fn resume_turn_durable_with_liveness(
                         ),
                     );
                 }
+                let batch_results: Vec<ContentBlock> = batch
+                    .iter()
+                    .flat_map(|m| m.content.iter().cloned())
+                    .collect();
                 go_on_after_another(cfg, history);
                 if history.last().is_some_and(|m| m.role == Role::Assistant) {
                     return ResumeReport::failed(
@@ -2074,10 +2077,6 @@ pub fn resume_turn_durable_with_liveness(
                         ),
                     );
                 }
-                let batch_results: Vec<ContentBlock> = batch
-                    .iter()
-                    .flat_map(|m| m.content.iter().cloned())
-                    .collect();
                 let reserved = match reserve_executed_ownership(
                     deps,
                     cfg,
@@ -2101,27 +2100,12 @@ pub fn resume_turn_durable_with_liveness(
                 };
                 executed_reservation = reserved;
             } else {
-                let (calls, needs_restore) = match prepare_pending_calls(history, &checkpoint) {
+                let (calls, needs_restore) = match prepare_after_another(cfg, history, &checkpoint)
+                {
                     Ok(prepared) => prepared,
                     Err(err) => return ResumeReport::failed(None, false, err),
                 };
-                let mut results = checkpoint.completed.clone();
-                let note = if approved {
-                    INTERRUPTED_TOOL_RESULT
-                } else {
-                    "denied by the approver"
-                };
-                results.push(ContentBlock::tool_result(
-                    &checkpoint.tool_call.id,
-                    note,
-                    true,
-                ));
-                skipped(
-                    &calls,
-                    checkpoint.call_index + 1,
-                    &mut results,
-                    "interrupted by a crash during the previous call",
-                );
+                let results = cut_call_results(&checkpoint, &calls, approved);
                 let interrupted = approved;
                 disposition = if approved {
                     ApprovalDisposition::InterruptedUnknown
@@ -2350,7 +2334,8 @@ pub fn resume_turn_durable_with_liveness(
                         .attr("approved", approved)
                         .attr("tool", checkpoint.tool_call.name.as_str()),
                 );
-            } else if let Ok((_, needs_restore)) = prepare_pending_calls(history, &checkpoint) {
+            } else if let Ok((_, needs_restore)) = prepare_after_another(cfg, history, &checkpoint)
+            {
                 let reserved = match reserve_executed_ownership(
                     deps,
                     cfg,
@@ -5685,6 +5670,59 @@ fn go_on_after_another(cfg: &TurnConfig, history: &mut Vec<Message>) {
     }
 }
 
+/// The results of a step whose approved or declined call left none before the process stopped.
+fn cut_call_results(
+    checkpoint: &ApprovalCheckpoint,
+    calls: &[ToolCall],
+    approved: bool,
+) -> Vec<ContentBlock> {
+    let note = if approved {
+        INTERRUPTED_TOOL_RESULT
+    } else {
+        "denied by the approver"
+    };
+    let mut results = checkpoint.completed.clone();
+    results.push(ContentBlock::tool_result(
+        &checkpoint.tool_call.id,
+        note,
+        true,
+    ));
+    skipped(
+        calls,
+        checkpoint.call_index + 1,
+        &mut results,
+        "interrupted by a crash during the previous call",
+    );
+    results
+}
+
+/// Puts the results of the step that asked back beside it in `history`, when saving them failed and
+/// other messages came after it. Call it before anything counts positions in `history`.
+pub fn restore_unsaved_results(history: &mut Vec<Message>, checkpoint: &ApprovalCheckpoint) {
+    let Some(asked) = checkpoint.assistant_message_id.as_deref().and_then(|id| {
+        history.iter().rposition(|m| {
+            m.id.as_deref() == Some(id) && assistant_matches_checkpoint(m, checkpoint)
+        })
+    }) else {
+        return;
+    };
+    let saved = contiguous_result_batch(history, asked);
+    if asked + 1 == history.len() || batch_has_tool_result(saved, &checkpoint.tool_call.id) {
+        return;
+    }
+    let results = match &checkpoint.stage {
+        ApprovalStage::Executed { results, .. } => results.clone(),
+        ApprovalStage::Executing { approved, .. } => {
+            let Ok(calls) = message_tool_calls(&history[asked]) else {
+                return;
+            };
+            cut_call_results(checkpoint, &calls, *approved)
+        }
+        _ => return,
+    };
+    history.insert(asked + 1, Message::user(results));
+}
+
 fn has_completed_assistant_reply_for(history: &[Message], checkpoint: &ApprovalCheckpoint) -> bool {
     history
         .last()
@@ -5803,6 +5841,16 @@ fn prepare_pending_calls(
         ));
     }
     Ok((calls, true))
+}
+
+/// [`prepare_pending_calls`] for a call that already ran, when another turn may have come since.
+fn prepare_after_another(
+    cfg: &TurnConfig,
+    history: &mut Vec<Message>,
+    checkpoint: &ApprovalCheckpoint,
+) -> Result<(Vec<ToolCall>, bool), TurnError> {
+    go_on_after_another(cfg, history);
+    prepare_pending_calls(history, checkpoint)
 }
 
 fn append_uncached_system_note(system: &mut Vec<SystemBlock>, note: String) {
