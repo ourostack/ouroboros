@@ -1854,12 +1854,23 @@ fn two_copies_start_one_follow_up_without_starving_its_resolver_or_other_work() 
 
 #[test]
 fn two_copies_start_one_follow_up_without_using_the_resolvers_only_thread_slot() {
-    for peer_gone in [false, true] {
+    for (peer_gone, last_write_after_read) in [(false, false), (true, false), (true, true)] {
         let w = World::new();
         let (a, b) = (w.start("mini"), w.start("studio"));
-        w.pass(3 * MINUTE, &[&a, &b]);
+        a.copies.beat();
+        b.copies.beat();
+        w.clock.advance(2 * MINUTE);
+        if last_write_after_read {
+            a.copies.beat();
+            b.copies.beat();
+        } else {
+            b.copies.beat();
+            a.copies.beat();
+        }
         if peer_gone {
             drop(b);
+            // Age the last note from when this copy actually read it.
+            a.copies.beat();
             w.clock.advance(61 * MINUTE);
             a.copies.beat();
             // A copy returning from sleep waits for another exchange before acting alone.
