@@ -679,6 +679,17 @@ impl VoiceHandler {
         self.outbox.send(client, params);
     }
 
+    /// Gives up on a call the host has left waiting too long: the line is to end, and what comes
+    /// back is to be delivered.
+    pub(crate) fn give_up(&self, call_id: &str) -> Option<InboundParams> {
+        self.outbox.give_up(call_id)
+    }
+
+    /// Sends what an earlier run of the sense couldn't, and keeps what this one can't in `folder`.
+    pub(crate) fn resume(&self, client: &Arc<SenseClient>, folder: std::path::PathBuf) {
+        self.outbox.resume(client, folder);
+    }
+
     /// Waits until everything given to [`Self::deliver`] was taken by the host or logged.
     pub(crate) fn wait_delivered(&self) {
         self.outbox.wait_settled();
@@ -804,6 +815,8 @@ impl VoiceHandler {
         if let Some(message) = opening.and_then(|mut o| o.hung_up()) {
             self.outbox.send(client, message);
         }
+        drop(calls);
+        self.outbox.over(call_id);
     }
 
     fn opening_over(&self, call_id: &str, said: bool) {

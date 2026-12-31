@@ -123,6 +123,15 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
         if !drain(&mut ws, &outbox) {
             break;
         }
+        // Once the stream closes, Twilio tells the caller and hangs up. That needs no host.
+        if let Some(told) = active.as_deref().and_then(|id| st.handler.give_up(id)) {
+            st.telemetry.emit(
+                TelemetryEvent::new("sense_voice", "host_out_of_reach", Level::Error, now_ms())
+                    .attr("call_id", told.conversation_id.as_str()),
+            );
+            st.handler.deliver(&st.client, &told);
+            break;
+        }
         let frame = match ws.read() {
             Ok(frame) => frame,
             Err(e) if would_block(&e) => {

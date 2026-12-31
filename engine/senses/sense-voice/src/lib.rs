@@ -142,6 +142,8 @@ impl VoiceSense {
     ) -> std::io::Result<Self> {
         let media_live = control.media_actuator().is_some();
         let can = capabilities_of(&*control);
+        // `/audio/` serves nothing but audio, and only by signed link.
+        let unreached = cfg.audio_root_dir.join("unreached");
         let pending = Arc::new(PendingCallRegistry::new(512));
         let shutdown = Arc::new(ShutdownSignal::default());
         let handler = Arc::new(VoiceHandler::new(
@@ -168,6 +170,7 @@ impl VoiceSense {
             Arc::clone(&client),
             Arc::clone(&telemetry),
         )?;
+        handler.resume(&client, unreached);
         let health_upkeep = (!media_live).then(|| {
             let (status, detail) = handler.down_health();
             telemetry.emit(
