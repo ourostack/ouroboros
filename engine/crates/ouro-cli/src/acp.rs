@@ -347,25 +347,16 @@ impl AcpDriver {
         }
     }
 
-    /// Takes up the approvals the saved chat still waits for, so its next prompt declines them:
-    /// the client that was asked is gone.
-    fn take_up_unanswered(&self, daemon: &Daemon, session_id: &str) -> ouro_daemon::Result<()> {
-        let session = Self::session(session_id);
-        let pending = daemon.approvals_snapshot()?;
-        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-        for approval in pending["approvals"].as_array().into_iter().flatten() {
-            let text = |key: &str| approval[key].as_str().unwrap_or_default().to_string();
-            if text("session_id") == session {
-                asked.insert(
-                    text("checkpoint_id"),
-                    Asked {
-                        session_id: session_id.into(),
-                        digest: text("digest"),
-                    },
-                );
-            }
-        }
-        Ok(())
+    /// Why this server can't go on with a chat that has had a turn of higher trust, since a
+    /// server started with that trust can load the same chat.
+    fn outranked(&self, daemon: &Daemon, session_id: &str) -> ouro_daemon::Result<Option<String>> {
+        let held = daemon.saved_turn_trust(&Self::session(session_id))?;
+        Ok(held.filter(|held| *held > self.trust).map(|held| {
+            let (held, here) = (held.as_str(), self.trust.as_str());
+            format!(
+                "This chat was since held at trust `{held}`, and this server runs at `{here}`: start acp-serve with `--trust {held}` to go on with it."
+            )
+        }))
     }
 
     /// Declines the approvals put to this session's client that it never answered, because
@@ -513,10 +504,15 @@ impl AgentDriver for AcpDriver {
             .with_data(json!({"field": "sessionId"})));
         }
         let meta = self.open_session(session_id, session)?;
-        if let Some(daemon) = self.daemon_for(session_id) {
-            self.take_up_unanswered(&daemon, session_id)
-                .map_err(unreadable)?;
-        }
+        // The next prompt declines what the chat still waits for: whoever was asked has gone, or
+        // has the chat open here now.
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(chat.waiting.into_iter().map(|(id, digest)| {
+                let session_id = session_id.into();
+                (id, Asked { session_id, digest })
+            }));
         for (role, text) in chat.said {
             emit(match role {
                 Role::User => DriverEvent::UserText(text),
@@ -539,10 +535,16 @@ impl AgentDriver for AcpDriver {
         let Some(daemon) = self.daemon_for(session_id) else {
             return unbound(emit);
         };
-        if let Err(error) = self.decline_unanswered(&daemon, session_id) {
-            emit(DriverEvent::Text(format!(
-                "The turn could not run: {error}"
-            )));
+        let refused = match self.outranked(&daemon, session_id) {
+            Ok(None) => self
+                .decline_unanswered(&daemon, session_id)
+                .err()
+                .map(|error| format!("The turn could not run: {error}")),
+            Ok(outranked) => outranked,
+            Err(error) => Some(format!("The turn could not run: {error}")),
+        };
+        if let Some(why) = refused {
+            emit(DriverEvent::Text(why));
             return DriverOutcome::done(AcpStopReason::Refusal);
         }
         let before = Self::saved(&daemon, session_id);
@@ -1113,6 +1115,66 @@ mod tests {
             assert_eq!(texts(&updates).concat(), "synthetic reply: never mind");
         });
         assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_loaded_chat_clears_an_approval_that_expired_unanswered() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let clock = Arc::new(ouro_core::exec::ManualClock::new(1_000));
+        let at = |driver: AcpDriver| {
+            let daemon = Daemon::open(driver.daemon.bundle().root()).unwrap();
+            AcpDriver {
+                daemon: Arc::new(daemon.with_clock(clock.clone())),
+                ..driver
+            }
+        };
+        let session = with_editor(&at(wired_in(dir.path(), Strict, &ran)), |editor| {
+            editor.prompt(r#"/tool wire_money {"amount":5}"#);
+            while editor.recv()["method"] != "session/request_permission" {}
+            editor.session.clone()
+        });
+        clock.advance(24 * 60 * 60 * 1_000);
+        let later = at(wired_in(dir.path(), Strict, &ran));
+        let left = || {
+            let store = later.daemon.arc_store().unwrap();
+            store.list_approvals(None).unwrap().len()
+        };
+        assert_eq!(left(), 1);
+        with_editor(&later, |editor| {
+            let (reply, _) = load(&later, editor, &session);
+            assert!(reply.get("error").is_none(), "{reply}");
+            let id = editor.prompt("never mind");
+            let (_, updates) = editor.until(id);
+            assert_eq!(texts(&updates).concat(), "synthetic reply: never mind");
+        });
+        assert_eq!(left(), 0);
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_open_chat_is_refused_once_a_server_of_higher_trust_went_on_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lower = driver_in(dir.path(), Recall);
+        lower.trust = Trust::Own;
+        let higher = driver_in(dir.path(), Recall);
+        with_editor(&lower, |editor| {
+            let id = editor.prompt("the heron is blue");
+            editor.until(id);
+            let session = editor.session.clone();
+            with_editor(&higher, |editor| {
+                let (reply, _) = load(&higher, editor, &session);
+                assert!(reply.get("error").is_none(), "{reply}");
+                let id = editor.prompt("the key is under the mat");
+                editor.until(id);
+            });
+            let id = editor.prompt("what do you know?");
+            let (done, updates) = editor.until(id);
+            assert_eq!(done["result"]["stopReason"], "refusal", "{done}");
+            let said = texts(&updates).concat();
+            assert!(said.contains("`--trust family`"), "{said}");
+            assert!(!said.contains("mat"), "{said}");
+        });
     }
 
     #[test]

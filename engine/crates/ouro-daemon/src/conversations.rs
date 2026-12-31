@@ -36,6 +36,8 @@ pub struct SavedChat {
     pub held_at: Trust,
     /// What was said in it, oldest first and redacted; empty for a viewer below `held_at`.
     pub said: Vec<(Role, String)>,
+    /// The approvals it still waits for, expired ones too: checkpoint id and digest.
+    pub waiting: Vec<(String, String)>,
 }
 
 struct SavedHistory {
@@ -73,7 +75,25 @@ impl Daemon {
                 *text = self.redactor.redact(text);
             }
         }
-        Ok(Some(SavedChat { held_at, said }))
+        let mut waiting = Vec::new();
+        if let Some(store) = self.report_store()? {
+            for approval in store.list_approvals(None)? {
+                if approval.session_id == session {
+                    waiting.push((approval.id, approval.digest));
+                }
+            }
+        }
+        Ok(Some(SavedChat {
+            held_at,
+            said,
+            waiting,
+        }))
+    }
+
+    /// The highest trust on record for a turn saved in `session`.
+    pub fn saved_turn_trust(&self, session: &str) -> Result<Option<Trust>> {
+        let history = self.inspect_conversation(session)?;
+        Ok(crate::recent_exchange::highest_turn_trust(&history))
     }
 
     /// The store for a report, which never sets it up or writes to it; `None` when there is none.

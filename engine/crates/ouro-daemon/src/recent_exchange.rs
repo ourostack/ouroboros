@@ -381,6 +381,12 @@ pub(crate) fn highest_trust(history: &[Message]) -> Trust {
         .fold(turns, Trust::max)
 }
 
+/// The highest trust on record for a turn in `history`.
+pub(crate) fn highest_turn_trust(history: &[Message]) -> Option<Trust> {
+    let turns = history.iter().filter_map(turn_context_of);
+    turns.filter_map(trust_of).max()
+}
+
 /// Whether the harness, not a person, put `text` on the user side.
 fn harness_wrote(text: &str) -> bool {
     [
