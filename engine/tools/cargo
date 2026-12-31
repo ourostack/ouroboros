@@ -123,10 +123,10 @@ for ((i = 1; i < ${#args[@]}; i++)); do
       i=$((i + 1)) ;;
   esac
 done
-for package in "${packages[@]}"; do
+for package in ${packages[@]+"${packages[@]}"}; do
   [[ "$package" =~ ^[a-zA-Z0-9_-]+$ ]] || ambiguous=1
 done
-if [ -z "$ambiguous" ] && [ $((${#packages[@]} + ${#tests[@]})) -gt 0 ] &&
+if [ -z "$ambiguous" ] && [ -n "${packages[*]-}${tests[*]-}" ] &&
   metadata_timer=$(command -v timeout || command -v gtimeout) &&
   metadata=$("$metadata_timer" -s KILL "$call_limit" bash -c \
     'exec -a cargo "$@"' _ "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" metadata --locked --no-deps --format-version 1 \
@@ -134,8 +134,8 @@ if [ -z "$ambiguous" ] && [ $((${#packages[@]} + ${#tests[@]})) -gt 0 ] &&
   jq -e '(.packages | type == "array") and (.workspace_members | type == "array") and
     all(.packages[]; (.name | type == "string") and (.id | type == "string") and (.targets | type == "array"))' \
     >/dev/null 2>&1 <<< "$metadata"; then
-  package_json=$(jq -cn '$ARGS.positional' --args -- "${packages[@]}")
-  test_json=$(jq -cn '$ARGS.positional' --args -- "${tests[@]}")
+  package_json=$(jq -cn '$ARGS.positional' --args -- ${packages[@]+"${packages[@]}"})
+  test_json=$(jq -cn '$ARGS.positional' --args -- ${tests[@]+"${tests[@]}"})
   validation=$(jq -r --argjson requested "$package_json" --argjson tests "$test_json" '
     .workspace_members as $members |
     [.packages[] | select(.id as $id | $members | index($id))] as $available |
@@ -435,7 +435,7 @@ while :; do
   case "$answer" in
     *"HTTP 401"*) stop "can't follow $url: $answer" ;;
     *"HTTP 404"*) [ -z "$seen" ] && [ "$SECONDS" -lt 60 ] || stop "can't follow $url: $answer" ;;
-    queued | in_progress) if [ -n "$status_ok" ]; then seen=1; checks=5; fi ;;
+    queued | in_progress | waiting | pending | requested) if [ -n "$status_ok" ]; then seen=1; checks=5; fi ;;
   esac
   if [ -n "$remote_only" ]; then
     # Even the first sleep takes us past the initial 404 grace period.

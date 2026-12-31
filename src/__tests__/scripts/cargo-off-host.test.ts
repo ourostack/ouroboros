@@ -714,6 +714,20 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     ])
   })
 
+  it.each(["waiting", "pending", "requested"])("keeps waiting through the %s status", (status) => {
+    const { cargo, calls } = setUp({ answers: Array(5).fill(status) })
+    expect(cargo(["--remote-only", "test"]).status).toBe(0)
+    expect(calls()).toEqual(["dispatch"])
+  })
+
+  it("resets the unanswered-check limit after an active status", () => {
+    const { cargo, calls } = setUp({ answers: [
+      ...Array(3).fill("gh: temporary-error"), "queued", ...Array(3).fill("gh: temporary-error"), "in_progress",
+    ] })
+    expect(cargo(["--remote-only", "test"]).status).toBe(0)
+    expect(calls()).toEqual(["dispatch"])
+  })
+
   it("accepts a remote-only success even when its test output mentions a quota failure", () => {
     const { base, cargo, calls } = setUp()
     const log = path.join(base, "log")
