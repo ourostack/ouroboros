@@ -5983,6 +5983,7 @@ fn drive(
             message.group_all_family = None;
             message.pending_trim = None;
             message.wait = None;
+            message.turn = None;
             if quiet_alias {
                 rename_tool_uses(message, "rest", QUIET_MODEL_TOOL);
             }

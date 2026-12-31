@@ -3285,29 +3285,98 @@ fn a_turn_that_dies_after_an_approval_goes_on_without_asking_again() {
     host.shutdown();
 }
 
+/// Calls `send_message` with `text` for the chat `to`.
+fn send(to: &str, text: &str) -> Act {
+    let input = json!({"sense": "imessage", "conversation_id": to, "text": text});
+    Act::Call("send_message", input)
+}
+
+const NO_SEND: &str = "No send_message has reported success";
+const SENT: &str = "send_message reported success for this chat";
+
+/// Checks what the tool for ending without a reply said in each request of `model` from `first`
+/// on: that it opens with `says`, and whether it `offers` to take the answer as final text.
+fn doors_say(model: &Scene, first: usize, says: &str, offers: bool) {
+    for (nth, door) in model.quiet_doors().iter().enumerate().skip(first) {
+        assert!(door.starts_with(says), "request {nth}: {door}");
+        let offered = door.contains("write the answer as your final text");
+        assert_eq!(offered, offers, "request {nth}: {door}");
+    }
+}
+
 /// An answer sent before a restart may have arrived, so nothing asks for it again as final text
 /// after the restart, after an approval that follows it, or after a restart that follows that.
 #[test]
 fn restarts_and_approvals_keep_what_a_turn_sent_before_them() {
-    let send = |text: &str| {
-        let input = json!({"sense": "imessage", "conversation_id": "sam", "text": text});
-        Act::Call("send_message", input)
-    };
-    let (none, sent) = (
-        "No send_message has reported success",
-        "send_message reported success for this chat",
-    );
     for (first, says, offers) in [
-        (send(LOST), none, false),
-        (send("At six."), sent, false),
-        (Act::Call("note", json!({})), none, true),
+        (send("sam", LOST), NO_SEND, false),
+        (send("sam", "At six."), SENT, false),
+        (send("jo", "At six."), NO_SEND, true),
+        (Act::Call("note", json!({})), NO_SEND, true),
+    ] {
+        for restarts_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = chat_bundle(dir.path());
+            befriend_jo(&root);
+            let mut acts = vec![first.clone()];
+            acts.extend(restarts_first.then_some(Act::Halfway("It is")));
+            acts.push(Act::Call("sign", json!({})));
+            let asks = acts.len();
+            acts.extend([Act::Halfway("It is"), Act::Say(REPLY)]);
+            let model = Scene::new(acts);
+            let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+            let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+            let (_daemon, host, sense, _outbox, _) =
+                connected_with(&root, hands, brain, NOON, Some(STALL));
+            say(&sense, "m1", "When is dinner?", NOON);
+            until("the call to sign", &root, || model.asked().len() == asks);
+            assert!(host.wait_idle(PATIENCE));
+            say(&sense, "m2", "approve", NOON);
+            until("the last request", &root, || {
+                model.asked().len() >= asks + 2
+            });
+            assert!(host.wait_idle(PATIENCE));
+            doors_say(&model, 1, says, offers);
+            sense.shutdown();
+            host.shutdown();
+        }
+    }
+}
+
+/// Another message is answered while an approval waits, so the approved work's next steps are
+/// saved after that answer. Each keeps its own sends, through another approval and a restart.
+#[test]
+fn a_turn_answered_while_an_approval_waits_keeps_its_sends_to_itself() {
+    let quiet = Act::Call(
+        ouro_core::turn::QUIET_MODEL_TOOL,
+        json!({"reason": "already answered"}),
+    );
+    let note = || Act::Call("note", json!({}));
+    for (other, ends, own, says, offers) in [
+        (send("sam", "Jo is."), quiet, note(), NO_SEND, true),
+        (
+            note(),
+            Act::Say("Jo is."),
+            send("sam", "At six."),
+            SENT,
+            false,
+        ),
+        (
+            note(),
+            Act::Say("Jo is."),
+            send("sam", LOST),
+            NO_SEND,
+            false,
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = chat_bundle(dir.path());
         let model = Scene::new(vec![
-            first,
-            Act::Halfway("It is"),
             Act::Call("sign", json!({})),
+            other,
+            ends,
+            own,
+            Act::Call("sign", json!({"again": true})),
             Act::Halfway("It is"),
             Act::Say(REPLY),
         ]);
@@ -3315,18 +3384,17 @@ fn restarts_and_approvals_keep_what_a_turn_sent_before_them() {
         let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
         let (_daemon, host, sense, _outbox, _) =
             connected_with(&root, hands, brain, NOON, Some(STALL));
-        say(&sense, "m1", "When is dinner?", NOON);
-        until("the call to sign", &root, || model.asked().len() == 3);
-        assert!(host.wait_idle(PATIENCE));
-        say(&sense, "m2", "approve", NOON);
-        until("the last request", &root, || model.asked().len() >= 5);
-        assert!(host.wait_idle(PATIENCE));
-        let doors = model.quiet_doors();
-        for (nth, door) in doors.iter().enumerate().skip(1) {
-            assert!(door.starts_with(says), "request {nth}: {door}");
-            let offered = door.contains("write the answer as your final text");
-            assert_eq!(offered, offers, "request {nth}: {door}");
+        for (id, text, asked) in [
+            ("m1", "When is dinner?", 1),
+            ("m2", "Who is coming?", 3),
+            ("m3", "approve", 5),
+            ("m4", "approve", 7),
+        ] {
+            say(&sense, id, text, NOON);
+            until(id, &root, || model.asked().len() >= asked);
+            assert!(host.wait_idle(PATIENCE));
         }
+        doors_say(&model, 4, says, offers);
         sense.shutdown();
         host.shutdown();
     }

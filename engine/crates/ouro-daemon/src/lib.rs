@@ -101,7 +101,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
@@ -593,11 +593,11 @@ impl Delivered {
 
 /// Has a turn that goes on know whether its `earlier` steps wrote, or tried to write, to the chat
 /// it answers.
-fn wrote_already(cfg: &mut TurnConfig, earlier: &[&[Message]]) {
+fn wrote_already(cfg: &mut TurnConfig, earlier: &[Message]) {
     if let Some(w) = &mut cfg.waiting {
-        let mut sent = earlier.iter().flat_map(|steps| deliveries(steps));
+        let mut sent = deliveries(earlier).into_iter();
         w.wrote = sent.any(|d| d.is_to(&w.sense, &w.conversation_id));
-        w.tried = earlier.iter().any(|steps| w.tried_in(steps));
+        w.tried = w.tried_in(earlier);
     }
 }
 
@@ -6552,46 +6552,35 @@ impl Daemon {
     }
 
     /// The saved steps of the work turn `key` goes on with: every attempt of it, and of each turn
-    /// that asked for an approval it answers or that answered one of theirs. When the call `key`
-    /// answers was asked from the opening at `asked_at`, and that is another turn's that came in
-    /// between, the steps from there on count too, since only they hold what the work did next.
-    fn earlier_steps<'a>(
-        &self,
-        history: &'a [Message],
-        key: &str,
-        asked_at: Option<usize>,
-    ) -> Vec<&'a [Message]> {
+    /// that asked for an approval it answers or that answered one of theirs. `asked` is the turn it
+    /// answers for when the host doesn't know.
+    fn earlier_steps(&self, history: &[Message], key: &str, asked: Option<&str>) -> Vec<Message> {
         let host = self.sense_host();
         let answered = |key: &str| host.as_ref().and_then(|host| host.answered_for(key));
         let mut keys = vec![key.to_string()];
-        while let Some(asked) = keys.last().and_then(|key| answered(key))
-            && !keys.contains(&asked)
-        {
+        let mut next = answered(key).or_else(|| asked.map(str::to_owned));
+        while let Some(asked) = next.filter(|asked| !keys.contains(asked)) {
+            next = answered(&asked);
             keys.push(asked);
         }
-        for turn in history.iter().filter_map(resume::turn_key) {
-            if !keys.iter().any(|key| key == turn)
-                && answered(turn).is_some_and(|asked| keys.contains(&asked))
-            {
-                keys.push(turn.into());
-            }
+        let owners = resume::owners(history);
+        if !(owners.iter().flatten()).any(|owner| keys.iter().any(|key| key == owner)) {
+            return Vec::new();
         }
-        let mut steps: Vec<_> = (keys.iter())
-            .flat_map(|key| resume::steps_of(history, key))
+        let mut others: Vec<&str> = owners.iter().flatten().copied().collect();
+        others.sort_unstable();
+        others.dedup();
+        let mut others: Vec<_> = (others.into_iter())
+            .filter(|key| !keys.iter().any(|known| known == key))
+            .filter_map(|key| Some((key, answered(key)?)))
             .collect();
-        if let Some(asked_at) = asked_at {
-            let asked = history.get(asked_at).and_then(resume::turn_key);
-            if !asked.is_some_and(|asked| keys.iter().any(|key| key == asked)) {
-                steps.extend(
-                    asked
-                        .map(|asked| resume::steps_of(history, asked))
-                        .into_iter()
-                        .flatten(),
-                );
-                steps.push(&history[asked_at..]);
-            }
+        while let Some(at) = others.iter().position(|(_, asked)| keys.contains(asked)) {
+            keys.push(others.swap_remove(at).0.into());
         }
-        steps
+        (history.iter().zip(owners))
+            .filter(|(_, owner)| owner.is_some_and(|owner| keys.iter().any(|key| key == owner)))
+            .map(|(message, _)| message.clone())
+            .collect()
     }
 
     /// The work a turn goes on with when it answers an approval: the turn that `asked`, or else the
@@ -7467,9 +7456,11 @@ impl Daemon {
                 ])),
             )
         };
+        // A clean turn doesn't see its earlier steps, but what they sent went out all the same.
+        let saved = if req.clean_context { &kept } else { &history };
+        wrote_already(&mut cfg, &self.earlier_steps(saved, key, None));
         if cut_off.is_some() {
             resume::restore_imessage_calls(&history, key, &cfg);
-            wrote_already(&mut cfg, &self.earlier_steps(&history, key, None));
             if let (Some(w), Some(wait)) = (&mut cfg.waiting, resume::waited(&history, key)) {
                 w.wait = wait;
             }
@@ -8195,6 +8186,11 @@ impl Daemon {
             .get(opened)
             .and_then(resume::turn_key)
             .map(str::to_owned);
+        // Another turn may have opened since the work the call belongs to.
+        let asked_by = origin
+            .and_then(|at| *resume::owners(&history[..=at]).last()?)
+            .or(original_key.as_deref())
+            .map(str::to_owned);
         // The approver's chat and the session's latest board can have different
         // readers. Only the saved opening can establish a group's original audience.
         let opening = history.get(opened);
@@ -8359,10 +8355,21 @@ impl Daemon {
         // checkpoint ownership AND expected-generation CAS: never retire a checkpoint if
         // persisting fails, and never let a stalled writer overwrite history after another
         // process took over ownership or advanced history generation.
+        let answering = self
+            .sense_host()
+            .and_then(|host| host.mailbox_turn(&cancel).map(|key| (host, key)));
+        let by = answering.as_ref().map(|(_, key)| key.as_str());
+        let asked_by = asked_by.as_deref();
+        let before: HashSet<String> = history.iter().filter_map(|m| m.id.clone()).collect();
         let mut commit_history = |history: &[Message], fence: Option<&HistoryOwnershipFence>| {
             let mut saved = looped.saved(history).into_owned();
             if let Some(key) = &original_key {
                 looped.keep_untold(history, &mut saved, key);
+            }
+            for step in saved.iter_mut().filter(|m| m.role == Role::Assistant) {
+                if step.id.as_ref().is_some_and(|id| !before.contains(id)) {
+                    step.turn = by.or(asked_by).map(str::to_owned);
+                }
             }
             match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
                 Ok(new_gen) => {
@@ -8419,15 +8426,9 @@ impl Daemon {
             news.extend(handed_off.news(history));
             Ok(news)
         };
-        let answering = self
-            .sense_host()
-            .and_then(|host| host.mailbox_turn(&cancel).map(|key| (host, key)));
-        let by = answering.as_ref().map(|(_, key)| key.as_str());
-        let earlier = match by.or(original_key.as_deref()) {
-            Some(key) => self.earlier_steps(&history, key, Some(opened)),
-            None => vec![&history[opened..]],
-        };
-        wrote_already(&mut cfg, &earlier);
+        if let Some(key) = by.or(asked_by) {
+            wrote_already(&mut cfg, &self.earlier_steps(&history, key, asked_by));
+        }
         let wrote = Cell::new(0);
         if let Some((_, key)) = &answering {
             let steps = match &checkpoint {
@@ -10521,7 +10522,7 @@ mod waiting_tests {
             ];
             let mut cfg = TurnConfig::new("b", "imessage:chat-1", "outward", "m");
             cfg.waiting = waiting(&dm("imessage"), 0);
-            wrote_already(&mut cfg, &[&earlier[..]]);
+            wrote_already(&mut cfg, &earlier);
             let w = cfg.waiting.unwrap();
             (w.wrote, w.tried)
         };
