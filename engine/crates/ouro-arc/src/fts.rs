@@ -1346,10 +1346,10 @@ fn masked_title(
 /// `value` with the secrets in its strings masked; `found` says whether there were any.
 fn masked_record(redactor: &SecretRedactor, value: &Value, found: &mut bool) -> Value {
     match value {
-        Value::String(s) => match redactor.masked(s, false) {
+        Value::String(s) => match Masked::new(redactor, s, false) {
             Some(masked) => {
                 *found = true;
-                Value::String(masked)
+                Value::String(masked.text)
             }
             None => value.clone(),
         },
