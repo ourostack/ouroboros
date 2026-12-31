@@ -884,6 +884,20 @@ describe("session events", () => {
       expect(deriveSessionChronology(saved)).toMatchObject({ lastReplyAt: replyAt, unansweredInboundCount: 1 })
     })
 
+    it.each([
+      ["failed and then asked again", [{ ended: true }, { answered: true }], 0],
+      ["failed with no later answer", [{ ended: true }], 1],
+      ["failed after the last answer", [{ answered: true }, { ended: true }], 1],
+      ["lost without a receipt, then a later answer", [{}, { ended: true }, { answered: true }], 1],
+    ])("counts an A2A message that %s", async (_name, requests, unansweredInboundCount) => {
+      const { deriveSessionChronology, parseSessionEnvelope } = await import("../../heart/session-events")
+      const plain = { role: "assistant", content: "10:02", time: { recordedAt: replyAt } }
+      const events = requests.flatMap((outcome, index) => [
+        { ...question, provenance: { inbound: { messageId: `a2a:${index}`, ...outcome } } }, plain,
+      ])
+      expect(deriveSessionChronology(parseSessionEnvelope({ version: 2, projection: {}, events })!.events)).toMatchObject({ unansweredInboundCount })
+    })
+
     it("waits for Telegram to bind an accepted send to the answer, even after the engine reports delivery", async () => {
       const { deriveSessionChronology, parseSessionEnvelope } = await import("../../heart/session-events")
       const request = { ...question, relations: { references: ["telegram-inbound:one"] }, provenance: { inbound: { messageId: "telegram-inbound:one" } } }

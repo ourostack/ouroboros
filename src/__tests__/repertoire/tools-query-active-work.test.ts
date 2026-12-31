@@ -321,6 +321,23 @@ describe("query_active_work tool", () => {
     })
   })
 
+  it("lists a follow-up i promised, with when it is due", async () => {
+    sessionFs.readdirSync.mockImplementation((dir: string) => String(dir).endsWith("/awaiting") ? ["check-back-1.md"] : [])
+    sessionFs.readFileSync.mockImplementation((file: string) => {
+      if (String(file).endsWith("/awaiting/check-back-1.md")) return "---\ncondition: the build finished\nwake_at: 2026-03-22T09:00:00.000Z\nstatus: pending\n---\n"
+      throw new Error("ENOENT")
+    })
+    try {
+      const { baseToolDefinitions } = await import("../../repertoire/tools-base")
+      const tool = baseToolDefinitions.find((entry) => entry.tool.function.name === "query_active_work")!
+      const result = await tool.handler({}, { signin: async () => undefined })
+      expect(result).toContain("## what i'm waiting on\n- check-back-1: the build finished (due 2026-03-22T09:00:00.000Z)")
+    } finally {
+      sessionFs.readdirSync.mockReset()
+      sessionFs.readFileSync.mockReset()
+    }
+  })
+
   it("returns one top-level live world-state surface", async () => {
     const { baseToolDefinitions } = await import("../../repertoire/tools-base")
     const tool = baseToolDefinitions.find((entry) => entry.tool.function.name === "query_active_work")!

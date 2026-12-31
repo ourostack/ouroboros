@@ -162,6 +162,42 @@ describe("A2A inbound outcomes", () => {
     expect(timing().unansweredInboundCount).toBe(mode === "disconnected" ? 2 : 1)
   })
 
+  it("closes a chat's failed and withdrawn messages with its next answer, and keeps them closed once their receipts expire", async () => {
+    const tmp = bundle("a2a-asked-again")
+    let file = ""
+    const timing = () => deriveSessionChronology(loadSessionEnvelopeFile(file)!.events)
+    const server = await start({
+      agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0,
+      turnRunner: async ({ peerAgentId, sessionKey, message, inboundId }) => {
+        file = getSenseSessionPath(tmp.agentName, a2aPeerSessionId(peerAgentId), "a2a", sessionKey, tmp.agentRoot)
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        const saved = fs.existsSync(file) ? loadSessionEnvelopeFile(file)!.events : [
+          { role: "user", content: "an old message with no id" },
+          { role: "assistant", content: "answered long ago" },
+          { role: "user", content: "never mind", provenance: { inbound: { messageId: "a2a:withdrawn" } } },
+        ]
+        const events = [...saved,
+          { role: "user", content: message, provenance: { inbound: { messageId: `a2a:${inboundId}` } } },
+          { role: "assistant", content: message === "first" ? "that failed" : "10:02" },
+        ]
+        fs.writeFileSync(file, JSON.stringify(parseSessionEnvelope({ version: 2, projection: {}, events })))
+        if (message === "first") throw new Error("provider down")
+        return { response: "10:02" }
+      },
+    })
+    const journal = openInboundJournal(tmp.agentRoot, "a2a")
+    journal.record("withdrawn", {})
+    journal.settle("withdrawn", "canceled")
+
+    expect(await postRpc(server, "SendMessage", textMessage("first"))).toHaveProperty("error")
+    expect(timing().unansweredInboundCount).toBe(2)
+    expect(taskOf(await postRpc(server, "SendMessage", textMessage("again"))).status.state).toBe("TASK_STATE_COMPLETED")
+    await vi.waitFor(() => expect(outcomes(tmp.agentRoot).some((entry) => "sessionPending" in entry)).toBe(false))
+    openInboundJournal(tmp.agentRoot, "a2a", { now: () => Date.now() + INBOUND_OUTCOME_RETENTION_MS + 1 })
+    expect(outcomes(tmp.agentRoot)).toHaveLength(0)
+    expect(timing().unansweredInboundCount).toBe(0)
+  })
+
   it.each(["{}", '{"version":2,"events":[]}'])("leaves an unreadable or unrelated chat untouched after the reply arrives: %s", async (raw) => {
     const tmp = bundle("a2a-unmatched")
     const nerves = vi.spyOn(nervesRuntime, "emitNervesEvent")

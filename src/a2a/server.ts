@@ -1,3 +1,4 @@
+import { markInboundOutcome } from "../heart/session-events"
 import { approvalRelaySocketPath, forwardApprovalAnswer, RELAY_REFUSED } from "./approval-relay-forward"
 import { existsSync } from "node:fs"
 import * as http from "node:http"
@@ -540,6 +541,12 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
         const ingress = value.events.findLast((event) => event?.role === "user" && event.provenance?.inbound?.messageId === `a2a:${inboundId}`)
         if (!ingress) throw new Error("the saved chat has no matching inbound")
         ingress.provenance.inbound.answered = true
+        // This answer closes the sender's earlier failed messages. Their receipts expire, so the chat keeps that too.
+        for (const event of value.events.slice(0, value.events.indexOf(ingress))) {
+          const earlier = event?.provenance?.inbound
+          if (event?.role !== "user" || typeof earlier?.messageId !== "string" || !earlier.messageId.startsWith("a2a:")) continue
+          markInboundOutcome(earlier, journal.outcome(earlier.messageId.slice("a2a:".length))?.outcome)
+        }
         writeSessionTransaction(file, value, { lease, expectedRevision: revision })
       })
       journal.recordedInSession(inboundId)
