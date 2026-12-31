@@ -496,6 +496,31 @@ fn a_family_turn_places_a_call_and_hears_whether_they_picked_up() {
             .starts_with("tool:voice_call:owner:")
     );
 
+    // They ring back, with no friend record: the turn hears which call it is about.
+    let mut back = InboundParams {
+        idempotency_key: "ring".into(),
+        transport: "voice_pstn".into(),
+        conversation_id: "CA-BACK".into(),
+        thread_id: None,
+        sender_external_id: "+15550142".into(),
+        sent_at: 1,
+        content_blocks: vec![ContentBlock::Text {
+            text: "[call connected]".into(),
+        }],
+        attachments: vec![],
+        transport_meta: json!({"direction": "inbound"}),
+    };
+    let plugin = w.plugin.as_ref().unwrap();
+    assert!(plugin.send_inbound(&back).unwrap().accepted);
+    assert!(w.daemon.sense_host().unwrap().wait_idle(WAIT));
+    let heard = std::fs::read_dir(w.root.join("state/sessions")).unwrap();
+    let mut heard = heard.filter_map(|f| std::fs::read_to_string(f.unwrap().path()).ok());
+    assert!(heard.any(|h| h.contains("You called to: to confirm Friday's order.")));
+    back.sender_external_id = "+15550146".into();
+    back.conversation_id = "CA-WHO".into();
+    back.idempotency_key = "ring-2".into();
+    assert!(!plugin.send_inbound(&back).unwrap().accepted);
+
     // Nobody picks up, or it is still ringing: the receipt says so and what it means.
     w.answers(Ok(json!({"call_id": "CA2", "outcome": "no-answer"})));
     let (_, missed) = w.call(Trust::Family, json!({"to": "+15550143", "opening": "Hi!"}));
