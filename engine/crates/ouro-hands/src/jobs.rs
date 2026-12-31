@@ -169,10 +169,6 @@ impl JobManager {
     }
 
     fn reconcile_with(&self, inspect: impl Fn(u32) -> Look) -> Result<Vec<String>, JobError> {
-        for job in self.store.list_jobs(Some(JobStatus::Killed))? {
-            // One that can't be looked at now is tried again when its watch next stops it.
-            let _ = self.finish_kill(&job, &inspect);
-        }
         let alive = self.alive(inspect);
         let mut missing = HashMap::new();
         for job in self.store.list_jobs(Some(JobStatus::Running))? {
@@ -188,25 +184,6 @@ impl JobManager {
         Ok(self
             .store
             .mark_orphans_dead(&|job| missing.get(&job.job_id) != Some(&job.generation))?)
-    }
-
-    /// Stops what a kill left running: the daemon can end after recording it and before the
-    /// process is stopped. Only a process known by its start time is touched, and only when the
-    /// machine hasn't restarted since: Linux counts that time from the restart. Windows gives no
-    /// start time, so a kill cut off there isn't finished.
-    fn finish_kill(&self, job: &JobRecord, inspect: impl Fn(u32) -> Look) -> Result<(), JobError> {
-        let this_boot = std::fs::metadata(exit_file(&self.dir, &job.job_id))
-            .and_then(|file| file.modified())
-            .is_ok_and(|made| booted_at().is_none_or(|boot| made >= boot));
-        if job.start_time_ns == 0 || !this_boot || self.store.elsewhere()(job.machine_id.as_deref())
-        {
-            return Ok(());
-        }
-        let found = inspect(job.pid).map_err(|e| JobError::Unchecked(job.job_id.clone(), e))?;
-        if found.is_some_and(|p| !p.zombie && token(p.start_token) == job.start_time_ns) {
-            kill_tree(job.pid, container_of(job).as_ref());
-        }
-        Ok(())
     }
 
     /// A recorded exit or a concurrent update rules out marking this generation dead.
@@ -442,9 +419,6 @@ impl JobManager {
         stop: impl FnOnce(u32, Option<&ContainerHandle>) -> std::io::Result<bool>,
     ) -> Result<(JobRecord, bool), JobError> {
         let job = self.recorded(id)?;
-        if job.status == JobStatus::Killed {
-            self.finish_kill(&job, &inspect)?;
-        }
         if job.status != JobStatus::Running {
             return Ok((job, false));
         }

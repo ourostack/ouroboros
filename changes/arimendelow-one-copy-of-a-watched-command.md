@@ -1,1 +1,1 @@
-If Ouro is killed just as it starts or stops a watch's command, the watch now carries on with one copy of that command on a Mac or Linux. Before, a second copy could run beside the first, with nobody hearing what the first one said.
+If Ouro is killed just as it starts a watch's command, the watch now carries on with one copy of that command on a Mac or Linux. Before, a second copy could run beside the first, with nobody hearing what the first one said.
