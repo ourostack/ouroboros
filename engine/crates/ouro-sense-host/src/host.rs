@@ -2509,7 +2509,7 @@ impl Host {
             "" => String::new(),
             why => format!(" ({why}; trying again)"),
         };
-        Some(match self.admit(&job.sense_id, p, None, false) {
+        Some(match self.admit(&job.sense_id, p, None, false, None) {
             Ok(_) => format!(
                 "[{what}: this computer is still getting what it needs to open it{so_far}; \
                  what is in it will follow by itself]"
@@ -2954,7 +2954,7 @@ impl Host {
         let bound_approval =
             self.capture_approval_binding(&conv_key(&p.transport, &p.conversation_id));
         let seq = self
-            .admit(sense_id, p, bound_approval, unknown)
+            .admit(sense_id, p, bound_approval, unknown, Some(&sender))
             .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
         Ok(InboundAck {
             accepted: sender.friend_trust > Trust::Stranger,
@@ -3043,6 +3043,7 @@ impl Host {
         p: InboundParams,
         bound_approval: Option<InboundApprovalBinding>,
         unknown: bool,
+        from: Option<&identity::BoundSender>,
     ) -> Result<Option<u64>, String> {
         let key = inbound_key(sense_id, &p);
         // Read once, as it comes in, and journaled with it: a replay answers what was open then.
@@ -3072,6 +3073,17 @@ impl Host {
         let InboundOutcome::Fresh { seq } = outcome else {
             return Ok(None);
         };
+        if let Some(from) = from.filter(|_| !unknown)
+            && let [ContentBlock::Text { text }] = p.content_blocks.as_slice()
+            && p.attachments.is_empty()
+        {
+            let at = Hears {
+                in_group: identity::is_group(&p.transport, &p.transport_meta),
+                answers: ask.is_some() || bound_approval.is_some(),
+            };
+            let session = session_of(&conv_key(&p.transport, &p.conversation_id), &p);
+            self.inner.runner.hears(&session, text, from, at);
+        }
         if let Some(ask) = &mut ask {
             self.keep_answer(&key, ask);
         }
