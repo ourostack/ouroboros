@@ -47,7 +47,8 @@ use ouro_core::turn::{
     TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, run_turn_observed,
 };
 use ouro_core::{
-    CancelToken, Clock, Message, ModelExecutor, OsRng, SystemBlock, ToolExecutor, Trust, random_hex,
+    CancelToken, Clock, Message, ModelError, ModelExecutor, OsRng, SystemBlock, ToolExecutor,
+    Trust, random_hex,
 };
 use ouro_mind::{Diagnostic, LaneName, RepairActor, Severity};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
@@ -2712,6 +2713,18 @@ impl HabitRunner for LiveHabitRunner {
             crate::resume::mark(opening, &key),
             observer,
         );
+        if let Err(TurnError::Model(ModelError::Refused(reason))) = &outcome {
+            let mut marked = history.clone();
+            crate::resume::remove_unrecorded(
+                &self.store,
+                &mut marked,
+                &key,
+                reason,
+                &self.redactor,
+            );
+            checkpoint(&marked);
+            view.unread();
+        }
         own_jobs.end(
             &history,
             outcome.as_ref().is_ok_and(crate::answered_or_waits),

@@ -7334,7 +7334,8 @@ impl Daemon {
                 } else if !seen(&header) {
                     let on_record = || {
                         let when = format!(" at {at}: ");
-                        history.iter().filter_map(turn_context_of).any(|text| {
+                        let kept = history.iter().filter(|m| m.removed.is_none());
+                        kept.filter_map(turn_context_of).any(|text| {
                             text.lines().any(|line| {
                                 line.starts_with("[Outgoing iMessage") && line.contains(&when)
                             })
@@ -7617,7 +7618,6 @@ impl Daemon {
             end: before + turn_start,
             unsaved,
         });
-        let refused_unsaved = Cell::new(false);
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
             let dropped = trim.messages_dropped + looped.dropped();
@@ -7655,12 +7655,9 @@ impl Daemon {
                 }
                 let turn = history.get(mine..).unwrap_or_default();
                 self.tell_wrote(req, key, &sent_in(turn), &wrote, false);
-                // What only a refused step was shown is hidden with it, so the next turn needs it.
-                if !refused_unsaved.get() {
-                    self.view(req, &shared.arc, &req.session)
-                        .for_board(req)
-                        .saved(self.clock.now_ms());
-                }
+                self.view(req, &shared.arc, &req.session)
+                    .for_board(req)
+                    .saved(self.clock.now_ms());
             }
         };
         let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
@@ -7707,8 +7704,14 @@ impl Daemon {
                 // Refused at its first step, nothing of it is saved yet, and the next turn
                 // couldn't be told that it was here. Once the refusal is settled,
                 // `resume::hide_refused` keeps its words from every later turn.
-                refused_unsaved.set(true);
-                checkpoint(&history);
+                let mut marked = history.clone();
+                resume::remove_unrecorded(&shared.arc, &mut marked, key, reason, &self.redactor);
+                checkpoint(&marked);
+                if !private_notice {
+                    self.view(req, &shared.arc, &req.session)
+                        .for_board(req)
+                        .unread();
+                }
                 Some(self.settle_refusal(req, key, reason, &history, listing.as_mut(), false))
             }
             _ => None,
@@ -8458,6 +8461,13 @@ impl Daemon {
             (Err(TurnError::Model(ModelError::Refused(reason))), Some(key))
                 if resume.checkpoint_retired =>
             {
+                let mut marked = history.clone();
+                resume::remove_unrecorded(&shared.arc, &mut marked, key, reason, &self.redactor);
+                // It tells of its own failure. A turn the journal holds needs no mark.
+                if marked != history {
+                    let _ = commit_history(&marked, None);
+                }
+                view.unread();
                 let result = if listing.is_some() {
                     self.settle_refusal(req, key, reason, &history, listing.as_mut(), true)
                 } else {

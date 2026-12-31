@@ -34,6 +34,9 @@ struct Read {
     saved: HashMap<String, u64>,
     /// Shown to the running turn, which isn't saved yet: a turn that fails showed nothing.
     shown: HashMap<String, u64>,
+    /// What the running turn's saves added to `saved`, and `saved_ms` from before it.
+    turn: HashSet<String>,
+    before_ms: Option<u64>,
 }
 
 impl Steering {
@@ -79,6 +82,8 @@ impl Steering {
         let read = readers.entry((reader.0.into(), reader.1)).or_default();
         if starts {
             read.shown.clear();
+            read.turn.clear();
+            read.before_ms = read.saved_ms;
         }
         let first = old(read.saved_ms) && (starts || old(read.looked_ms));
         read.looked_ms = Some(now_ms);
@@ -104,7 +109,22 @@ impl Steering {
         let mut readers = self.read.lock().unwrap_or_else(PoisonError::into_inner);
         let read = readers.entry((reader.0.into(), reader.1)).or_default();
         read.saved_ms = Some(now_ms);
+        read.turn.extend(read.shown.keys().cloned());
         read.saved.extend(std::mem::take(&mut read.shown));
+    }
+
+    /// `reader`'s turn was refused, so no later turn sees any of it: it has read nothing after
+    /// all, not even what its finished steps were saved with.
+    pub(crate) fn unread(&self, reader: (&str, bool)) {
+        let mut readers = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(read) = readers.get_mut(&(reader.0.into(), reader.1)) else {
+            return;
+        };
+        for key in std::mem::take(&mut read.turn) {
+            read.saved.remove(&key);
+        }
+        read.shown.clear();
+        read.saved_ms = read.before_ms;
     }
 
     pub(crate) fn own(&self) -> MutexGuard<'_, HashMap<String, OwnTurn>> {

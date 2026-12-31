@@ -1418,6 +1418,38 @@ fn a_habit_started_by_hand_never_sends_what_an_earlier_run_was_refused_for() {
     assert!(sent(2).contains("Pulse checked."), "{}", sent(2));
 }
 
+/// No journal holds a run started by hand, so its saved steps have to say it was refused.
+#[test]
+fn a_habit_started_by_hand_never_sends_what_its_own_refused_run_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "by-hand-stopped", json!({}));
+    write_pulse_habit(&root);
+    let clock = Arc::new(ManualClock::new(ms("2026-12-10T08:15:00Z")));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock);
+    let inner = ScriptedModel::new(|step, _| match step {
+        0 => Ok(call(
+            "look",
+            "sense_status",
+            json!({"why": "the blocked words"}),
+        )),
+        1 => Err(ModelError::Refused("safety".into())),
+        _ => Ok(say("Pulse checked.")),
+    });
+    let model = Arc::clone(&inner) as Arc<dyn ModelExecutor>;
+    daemon.set_lane_executors(LaneExecutorRegistry::new(Arc::clone(&model)).with_inner(model));
+    for session in ["first", "second"] {
+        let mut by_hand = TurnRequest::new(session, r#"/tool run_habit_now {"id":"pulse"}"#);
+        by_hand.trust = Trust::Family;
+        daemon.run_turn(&by_hand, &SyntheticModel).unwrap();
+    }
+    let requests = inner.requests();
+    assert_eq!(requests.len(), 3);
+    let sent = |n: usize| serde_json::to_string(&requests[n].messages).unwrap();
+    assert!(sent(1).contains("the blocked words"), "{}", sent(1));
+    assert!(!sent(2).contains("the blocked words"), "{}", sent(2));
+    assert!(sent(2).contains("blocked your turn"), "{}", sent(2));
+}
+
 /// Its instructions count in the size of a refused chat, as they do in any other turn: without
 /// them the count looks too low to be right, and the chat is cut twice as hard.
 #[test]

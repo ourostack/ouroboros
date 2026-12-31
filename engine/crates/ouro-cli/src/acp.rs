@@ -24,16 +24,18 @@
 //!   approval left unanswered because the client cancelled is declined, without running
 //!   anything, before the session's next prompt, so the conversation can go on.
 //! - The stop reason says `refusal` only for a turn that failed before the daemon saved any of
-//!   it, because ACP defines `refusal` as a prompt left out of the conversation from then on.
-//!   A turn that fails after finishing a step keeps its prompt, so it ends with `end_turn`.
+//!   it, or that the model provider blocked, because ACP defines `refusal` as a prompt left out
+//!   of the conversation from then on. Any other turn that fails after finishing a step keeps
+//!   its prompt, so it ends with `end_turn`.
 //!
 //! Turns run unjournaled, like sense turns: the inbound journal deduplicates redelivered
 //! messages, which ACP over stdio never sends, and its turns cannot be cancelled.
 
 use ouro_core::policy::ApprovalAnswer;
-use ouro_core::{CancelToken, ModelExecutor, Trust};
+use ouro_core::turn::TurnError;
+use ouro_core::{CancelToken, ModelError, ModelExecutor, Trust};
 use ouro_daemon::hands::mcp_client::{McpEntryTransport, McpServerEntry, exposed_name};
-use ouro_daemon::{Daemon, McpClientTools, TurnReport, TurnRequest};
+use ouro_daemon::{Daemon, DaemonError, McpClientTools, REFUSAL_REPLY, TurnReport, TurnRequest};
 use ouro_mcp::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS};
 use ouro_mcp::{
     AcpMcpServer, AcpStopReason, AgentDriver, ApprovalRequest, DriverEvent, DriverOutcome,
@@ -497,6 +499,12 @@ impl AgentDriver for AcpDriver {
             Ok(report) => self.finish(session_id, report, &streamed, emit, cancel),
             // A model stopped by the cancel fails the turn; the client asked for that.
             Err(_) if cancel.is_cancelled() => DriverOutcome::done(AcpStopReason::Cancelled),
+            // The whole turn is out of the conversation, the steps it finished with it.
+            Err(DaemonError::Turn(TurnError::Model(ModelError::Refused(_)))) => {
+                let lead = if streamed.is_empty() { "" } else { "\n\n" };
+                emit(DriverEvent::Text(format!("{lead}{REFUSAL_REPLY}")));
+                DriverOutcome::done(AcpStopReason::Refusal)
+            }
             Err(e) => {
                 let lead = if streamed.is_empty() { "" } else { "\n\n" };
                 // Nothing saved means the prompt is not part of the conversation any more:
@@ -580,6 +588,7 @@ fn stop_for(status: &str) -> AcpStopReason {
     match status {
         "cancelled" => AcpStopReason::Cancelled,
         "budget_exceeded" => AcpStopReason::MaxTokens,
+        "refused" => AcpStopReason::Refusal,
         _ => AcpStopReason::EndTurn,
     }
 }
@@ -635,10 +644,10 @@ pub fn serve(
 mod tests {
     use super::*;
     use ouro_core::{
-        ContentBlock, Effect, ModelError, ModelEvent, ModelRequest, ModelStream, StopReason,
-        ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Usage,
+        ContentBlock, Effect, ModelEvent, ModelRequest, ModelStream, StopReason, ToolCall,
+        ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Usage,
     };
-    use ouro_daemon::{DaemonError, SyntheticModel};
+    use ouro_daemon::SyntheticModel;
     use std::io::{BufRead, BufReader};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -776,6 +785,28 @@ mod tests {
                 {
                     return Err(ModelError::Invalid(format!("tool call {id} has no result")));
                 }
+            }
+            SyntheticModel.complete(request, cancel)
+        }
+    }
+
+    /// The synthetic model behind a provider that blocks any request holding `BLOCKED`, but for
+    /// the step that asks for a tool. It keeps what each request held.
+    struct Blocking(Arc<Mutex<Vec<String>>>);
+
+    const BLOCKED: &str = "the blocked words";
+
+    impl ModelExecutor for Blocking {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            let held = serde_json::to_string(&request.messages).unwrap();
+            self.0.lock().unwrap().push(held.clone());
+            let asks = (request.messages.last()).is_some_and(|m| m.text().contains("/tool "));
+            if held.contains(BLOCKED) && !asks {
+                return Err(ModelError::Refused("safety".into()));
             }
             SyntheticModel.complete(request, cancel)
         }
@@ -1169,6 +1200,42 @@ mod tests {
             assert!(said.starts_with("The turn could not run: "), "{said}");
             assert!(said.contains("synthetic bad request"), "{said}");
             assert_eq!(saved_messages(&driver, editor), 0, "nothing of it was kept");
+        });
+    }
+
+    /// No journal holds an editor's turns, so the saved chat itself has to say one was blocked.
+    #[test]
+    fn a_blocked_turn_is_never_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let driver = wired_in(dir.path(), Blocking(Arc::clone(&sent)), &ran);
+        with_editor(&driver, |editor| {
+            let at_once = BLOCKED.to_string();
+            let after_a_step = format!(r#"/tool read_balance {{"why":"{BLOCKED}"}}"#);
+            let after_an_approval = format!(r#"/tool wire_money {{"to":"{BLOCKED}"}}"#);
+            for prompt in [&at_once, &after_a_step, &after_an_approval] {
+                let id = editor.prompt(prompt);
+                if prompt == &after_an_approval {
+                    editor.answer_permission("allow_once");
+                }
+                let (done, updates) = editor.until(id);
+                assert_eq!(done["result"]["stopReason"], "refusal", "{prompt}: {done}");
+                let said = texts(&updates).concat();
+                assert!(said.contains(REFUSAL_REPLY), "{prompt}: {said}");
+
+                let id = editor.prompt("hi again");
+                let (done, updates) = editor.until(id);
+                assert_eq!(done["result"]["stopReason"], "end_turn", "{prompt}: {done}");
+                assert_eq!(texts(&updates).concat(), "synthetic reply: hi again");
+                let last = sent.lock().unwrap().last().unwrap().clone();
+                assert!(!last.contains(BLOCKED), "{prompt}: {last}");
+                assert!(
+                    last.contains("the model provider blocked your turn"),
+                    "{last}"
+                );
+            }
+            assert_eq!(ran.load(Ordering::SeqCst), 1, "the approved call ran once");
         });
     }
 

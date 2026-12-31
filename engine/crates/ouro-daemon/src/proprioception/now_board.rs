@@ -692,6 +692,11 @@ impl View<'_> {
         self.steering.saved((self.session, self.whole), now_ms);
     }
 
+    /// The turn was refused, so what it showed is still to be read.
+    pub(crate) fn unread(&self) {
+        self.steering.unread((self.session, self.whole));
+    }
+
     /// The sends and rests this session has not seen, newest first, and the sessions sent to.
     /// At a turn's `start`, each chat's last send is there even when it has been seen. A first
     /// look has each chat's newest and a count of the older ones.

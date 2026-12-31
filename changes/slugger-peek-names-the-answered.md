@@ -1,1 +1,3 @@
 `peek_session` now says which message a reply answers, with that message's id and a short piece of its text, or that its text isn't available. On iMessage, which names only the first message of a thread, it says which thread. When the model provider blocks a turn, the note the agent gets in its place says the same about the blocked message, so a short "show me" can still be understood.
+
+A turn the model provider blocks in an editor, or in a habit started by hand, is no longer sent to the model again with the next message, and the editor is told `refusal`. News from other chats that only a blocked turn was shown is shown again.

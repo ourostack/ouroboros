@@ -12,8 +12,8 @@
 
 use ouro_arc::{InboundEvent, SideEffectAttempt};
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelExecutor,
-    ModelRequest, ModelStream, Trust,
+    CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, StopReason, Trust,
 };
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::{TURN_CONTEXT_CLOSE, turn_context_of};
@@ -4059,11 +4059,24 @@ fn only_a_turn_that_was_saved_whole_has_read_the_board() {
     d.run_turn(&req(Trust::Family), &down).unwrap_err();
     assert!(turn_context(&down.0.lock().unwrap()[0]).contains(&long(1)));
     // Nor has a refused turn: it is saved, and the next one can't see what it showed.
-    let refused = ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
-    let mut blocked = req(Trust::Family);
-    blocked.inbound_key = Some("refused-board".into());
-    assert_eq!(d.run_turn(&blocked, &refused).unwrap().status, "refused");
-    assert!(turn_context(&refused.requests()[0]).contains(&long(1)));
+    // The steps it finished were saved with the board, and they are out of its sight too.
+    for steps in [0, 1] {
+        let refused = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+            if step == steps {
+                return Err(ModelError::Refused("safety".into()));
+            }
+            let look = ContentBlock::tool_use("look", "sense_status", json!({}));
+            Ok(vec![
+                ModelEvent::Block(look),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        }));
+        let mut blocked = req(Trust::Family);
+        blocked.inbound_key = Some(format!("refused-board-{steps}"));
+        assert_eq!(d.run_turn(&blocked, &refused).unwrap().status, "refused");
+        assert_eq!(refused.call_count(), steps + 1);
+        assert!(turn_context(&refused.requests()[0]).contains(&long(1)));
+    }
     // Someone else's turn in the session hasn't read these messages either.
     let friend = Recording(Mutex::new(Vec::new()));
     d.run_turn(&req(Trust::Friend), &friend).unwrap();

@@ -118,9 +118,10 @@ The client's prompts run at trust level `friend` on the `outward` provider lane.
 | The turn ran out of time, or was stopped for repeating itself. | `end_turn` | The reply so far and why it stopped. |
 | The client cancelled. | `cancelled` | Nothing more. |
 | The turn failed before finishing a step, for example because the provider rejected the request. | `refusal` | "The turn could not run: …" |
+| The model provider blocked the turn, at any step. | `refusal` | The reply so far, and that the model refused to continue. |
 | The turn failed after finishing a step. | `end_turn` | The reply so far and "The turn stopped partway: …" |
 
-ACP defines `refusal` as a turn whose prompt is left out of everything the agent sees next, and asks clients to show that. The daemon saves a turn after each step it finishes, so `acp-serve` answers `refusal` only for a turn that failed before the daemon saved any of it. Every other outcome stays in the daemon's history.
+ACP defines `refusal` as a turn whose prompt is left out of everything the agent sees next, and asks clients to show that. The daemon saves a turn after each step it finishes, so `acp-serve` answers `refusal` for a turn that failed before the daemon saved any of it, and for one the model provider blocked, which later turns never send again. Every other outcome stays in the daemon's history.
 
 ## Limits
 

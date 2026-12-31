@@ -1084,6 +1084,40 @@ fn each_trust_is_told_once_what_became_of_an_unconfirmed_imessage() {
     );
 }
 
+/// A refused turn is hidden from the ones after it, so what only it was told is still news.
+#[test]
+fn an_old_verdict_is_told_when_only_a_refused_turn_heard_of_the_doubt() {
+    live_send(
+        Some(History::MissingLast),
+        2,
+        |daemon, view, error, _, _| {
+            assert!(error);
+            let model = ScriptedModel::failing(ouro_core::ModelError::Refused("safety".into()));
+            let mut turn = RequestTurn::new(&format!("imessage:{CHAT}"), "Which dock?");
+            turn.trust = Trust::Family;
+            turn.transport = Some("imessage".into());
+            turn.inbound_key = Some("refused".into());
+            assert_eq!(daemon.run_turn(&turn, &model).unwrap().status, "refused");
+            let heard = model.requests()[0].messages.last().unwrap().text();
+            assert!(heard.contains("Map attached."), "{heard}");
+
+            *view.lock().unwrap() = History::Actual;
+            assert_eq!(peek(daemon, "settled")["kind"], "sent");
+            let days_later = ouro_core::ManualClock::new(now_ms() + 2 * 86_400_000);
+            let later = Daemon::open(daemon.bundle().root())
+                .unwrap()
+                .with_clock(Arc::new(days_later));
+            let context = next_turn_as(&later, "later", Trust::Family);
+            let told = context.last().unwrap().text();
+            assert!(
+                told.contains("now confirmed (message message-2)")
+                    && told.contains("Map attached."),
+                "{told}"
+            );
+        },
+    );
+}
+
 #[test]
 fn an_imessage_an_older_build_gave_up_on_is_still_unconfirmed() {
     live_send(Some(History::MissingLast), 2, |daemon, _, error, _, _| {
