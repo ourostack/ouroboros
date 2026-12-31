@@ -633,6 +633,13 @@ impl Talk {
         self.questions.iter().rfind(|q| q.is_open())
     }
 
+    /// Keeps what became of the question at `at`, for a new session: the fact, and not what to do
+    /// about it, which this one has done by then or is about to.
+    fn closes(&mut self, at: usize, what: &str) {
+        let asked = &self.questions[at].text;
+        self.learned.push(format!("You asked \"{asked}\". {what}"));
+    }
+
     /// Tells the model what became of the question at `at`, and has it speak.
     fn tell_of(&mut self, at: usize, what: &str, now: Instant) {
         let question = &mut self.questions[at];
@@ -747,10 +754,19 @@ impl Talk {
             let question = &mut self.questions[at];
             question.told = 2;
             question.refused = true;
-            let why = "That can't be settled on this call: it takes an approval, and nobody can give one here. Tell them so in your own words, and that it isn't done.";
-            self.learned
-                .push(format!("You asked \"{}\". {why}", question.text));
-            self.tell_of(at, why, now);
+            let (what, so) = match question.answered {
+                false => (
+                    "That can't be settled on this call: it takes an approval, and nobody can give one here, so it isn't done.",
+                    "Tell them so in your own words.",
+                ),
+                // Its answer can be true, and only what came after it stuck.
+                true => (
+                    "The answer you got stands, but something more was to be done that takes an approval, and nobody can give one on this call, so that part isn't done.",
+                    "If you've told them it would be, say that it isn't. If not, call stay_quiet and say nothing.",
+                ),
+            };
+            self.closes(at, what);
+            self.tell_of(at, &format!("{what} {so}"), now);
         }
         true
     }
@@ -761,12 +777,12 @@ impl Talk {
         if let Some(at) = self.questions.iter().rposition(sent) {
             let waits = self.questions[at].is_open();
             self.questions[at].answered = true;
-            let why = "It didn't get through, so nobody is looking. Say you can't find that out right now.";
-            self.learned
-                .push(format!("You asked \"{}\". {why}", self.questions[at].text));
+            let what = "It didn't get through, so nobody is looking.";
+            self.closes(at, what);
             // Otherwise it has gone on without an answer already.
             if waits {
-                self.tell_of(at, why, now);
+                let what = format!("{what} Say you can't find that out right now.");
+                self.tell_of(at, &what, now);
             }
         }
     }
@@ -935,10 +951,14 @@ impl Talk {
         if self.talks && ours.is_some_and(|line| line.item == "opening" && line.cut) {
             self.note(SAY_AGAIN, now);
         }
-        let owed = self.running.take().is_some()
-            || self.asked_for.take().is_some()
-            || self.talking.take().is_some()
-            || self.lines.last().is_some_and(|line| line.who == Who::Them);
+        // Each of them ends with the session it was in.
+        let ended = [
+            self.running.take().is_some(),
+            self.asked_for.take().is_some(),
+            self.talking.take().is_some(),
+        ];
+        let owed =
+            ended.contains(&true) || self.lines.last().is_some_and(|line| line.who == Who::Them);
         if self.talks && owed {
             self.wanted = Some(now);
         }
@@ -960,7 +980,7 @@ impl Talk {
             let how = match question.told {
                 2 => "No answer has come, so go on without it.",
                 _ if question.noted.is_some() => "What has come since can be the answer.",
-                _ => "You've told them you're checking.",
+                _ => "You're still checking.",
             };
             self.tell.push_back(system(&format!(
                 "You've asked \"{}\" with ask. {how} If the answer comes, it will come here by itself: don't ask again.",
@@ -968,6 +988,12 @@ impl Talk {
             )));
         }
         self.tell.drain(..).collect()
+    }
+
+    /// Whether a response asked for can still begin. One that hasn't in time isn't waited for, but
+    /// is owed to them if it turns out that the session was gone.
+    fn is_asked(&self, now: Instant) -> bool {
+        self.asked_for.is_some_and(|at| now <= at + BEGINS)
     }
 
     /// The next thing to do, once what came before it is done.
@@ -985,11 +1011,8 @@ impl Talk {
         if let Some(keys) = self.press.pop_front() {
             return Some(Act::Press(keys));
         }
-        if self.asked_for.is_some_and(|at| now > at + BEGINS) {
-            self.asked_for = None;
-        }
         let idle = self.running.is_none()
-            && self.asked_for.is_none()
+            && !self.is_asked(now)
             && !self.last_words
             && !self.they_talk(now);
         if !idle || !self.talks {
@@ -1033,7 +1056,7 @@ impl Talk {
             }
         }
         let busy = self.running.is_some()
-            || self.asked_for.is_some()
+            || self.is_asked(now)
             || self.wanted.is_some()
             || self.they_talk(now)
             || self.leaving.is_some()
@@ -1044,9 +1067,10 @@ impl Talk {
             if question.told == 0 && !busy && quiet > STILL_CHECKING {
                 let why = match question.noted {
                     // Only the model knows whether that was the answer, and whether it has said it.
-                    Some(_) => {
-                        "Nothing more has come yet. If you've told them the answer, call stay_quiet and say nothing. If not, tell them in a few words that you're still checking."
-                    }
+                    Some(_) => &format!(
+                        "Nothing more has come yet about \"{}\". If you've told them the answer to that, call stay_quiet and say nothing. If not, tell them in a few words that you're still checking.",
+                        question.text
+                    ),
                     None => {
                         "There's no answer yet. Tell them in a few words that you're still checking."
                     }
@@ -1825,9 +1849,13 @@ mod tests {
             // Another card for it is no news, and no answer is on its way to a new session.
             assert!(talk.turns_down_card(Some("q1"), late));
             assert_eq!(told(&mut talk, late), (String::new(), false));
+            // It has done what it was told to about it.
             let known = anew(&mut talk, late);
             assert!(known.contains("isn't done"), "{known}");
-            assert!(!known.contains("No answer has come"), "{known}");
+            for once in ["No answer has come", "Tell them so", "stay_quiet"] {
+                assert!(!known.contains(once), "{once:?} in {known}");
+            }
+            assert_eq!(said.contains("stands"), answered, "{said}");
         }
     }
 
@@ -1887,6 +1915,12 @@ mod tests {
         let back = start + 12 * SECOND;
         assert!(anew(&mut talk, back).contains("At eight."));
         assert!(told(&mut talk, back).1, "nobody asked it to speak");
+        // Nobody knew yet that it was away, and it was asked in vain while they said something.
+        talk.they_start("yes", 0, back + SECOND);
+        assert!(!told(&mut talk, back + 7 * SECOND).1, "they talk");
+        talk.model_away();
+        let _ = talk.restored(back + 8 * SECOND);
+        assert!(told(&mut talk, back + 8 * SECOND).1, "they wait");
     }
 
     #[test]
