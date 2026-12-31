@@ -2,14 +2,26 @@
 //! call's threads, so a dropped connection neither loses words nor holds up the call's audio.
 
 use crate::handler::{ShutdownSignal, lock};
+use crate::twilio::CANT_TALK_LINE;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_sense_sdk::{ClientError, InboundParams, ReconnectPolicy, SenseClient, now_ms};
+use ouro_sense_sdk::{
+    ClientError, ContentBlock, InboundParams, ReconnectPolicy, SenseClient, now_ms,
+};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+/// How long a call can wait for the host to take it before the caller is told the agent can't talk
+/// and the line ends. The agent that fixed ourostack/ouroboros#5656 chose it on 31 December 2026.
+/// It is a guess: a dropped connection is back well within it, and nobody listens to silence for
+/// much longer.
+const HOST_WAIT: Duration = Duration::from_secs(5);
 
 pub(crate) struct Outbox {
     /// Words not yet sent, by call. A call is here exactly while a thread is sending for it.
     waiting: Mutex<HashMap<String, VecDeque<InboundParams>>>,
+    /// The first message of each call the host hasn't taken, and when it was given to us.
+    untaken: Mutex<HashMap<String, (Instant, InboundParams)>>,
     /// Woken when a call has nothing left to send.
     settled: Condvar,
     telemetry: Arc<dyn TelemetrySink>,
@@ -20,6 +32,7 @@ impl Outbox {
     pub(crate) fn new(telemetry: Arc<dyn TelemetrySink>, shutdown: Arc<ShutdownSignal>) -> Self {
         Self {
             waiting: Mutex::new(HashMap::new()),
+            untaken: Mutex::new(HashMap::new()),
             settled: Condvar::new(),
             telemetry,
             shutdown,
@@ -28,6 +41,9 @@ impl Outbox {
 
     pub(crate) fn send(self: &Arc<Self>, client: &Arc<SenseClient>, params: InboundParams) {
         let call_id = params.conversation_id.clone();
+        if opens_call(&params) {
+            lock(&self.untaken).insert(call_id.clone(), (Instant::now(), params.clone()));
+        }
         let mut waiting = lock(&self.waiting);
         if let Some(queue) = waiting.get_mut(&call_id) {
             queue.push_back(params);
@@ -36,6 +52,29 @@ impl Outbox {
         waiting.insert(call_id.clone(), VecDeque::from([params]));
         let (outbox, client) = (Arc::clone(self), Arc::downgrade(client));
         std::thread::spawn(move || outbox.drain(&client, &call_id));
+    }
+
+    /// Gives up on a call the host has left waiting too long, so its line can end. What comes back
+    /// tells the agent so. It is a message of its own because the host may have had the first one
+    /// and lost only the answer, and it ignores a key it has seen.
+    pub(crate) fn give_up(&self, call_id: &str) -> Option<InboundParams> {
+        let mut untaken = lock(&self.untaken);
+        if untaken.get(call_id)?.0.elapsed() < HOST_WAIT {
+            return None;
+        }
+        let (_, mut told) = untaken.remove(call_id)?;
+        told.idempotency_key = format!("voice:unreached:{call_id}");
+        told.sent_at = now_ms();
+        if let Some(meta) = told.transport_meta.as_object_mut() {
+            meta.remove("direction");
+        }
+        told.content_blocks = vec![ContentBlock::Text {
+            text: format!(
+                "[You couldn't be reached when this call connected, so they were told \
+                 \"{CANT_TALK_LINE}\" and the line ended. Nobody hears a reply on it.]"
+            ),
+        }];
+        Some(told)
     }
 
     /// Waits until nothing is left to send. After a shutdown, that is once it is all logged.
@@ -76,7 +115,12 @@ impl Outbox {
         let mut told = false;
         loop {
             let error = match client.upgrade().map(|c| c.send_inbound(params)) {
-                Some(Ok(_)) => return Ok(()),
+                Some(Ok(_)) => {
+                    if opens_call(params) {
+                        lock(&self.untaken).remove(&params.conversation_id);
+                    }
+                    return Ok(());
+                }
                 Some(Err(error)) => error,
                 None => return Err(ClientError::NotConnected),
             };
@@ -109,4 +153,9 @@ impl Outbox {
                 .attr("error", error.to_string()),
         );
     }
+}
+
+/// Whether this is a call's first message, the only one that says which way the call went.
+fn opens_call(params: &InboundParams) -> bool {
+    params.transport_meta.get("direction").is_some()
 }

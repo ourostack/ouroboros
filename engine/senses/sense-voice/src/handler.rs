@@ -393,6 +393,12 @@ impl VoiceHandler {
         self.outbox.send(client, params);
     }
 
+    /// Gives up on a call the host has left waiting too long: the line is to end, and what comes
+    /// back is to be delivered.
+    pub(crate) fn give_up(&self, call_id: &str) -> Option<InboundParams> {
+        self.outbox.give_up(call_id)
+    }
+
     /// Waits until everything given to [`Self::deliver`] was taken by the host or logged.
     pub(crate) fn wait_delivered(&self) {
         self.outbox.wait_settled();
