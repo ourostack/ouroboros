@@ -577,20 +577,29 @@ impl AnthropicDecoder {
 /// leaves it out keeps what `message_start` reported. Cache writes come from
 /// `cache_creation_input_tokens`, or from the per-TTL `cache_creation` breakdown when only that
 /// is sent.
-fn merge_usage(usage: &mut Usage, u: &Value) {
+fn merge_usage(usage: &mut Option<Usage>, u: &Value) {
     let field = |p: &str| u.pointer(p).and_then(Value::as_u64);
+    let input = field("/input_tokens");
+    let output = field("/output_tokens");
+    let cache_read = field("/cache_read_input_tokens");
     let cache_write = field("/cache_creation_input_tokens").or_else(|| {
         u.get("cache_creation")
             .and_then(Value::as_object)
-            .map(|parts| parts.values().filter_map(Value::as_u64).sum())
+            .and_then(|parts| {
+                parts
+                    .values()
+                    .filter_map(Value::as_u64)
+                    .reduce(u64::saturating_add)
+            })
     });
+    if input.or(output).or(cache_read).or(cache_write).is_none() {
+        return;
+    }
+    let usage = usage.get_or_insert_default();
     for (slot, value) in [
-        (&mut usage.input_tokens, field("/input_tokens")),
-        (&mut usage.output_tokens, field("/output_tokens")),
-        (
-            &mut usage.cache_read_tokens,
-            field("/cache_read_input_tokens"),
-        ),
+        (&mut usage.input_tokens, input),
+        (&mut usage.output_tokens, output),
+        (&mut usage.cache_read_tokens, cache_read),
         (&mut usage.cache_write_tokens, cache_write),
     ] {
         if let Some(n) = value {
@@ -610,11 +619,8 @@ fn map_stop(reason: &str) -> StopReason {
 
 impl Decoder for AnthropicDecoder {
     fn on_json(&self, message: &Value) {
-        let usage = message["usage"].is_object().then(|| {
-            let mut usage = Usage::default();
-            merge_usage(&mut usage, &message["usage"]);
-            usage
-        });
+        let mut usage = None;
+        merge_usage(&mut usage, &message["usage"]);
         self.report
             .response(message["id"].as_str(), message["model"].as_str(), usage);
     }
@@ -630,9 +636,7 @@ impl Decoder for AnthropicDecoder {
         match kind {
             "message_start" => {
                 let message = &v["message"];
-                if message["usage"].is_object() {
-                    merge_usage(self.usage.get_or_insert_default(), &message["usage"]);
-                }
+                merge_usage(&mut self.usage, &message["usage"]);
                 self.report.response(
                     message["id"].as_str(),
                     message["model"].as_str(),
@@ -717,7 +721,7 @@ impl Decoder for AnthropicDecoder {
             },
             "message_delta" => {
                 if v["usage"].is_object() {
-                    merge_usage(self.usage.get_or_insert_default(), &v["usage"]);
+                    merge_usage(&mut self.usage, &v["usage"]);
                     self.report.response(None, None, self.usage);
                 }
                 if let Some(r) = v["delta"]["stop_reason"]

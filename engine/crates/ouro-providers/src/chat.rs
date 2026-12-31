@@ -7,7 +7,7 @@ use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
     DecodedStream, Decoder, call_input, join_url, map_stream_error, parse_json,
-    resolved_openai_effort, send_checked, usage_with_cache,
+    resolved_openai_effort, send_checked,
 };
 use ouro_core::exec::{
     CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
@@ -500,14 +500,7 @@ impl Decoder for ChatDecoder {
             return self.tail();
         }
         let v = parse_json(&ev.data)?;
-        if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
-            let get = |p: &str| u.pointer(p).and_then(Value::as_u64).unwrap_or(0);
-            self.usage = Some(usage_with_cache(
-                get("/prompt_tokens"),
-                get("/completion_tokens"),
-                get("/prompt_tokens_details/cached_tokens"),
-            ));
-        }
+        self.usage = crate::responses::ResponsesDecoder::usage(&v["usage"]).or(self.usage);
         self.report
             .response(v["id"].as_str(), v["model"].as_str(), self.usage);
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {

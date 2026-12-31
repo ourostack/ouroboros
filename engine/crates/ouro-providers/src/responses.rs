@@ -358,24 +358,29 @@ impl ResponsesDecoder {
     }
 
     pub(crate) fn usage(u: &Value) -> Option<ouro_core::Usage> {
+        if !u.is_object() {
+            return None;
+        }
         // Responses names them `input_tokens*`; a gateway that relays the chat names
         // (`prompt_tokens*`) still gets its cached tokens counted rather than dropped.
         let get = |names: [&str; 2]| {
             names
                 .iter()
                 .find_map(|p| u.pointer(p).and_then(Value::as_u64))
-                .unwrap_or(0)
         };
-        u.is_object().then(|| {
-            usage_with_cache(
-                get(["/input_tokens", "/prompt_tokens"]),
-                get(["/output_tokens", "/completion_tokens"]),
-                get([
-                    "/input_tokens_details/cached_tokens",
-                    "/prompt_tokens_details/cached_tokens",
-                ]),
-            )
-        })
+        let input = get(["/input_tokens", "/prompt_tokens"]);
+        let output = get(["/output_tokens", "/completion_tokens"]);
+        let cached = get([
+            "/input_tokens_details/cached_tokens",
+            "/prompt_tokens_details/cached_tokens",
+        ]);
+        // An empty object reports no measurement. An explicit zero does.
+        input.or(output).or(cached)?;
+        Some(usage_with_cache(
+            input.unwrap_or(0),
+            output.unwrap_or(0),
+            cached.unwrap_or(0),
+        ))
     }
 }
 
