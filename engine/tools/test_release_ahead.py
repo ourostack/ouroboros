@@ -73,7 +73,7 @@ class Find(Git):
             return self.mac_run
         commit = path.split("/")[1]
         ended = self.macs.get(commit, "none")
-        return {"check_runs": [] if ended == "none" else [{"external_id": "5", "conclusion": ended and "success", "completed_at": self.passed_at}]}
+        return {"check_runs": [] if ended == "none" else [{"details_url": "https://github.com/o/r/actions/runs/4/job/5", "conclusion": ended and "success", "completed_at": self.passed_at}]}
 
     def find(self, alive=True, then=lambda: None):
         fetched = []
@@ -83,7 +83,7 @@ class Find(Git):
             self.assertLess(self.sleeps, 5, "it waits for nothing")
             then()
         with mock.patch.object(r, "api", self.api), mock.patch.object(r, "fetch", lambda run, name, folder: fetched.append((run, name))), \
-                mock.patch.object(r.queue, "alive", lambda check: alive), mock.patch.object(r.time, "sleep", sleep):
+                mock.patch.object(r, "alive", lambda check: alive), mock.patch.object(r.time, "sleep", sleep):
             commit, whole = r.find("HEAD", "to")
         if commit:
             macs = [(MAC_RUN, f"ahead-{t}-{commit}") for t in r.MAC_TARGETS]
@@ -246,7 +246,8 @@ class Stamp(Git):
 class Order(unittest.TestCase):
     def order(self, text):
         """main, and then a queue from its front. `.` new programs, `=` the same as ahead, `t` new and a Mac tests it, `T` the same and a Mac tests it, `x` can't land."""
-        return r.order([{"new": False, "tested": True, "out": False}] + [{"new": c in ".tx", "tested": c in "tT", "out": c == "x"} for c in text])
+        with mock.patch.object(r.queue, "LANDS", 5):
+            return r.order([{"new": False, "tested": True, "out": False}] + [{"new": c in ".tx", "tested": c in "tT", "out": c == "x"} for c in text])
 
     def test_what_a_mac_tests_goes_first(self):
         self.assertEqual(self.order("..t...."), [3, 5, 1, 2, 4, 6, 7])
