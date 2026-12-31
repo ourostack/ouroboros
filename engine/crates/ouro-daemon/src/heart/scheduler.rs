@@ -1274,9 +1274,14 @@ impl BackgroundScheduler {
             // Asked again before each run: the one before may have taken a while.
             let mut skipped_task_ids = seen_task_ids.clone();
             let held = self.held_back(&tasks, now_ms);
+            // Don't reserve a peer's turn or claim a question that arrived after we
+            // checked chat priority and credentials. The next pass will consider it.
+            let unchecked = |task: &ScheduledTask| {
+                task.id.starts_with(habit_pause::PREFIX) && !tasks.contains(task)
+            };
             let left = copies.map_or(Ok(Vec::new()), |c| {
                 c.take_in_tasks()?;
-                c.tasks_to_leave(&held)
+                c.tasks_to_leave_where(|task| held.contains(&task.id) || unchecked(task))
             });
             skipped_task_ids.extend(held);
             match left {
@@ -1287,12 +1292,8 @@ impl BackgroundScheduler {
                 }
             }
             let claim_token = format!("sched-{now_ms}-{}", random_hex(&OsRng, 4));
-            // A GitHub check or a peer can add a question while this pass is running.
-            // Only claim one we checked for chat priority, credentials and copy ownership.
-            let eligible = |task: &ScheduledTask| {
-                !skipped_task_ids.contains(&task.id)
-                    && (!task.id.starts_with(habit_pause::PREFIX) || tasks.contains(task))
-            };
+            let eligible =
+                |task: &ScheduledTask| !skipped_task_ids.contains(&task.id) && !unchecked(task);
             let claimed = match arc.claim_due_scheduled_task_where(now_ms, &claim_token, eligible) {
                 Ok(Some(c)) => c,
                 Ok(None) => break,

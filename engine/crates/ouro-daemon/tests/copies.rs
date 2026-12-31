@@ -1490,6 +1490,34 @@ fn a_good_morning_sent_meanwhile_does_not_swallow_the_answer() {
 }
 
 #[test]
+fn a_question_imported_mid_pass_does_not_reserve_the_next_reminders_turn() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    for copy in [&a, &b] {
+        std::fs::write(
+            w.root(copy.machine).join("habits/errand.md"),
+            "---\nstatus: paused\nmachine: mini\npause_reason: Hold\npause_until: 2026-12-10T08:00:00Z\n---\nStay asleep.\n",
+        ).unwrap();
+    }
+    assert!(b.scheduler.tick().errors.is_empty());
+    let question = b.store.list_scheduled_tasks().unwrap().remove(0);
+    w.clock.advance(15 * SECOND);
+    b.copies.beat();
+    a.copies.beat();
+    a.remind("post", w.clock.now_ms());
+    assert!(a.store.get_scheduled_task(&question.id).unwrap().is_none());
+    let report = a.scheduler.tick();
+    assert_eq!(report.tasks_ran, ["post"], "{report:?}");
+    let imported = a.store.get_scheduled_task(&question.id).unwrap().unwrap();
+    assert_eq!(imported.body.created_at_ms, question.created_at_ms);
+    assert_eq!(a.asked("habit `errand` back on?"), 0);
+    w.pass(2 * MINUTE, &[&a, &b]);
+    assert_eq!(a.asked("habit `errand` back on?"), 1);
+    assert_eq!(b.asked("habit `errand` back on?"), 0);
+}
+
+#[test]
 fn a_pause_question_can_reach_its_machine_before_the_habit_file() {
     let w = World::new();
     let pause = "---\nstatus: paused\nmachine: studio\npause_reason: Hold\npause_until: 2026-12-10T08:00:00Z\n---\nRun the errand.\n";
