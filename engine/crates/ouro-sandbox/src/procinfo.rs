@@ -447,6 +447,13 @@ fn send(to: i32, signal: i32) -> std::io::Result<bool> {
 /// Whether any process of the group still runs, whoever owns it.
 #[cfg(target_os = "macos")]
 fn group_runs(group: i32) -> bool {
+    group_members(group).is_none_or(|members| !members.is_empty())
+}
+
+/// The pid and short name of each process of the group that still runs, whoever owns it; `None`
+/// when this system can't say.
+#[cfg(target_os = "macos")]
+pub(crate) fn group_members(group: i32) -> Option<Vec<(u32, String)>> {
     /// `PROC_PIDT_SHORTBSDINFO` (<sys/proc_info.h>): answers for any user's process, and for none
     /// that has ended.
     const SHORT_INFO: libc::c_int = 13;
@@ -457,14 +464,104 @@ fn group_runs(group: i32) -> bool {
     unsafe {
         let size = std::mem::size_of_val(&pids) as libc::c_int;
         let found = libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), size);
-        let Ok(found) = usize::try_from(found) else {
-            return true;
-        };
-        pids.iter().take(found).any(|pid| {
+        let found = usize::try_from(found).ok()?;
+        let running = pids.iter().take(found).filter_map(|pid| {
             let buffer = info.as_mut_ptr().cast();
-            libc::proc_pidinfo(*pid, SHORT_INFO, 0, buffer, info.len() as libc::c_int) > 0
-        })
+            let size = info.len() as libc::c_int;
+            if libc::proc_pidinfo(*pid, SHORT_INFO, 0, buffer, size) <= 0 {
+                return None;
+            }
+            // `pbsi_comm`: 16 bytes after four 32-bit numbers, ended by a zero when shorter.
+            let name = info[16..32].split(|b| *b == 0).next().unwrap_or_default();
+            let name = String::from_utf8_lossy(name).into_owned();
+            Some((u32::try_from(*pid).ok()?, name))
+        });
+        Some(running.collect())
     }
+}
+
+/// Whether this `perl` is Ouro's own `timeout`, a name that says more to whoever started it.
+#[cfg(target_os = "macos")]
+pub(crate) fn runs_timeout(pid: u32) -> bool {
+    arguments(pid).is_some_and(|args| args.iter().any(|arg| arg.ends_with("/timeout")))
+}
+
+/// What a process was started with, or `None` when the kernel won't say, such as for another
+/// user's process.
+#[cfg(target_os = "macos")]
+fn arguments(pid: u32) -> Option<Vec<String>> {
+    /// `ARG_MAX` (<sys/syslimits.h>): no process has more, and a smaller buffer gets only a part.
+    const MOST: usize = 1024 * 1024;
+    let mut query = [
+        libc::CTL_KERN,
+        libc::KERN_PROCARGS2,
+        libc::pid_t::try_from(pid).ok()?,
+    ];
+    let mut found = vec![0u8; MOST];
+    let mut len = found.len();
+    // SAFETY: the kernel reads the three live integers of `query` and writes at most `len` bytes
+    // of the live buffer `found`; nothing is set.
+    #[allow(unsafe_code)]
+    let asked = unsafe {
+        libc::sysctl(
+            query.as_mut_ptr(),
+            3,
+            found.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if asked != 0 {
+        return None;
+    }
+    parse_arguments(found.get(..len)?)
+}
+
+/// `KERN_PROCARGS2`: the number of arguments, the program's path, zeros, each argument ended by a
+/// zero, then the environment, which is left out.
+#[cfg(any(target_os = "macos", test))]
+fn parse_arguments(found: &[u8]) -> Option<Vec<String>> {
+    let (count, rest) = found.split_first_chunk()?;
+    let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+    let rest = &rest[rest.iter().position(|b| *b == 0)?..];
+    let rest = &rest[rest.iter().position(|b| *b != 0)?..];
+    let args = rest.split(|b| *b == 0).take(count);
+    Some(
+        args.map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn group_members(group: i32) -> Option<Vec<(u32, String)>> {
+    let mut members = Vec::new();
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        // One that has just ended has nothing to read.
+        let stat = std::fs::read(entry.path().join("stat")).unwrap_or_default();
+        if let Some(name) = running_in_group(&String::from_utf8_lossy(&stat), group) {
+            members.push((pid, name));
+        }
+    }
+    Some(members)
+}
+
+/// The name in a `/proc/<pid>/stat` when that process still runs in `group`.
+#[cfg(any(target_os = "linux", test))]
+fn running_in_group(stat: &str, group: i32) -> Option<String> {
+    let (start, end) = (stat.find('(')?, stat.rfind(')')?);
+    let mut fields = stat[end + 1..].split_whitespace();
+    let (state, _parent, its_group) = (fields.next()?, fields.next()?, fields.next()?);
+    (!matches!(state, "Z" | "X") && its_group.parse() == Ok(group))
+        .then(|| stat[start + 1..end].to_owned())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn group_members(_: i32) -> Option<Vec<(u32, String)>> {
+    None
 }
 
 #[cfg(unix)]
@@ -610,6 +707,8 @@ mod tests {
         );
         assert!(booted_at().is_some());
         assert!(inspect(std::process::id()).unwrap().is_some());
+        let own: Vec<String> = std::env::args().collect();
+        assert_eq!(arguments(std::process::id()), Some(own));
         std::process::exit(LOOKED);
     }
 
@@ -632,6 +731,32 @@ mod tests {
         }
         ended.wait().unwrap();
         assert_eq!(inspect(ended.id()).unwrap(), None);
+    }
+
+    #[test]
+    fn arguments_stop_before_the_environment() {
+        let mut found = 3i32.to_ne_bytes().to_vec();
+        found.extend(b"/usr/bin/perl\0\0\0perl\0/x/timeout\x005\0_=/y/timeout\0");
+        assert_eq!(
+            parse_arguments(&found).unwrap(),
+            ["perl", "/x/timeout", "5"]
+        );
+        assert_eq!(parse_arguments(&[]), None);
+        assert_eq!(parse_arguments(&1i32.to_ne_bytes()), None);
+    }
+
+    #[test]
+    fn a_stat_line_counts_only_while_it_runs_in_the_group() {
+        let odd = "7391 (a) (b c) S 1 7000 7000 0 -1";
+        assert_eq!(running_in_group(odd, 7000).as_deref(), Some("a) (b c"));
+        assert_eq!(
+            running_in_group(odd, 1),
+            None,
+            "its parent is not its group"
+        );
+        let ended = "7391 (sleep) Z 1 7000 7000 0 -1";
+        assert_eq!(running_in_group(ended, 7000), None);
+        assert_eq!(running_in_group("", 7000), None);
     }
 
     const SHM: &str = "08:01:131";

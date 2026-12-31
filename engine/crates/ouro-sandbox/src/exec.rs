@@ -48,6 +48,9 @@ pub struct RunOutput {
     pub stderr_truncated: bool,
     pub timed_out: bool,
     pub cancelled: bool,
+    /// The pid and name of each process the command left running, which ended with this call.
+    /// Empty when the call was stopped early, and for a container, which isn't asked.
+    pub ended: Vec<(u32, String)>,
     pub backend: String,
     pub fell_back: bool,
     /// Full captured output when it exceeded the inline cap.
@@ -277,6 +280,11 @@ pub fn run(
     }
     // The tool call is over: nothing it started may keep running.
     let interrupted = cancelled || timed_out;
+    let left = if interrupted {
+        Vec::new()
+    } else {
+        foreground.left_running()
+    };
     let output_open = || [&out, &err].into_iter().flatten().any(|r| !r.is_finished());
     if let Err(e) = foreground.end(interrupted, output_open)
         && (interrupted || output_open())
@@ -287,6 +295,8 @@ pub fn run(
         ended.store(true, Ordering::SeqCst);
         return Err(SandboxError::Cleanup(format!("process {pid}: {e}")));
     }
+    #[cfg(unix)]
+    let left = foreground.keep_only_ended(left);
     let status = child.wait().ok();
     #[cfg(windows)]
     foreground.finish()?;
@@ -318,6 +328,7 @@ pub fn run(
         stderr_truncated,
         timed_out,
         cancelled,
+        ended: left,
         backend: launch.backend.name(),
         fell_back,
         overflow_artifact,
@@ -407,6 +418,35 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         !crate::is_alive(pid)
+    }
+
+    #[test]
+    fn what_a_command_left_running_is_named_and_ended() {
+        let turn = CancelToken::new();
+        let out = worker(
+            "(sleep 30 >/dev/null 2>&1 & echo $!); exit 3",
+            &turn,
+            20_000,
+        );
+        let pid = out.stdout.trim().parse().unwrap();
+        assert_eq!(out.ended, [(pid, "sleep".to_string())], "{out:?}");
+        assert_eq!(out.exit_code, Some(3));
+        assert!(ends(&out.stdout), "{out:?}");
+    }
+
+    #[test]
+    fn a_command_that_left_nothing_running_ends_nothing() {
+        let turn = CancelToken::new();
+        let out = worker(
+            "sleep 0 & wait; echo a | cat; exec cat /dev/null",
+            &turn,
+            20_000,
+        );
+        assert_eq!((out.exit_code, &out.ended), (Some(0), &vec![]), "{out:?}");
+        let out = worker("(sleep 0.05 >/dev/null 2>&1 &)", &turn, 20_000);
+        assert_eq!(out.ended, [], "it was about to finish: {out:?}");
+        let out = worker("sleep 30 & wait", &turn, 300);
+        assert!(out.timed_out && out.ended.is_empty(), "{out:?}");
     }
 
     /// A command can join another group of its session, which stopping its own group misses.
@@ -531,4 +571,33 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(7));
         assert!(ends(&out.stdout), "{out:?}");
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn windows_names_only_what_a_command_left_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = |script: &str| {
+        let command = CommandSpec::new("cmd", &["/C", script], dir.path());
+        let limits = Limits {
+            timeout_ms: 20_000,
+            ..Limits::default()
+        };
+        run(
+            unsandboxed(&command),
+            false,
+            &limits,
+            &CancelToken::new(),
+            None,
+        )
+        .unwrap()
+    };
+    let out = ran("start /b ping -n 60 127.0.0.1 >nul");
+    assert_eq!(out.ended.len(), 1, "{out:?}");
+    let (pid, name) = &out.ended[0];
+    assert!(name.eq_ignore_ascii_case("ping.exe"), "{out:?}");
+    assert!(!crate::is_alive(*pid), "{out:?}");
+    let out = ran("ping -n 1 127.0.0.1 | findstr 127");
+    assert!(out.ended.is_empty(), "{out:?}");
 }

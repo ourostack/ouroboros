@@ -23,8 +23,9 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    GetCurrentProcess, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+    WaitForSingleObject,
 };
 
 const OBSERVE: &str = "--observe-foreground-exit";
@@ -424,6 +425,40 @@ fn members(job: HANDLE) -> io::Result<Vec<usize>> {
         }
         list.resize(list.len() * 2, 0);
     }
+}
+
+/// The pid and program name of each process in `job`, without the console host Windows itself
+/// starts for one. A process that has just ended, or can't be asked, is left out.
+pub(crate) fn named_members(job: &Job) -> io::Result<Vec<(u32, String)>> {
+    let job = job.as_handle().as_raw_handle();
+    let mut named = Vec::new();
+    for id in members(job)? {
+        let Ok(pid) = u32::try_from(id) else { continue };
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        // SAFETY: open for its name only, and own the handle until the block ends. The call
+        // writes at most `len` units of the live buffer. Membership is confirmed on this handle,
+        // so a recycled pid is never named.
+        #[allow(unsafe_code)]
+        let known = unsafe {
+            let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if raw.is_null() {
+                continue;
+            }
+            let _process = OwnedHandle::from_raw_handle(raw);
+            let mut member = 0;
+            IsProcessInJob(raw, job, &mut member) != 0
+                && member != 0
+                && QueryFullProcessImageNameW(raw, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len)
+                    != 0
+        };
+        let path = String::from_utf16_lossy(&path[..len as usize]);
+        let name = path.rsplit('\\').next().unwrap_or_default();
+        if known && !name.eq_ignore_ascii_case("conhost.exe") {
+            named.push((pid, name.to_owned()));
+        }
+    }
+    Ok(named)
 }
 
 fn wait_for_members(job: HANDLE) -> io::Result<()> {
