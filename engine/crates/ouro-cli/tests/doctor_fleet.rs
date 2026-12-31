@@ -598,3 +598,64 @@ fn github_that_cannot_be_asked_is_never_told_as_mail_being_down() {
     assert_eq!((new_red, cleared), (json!(0), json!(1)));
     drop(server);
 }
+
+#[test]
+fn progress_says_each_check_with_what_was_found_before_it() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("AgentBundles/here.ouro");
+    let lane = json!({"provider": "synthetic", "model": "m1"});
+    let agent = json!({"name": "here", "outward": lane, "inner": lane});
+    write(&root.join("agent.json"), &agent.to_string());
+    let bundle = root.to_str().unwrap();
+    let progress = |args: &[&str]| -> Vec<Value> {
+        let text = doctor(home.path(), &[&["--bundle", bundle], args].concat()).1;
+        let lines = text.lines().filter_map(|l| serde_json::from_str(l).ok());
+        lines
+            .filter(|v: &Value| v["checking"].is_string())
+            .collect()
+    };
+    assert_eq!(progress(&[]), Vec::<Value>::new());
+    let said = progress(&["--progress"]);
+    assert_eq!(said[0]["checking"], "whether its bundle opens");
+    let last = said.last().unwrap();
+    assert_eq!(last["found"]["lanes"]["inner"]["model"], "m1", "{last}");
+}
+
+#[cfg(unix)]
+#[test]
+fn state_others_can_read_is_said_before_the_checks_that_can_run_out_of_time() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("AgentBundles/here.ouro");
+    let lane = json!({"provider": "synthetic", "model": "m1"});
+    let agent = json!({"name": "here", "outward": lane, "inner": lane});
+    write(&root.join("agent.json"), &agent.to_string());
+    // A linked folder is never repaired, so `--fix` has it to say too.
+    let shared = home.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::os::unix::fs::symlink(&shared, root.join("state/session-media")).unwrap();
+    for more in [&["--progress"][..], &["--progress", "--fix"]] {
+        let args = [&["--bundle", root.to_str().unwrap()], more].concat();
+        let text = doctor(home.path(), &args).1;
+        let lines: Vec<Value> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        // Before the report exists, and in it.
+        for (check, at) in [
+            ("its running daemon", "/scanned"),
+            ("its launchd job", "/found/diagnostics"),
+        ] {
+            let line = lines.iter().find(|v| v["checking"] == check).unwrap();
+            let said = line.pointer(at).and_then(Value::as_array).unwrap();
+            // `state` itself can be loose too, so look through every finding of this kind.
+            let linked = said.iter().any(|d| {
+                d["code"] == "state_permissions_loose"
+                    && d["message"].as_str().unwrap().contains("session-media")
+            });
+            assert!(linked, "{more:?}: {line}");
+        }
+    }
+}

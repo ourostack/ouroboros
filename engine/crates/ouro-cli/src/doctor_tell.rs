@@ -132,7 +132,7 @@ fn key(agent: &str, l: &Line) -> String {
     format!("{agent} {problem}")
 }
 
-/// Whether `area` is the one line of an agent whose doctor gave no report. An infra service may be
+/// Whether `area` is the line of an agent whose doctor gave no whole report. An infra service may be
 /// called that too.
 fn no_report(m: &Member, area: &str) -> bool {
     m.agent != INFRA && area == "doctor"
@@ -236,7 +236,7 @@ fn confirmation(line: &Line) -> &str {
 }
 
 /// Whether this run could not read the line told as `key`: it didn't look at that agent, the
-/// agent's doctor gave no report, or that area says part of it went unread. Nor has one cleared
+/// agent's doctor gave no whole report, or that area says part of it went unread. Nor has one cleared
 /// that is [`left_alone`], nor an infra
 /// service cleared while its one line is red for another reason.
 fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
@@ -248,7 +248,9 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
         let Some(line) = of(m) else {
             return false;
         };
-        let reported = m.agent == INFRA || lines.iter().any(|l| l.area == "lanes");
+        let reported = m.agent == INFRA
+            || (lines.iter().any(|l| l.area == "lanes")
+                && !lines.iter().any(|l| no_report(m, &l.area)));
         // Only an explicit retained result clears either generation of login alert. A later
         // replacement has a key of its own and doesn't clear the earlier one.
         if line == OLD_LOGIN || line.strip_prefix("custody: ").is_some_and(at_login) {
@@ -824,12 +826,21 @@ pub(crate) fn tell(
         was_red.extend(areas.into_iter().map(|area| (m.clone(), area)));
     }
     if !doubted.is_empty() {
-        // A second look that got no report says nothing about what the first one read.
+        // A second look that got no whole report says nothing about what a whole first one read.
         // Nor does a service it couldn't check.
-        let reported =
-            |(m, lines): &(Member, Vec<Line>)| !lines.iter().any(|l| no_report(m, &l.area));
-        for (m, mut lines) in again(&doubted).into_iter().filter(reported) {
+        for (m, mut lines) in again(&doubted) {
             if let Some(read) = results.iter_mut().find(|(r, _)| *r == m) {
+                let cut_short = |lines: &[Line]| {
+                    let line = lines.iter().find(|l| no_report(&m, &l.area))?;
+                    Some(line.got_to)
+                };
+                // Of two cut short, the later stands if it got as far: a line may read green
+                // until the live check of it that comes after.
+                if let Some(now) = cut_short(&lines)
+                    && cut_short(&read.1).is_none_or(|was| now < was)
+                {
+                    continue;
+                }
                 for l in lines.iter_mut().filter(|l| m.agent == INFRA && l.unread) {
                     if let Some(red) = read
                         .1
@@ -2173,6 +2184,10 @@ mod tests {
         // Its whole doctor gave no answer.
         let lost = vec![line("doctor", false, "couldn't reach slugger")];
         assert_eq!(cleared(lost), ["infra site: down"]);
+        // Its doctor ran out of time after reading the lanes: the copied sign-in may still stand.
+        let mut cut_short = crate::doctor_report::lines(&json!({"lanes": {}}));
+        cut_short.push(line("doctor", false, "ran out of time"));
+        assert_eq!(cleared(cut_short), ["infra site: down"]);
     }
 
     #[test]
@@ -4344,6 +4359,26 @@ mod tests {
             assert_eq!(runs.run(None, &first, &second)["new_red"], 1);
             assert!(runs.sent.borrow()[0].contains(sent));
         }
+        // Both ran out of time: the second stands only if it got as far as the first.
+        let cut = |mail: bool, got_to: u64| {
+            let stopped = Line {
+                got_to,
+                ..line("doctor", false, "slow")
+            };
+            let mail = line("mail", mail, "mail is off");
+            vec![(member("slugger"), vec![mail, stopped])]
+        };
+        for (second, sent) in [
+            (cut(true, 5), 1),
+            (cut(true, 4), 2),
+            (cut(false, 5), 2),
+            (of("doctor", "slow"), 2),
+        ] {
+            assert_eq!(runs().run(None, &cut(false, 5), &second)["new_red"], sent);
+        }
+        // A whole first look stands, whatever one cut short says.
+        let whole = of("mail", "mail is off");
+        assert_eq!(runs().run(None, &whole, &cut(true, 5))["new_red"], 1);
         // Two entries of one name are two agents: each keeps its own lines.
         let there = Member {
             ssh: Some("box".into()),

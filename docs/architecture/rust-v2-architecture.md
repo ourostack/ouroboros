@@ -344,6 +344,8 @@ Architectural guarantees enforced across both companions:
 
 ## Self-Healing Scorecard (`ouro doctor`)
 
+A doctor that another one runs on this machine (for `--tell <agent>` without `--all`, for `--all --fix`, and for every second look) gets 90 s, or 210 s with `--probe`. One that runs out still gives the lines it had, and its `doctor` line says which check it was on and for how long, which checks came before, and how busy the machine was. Such a run clears nothing.
+
 `ouro doctor --agent <agent> --probe` answers one question: is this agent working for the people who talk to it? It tries each model and sense, then prints one line per area, green or red, and each red line says what is broken, the fix, and who makes it (`agent-runnable`, `human-required` or `human-choice`). A line doctor can't vouch for, such as a sense nothing has come in on for unusually long, says `unproven`. It exits `3` when a line is red and `0` otherwise:
 
 ```text

@@ -1,0 +1,1 @@
+- When an agent's own doctor runs out of time, its notice now says which check it was on and for how long, what the checks before it found, and how busy the machine was. When none of them found a fault, it says so. Before, it said only `no answer in 210 s`, everything it had found was lost, and the fix it gave was to run the same slow command again.
