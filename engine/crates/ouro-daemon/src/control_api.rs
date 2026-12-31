@@ -2591,14 +2591,22 @@ const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn build_control_agent(read_timeout: Option<Duration>) -> control_ureq::Agent {
+    build_control_agent_with_timeouts(read_timeout, CONTROL_CONNECT_TIMEOUT, CONTROL_WRITE_TIMEOUT)
+}
+
+fn build_control_agent_with_timeouts(
+    read_timeout: Option<Duration>,
+    connect_timeout: Duration,
+    write_timeout: Duration,
+) -> control_ureq::Agent {
     control_ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
         // ureq 3 reads HTTP_PROXY by default, which would send the daemon's token to the proxy.
         .proxy(None)
-        .timeout_connect(Some(CONTROL_CONNECT_TIMEOUT))
+        .timeout_connect(Some(connect_timeout))
         .timeout_per_read(read_timeout)
-        .timeout_per_write(Some(CONTROL_WRITE_TIMEOUT))
+        .timeout_per_write(Some(write_timeout))
         .build()
         .into()
 }
@@ -2675,6 +2683,13 @@ impl ControlClient {
     pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = timeout;
         self.agent = build_control_agent(Some(timeout));
+        self
+    }
+
+    /// Bounds each operation of a best-effort control request.
+    pub fn with_timeouts(mut self, timeout: Duration) -> Self {
+        self.read_timeout = timeout;
+        self.agent = build_control_agent_with_timeouts(Some(timeout), timeout, timeout);
         self
     }
 

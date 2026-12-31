@@ -162,6 +162,7 @@ fn roster(typed: &Typed) -> Output {
         args: BTreeMap::new(),
         flags,
         bundle: std::cell::OnceCell::new(),
+        status_daemon: std::cell::OnceCell::new(),
     };
     let bundle = match find_bundle_dir(&doctor) {
         Ok(bundle) => bundle,
