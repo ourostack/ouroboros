@@ -10,57 +10,6 @@ defaults:
     shell: bash
     working-directory: engine
 jobs:
-  reach:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
-    env:
-      RUSTFLAGS: "-C debuginfo=0 -C instrument-coverage"
-      OURO_SIM_SEEDS: "2"
-    steps:
-      - uses: actions/checkout@v6
-      - run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
-          df -h / /mnt || true
-          rustup show active-toolchain || rustup toolchain install
-          rustup component add llvm-tools
-          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
-          tools/ci-install-ffmpeg.sh
-          B=$(ls -d $(rustc --print sysroot)/lib/rustlib/*/bin | head -1)
-          echo "PROFDATA=$B/llvm-profdata" >> $GITHUB_ENV; echo "LLVMCOV=$B/llvm-cov" >> $GITHUB_ENV
-          echo "COV=$RUNNER_TEMP/cov" >> $GITHUB_ENV; mkdir -p $RUNNER_TEMP/cov/{raw,out}
-      - name: build
-        env:
-          LLVM_PROFILE_FILE: /dev/null
-        run: cargo nextest run --workspace --locked --no-run
-      - name: run
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/engine/tools/ten/wrap.sh
-          LLVM_PROFILE_FILE: /dev/null
-        run: |
-          cargo nextest run --workspace --locked --partition hash:${{ matrix.shard }}/8 --test-threads 8 --status-level fail --final-status-level fail 2>&1 | tail -150 || true
-          ls $COV/out | wc -l; du -sh $COV/out
-          tar -C $COV -cf $RUNNER_TEMP/out-${{ matrix.shard }}.tar out
-      - name: map
-        if: matrix.shard == 1
-        run: |
-          printf 'ouro\n:ir\n' > empty.proftext; mkdir -p e; T=$(ls target/debug/deps/ouro_core-* | grep -v '\.' | head -1)
-          LLVM_PROFILE_FILE=e/x.profraw $T --list >/dev/null; $PROFDATA merge -sparse e/x.profraw -o e/x.profdata
-          mapfile -t B < <(find target/debug/deps target/debug -maxdepth 1 -type f -perm -u+x ! -name '*.so' ! -name '*.d' ! -name '*.rlib')
-          ls -la "${B[@]}" | awk '{print $5,$9}'
-          python3 tools/ten/map.py $LLVMCOV e/x.profdata $RUNNER_TEMP/map.tsv.gz "${B[@]}"
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: reach-${{ matrix.shard }}
-          path: |
-            ${{ runner.temp }}/out-*.tar
-            ${{ runner.temp }}/map.tsv.gz
-            engine/target/nextest/default/junit.xml
-          retention-days: 14
   time:
     strategy:
       fail-fast: false
@@ -90,7 +39,7 @@ jobs:
           restore-keys: rust-v2-${{ matrix.os }}-
       - name: builds
         run: |
-          t() { local s=$SECONDS; "${@:2}" > b.log 2>&1; local c=$?; echo "TIME $1 $((SECONDS-s))s exit $c, $(grep -c '^ *Compiling' b.log) crates"; }
+          t() { local s=$SECONDS c=0; "${@:2}" > b.log 2>&1 || c=$?; [ $c = 0 ] || tail -40 b.log; echo "TIME $1 $((SECONDS-s))s exit $c, $(grep -c '^ *Compiling' b.log) crates"; }
           t tests-from-cache cargo nextest run --workspace --locked --no-run
           echo 'pub fn ten_probe_a() -> u32 { 1 }' >> crates/ouro-daemon/src/lib.rs
           t tests-daemon-edit cargo nextest run --workspace --locked --no-run
@@ -107,7 +56,7 @@ jobs:
         env:
           OURO_V2_VERSION: v2-probe
         run: |
-          t() { local s=$SECONDS; "${@:2}" > b.log 2>&1; local c=$?; echo "TIME $1 $((SECONDS-s))s exit $c, $(grep -c '^ *Compiling' b.log) crates"; }
+          t() { local s=$SECONDS c=0; "${@:2}" > b.log 2>&1 || c=$?; [ $c = 0 ] || tail -40 b.log; echo "TIME $1 $((SECONDS-s))s exit $c, $(grep -c '^ *Compiling' b.log) crates"; }
           A=(); for b in $(cat crates/ouro-core/release-binaries.txt); do A+=(--bin "$b"); done
           t release-cold cargo build --release --locked --target ${{ matrix.target }} "${A[@]}"
           echo 'pub fn ten_probe_a() -> u32 { 1 }' >> crates/ouro-daemon/src/lib.rs
