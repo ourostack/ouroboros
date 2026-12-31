@@ -342,9 +342,9 @@ impl Ask {
                 None => redactor.redact(&body.to_string()),
             });
         let open = lifecycle_open(kind, body) != Some(false);
-        let created = created_ms(body).or_else(|| record_time_ms(body));
-        let created = created.unwrap_or(now_ms);
         let updated = closed_ms(body).or_else(|| record_time_ms(body));
+        let created = created_ms(body).or_else(|| record_time_ms(body));
+        let created = created.or(updated).unwrap_or(now_ms);
         let dated = updated.is_some();
         let updated = updated.unwrap_or(created).max(created);
         let mut more = Vec::new();
@@ -1036,12 +1036,14 @@ mod tests {
             "1764579600002-bb",
             "1764579600003-cc",
             "1764579600004-dd",
+            "1764579600005-ee",
         ];
         let says = [
             "Ship the latest list for the test. Use the latest ownership list.",
             "Can you book the boat and sort Nora's lunch? Book the boat. Sort lunch.",
             "Find a plumber: ring two plumbers.",
             "Water the ferns.",
+            "Feed the cat.",
         ];
         for (n, words) in says.iter().enumerate() {
             let text = format!("\n{}: {words}\n", ids[n]);
@@ -1057,12 +1059,16 @@ mod tests {
         agent.ask(ids[2], finished_ask());
         let ended = json!({"words": "Water the ferns", "status": "kept"});
         agent.ask(ids[3], ended);
-        assert_eq!(agent.run(), Ok(Some(4)));
+        let ended = json!({"words": "Feed the cat", "status": "kept",
+            "fulfilledAt": "2025-11-30T09:00:00Z"});
+        agent.ask(ids[4], ended);
+        assert_eq!(agent.run(), Ok(Some(5)));
         let lacked = [
             "`owner`: Owner",
             "Booked | ref B2",
             "Found one",
-            "- How it ended: kept",
+            "- How it ended: kept, time not recorded",
+            "- How it ended: kept, 2025-11-30T09:00:00Z",
         ];
         for (n, lacked) in lacked.iter().enumerate() {
             let file = agent.desk().join(format!("trips/card-{n}/task.md"));
