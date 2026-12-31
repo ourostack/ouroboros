@@ -126,7 +126,7 @@ fn doctor_prints_one_line_per_sense_and_says_who_fixes_a_red_one() {
     assert_eq!(
         lines[3],
         format!(
-            "  daemon  unproven  couldn't check messages waiting for an answer, running turns{macos}: the daemon isn't running, or didn't give its full status"
+            "  daemon  unproven  couldn't check messages waiting for an answer, running turns{macos}, installed senses: the daemon isn't running, or didn't give its full status"
         )
     );
     // On one machine, the copies line is the other red one.

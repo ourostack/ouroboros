@@ -1551,6 +1551,12 @@ fn red_notices(
         kept(&|k| k == key);
     }
     let mut scopes = Vec::new();
+    let named = lines.iter().filter_map(|l| l["unasked"].as_array());
+    for area in named.flatten().filter_map(Value::as_str) {
+        scopes.push(area.to_string());
+        let prefix = format!("{area}:");
+        kept(&|k| k.starts_with(&prefix));
+    }
     for line in lines.iter().filter(|l| l["unread"] == true) {
         let (area, id) = (
             line["area"].as_str().unwrap_or_default(),
@@ -3011,6 +3017,23 @@ mod tests {
         }
         let red = [json!({"area":"mail","ok":false,"says":"offline"})];
         assert!(red_notices(&mut seen, &red, &Value::Null, 40, "other", &heard).is_empty());
+    }
+
+    #[test]
+    fn an_area_another_line_says_was_not_read_keeps_what_was_red_in_it() {
+        let red = [json!({"area": "turns", "ok": false, "says": "one is stuck"})];
+        let down = [
+            json!({"area": "daemon", "ok": true, "says": "", "unread": true, "unasked": ["turns"]}),
+        ];
+        let mut seen = Doctor::default();
+        assert_eq!(turned_red(&mut seen, &red, 0).len(), 1);
+        assert!(turned_red(&mut seen, &down, 0).is_empty());
+        assert!(
+            turned_red(&mut seen, &red, 0).is_empty(),
+            "it never cleared"
+        );
+        turned_red(&mut seen, &[], 0);
+        assert_eq!(turned_red(&mut seen, &red, 0).len(), 1, "it had cleared");
     }
 
     #[test]
