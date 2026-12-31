@@ -279,8 +279,8 @@ jobs:
         os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || inputs.system == 'linux' && '["ubuntu-latest"]' || inputs.system == 'windows' && '["windows-latest"]' || inputs.system == 'macos' && '["macos-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         # ouro-daemon's tests run git thousands of times. On macOS and Windows, where starting a
         # process is slow, they take longest. On Windows that is 25 to 29 minutes, so they get two jobs of
-        # their own there, and the tests named `copies::a_...` take half that time. Linux and macOS run
-        # everything in one job, with no part: Macs are scarce, and 12 tests at once fit on one (#3074).
+        # their own there: `copies::a_...` and `copies::promises::...` in one, the rest in the other. Linux and
+        # macOS run everything in one job, with no part: Macs are scarce, and 12 tests at once fit on one (#3074).
         part: ['', daemon-copies, daemon, rest]
         exclude:
           - { os: ubuntu-latest, part: daemon-copies }
@@ -349,8 +349,8 @@ jobs:
         run: >-
           cargo test --locked ${{ fromJSON('{
             "all": "--workspace",
-            "daemon-copies": "-p ouro-daemon -- copies::a_",
-            "daemon": "-p ouro-daemon -- --skip copies::a_",
+            "daemon-copies": "-p ouro-daemon -- copies::a_ copies::promises::",
+            "daemon": "-p ouro-daemon -- --skip copies::a_ --skip copies::promises::",
             "rest": "--workspace --exclude ouro-daemon"
           }')[matrix.part || 'all'] }} ${{ matrix.os == 'ubuntu-latest' && '-- --test-threads=16' || '' }}
 

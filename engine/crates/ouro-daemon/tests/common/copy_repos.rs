@@ -12,10 +12,23 @@ pub(super) fn git(dir: &Path, args: &[&str]) {
     assert!(out.status.success(), "git {args:?}: {out:?}");
 }
 
+pub(super) fn git_bare(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git --git-dir {dir:?} {args:?}: {out:?}"
+    );
+}
+
 pub(super) fn init_remote(dir: &Path) {
     git(dir, &["init", "-q", "--bare", "remote.git"]);
     // This disposable remote needs no automatic clean-up process after every note it receives.
-    git(
+    git_bare(
         &dir.join("remote.git"),
         &["config", "receive.autogc", "false"],
     );

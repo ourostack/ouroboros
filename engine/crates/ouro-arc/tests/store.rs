@@ -204,6 +204,33 @@ fn what_a_later_build_wrote_is_unknown_here_and_handed_on_whole() {
 }
 
 #[test]
+fn a_pruned_promise_rebuilds_as_an_outcome_without_the_private_words() {
+    use ouro_arc::{KIND_OBLIGATIONS as KIND, export_snapshots, rebuild_from_snapshots};
+    let b = bundle();
+    let s = store_in(b.path());
+    let body = json!({"status":"not_kept", "updatedAtMs":1234, "content":"private words"});
+    s.put_record(KIND, "one", &body).unwrap();
+    assert!(s.delete_record(KIND, "one", 2).is_err());
+    assert_eq!(s.promises_to_carry().unwrap().len(), 1);
+    s.delete_record(KIND, "one", 1).unwrap();
+    drop(s);
+    let s = store_in(b.path());
+    let ending = s.promises_to_carry().unwrap();
+    assert_eq!(ending.len(), 1);
+    assert!(ending[0].retired);
+    assert_eq!(ending[0].body["status"], "not_kept");
+    assert!(!ending[0].body.to_string().contains("private words"));
+    export_snapshots(&s, b.path()).unwrap();
+    let replacement = bundle();
+    let rebuilt = store_in(replacement.path());
+    rebuild_from_snapshots(b.path(), &rebuilt).unwrap();
+    assert_eq!(rebuilt.promises_to_carry().unwrap(), ending);
+    assert!(rebuilt.list(KIND).unwrap().is_empty());
+    let stale = json!({"status":"pending","updatedAtMs":4567});
+    assert!(rebuilt.put_record(KIND, "one", &stale).is_err());
+}
+
+#[test]
 fn open_sets_wal_and_schema_version_and_reopen_is_idempotent() {
     let b = bundle();
     let store = store_in(b.path());
