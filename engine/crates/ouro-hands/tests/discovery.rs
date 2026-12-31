@@ -1,0 +1,195 @@
+use ouro_core::{
+    ContentBlock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    offered_tools,
+};
+use ouro_hands::toolset::Hidden;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+struct Catalog;
+
+impl ToolExecutor for Catalog {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        [
+            "mcp__west__reserve",
+            "mcp__east__reserve",
+            "mcp__desk-work__task_update",
+            "mcp__desk__task_update",
+            "mcp__other__task_update",
+            "mcp__desk-work__task_focus",
+            "mcp__desk__task_focus",
+        ]
+        .into_iter()
+        .map(|name| {
+            let job = if name.ends_with("__reserve") {
+                "Reserve a conference room."
+            } else {
+                "Update the next step of a task they own."
+            };
+            ToolDescriptor::new(name, job, json!({"type":"object"}))
+                .with_effect(Effect::Consequential, true)
+        })
+        .collect()
+    }
+
+    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        panic!("search must not execute a result")
+    }
+}
+
+fn find(input: Value) -> ToolOutcome {
+    Hidden::new(Arc::new(Catalog), None).execute(
+        &ToolCall {
+            id: "f".into(),
+            name: "find_tools".into(),
+            input,
+        },
+        &ToolContext {
+            bundle_id: "synthetic".into(),
+            session_id: "s".into(),
+            trust: Trust::Own,
+            subagent_depth: 0,
+            approved: false,
+            action_key: None,
+        },
+    )
+}
+
+#[test]
+fn one_answer_for_a_tool_two_servers_have() {
+    let out = find(json!({"need":"reserve"}));
+    assert!(!out.is_error);
+    assert_eq!(out.media.len(), 1);
+    let phrased = find(json!({"need":"they want to reserve a conference room"}));
+    assert_eq!(phrased.content, out.content);
+    let exact = find(json!({"names":["mcp__west__reserve"]}));
+    assert_eq!(
+        exact.media,
+        [ContentBlock::ToolReference {
+            tool_name: "mcp__west__reserve".into()
+        }]
+    );
+    let tools = offered_tools(&Hidden::new(Arc::new(Catalog), None), Trust::Own);
+    let shown = |name: &str| tools.iter().find(|t| t.name == name).unwrap();
+    assert!(!shown("mcp__desk__task_update").defer_loading);
+    assert!(shown("mcp__other__task_update").defer_loading);
+    assert!(shown("mcp__east__reserve").confirm);
+    assert_eq!(shown("mcp__east__reserve").effect, Effect::Consequential);
+}
+
+#[test]
+fn an_unqualified_job_uses_the_primary_desk_even_when_its_tool_is_in_front() {
+    for name in ["task_focus", "task_update"] {
+        let primary = format!("mcp__desk__{name}");
+        let work = format!("mcp__desk-work__{name}");
+        let matches = |input| {
+            let result: Value = serde_json::from_str(&find(input).content).unwrap();
+            result["matches"].clone()
+        };
+        let generic = matches(json!({"need":name}));
+        assert_eq!(generic[0]["name"], primary);
+        assert!(
+            !generic
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["name"] == work)
+        );
+        assert_eq!(matches(json!({"names":[work]}))[0]["name"], work);
+        if name == "task_update" {
+            assert_eq!(
+                matches(json!({"need":"update work on task"}))[0]["name"],
+                primary
+            );
+        }
+        assert_eq!(
+            matches(json!({"need":format!("desk-work {name}")}))[0]["name"],
+            work
+        );
+    }
+}
+
+#[test]
+fn an_installed_connector_names_its_live_tools() {
+    let out = find(json!({"need":"west"}));
+    let reply: Value = serde_json::from_str(&out.content).unwrap();
+    assert_eq!(reply["matches"][0]["kind"], "connector");
+    assert_eq!(reply["matches"][0]["configured"], true);
+    assert_eq!(reply["matches"][1]["name"], "mcp__west__reserve");
+}
+
+#[test]
+fn a_bad_query_says_how_to_try_again() {
+    for input in [
+        json!({}),
+        json!({"names":[true]}),
+        json!({"need":" "}),
+        json!({"names":["missing"]}),
+    ] {
+        let out = find(input);
+        assert!(out.is_error && out.content.contains("find_tools") && out.media.is_empty());
+    }
+}
+
+#[test]
+fn a_child_only_hears_about_skills_it_can_load() {
+    use ouro_core::subagent::NarrowedTools;
+    use ouro_hands::{CompositeTools, SkillTools, skills::SkillRegistry};
+
+    let skills = Arc::new(SkillTools::new(Arc::new(
+        SkillRegistry::builder().with_builtin().build().unwrap(),
+    )));
+    struct Read;
+    impl ToolExecutor for Read {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![ToolDescriptor::new("read_file", "Read a file", json!({}))]
+        }
+        fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+            panic!("search must not read a file")
+        }
+    }
+    let base = Arc::new(CompositeTools::new(vec![Arc::new(Read), skills.clone()]));
+    let ctx = ToolContext {
+        bundle_id: "synthetic".into(),
+        session_id: "child".into(),
+        trust: Trust::Own,
+        subagent_depth: 1,
+        approved: false,
+        action_key: None,
+    };
+    for allowed in [false, true] {
+        let mut names = vec!["read_file".into()];
+        if allowed {
+            names.push("load_skill".into());
+        }
+        let child = Hidden::new(Arc::new(NarrowedTools::new(base.clone(), names)), Some(&[]))
+            .with_skills(skills.clone());
+        let tools = offered_tools(&child, ctx.trust);
+        let search = tools.iter().find(|t| t.name == "find_tools").unwrap();
+        assert!(search.description.contains("read_file"));
+        assert_eq!(search.description.contains("load_skill"), allowed);
+        let call = |name: &str, input| {
+            child.execute(
+                &ToolCall {
+                    id: "query".into(),
+                    name: name.into(),
+                    input,
+                },
+                &ctx,
+            )
+        };
+        let out = call("find_tools", json!({"names":["skill-management"]}));
+        assert_eq!(out.is_error, !allowed, "{out:?}");
+        assert_eq!(out.content.contains("load_skill"), allowed);
+        assert_eq!(
+            out.media.iter().any(
+                |b| matches!(b,ContentBlock::ToolReference{tool_name} if tool_name=="load_skill")
+            ),
+            allowed
+        );
+        if allowed {
+            let result = call("load_skill", json!({"name":"skill-management"}));
+            assert!(!result.is_error && result.content.contains("# Skill: skill-management"));
+        }
+    }
+}

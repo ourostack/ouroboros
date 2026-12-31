@@ -82,7 +82,7 @@ fn a_big_pile_gives_up_what_matters_and_every_warning() {
     for case in cases {
         let also: Vec<String> = serde_json::from_value(case["also"].clone()).unwrap();
         let hits = store
-            .recall_memory_worded(case["query"].as_str(), &also, &options, &|_| true)
+            .look_up_worded(case["query"].as_str(), &also, &options, &|_| true)
             .unwrap();
         let needed = plain(case["needed"].as_str().unwrap());
         let start: String = needed.chars().take(60).collect();

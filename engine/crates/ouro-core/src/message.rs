@@ -53,6 +53,9 @@ pub enum ContentBlock {
     ToolResult {
         tool_use_id: String,
         content: String,
+        /// Journal provenance, independent of the search name a later turn allocates.
+        #[serde(default, skip_serializing_if = "is_false")]
+        tool_search: bool,
         #[serde(default)]
         is_error: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,6 +115,7 @@ impl ContentBlock {
         Self::ToolResult {
             tool_use_id: id.into(),
             content: content.into(),
+            tool_search: false,
             is_error,
             cache_control: None,
             media: Vec::new(),
@@ -127,6 +131,7 @@ impl ContentBlock {
         Self::ToolResult {
             tool_use_id: id.into(),
             content: content.into(),
+            tool_search: false,
             is_error,
             cache_control: None,
             media,
@@ -333,8 +338,10 @@ fn sendable_block(block: &ContentBlock, max_px: u32) -> Option<ContentBlock> {
             is_error,
             cache_control,
             media,
+            ..
         } => Some(ContentBlock::ToolResult {
             tool_use_id: tool_use_id.clone(),
+            tool_search: false,
             content: if is_blank(content) {
                 EMPTY_TOOL_RESULT.to_string()
             } else {
@@ -377,6 +384,12 @@ fn sendable_id(id: &str, seen: &mut HashSet<String>) -> String {
         sent = format!("{base}_{n}");
     }
     sent
+}
+
+/// Results are recorded in execution order, including skipped calls. This is
+/// also the pairing order when a provider reuses an id within one batch.
+fn rest_last<T>(calls: &mut [T], name: impl Fn(&T) -> &str) {
+    calls.sort_by_key(|call| name(call) == "rest");
 }
 
 /// `messages` as every provider accepts them, whatever history stored. No blank text block
@@ -435,14 +448,19 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                 if !waiting.is_empty() {
                     out.push(unanswered(&mut waiting));
                 }
-                for block in &mut content {
-                    if let ContentBlock::ToolUse { id, .. } = block {
-                        let call = m.tool_uses().into_iter().find(|call| call.0 == id);
-                        let why = call.and_then(|(_, _, input)| cut_off_call(input));
-                        let why = why.unwrap_or_else(|| UNANSWERED_TOOL_CALL.into());
-                        let sent = sendable_id(id, &mut seen);
-                        waiting.push((std::mem::replace(id, sent.clone()), sent, why));
-                    }
+                let mut calls: Vec<_> = content
+                    .iter_mut()
+                    .filter_map(|block| match block {
+                        ContentBlock::ToolUse { id, .. } => Some(id),
+                        _ => None,
+                    })
+                    .zip(m.tool_uses())
+                    .collect();
+                rest_last(&mut calls, |(_, (_, name, _))| name);
+                for (id, (_, _, input)) in calls {
+                    let why = cut_off_call(input).unwrap_or_else(|| UNANSWERED_TOOL_CALL.into());
+                    let sent = sendable_id(id, &mut seen);
+                    waiting.push((std::mem::replace(id, sent.clone()), sent, why));
                 }
             }
             Role::User => {
@@ -753,6 +771,13 @@ impl Message {
             .collect()
     }
 
+    /// The calls in the order their results are recorded, not necessarily the order shown.
+    pub fn tool_uses_in_execution_order(&self) -> Vec<(&str, &str, &Value)> {
+        let mut calls = self.tool_uses();
+        rest_last(&mut calls, |(_, name, _)| name);
+        calls
+    }
+
     pub fn has_tool_use(&self) -> bool {
         !self.tool_uses().is_empty()
     }
@@ -842,10 +867,28 @@ pub enum Effect {
     Consequential,
 }
 
+/// Which calls need Family trust. A conditional tool is still usable without
+/// the named arguments; its executor checks the actual input.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum FamilyRequirement {
+    #[default]
+    None,
+    Always,
+    Arguments(std::collections::BTreeSet<String>),
+}
+
 /// Ouro AX tool descriptor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDescriptor {
     pub name: String,
+    /// The catalog search, even if an installed tool already owns `find_tools`.
+    #[serde(skip)]
+    pub is_tool_search: bool,
+    /// Unshortened server and local name for comparing MCP tools before wire encoding.
+    #[serde(skip)]
+    pub mcp_origin: Option<(String, String)>,
+    #[serde(skip)]
+    pub family_requirement: FamilyRequirement,
     pub description: String,
     pub input_schema: Value,
     #[serde(default)]
@@ -867,6 +910,17 @@ pub struct ToolDescriptor {
     /// It changes something and is still quick enough for the turn that talks with a person.
     #[serde(default)]
     pub in_chat: bool,
+}
+
+/// Keep installed tools at their original names, including on portable wires.
+pub fn available_tool_name(base: &str, tools: &[ToolDescriptor]) -> String {
+    let mut name = base.to_owned();
+    let mut suffix = 2;
+    while tools.iter().any(|tool| tool.name == name) {
+        name = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    name
 }
 
 /// The argument a call sets when running it twice does no harm.
@@ -922,6 +976,9 @@ impl ToolDescriptor {
     pub fn new(name: impl Into<String>, description: impl Into<String>, schema: Value) -> Self {
         Self {
             name: name.into(),
+            is_tool_search: false,
+            mcp_origin: None,
+            family_requirement: FamilyRequirement::None,
             description: description.into(),
             input_schema: schema,
             effect: Effect::Read,

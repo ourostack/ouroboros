@@ -232,6 +232,7 @@ fn convert_message(
     index: usize,
     message: &Message,
     dropped: &HashSet<(usize, usize)>,
+    deferred: &HashSet<&str>,
 ) -> Result<Option<Value>, ModelError> {
     let mut blocks: Vec<Value> = Vec::new();
     for (bi, block) in message.content.iter().enumerate() {
@@ -252,6 +253,7 @@ fn convert_message(
                 is_error,
                 cache_control,
                 media,
+                ..
             } => {
                 let wire_content = if media.is_empty() {
                     json!(content)
@@ -264,6 +266,11 @@ fn convert_message(
                             } => parts.push(image_block(handle, mime_type)?),
                             ContentBlock::Text { text, .. } => {
                                 parts.push(json!({ "type": "text", "text": text }));
+                            }
+                            ContentBlock::ToolReference { tool_name }
+                                if !is_error && deferred.contains(tool_name.as_str()) =>
+                            {
+                                parts.push(json!({"type":"tool_reference", "tool_name":tool_name}));
                             }
                             _ => {}
                         }
@@ -304,6 +311,9 @@ fn convert_message(
                 handle, mime_type, ..
             } => blocks.push(image_block(handle, mime_type)?),
             ContentBlock::ToolReference { tool_name } => {
+                if !deferred.contains(tool_name.as_str()) {
+                    continue;
+                }
                 let target = blocks.iter_mut().rev().find(|b| b["type"] == "tool_result");
                 match target {
                     Some(result) => {
@@ -346,7 +356,51 @@ pub(crate) fn build_body_with_options(
     req: &ModelRequest,
     options: &AnthropicOptions,
 ) -> Result<Value, ModelError> {
-    let req = &req.sendable();
+    let mut req = req.sendable();
+    // A trim can take the search but leave the call. Restore just those schemas,
+    // keeping the prefix stable while the references themselves are still in view.
+    let mut called = HashSet::new();
+    let mut referenced = HashSet::new();
+    for block in req.messages.iter().flat_map(|m| &m.content) {
+        match block {
+            ContentBlock::ToolUse { name, .. } => {
+                called.insert(name.as_str());
+            }
+            ContentBlock::ToolResult {
+                media,
+                is_error: false,
+                ..
+            } => {
+                for part in media {
+                    if let ContentBlock::ToolReference { tool_name } = part {
+                        referenced.insert(tool_name.as_str());
+                    }
+                }
+            }
+            ContentBlock::ToolReference { tool_name } => {
+                referenced.insert(tool_name.as_str());
+            }
+            _ => {}
+        }
+    }
+    for tool in &mut req.tools {
+        if called.contains(tool.name.as_str()) && !referenced.contains(tool.name.as_str()) {
+            tool.defer_loading = false;
+        }
+    }
+    if req.tools.iter().all(|t| t.defer_loading) {
+        for t in &mut req.tools {
+            t.defer_loading = false;
+        }
+    }
+    req.tools.sort_by_key(|t| t.defer_loading);
+    let deferred: HashSet<_> = req
+        .tools
+        .iter()
+        .filter(|t| t.defer_loading)
+        .map(|t| t.name.as_str())
+        .collect();
+    let req = &req;
     let effective_max_tokens =
         clamp_max_tokens(req.max_tokens, &req.model, options.max_output_tokens_limit);
     let system_bps = req
@@ -375,7 +429,7 @@ pub(crate) fn build_body_with_options(
 
     let mut messages = Vec::new();
     for (i, m) in req.messages.iter().enumerate() {
-        if let Some(v) = convert_message(i, m, &dropped)? {
+        if let Some(v) = convert_message(i, m, &dropped, &deferred)? {
             messages.push(v);
         }
     }
@@ -394,7 +448,7 @@ pub(crate) fn build_body_with_options(
         body["system"] = Value::Array(system);
     }
     if !req.tools.is_empty() {
-        let last = req.tools.len() - 1;
+        let last = req.tools.iter().rposition(|t| !t.defer_loading);
         let tools: Vec<Value> = req
             .tools
             .iter()
@@ -408,7 +462,7 @@ pub(crate) fn build_body_with_options(
                 if t.defer_loading {
                     v["defer_loading"] = json!(true);
                 }
-                if i == last {
+                if Some(i) == last {
                     v["cache_control"] = cache_json(&CacheControl::ephemeral());
                 }
                 v

@@ -112,7 +112,7 @@ fn turn_context(req: &ModelRequest) -> &str {
 }
 
 #[test]
-fn recall_memory_tool_indexes_ranks_redacts_secrets_and_enforces_trust() {
+fn look_up_tool_indexes_ranks_redacts_secrets_and_enforces_trust() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle_with_synthetic(dir.path());
     write(
@@ -157,20 +157,20 @@ fn recall_memory_tool_indexes_ranks_redacts_secrets_and_enforces_trust() {
         )
         .unwrap();
 
-    // The agent's own work runs recall_memory, gets ranked hits, and has vault secrets redacted.
+    // The agent's own work runs look_up, gets ranked hits, and has vault secrets redacted.
     let own = |ask: &str| {
         let mut turn = TurnRequest::new("cli:mem", ask);
         turn.trust = Trust::Own;
         turn
     };
-    let ask = own(r#"/tool recall_memory {"query":"FTS5 BM25 recall?","limit":5}"#);
+    let ask = own(r#"/tool look_up {"query":"FTS5 BM25 recall?","limit":5}"#);
     let turn = d.run_turn(&ask, &SyntheticModel).unwrap();
     assert_eq!(turn.status, "completed");
     let (raw, is_err) = last_tool_result_for_session(&root, "cli_mem");
     assert!(!is_err, "{raw}");
     assert!(
         !raw.contains("super-vault-secret-9988"),
-        "secret leaked into recall_memory output: {raw}"
+        "secret leaked into look_up output: {raw}"
     );
     assert!(raw.contains("[REDACTED:vault]"), "{raw}");
 
@@ -188,7 +188,7 @@ fn recall_memory_tool_indexes_ranks_redacts_secrets_and_enforces_trust() {
 
     // Kinds filtering restricts results cleanly.
     clock.advance(10);
-    let ask = own(r#"/tool recall_memory {"query":"no emojis","kinds":["friends"],"limit":5}"#);
+    let ask = own(r#"/tool look_up {"query":"no emojis","kinds":["friends"],"limit":5}"#);
     d.run_turn(&ask, &SyntheticModel).unwrap();
     let (f_raw, f_err) = last_tool_result_for_session(&root, "cli_mem");
     assert!(!f_err, "{f_raw}");
@@ -201,7 +201,7 @@ fn recall_memory_tool_indexes_ranks_redacts_secrets_and_enforces_trust() {
     // Everyone below that is refused.
     for trust in [Trust::Stranger, Trust::Friend] {
         clock.advance(10);
-        let mut low = own(r#"/tool recall_memory {"query":"FTS5"}"#);
+        let mut low = own(r#"/tool look_up {"query":"FTS5"}"#);
         low.trust = trust;
         let denied = d.run_turn(&low, &SyntheticModel).unwrap().text;
         assert!(denied.contains("needs Own or Family trust"), "{denied}");
