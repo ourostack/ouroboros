@@ -90,6 +90,7 @@ fn stale_delivery_evidence_cannot_settle_a_new_attempt_or_recreate_a_row() {
         db.execute_batch(mutation).unwrap();
         assert!(store.retry_saved_receipts().is_err(), "{mutation}");
         assert!(store.has_saved_receipt("delivered").unwrap());
+        assert!(!store.send_never_left("delivered").unwrap(), "{mutation}");
         assert!(
             store
                 .get_side_effect("delivered")
@@ -350,7 +351,13 @@ fn unknown_recovery_keeps_uncertainty_and_returned_evidence() {
 
 #[test]
 fn returned_delivery_cannot_be_refused_or_withdrawn() {
-    for operation in ["refuse", "attempt-refuse", "withdraw", "late-refuse"] {
+    for operation in [
+        "refuse",
+        "attempt-refuse",
+        "withdraw",
+        "late-refuse",
+        "failed-send",
+    ] {
         for delivered in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let store = ArcStore::open_bundle(dir.path()).unwrap();
@@ -376,6 +383,9 @@ fn returned_delivery_cannot_be_refused_or_withdrawn() {
                 "attempt-refuse" => store.record_attempt_refusal("guarded", 1, 4),
                 "withdraw" => store.withdraw_side_effect("guarded", 4),
                 "late-refuse" => store.refuse_unconfirmed("guarded", 4),
+                "failed-send" => store
+                    .record_failed_send("guarded", Some(1), "offline", 4)
+                    .map(|saved| assert!(saved)),
                 _ => unreachable!(),
             };
             if delivered {

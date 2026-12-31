@@ -27,6 +27,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// Calls for a machine are at `<CALLS><machine>/<id>`, answers for it at `<ANSWERS><machine>/<id>`.
 const CALLS: &str = "refs/ouro/calls/";
 const ANSWERS: &str = "refs/ouro/answers/";
+/// A withdrawn message may have arrived. Keep only its route, outside the inbox any copy reads.
+const UNCONFIRMED: &str = "refs/ouro/unconfirmed/";
 /// The files of a call are at `<FILES><machine>/<id>`, each named by its place among them.
 const FILES: &str = "refs/ouro/files/";
 /// How long a call's files may take to go up, and to come down.
@@ -75,6 +77,12 @@ pub struct Call {
     at_ms: u64,
     /// When it was last left for the other machine.
     left_ms: u64,
+}
+
+impl Call {
+    fn request_ref(&self) -> String {
+        format!("{CALLS}{}/{}", self.to, self.id)
+    }
 }
 
 /// The tools one machine can use on another. A call for any other can't be read.
@@ -736,6 +744,11 @@ impl Copies {
         let (row, sent) =
             (self.store.get_side_effect_and_payload(key)).map_err(|e| e.to_string())?;
         let Some(row) = row else {
+            if tool == For::SendMessage
+                && !self.store.send_never_left(key).map_err(|e| e.to_string())?
+            {
+                return Err("an earlier send has delivery evidence outside the journal".into());
+            }
             return Ok(None);
         };
         if tool == For::VoiceCall && row.status == SideEffectStatus::Cleared {
@@ -877,10 +890,16 @@ impl Copies {
         let mut asked = waiting.is_some();
         if self.paused(tool, sense) {
             let why = "outbound messaging is paused";
-            return Err(if asked {
-                tool.unknown(format!("{why}, and an earlier try has no receipt"))
+            // A turn resumed here can have left its call from another machine.
+            let earlier = asked
+                || !matches!(
+                    self.left_before(&call_id(session, key), false, cancel),
+                    Ok(None)
+                );
+            return Err(if earlier {
+                tool.unknown(format!("{why}, and an earlier handoff can't be ruled out"))
             } else {
-                tool.undone(why)
+                self.refused_before_handoff(tool, sense, key, why)
             });
         }
         let now = self.clock.now_ms();
@@ -890,10 +909,17 @@ impl Copies {
                 let (call, left_before) =
                     self.new_call(tool, sense, session, trust, key, input, now, cancel)?;
                 asked = left_before;
-                let body = serde_json::to_value(&call).map_err(|e| tool.undone(e))?;
+                let not_saved = |why: String| {
+                    if asked {
+                        tool.unknown(why)
+                    } else {
+                        tool.undone(why)
+                    }
+                };
+                let body = serde_json::to_value(&call).map_err(|e| not_saved(e.to_string()))?;
                 self.store
                     .put_record(KIND_CALLS, &call.id, &body)
-                    .map_err(|e| tool.undone(e))?;
+                    .map_err(|e| not_saved(e.to_string()))?;
                 call
             }
         };
@@ -924,18 +950,26 @@ impl Copies {
             }
             // The call itself was never left.
             self.forget(&call);
-            return Err(tool.undone(why));
+            return Err(self.refused_before_handoff(tool, sense, key, &why));
         }
         match self.ask(&mut call, cancel) {
             End::Said(Ok(receipt)) => self.keep_receipt(&call, key, &receipt),
             // Only once that machine can't find it again.
             End::Said(Err(e)) if e.never_sent && self.withdraw(&call) => Err(e),
-            End::Said(Err(e)) if e.never_sent => Err(tool.unknown(e.why)),
-            End::Said(Err(e)) => Err(e),
-            End::Never(why) if !asked && self.withdraw(&call) => Err(tool.undone(format!(
-                "{} has `{sense}`, but this couldn't be handed to it ({why})",
+            End::Said(Err(e)) if e.never_sent => Err(tool.unknown(format!(
+                "could not withdraw the request from {}",
                 call.to_name
             ))),
+            End::Said(Err(e)) => Err(e),
+            End::Never(why) if !asked && self.withdraw(&call) => Err(self.refused_before_handoff(
+                tool,
+                sense,
+                key,
+                &format!(
+                    "{} has `{sense}`, but this couldn't be handed to it ({why})",
+                    call.to_name
+                ),
+            )),
             End::Paused => Err(tool.unknown(format!(
                 "outbound messaging is paused, and {} hasn't said whether it {}",
                 call.to_name,
@@ -1220,12 +1254,11 @@ impl Copies {
                 return End::Never(e.to_string());
             }
         }
-        let at = format!("{CALLS}{}/{}", call.to, call.id);
         let mut left = Err(String::new());
         let began = std::time::Instant::now();
         loop {
             if left.is_err() {
-                left = self.leave(&at, call);
+                left = self.leave_call(call);
             }
             if let Some(said) = self.answer_to_until(call, cancel) {
                 return End::Said(said);
@@ -1235,6 +1268,7 @@ impl Copies {
             let paused = self.paused(call.tool, sense);
             if late || paused || self.ends(cancel) {
                 // Only this machine takes a call off, so one that isn't there never was.
+                let at = call.request_ref();
                 let seen = self.calls_git(&["ls-remote", &self.place.remote, &at]);
                 let never = seen.is_ok_and(|refs| refs.is_empty());
                 self.take_back(&at);
@@ -1296,7 +1330,7 @@ impl Copies {
 
     /// Forgets `call` once the other machine can't find it any more. Whether it can't.
     fn withdraw(&self, call: &Call) -> bool {
-        let gone = self.take_back(&format!("{CALLS}{}/{}", call.to, call.id));
+        let gone = self.take_back(&call.request_ref());
         if gone {
             self.forget(call);
         }
@@ -1358,9 +1392,10 @@ impl Copies {
         cancel: &CancelToken,
     ) -> Result<Option<(String, String)>, String> {
         let any = format!("{CALLS}*/{id}");
+        let withdrawn = format!("{UNCONFIRMED}*/{id}");
         let (from, began) = (self.clock.now_ms(), std::time::Instant::now());
         let seen = loop {
-            match self.calls_git(&["ls-remote", &self.place.remote, &any]) {
+            match self.calls_git(&["ls-remote", &self.place.remote, &any, &withdrawn]) {
                 Ok(seen) => break seen,
                 Err(why) if !insist || self.waited(from, began) || self.ends(cancel) => {
                     return Err(why);
@@ -1368,7 +1403,17 @@ impl Copies {
                 Err(_) => std::thread::sleep(LOOK_FOR_ANSWER),
             }
         };
-        let machine = seen.split(CALLS).nth(1).and_then(|at| at.split('/').next());
+        let mut routes = seen.lines().filter_map(|line| {
+            let (_, at) = line.split_once('\t')?;
+            at.strip_prefix(CALLS)
+                .or_else(|| at.strip_prefix(UNCONFIRMED))?
+                .split_once('/')
+                .map(|(machine, _)| machine)
+        });
+        let machine = routes.next();
+        if routes.any(|other| Some(other) != machine) {
+            return Err("more than one machine may have received this request".into());
+        }
         Ok(machine.map(|machine| {
             let peers = &lock(&self.state).peers;
             let name = peers.get(machine).map_or(machine, |p| &p.note.name);
@@ -1385,6 +1430,23 @@ impl Copies {
     /// Whether whoever waits is to stop now.
     fn ends(&self, cancel: &CancelToken) -> bool {
         cancel.is_cancelled() || self.calls.stop.load(Ordering::SeqCst)
+    }
+
+    fn refused_before_handoff(&self, tool: For, sense: &str, key: &str, why: &str) -> NoReceipt {
+        if tool == For::SendMessage
+            && let Some(host) = self.calls.daemon().and_then(|daemon| daemon.sense_host())
+        {
+            if !matches!(host.was_handed(sense, key), Ok(false)) {
+                return tool.unknown(format!(
+                    "{why}, and a turn here may already have the message"
+                ));
+            }
+            return match host.record_preflight_refusal(key, why) {
+                Ok(reason) => tool.undone(reason),
+                Err(reason) => tool.blocked(reason),
+            };
+        }
+        tool.undone(why)
     }
 
     /// The call to leave, and whether another machine had left it before.
@@ -1404,16 +1466,19 @@ impl Copies {
         let has = self.who_has(tool, sense, has_files(input), now);
         let before = match self.left_before(&id, has.is_ok(), cancel) {
             Ok(before) => before,
-            Err(why) if has.is_ok() => {
-                return Err(tool.unknown(format!(
-                    "The git remote can't be reached to see whether another machine left this \
-                     already ({why})"
-                )));
+            Err(why) => {
+                let reason = match has {
+                    Err(reason) if tool != For::SendMessage => return Err(tool.undone(reason)),
+                    Err(reason) => format!("{reason}. Could not verify earlier handoffs ({why})"),
+                    Ok(_) => format!("Could not verify earlier handoffs ({why})"),
+                };
+                return Err(tool.unknown(reason));
             }
-            Err(_) => None,
         };
         let left_before = before.is_some();
-        let (to, to_name) = before.map_or(has, Ok).map_err(|why| tool.undone(why))?;
+        let (to, to_name) = before
+            .map_or(has, Ok)
+            .map_err(|why| self.refused_before_handoff(tool, sense, key, &why))?;
         let mut reminder = None;
         if tool == For::SendMessage
             && !has_files(input)
@@ -1574,7 +1639,7 @@ impl Copies {
                 }
             };
             let at = format!("{ANSWERS}{}/{}", call.from, call.id);
-            let left = self.leave(&at, &answer).is_ok();
+            let left = self.leave(&at, &answer, None).is_ok();
             lock(&self.calls.answers).insert(this, (answer, left));
         }
     }
@@ -1644,8 +1709,7 @@ impl Copies {
             }
             let key = sent_key(&call.session, &call.id, &call.input)?;
             let was_handed = host.as_ref()?.was_handed(sense, &key).ok()?;
-            let row = self.store.get_side_effect(&key).ok()?;
-            Some(!was_handed && row.is_none())
+            Some(!was_handed && self.store.send_never_left(&key).ok()?)
         };
         let said = said.map_err(|why| {
             if again {
@@ -1798,7 +1862,10 @@ impl Copies {
             self.take_back(&format!("{FILES}{}/{}", call.to, call.id));
         }
         self.take_back(&format!("{ANSWERS}{}/{}", call.from, call.id));
-        self.take_back(&format!("{CALLS}{}/{}", call.to, call.id));
+        self.take_back(&call.request_ref());
+        if call.tool == For::SendMessage {
+            self.take_back(&format!("{UNCONFIRMED}{}/{}", call.to, call.id));
+        }
     }
 
     /// Takes the ref `at` off the remote. Whether it is off.
@@ -1811,8 +1878,14 @@ impl Copies {
                 .is_ok_and(|refs| refs.is_empty())
     }
 
+    fn leave_call(&self, call: &Call) -> Result<(), String> {
+        let route = (call.tool == For::SendMessage)
+            .then(|| format!("{UNCONFIRMED}{}/{}", call.to, call.id));
+        self.leave(&call.request_ref(), call, route.as_deref())
+    }
+
     /// Leaves `what` on the remote, sealed, at the ref `at`.
-    fn leave(&self, at: &str, what: &impl Serialize) -> Result<(), String> {
+    fn leave(&self, at: &str, what: &impl Serialize, route: Option<&str>) -> Result<(), String> {
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let text = seal(what, &key).ok_or("it can't be encrypted")?;
         let repo = self.calls_repo()?;
@@ -1825,12 +1898,30 @@ impl Copies {
             &self.calls.stop,
         )?;
         let to = format!("+{commit}:{at}");
-        self.git_at(
-            repo,
-            &["push", "-q", &self.place.remote, &to],
-            None,
-            &self.calls.stop,
-        )?;
+        // A pause can take the request back immediately after another copy sends it.
+        // Publish its non-dispatchable route in the same push, without the message.
+        if let Some(route) = route {
+            let empty = self.git_at(
+                repo,
+                &["commit-tree", &tree, "-m", "unconfirmed"],
+                None,
+                &self.calls.stop,
+            )?;
+            let marker = format!("+{empty}:{route}");
+            self.git_at(
+                repo,
+                &["push", "-q", "--atomic", &self.place.remote, &to, &marker],
+                None,
+                &self.calls.stop,
+            )?;
+        } else {
+            self.git_at(
+                repo,
+                &["push", "-q", &self.place.remote, &to],
+                None,
+                &self.calls.stop,
+            )?;
+        }
         Ok(())
     }
 
@@ -1861,7 +1952,7 @@ impl Copies {
         let paths: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
         self.leave_files(call, &paths)
             .map_err(|why| format!("the files couldn't be handed over ({why})"))?;
-        let asked = format!("{CALLS}{}/{}", call.to, call.id);
+        let asked = call.request_ref();
         let asked = self.calls_git(&["ls-remote", &self.place.remote, &asked]);
         if asked.is_ok_and(|refs| refs.is_empty()) {
             // The other stopped waiting, so nobody else would take them off.
