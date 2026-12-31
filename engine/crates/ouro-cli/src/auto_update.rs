@@ -39,9 +39,9 @@ pub(crate) const QUIET_MS: u64 = 15 * 60 * 1000;
 // that day to end by themselves. A turn that is cut off goes on from its last saved step. It was 24 h, which an agent wrote in
 // #2979; Ari had said "at next lull", and an agent that works all day has none.
 pub(crate) const FALLBACK_MS: u64 = 3 * 60 * 1000;
-// 2 h: Slugger 12-31, after a release waited 24 h with nobody told. Longer than an hour's phone call and
-// the hour before the next try; guess, not measured.
-const TOO_LONG_MS: u64 = 2 * 60 * 60 * 1000;
+// 3 h: Slugger 12-31, after a release could wait 24 h with nobody told. Longer than an hour's phone call,
+// putting the release back and the hour before the next try; guess, not measured.
+const TOO_LONG_MS: u64 = 3 * 60 * 60 * 1000;
 // 1 min: coordinating session for #2979 12-22, fine next to the 15-minute window; guess, not
 // measured.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
@@ -219,6 +219,12 @@ impl State {
     /// Whether the wait for a lull is over at `now`, so turns and messages no longer hold it.
     fn overdue(&self, now: u64) -> bool {
         now.saturating_sub(self.seen_ms) >= FALLBACK_MS
+    }
+
+    /// Whether the candidate has waited so long that something must be wrong. Not while the job moves
+    /// agents onto another build, since the candidate may be minutes old and comes next.
+    fn too_long(&self) -> bool {
+        self.restarting.is_none() && self.looked_ms.saturating_sub(self.seen_ms) >= TOO_LONG_MS
     }
 
     /// Keeps for doctor why the candidate still waits.
@@ -844,6 +850,8 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
         let done = 'look: {
             if let Some(done) = holds(host, &agents) {
                 if matches!(done, Done::Held(_)) {
+                    // Somebody chose this, so the wait begins once it is over.
+                    state.seen_ms = host.now_ms();
                     state.waits(host, &said(&done).0);
                 }
                 break 'look done;
@@ -1339,12 +1347,23 @@ fn waiting(installed: Option<&str>, state: &State) -> Option<String> {
     let held = state.held.as_ref().map_or_else(String::new, |why| {
         format!(". At the last check, {}: {why}", at(state.looked_ms))
     });
+    let since = format!(
+        "{tag} has waited to install since {}{held}",
+        at(state.seen_ms)
+    );
+    if state.restarting.is_some() {
+        return Some(since);
+    }
     Some(format!(
-        "{tag} has waited to install since {}{held}. From {}, running turns and messages no longer hold it; `{TOOL_NAME} update` installs it now",
-        at(state.seen_ms),
+        "{since}. From {}, running turns and messages no longer hold it; `{TOOL_NAME} update` installs it now",
         at(state.seen_ms + FALLBACK_MS)
     ))
 }
+
+/// What to do about a release that waits [`State::too_long`], and which problem that is.
+const TOO_LONG_FIX: &str =
+    "look at what held it at the last check, and fix that; a real phone call may finish first";
+const TOO_LONG: &str = "a release has waited too long to install";
 
 /// Doctor's `update` line for an agent whose `autoUpdate` is `on`, on an install whose build is
 /// `installed` (its tag) and is on `hold` when someone went back to it, from what the job kept in
@@ -1409,14 +1428,20 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
                 ),
             )
         };
-        let next = waiting(installed, state).map_or_else(String::new, |next| format!(". {next}"));
+        let next = waiting(installed, state);
+        // The agent has heard of the failure, so a long wait after it is a problem of its own.
+        let (fix, problem) = if next.is_some() && state.too_long() {
+            (format!("{TOO_LONG_FIX}. {fix}"), TOO_LONG.to_string())
+        } else {
+            (fix, format!("{} failed", failed.tag))
+        };
         return Line {
             area: "update".into(),
             ok: false,
-            says: says + &next,
+            says: says + &next.map_or_else(String::new, |next| format!(". {next}")),
             fix: Some(fix),
             actor: Some("agent-runnable".into()),
-            problem: Some(format!("{} failed", failed.tag)),
+            problem: Some(problem),
             ..Line::default()
         };
     }
@@ -1424,17 +1449,16 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
         let Some(says) = waiting(installed, state) else {
             return green("installs a newer release by itself at a lull");
         };
-        if state.looked_ms.saturating_sub(state.seen_ms) < TOO_LONG_MS {
+        if !state.too_long() {
             return green(&says);
         }
-        // Nothing should hold one this long, so the agent is told.
         Line {
             area: "update".into(),
             ok: false,
             says,
-            fix: Some("find out why what held it at the last check doesn't end".into()),
+            fix: Some(TOO_LONG_FIX.into()),
             actor: Some("agent-runnable".into()),
-            problem: Some("a release has waited too long".into()),
+            problem: Some(TOO_LONG.into()),
             ..Line::default()
         }
     } else {
@@ -3104,7 +3128,11 @@ mod tests {
         world.no_voice = 0..u64::MAX;
         // Withdrawn after an hour, so that a job that did install it again would still end.
         world.looks = vec![(0, Ok(Some(NEW))), (60, Ok(None))];
+        // While the restart onto the old build waits.
+        world.peek_at = 14;
         let done = run(&world);
+        let held = world.peeked.borrow().clone().unwrap().held.unwrap();
+        assert!(held.contains("failed and is not tried again"), "{held}");
         assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
         assert_eq!(
             *world.steps.borrow(),
@@ -3481,6 +3509,32 @@ mod tests {
         let red = line(true, Some(OLD), &waited(TOO_LONG_MS), None);
         assert!(!red.ok);
         assert!(red.says.contains("live call(s)"), "{}", red.says);
+        assert_eq!(red.problem.as_deref(), Some(TOO_LONG));
+        // After a failed release it is a problem of its own, which the agent hasn't heard of.
+        let failed = |ms| State {
+            failed: Some(Failure {
+                tag: "v2-alpha.47.1".into(),
+                from: OLD.into(),
+                rolled_back: true,
+                ..Failure::default()
+            }),
+            ..waited(ms)
+        };
+        let problem = |state| line(true, Some(OLD), &state, None).problem.unwrap();
+        assert_eq!(problem(failed(TOO_LONG_MS - 1)), "v2-alpha.47.1 failed");
+        assert_eq!(problem(failed(TOO_LONG_MS)), TOO_LONG);
+        // While the job moves agents onto another build, this one only comes next.
+        let moving = State {
+            restarting: Some(Restarting::default()),
+            ..waited(TOO_LONG_MS)
+        };
+        let line_then = line(true, Some(OLD), &moving, None);
+        assert!(line_then.ok);
+        assert!(
+            !line_then.says.contains("installs it now"),
+            "{}",
+            line_then.says
+        );
         // Installed since, or not meant to install by itself.
         assert!(line(true, Some(NEW), &waited(TOO_LONG_MS), None).ok);
         assert!(line(false, Some(OLD), &waited(TOO_LONG_MS), None).ok);
@@ -3515,6 +3569,8 @@ mod tests {
         let says = line(true, Some(OLD), &world.state(), None).says;
         assert!(says.contains("`autoUpdate` is off for slugger"), "{says}");
         assert!(!says.contains("live call(s)"), "{says}");
+        // However long somebody keeps it off, that isn't a release waiting too long.
+        assert_eq!(world.state().seen_ms, world.state().looked_ms);
     }
 
     /// What a build from before `held` left on disk.
