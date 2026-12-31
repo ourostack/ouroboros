@@ -80,6 +80,18 @@ pub struct WindowsDaemonProcess {
     bundle_id: Option<String>,
 }
 
+/// The id of the folder `path` leads to, the same through a link to it.
+#[cfg(windows)]
+fn folder_id(path: &Path) -> Option<String> {
+    let folder = match path.canonicalize() {
+        Ok(folder) => folder,
+        // Some virtual drives can't resolve a path, but still give a folder its id.
+        Err(_) if !path.is_symlink() => path.to_path_buf(),
+        Err(_) => return None,
+    };
+    Some(ouro_sandbox::windows_file(&folder).ok()?.id_text())
+}
+
 impl DaemonDescriptor {
     pub fn path_for(bundle_root: &Path) -> PathBuf {
         bundle_root.join(DESCRIPTOR_REL_PATH)
@@ -104,31 +116,55 @@ impl DaemonDescriptor {
         }
     }
 
+    /// Whether this record can lead to the daemon of the bundle at `root`: its process hasn't
+    /// provably ended, and it isn't provably another folder's. One nobody can place may be this
+    /// folder's own, so it counts as running.
     #[cfg(windows)]
     pub fn may_contact(&self, root: &Path) -> bool {
-        // A custom socket could be anywhere. Legacy records lack the identity needed
-        // to rule out a running daemon before asking it, even when its socket moved.
-        self.windows_process.is_none()
-            || (self.belongs_to_bundle(root) && !self.windows_process_gone())
+        self.recorded_for(root) != Some(false) && !self.windows_process_gone()
+    }
+
+    /// Whether this record is known to be the bundle's own, for stopping its daemon or removing
+    /// what it left.
+    #[cfg(windows)]
+    pub fn belongs_to_bundle(&self, root: &Path) -> bool {
+        // A daemon without a sense socket or a folder id recorded nothing to compare.
+        self.recorded_for(root)
+            .unwrap_or(self.recorded_bundle_id().is_none() && self.sense_socket.is_none())
     }
 
     #[cfg(windows)]
-    pub fn belongs_to_bundle(&self, root: &Path) -> bool {
-        if let Some(id) = self
-            .windows_process
-            .as_ref()
-            .and_then(|p| p.bundle_id.as_ref())
-        {
-            return ouro_sandbox::windows_file(root).is_ok_and(|file| file.id_text() == *id);
+    fn recorded_bundle_id(&self) -> Option<&str> {
+        self.windows_process.as_ref()?.bundle_id.as_deref()
+    }
+
+    /// Whether the bundle at `root` is the one this record was written for; `None` when that
+    /// can't be told.
+    #[cfg(windows)]
+    fn recorded_for(&self, root: &Path) -> Option<bool> {
+        if let Some(id) = self.recorded_bundle_id() {
+            // Earlier daemons started through a link recorded the link's own id.
+            return Some(
+                folder_id(root)? == id
+                    || ouro_sandbox::windows_file(root).is_ok_and(|link| link.id_text() == id),
+            );
         }
-        // Older daemons recorded the socket path but no directory identity.
-        self.sense_socket.as_deref().is_none_or(|socket| {
-            Path::new(socket).strip_prefix(root).is_ok_and(|relative| {
-                relative
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
-            })
-        })
+        let socket = Path::new(self.sense_socket.as_deref()?);
+        if socket.strip_prefix(root).is_ok_and(|relative| {
+            relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        }) {
+            return Some(true);
+        }
+        // A custom socket can be anywhere, so one outside the bundle proves nothing, unless it's
+        // where another bundle keeps its own. Ids tell that from this folder by another path.
+        let other = socket.parent()?.parent()?;
+        if crate::default_sense_socket_path(other) != socket || !other.join("agent.json").is_file()
+        {
+            return None;
+        }
+        (folder_id(other)? != folder_id(root)?).then_some(false)
     }
 
     /// Keep a new daemon from publishing a replacement between the comparison and removal.
@@ -491,9 +527,7 @@ impl ControlServer {
                     identity: ouro_sandbox::WindowsProcessIdentity::current(
                         crate::heart::copies::host_id(),
                     ),
-                    bundle_id: ouro_sandbox::windows_file(daemon.bundle().root())
-                        .ok()
-                        .map(|file| file.id_text()),
+                    bundle_id: folder_id(daemon.bundle().root()),
                 }),
                 sense_socket_id: config.sense_socket_id.clone(),
                 sense_socket,
@@ -2549,6 +2583,8 @@ pub struct ControlClient {
     agent: control_ureq::Agent,
     turn_agent: control_ureq::Agent,
     backup_agent: control_ureq::Agent,
+    #[cfg(windows)]
+    daemon: Option<Arc<DaemonDescriptor>>,
 }
 
 /// A daemon's rejection is distinct from a backup whose result the caller did not receive.
@@ -2576,11 +2612,35 @@ impl ControlClient {
             turn_agent: build_control_agent(Some(turn_timeout)),
             // A database copy has no turn deadline; connect and write remain bounded.
             backup_agent: build_control_agent(None),
+            #[cfg(windows)]
+            daemon: None,
         }
     }
 
     pub fn from_descriptor(desc: &DaemonDescriptor) -> Self {
-        Self::new(desc.base_url(), desc.token.clone())
+        let client = Self::new(desc.base_url(), desc.token.clone());
+        #[cfg(windows)]
+        let client = Self {
+            daemon: Some(Arc::new(desc.clone())),
+            ..client
+        };
+        client
+    }
+
+    /// Checked before every request ([`Self::url`]): once the daemon has ended, another program
+    /// can have its port, and would be sent its token.
+    #[cfg(windows)]
+    fn refuse_if_ended(&self) -> std::result::Result<(), String> {
+        match &self.daemon {
+            Some(desc) if desc.windows_process_gone() => {
+                // Callers know from these words that nobody is there.
+                Err(format!(
+                    "Connection refused: the daemon has ended (pid {})",
+                    desc.pid
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
@@ -2610,7 +2670,11 @@ impl ControlClient {
         self.turn_timeout
     }
 
+    /// Where to send a request for `path`. Every request asks here first, so none goes to an
+    /// address that isn't the daemon's.
     fn url(&self, path: &str) -> std::result::Result<String, String> {
+        #[cfg(windows)]
+        self.refuse_if_ended()?;
         let url = format!("{}{path}", self.base_url);
         // ureq 3 sends the request, token included, to port 80 when it can't read the port.
         match url.parse::<control_ureq::http::Uri>() {
