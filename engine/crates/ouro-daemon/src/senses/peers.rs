@@ -1442,7 +1442,7 @@ mod tests {
         let (lines, owners, heard) = in_hand_until(100);
         let lost = BTreeMap::new();
         let mut seen = Doctor::default();
-        let mut say = |owners: &Value, heard, now| {
+        let mut say = |owners: &Value, heard, now: u64| {
             !red_notices(&mut seen, &lines, owners, now * 1000, "other", heard).is_empty()
         };
         assert!(!say(&Value::Null, &heard, 20));
