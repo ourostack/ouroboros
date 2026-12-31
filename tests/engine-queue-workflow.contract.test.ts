@@ -202,14 +202,14 @@ else {
 
 describe.each([
   // In the merge queue `rust-v2` also needs a Mac's pass, which this job hasn't seen. A skip would let the change land without it.
-  ["rust-v2.yml", "rust-v2", ["rust", "install", "audit"], "passes"],
+  ["rust-v2.yml", "rust-v2", ["rust", "mac-code", "install", "audit"], "passes"],
   ["rust-v2-sim.yml", "rust-v2-sim", ["sim-and-eval", "lived-in"], "skipped"],
 ] as const)("the required check at the end of %s", (workflow, check, tests, whenAllPassed) => {
   const text = readFileSync(join(process.cwd(), ".github", "workflows", workflow), "utf8")
   const gate = text.slice(text.indexOf("\n  gate:\n"))
 
   // Whether the job runs and, if it does, whether its step passes. GitHub counts a skipped job as a pass.
-  const report = (changes: string, engine: string, results: string[]): "skipped" | "passes" | "fails" => {
+  const report = (changes: string, engine: string, results: string[], event = "pull_request"): "skipped" | "passes" | "fails" => {
     const values: Record<string, string> = { "needs.changes.result": changes, "needs.changes.outputs.engine": engine }
     tests.forEach((job, at) => (values[`needs.${job}.result`] = results[at]!))
     const condition = (/\n    if: >-\n((?: {6}.*\n)+)/.exec(gate) ?? /\n    if: (.+)\n/.exec(gate))![1]!
@@ -219,6 +219,7 @@ describe.each([
     if (!(new Function(`return ${condition}`)() as boolean)) return "skipped"
     mkdirSync(checkout, { recursive: true })
     const env = Object.fromEntries([...gate.matchAll(/^ {10}(\w+): \$\{\{ (needs\.\S+) \}\}$/gm)].map(([, key, name]) => [key!, values[name!]!]))
+    env.GITHUB_EVENT_NAME = event
     try {
       runStep(workflow, `Evaluate ${check} gate`, env)
       return "passes"
@@ -240,6 +241,15 @@ describe.each([
       expect(report(bad, "false", all("skipped"))).toBe("fails")
     }
     expect(report("success", "", all("skipped"))).toBe("fails")
+  })
+
+  const macCode = (tests as readonly string[]).indexOf("mac-code")
+  it.runIf(macCode >= 0)("lets everything but a pull request go without the check that it compiles for a Mac", () => {
+    for (const event of ["merge_group", "push"]) {
+      expect(report("success", "true", all("success").with(macCode, "skipped"), event)).toBe("passes")
+      expect(report("success", "true", all("success").with(macCode, "failure"), event)).toBe("fails")
+      expect(report("success", "true", all("success").with(macCode, "skipped").with(0, "failure"), event)).toBe("fails")
+    }
   })
 
   it("reports the required name where its own pass is enough", () => {

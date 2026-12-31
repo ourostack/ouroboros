@@ -419,6 +419,30 @@ jobs:
       - name: Check a local install and a running daemon across builds
         run: python3 -u tools/test_v2_install.py -v
 
+  # Pull requests get no Mac, so code that only a Mac compiles was first built in the merge queue, where a mistake in it failed
+  # every build behind it too (#5657). Linux can check that code: only linking and running it need a Mac. The queue has its Macs.
+  mac-code:
+    name: rust (compiles for a Mac)
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+      SDKROOT: /
+      CC_aarch64_apple_darwin: ${{ github.workspace }}/engine/tools/no-c-compiler.sh
+      CXX_aarch64_apple_darwin: ${{ github.workspace }}/engine/tools/no-c-compiler.sh
+      AR_aarch64_apple_darwin: ${{ github.workspace }}/engine/tools/no-c-compiler.sh
+    steps:
+      - *checkout
+      - *checkout-again
+
+      - name: Install pinned toolchain
+        run: (rustup show active-toolchain || rustup toolchain install) && rustup target add aarch64-apple-darwin
+
+      - name: Clippy for a Mac
+        run: cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings
+
   # RustSec advisories against engine/Cargo.lock. cargo-audit reads the lockfile alone, so this
   # job builds nothing and runs in seconds. It fails for a vulnerability the change adds, names the
   # ones the base already has, and prints yanked crates as warnings.
@@ -485,13 +509,13 @@ jobs:
         run: python3 engine/tools/audit_lock.py --base "$BASE" --base "$QUEUE_BASE"
 
   # The required check for pull requests and the merge queue. Passes when `changes` reports nothing to test; otherwise
-  # requires the cross-OS `rust` matrix, `install` and `audit` to succeed.
+  # requires the cross-OS `rust` matrix, `mac-code`, `install` and `audit` to succeed.
   gate:
     # In the merge queue it's one of two halves (see `whole`), so there it has a name of its own. A skipped `rust-v2` lets a change
     # land, and this job hasn't seen a Mac. It runs every time, because a skipped job's name isn't worked out (#3074), so the check
     # wouldn't report.
     name: ${{ github.event_name == 'merge_group' && 'rust-v2 on Linux and Windows' || 'rust-v2' }}
-    needs: [changes, rust, install, audit]
+    needs: [changes, rust, mac-code, install, audit]
     if: always()
     runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 3
@@ -505,10 +529,11 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           ENGINE_CHANGED: ${{ needs.changes.outputs.engine }}
           RUST_RESULT: ${{ needs.rust.result }}
+          MAC_CODE_RESULT: ${{ needs.mac-code.result }}
           INSTALL_RESULT: ${{ needs.install.result }}
           AUDIT_RESULT: ${{ needs.audit.result }}
         run: |
-          echo "rust-v2 gate inputs: changes=${CHANGES_RESULT} engine=${ENGINE_CHANGED} rust=${RUST_RESULT} install=${INSTALL_RESULT} audit=${AUDIT_RESULT}"
+          echo "rust-v2 gate inputs: changes=${CHANGES_RESULT} engine=${ENGINE_CHANGED} rust=${RUST_RESULT} mac-code=${MAC_CODE_RESULT} install=${INSTALL_RESULT} audit=${AUDIT_RESULT}"
 
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "::error::rust-v2 gate failed: changes job did not succeed (result=${CHANGES_RESULT})"
@@ -525,12 +550,17 @@ jobs:
             exit 1
           fi
 
-          if [ "$RUST_RESULT" = "success" ] && [ "$INSTALL_RESULT" = "success" ] && [ "$AUDIT_RESULT" = "success" ]; then
-            echo "rust-v2 gate passed: rust, local install and rustsec advisories succeeded."
+          # Only a pull request runs it.
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ] && [ "$MAC_CODE_RESULT" = "skipped" ]; then
+            MAC_CODE_RESULT=success
+          fi
+
+          if [ "$RUST_RESULT" = "success" ] && [ "$MAC_CODE_RESULT" = "success" ] && [ "$INSTALL_RESULT" = "success" ] && [ "$AUDIT_RESULT" = "success" ]; then
+            echo "rust-v2 gate passed: rust, code for a Mac, local install and rustsec advisories succeeded."
             exit 0
           fi
 
-          echo "::error::rust-v2 gate failed: engine changes require rust (got ${RUST_RESULT}), install (got ${INSTALL_RESULT}) and audit (got ${AUDIT_RESULT}) to succeed."
+          echo "::error::rust-v2 gate failed: engine changes require rust (got ${RUST_RESULT}), code for a Mac (got ${MAC_CODE_RESULT}), install (got ${INSTALL_RESULT}) and audit (got ${AUDIT_RESULT}) to succeed."
           exit 1
 
   # A Mac takes most of an hour to come, so it's asked for at once. It tests whichever build needs it by then: rust-v2-macos.yml.
