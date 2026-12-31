@@ -2641,6 +2641,44 @@ describe("runAgent tool loop guard", () => {
     const reportCall = (id: string, args: Record<string, string>, beside: any[] = []) => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name: "report_failure", arguments: JSON.stringify(args) } }, ...beside])])
     const reportsIn = (execTool: any) => execTool.mock.calls.filter(([name]: [string]) => name === "report_failure")
 
+    it.each(["settle", "text"] as const)("gives actionable advice for %s when ponder cannot run on the next step", async (kind) => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const answer = "I have not started the private work. The probe found nothing new."
+      const delivered: string[] = []
+      const callbacks = makeCallbacks({
+        onTextChunk: vi.fn((text: string) => { delivered.push(text) }),
+        onClearText: vi.fn(() => { delivered.length = 0 }),
+      })
+      const result = await stuckThen(
+        [kind === "settle" ? settleCall("I queued the private pass and will return with it.") : makeStream([makeChunk("I queued the private pass and will return with it.")]), settleCall(answer)],
+        vi.fn().mockResolvedValue("ok"),
+        "think about this privately and report back later",
+        callbacks,
+      )
+      expect(mockCreate.mock.calls[MAX_PROVIDER_ITERATIONS - 1]![0].tools.map((tool: any) => tool.function.name)).toContain("ponder")
+      const retry = JSON.stringify(mockCreate.mock.calls[MAX_PROVIDER_ITERATIONS]![0].messages)
+      expect(retry).toContain("no private work was queued")
+      expect(retry).not.toContain("call ponder(action=create")
+      expect(result.completion?.answer).toBe(answer)
+      expect(delivered.join("")).toBe(answer)
+    })
+
+    it("still points to ponder when recent progress lets the next step run it", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const execTool = vi.fn()
+      for (let i = 1; i < MAX_PROVIDER_ITERATIONS; i++) {
+        mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, `value_${i}`))
+        if (i === MAX_PROVIDER_ITERATIONS - 3) execTool.mockResolvedValueOnce("new result")
+        else execTool.mockRejectedValueOnce(new Error("not found"))
+      }
+      mockCreate.mockReturnValueOnce(settleCall("I queued the private pass and will return with it."))
+      mockCreate.mockReturnValueOnce(settleCall("I have not started the work."))
+      const result = await run(execTool, makeCallbacks(), "think privately and report back later")
+      const retry = JSON.stringify(mockCreate.mock.calls[MAX_PROVIDER_ITERATIONS]![0])
+      expect(retry).toContain("call ponder(action=create")
+      expect(result.completion?.answer).toBe("I have not started the work.")
+    })
+
     it("delivers a truthful private-work answer on the last report without directing the agent to closed ponder", async () => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       const incorrectAnswer = "I queued the private pass and will return with it."
