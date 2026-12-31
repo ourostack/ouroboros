@@ -2860,6 +2860,9 @@ impl Host {
             if !absorbed.is_empty() {
                 self.settle_absorbed(&key, settled, &absorbed);
             }
+            if settled && let Some(copies) = self.inner.copies.get() {
+                copies.chat_changed();
+            }
             for steer in absorbed {
                 self.release(&steer.key);
             }

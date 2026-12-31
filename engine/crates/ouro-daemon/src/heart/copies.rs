@@ -46,7 +46,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -55,6 +55,7 @@ mod calls;
 pub(crate) use calls::FOR_ANOTHER;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 pub(crate) mod cancels;
+mod conversation;
 pub(crate) mod loss;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
@@ -125,6 +126,11 @@ struct Note {
     without: HashMap<String, u64>,
     #[serde(default)]
     turns: Vec<RecentTurn>,
+    /// The encrypted conversation blob in this note's tree. Older copies have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation: Option<String>,
+    #[serde(skip)]
+    words: Option<Arc<conversation::Snapshot>>,
     #[serde(default)]
     receipts: Vec<HabitReceipt>,
     #[serde(default)]
@@ -515,6 +521,8 @@ struct State {
     asked: HashMap<String, (u64, u64, u64)>,
     /// The texts timed here lately.
     shown: Vec<texts::ShownText>,
+    /// Reuse the ciphertext while the words and the vault key are unchanged.
+    sealed_conversation: Option<String>,
 }
 
 /// Where the notes go.
@@ -600,6 +608,8 @@ pub struct Copies {
     git: Mutex<()>,
     /// How long one git command may take. Its own, so a test can hold one for longer.
     git_limit: Duration,
+    /// How many chat turns wait for `git`. A beat lets them go first: someone waits for them.
+    chats_waiting: AtomicUsize,
     stop: AtomicBool,
     kicked: (Mutex<bool>, Condvar),
     calls: calls::Calls,
@@ -823,6 +833,7 @@ impl Copies {
             state: Mutex::new(state),
             git: Mutex::new(()),
             git_limit: GIT_LIMIT,
+            chats_waiting: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             kicked: (Mutex::new(false), Condvar::new()),
             calls: calls::Calls::default(),
@@ -1104,6 +1115,8 @@ impl Copies {
             without,
             asking: here.asking,
             turns,
+            conversation: None,
+            words: None,
             receipts,
             task_sources: store.task_sources(&tasks).map_err(err)?,
             tasks,
@@ -1146,10 +1159,16 @@ impl Copies {
 
     /// Publishes this copy's note.
     fn publish(&self, stopped: bool) -> Result<(), String> {
-        let _git = lock(&self.git);
+        // The last note of a daemon that stops waits for nobody.
+        let _git = if stopped {
+            lock(&self.git)
+        } else {
+            self.git_after_chats()
+        };
         let now = self.clock.now_ms();
-        let note = self.note(now, stopped)?;
+        let mut note = self.note(now, stopped)?;
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
+        let tree = self.conversation_tree(&mut note, &key)?;
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
         let (senses, teams) = (note.senses, note.teams);
         // The remote can show the note before push returns, even if the reply is lost.
@@ -1161,7 +1180,6 @@ impl Copies {
                 state.absences.insert(sense, Absence::Pending(until));
             }
         }
-        let tree = self.git(&["mktree"], Some(""))?;
         let commit = self.git(&["commit-tree", &tree, "-F", "-"], Some(&text))?;
         let to = format!("+{commit}:{REFS}{}", self.place.machine);
         self.git(&["push", "-q", &self.place.remote, &to], None)?;
@@ -1198,10 +1216,20 @@ impl Copies {
 
     /// Reads the other copies' notes, and takes in the runs they tell of.
     fn read(&self, connected: &[String]) -> Result<(), String> {
-        let _git = lock(&self.git);
+        self.read_under(self.git_after_chats(), connected, self.git_limit)
+    }
+
+    fn read_under(
+        &self,
+        _git: MutexGuard<'_, ()>,
+        connected: &[String],
+        limit: Duration,
+    ) -> Result<(), String> {
         let from = self.clock.now_ms();
         let refs = format!("+{REFS}*:{REFS}*");
-        let fetched = self.git(
+        let fetched = self.git_for(
+            limit,
+            &self.place.repo(),
             &[
                 "fetch",
                 "-q",
@@ -1213,6 +1241,7 @@ impl Copies {
                 &refs,
             ],
             None,
+            &self.stop,
         );
         // Offline, what was last read still says who is around.
         let read = read_notes(&self.place);
@@ -1220,7 +1249,7 @@ impl Copies {
             Some(_) => Ok(()),
             None => Err("the notes can't be listed".to_string()),
         });
-        let (notes, mut unread) = read.unwrap_or_default();
+        let (mut notes, mut unread) = read.unwrap_or_default();
         let losses = self.learn_losses(&notes).map_err(|error| {
             self.log.emit(
                 TelemetryEvent::new(
@@ -1246,6 +1275,7 @@ impl Copies {
             );
         };
         let _ = self.learn_cancels(&notes).map_err(unsaved);
+        self.read_conversations(&mut notes);
         let now = self.clock.now_ms();
         let (mut receipts, mut done, mut shown) = (Vec::new(), Vec::new(), Vec::new());
         let mut state = lock(&self.state);
@@ -1281,6 +1311,8 @@ impl Copies {
                     if let Some(before) = losses.get(&note.machine) {
                         peer.note.drop_old_watches(*before);
                     }
+                    peer.note.conversation = note.conversation;
+                    peer.note.words = note.words;
                 }
                 Some(peer) => {
                     *peer = Peer::new(note, now, Some(peer));
@@ -1307,7 +1339,10 @@ impl Copies {
             state.acts_blind = false;
         } else if !self.stop.load(Ordering::SeqCst) {
             // A read cut off because this copy stops says nothing of the remote.
-            state.blind_since = state.blind_since.or(Some(now));
+            // A chat's shorter read may only have run out of time. The next beat's says.
+            if limit >= GIT_LIMIT {
+                state.blind_since = state.blind_since.or(Some(now));
+            }
         }
         // Only a read started with the sense back can release it. Time asleep alone
         // isn't an outage, and a failed push mustn't strand a returning listener.
@@ -2036,6 +2071,12 @@ impl OtherCopies for Copies {
 
     fn connected(&self) {
         self.kick();
+    }
+
+    fn chat_changed(&self) {
+        if !self.alone() {
+            self.kick();
+        }
     }
 
     fn alone_for(&self, sense: &str) -> bool {

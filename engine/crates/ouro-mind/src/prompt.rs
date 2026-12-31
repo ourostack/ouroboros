@@ -216,6 +216,15 @@ pub fn render_turn_context(volatile: &str) -> Option<String> {
     })
 }
 
+/// `block`, as [`render_turn_context`] made it, with `more` as its last lines.
+pub fn extend_turn_context(block: &str, more: &str) -> Option<String> {
+    let body = block
+        .strip_prefix(TURN_CONTEXT_OPEN)?
+        .strip_prefix('>')?
+        .strip_suffix(TURN_CONTEXT_CLOSE)?;
+    render_turn_context(&format!("{}\n{more}", body.trim_end()))
+}
+
 /// `message` as it should be sent and persisted in the cache-friendly layout: the
 /// `<turn_context>` block first, then the sender's own blocks with look-alike tags neutralized.
 /// A non-user message is returned as it is; empty evidence only gets the neutralizing.
