@@ -379,7 +379,8 @@ fn a_family_turn_sends_a_photo_with_its_caption() {
                 "sense": "imessage",
                 "conversation_id": CHAT,
                 "text": "Your package came",
-                "attachments": [{"path": photo}],
+                // What the agent saw is for itself: the asserts below find it nowhere.
+                "attachments": [{"as_seen": "A box on the porch.", "path": photo}],
             }),
         )
         .receipt();
