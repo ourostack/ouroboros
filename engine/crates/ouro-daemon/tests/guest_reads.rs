@@ -926,7 +926,7 @@ fn a_refusal_names_the_trust_that_would_let_the_call_through() {
         (
             "apply_patch",
             json!({"patch": "*** Begin Patch"}),
-            "and Own or Family trust for any other private file",
+            "and Own or Family trust for any other private file, and Family trust for a repository's own files in an editor session",
         ),
         (
             "shell",

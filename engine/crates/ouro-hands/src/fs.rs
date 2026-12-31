@@ -505,6 +505,7 @@ pub(crate) fn changes_files(tool: ToolDescriptor) -> ToolDescriptor {
         Trust::Family,
     )
     .needing_for("any other private file", Trust::Own)
+    .needing_for("a repository's own files in an editor session", Trust::Family)
 }
 
 fn is_sent_here(place: &Place, ctx: &ToolContext, path: &Path) -> bool {
