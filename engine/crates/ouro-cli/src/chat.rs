@@ -1247,10 +1247,10 @@ impl<'e> Chat<'e> {
         self.transcript.push(entry);
     }
 
-    /// The approval this session still waits for.
+    /// The approval the chat still waits for.
     fn approval_left(&self) -> Option<Report> {
-        let waiting = self.backend.session_approvals(&self.session).ok()?;
-        waiting.first().map(Report::approval)
+        let list = self.backend.approvals();
+        self.status.approval_left(list, &self.session)
     }
 
     /// Reports how a decision ended: one that failed can leave the approval waiting.
