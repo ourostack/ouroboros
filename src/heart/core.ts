@@ -2372,7 +2372,8 @@ async function runCountedTurn(
   // The holds the agent has already been told about.
   const heldCallsAsked = new WeakSet<object>()
   const heldCallsFrom = Math.max(0, messages.length - (options?.pausedHeldCalls?.messages ?? 0))
-  const heldCallsOwed = () => heldCallsNotRun(messages.slice(heldCallsFrom))
+  const heldCallsOwed = () => heldCallsNotRun(messages.slice(heldCallsFrom), (name, args) =>
+    riskProfileForToolName(name, args, toolSelection)?.mutates !== "none" && !(name === "shell" && shellCommandOnlyReads(String(args.command))))
   // An answer went back over a held call. Until another ends the turn, or a speak comes after the last piece of work, the person
   // has been told nothing that takes its place.
   let heldAnswerWentBack = options?.pausedHeldCalls?.answerOwed ?? false
@@ -2395,14 +2396,15 @@ async function runCountedTurn(
   const leaveRoomToAnswer = (): void => { stepBudget = Math.max(stepBudget, providerIterations + HELD_CALL_STEPS) }
   /** Why a turn about to end goes back while calls held in it never ran, or null. The last progress report can't go back. */
   const heldCallNudge = (ending: "answer" | "silence"): string | null => {
-    const calls = stepReportIteration === null ? heldCallsReminder(heldCallsOwed(), heldCallsAsked) : null
+    const owed = heldCallsOwed()
+    const calls = stepReportIteration === null ? heldCallsReminder(owed, heldCallsAsked) : null
     if (!calls) return null
     if (ending === "answer") {
       heldAnswerWentBack = true
       spokeAfterWork = false
     }
     leaveRoomToAnswer()
-    return FLOW_TOOL_REFUSALS.heldCallsNotRun(calls, ending)
+    return owed.some((entry) => entry.overtaken) ? FLOW_TOOL_REFUSALS.overtakenCallsNotRun(calls, ending) : FLOW_TOOL_REFUSALS.heldCallsNotRun(calls, ending)
   }
   /** Why a turn can't end in silence yet, or null. */
   const silentEndNudge = (): string | null => {
@@ -3920,6 +3922,8 @@ async function runCountedTurn(
             continue
           }
           if (options?.isFollowUpWaiting?.()) {
+            callsWereHeld = true
+            dropDraftFromBeforeHold()
             pushGenerated({ role: "tool", tool_call_id: tc.id, content: FLOW_TOOL_REFUSALS.newerMessageFirst })
             providerRuntime.appendToolOutput(tc.id, FLOW_TOOL_REFUSALS.newerMessageFirst)
             emitNervesEvent({ component: "engine", event: "engine.tool_call_held_for_message", message: "a tool call was not run because a newer message arrived first", meta: { name: tc.name } })

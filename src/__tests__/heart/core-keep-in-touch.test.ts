@@ -403,6 +403,63 @@ describe("nobody is left on read (keep in touch)", () => {
       expect(answered(callbacks)).not.toContain(FALSE_DONE)
     })
 
+    /** The person writes `text` while the model is choosing its first call, so that call doesn't run. */
+    function writesDuringFirstCall(text: string) {
+      const waiting: Array<{ text: string }> = []
+      let said = false
+      return {
+        isFollowUpWaiting: () => { if (!said) { said = true; waiting.push({ text }) } return waiting.length > 0 },
+        drainSteeringFollowUps: () => waiting.splice(0),
+      }
+    }
+
+    it("goes back when a newer message came before the change and the answer says it was made", async () => {
+      script(
+        [2_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, settle("settle_2", FALSE_DONE)],
+        [2_000, [call("write_3", "write_file", CHANGE)]],
+        [2_000, settle("settle_4", TRUE_DONE)],
+      )
+      const { work, callbacks, run } = harness({ toolMs: 1_000, run: writesDuringFirstCall("and which port does it use?") })
+
+      expect((await run()).outcome).toBe("settled")
+
+      expect(lastSent(2)).toContain("held-call-not-run")
+      expect(lastSent(2)).toContain("a newer message came before these calls")
+      expect(lastSent(2)).toContain("/tmp/priority.txt")
+      expect(work.map(({ name }) => name)).toEqual(["write_file"])
+      expect(nudges()).toBe(1)
+      expect(answered(callbacks)).toBe(TRUE_DONE)
+    })
+
+    it("lets the answer go after one look when the newer message called the change off", async () => {
+      script(
+        [2_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, settle("settle_2", "Stopped, nothing was changed.")],
+        [2_000, settle("settle_3", "Stopped, nothing was changed.")],
+      )
+      const { work, callbacks, run } = harness({ run: writesDuringFirstCall("no, stop") })
+
+      expect((await run()).outcome).toBe("settled")
+
+      expect(work).toEqual([])
+      expect(nudges()).toBe(1)
+      expect(answered(callbacks)).toBe("Stopped, nothing was changed.")
+    })
+
+    it.each([
+      ["file", call("read_1", "read_file", { path: "/tmp/a" })],
+      ["command that only reads", call("shell_1", "shell", { command: "cat /tmp/a" })],
+    ])("sends the answer straight away when a newer message only came before a lookup: a %s", async (_what, look) => {
+      script([2_000, [look]], [2_000, settle("settle_2", "It's port 8080.")])
+      const { callbacks, run } = harness({ run: writesDuringFirstCall("never mind that, which port?") })
+
+      expect((await run()).outcome).toBe("settled")
+
+      expect(nudges()).toBe(0)
+      expect(answered(callbacks)).toBe("It's port 8080.")
+    })
+
     it("lets the answer go once the agent has been told and drops the call", async () => {
       script(
         [20_000, [call("write_1", "write_file", CHANGE)]],

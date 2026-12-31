@@ -2945,7 +2945,7 @@ describe("runAgent tool loop guard", () => {
       const waiting: Array<{ text: string }> = []
       // The message comes while the model is still choosing the action.
       mockCreate.mockImplementationOnce(() => { waiting.push(...said); return streamedCall("house_restart", JSON.stringify({ container: "calibre-web" }), "call_restart") })
-        .mockReturnValueOnce(makeStream([makeChunk("stopped")]))
+        .mockImplementation(() => makeStream([makeChunk("stopped")]))
       const propose = vi.fn(async () => ({ approvalId: "approval-1", checkpointDigest: "a".repeat(64), suspendedSessionRevision: "b".repeat(64) }))
       const execTool = vi.fn(async () => "restarted")
       const { runAgent } = await import("../../heart/core")
