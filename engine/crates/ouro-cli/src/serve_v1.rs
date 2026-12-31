@@ -8,6 +8,7 @@ use ouro_core::exec::effective_trust;
 use ouro_core::friend_files::read_friends;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{OsRng, Trust, random_hex};
+use ouro_daemon::control_api::refused_while_stopping;
 use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, TrustSource, read_descriptor};
 use ouro_mcp::{LinkError, ReadReply, TurnResult, V1Driver};
 use ouro_mind::LaneName;
@@ -344,6 +345,13 @@ impl V1Link {
                 Ok(v) => return Ok(v),
                 Err(e) => e,
             };
+            // The next daemon may be up before the waits are over.
+            if refused_while_stopping(&error)
+                && let Some(wait) = waits.next()
+            {
+                std::thread::sleep(*wait);
+                continue;
+            }
             if never_connected(&error) {
                 if let Some(wait) = waits.next() {
                     std::thread::sleep(*wait);
@@ -1418,6 +1426,26 @@ mod tests {
         );
         assert!(status.text.contains("ouro-v2 up --agent keeper"));
         assert_eq!(status.data["daemon"]["running"], false);
+
+        // A stopping daemon did nothing with the message, so it is sent again until one takes it.
+        let stopping =
+            "HTTP 503: the daemon is stopping; wait for it to finish before trying again";
+        let asked = std::cell::Cell::new(0);
+        let ask = |_: &ControlClient| {
+            asked.set(asked.get() + 1);
+            if asked.get() < 3 {
+                Err(stopping.to_string())
+            } else {
+                Ok("taken")
+            }
+        };
+        let soon = [Duration::from_millis(1); 2];
+        assert_eq!(link.request(&soon, true, ask), Ok("taken"));
+        asked.set(0);
+        assert_eq!(
+            link.request(&soon[..1], true, ask),
+            Err(LinkError::Failed(stopping.into()))
+        );
 
         // A peer that reset the connection while we read the reply may have acted on the turn.
         let reset = "Error encountered in the status line: Connection reset by peer (os error 54)";

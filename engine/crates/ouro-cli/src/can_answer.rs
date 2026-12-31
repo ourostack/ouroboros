@@ -8,6 +8,7 @@ use std::path::Path;
 pub(crate) fn settle(status: &mut Value) {
     let (can, cannot) = match status["status"].as_str() {
         Some("starting" | "not_answering" | "on_v1") => (Value::Null, Value::Null),
+        Some("stopping") => (json!(false), json!({"reason": "stopping"})),
         _ if status["daemon_running"] == false => (json!(false), json!({"reason": "not_running"})),
         _ => return,
     };

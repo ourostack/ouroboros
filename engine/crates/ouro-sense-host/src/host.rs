@@ -4634,7 +4634,7 @@ impl Host {
             {
                 return false;
             }
-            if !job.is_control() && !runner.wait_ready() {
+            if !job.is_control() && Handed::of(&job.params).is_none() && !runner.wait_ready() {
                 return false;
             }
             // The sense can disconnect while this conversation waits. Its next
@@ -4654,7 +4654,8 @@ impl Host {
         // waits; a failed attempt books the next replay.
         self.inner.replays.remove(&job.key);
         #[cfg(not(windows))]
-        if !job.is_control() && !self.inner.runner.wait_ready() {
+        if !job.is_control() && Handed::of(&job.params).is_none() && !self.inner.runner.wait_ready()
+        {
             return false;
         }
         // Paused while it waited behind another turn. With a person's message in it, it answers.

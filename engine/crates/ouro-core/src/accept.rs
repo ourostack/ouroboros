@@ -151,6 +151,14 @@ impl AcceptLoop {
         self.addr
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
+    }
+
     /// Stops accepting and returns once the listener is closed. Connections being served finish
     /// on their own.
     pub fn stop(&self) {
