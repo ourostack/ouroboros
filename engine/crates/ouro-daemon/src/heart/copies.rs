@@ -56,6 +56,7 @@ pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 pub(crate) use calls::{FOR_ANOTHER, abroad};
 pub(crate) mod cancels;
 pub(crate) mod loss;
+pub(crate) use calls::{FOR_ANOTHER, NO_ANSWER, NO_FILES, Unanswered};
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 mod takeover;
