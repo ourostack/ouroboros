@@ -25,6 +25,7 @@
     { "prefix": "gpt-6", "context_window": 400000, "max_output_tokens": 128000, "vision": true, "reasoning_effort": true, "tool_calling": true, "endpoint": null },
     { "prefix": "gpt-5-codex", "context_window": 400000, "max_output_tokens": 128000, "vision": true, "reasoning_effort": true, "tool_calling": true, "endpoint": "responses" },
     { "prefix": "gpt-5", "context_window": 400000, "max_output_tokens": 128000, "vision": true, "reasoning_effort": true, "tool_calling": true, "endpoint": null },
+    { "prefix": "gpt-5-chat", "context_window": 128000, "max_output_tokens": 16384, "vision": true, "reasoning_effort": false, "tool_calling": true, "endpoint": null },
     { "prefix": "gpt-4.1", "context_window": 1047576, "max_output_tokens": 32768, "vision": true, "reasoning_effort": false, "tool_calling": true, "endpoint": null },
     { "prefix": "gpt-4o", "context_window": 128000, "max_output_tokens": 16384, "vision": true, "reasoning_effort": false, "tool_calling": true, "endpoint": null },
     { "prefix": "gpt-4-", "context_window": 128000, "max_output_tokens": 4096, "vision": false, "reasoning_effort": false, "tool_calling": true, "endpoint": null },

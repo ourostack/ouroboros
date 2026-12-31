@@ -1,13 +1,13 @@
 //! OpenAI / Codex Responses API (`/v1/responses`) adapter with SSE streaming. GitHub Copilot's
 //! `responses` route reuses it.
 
-use crate::catalog::clamp_max_tokens;
+use crate::catalog::output_limit;
 use crate::media::{self, MediaRef};
 use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
-    DecodedStream, Decoder, call_input, join_url, map_stream_error, parse_json,
-    resolved_openai_effort, send_checked, usage_with_cache,
+    DecodedStream, Decoder, ask_with_room, call_input, join_url, map_stream_error, parse_json,
+    resolved_openai_effort, send_heard, usage_with_cache,
 };
 use ouro_core::exec::{
     CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
@@ -112,15 +112,17 @@ pub(crate) fn run(
     if cancel.is_cancelled() {
         return Err(ModelError::Cancelled);
     }
-    let body = build_body_with_limit(request, effort, max_output_tokens_limit)?;
     let mut h = headers.to_vec();
     h.push(("accept".into(), "text/event-stream".into()));
-    let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
-    Ok(DecodedStream::boxed(
-        resp.body,
-        ResponsesDecoder::default(),
-        cancel.clone(),
-    ))
+    ask_with_room(request, max_output_tokens_limit, |request| {
+        let body = build_body_with_limit(request, effort, max_output_tokens_limit)?;
+        let resp = send_heard(transport, HttpRequest::post_json(url, h.clone(), &body))?;
+        Ok(DecodedStream::boxed(
+            resp.body,
+            ResponsesDecoder::default(),
+            cancel.clone(),
+        ))
+    })
 }
 
 pub fn build_body(req: &ModelRequest, effort: Option<&str>) -> Result<Value, ModelError> {
@@ -234,8 +236,7 @@ pub(crate) fn build_body_with_limit(
             }
         }
     }
-    let effective_max_tokens =
-        clamp_max_tokens(req.max_tokens, &req.model, max_output_tokens_limit);
+    let effective_max_tokens = output_limit(req, max_output_tokens_limit);
     let mut body = json!({
         "model": req.model,
         "input": input,

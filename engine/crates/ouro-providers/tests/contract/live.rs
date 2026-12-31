@@ -231,7 +231,7 @@ pub fn effort_change(
         )],
     );
     req.tools = shapes::tools();
-    req.max_tokens = 4_000;
+    req.max_tokens = Some(4_000);
     req.thinking = Some(ThinkingConfig {
         adaptive: true,
         budget_tokens: None,
