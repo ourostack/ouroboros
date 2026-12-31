@@ -36,6 +36,8 @@ LANDS = 5
 BLAME = "The Mac tests fail with this change"
 # How many Macs to have in line at once. Three can be of use to 15 builds, and one more each time a failure is looked into.
 IN_LINE = 6
+# The tests' temporary files, new for each build. Short, because a Mac's socket paths can't be long.
+SCRATCH = "/tmp/queued-build/"
 LOOK = 60  # seconds between looks at whether the build being tested is still queued
 # Minutes for one build. It took about 38 on 30 December 2026, so one that's still going hangs.
 LONGEST = 75
@@ -57,17 +59,12 @@ def landed(builds):
             return good
 
 
-def suspect(builds):
-    """The place of a build whose own change seems to fail: it failed twice, and nothing untested is ahead of it."""
-    good = landed(builds)
-    return good + 1 if good + 1 < len(builds) and builds[good + 1]["failed"] >= 2 else None
-
-
 def blamed(builds):
-    """The suspect, once it has failed both before and after a Mac passed the build ahead of it. Without that, a new Mac image or
-    a registry that's down would take one good change after another out of the queue."""
-    place = suspect(builds)
-    return place if place and builds[place]["failed_at"] < builds[place - 1]["mac_passed_at"] < builds[place]["failed_last"] else None
+    """The place of a build whose own change fails: it failed both before and after a Mac passed the build just ahead of it. Without
+    that, a new Mac image or a registry that's down would take one good change after another out of the queue. Whether the one ahead
+    can land doesn't matter, or a chance failure on Linux there would hide this one."""
+    return next((i for i in range(1, len(builds)) if builds[i]["failed"] >= 2 and not builds[i]["passed_at"]
+                 and builds[i]["failed_at"] < builds[i - 1]["mac_passed_at"] < builds[i]["failed_last"]), None)
 
 
 def choose(builds):
@@ -81,7 +78,7 @@ def choose(builds):
     after = [i for i in range(good + 1, len(builds)) if not builds[i]["same"]]
     bad = next((i for i in after if builds[i]["failed"] and not (builds[i]["passed_at"] or builds[i]["out"])), None)
     if bad is not None and bad <= good + LANDS:
-        between = [i for i in after if i < bad and not builds[i]["passed_at"]]
+        between = [i for i in after if i < bad and not (builds[i]["passed_at"] or builds[i]["out"])]
         if between:
             tries = [between[(len(between) - 1) // 2], *between]
         elif builds[bad]["failed"] < 2 or builds[bad - 1]["mac_passed_at"] > builds[bad]["failed_last"]:
@@ -120,27 +117,46 @@ def api(path, *more):
 
 REPO = lambda: f"repos/{os.environ['GITHUB_REPOSITORY']}"
 # Every check of these names on a commit, also the ones a later one replaced. Asked for one by one they'd take most of what a
-# workflow's token may ask in an hour.
-CHECKS = " ".join(f"{half}:checkSuites(first:10,filterBy:{{appId:15368,checkName:%s}}){{nodes{{checkRuns(first:20,filterBy:{{checkName:%s,checkType:ALL}}){{nodes{{databaseId status conclusion completedAt title externalId}}}}}}}}" for half in ("mac", "others", "whole"))
-QUEUE = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{target{oid ... on Commit{%s}}} mergeQueue{entries(first:20){nodes{position headCommit{oid %s} pullRequest{number}}}}}}"
+# workflow's token may ask in an hour. Each is asked for in two ways: suites found by a check's name leave out the checks that
+# workflow jobs make, and `main` has more suites than one answer holds. Seen on 31 December 2026 (#5604).
+RUNS = "checkRuns(first:20,filterBy:{checkName:%s,checkType:ALL}){nodes{databaseId status conclusion completedAt title externalId}}"
+HALVES = ("mac", "others", "whole")
+
+
+def checks_query():
+    names = {half: json.dumps(name) for half, name in zip(HALVES, (MAC, OTHERS, WHOLE))}
+    named = " ".join(f"{half}:checkSuites(first:10,filterBy:{{appId:15368,checkName:{name}}}){{nodes{{{half}:{RUNS % name}}}}}" for half, name in names.items())
+    return f"{named} any:checkSuites(first:30,filterBy:{{appId:15368}}){{nodes{{{' '.join(f'{half}:{RUNS % name}' for half, name in names.items())}}}}}"
+
+
+def checks(commit):
+    """{half: its checks on this commit, oldest first} from that answer, each once."""
+    found = {half: {} for half in HALVES}
+    for suites in (*HALVES, "any"):
+        for suite in (commit.get(suites) or {"nodes": []})["nodes"]:
+            for half in HALVES:
+                found[half].update({c["databaseId"]: c for c in (suite.get(half) or {"nodes": []})["nodes"]})
+    return {half: [c for _, c in sorted(of.items())] for half, of in found.items()}
+
+
+QUEUE = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{target{oid ... on Commit{oid %s}}} mergeQueue{entries(first:20){nodes{position headCommit{oid %s} pullRequest{number}}}}}}"
 
 
 def commits(just_places=False):
     """main's commit and then each queued build's, front first, as {oid, number, mac, others, whole}, each with its checks, oldest first."""
     owner, name = os.environ["GITHUB_REPOSITORY"].split("/")
-    asked = "" if just_places else CHECKS % tuple(json.dumps(n) for n in (MAC, MAC, OTHERS, OTHERS, WHOLE, WHOLE))
+    asked = "" if just_places else checks_query()
     found = api("graphql", "-f", f"query={QUEUE % (asked, asked)}", "-f", f"owner={owner}", "-f", f"name={name}")["data"]["repository"]
     entries = sorted((found["mergeQueue"] or {"entries": {"nodes": []}})["entries"]["nodes"], key=lambda e: e["position"])
     out = []
     for number, commit in [(0, found["defaultBranchRef"]["target"]), *((e["pullRequest"]["number"], e["headCommit"]) for e in entries if e["headCommit"])]:
-        of = lambda half: sorted((c for suite in (commit.get(half) or {"nodes": []})["nodes"] for c in suite["checkRuns"]["nodes"]), key=lambda c: c["databaseId"])
-        out.append({"number": number, "commit": commit["oid"], **{half: of(half) for half in ("mac", "others", "whole")}})
+        out.append({"number": number, "commit": commit["oid"], **checks(commit)})
     return out
 
 
 def tested(commit):
-    """What a Mac would test in this commit."""
-    return tuple(run("git", "rev-parse", f"{commit}:{path}") if subprocess.run(["git", "cat-file", "-e", f"{commit}:{path}"], capture_output=True).returncode == 0 else "" for path in TESTED)
+    """What a Mac would test in this commit. Git's own listing, so a lookup that fails stops here and never reads as "not there"."""
+    return run("git", "ls-tree", commit, "--", *TESTED)
 
 
 def alive(check):
@@ -228,7 +244,10 @@ def show(builds):
 
 def clean(commit):
     """The checkout as a new Mac would have it, apart from what's compiled."""
-    subprocess.run(["pkill", "-9", "-f", os.path.join(os.getcwd(), "engine/target/")], capture_output=True)
+    for left in (os.path.join(os.getcwd(), "engine/target/"), SCRATCH):
+        subprocess.run(["pkill", "-9", "-f", left], capture_output=True)
+    shutil.rmtree(SCRATCH, ignore_errors=True)
+    os.makedirs(SCRATCH)
     run("git", "checkout", "--quiet", "--force", "--detach", commit)
     run("git", "clean", "-ffdxq", "-e", "/engine/target")
 
@@ -237,7 +256,7 @@ def test(commit, command, log):
     """Whether the tests passed, or None when the build left the queue meanwhile."""
     clean(commit)
     # What's tested isn't merged yet, so it doesn't get the token that can say what passed.
-    alone = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+    alone = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")} | {"TMPDIR": SCRATCH}
     end = time.monotonic() + LONGEST * 60
     with open(log, "w") as out:
         going = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True, env=alone)
