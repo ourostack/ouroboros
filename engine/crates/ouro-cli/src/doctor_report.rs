@@ -283,10 +283,10 @@ pub(super) fn report_with(
         })).collect::<Vec<_>>()});
         if let Some((_, client)) = crate::live_client_for(daemon.bundle().root()) {
             let word = agent_word(daemon.bundle().root());
-            probe_senses(&mut data, &word, |id, so_far| {
+            let next = |id: &str, so_far: &Value| {
                 checking(&format!("that its {id} sense answers"), so_far);
-                client.ask_sense(id, "probe")
-            });
+            };
+            probe_senses(&mut data, &word, next, |id| client.ask_sense(id, "probe"));
         }
     }
     let here = ouro_core::turn::read_local_machine_id();
@@ -834,22 +834,25 @@ fn login_line(retained: bool) -> Line {
 /// [`probe_senses`] for one sense alone.
 pub(crate) fn probe_sense(data: &mut Value, bundle_root: &std::path::Path, sense: &str) {
     if let Some((_, client)) = crate::live_client_for(bundle_root) {
-        probe_senses(data, &agent_word(bundle_root), |id, _| match id == sense {
+        let ask = |id: &str| match id == sense {
             true => client.ask_sense(id, "probe"),
             false => Err("not asked for".into()),
-        });
+        };
+        probe_senses(data, &agent_word(bundle_root), |_, _| (), ask);
     }
 }
 
 /// Asks each green sense for its live round trip (`sense.probe`; a Teams bot credential
 /// refresh, for one) and adds the answer to its line; one that fails turns it red. A sense with
 /// no round trip keeps its line as it was. `word` is the name `ouro --agent` takes for this agent,
-/// which a sense doesn't know: its fix has `--agent <agent>` where the name goes. `probe` also
-/// gets the report so far, the senses asked before it included: it may be the last thing that runs.
+/// which a sense doesn't know: its fix has `--agent <agent>` where the name goes. `next`
+/// hears each sense before its turn, with the report so far: asking it may be the last thing that
+/// runs. It hears those not asked too, so that two runs that got as far heard as many.
 fn probe_senses(
     data: &mut Value,
     word: &str,
-    probe: impl Fn(&str, &Value) -> Result<Value, String>,
+    next: impl Fn(&str, &Value),
+    probe: impl Fn(&str) -> Result<Value, String>,
 ) {
     let count = data["senses"].as_array().map_or(0, Vec::len);
     // A line shows one problem. Another it was red for before has not cleared until it is green.
@@ -873,11 +876,13 @@ fn probe_senses(
     };
     for i in 0..count {
         let s = &data["senses"][i];
+        let id = text(&s["sense"]);
+        next(&id, data);
         if !s["runs_on"].is_null() || !asked(s) {
             continue;
         }
         // A daemon too old to know `sense.probe`, or one that stopped, can't be asked.
-        let Ok(answer) = probe(&text(&s["sense"]), data) else {
+        let Ok(answer) = probe(&id) else {
             continue;
         };
         let s = &mut data["senses"][i];
@@ -5947,12 +5952,12 @@ for line in sys.stdin:
             {"sense": "sms", "ok": false, "says": "disconnected"},
             {"sense": "phone", "ok": true, "says": "connected"},
         ]);
-        let failed = |so_far: &Value, i: usize| {
-            so_far["ok"] == false && so_far["senses"][i]["code"] == "sense_probe_failed"
+        let said = std::cell::RefCell::new(Vec::new());
+        let next = |id: &str, so_far: &Value| {
+            let failed = so_far["ok"] == false && so_far["senses"][2]["ok"] == false;
+            said.borrow_mut().push((id.to_string(), failed));
         };
-        probe_senses(&mut d, &shell_word("my agent"), |id, so_far| match id {
-            // Time can run out while voice is asked, so a2a's failure is in what is said by then.
-            "voice" if !failed(so_far, 2) => panic!("a2a's failure isn't said yet: {so_far}"),
+        probe_senses(&mut d, &shell_word("my agent"), next, |id| match id {
             "teams" => Ok(json!({"ok": true, "says": "bot credential refreshed OK"})),
             "mail" => Ok(json!({"ok": true, "says": null})),
             "voice" => Err("404 from an older daemon".into()),
@@ -5962,6 +5967,20 @@ for line in sys.stdin:
             ),
             other => panic!("{other} is red; it isn't probed"),
         });
+        // Time can run out while voice is asked, so a2a's failure is said by then. Sms isn't asked.
+        let said = said.into_inner();
+        let said: Vec<_> = said.iter().map(|(id, a2a)| (id.as_str(), *a2a)).collect();
+        assert_eq!(
+            said,
+            [
+                ("teams", false),
+                ("mail", false),
+                ("a2a", false),
+                ("voice", true),
+                ("sms", true),
+                ("phone", true)
+            ]
+        );
         let printed = render("a", &lines(&d));
         assert_eq!(
             printed[1],
@@ -6003,9 +6022,12 @@ for line in sys.stdin:
         );
         assert_eq!(report[0].to_json()["unproven"], true);
 
-        probe_senses(&mut d, "sample", |_, _| {
-            Ok(json!({"ok":false,"error":"read failed"}))
-        });
+        probe_senses(
+            &mut d,
+            "sample",
+            |_, _| (),
+            |_| Ok(json!({"ok":false,"error":"read failed"})),
+        );
         assert!(render("sample", &lines(&d))[1].contains("red    its live round trip failed"));
         assert!(d["senses"][0]["incoming"].is_null());
     }
@@ -6111,12 +6133,17 @@ for line in sys.stdin:
         };
         let mut d = data();
         d["senses"] = json!([red("imessage"), red("teams")]);
-        probe_senses(&mut d, "'my agent'", |id, _| match id {
-            "imessage" => Ok(
-                json!({"ok": false, "error": "iMessage is signed out on bot. Fix: sign in there"}),
-            ),
-            _ => Ok(json!({"ok": true, "says": "answers"})),
-        });
+        probe_senses(
+            &mut d,
+            "'my agent'",
+            |_, _| (),
+            |id| match id {
+                "imessage" => Ok(
+                    json!({"ok": false, "error": "iMessage is signed out on bot. Fix: sign in there"}),
+                ),
+                _ => Ok(json!({"ok": true, "says": "answers"})),
+            },
+        );
         let lines = lines(&d);
         let says = |area: &str| {
             let line = lines.iter().find(|l| l.area == area).unwrap();
