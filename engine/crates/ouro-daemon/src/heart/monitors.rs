@@ -862,11 +862,15 @@ pub(super) fn turn_key(arc: &ArcStore, session: &str) -> (PathBuf, String) {
     (db, session.to_string())
 }
 
-/// Whether its starting session has a turn running, which reads the wake itself, including on retry.
+/// Whether its starting turn still runs, or its scheduled session is being retried.
 /// A wake for a chat keeps its own turn, which runs again until it is delivered there.
 fn starter_still_runs(arc: &ArcStore, monitor: &JobMonitor, task: &ScheduledTask) -> bool {
-    own_session(monitor, task)
-        .is_some_and(|session| running_turns().contains_key(&turn_key(arc, session)))
+    own_session(monitor, task).is_some_and(|session| {
+        let began = running_turns().get(&turn_key(arc, session)).copied();
+        began.is_some_and(|began| {
+            session.starts_with("scheduled:") || task.created_at_ms.is_some_and(|at| at >= began)
+        })
+    })
 }
 
 fn own_session<'a>(monitor: &JobMonitor, task: &'a ScheduledTask) -> Option<&'a str> {
@@ -986,7 +990,8 @@ impl<'a> OwnJobs<'a> {
             let task = self.arc.get_scheduled_task(&rec.id).ok()??.body;
             let mine = own_session(&monitor, &task).is_some()
                 && task.status == TASK_WATCHING
-                && (task.created_by_session.as_deref() == Some(self.key.1.as_str())
+                && ((task.created_by_session.as_deref() == Some(self.key.1.as_str())
+                    && starter_still_runs(self.arc, &monitor, &task))
                     || self
                         .fallback
                         .as_ref()

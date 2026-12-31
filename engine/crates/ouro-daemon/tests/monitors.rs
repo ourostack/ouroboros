@@ -171,6 +171,17 @@ impl World {
             .status
     }
 
+    fn heard_together(&self, ids: &[&str]) {
+        let jobs: Vec<_> = ids.iter().map(|id| self.record(id).job_id).collect();
+        let prompts = self.model.all();
+        assert!(
+            prompts
+                .iter()
+                .any(|prompt| jobs.iter().all(|job| prompt.contains(job))),
+            "watch news was not delivered together: {prompts:?}"
+        );
+    }
+
     fn tune(&self, id: &str, status: &str) -> Value {
         let (reply, failed) = self.call("tune_watch", json!({"id":id, "status":status}));
         assert!(!failed && reply["status"] == status, "{reply}");
@@ -481,10 +492,11 @@ fn a_paused_watch_never_restarts_a_finished_or_expired_command() {
     w.tune(&expired, "watching");
     w.tune(&finished, "watching");
     w.tune(event, "watching");
-    assert_eq!(w.scheduler.tick().tasks_ran.len(), 3);
+    assert_eq!(w.scheduler.tick().tasks_ran.len(), 2);
+    w.heard_together(&[&expired, &finished]);
     assert_eq!(w.record(event).wake.unwrap().reason, "expired");
-    assert_eq!(w.record(&expired).wake.unwrap().reason, "expired");
-    assert_eq!(w.record(&finished).wake.unwrap().exit_code, Some(4));
+    assert_eq!(w.record(&expired).ended.unwrap().reason, "expired");
+    assert_eq!(w.record(&finished).ended.unwrap().exit_code, Some(4));
     assert_eq!(w.arc().list_jobs(None).unwrap().len(), 2);
 }
 
@@ -1815,11 +1827,11 @@ fn a_job_the_machines_restart_ended_is_started_again_and_any_other_end_is_told()
     assert_eq!(w.job(&shut_down).exit_code, Some(143));
     let first_job = w.record(&shut_down).job_id;
 
-    let mut fired = w.scheduler.tick().monitors_fired;
-    fired.sort();
-    let mut told = [finished, signalled];
-    told.sort();
-    assert_eq!(fired, told);
+    let fired = w.scheduler.tick().monitors_fired;
+    assert_eq!(fired.len(), 1);
+    assert!([&finished, &signalled].contains(&&fired[0]));
+    assert_eq!(w.model.all().len(), 1);
+    w.heard_together(&[&finished, &signalled]);
     let monitor = w.record(&shut_down);
     assert_eq!(monitor.relaunches, 1);
     assert_ne!(monitor.job_id, first_job);
@@ -1844,12 +1856,12 @@ fn a_standing_watch_whose_command_was_killed_is_started_again() {
     assert_eq!(w.job(&killed).exit_code, Some(137));
     let first_job = w.record(&killed).job_id;
 
-    let mut fired = w.scheduler.tick().monitors_fired;
-    fired.sort();
+    let fired = w.scheduler.tick().monitors_fired;
     assert_eq!(w.record(&last_wake).relaunches, 0);
-    let mut told = [finished, waited_for, last_wake];
-    told.sort();
-    assert_eq!(fired, told);
+    assert_eq!(fired.len(), 1);
+    assert!([&finished, &waited_for, &last_wake].contains(&&fired[0]));
+    assert_eq!(w.model.all().len(), 1);
+    w.heard_together(&[&finished, &waited_for, &last_wake]);
     let monitor = w.record(&killed);
     assert_eq!((monitor.relaunches, monitor.done), (1, false));
     assert_ne!(monitor.job_id, first_job);
@@ -2448,6 +2460,17 @@ fn finished_watch(daemon: &Daemon, id: &str, session: &str) {
         }),
     )
     .unwrap();
+}
+
+#[test]
+fn an_unrelated_later_chat_turn_does_not_take_over_an_old_watch() {
+    let w = world();
+    finished_watch(&w.daemon, "old", "cli");
+    w.call("list_scheduled_tasks", json!({}));
+    assert!(!w.record("old").done);
+    assert!(w.record("old").wake.is_some());
+    assert_eq!(w.scheduler.tick().tasks_ran, ["old"]);
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
 }
 
 struct LongJobWatches {
