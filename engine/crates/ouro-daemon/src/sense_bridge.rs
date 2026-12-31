@@ -565,7 +565,7 @@ impl TurnRunner for DaemonTurnRunner {
         let session = self.daemon.canonical_session(session);
         let now_ms = self.daemon.clock().now_ms();
         let chat = (&*session, from.effective);
-        let jobs = hand_off::heard_word(&arc, chat, asker, (word, text), now_ms);
+        let jobs = hand_off::heard_word(&arc, chat, asker, (word, text, at.seq), now_ms);
         self.daemon.telemetry_sink().emit(
             TelemetryEvent::new("daemon", "jobs_told_to_wait_or_go_on", Level::Info, now_ms)
                 .attr("waits", word == WaitWord::Wait)

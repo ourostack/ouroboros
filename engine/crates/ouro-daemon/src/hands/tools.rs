@@ -3255,6 +3255,8 @@ pub struct DaemonSubagentRuntime {
     pub store: Arc<ArcStore>,
     pub bundle_root: PathBuf,
     pub base: TurnConfig,
+    /// The turn these sub-agents stand still with.
+    pub turn: Option<CancelToken>,
     pub max_depth: u32,
 }
 
@@ -3441,7 +3443,9 @@ impl SubagentSpawner for DaemonSubagentSpawner {
             Some(scope) => cancel.with_foreground_scope(scope),
             None => cancel,
         };
-        sub_agent_heeds(&self.rt.store, &parent.session_id, &cancel);
+        if let Some(turn) = &self.rt.turn {
+            sub_agent_heeds(&self.rt.store, &parent.session_id, turn, &cancel);
+        }
         // Held under the id every lookup of this spawner uses, so it reaches what it starts.
         self.children.start(
             &id,

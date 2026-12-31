@@ -1005,7 +1005,6 @@ enum TurnMailbox {
     Own {
         transport: String,
         attempt: Option<u32>,
-        #[cfg(windows)]
         cancel: CancelToken,
     },
     /// The caller's token (the sense host's, an ACP client's): steering the turn, and guidance
@@ -1025,7 +1024,6 @@ impl TurnMailbox {
         Self::Own {
             transport: transport.to_string(),
             attempt,
-            #[cfg(windows)]
             cancel: CancelToken::new(),
         }
     }
@@ -1038,7 +1036,6 @@ impl TurnMailbox {
         }
     }
 
-    #[cfg(windows)]
     fn cancel_token(&self) -> &CancelToken {
         match self {
             Self::Own { cancel, .. } | Self::Caller(cancel) => cancel,
@@ -5272,6 +5269,7 @@ impl Daemon {
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
             base: cfg,
+            turn: None,
             max_depth: 2,
         });
         let parent_ctx = ToolContext {
@@ -5487,11 +5485,8 @@ impl Daemon {
             TurnMailbox::Own {
                 transport,
                 attempt,
-                #[cfg(windows)]
-                    cancel: token,
+                cancel: token,
             } => {
-                #[cfg(not(windows))]
-                let token = CancelToken::new();
                 self.steering.own().insert(
                     session.to_string(),
                     OwnTurn {
@@ -7486,6 +7481,7 @@ impl Daemon {
                             &hooks,
                             self.subagent_turn_config(req, model_name, &evidence),
                             child_model,
+                            &cancel,
                         ),
                     )),
                     Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
@@ -7975,6 +7971,7 @@ impl Daemon {
         hooks: &Arc<Hooks>,
         cfg_preview: TurnConfig,
         child_model: Option<Arc<dyn ModelExecutor>>,
+        turn: &CancelToken,
     ) -> Arc<dyn ToolExecutor> {
         if self.custom_tools.is_some() {
             return Arc::clone(&shared.base_tools);
@@ -8012,6 +8009,7 @@ impl Daemon {
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
             base: cfg_preview,
+            turn: Some(turn.clone()),
             max_depth: 2,
         }));
         with_subagents(base, spawner)
@@ -8280,6 +8278,7 @@ impl Daemon {
             &hooks,
             self.subagent_turn_config(req, &model_name, &evidence),
             child_model.filter(|_| !in_chat),
+            mailbox.cancel_token(),
         );
         if in_chat {
             let approved = checkpoint.as_ref().map(|cp| cp.tool_call.name.as_str());

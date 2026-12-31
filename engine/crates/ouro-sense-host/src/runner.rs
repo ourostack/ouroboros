@@ -303,6 +303,8 @@ pub struct Hears {
     pub to_me: bool,
     /// It answers something the host asked there.
     pub answers: bool,
+    /// Its place in the journal: of two that come at once, the older can be heard last.
+    pub seq: u64,
 }
 
 /// Runs a turn for the host. The host steers and cancels a running turn through the

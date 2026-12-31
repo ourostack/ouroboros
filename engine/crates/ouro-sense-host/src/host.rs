@@ -3082,6 +3082,7 @@ impl Host {
                 in_group: identity::is_group(&p.transport, &p.transport_meta),
                 to_me: p.transport_meta["bot_mentioned"] == true,
                 answers: ask.is_some() || bound_approval.is_some(),
+                seq,
             };
             let session = session_of(&conv_key(&p.transport, &p.conversation_id), &p);
             self.inner.runner.hears(&session, text, from, at);

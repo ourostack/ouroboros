@@ -676,6 +676,13 @@ impl CancelToken {
         }
     }
 
+    /// Has the pause that `turn` heeds, if any, freeze this one too.
+    pub fn heed_pause_of(&self, turn: &Self) {
+        if let Some((pause, _)) = turn.pause() {
+            self.heed_pause(pause);
+        }
+    }
+
     fn pause(&self) -> Option<&(Arc<Pause>, Duration)> {
         self.0.root().pause.get()
     }
