@@ -816,35 +816,44 @@ mod tests {
     }
 
     /// The second message comes once the first's turn runs, and waits for a turn of its own. The
-    /// first's turn then reads the third.
+    /// first's turn then reads the third and answers. Only the note of what it passed over keeps
+    /// the second owed.
     #[test]
     fn a_turn_that_reads_a_later_message_leaves_the_one_it_passed_over_owed() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ArcStore::open_bundle(dir.path()).unwrap();
-        let arrives = |key: &str, at: u64| {
-            let payload = json!({"params": {"conversation_id": "c", "content_blocks": [
-                {"kind": "text", "text": key}]}});
-            let event = InboundEvent {
-                transport: "slack",
-                idempotency_key: key,
-                payload: &payload,
+        for noted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ArcStore::open_bundle(dir.path()).unwrap();
+            let arrives = |key: &str, at: u64| {
+                let payload = json!({"params": {"conversation_id": "c", "content_blocks": [
+                    {"kind": "text", "text": key}]}});
+                let event = InboundEvent {
+                    transport: "slack",
+                    idempotency_key: key,
+                    payload: &payload,
+                };
+                store.record_inbound(&event, at).unwrap();
             };
-            store.record_inbound(&event, at).unwrap();
-        };
-        arrives("first", 1);
-        store.begin_turn("first", 3, 2).unwrap();
-        store.note_unshown("first", &[], true, 0, 2).unwrap();
-        arrives("second", 3);
-        arrives("third", 4);
-        store.pass_over("first", "third", 5).unwrap();
-        store.join_turn("first", "third", 5).unwrap();
-        store.complete_turn("first").unwrap();
-        store.complete_turn("third").unwrap();
-        store.begin_turn("second", 1, 6).unwrap();
-        store.fail_turn("second", "no", 1).unwrap();
-        let owed = store.owed_in_chat("slack", "c", 0).unwrap();
-        let owed: Vec<&str> = owed.iter().map(|m| m.inbound_key.as_str()).collect();
-        assert_eq!(owed, ["second"]);
+            arrives("first", 1);
+            store.begin_turn("first", 3, 2).unwrap();
+            store.note_unshown("first", &[], true, 0, 2).unwrap();
+            arrives("second", 3);
+            arrives("third", 4);
+            if noted {
+                store.pass_over("first", "third", 5).unwrap();
+            }
+            store.join_turn("first", "third", 5).unwrap();
+            store
+                .record_sent_elsewhere("out:first:1", &json!({"id": "m"}), 5)
+                .unwrap();
+            store.complete_turn("first").unwrap();
+            store.complete_turn("third").unwrap();
+            store.begin_turn("second", 1, 6).unwrap();
+            store.fail_turn("second", "no", 1).unwrap();
+            let owed = store.owed_in_chat("slack", "c", 0).unwrap();
+            let owed: Vec<&str> = owed.iter().map(|m| m.inbound_key.as_str()).collect();
+            let left: &[&str] = if noted { &["second"] } else { &[] };
+            assert_eq!(owed, left);
+        }
     }
 
     /// Alice's turn had read what she wrote after Bob did. Settling that says nothing of his.

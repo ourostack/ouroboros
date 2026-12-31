@@ -1486,7 +1486,7 @@ fn a_retried_turn_answers_what_was_given_up_since_only_if_shown_it() {
     }
 }
 
-/// A message is given up, and then somebody pauses check-ins. The host says so without the model,
+/// A message is given up, and then somebody resumes check-ins. The host says so without the model,
 /// which answers nothing they asked before.
 #[test]
 fn what_the_host_says_itself_answers_no_earlier_message() {
@@ -1506,8 +1506,8 @@ fn what_the_host_says_itself_answers_no_earlier_message() {
     send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
     over(&d, 20 * MINUTE);
     assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up");
-    send(&d, &client, &in_group("e2", "juno-ext", "/pause"));
-    assert_eq!(sent_to(&rec, GROUP).len(), 1, "the host says it paused");
+    send(&d, &client, &in_group("e2", "juno-ext", "/resume"));
+    assert_eq!(sent_to(&rec, GROUP).len(), 1, "the host says it resumed");
     assert_eq!(
         owed(&d),
         [(GROUP.to_string(), 1)],
