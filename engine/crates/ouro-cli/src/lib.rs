@@ -5767,7 +5767,7 @@ fn execute_for_bundle(
             let lines = doctor_report::lines(&data);
             let red = lines.iter().filter(|l| !l.ok).count();
             data["ok"] = json!(red == 0);
-            data["lines"] = Value::Array(lines.iter().map(doctor_report::Line::to_json).collect());
+            data["lines"] = doctor_report::listed(&data, &lines);
             let ok = red == 0;
             let summary = doctor_report::headline(&lines);
             let text = doctor_report::render(&agent, &lines).join("\n");

@@ -2584,6 +2584,31 @@ pub(crate) fn imessage_week(data: &Value) -> Option<String> {
     Some(line)
 }
 
+/// `lines` as the JSON report lists them. An update puts the old build back when a line that was
+/// green before it is no longer there (`auto_update::restart_one`), so `refusals` and `turns` are
+/// here with nothing to say as well. What wasn't read stays out.
+pub(crate) fn listed(data: &Value, lines: &[Line]) -> Value {
+    let lost = |d: &Value| d["code"] == DATABASE_LOCK_LOST;
+    let read = data["diagnostics"]
+        .as_array()
+        .is_some_and(|found| !found.iter().any(lost));
+    let quiet = [
+        (read, "refusals", "the model refused no turn lately"),
+        (
+            read && data["detached_turns"].is_array(),
+            "turns",
+            "none runs on with nobody waiting for its reply",
+        ),
+    ];
+    let mut listed: Vec<Value> = lines.iter().map(Line::to_json).collect();
+    for (read, area, says) in quiet {
+        if read && !lines.iter().any(|l| l.area == area) {
+            listed.push(Line::green(area, says).to_json());
+        }
+    }
+    Value::Array(listed)
+}
+
 /// The report's lines, read from its JSON alone.
 pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let empty = Vec::new();
@@ -4570,6 +4595,29 @@ for line in sys.stdin:
                 .unwrap()
                 .contains("--provider github-copilot --second")
         );
+    }
+
+    #[test]
+    fn the_lines_an_update_compares_stay_when_they_have_nothing_to_say() {
+        let areas = |d: &Value| -> Vec<(String, bool)> {
+            let all = listed(d, &lines(d));
+            let named = all.as_array().unwrap().iter();
+            let named = named.filter(|l| l["area"] == "turns" || l["area"] == "refusals");
+            named.map(|l| (text(&l["area"]), l["ok"] == true)).collect()
+        };
+        let both = vec![("refusals".to_string(), true), ("turns".to_string(), true)];
+        let busy = json!({
+            "diagnostics": [{"code": "turn_refused", "severity": "info", "message": "m", "repair": "r"}],
+            "detached_turns": [{"agent": "a", "session": "cli", "state": "running", "running_ms": 1}],
+        });
+        assert_eq!(areas(&busy), both);
+        let quiet = json!({"diagnostics": [], "detached_turns": []});
+        assert_eq!(areas(&quiet), both);
+        // A daemon that couldn't be asked says nothing about its turns.
+        assert_eq!(areas(&json!({"diagnostics": []})), both[..1]);
+        // With the database's lock lost, nothing else was read.
+        let lost = json!({"diagnostics": [{"code": DATABASE_LOCK_LOST}], "detached_turns": []});
+        assert!(areas(&lost).is_empty());
     }
 
     #[test]
