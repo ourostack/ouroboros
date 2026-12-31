@@ -1655,13 +1655,18 @@ mod tests {
             .with_http_client(FakeHttp::ok("text/html", ""))
             .with_key_provider(StaticKeys::empty());
         assert!(call(&tools, Trust::Friend, json!({"query": "   "})).is_error);
+        let negative = call(
+            &tools,
+            Trust::Friend,
+            json!({"query": "ok", "max_results": -1}),
+        );
+        assert!(negative.is_error);
         assert!(
-            call(
-                &tools,
-                Trust::Friend,
-                json!({"query": "ok", "max_results": -1})
-            )
-            .is_error
+            negative
+                .content
+                .contains("`max_results` must be a positive integer"),
+            "{}",
+            negative.content
         );
         assert!(
             call(
