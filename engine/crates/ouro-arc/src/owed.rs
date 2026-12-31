@@ -6,16 +6,18 @@
 //! nothing answered it since: no answer of its own landed, no recovery turn settled it, and no
 //! later turn in the same chat finished with an answer. A message that joined a running turn
 //! ([`ArcStore::join_turn`]) shares that turn's answer. A later speaking turn counts as answering what came before,
-//! because the sense host shows a chat's owed messages to every turn it runs there. Only turns
-//! received since a cut-off are read, so an old failure never haunts a chat forever. A message
+//! because the sense host shows a chat's owed messages to every turn it runs there. It isn't shown one
+//! that still waits for its own next try, so it doesn't answer that one
+//! ([`ArcStore::note_unshown`]). Only turns received since a cut-off are read, so an old failure never haunts a chat forever. A message
 //! that another machine took in is owed there ([`ArcStore::elsewhere`]), unless every copy hears
 //! it ([`HEARD_BY_EVERY_COPY`]) or its sense has moved here ([`ArcStore::owed_anywhere`]).
 //!
 //! This is the one definition the sense host's replay, its recovery brief and the owner's turn
 //! context all read.
 
+use crate::backoff::set_flag;
 use crate::error::Result;
-use crate::store::ArcStore;
+use crate::store::{ArcStore, Tx};
 use crate::util::to_i64;
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
@@ -66,6 +68,30 @@ pub(crate) fn joined_flag(turn_key: &str, inbound_key: &str) -> String {
 /// `joined:` (a sense's answer tracking), `waited:` survives debt cleanup.
 pub(crate) fn waited_flag(reader: &str, member: &str) -> String {
     format!("waited:{member}\n{reader}")
+}
+
+/// The flag that says the turn `turn_key` ran without being shown `inbound_key`, an unanswered
+/// message of its chat, so its answer is none to that one. Off, it says the turn was shown it.
+fn unshown_flag(turn_key: &str, inbound_key: &str) -> String {
+    format!("unshown:{inbound_key}\n{turn_key}")
+}
+
+/// Records which messages the turn `turn_key` hasn't read as it reads `inbound_key`, which came
+/// after them: its answer to that one is none to those.
+pub(crate) fn pass_over(tx: &Tx<'_>, turn_key: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
+    tx.conn().execute(
+        "UPDATE control_flags SET value = 0 WHERE name = ?1",
+        [unshown_flag(turn_key, inbound_key)],
+    )?;
+    let passed: Vec<String> = tx
+        .conn()
+        .prepare(PASSED_OVER_SQL)?
+        .query_map([turn_key, inbound_key], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    for key in passed {
+        set_flag(tx, &unshown_flag(turn_key, &key), true, now_ms)?;
+    }
+    Ok(())
 }
 
 /// The flag an older version left to say that its side turn `side_turn` answers `inbound_key`. Apart
@@ -124,7 +150,9 @@ pub const SIDE_TURN_PREFIX: &str = "side:";
 /// chat's own turn.
 const READ_BY_SQL: &str = "\
 SELECT trim(json_extract(i.payload, '$.params.transport_meta.message_id')) AS id,
-       i.seq = m.seq OR (i.seq < m.seq AND NOT ?4)
+       i.seq = m.seq OR (i.seq < m.seq AND NOT ?4 AND NOT EXISTS (
+           SELECT 1 FROM control_flags f
+           WHERE f.name = 'unshown:' || i.idempotency_key || char(10) || ?2 AND f.value = 1))
        OR EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name IN ('joined:' || i.idempotency_key || char(10) || ?2,
                                    'waited:' || i.idempotency_key || char(10) || ?2,
@@ -169,6 +197,7 @@ chat AS NOT MATERIALIZED (
   SELECT i.seq, i.idempotency_key AS k, i.transport AS tr,
          json_extract(i.payload, '$.params.conversation_id') AS conv,
          i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts, t.machine_id,
+         t.answerer,
          EXISTS (SELECT 1 FROM control_flags f
                  WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
          t.lost,
@@ -220,12 +249,71 @@ answered AS MATERIALIZED (
              AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)))))
       ), 0)) AS s
   FROM (SELECT tr, conv, min(seq) AS oldest FROM owed GROUP BY tr, conv) o
+),
+-- The owed messages some turn wasn't shown (see `unshown_flag`): the newest answer may not be
+-- theirs, so for these few each later one is looked at.
+unshown AS MATERIALIZED (
+  SELECT o.seq, o.k, o.tr, o.conv FROM owed o
+  WHERE EXISTS (SELECT 1 FROM control_flags f WHERE f.name > 'unshown:' || o.k || char(10)
+                AND f.name < 'unshown:' || o.k || char(11) AND f.value = 1)
+),
+unanswered AS MATERIALIZED (
+  SELECT o.seq FROM unshown o
+  WHERE NOT EXISTS (
+    SELECT 1 FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.seq
+    AND substr(c.k, 1, 5) <> 'owed:'
+    AND NOT EXISTS (SELECT 1 FROM control_flags f
+                    WHERE f.name = 'unshown:' || o.k || char(10) || c.answerer AND f.value = 1)
+    AND ((c.settled AND c.attempts > 0) OR (NOT c.lost AND (c.replied
+       OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
+           AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)
+           AND c.words)))))
+  AND NOT EXISTS (
+    SELECT 1 FROM chat c WHERE c.k > 'owed:' AND c.k < 'owed;' AND +c.tr = o.tr AND +c.conv = o.conv
+    AND (SELECT m.seq FROM inbound_journal m
+         WHERE m.idempotency_key = substr(c.k, 6 + instr(substr(c.k, 6), ':'))) >= o.seq
+    AND NOT EXISTS (SELECT 1 FROM control_flags f
+                    WHERE f.name = 'unshown:' || o.k || char(10) || c.k AND f.value = 1)
+    AND (c.settled OR (NOT c.lost AND (c.replied
+       OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
+           AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1))))))
 )
 SELECT o.k, o.tr, o.conv, i.payload, o.at, CASE WHEN o.lost THEN ?2 ELSE o.last_error END, o.machine_id
 FROM owed o JOIN inbound_journal i ON i.seq = o.seq
 JOIN answered a ON a.tr = o.tr AND a.conv = o.conv
-WHERE o.seq > a.s
+WHERE o.seq > a.s OR o.seq IN (SELECT seq FROM unanswered)
 ORDER BY o.seq";
+
+/// Every message still being tried that came to a chat since `?2`, but the turn `?1`, the message
+/// `?3` it answers, and what it read.
+const STILL_TRIED_SQL: &str = "\
+WITH open AS MATERIALIZED (
+  SELECT i.seq FROM inbound_journal i CROSS JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+  WHERE i.received_at_ms >= ?2 AND t.status IN ('pending', 'running')
+  AND i.idempotency_key NOT IN (?1, ?3) AND substr(i.idempotency_key, 1, 5) <> 'owed:'
+)
+SELECT i.idempotency_key FROM open CROSS JOIN inbound_journal i ON i.seq = open.seq
+JOIN inbound_journal own ON own.idempotency_key = ?1
+WHERE i.transport = own.transport
+AND json_extract(i.payload, '$.params.conversation_id')
+    = json_extract(own.payload, '$.params.conversation_id')
+AND NOT EXISTS (SELECT 1 FROM control_flags f
+                WHERE f.name IN ('joined:' || i.idempotency_key || char(10) || ?1,
+                                 'waited:' || i.idempotency_key || char(10) || ?1))";
+
+/// Those that came between the turn `?1` and the message `?2`, which it read after them.
+const PASSED_OVER_SQL: &str = "\
+SELECT i.idempotency_key FROM inbound_journal own
+JOIN inbound_journal read ON read.idempotency_key = ?2
+JOIN inbound_journal i ON i.seq > own.seq AND i.seq < read.seq
+JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+WHERE own.idempotency_key = ?1 AND t.status IN ('pending', 'running')
+AND i.transport = own.transport AND substr(i.idempotency_key, 1, 5) <> 'owed:'
+AND json_extract(i.payload, '$.params.conversation_id')
+    = json_extract(own.payload, '$.params.conversation_id')
+AND NOT EXISTS (SELECT 1 FROM control_flags f
+                WHERE f.name IN ('joined:' || i.idempotency_key || char(10) || ?1,
+                                 'waited:' || i.idempotency_key || char(10) || ?1))";
 
 impl ArcStore {
     /// The chats with owed messages among turns received since `since_ms`, in the order their
@@ -412,6 +500,69 @@ impl ArcStore {
         Ok(more.then_some(read))
     }
 
+    /// Records, as the turn `turn_key` starts, which unanswered messages of its chat it hasn't been
+    /// shown: those still being tried since `since_ms`, and those in `owed`, until
+    /// [`Self::note_shown`] says otherwise. `afresh` when it starts from its message again;
+    /// otherwise it goes on from saved steps, and what it was shown before still holds.
+    pub fn note_unshown(
+        &self,
+        turn_key: &str,
+        owed: &[OwedMessage],
+        afresh: bool,
+        since_ms: u64,
+        now_ms: u64,
+    ) -> Result<()> {
+        let own = answers(turn_key);
+        let since = to_i64(since_ms, "since_ms")?;
+        let now = to_i64(now_ms, "now_ms")?;
+        self.transaction(|tx| {
+            let conn = tx.conn();
+            if afresh {
+                conn.execute(
+                    "DELETE FROM control_flags WHERE name > 'unshown:' AND name < 'unshown;' \
+                     AND substr(name, -length(?1) - 1) = char(10) || ?1",
+                    [turn_key],
+                )?;
+            }
+            let tried: Vec<String> = conn
+                .prepare(STILL_TRIED_SQL)?
+                .query_map(params![turn_key, since, own], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            for key in tried {
+                set_flag(tx, &unshown_flag(turn_key, &key), true, now_ms)?;
+            }
+            for m in owed.iter().filter(|m| m.inbound_key != own) {
+                conn.execute(
+                    "INSERT OR IGNORE INTO control_flags (name, value, changed_at_ms) \
+                     VALUES (?1, 1, ?2)",
+                    params![unshown_flag(turn_key, &m.inbound_key), now],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Records that the turn `turn_key` is shown `owed`, so its answer is one to them too.
+    pub fn note_shown(&self, turn_key: &str, owed: &[OwedMessage], now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            for m in owed {
+                set_flag(tx, &unshown_flag(turn_key, &m.inbound_key), false, now_ms)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether the turn `turn_key` is known to have run without being shown `inbound_key`.
+    pub fn unshown(&self, turn_key: &str, inbound_key: &str) -> Result<bool> {
+        self.flag(&unshown_flag(turn_key, inbound_key))
+    }
+
+    /// Records which messages the running turn `turn_key` hasn't read as it reads `inbound_key`,
+    /// which came after them. Goes with [`Self::join_turn`].
+    pub fn pass_over(&self, turn_key: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
+        self.transaction(|tx| pass_over(tx, turn_key, inbound_key, now_ms))
+    }
+
     /// A silent turn completed successfully, but did not answer earlier messages.
     pub fn mark_unanswered(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&format!("unanswered:{inbound_key}"), true, now_ms)
@@ -568,6 +719,7 @@ impl ArcStore {
                 "DELETE FROM control_flags WHERE changed_at_ms < ?1 AND (\
                  (name > 'joined:' AND name < 'joined;') \
                  OR (name > 'beside:' AND name < 'beside;') \
+                 OR (name > 'unshown:' AND name < 'unshown;') \
                  OR (name > 'owed-settled:' AND name < 'owed-settled;') \
                  OR (name > 'owed-outage:' AND name < 'owed-outage;') \
                  OR (name > 'owed-failed-on:' AND name < 'owed-failed-on;') \
@@ -656,6 +808,52 @@ mod tests {
         assert_eq!(read().unwrap(), ["41", "m42", "m44"]);
         let side = store.read_by_answer("side:asked", "asked", 0).unwrap();
         assert_eq!(side.unwrap(), ["m42", "m45"]);
+
+        // An earlier one that still waited for its own next try wasn't put to the turn.
+        let unshown = unshown_flag("t1", "before");
+        store.set_flag(&unshown, true, 1_000).unwrap();
+        assert_eq!(read().unwrap(), ["m42", "m44"]);
+    }
+
+    /// The second message comes once the first's turn runs, and waits for a turn of its own. The
+    /// first's turn then reads the third and answers. Only the note of what it passed over keeps
+    /// the second owed.
+    #[test]
+    fn a_turn_that_reads_a_later_message_leaves_the_one_it_passed_over_owed() {
+        for noted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ArcStore::open_bundle(dir.path()).unwrap();
+            let arrives = |key: &str, at: u64| {
+                let payload = json!({"params": {"conversation_id": "c", "content_blocks": [
+                    {"kind": "text", "text": key}]}});
+                let event = InboundEvent {
+                    transport: "slack",
+                    idempotency_key: key,
+                    payload: &payload,
+                };
+                store.record_inbound(&event, at).unwrap();
+            };
+            arrives("first", 1);
+            store.begin_turn("first", 3, 2).unwrap();
+            store.note_unshown("first", &[], true, 0, 2).unwrap();
+            arrives("second", 3);
+            arrives("third", 4);
+            if noted {
+                store.pass_over("first", "third", 5).unwrap();
+            }
+            store.join_turn("first", "third", 5).unwrap();
+            store
+                .record_sent_elsewhere("out:first:1", &json!({"id": "m"}), 5)
+                .unwrap();
+            store.complete_turn("first").unwrap();
+            store.complete_turn("third").unwrap();
+            store.begin_turn("second", 1, 6).unwrap();
+            store.fail_turn("second", "no", 1).unwrap();
+            let owed = store.owed_in_chat("slack", "c", 0).unwrap();
+            let owed: Vec<&str> = owed.iter().map(|m| m.inbound_key.as_str()).collect();
+            let left: &[&str] = if noted { &["second"] } else { &[] };
+            assert_eq!(owed, left);
+        }
     }
 
     /// Alice's turn had read what she wrote after Bob did. Settling that says nothing of his.
@@ -803,6 +1001,7 @@ chat AS (
   SELECT i.seq, i.idempotency_key AS k, i.transport AS tr,
          json_extract(i.payload, '$.params.conversation_id') AS conv,
          i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts, t.machine_id,
+         t.answerer,
          EXISTS (SELECT 1 FROM control_flags f
                  WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
          EXISTS (SELECT 1 FROM side_effect_journal j
@@ -832,23 +1031,24 @@ chat AS (
   AND json_type(i.payload, '$.params.transport_meta.relay') IS NULL
 ),
 answered AS (
-  SELECT tr, conv, max(CASE WHEN substr(k, 1, 5) = 'owed:' THEN (
+  SELECT tr, conv, answerer, CASE WHEN substr(k, 1, 5) = 'owed:' THEN (
       SELECT m.seq FROM inbound_journal m
-      WHERE m.idempotency_key = substr(k, 6 + instr(substr(k, 6), ':'))) ELSE seq END) AS s
+      WHERE m.idempotency_key = substr(k, 6 + instr(substr(k, 6), ':'))) ELSE seq END AS s
   FROM chat
   WHERE (settled AND (attempts > 0 OR substr(k, 1, 5) = 'owed:')) OR (NOT lost AND (replied
      OR (status = 'completed' AND last_error IS NULL AND attempts > 0
          AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1)
          AND (words OR substr(k, 1, 5) = 'owed:'))))
-  GROUP BY tr, conv
 )
 SELECT c.k, c.tr, c.conv, c.payload, c.at, CASE WHEN c.lost THEN ?2 ELSE c.last_error END, c.machine_id
 FROM chat c
-LEFT JOIN answered a ON a.tr = c.tr AND a.conv IS c.conv
 WHERE substr(c.k, 1, 5) <> 'owed:' AND c.words AND c.conv IS NOT NULL
   AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.last_error IS NOT NULL)))
   AND NOT c.settled AND (c.lost OR NOT c.replied)
-  AND c.seq > coalesce(a.s, 0)
+  AND NOT EXISTS (SELECT 1 FROM answered a WHERE a.tr = c.tr AND a.conv = c.conv AND a.s >= c.seq
+                  AND NOT EXISTS (SELECT 1 FROM control_flags f
+                                  WHERE f.name = 'unshown:' || c.k || char(10) || a.answerer
+                                  AND f.value = 1))
 ORDER BY c.seq";
 
     /// Fills `store` with `n` messages in a few chats, whose turns, replies and flags are in every
@@ -934,6 +1134,9 @@ ORDER BY c.seq";
             }
             if roll(5) == 0 {
                 flag(joined_flag(&key(roll(x + 1)), &k), true);
+            }
+            for _ in 0..roll(4) {
+                flag(unshown_flag(&key(x + roll(n - x)), &k), roll(5) > 0);
             }
             if roll(20) == 0 {
                 conn.execute(

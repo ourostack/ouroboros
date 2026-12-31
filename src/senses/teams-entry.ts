@@ -6,6 +6,7 @@ export {}
 import { configureDaemonRuntimeLogger } from "../heart/daemon/runtime-logging"
 import { emitNervesEvent } from "../nerves/runtime"
 import "../heart/connect-time"
+import { endCommandsOnTerm } from "../repertoire/running-commands"
 
 // Fail fast if --agent is missing (before any src/ code tries getAgentName())
 const MISSING_AGENT = "missing-agent"
@@ -19,6 +20,7 @@ if (!agentName) {
 
 // Without this the sense's events go to a console nobody reads: the daemon discards its output.
 configureDaemonRuntimeLogger("teams")
+endCommandsOnTerm()
 
 emitNervesEvent({
   component: "senses",

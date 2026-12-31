@@ -89,7 +89,7 @@ describe.skipIf(process.platform === "win32")("the commands habits run", () => {
   it("leaves alone a command that is replacing the daemon, and the next run waits for that", async () => {
     const [{ pid, pids }, ouro] = await Promise.all([command(), command()])
     const commands = await fresh()
-    commands.keepHabitCommandAroundUs() // nothing is noted, so there is nothing to look for
+    commands.keepCommandAroundUs() // nothing is noted, so there is nothing to look for
     const dailyStop = vi.fn()
     const dailyOver = commands.habitCommandStarted("butler", "daily", pid, dailyStop)
     // This process stands in for an ouro that a habit's command runs.
@@ -97,7 +97,7 @@ describe.skipIf(process.platform === "win32")("the commands habits run", () => {
     let over!: (ended: boolean) => void
     const stop = vi.fn(() => over(true))
     over = commands.habitCommandStarted("butler", "update", group, stop)
-    commands.keepHabitCommandAroundUs()
+    commands.keepCommandAroundUs()
     const kept = JSON.parse(fs.readFileSync(recordOf(group), "utf8"))
     expect(kept.keptBy).toMatchObject({ pid: process.pid })
     expect(JSON.parse(fs.readFileSync(recordOf(pid), "utf8"))).not.toHaveProperty("keptBy")
@@ -199,21 +199,16 @@ describe.skipIf(process.platform === "win32")("the commands habits run", () => {
     }
   })
 
-  it("a worker told to end ends its habits' commands first, and starts no more", async () => {
+  it("spares the command an older ouro marked, when this process ends", async () => {
+    const { pid } = await command()
     const commands = await fresh()
-    const kill = vi.spyOn(process, "kill").mockReturnValue(true)
-    const listeners = process.listenerCount("SIGTERM")
-    commands.endHabitCommandsOnTerm()
-    expect(process.listenerCount("SIGTERM")).toBe(listeners)
-    const over = commands.habitCommandStarted("butler", "daily", process.pid, vi.fn())
-    const onTerm = process.listeners("SIGTERM").at(-1) as () => void
-    onTerm()
-    onTerm()
-    expect(commands.habitCommandsHaveEnded()).toBe(true)
-    expect(kill).not.toHaveBeenCalled()
-    over(true)
-    await vi.waitFor(() => expect(kill.mock.calls).toEqual([[process.pid, "SIGTERM"]]))
-    expect(process.listenerCount("SIGTERM")).toBe(listeners)
+    const { endCommands } = await import("../../repertoire/running-commands")
+    const stop = vi.fn()
+    commands.habitCommandStarted("butler", "update", pid, stop)
+    const noted = JSON.parse(fs.readFileSync(recordOf(pid), "utf8"))
+    fs.writeFileSync(recordOf(pid), JSON.stringify({ ...noted, keptBy: { pid, startedAt: noted.startedAt } }))
+    await endCommands()
+    expect(stop).not.toHaveBeenCalled()
   })
 
   it("still stops a command it could not note", async () => {
@@ -223,7 +218,7 @@ describe.skipIf(process.platform === "win32")("the commands habits run", () => {
     let over!: (ended: boolean) => void
     const stop = vi.fn(() => over(true))
     over = commands.habitCommandStarted("butler", "daily", process.pid, stop)
-    commands.keepHabitCommandAroundUs()
+    commands.keepCommandAroundUs()
     await commands.stopHabitCommands("butler")
     expect(stop).toHaveBeenCalledOnce()
   })

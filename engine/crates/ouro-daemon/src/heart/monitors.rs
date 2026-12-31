@@ -32,6 +32,7 @@
 
 use crate::Daemon;
 use crate::heart::obligations;
+use crate::proprioception::card_words::CardDesks;
 use crate::senses::events::{heard_to_ms, undated};
 use ouro_arc::{
     ArcStore, JobMonitor, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, MonitorEnd,
@@ -47,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -76,6 +77,13 @@ pub(super) const MAX_MATCHED: usize = 20;
 /// since a rerun begins with those. A repeat past these counts as a wake, as all of them did before.
 // 1000: agent slugger-mini 2026-12-27, keeps the record near 20 KB, it's saved at each match; guess
 const MAX_TO_REPEAT: usize = 1_000;
+/// Matching lines a cancelled watch's answer carries: the latest.
+// 1,000 lines: the agent on #4462 12-28, so a burst is given whole but a job printing nothing but
+// matches can't fill the database; guess, not measured
+const MAX_LAST_MATCHED: usize = 1_000;
+/// How long those lines are together, so that long ones still fit in the turn that asked.
+// 100,000 bytes: agent slugger-mini on #4462 12-29, about 25,000 tokens; guess, not measured
+const MAX_LAST_BYTES: usize = 100_000;
 /// How much of the job's output a wake carries.
 const TAIL_BYTES: usize = 1_500;
 
@@ -466,22 +474,18 @@ fn follow_job(
         if monitor.ended.is_some() {
             return true;
         }
-        let log = ouro_arc::events_log_path(daemon.bundle().root());
-        let set_ms = task.created_at_ms.unwrap_or_default();
         // An event from before the expiry may still be at the relay, as after sleep. This is read
         // before the log, which has every event up to then.
         let expired = now_ms >= monitor.expires_at_ms
             && heard_to_ms(daemon).is_none_or(|heard| heard >= monitor.expires_at_ms);
-        // A log moved aside since the last scan is read to its end first.
-        let len = |path: &std::path::Path| std::fs::metadata(path).map_or(0, |m| m.len());
-        if len(&log) < monitor.offset {
-            let aside = log.with_extension("log.1");
-            if len(&aside) >= monitor.offset {
-                while !read_lines(daemon, monitor, &aside, true, now_ms, Some(set_ms)) {}
-            }
-            monitor.offset = 0;
-        }
-        let caught_up = read_lines(daemon, monitor, &log, true, now_ms, Some(set_ms));
+        let caught_up = read_events(
+            &daemon.redactor(),
+            daemon.bundle().root(),
+            monitor,
+            task,
+            now_ms,
+            MAX_MATCHED,
+        );
         if caught_up && expired {
             monitor.ended = Some(MonitorEnd {
                 reason: "expired".into(),
@@ -503,12 +507,13 @@ fn follow_job(
         Some(job) if monitor.wake_on == WakeOn::Line => {
             let running = job.status == JobStatus::Running;
             read_lines(
-                daemon,
+                &daemon.redactor(),
                 monitor,
                 job.log_path.as_ref(),
                 running,
                 now_ms,
                 None,
+                MAX_MATCHED,
             )
         }
         _ => true,
@@ -597,7 +602,7 @@ fn follow_job(
                             .attr("job_id", job_id.as_str()),
                     );
                     if let Some(job) = job.filter(|_| monitor.wake_on == WakeOn::Line) {
-                        note_printed(daemon, monitor, job.log_path.as_ref());
+                        note_printed(&daemon.redactor(), monitor, job.log_path.as_ref());
                     }
                     monitor.job_id = job_id;
                     monitor.offset = 0;
@@ -678,10 +683,10 @@ fn relaunch(
 
 /// Notes the matching lines the ended job wrote to `log`, for telling them from news when the next
 /// run prints them again. Those of the runs before it that it never got to stay noted.
-fn note_printed(daemon: &Daemon, monitor: &mut JobMonitor, log: &Path) {
+fn note_printed(redactor: &SecretRedactor, monitor: &mut JobMonitor, log: &Path) {
     let mut offset = 0;
     let not_printed_again = std::mem::take(&mut monitor.to_repeat);
-    while let Some(read) = matching_lines(daemon, monitor, log, offset, false, None) {
+    while let Some(read) = matching_lines(redactor, monitor, log, offset, false, None) {
         let hashes = read.lines.iter().map(|line| line_hash(line));
         monitor.to_repeat.extend(hashes);
         offset += read.bytes;
@@ -699,23 +704,149 @@ fn line_hash(line: &str) -> String {
     hash
 }
 
+/// Reads the events log at bundle `root` on from where the monitor last stopped, and says whether
+/// it read to the end. A log moved aside since is read to its end first.
+fn read_events(
+    redactor: &SecretRedactor,
+    root: &Path,
+    monitor: &mut JobMonitor,
+    task: &ScheduledTask,
+    now_ms: u64,
+    keep: usize,
+) -> bool {
+    let log = ouro_arc::events_log_path(root);
+    let set_ms = Some(task.created_at_ms.unwrap_or_default());
+    let len = |path: &Path| std::fs::metadata(path).map_or(0, |m| m.len());
+    if len(&log) < monitor.offset {
+        let aside = log.with_extension("log.1");
+        if len(&aside) >= monitor.offset {
+            while !read_lines(redactor, monitor, &aside, true, now_ms, set_ms, keep) {}
+        }
+        monitor.offset = 0;
+    }
+    read_lines(redactor, monitor, &log, true, now_ms, set_ms, keep)
+}
+
+/// The matched lines no turn has had when their watch was cancelled.
+#[derive(Default)]
+pub(super) struct Unsent {
+    pub(super) lines: Vec<String>,
+    /// Those an earlier run of the command had printed too, so they may be old news.
+    pub(super) repeats: Vec<String>,
+}
+
+/// Ends the monitor of a task just cancelled here, whose record was `task` until then, and returns
+/// the matched lines no turn has had, after a last read of its output. They stay in its record, so
+/// a cancel asked for again gives them again. To be called under [`scanning`].
+pub(super) fn end_cancelled(
+    jobs: &JobManager,
+    redactor: &SecretRedactor,
+    root: Option<&Path>,
+    task: &ScheduledTask,
+    now_ms: u64,
+) -> Unsent {
+    let arc = jobs.store();
+    let Ok(Some(rec)) = arc.get_record(KIND_JOB_MONITORS, &task.id) else {
+        return Unsent::default();
+    };
+    let Ok(mut monitor) = serde_json::from_value::<JobMonitor>(rec.body) else {
+        return Unsent::default();
+    };
+    if monitor.done {
+        return Unsent {
+            lines: monitor.matched,
+            repeats: monitor.repeats,
+        };
+    }
+    let stopped = stop_paused_job(jobs, &monitor).is_ok();
+    let status = monitor
+        .paused_from
+        .as_ref()
+        .map_or(task.status.as_str(), |p| p.status.as_str());
+    let head = wake_head(&task.id, &monitor);
+    let unread = match status {
+        "active" | "failed" | "interrupted" => true,
+        TASK_WATCHING => !shown_to_starter(arc, task, &head),
+        _ => false,
+    };
+    if unread && let Some(mut wake) = monitor.wake.take() {
+        wake.lines.append(&mut monitor.matched);
+        monitor.matched = wake.lines;
+        wake.repeats.append(&mut monitor.repeats);
+        monitor.repeats = wake.repeats;
+    }
+    let keep = MAX_LAST_MATCHED;
+    match monitor.wake_on {
+        WakeOn::Line => {
+            if let Ok(job) = jobs.status(&monitor.job_id) {
+                let log = Path::new(&job.log_path);
+                // A job that couldn't be stopped may write faster than it is read.
+                let end = std::fs::metadata(log).map_or(0, |m| m.len());
+                while !read_lines(redactor, &mut monitor, log, false, now_ms, None, keep)
+                    && monitor.offset < end
+                {}
+            }
+        }
+        WakeOn::Event => {
+            // As in [`resume`]: past its expiry, a paused watch's unread events may be too late.
+            let too_late = monitor.paused_from.is_some() && now_ms >= monitor.expires_at_ms;
+            if let Some(root) = root.filter(|_| monitor.ended.is_none() && !too_late) {
+                while !read_events(redactor, root, &mut monitor, task, now_ms, keep) {}
+            }
+        }
+        WakeOn::Exit => {}
+    }
+    keep_latest(&mut monitor.matched, MAX_LAST_BYTES);
+    keep_latest(&mut monitor.repeats, MAX_LAST_BYTES);
+    // A job that couldn't be stopped is tried again by the next scan.
+    if stopped {
+        monitor.done = true;
+        monitor.paused_from = None;
+        monitor.resume_job = false;
+    }
+    // The task is cancelled either way, and the next scan ends a monitor that wasn't saved.
+    let _ = save(arc, &task.id, rec.generation, &monitor, None);
+    Unsent {
+        lines: monitor.matched,
+        repeats: monitor.repeats,
+    }
+}
+
+/// Keeps the latest of `lines` that are at most `max` bytes together, and of a latest one longer
+/// than that, its start.
+fn keep_latest(lines: &mut Vec<String>, max: usize) {
+    let mut left = max;
+    let fit = lines.iter().rev().take_while(|line| {
+        let fits = line.len() <= left;
+        left = left.saturating_sub(line.len());
+        fits
+    });
+    let kept = fit.count().max(1);
+    lines.drain(..lines.len().saturating_sub(kept));
+    if let Some(line) = lines.first_mut().filter(|line| line.len() > max) {
+        let cut = (0..=max).rev().find(|at| line.is_char_boundary(*at));
+        line.truncate(cut.unwrap_or_default());
+    }
+}
+
 /// Reads the whole lines written to `log` since the last scan (all of it once its writer is no
 /// longer `running`), keeping each that matches the monitor's pattern, and says whether it read
-/// to the end. A log that can't be read counts as read; one cut shorter (rotated) is read again
-/// from its start.
+/// to the end. The latest `keep` matches are kept. A log that can't be read counts as read; one cut
+/// shorter (rotated) is read again from its start.
 fn read_lines(
-    daemon: &Daemon,
+    redactor: &SecretRedactor,
     monitor: &mut JobMonitor,
     log: &std::path::Path,
     running: bool,
     now_ms: u64,
     event_monitor_set_ms: Option<u64>,
+    keep: usize,
 ) -> bool {
     if std::fs::metadata(log).is_ok_and(|m| m.len() < monitor.offset) {
         monitor.offset = 0;
     }
     let from = monitor.offset;
-    let Some(read) = matching_lines(daemon, monitor, log, from, running, event_monitor_set_ms)
+    let Some(read) = matching_lines(redactor, monitor, log, from, running, event_monitor_set_ms)
     else {
         return true;
     };
@@ -734,7 +865,7 @@ fn read_lines(
         monitor.matched_since_ms.get_or_insert(now_ms);
     }
     for unsaid in [&mut monitor.matched, &mut monitor.repeats] {
-        let over = unsaid.len().saturating_sub(MAX_MATCHED);
+        let over = unsaid.len().saturating_sub(keep);
         unsaid.drain(..over);
     }
     monitor.offset += read.bytes;
@@ -753,7 +884,7 @@ struct LogRead {
 /// The lines in `log` from `offset` on that match the monitor's pattern, as [`read_lines`] reads
 /// them. `None` when the log or the pattern can't be read.
 fn matching_lines(
-    daemon: &Daemon,
+    redactor: &SecretRedactor,
     monitor: &JobMonitor,
     log: &Path,
     offset: u64,
@@ -769,7 +900,6 @@ fn matching_lines(
         None if buf.len() >= MAX_LINE_BYTES => buf.len(),
         None => 0,
     };
-    let redactor = daemon.redactor();
     let mut lines = Vec::new();
     for line in String::from_utf8_lossy(&buf[..whole]).lines() {
         // An event the relay got before the monitor was set, or after it expired, is no news to
@@ -847,9 +977,17 @@ pub(super) fn scanning() -> MutexGuard<'static, ()> {
     SCANNING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The turns running in this process, by their bundle's database and session, and when each began.
-fn running_turns() -> MutexGuard<'static, HashMap<(PathBuf, String), u64>> {
-    static RUNNING: OnceLock<Mutex<HashMap<(PathBuf, String), u64>>> = OnceLock::new();
+struct RunningTurn {
+    began_ms: u64,
+    /// The [`wake_head`] of each wake it has been shown.
+    shown: HashSet<String>,
+}
+
+type RunningTurns = HashMap<(PathBuf, String), RunningTurn>;
+
+/// The turns running in this process, by their bundle's database and session.
+fn running_turns() -> MutexGuard<'static, RunningTurns> {
+    static RUNNING: OnceLock<Mutex<RunningTurns>> = OnceLock::new();
     let running = RUNNING.get_or_init(Mutex::default);
     running.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -865,9 +1003,20 @@ fn starter_still_runs(arc: &ArcStore, monitor: &JobMonitor, task: &ScheduledTask
     monitor.wake_on != WakeOn::Event
         && task.target_sense.is_none()
         && task.created_by_session.as_deref().is_some_and(|session| {
-            let began = running_turns().get(&turn_key(arc, session)).copied();
+            let began = running_turns()
+                .get(&turn_key(arc, session))
+                .map(|turn| turn.began_ms);
             began.is_some_and(|began| task.created_at_ms.is_some_and(|at| at >= began))
         })
+}
+
+/// Whether the turn that made `task` still runs and has been shown the wake that begins `head`.
+fn shown_to_starter(arc: &ArcStore, task: &ScheduledTask, head: &str) -> bool {
+    task.created_by_session.as_deref().is_some_and(|session| {
+        let turns = running_turns();
+        let turn = turns.get(&turn_key(arc, session));
+        turn.is_some_and(|turn| turn.shown.contains(head))
+    })
 }
 
 /// A running turn's hold on the wakes of the jobs it starts, until it is dropped.
@@ -887,7 +1036,11 @@ impl<'a> OwnJobs<'a> {
         now_ms: u64,
     ) -> Self {
         let key = turn_key(arc, session);
-        running_turns().insert(key.clone(), now_ms);
+        let turn = RunningTurn {
+            began_ms: now_ms,
+            shown: HashSet::new(),
+        };
+        running_turns().insert(key.clone(), turn);
         Self {
             arc,
             redactor,
@@ -901,6 +1054,9 @@ impl<'a> OwnJobs<'a> {
         let mut news = Vec::new();
         for (id, monitor, wake, task) in self.held() {
             let head = wake_head(&id, &monitor);
+            if let Some(turn) = running_turns().get_mut(&self.key) {
+                turn.shown.insert(head.clone());
+            }
             match answered(history, &head) {
                 None => {
                     let said = wake_lines(&monitor, &wake, &id);
@@ -1177,6 +1333,29 @@ pub(crate) struct Watched {
     pub restart: Value,
 }
 
+impl Watched {
+    /// The words its machine told that can name a card.
+    pub(crate) fn words(&self) -> String {
+        let input = &self.restart["input"];
+        if input.is_null() {
+            // Where it was cut short, what comes just before may be part of a longer name.
+            let cut = self.what.strip_suffix(ouro_mind::now::CUT);
+            let cut = cut.or_else(|| self.what.strip_suffix('…'));
+            return cut.map_or_else(|| self.what.clone(), |start| format!("{start}-"));
+        }
+        ["title", "prompt", "command"]
+            .map(|field| input[field].as_str().unwrap_or_default())
+            .join("\n")
+    }
+}
+
+/// The words of a task that can name a card or a session.
+pub(crate) fn words(task: &ScheduledTask, monitor: Option<&JobMonitor>) -> String {
+    let command = monitor.map_or("", |m| &m.command);
+    let by = task.created_by_session.as_deref().unwrap_or_default();
+    [&task.id, &task.title, &task.prompt, command, by].join("\n")
+}
+
 /// Instructions, never a call: the old working directory and the condition both
 /// need checking on the replacement machine. Don't include log output or a PID.
 pub(super) fn restart(task: &ScheduledTask, monitor: &JobMonitor) -> Value {
@@ -1220,23 +1399,17 @@ pub(crate) fn watched(
     let kept = kept_here(arc, tasks);
     let kept = tasks.iter().filter(|t| kept.contains(&t.id));
     let redactor = SecretRedactor::new();
+    let desks = CardDesks::read(root);
     kept.filter_map(|t| {
         let monitor = of(arc, &t.id)?;
         let live = live_on_board(t, Some(&monitor), paused);
-        let words = format!("{} {}", t.prompt, monitor.command);
-        let mut cards: Vec<String> = words
-            .split(|c: char| !(c.is_ascii_alphanumeric() || "-_/".contains(c)))
-            .flat_map(|path| path.split('/').zip(path.split('/').skip(1)))
-            .filter(|(track, slug)| !track.is_empty() && slug.contains('-'))
-            .map(|(track, slug)| format!("{track}/{slug}"))
-            .collect();
-        cards.sort();
-        cards.dedup();
-        cards.retain(|c| obligations::is_card(arc, root, c));
         Some(Watched {
             id: t.id.clone(),
             what: ouro_mind::now::gist(&t.prompt),
-            cards,
+            cards: desks
+                .named(&words(t, Some(&monitor)), [])
+                .into_iter()
+                .collect(),
             steps: assigned_steps(t)
                 .filter(|_| live)
                 .map(str::to_owned)

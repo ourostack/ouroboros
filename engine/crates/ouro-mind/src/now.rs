@@ -7,7 +7,7 @@ use crate::prompt::neutralize_turn_context_tags;
 
 /// The length of an authorized preview. Shortening words never grants access to them.
 pub const GIST_CHARS: usize = 120;
-const CUT: &str = "… [cut; the rest may include a restriction]";
+pub const CUT: &str = "… [cut; the rest may include a restriction]";
 
 /// A session, or a harness part that acted, by its id and as people know it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +87,8 @@ pub struct Due {
     pub overdue: bool,
     /// Why it is mine to act on now, or `None` while something is keeping it.
     pub unkept: Option<String>,
+    /// The card or task keeping it.
+    pub on: Option<String>,
 }
 
 /// Something a person asked for that isn't finished, in their own words.
@@ -104,6 +106,10 @@ pub struct Asked {
     pub kept_by: Result<String, String>,
     /// The day it is due, `YYYY-MM-DD`, when it has one.
     pub due: Option<String>,
+    /// It is overdue, or due within days.
+    pub soon: bool,
+    /// It was asked in the chat that reads the board.
+    pub here: bool,
 }
 
 /// A step keeps its original position even when the others are done or have the same words. A tick
@@ -122,6 +128,8 @@ pub struct Step {
 pub struct CardRow {
     pub id: String,
     pub state: RowState,
+    /// Its card can't be read, or was cancelled.
+    pub gone: bool,
     /// Its card is paused, so nobody on it is no surprise.
     pub paused: bool,
     pub evidence: Option<String>,
@@ -150,6 +158,25 @@ pub enum RowState {
 }
 
 impl Step {
+    /// Live work names it, and it needs nothing from the agent. A row that can't be read, a wait
+    /// that is over or can't be checked, and a wait with nobody on it all leave it uncovered. Live
+    /// work judges a wait that is only in words.
+    fn held(&self) -> bool {
+        !self.by.is_empty()
+            && self.row.as_ref().is_none_or(|row| {
+                let done = |state: &str| matches!(state, "delivered" | "dropped");
+                match &row.state {
+                    RowState::Missing => !row.gone,
+                    RowState::Unreadable => false,
+                    RowState::Recorded(state) => {
+                        !done(state)
+                            && !row.needs_notice
+                            && !matches!(row.wait, Some(RowWait::Over(_) | RowWait::Unknown(_)))
+                    }
+                }
+            })
+    }
+
     /// A step with no row to read has only its words and who has it.
     fn label(&self) -> String {
         let text = clean(&self.text);
@@ -317,6 +344,55 @@ pub struct Problems {
 // Use the same brief preview for reported problems (#3712).
 const SHOWN: usize = 4;
 
+/// With more open asks than this, the board shortens the ones with something live on every step.
+/// 8: Copilot 2026-12-31, a few asks read well in full and #5659's board had 117; guess, not measured
+const ASKS_IN_FULL: usize = 8;
+
+/// What the board left to `track_promise list`.
+#[derive(Default)]
+struct Left {
+    /// By who asked.
+    asks: std::collections::BTreeMap<String, usize>,
+    steps: usize,
+    wakes: usize,
+}
+
+impl Left {
+    fn line(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        let asks: usize = self.asks.values().sum();
+        if asks > 0 {
+            let who: Vec<String> = self
+                .asks
+                .iter()
+                .map(|(who, n)| format!("{who} {n}"))
+                .collect();
+            let s = if asks == 1 { "" } else { "s" };
+            parts.push(format!(
+                "{asks} more ask{s} with live work on every step ({})",
+                who.join(", ")
+            ));
+        }
+        if self.steps > 0 {
+            parts.push(format!(
+                "the {} steps marked `covered`, which live work names",
+                self.steps
+            ));
+        }
+        if self.wakes > 0 {
+            parts.push(format!("{} more things set to wake me", self.wakes));
+        }
+        let line = parts.join("; ");
+        (!line.is_empty()).then(|| {
+            format!(
+                "- Not shown in full: {line}. `track_promise {{\"action\":\"list\"}}` shows all of it, and \
+                 with `friend` one person's. Call it before you say what someone has asked for, or \
+                 start or answer something an ask may cover."
+            )
+        })
+    }
+}
+
 impl Problems {
     fn lines(&self, out: &mut Vec<String>) {
         for (jobs, heading) in [
@@ -426,6 +502,29 @@ impl NowBoard {
             && self.waiting.is_empty()
     }
 
+    /// Whether live work names every step an ask has left, and it isn't due.
+    fn held(&self, ask: &Asked) -> bool {
+        if ask.kept_by.is_err() || ask.soon {
+            return false;
+        }
+        // Work on its card may be for something else, so an ask with no steps is never covered.
+        !ask.left.is_empty() && ask.left.iter().all(Step::held)
+    }
+
+    /// Every open ask and promise on the board and what is live on them, with none shortened: what
+    /// `track_promise list` returns.
+    pub fn render_promises(&self) -> String {
+        let mut out = Vec::new();
+        self.show_asks(&mut out, None);
+        self.show_untold(&mut out);
+        self.show_work(&mut out, None);
+        self.show_due(&mut out, true);
+        if out.is_empty() {
+            return "No open promises.".into();
+        }
+        out.join("\n")
+    }
+
     /// The board as turn-context lines, or `None` when there is nothing on it.
     pub fn render(&self) -> Option<String> {
         if self.is_empty() {
@@ -460,61 +559,9 @@ impl NowBoard {
             out.push(line);
         }
         out.extend(self.said());
-        let mut show_steps = false;
-        for a in self
-            .asked
-            .iter()
-            .filter(|a| self.may_read_promise(Some(&a.friend_id)))
-        {
-            let mut line = format!("- {} asked: \"{}\"", clean(&a.who), clean(&a.words));
-            if !a.left.is_empty() {
-                show_steps |= self.all_family;
-                line.push_str(&format!("; {} done", a.done));
-                if let Some(part) = self.steps(a) {
-                    line.push_str(&format!(", {part}"));
-                }
-            }
-            if let Some(due) = &a.due {
-                line.push_str(&format!("; due {due}"));
-            }
-            match &a.kept_by {
-                Ok(on) => line.push_str(&format!("; on {}", clean(on))),
-                Err(why) => line.push_str(&format!("; {}", clean(why))),
-            }
-            out.push(format!("{line} [{}]", clean(&a.id)));
-            if self.all_family {
-                let unknown = self.coverage_unknown();
-                out.extend(a.left.iter().filter_map(|s| s.detail(unknown)));
-            }
-        }
-        if show_steps {
-            out.push(
-                "- Only work naming a step counts. Check for unmarked work before starting. \
-                In a session brief or task/watch prompt put `Promise-Step: id#number` on its own \
-                line per step. When done, use track_promise with action `step`, the [id], \
-                step_number and a note."
-                    .into(),
-            );
-        }
-        for u in self
-            .untold
-            .iter()
-            .filter(|u| self.may_read_promise(Some(&u.friend_id)))
-        {
-            let mut line = format!(
-                "- done, not told: {}, \"{}\"",
-                clean(&u.who),
-                clean(&u.words)
-            );
-            if !u.left.is_empty() {
-                let left: Vec<String> = u.left.iter().map(|s| clean(s)).collect();
-                line.push_str(&format!("; closed with steps left: {}", left.join("; ")));
-            }
-            out.push(format!(
-                "{line}; tell them, then `close` it with `told` [{}]",
-                clean(&u.id)
-            ));
-        }
+        let mut left = Left::default();
+        self.show_asks(&mut out, Some(&mut left));
+        self.show_untold(&mut out);
         if self.all_family {
             if self.family_requests_unknown {
                 out.push(
@@ -529,31 +576,10 @@ impl NowBoard {
                 ));
             }
             self.problems.lines(&mut out);
-            self.show_work(&mut out);
+            self.show_work(&mut out, Some(&mut left));
+            out.extend(left.line());
         }
-        let mut has_unkept = false;
-        for d in self
-            .due
-            .iter()
-            .filter(|d| self.may_read_promise(d.friend_id.as_deref()))
-        {
-            has_unkept |= d.unkept.is_some();
-            let when = match &d.day {
-                Some(day) if d.overdue => format!("overdue since {day}"),
-                Some(day) => format!("due {day}"),
-                None => "with no date".into(),
-            };
-            let unkept = d.unkept.iter().map(|why| format!(", {}", clean(why)));
-            out.push(format!(
-                "- promise {when}{}: {} [{}]",
-                unkept.collect::<String>(),
-                gist(&d.title),
-                clean(&d.id)
-            ));
-        }
-        if has_unkept && self.all_family {
-            out.push(UNKEPT_NEXT.into());
-        }
+        self.show_due(&mut out, false);
         out.extend(self.waiting.iter().filter(|_| self.all_family).map(|w| {
             format!(
                 "- {} from your other sessions, the oldest {} old, not read yet in {}, whose next \
@@ -575,12 +601,121 @@ impl NowBoard {
         (out.len() > 1).then(|| out.join("\n"))
     }
 
+    /// The asks. With `left`, once there are more than [`ASKS_IN_FULL`], a covered one is counted
+    /// there, or keeps its words if it was asked in this chat. One that nobody has, that is due or
+    /// that needs the agent is never shortened.
+    fn show_asks(&self, out: &mut Vec<String>, left: Option<&mut Left>) {
+        let mut show_steps = false;
+        let asked = || {
+            let all = self.asked.iter();
+            all.filter(|a| self.may_read_promise(Some(&a.friend_id)))
+        };
+        // Someone below Family has no way to list the rest.
+        let mut left = left.filter(|_| self.all_family && asked().count() > ASKS_IN_FULL);
+        for a in asked() {
+            let held = left.is_some() && self.held(a);
+            if let Some(left) = left.as_deref_mut().filter(|_| held && !a.here) {
+                *left.asks.entry(clean(&a.who)).or_default() += 1;
+                continue;
+            }
+            // An ask that is due shows who has each step.
+            let shorten = left.is_some() && !a.soon;
+            let mut line = format!("- {} asked: \"{}\"", clean(&a.who), clean(&a.words));
+            if !a.left.is_empty() {
+                show_steps |= self.all_family && !held;
+                line.push_str(&format!("; {} done", a.done));
+                if let Some(part) = self.steps(a, shorten) {
+                    line.push_str(&format!(", {part}"));
+                }
+                let short = a.left.iter().filter(|s| shorten && s.held()).count();
+                if let Some(left) = left.as_deref_mut().filter(|_| short > 0) {
+                    left.steps += short;
+                    line.push_str(&format!(", {short} covered"));
+                }
+            }
+            if let Some(due) = &a.due {
+                line.push_str(&format!("; due {due}"));
+            }
+            match &a.kept_by {
+                Ok(on) => line.push_str(&format!("; on {}", clean(on))),
+                Err(why) => line.push_str(&format!("; {}", clean(why))),
+            }
+            out.push(format!("{line} [{}]", clean(&a.id)));
+            if self.all_family {
+                let unknown = self.coverage_unknown();
+                let full = a.left.iter().filter(|s| !(shorten && s.held()));
+                out.extend(full.filter_map(|s| s.detail(unknown)));
+            }
+        }
+        if show_steps {
+            out.push(
+                "- Only work naming a step counts. Check for unmarked work before starting. \
+                In a session brief or task/watch prompt put `Promise-Step: id#number` on its own \
+                line per step. When done, use track_promise with action `step`, the [id], \
+                step_number and a note."
+                    .into(),
+            );
+        }
+    }
+
+    fn show_untold(&self, out: &mut Vec<String>) {
+        for u in self
+            .untold
+            .iter()
+            .filter(|u| self.may_read_promise(Some(&u.friend_id)))
+        {
+            let mut line = format!(
+                "- done, not told: {}, \"{}\"",
+                clean(&u.who),
+                clean(&u.words)
+            );
+            if !u.left.is_empty() {
+                let left: Vec<String> = u.left.iter().map(|s| clean(s)).collect();
+                line.push_str(&format!("; closed with steps left: {}", left.join("; ")));
+            }
+            out.push(format!(
+                "{line}; tell them, then `close` it with `told` [{}]",
+                clean(&u.id)
+            ));
+        }
+    }
+
+    fn show_due(&self, out: &mut Vec<String>, whole: bool) {
+        let mut has_unkept = false;
+        for d in self
+            .due
+            .iter()
+            .filter(|d| self.may_read_promise(d.friend_id.as_deref()))
+        {
+            has_unkept |= d.unkept.is_some();
+            let when = match &d.day {
+                Some(day) if d.overdue => format!("overdue since {day}"),
+                Some(day) => format!("due {day}"),
+                None => "with no date".into(),
+            };
+            let title = if whole { clean } else { gist }(&d.title);
+            let unkept = d.unkept.iter().map(|why| format!(", {}", clean(why)));
+            let on = d.on.iter().filter(|_| whole && d.unkept.is_none());
+            let on: String = on.map(|on| format!(", on {}", clean(on))).collect();
+            out.push(format!(
+                "- promise {when}{}{on}: {} [{}]",
+                unkept.collect::<String>(),
+                title,
+                clean(&d.id)
+            ));
+        }
+        if has_unkept && self.all_family {
+            out.push(UNKEPT_NEXT.into());
+        }
+    }
+
     fn coverage_unknown(&self) -> bool {
         self.work_unknown || self.remote_unknown || self.cards_unknown
     }
 
     /// The steps left, on the ask's own line. Those with a card row have a line each instead.
-    fn steps(&self, ask: &Asked) -> Option<String> {
+    /// With `shorten`, not the covered ones.
+    fn steps(&self, ask: &Asked, shorten: bool) -> Option<String> {
         if !self.all_family {
             let left: Vec<_> = ask.left.iter().map(|s| clean(&s.text)).collect();
             return Some(format!("left: {}", left.join("; ")));
@@ -588,7 +723,7 @@ impl NowBoard {
         // Keep the gaps first. A task covering several steps needs naming only once.
         let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
         for step in &ask.left {
-            if step.detail(false).is_none() {
+            if step.detail(false).is_none() && !(shorten && step.held()) {
                 // A step on another card goes by that card.
                 let paused = step.row.as_ref().map_or(ask.paused, |row| row.paused);
                 groups
@@ -620,7 +755,8 @@ impl NowBoard {
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
-    fn show_work(&self, out: &mut Vec<String>) {
+    /// What is live on the cards. With `left`, a card's later wakes are counted there.
+    fn show_work(&self, out: &mut Vec<String>, mut left: Option<&mut Left>) {
         if self.cards_unknown {
             out.push("- some cards are unknown: I couldn't read the whole desk".into());
         }
@@ -636,7 +772,15 @@ impl NowBoard {
             ));
         }
         let (mut idle, live): (Vec<_>, Vec<_>) = self.work.iter().partition(|w| w.idle());
-        out.extend(live.iter().map(|w| format!("- on {}", w.line())));
+        out.extend(live.iter().map(|w| {
+            let later = left
+                .as_ref()
+                .map_or(0, |_| w.wakes.len().saturating_sub(SHOWN));
+            if let Some(left) = left.as_deref_mut() {
+                left.wakes += later;
+            }
+            format!("- on {}", w.line(later))
+        }));
         if self.remote_unknown
             && (!idle.is_empty() || self.asked.iter().any(|a| !a.left.is_empty()))
         {
@@ -673,7 +817,7 @@ impl NowBoard {
                     continue;
                 }
             }
-            shown.push(w.line());
+            shown.push(w.line(0));
         }
         if extra > SHOWN {
             shown.push(format!("{} more", extra - SHOWN));
@@ -800,7 +944,8 @@ impl Work {
         self.running.is_empty() && self.wakes.is_empty()
     }
 
-    fn line(&self) -> String {
+    /// The card with what is live on it, the last `later` of its wakes only counted.
+    fn line(&self, later: usize) -> String {
         let updated = (self.idle() && self.id.contains('/')).then(|| match self.updated_ago_ms {
             Some(ms) => format!("updated {} ago", ago(ms)),
             None => "last update unknown".into(),
@@ -809,7 +954,8 @@ impl Work {
             .running
             .iter()
             .map(|r| format!("{} is running", gist(r)));
-        let wakes = self.wakes.iter().map(|(what, when)| {
+        let first = self.wakes.len().saturating_sub(later);
+        let wakes = self.wakes[..first].iter().map(|(what, when)| {
             let when = when.map(|ms| format!(" in {}", ago(ms)));
             format!("\"{}\" wakes me{}", gist(what), when.unwrap_or_default())
         });
@@ -827,7 +973,13 @@ impl Work {
                 ended.join(", ")
             )
         });
-        let parts: Vec<String> = running.chain(wakes).chain(updated).chain(ended).collect();
+        let later = (later > 0).then(|| format!("{later} more set to wake me"));
+        let parts: Vec<String> = running
+            .chain(wakes)
+            .chain(later)
+            .chain(updated)
+            .chain(ended)
+            .collect();
         match parts.is_empty() {
             true => clean(&self.id),
             false => format!("{} ({})", clean(&self.id), parts.join("; ")),
@@ -926,6 +1078,7 @@ mod tests {
             row: Some(CardRow {
                 id: "trips/boat#ship".into(),
                 state: RowState::Recorded("in progress".into()),
+                gone: false,
                 evidence: None,
                 needs_notice: false,
                 paused: false,
@@ -1046,6 +1199,210 @@ mod tests {
         );
     }
 
+    /// Nine asks, one more than show in full. The first has `step`; the rest are covered.
+    fn nine(step: Step, soon: bool, here: bool, kept_by: Result<String, String>) -> NowBoard {
+        let covered = Step {
+            number: 1,
+            text: "call".into(),
+            by: vec!["task call".into()],
+            row: None,
+        };
+        let ask = |n: usize| Asked {
+            id: format!("a{n}"),
+            friend_id: "pat".into(),
+            who: "Pat".into(),
+            words: format!("ring room {n}"),
+            done: 0,
+            left: vec![covered.clone()],
+            paused: false,
+            kept_by: Ok("trips/boat".into()),
+            due: None,
+            soon: false,
+            here: false,
+        };
+        let mut asked: Vec<Asked> = (0..9).map(ask).collect();
+        asked[0].left = vec![step];
+        (asked[0].soon, asked[0].here, asked[0].kept_by) = (soon, here, kept_by);
+        NowBoard {
+            all_family: true,
+            asked,
+            ..NowBoard::default()
+        }
+    }
+
+    #[test]
+    fn only_a_step_live_work_names_and_that_needs_nothing_is_ever_counted_instead_of_shown() {
+        let on = || Ok("trips/boat".to_string());
+        let row = |state: RowState, wait: Option<RowWait>, needs_notice: bool| {
+            Some(CardRow {
+                id: "trips/boat#pay".into(),
+                state,
+                gone: false,
+                paused: false,
+                evidence: None,
+                needs_notice,
+                wait,
+            })
+        };
+        let at = |state: &str| RowState::Recorded(state.into());
+        let mut lost = row(RowState::Missing, None, false);
+        lost.as_mut().unwrap().gone = true;
+        let words = || "a/tool#3".to_string();
+        for (row, live, covered) in [
+            (None, true, true),
+            (None, false, false),
+            (row(RowState::Missing, None, false), true, true),
+            (row(RowState::Missing, None, false), false, false),
+            (lost, true, false),
+            (row(RowState::Unreadable, None, false), true, false),
+            (row(at("in progress"), None, false), true, true),
+            (row(at("in progress"), None, false), false, false),
+            (row(at("in progress"), None, true), true, false),
+            (row(at("delivered"), None, false), true, false),
+            (row(at("dropped"), None, false), true, false),
+            (
+                row(at("pending"), Some(RowWait::Over(words())), false),
+                true,
+                false,
+            ),
+            (
+                row(at("pending"), Some(RowWait::Unknown(words())), false),
+                true,
+                false,
+            ),
+            (
+                row(at("pending"), Some(RowWait::For(words())), false),
+                true,
+                true,
+            ),
+            (
+                row(at("pending"), Some(RowWait::For(words())), false),
+                false,
+                false,
+            ),
+            (row(at("pending"), Some(RowWait::Words), false), true, true),
+            (
+                row(at("pending"), Some(RowWait::Words), false),
+                false,
+                false,
+            ),
+        ] {
+            let step = Step {
+                number: 1,
+                text: "pay".into(),
+                by: if live {
+                    vec!["task pay".into()]
+                } else {
+                    Vec::new()
+                },
+                row,
+            };
+            let case = format!("{step:?}");
+            let text = nine(step.clone(), false, false, on()).render().unwrap();
+            let counted = if covered { 9 } else { 8 };
+            assert!(
+                text.contains(&format!(
+                    "{counted} more asks with live work on every step (Pat {counted})"
+                )),
+                "{case}: {text}"
+            );
+            assert_eq!(text.contains("ring room 0"), !covered, "{case}: {text}");
+            assert_eq!(text.contains("#1 "), !covered, "{case}: {text}");
+            // Asked here, its words stay either way.
+            let text = nine(step.clone(), false, true, on()).render().unwrap();
+            assert!(text.contains("\"ring room 0\"; 0 done"), "{case}: {text}");
+            assert_eq!(
+                text.contains("0 done, 1 covered"),
+                covered,
+                "{case}: {text}"
+            );
+            // One that is due shows who has it; one nothing keeps stays.
+            let text = nine(step.clone(), true, false, on()).render().unwrap();
+            assert!(
+                text.contains("ring room 0") && text.contains("#1 "),
+                "{case}: {text}"
+            );
+            let gone = Err("nothing is set to keep it".into());
+            let text = nine(step.clone(), false, false, gone).render().unwrap();
+            assert!(text.contains("ring room 0"), "{case}: {text}");
+            // All of it is in the list, and on a board of eight.
+            let mut board = nine(step, false, false, on());
+            let all = board.render_promises();
+            assert!(
+                (0..9).all(|n| all.contains(&format!("ring room {n}"))),
+                "{all}"
+            );
+            assert!(
+                !all.contains("covered") && !all.contains("Not shown"),
+                "{all}"
+            );
+            board.asked.pop();
+            let text = board.render().unwrap();
+            assert!(
+                (0..8).all(|n| text.contains(&format!("ring room {n}"))),
+                "{text}"
+            );
+            assert!(!text.contains("Not shown"), "{text}");
+        }
+    }
+
+    #[test]
+    fn work_on_its_card_does_not_hide_an_ask_with_no_steps() {
+        let step = Step {
+            number: 1,
+            text: "pay".into(),
+            by: Vec::new(),
+            row: None,
+        };
+        let mut board = nine(step, false, false, Ok("trips/boat".into()));
+        board.asked[0].left.clear();
+        board.work.push(Work {
+            id: "trips/boat".into(),
+            running: vec!["paint the hull".into()],
+            ..Work::default()
+        });
+        let text = board.render().unwrap();
+        assert!(
+            text.contains("ring room 0") && text.contains("8 more asks"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_cards_later_wakes_are_counted_and_listed() {
+        let mut board = nine(
+            Step {
+                number: 1,
+                text: "pay".into(),
+                by: Vec::new(),
+                row: None,
+            },
+            false,
+            false,
+            Ok("trips/boat".into()),
+        );
+        board.asked.truncate(1);
+        board.work.push(Work {
+            id: "trips/boat".into(),
+            wakes: (1..=6)
+                .map(|n| (format!("Look {n}"), Some(n * 3_600_000)))
+                .collect(),
+            ..Work::default()
+        });
+        let text = board.render().unwrap();
+        assert!(
+            text.contains("\"Look 4\" wakes me in 4h; 2 more set to wake me)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Not shown in full: 2 more things set to wake me.")
+                && !text.contains("Look 5"),
+            "{text}"
+        );
+        let all = board.render_promises();
+        assert!(all.contains("\"Look 6\" wakes me in 6h)"), "{all}");
+    }
+
     #[test]
     fn older_unasked_cards_never_hide_an_asks_ended_session() {
         let mut board = NowBoard {
@@ -1060,6 +1417,8 @@ mod tests {
                 left: Vec::new(),
                 kept_by: Ok("trips/ferry".into()),
                 due: None,
+                soon: false,
+                here: false,
             }],
             work: vec![Work {
                 id: "trips/ferry".into(),
@@ -1109,6 +1468,8 @@ mod tests {
                 left: Vec::new(),
                 kept_by: Ok("trips/boat".into()),
                 due: Some("2026-12-24".into()),
+                soon: false,
+                here: false,
             }],
             work: vec![
                 Work {
@@ -1201,6 +1562,8 @@ mod tests {
                 paused: false,
                 done: 0,
                 due: None,
+                soon: false,
+                here: false,
                 kept_by: Ok("private/card".into()),
             }],
             untold: vec![Untold {
@@ -1218,6 +1581,7 @@ mod tests {
                     day: Some("2026-12-21".into()),
                     overdue: false,
                     unkept: None,
+                    on: None,
                 },
                 Due {
                     id: "p2".into(),
@@ -1226,6 +1590,7 @@ mod tests {
                     day: Some("2026-12-19".into()),
                     overdue: true,
                     unkept: Some("nothing is set to keep it".into()),
+                    on: None,
                 },
             ],
             ..Default::default()
@@ -1356,6 +1721,7 @@ mod tests {
                 day: None,
                 overdue: false,
                 unkept: None,
+                on: None,
             }],
             ..Default::default()
         };

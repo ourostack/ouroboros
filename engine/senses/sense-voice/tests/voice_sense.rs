@@ -16,6 +16,61 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(windows)]
+#[test]
+fn websocket_connection_ends_while_a_program_started_during_upgrade_is_running() {
+    use sense_voice::http::{HttpListener, HttpRequest, HttpResponse, HttpService};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+
+    struct Upgrade(mpsc::Sender<Child>);
+    impl HttpService for Upgrade {
+        fn request(&self, _: HttpRequest) -> HttpResponse {
+            panic!("expected a websocket upgrade");
+        }
+
+        fn upgrade(&self, _: HttpRequest, mut stream: TcpStream, _: Vec<u8>) {
+            stream.write_all(b"last voice bytes").unwrap();
+            let mut child = Command::new("cmd.exe")
+                .args(["/D", "/Q", "/C", "echo ready&set /p hold=&exit /b 0"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut ready = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut ready)
+                .unwrap();
+            assert_eq!(ready.trim(), "ready");
+            self.0.send(child).unwrap();
+        }
+    }
+
+    let (started, child) = mpsc::channel();
+    let server = HttpListener::start("127.0.0.1:0", 1024, Arc::new(Upgrade(started))).unwrap();
+    let mut peer = TcpStream::connect(server.local_addr()).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    peer.write_all(
+        b"GET /media-stream HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: test\r\n\r\n",
+    )
+    .unwrap();
+    let mut child = child.recv_timeout(Duration::from_secs(10)).unwrap();
+    let mut reply = Vec::new();
+    let ended = peer.read_to_end(&mut reply);
+    let still_running = child.try_wait().unwrap().is_none();
+    drop(child.stdin.take());
+    let status = child.wait().unwrap();
+    server.stop();
+
+    assert!(still_running, "the child exited before the EOF check");
+    assert!(status.success());
+    assert!(ended.is_ok(), "the child held the websocket: {ended:?}");
+    assert_eq!(reply, b"last voice bytes");
+}
+
 #[test]
 fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
     let audio_dir = tempfile::tempdir().unwrap();
@@ -334,7 +389,7 @@ fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
         call_sid: sid.into(),
         from: "+15550199".into(),
     };
-    dialer.record(placed("CA-A"), "+15550142", None, Some("k".into()), 0);
+    dialer.record(placed("CA-A"), "+15550142", None, None, Some("k".into()), 0);
     assert!(dialer.is_ringing("CA-A"));
     assert_eq!(
         dialer.reusable(Some("k"), "+15550100").as_deref(),
@@ -353,13 +408,13 @@ fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
 
     // Twilio can call back before its reply to the dial is read: the status waits for the call.
     dialer.finished("CA-EARLY", "failed");
-    dialer.record(placed("CA-EARLY"), "+15550150", None, None, 0);
+    dialer.record(placed("CA-EARLY"), "+15550150", None, None, None, 0);
     assert_eq!(
         dialer.wait_outcome("CA-EARLY", soon()).unwrap()["outcome"],
         "failed"
     );
     // Picked up and hung up before the stream started.
-    dialer.record(placed("CA-HUNG"), "+15550151", None, None, 0);
+    dialer.record(placed("CA-HUNG"), "+15550151", None, None, None, 0);
     dialer.finished("CA-HUNG", "completed");
     assert_eq!(
         dialer.wait_outcome("CA-HUNG", soon()).unwrap()["outcome"],
@@ -369,7 +424,7 @@ fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
     for i in 0..70 {
         dialer.finished(&format!("CA-STRAY{i}"), "busy");
     }
-    dialer.record(placed("CA-STRAY0"), "+15550152", None, None, 0);
+    dialer.record(placed("CA-STRAY0"), "+15550152", None, None, None, 0);
     assert!(dialer.is_ringing("CA-STRAY0"));
 
     // Two requests for the same call at once dial it once.
@@ -379,7 +434,7 @@ fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
             .map(|_| {
                 s.spawn(|| {
                     dialer
-                        .place("+15550160", None, Some("race".into()), 0, || {
+                        .place("+15550160", None, None, Some("race".into()), 0, || {
                             dials.fetch_add(1, Ordering::SeqCst);
                             std::thread::sleep(Duration::from_millis(20));
                             Ok(placed("CA-RACE"))
@@ -394,14 +449,21 @@ fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
     assert!(sids.iter().all(|(sid, _)| sid == "CA-RACE"));
     assert_eq!(sids.iter().filter(|(_, dialed)| *dialed).count(), 1);
     // A refused dial records nothing.
-    let refused = dialer.place("+15550161", None, None, 0, || {
+    let refused = dialer.place("+15550161", None, None, None, 0, || {
         Err(ouro_sense_sdk::RpcError::new(-32000, "no"))
     });
     assert!(refused.is_err());
     assert!(dialer.reusable(None, "+15550161").is_none());
 
     // Ten minutes on, a new call forgets the old one.
-    dialer.record(placed("CA-B"), "+15550143", None, None, 10 * 60 * 1000);
+    dialer.record(
+        placed("CA-B"),
+        "+15550143",
+        None,
+        None,
+        None,
+        10 * 60 * 1000,
+    );
     assert!(!dialer.is_ringing("CA-A"));
     assert!(dialer.reusable(Some("k"), "+15550142").is_none());
 }

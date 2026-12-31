@@ -489,7 +489,7 @@ impl IMessageHandler {
             return Ok(receipt);
         }
         if self.paused.load(Ordering::SeqCst) {
-            return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
+            return Err(RpcError::paused("sense is paused"));
         }
         let mut text = p.text.clone();
         if let Some(ui) = &p.composed_ui {
@@ -845,6 +845,10 @@ impl IMessageHandler {
         for guid in self.api.send_health().due_a_look(now) {
             let _ = self.api.look_up_verdict(&guid, None);
         }
+        for send in self.api.send_health().unanswered_due_a_look(now) {
+            self.api.look_for_unanswered(&send);
+            self.api.send_health().looked_for(&send, now);
+        }
         let streams: Vec<(String, Arc<Mutex<Stream>>)> = lock(&self.streams)
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
@@ -941,7 +945,7 @@ impl SenseHandler for IMessageHandler {
             return r;
         }
         if p.kind == OutboundKind::StreamStart && self.paused.load(Ordering::SeqCst) {
-            return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
+            return Err(RpcError::paused("sense is paused"));
         }
         // A send ends the chat's typing indicator whether it lands or fails. The keepalive
         // stops first, so no refresh goes out while the send is in flight.

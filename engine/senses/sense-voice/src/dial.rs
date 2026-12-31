@@ -58,10 +58,20 @@ impl DialOutcome {
     }
 }
 
+/// A call the sense placed that someone picked up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answered {
+    pub to: String,
+    pub purpose: Option<String>,
+    /// The first words the agent gave with its request.
+    pub opening: Option<String>,
+}
+
 struct Dialed {
     placed: PlacedCall,
     to: String,
     purpose: Option<String>,
+    opening: Option<String>,
     key: Option<String>,
     placed_at_ms: u64,
     outcome: DialOutcome,
@@ -101,6 +111,7 @@ impl Dialer {
         &self,
         to: &str,
         purpose: Option<String>,
+        opening: Option<String>,
         key: Option<String>,
         now_ms: u64,
         dial: impl FnOnce() -> Result<PlacedCall, RpcError>,
@@ -111,7 +122,7 @@ impl Dialer {
         }
         let placed = dial()?;
         let sid = placed.call_sid.clone();
-        self.record(placed, to, purpose, key, now_ms);
+        self.record(placed, to, purpose, opening, key, now_ms);
         Ok((sid, true))
     }
 
@@ -120,6 +131,7 @@ impl Dialer {
         placed: PlacedCall,
         to: &str,
         purpose: Option<String>,
+        opening: Option<String>,
         key: Option<String>,
         now_ms: u64,
     ) {
@@ -136,6 +148,7 @@ impl Dialer {
                 placed,
                 to: to.into(),
                 purpose,
+                opening,
                 key,
                 placed_at_ms: now_ms,
                 outcome,
@@ -152,13 +165,18 @@ impl Dialer {
             .is_some_and(|d| d.outcome == DialOutcome::Ringing)
     }
 
-    /// The call was answered and its media stream admitted: returns who was called and why.
-    pub fn answered(&self, call_sid: &str) -> Option<(String, Option<String>)> {
+    /// The call was answered and its media stream admitted: returns who was called, why, and what
+    /// to open with.
+    pub fn answered(&self, call_sid: &str) -> Option<Answered> {
         let mut book = lock(&self.book);
         let d = book.calls.get_mut(call_sid)?;
         d.outcome = DialOutcome::Answered;
         self.changed.notify_all();
-        Some((d.to.clone(), d.purpose.clone()))
+        Some(Answered {
+            to: d.to.clone(),
+            purpose: d.purpose.clone(),
+            opening: d.opening.clone(),
+        })
     }
 
     /// Twilio's final status for a placed call. Only a call still ringing takes it; one not

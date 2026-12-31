@@ -212,6 +212,77 @@ impl ModelExecutor for Offered {
 }
 
 #[test]
+fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them() {
+    let w = world();
+    let offered = Offered::default();
+    w.daemon
+        .run_turn(&TurnRequest::new("cli", "hello"), &offered)
+        .unwrap();
+    let tools = offered.0.into_inner().unwrap();
+    for name in ["recall_memory", "track_promise", "arc_query", "desk_search"] {
+        let description = &tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap()
+            .description;
+        assert!(
+            description.contains("Own or Family trust"),
+            "{name}: {description}"
+        );
+        assert!(
+            !description.contains("Friend or Family trust"),
+            "{name}: {description}"
+        );
+    }
+    let schedule = tools
+        .iter()
+        .find(|tool| tool.name == "schedule_task")
+        .unwrap();
+    assert!(
+        schedule
+            .description
+            .contains("on_event needs Own or Family trust")
+    );
+    assert!(
+        schedule
+            .description
+            .contains("Needs Friend, Own or Family trust")
+    );
+
+    for (name, input) in [
+        ("recall_memory", json!({"query": "Robin"})),
+        (
+            "track_promise",
+            json!({"action": "open", "promise": "Write"}),
+        ),
+        ("arc_query", json!({"sql": "SELECT 1"})),
+        ("desk_search", json!({"query": "Robin"})),
+        (
+            "schedule_task",
+            json!({"title": "Watch", "prompt": "Tell me.", "on_event": "."}),
+        ),
+    ] {
+        let (said, failed) = w.call(SAM, Trust::Friend, name, input);
+        assert!(failed, "{name}: {said}");
+        assert!(said.contains("needs Own or Family trust"), "{name}: {said}");
+        assert!(
+            said.contains("this turn has Friend trust"),
+            "{name}: {said}"
+        );
+        assert!(!said.contains("guest"), "{name}: {said}");
+    }
+    for trust in [Trust::Friend, Trust::Own, Trust::Family] {
+        let (said, failed) = w.call(
+            SAM,
+            trust,
+            "schedule_task",
+            json!({"title": "Reminder", "prompt": "Tell me.", "in_minutes": 60}),
+        );
+        assert!(!failed, "{trust:?}: {said}");
+    }
+}
+
+#[test]
 fn a_guest_turn_answers_from_its_own_chat() {
     let w = world();
     let offered = Offered::default();
@@ -1061,6 +1132,7 @@ fn check_group_approval(family_only: bool) {
     turn.group = Some(GroupChat {
         name: Some("Orchard".into()),
         participants: vec![Participant {
+            saved: None,
             handle: "pat".into(),
             friend: Some(("Pat".into(), "pat".into())),
         }],

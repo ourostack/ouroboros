@@ -941,6 +941,19 @@ def when_user_ends_with(text: str) -> Callable[[ModelRequest], bool]:
     return lambda r: r.final_role() == "user" and r.final_text().rstrip().endswith(text)
 
 
+def when_habit_is_asked(habit_id: str) -> Callable[[ModelRequest], bool]:
+    """Matches this turn's habit trigger, not other sessions mentioned in its context."""
+    def matches(request: ModelRequest) -> bool:
+        text = request.final_text()
+        context = turn_context_block(text)
+        if context is not None:
+            text = text[len(context):].lstrip()
+        heading = text.split("\n", 1)[0]
+        return request.final_role() == "user" and heading.startswith("[Habit: ") \
+            and heading.endswith(f" (id: {habit_id})]")
+    return matches
+
+
 def when_tool_returns(fragment: str) -> Callable[[ModelRequest], bool]:
     return lambda r: r.final_role() == "tool" and fragment in r.final_text()
 
@@ -1791,7 +1804,9 @@ class TurnStream:
 class World:
     def __init__(self, label: str, ctx: Context, edit_fault: Optional[str] = None,
                  habits: Optional[Dict[str, str]] = None,
-                 extra_senses: Tuple[str, ...] = (), a2a: bool = False) -> None:
+                 extra_senses: Tuple[str, ...] = (), a2a: bool = False,
+                 stub_ffmpeg: bool = True) -> None:
+        self.stub_ffmpeg = stub_ffmpeg
         self.ctx = ctx
         self.label = label
         self._settings = edit_fault, habits, extra_senses, a2a
@@ -1855,12 +1870,17 @@ class World:
         self.keychain: Optional[Path] = None
         self.a2a_key_dir = self.root / "a2a-keys"
         self.env = isolated_env(self.home)
-        # They hear and see nothing, so no world downloads the real ones (over 600 MB).
-        tools = [self.home / ".local" / "bin" / t for t in ("whisper-cli", "ffmpeg", "ffprobe")]
+        # Only the isolated Linux package check needs real photo tools.
+        names = ("whisper-cli", "ffmpeg", "ffprobe") if self.stub_ffmpeg else ("whisper-cli",)
+        tools = [self.home / ".local" / "bin" / t for t in names]
         model = self.state / "tools" / "whisper-cpp" / "models" / "ggml-base.en.bin"
         for path in (*tools, model):
             self._run.mkdir(path.parent)
             path.write_text("#!/bin/sh\n")
+            if path.name in ("ffmpeg", "ffprobe"):
+                # Both daemon setup and a stopped agent's doctor probe the pair.
+                with path.open("a") as script:
+                    script.write(f'if [ "$1" = -version ]; then echo "{path.name} version 7.1"; fi\n')
             path.chmod(0o755)
         if self.ctx.desk is not None:
             shutil.copytree(self.ctx.desk, self.home / DESK_CACHE)
@@ -4906,11 +4926,11 @@ def scenario_v(ctx: Context) -> ScenarioResult:
 def scenario_w(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("W", TITLES["W"])
     ids = (KEPT_HABIT, PAUSED_HABIT, RETIRED_HABIT)
-    prompts = {h: f"[Habit: {HABIT_TITLES[h]}" for h in ids}
+    matches = {h: when_habit_is_asked(h) for h in ids}
     habits = {f"{h}.md": habit_note(HABIT_TITLES[h], TICK_CADENCE, "active") for h in ids}
     with World("W", ctx, habits=habits) as w:
         for h in ids:
-            w.model.add_rule(h, when_user_says(prompts[h]),
+            w.model.add_rule(h, matches[h],
                              Reply(text=f"The {HABIT_TITLES[h].lower()} ran."))
         # Habits are the daemon's alone: no sense runs, and nothing sends it a message.
         w.start_daemon()
@@ -4918,7 +4938,7 @@ def scenario_w(ctx: Context) -> ScenarioResult:
         # 1. The scheduler's tick at startup runs all three, each due on its first tick.
         ran = wait_until(lambda: all(w.habit_receipts(h) for h in ids), 60, 0.25)
         first = {h: [x.get("outcome") for x in w.habit_receipts(h)] for h in ids}
-        first_asked = {h: len(w.model.asked(prompts[h])) for h in ids}
+        first_asked = {h: len(w.model.requests_where(matches[h])) for h in ids}
         first_status = {h: (w.habit_row(h) or {}).get("status") for h in ids}
         # 2. With no message, turn or command in between, the owner pauses one habit in its file
         # and deletes another's file.
@@ -4936,12 +4956,12 @@ def scenario_w(ctx: Context) -> ScenarioResult:
         wait_until(lambda: all(w.turn_status(k) == "completed" for k in w.turn_keys()),
                    SETTLE_SECONDS)
         receipts = {h: w.habit_receipts(h) for h in ids}
-        asked = {h: len(w.model.asked(prompts[h])) for h in ids}
+        asked = {h: len(w.model.requests_where(matches[h])) for h in ids}
         rows = {h: w.habit_row(h) for h in ids}
         keys = w.turn_keys()
         runs = {h: [k for k in keys if k.startswith(f"habit:{h}:")] for h in ids}
         others = [k for k in keys if not k.startswith("habit:")]
-        chat = [q.seq for q in w.model.requests if "[Habit: " not in q.final_text()]
+        chat = [q.seq for q in w.model.requests if not any(match(q) for match in matches.values())]
         same = w.daemon is not None and w.daemon.poll() is None and w.daemon.pid == pid \
             and (w.descriptor() or {}).get("pid") == pid
         kept = receipts[KEPT_HABIT]

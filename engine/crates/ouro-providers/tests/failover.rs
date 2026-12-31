@@ -222,6 +222,39 @@ fn in_stream_outage_before_first_event_fails_over() {
     assert_eq!(c.transitions().len(), 1);
 }
 
+/// The answer names the older model, so nobody else gives it, and its outage is told as one.
+#[test]
+fn a_blocked_turns_older_model_is_not_replaced_by_the_next_provider() {
+    let down = || Err(ModelError::QuotaExhausted("spent".into()));
+    let a = Scripted::new(vec![down()]);
+    let b = Scripted::new(vec![Scripted::ok("b")]);
+    let (c, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+    let mut request = req("x");
+    request.fallback = Some(ouro_core::ModelFallback {
+        from: "m1".into(),
+        to: "m0".into(),
+        answered: false,
+    });
+    assert!(matches!(fail(&c, &request), ModelError::QuotaExhausted(_)));
+    assert_eq!((a.calls(), b.calls()), (1, 0));
+    let moves = c.transitions();
+    assert_eq!(moves.len(), 1);
+    assert!(moves[0].to_model.is_none(), "{moves:?}");
+
+    // One passed over before it doesn't stand in for its outage either.
+    let (a, b) = (Scripted::new(vec![]), Scripted::new(vec![spent_until()]));
+    let (c, _) = chain(vec![entry("a", "m2", &a), entry("b", "m1", &b)]);
+    let told = fail(&c, &request);
+    assert!(matches!(told, ModelError::QuotaExhausted(_)), "{told:?}");
+    assert_eq!((a.calls(), b.calls()), (0, 1));
+}
+
+/// A spent quota whose answer says when to ask again.
+fn spent_until() -> Result<Vec<Result<ModelEvent, ModelError>>, ModelError> {
+    let headers = [("retry-after".to_string(), "60".to_string())];
+    Err(ouro_providers::map_http_error(402, &headers, "{}"))
+}
+
 #[test]
 fn lane_guard_blocks_cross_lane_requests_and_entries() {
     let a = Scripted::new(vec![Scripted::ok("a")]);
@@ -267,6 +300,36 @@ fn exhausted_chain_returns_the_error_that_can_be_retried_soonest_and_logs() {
     );
     assert_eq!(c.transitions()[1].to_provider, None);
     assert!(c.transitions()[1].describe().contains("no fallback left"));
+}
+
+#[test]
+fn a_cancelled_request_is_no_failure_of_its_provider() {
+    struct CancelledMidway;
+    impl ModelExecutor for CancelledMidway {
+        fn complete(&self, _: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+            c.cancel();
+            Err(ModelError::Unavailable("connection closed".into()))
+        }
+    }
+    let b = Scripted::new(vec![Scripted::ok("unwanted")]);
+    let (c, sink) = chain(vec![
+        FailoverEntry::new("outward", "a", "m1", Arc::new(CancelledMidway)),
+        entry("b", "m2", &b),
+    ]);
+    assert!(c.complete(&req("x"), &CancelToken::new()).is_err());
+    assert_eq!(b.calls(), 0);
+    assert!(c.transitions().is_empty());
+    assert!(sink.events().is_empty());
+}
+
+#[test]
+fn moving_to_the_next_provider_is_heard_as_a_beat() {
+    let a = Scripted::new(vec![Err(ModelError::Unreachable("a down".into()))]);
+    let b = Scripted::new(vec![Scripted::ok("from b")]);
+    let (c, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+    let cancel = CancelToken::new();
+    assert!(c.complete(&req("x"), &cancel).is_ok());
+    assert_eq!(cancel.beats(), 1);
 }
 
 #[test]

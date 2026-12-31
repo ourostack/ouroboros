@@ -5,6 +5,8 @@
 //! (i) Sub-agent budget pacing & loop-breaker resilience
 //! (j) Secret redaction under adversarial tool outputs (nested JSON + multi-line + hooks + tools)
 
+#![deny(clippy::disallowed_methods)]
+
 use crate::evals::EvalCaseReport;
 use crate::fixtures::{FixtureOptions, create_synthetic_bundle};
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS};
@@ -752,7 +754,7 @@ impl WireCapture {
             Arc::default(),
             usize::MAX,
             drop,
-            move |stream| serve_wire_request(stream, &seen),
+            move |stream| serve_wire_request(&stream, &seen),
         )?;
         Ok(Self { accept, bodies })
     }
@@ -783,12 +785,9 @@ fn anthropic_sse_reply(text: &str) -> String {
     .collect()
 }
 
-fn serve_wire_request(stream: TcpStream, bodies: &Mutex<Vec<Vec<u8>>>) {
+fn serve_wire_request(mut stream: &TcpStream, bodies: &Mutex<Vec<Vec<u8>>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let Ok(read_half) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(read_half);
+    let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).is_err() {
         return;
@@ -847,7 +846,6 @@ fn serve_wire_request(stream: TcpStream, bodies: &Mutex<Vec<Vec<u8>>>) {
             json!({"error": {"message": format!("no route for {method} {path}")}}).to_string(),
         ),
     };
-    let mut stream = stream;
     let _ = write!(
         stream,
         "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
@@ -1095,7 +1093,7 @@ pub fn eval_trust_tier_isolation_and_anti_spoofing_matrix() -> EvalCaseReport {
                 && arc_out.contains("[REDACTED:vault]")
         } else {
             arc_out.starts_with("tool_error=true|")
-                && arc_out.contains("can show other people's messages")
+                && arc_out.contains("needs Own or Family trust")
                 && !arc_out.contains("obl-secret-1")
                 && !arc_out.contains(vault_secret)
         };

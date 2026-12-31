@@ -303,7 +303,11 @@ fn on_a_call_the_agent_hangs_up_after_its_last_words_and_is_told_how_it_went() {
     assert_eq!(asked[0]["last_words"], "Thanks, bye!");
 
     let quiet = r#"/tool rest {"reason":"said goodbye already.","hang_up_silently":true}"#;
-    assert!(last("CA2", quiet).1.ends_with("already; you hung up"));
+    assert!(
+        last("CA2", quiet)
+            .1
+            .ends_with("already; you hung up without another word")
+    );
     assert_eq!(w.asked()[1]["last_words"], "");
     // Last words are heard, whatever else is filled in.
     let both = r#"/tool rest {"reason":"done","hang_up":"Bye!","hang_up_silently":true}"#;
@@ -361,7 +365,7 @@ fn a_family_turn_places_a_call_and_hears_whether_they_picked_up() {
     })));
     let (error, text) = w.call(
         Trust::Family,
-        json!({"to": " +15550142 ", "purpose": "to confirm Friday's order"}),
+        json!({"to": " +15550142 ", "purpose": "to confirm Friday's order", "opening": " Hi, it's Robin. "}),
     );
     assert!(!error, "{text}");
     let receipt: Value = serde_json::from_str(&text).unwrap();
@@ -377,6 +381,7 @@ fn a_family_turn_places_a_call_and_hears_whether_they_picked_up() {
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0]["to"], "+15550142");
     assert_eq!(asked[0]["purpose"], "to confirm Friday's order");
+    assert_eq!(asked[0]["opening"], "Hi, it's Robin.");
     assert!(
         asked[0]["key"]
             .as_str()
@@ -386,10 +391,10 @@ fn a_family_turn_places_a_call_and_hears_whether_they_picked_up() {
 
     // Nobody picks up, or it is still ringing: the receipt says so and what it means.
     w.answers(Ok(json!({"call_id": "CA2", "outcome": "no-answer"})));
-    let (_, missed) = w.call(Trust::Family, json!({"to": "+15550143"}));
+    let (_, missed) = w.call(Trust::Family, json!({"to": "+15550143", "opening": "Hi!"}));
     assert!(missed.contains("they didn't pick up"), "{missed}");
     w.answers(Ok(json!({"call_id": "CA3", "outcome": "ringing"})));
-    let (_, ringing) = w.call(Trust::Family, json!({"to": "+15550144"}));
+    let (_, ringing) = w.call(Trust::Family, json!({"to": "+15550144", "opening": "Hi!"}));
     assert!(ringing.contains("still ringing"), "{ringing}");
 
     // The sense's refusal comes back as the tool's error, in its own words.
@@ -397,7 +402,7 @@ fn a_family_turn_places_a_call_and_hears_whether_they_picked_up() {
         code::INVALID_PARAMS,
         "`to` must be a phone number in E.164 form",
     )));
-    let (error, refused) = w.call(Trust::Family, json!({"to": "555-0142"}));
+    let (error, refused) = w.call(Trust::Family, json!({"to": "555-0142", "opening": "Hi!"}));
     assert!(error);
     assert!(
         refused.contains("E.164") && !refused.contains("rung"),
@@ -408,24 +413,29 @@ fn a_family_turn_places_a_call_and_hears_whether_they_picked_up() {
         code::UNCONFIRMED,
         "could not reach Twilio",
     )));
-    let (_, unsure) = w.call(Trust::Family, json!({"to": "+15550145"}));
+    let (_, unsure) = w.call(Trust::Family, json!({"to": "+15550145", "opening": "Hi!"}));
     assert!(unsure.contains("may have rung"), "{unsure}");
 }
 
 #[test]
 fn only_family_may_call_and_only_through_a_sense_that_can() {
     let w = World::new(&[ActionName::VoicePlaceCall]);
-    let (error, text) = w.call(Trust::Friend, json!({"to": "+15550142"}));
+    let (error, text) = w.call(Trust::Friend, json!({"to": "+15550142", "opening": "Hi!"}));
     assert!(error);
     assert!(text.contains("needs Family trust"), "{text}");
     let (error, text) = w.call(Trust::Family, json!({}));
     assert!(error);
     assert!(text.contains("`to`"), "{text}");
+    // Whoever picks up won't wait for the first words to be written.
+    let (error, text) = w.call(Trust::Family, json!({"to": "+15550142"}));
+    assert!(error);
+    assert!(text.contains("`opening`"), "{text}");
     assert!(w.asked().is_empty());
 
     // A voice sense without a working media plane declares no place-call action.
     let unconfigured = World::new(&[]);
-    let (error, text) = unconfigured.call(Trust::Family, json!({"to": "+15550142"}));
+    let (error, text) =
+        unconfigured.call(Trust::Family, json!({"to": "+15550142", "opening": "Hi!"}));
     assert!(error);
     assert!(text.contains("can't place calls right now"), "{text}");
     assert!(unconfigured.asked().is_empty());
@@ -452,7 +462,12 @@ fn an_agent_that_gives_last_words_too_can_still_end_a_call_they_cannot_be_spoken
     *w.phone.wordless.lock().unwrap() = Some(json!({"ended": true}));
     let results = w.on_call("CA1", "Bye!");
     assert!(results[0].0, "{results:?}");
-    assert!(results[1].1.ends_with("bye; you hung up"), "{results:?}");
+    assert!(
+        results[1]
+            .1
+            .ends_with("bye; you hung up without another word"),
+        "{results:?}"
+    );
     let asked = w.asked();
     let words: Vec<_> = asked.iter().map(|a| &a["last_words"]).collect();
     assert_eq!(words, ["Bye!", ""]);

@@ -254,7 +254,7 @@ import {
   vaultItemTemplateSecretFields,
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
-import { agentsOnV2OnlyMachine, anyAgentIn, findLiveV2Daemon, findOuroV2Binary, hasNoModel, isV2Bundle, listChoosableAgents, ouroHere, runsOnOuroV2, runV2Command, startV2Chat, V2_PROVIDERS, v2AuthArgs } from "./v2-daemon"
+import { agentsOnV2OnlyMachine, anyAgentIn, captureV2Command, findLiveV2Daemon, findOuroV2Binary, hasNoModel, isV2Bundle, listChoosableAgents, ouroHere, runsOnOuroV2, runV2Command, startV2Chat, V2_PROVIDERS, v2AuthArgs } from "./v2-daemon"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
 import {
@@ -344,7 +344,7 @@ function otherClaudeServerName(configPath: string, agent: string): string | unde
   }
   return Object.entries(servers ?? {}).find(([name, { args = [] }]) =>
     name !== `ouro-${agent}` && args.includes("mcp-serve")
-    && (args[args.indexOf("--agent") + 1] === agent || path.basename(args[args.indexOf("--bundle") + 1]) === `${agent}.ouro`))?.[0]
+    && (args[args.indexOf("--agent") + 1] === agent || path.basename(args[args.indexOf("--bundle") + 1] ?? "") === `${agent}.ouro`))?.[0]
 }
 
 function registerMcpServer(addCommand: string, removeCommand: string): "registered" | "replaced" {
@@ -2545,9 +2545,15 @@ interface HatchAnswers {
   humanName?: string
   provider?: string
   credentials?: HatchCredentialsInput
+  /** Whether the file holds an answer only `ouro-v2 hatch` understands. */
+  forOuroV2?: boolean
 }
 
-/** An answers file for an unattended hatch: JSON with agentName, humanName, provider and credentials. */
+const HATCH_ANSWERS = ["agentName", "humanName", "provider", "credentials"]
+/** The answers only `ouro-v2 hatch` understands: ANSWERS in engine/crates/ouro-cli/src/hatch.rs, less the four both read. */
+const OURO_V2_ANSWERS = ["helpWith", "manner", "computer", "model", "talk"]
+
+/** An answers file for an unattended hatch: JSON with agentName, humanName, provider and credentials, or everything `ouro-v2 hatch` asks. */
 function readHatchAnswers(filePath: string): HatchAnswers {
   const raw = readSecretValueFile("--answers", filePath)
   let parsed: unknown
@@ -2562,11 +2568,15 @@ function readHatchAnswers(filePath: string): HatchAnswers {
   const credentials = answers.credentials && typeof answers.credentials === "object" && !Array.isArray(answers.credentials)
     ? answers.credentials as HatchCredentialsInput
     : undefined
-  return { agentName: text("agentName"), humanName: text("humanName"), provider: text("provider"), credentials }
+  const unknown = Object.keys(answers).filter((key) => ![...HATCH_ANSWERS, ...OURO_V2_ANSWERS].includes(key))
+  if (unknown.length > 0) {
+    throw hatchUsage(`${unknown.map((key) => `"${key}"`).join(", ")} in ${filePath} ${unknown.length === 1 ? "isn't an answer" : "aren't answers"} a new agent can be made from. Nothing was changed. Use only ${[...HATCH_ANSWERS, ...OURO_V2_ANSWERS].join(", ")}.`)
+  }
+  const forOuroV2 = OURO_V2_ANSWERS.some((key) => key in answers)
+  return { agentName: text("agentName"), humanName: text("humanName"), provider: text("provider"), credentials, forOuroV2 }
 }
 
-async function resolveHatchInput(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, deps: OuroCliDeps): Promise<import("../hatch/hatch-flow").HatchFlowInput> {
-  const answers = command.answersFile ? readHatchAnswers(command.answersFile) : {}
+async function resolveHatchInput(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, answers: HatchAnswers, deps: OuroCliDeps): Promise<import("../hatch/hatch-flow").HatchFlowInput> {
   // An unattended hatch never prompts: whatever the answers and flags leave out is a usage error.
   const prompt = command.answersFile ? undefined : deps.promptInput
   const agentName = command.agentName ?? answers.agentName ?? (prompt ? await prompt("Hatchling name: ") : "")
@@ -2640,10 +2650,45 @@ function hatchUsage(message: string): Error {
 /** The example is one line a person or a script can copy. */
 const hatchAnswersHelp = (deps: OuroCliDeps): string => `${ouroCommand(deps)} hatch --answers <path>, where the file holds {"agentName": "Ada", "humanName": "Sam", "provider": "anthropic", "credentials": {"apiKey": "..."}}`
 
+/**
+ * Hands a file with answers only ouro-v2 understands to `ouro-v2 hatch`, whichever engine the other agents here run on.
+ * ouro-v2 checks the answers, makes the agent, starts it and says how it went.
+ */
+async function handHatchToOuroV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, answers: HatchAnswers, deps: OuroCliDeps): Promise<string> {
+  const file = command.answersFile!
+  const beside = ([["--agent", command.agentName], ["--human", command.humanName], ["--provider", command.provider], ["a credential", command.credentials], ["--secret-file", command.secretFile], ["--migration-path", command.migrationPath]] as const)
+    .filter(([, given]) => given !== undefined).map(([flag]) => flag)
+  if (beside.length > 0) {
+    const vault = command.secretFile ? ` For a vault, run ${ouroCommand(deps)} vault create --agent <name> --secret-file <path> once the agent is made.` : ""
+    throw hatchUsage(`${file} has answers for ouro-v2, which takes every answer from the file, so ${beside.join(", ")} can't go beside it. Nothing was changed. Put the answers in the file and run ${ouroCommand(deps)} hatch --answers ${shellArg(file)}.${vault}`)
+  }
+  // ouro-v2 opens the file itself. It can't when the answers came through a pipe, which reading them emptied, or through /dev/fd/3, which only this process has.
+  if (!fs.statSync(file).isFile() || /^\/(?:dev\/(?:fd|stdin)|proc)(?:\/|$)/.test(path.resolve(file))) {
+    throw hatchUsage(`The answers in ${file} are for ouro-v2, which reads them from an ordinary file. Nothing was changed. Save them in a file only you can read, run ${ouroCommand(deps)} hatch --answers <path>, and delete it once the agent is made.`)
+  }
+  // ouro-v2 says itself what is wrong with a missing provider or one it doesn't have.
+  const provider = answers.provider?.trim() as AgentProvider | undefined
+  const takes = provider === "github-copilot" ? ["githubToken", "baseUrl"] : provider && V2_API_KEYS[provider] ? ["apiKey"] : null
+  const unused = takes ? Object.keys(answers.credentials ?? {}).filter((key) => !takes.includes(key)) : []
+  if (unused.length > 0) {
+    throw hatchUsage(`ouro-v2 can't use ${unused.map((key) => `"${key}"`).join(", ")} in the credentials of ${file}. Nothing was changed. Give ${takes![0]} for ${provider} and leave out the rest, then run this again.`)
+  }
+  const args = ["hatch", "--answers", file]
+  /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
+  const help = await (deps.captureV2Command ?? captureV2Command)(["help", "--json"])
+  if (help?.exitCode === 0 && !help.stdout.includes('"hatch"')) {
+    throw Object.assign(new Error(`${file} has answers for ouro-v2, and the ouro-v2 here is too old to make an agent from them. Nothing was changed. Run ${ouroCommand(deps)} update, then run this again.`), { code: "v2-too-old" })
+  }
+  /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
+  const exitCode = help && await (deps.runV2Command ?? runV2Command)("hatch", args, { aboutAgent: answers.agentName ?? "" })
+  if (exitCode === null) throw v2Missing(`${file} has answers for ouro-v2`, "no agent was made. Nothing was changed", args.map(shellArg).join(" "))
+  if (exitCode !== 0) deps.setExitCode?.(exitCode)
+  return ""
+}
+
 /** Who to hatch on ouro-v2 and with which credential, all of it settled before anything is written. */
-async function resolveHatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, deps: OuroCliDeps): Promise<import("../hatch/hatch-flow").HatchFlowInput> {
+async function resolveHatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, answers: HatchAnswers, deps: OuroCliDeps): Promise<import("../hatch/hatch-flow").HatchFlowInput> {
   const { askForProvider, askUntil } = await import("./hatch-prompts")
-  const answers = command.answersFile ? readHatchAnswers(command.answersFile) : {}
   const ask = !command.answersFile && deps.promptInput && canAskPerson(deps)
     ? async (question: string): Promise<string> => (await deps.promptInput!(question)).trim()
     : undefined
@@ -2784,8 +2829,8 @@ async function bringUpOnV2(agent: string, provider: AgentProvider, credentialKep
 }
 
 /** Hatches an agent for ouro-v2 from flags, an answers file and questions. */
-async function hatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, deps: OuroCliDeps): Promise<string> {
-  const input = await resolveHatchOnV2(command, deps)
+async function hatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, answers: HatchAnswers, deps: OuroCliDeps): Promise<string> {
+  const input = await resolveHatchOnV2(command, answers, deps)
   const { agentName, provider } = input
   const { vaultLocked } = await deps.runHatchFlow!(input)
   await performSystemSetup(deps)
@@ -4543,28 +4588,42 @@ async function executeVaultItemGet(
   if (refusal) throw Object.assign(new Error(`Nothing was read: ${refusal}`), { code: "vault-item-denied" })
 
   // Neither a vault exception nor a JSON parser's excerpt can safely go to stderr or the event log.
-  let record: unknown
+  let raw: string | undefined
   try {
     const store = getCredentialStore(agent)
     const meta = await store.get(item)
-    if (meta?.domain === item) record = JSON.parse(await store.getRawSecret(item, "password"))
+    if (meta?.domain === item) raw = await store.getRawSecret(item, "password")
   } catch {
     throw Object.assign(new Error(`Couldn't read the ordinary item. Check access with ouro vault status --agent ${shellArg(agent)}.`), { code: "vault-read-failed" })
   }
-  if (record === undefined) {
+  if (raw === undefined) {
     throw Object.assign(new Error(`Item not found. Check the path with ouro vault item list --agent ${shellArg(agent)}.`), { code: "vault-item-missing" })
   }
-  if (!isPlainRecord(record) || record.schemaVersion !== 1 || !isPlainRecord(record.secretFields)) {
-    throw Object.assign(new Error("Not an ordinary item saved by ouro vault item set. Check its path with ouro vault item list."), { code: "vault-read-failed" })
+  let record: unknown
+  try {
+    record = JSON.parse(raw)
+  } catch {
+    record = raw
   }
-  const fields = Object.entries(record.secretFields)
-  const selected = secretField ? fields.find(([name]) => name === secretField) : fields.length === 1 ? fields[0] : undefined
-  if (!selected) {
-    throw Object.assign(new Error("Choose one saved secret field with --secret-field <name>. See ouro vault item get --help."), { code: "vault-item-field" })
-  }
-  const value = selected[1]
-  if (typeof value !== "string" || !value.trim()) {
-    throw Object.assign(new Error("Invalid secret field. Check the item saved with ouro vault item set."), { code: "vault-read-failed" })
+  let value: string
+  if (record === null || typeof record !== "object") {
+    if (secretField && secretField !== "password") {
+      throw Object.assign(new Error("Choose one saved secret field with --secret-field <name>. See ouro vault item get --help."), { code: "vault-item-field" })
+    }
+    value = raw
+  } else {
+    if (!isPlainRecord(record) || record.schemaVersion !== 1 || !isPlainRecord(record.secretFields)) {
+      throw Object.assign(new Error("Unsupported ordinary item format. Check the item with its vault client."), { code: "vault-item-format" })
+    }
+    const fields = Object.entries(record.secretFields)
+    const selected = secretField ? fields.find(([name]) => name === secretField) : fields.length === 1 ? fields[0] : undefined
+    if (!selected) {
+      throw Object.assign(new Error("Choose one saved secret field with --secret-field <name>. See ouro vault item get --help."), { code: "vault-item-field" })
+    }
+    if (typeof selected[1] !== "string" || !selected[1].trim()) {
+      throw Object.assign(new Error("Unsupported ordinary item format. Check the item with its vault client."), { code: "vault-item-format" })
+    }
+    value = selected[1]
   }
   try {
     await deps.writePipe(value)
@@ -4596,7 +4655,7 @@ async function executeVaultItemStatus(
   if (meta?.notes) lines.push("notes: present")
   lines.push("secret values were not printed")
   if (meta && !command.compatibilityAlias && ordinaryItemPath(command.item)) {
-    lines.push(`To pipe one value: ${vaultItemPipeline(command)}`, "For multiple fields, add --secret-field <name> before the pipe.")
+    lines.push(`For a supported item, to pipe one value: ${vaultItemPipeline(command)}`, "Plain passwords cannot be JSON objects or arrays; those are read as structured records.", "For multiple fields, add --secret-field <name> before the pipe.")
   }
   const message = lines.join("\n")
   deps.writeStdout(message)
@@ -7474,7 +7533,9 @@ async function executeProviderRefresh(
 function readSecretValueFile(flag: string, filePath: string): string {
   let raw: string
   try {
-    raw = fs.readFileSync(filePath, "utf8")
+    const bytes = fs.readFileSync(filePath)
+    // Windows PowerShell's `>` writes UTF-16, which starts with these two bytes.
+    raw = bytes.toString(bytes[0] === 0xff && bytes[1] === 0xfe ? "utf16le" : "utf8")
   } catch (error) {
     /* v8 ignore next -- fs.readFileSync only throws Error objects @preserve */
     throw new Error(`could not read ${flag} ${filePath}: ${error instanceof Error ? error.message : String(error)}`)
@@ -7580,17 +7641,20 @@ async function keepOnV2(agent: string, provider: AgentProvider, credentials: Hat
       vault = (error as { stored?: boolean }).stored ? "saved" : error as Error
     }
   }
-  // Copilot's is the only one ouro-v2 reads from the vault itself. Read from there, its record isn't written a second time.
+  // Take an already saved credential from the vault without writing its shared record twice.
   let refused = false
-  const watched: OuroCliDeps = { ...deps, setExitCode: (code) => { refused = true; deps.setExitCode?.(code) } }
-  if (vault === "saved" && provider === "github-copilot") {
-    await runOnV2(agent, "auth", v2AuthArgs(provider, "vault"), `the credential is saved in ${agent}'s vault, and this machine still uses the one it had before`, watched)
-  } else {
+  if (vault === "saved") {
+    await runOnV2(agent, "auth", v2AuthArgs(provider, "new-in-vault"), "the credential is only in the agent's vault", { ...deps, setExitCode: () => { refused = true } })
+    // ouro opens vaults that ouro-v2 can't, such as one with two-step login, and an older ouro-v2 reads only Copilot's there.
+    if (refused) deps.writeStdout(`ouro-v2 couldn't use the copy in ${agent}'s vault, so ouro is giving it the credential directly.`)
+  }
+  if (vault !== "saved" || refused) {
+    refused = false
+    const watched: OuroCliDeps = { ...deps, setExitCode: (code) => { refused = true; deps.setExitCode?.(code) } }
     await runOnV2(agent, "auth", v2AuthArgs(provider, "stdin"), vault === "saved" ? "the credential is only in the agent's vault" : "the credential wasn't saved", watched, asV2Credential(provider, credentials))
   }
   if (vault instanceof Error) {
-    // ouro-v2 tries the vault itself for Copilot, and says above how that went.
-    const unless = provider === "github-copilot" && !refused ? "Unless ouro-v2 saved a copy there just now, once" : "Once"
+    const unless = refused ? "Once" : "Unless ouro-v2 saved a copy there just now, once"
     deps.writeStdout(`ouro couldn't save this credential in ${agent}'s vault: ${vault.message}\n${unless} the vault opens (${ouroCommand(deps)} vault unlock --agent ${shellArg(agent)}), run ${ouroCommand(deps)} auth --agent ${shellArg(agent)} --provider ${provider} to save it there.`)
   } else if (refused && vault === "saved") {
     deps.writeStdout(`The credential is saved in ${agent}'s vault, but ouro-v2 couldn't keep it on this machine. Once that is fixed, run: ${ouroCommand(deps)} auth --agent ${shellArg(agent)} --provider ${provider}`)
@@ -7598,17 +7662,41 @@ async function keepOnV2(agent: string, provider: AgentProvider, credentials: Hat
   return !refused
 }
 
-/** ouro-v2 reads this machine's own copy of a credential, so only one kept in the vault as well can be newer elsewhere. */
+/** Take each configured provider's current vault copy once, even when both lanes use it. */
 async function refreshOnV2(agent: string, deps: OuroCliDeps): Promise<string> {
-  const { config } = readAgentConfigForAgent(agent, deps.bundlesRoot, "checked")
-  const providers = [...new Set([config.humanFacing.provider, config.agentFacing.provider])]
-  // ouro-v2 has its fallbacks by lane, a shape v1's type doesn't know; any mention of Copilot makes its credential worth refreshing.
-  if (providers.includes("github-copilot") || JSON.stringify(config.providerFallback ?? null).includes('"provider":"github-copilot"')) {
-    return runOnV2(agent, "auth", v2AuthArgs("github-copilot", "vault"), "its credentials weren't refreshed", deps)
+  // The engine also takes provider names that `ouro auth` doesn't offer.
+  const { config } = readAgentConfigForAgent(agent, deps.bundlesRoot, "unchecked")
+  const supported = new Set([...V2_PROVIDERS, "openai", "openai-compat", "copilot"])
+  const providers = new Set<string>()
+  const add = (provider: unknown) => {
+    if (provider === "synthetic") return
+    if (typeof provider !== "string" || !supported.has(provider)) {
+      throw Object.assign(new Error(`Can't refresh ${agent}: check the provider names in agent.json. Nothing was changed.`), { code: "provider-not-on-v2" })
+    }
+    providers.add(provider)
+  }
+  add(config.humanFacing?.provider)
+  if (config.agentFacing) add(config.agentFacing.provider)
+  // v2's fallback chains are per lane, unlike v1's flat list.
+  const fallback: unknown = config.providerFallback
+  if (isJsonRecord(fallback) && fallback.enabled !== false) {
+    for (const lane of ["outward", "inner"]) {
+      const chain = fallback[lane] ?? (isJsonRecord(fallback.chains) && fallback.chains[lane])
+      if (!Array.isArray(chain)) continue
+      for (const entry of chain) {
+        if (isJsonRecord(entry) && typeof entry.model === "string" && entry.model.trim()) add(entry.provider)
+      }
+    }
+  }
+  if (config.vault) {
+    for (const provider of providers) {
+      await runOnV2(agent, "auth", v2AuthArgs(provider, "vault"), "its credentials weren't refreshed", deps)
+    }
+    return ""
   }
   const message = [
-    `Nothing to refresh: ${agent} runs on ouro-v2, which uses this machine's own copy of the ${providers.join(" and ")} credential.`,
-    ...providers.map((provider) => `To replace it, run: ouro auth --agent ${shellArg(agent)} --provider ${provider}`),
+    `Nothing to refresh: ${agent} has no vault configured in agent.json.`,
+    ...Array.from(providers, (provider) => `To replace it, run: ouro-v2 auth --agent ${shellArg(agent)} --provider ${provider} --credential-stdin`),
   ].join("\n")
   deps.writeStdout(message)
   return message
@@ -8746,7 +8834,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       return message
     }
     if (command.kind === "service.uninstall") {
-      const removed = deps.linuxService.uninstall()
+      const removed = await deps.linuxService.uninstall()
       const message = removed ? `removed the Ouro service at ${removed.path}` : "no Ouro service is installed"
       deps.writeStdout(message)
       return message
@@ -11111,9 +11199,12 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       return message
     }
 
-    if (await hatchesOnV2(deps)) return hatchOnV2(command, deps)
+    // Read once, here: a pipe can't be read twice.
+    const answers: HatchAnswers = command.answersFile ? readHatchAnswers(command.answersFile) : {}
+    if (answers.forOuroV2) return handHatchToOuroV2(command, answers, deps)
+    if (await hatchesOnV2(deps)) return hatchOnV2(command, answers, deps)
 
-    const hatchInput = await resolveHatchInput(command, deps)
+    const hatchInput = await resolveHatchInput(command, answers, deps)
     const result = await hatchRunner(hatchInput)
 
     await performSystemSetup(deps)

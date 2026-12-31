@@ -80,6 +80,11 @@ pub(super) fn says(report: &Value) -> Option<(String, Option<String>)> {
         QUIET_MS / 60_000
     );
     Some(match report["unsaved"].as_str() {
+        // The try that failed may have stopped before it saved them.
+        None if report["problem"].is_string() => (
+            format!("{said} (perhaps only on this machine until a try works)"),
+            None,
+        ),
         None => (format!("{said} (saved on the remote meanwhile)"), None),
         Some(why) => (
             format!(
@@ -305,6 +310,16 @@ mod tests {
         assert_eq!(w.sh("git -C remote.git show main:run.py"), "more");
         assert_eq!(refs(&w), "");
         assert!(!w.line().1.contains("run.py"), "{:?}", w.line());
+    }
+
+    #[test]
+    fn a_failed_try_does_not_claim_the_waiting_scripts_are_saved() {
+        let mut report = serde_json::json!({"unfinished": {"run.py": {}}});
+        assert!(says(&report).unwrap().0.contains("saved on the remote"));
+        report["problem"] = "git: no answer in 900 s".into();
+        let (said, _) = says(&report).unwrap();
+        assert!(!said.contains("saved on the remote"), "{said}");
+        assert!(said.contains("perhaps only on this machine"), "{said}");
     }
 
     #[test]

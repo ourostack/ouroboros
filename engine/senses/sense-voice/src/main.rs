@@ -13,6 +13,7 @@ use ouro_sense_sdk::now_ms;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_voice::bridge::{BridgeConfig, CredentialProblem, TwilioRealtimeBridge};
+use sense_voice::opening::greeting;
 use sense_voice::{CallControlSink, UnconfiguredCallControl, VoiceConfig, VoiceSense};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -233,13 +234,14 @@ fn run() -> Result<(), String> {
     let outage = plane.as_ref().err().cloned();
     let control = plane.unwrap_or_else(|why| Arc::new(UnconfiguredCallControl::unreachable(why)));
 
-    let cfg = VoiceConfig::new(
+    let mut cfg = VoiceConfig::new(
         &agent_id,
         &listen,
         &public_base_url,
         &twilio_auth_token,
         audio_root_dir,
     );
+    cfg.greeting = Some(greeting(&agent_id));
     let sense = VoiceSense::start(
         cfg,
         &sense_token,

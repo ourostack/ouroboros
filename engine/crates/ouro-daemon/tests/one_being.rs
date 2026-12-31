@@ -403,6 +403,7 @@ fn a_group_rest_names_the_question_still_owed_even_when_someone_else_speaks() {
     req.group = Some(GroupChat {
         name: Some("Book club".into()),
         participants: vec![Participant {
+            saved: None,
             handle: OWNER.into(),
             friend: Some(("Pat".into(), "pat".into())),
         }],
@@ -981,6 +982,92 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
 }
 
 #[test]
+fn lf_and_crlf_cards_show_the_same_watch_rows_and_unassigned_parts_without_ticking() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let arc = d.arc_store().unwrap();
+    let ask = json!({"status":"asked", "origin":{"friendId":"friend-owner"},
+        "words":"book the boat and tell Sam", "keptBy":"trips/boat",
+        "steps":[{"step":"book"}, {"step":"tell"}, {"step":"missing"},
+            {"step":"past"}, {"step":"future"}, {"step":"colour"}]});
+    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
+        .unwrap();
+    arc.put_record(
+        ouro_arc::KIND_SCHEDULED_TASKS,
+        "crew",
+        &json!({"id":"crew", "title":"Check crew", "prompt":"Check trips/boat#tell-crew",
+            "schedule":"once", "status":ouro_arc::TASK_WATCHING, "enabled":true, "one_shot":true}),
+    )
+    .unwrap();
+    arc.put_record(
+        ouro_arc::KIND_JOB_MONITORS,
+        "crew",
+        &json!({"job_id":"crew-job", "command":"wait", "cwd":"/", "wake_on":"exit",
+            "expires_at_ms":T1430 + 60 * MIN, "max_wakes":1, "done":false}),
+    )
+    .unwrap();
+    let mut boards = Vec::new();
+    for ending in ["\n", "\r\n", "\n"] {
+        let raw = "---\nstatus: processing\n---\n## Steps\n\n\
+            | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
+            | book | - | - | delivered | receipt-42 |\n\
+            | tell | book | - | pending | - |\n\
+            | past | - | - | in progress | waits for 2026-01-01 |\n\
+            | future | - | - | in progress | waits for 2030-01-01 |\n\
+            | colour | - | - | in progress | Waiting for Nora to like the colour |\n\
+            | tell-crew | - | - | pending | - |\n"
+            .replace('\n', ending);
+        write(&root, "desk/trips/boat/task.md", &raw);
+        clock.advance(1);
+        let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+        for expected in [
+            "trips/boat#book: delivered",
+            "receipt-42",
+            "check the result, then tick",
+            "trips/boat#tell: pending; nobody linked",
+            "0 done, nobody linked: #3 missing;",
+            "Check trips/boat#tell-crew",
+            "what this waited for has happened",
+            "waits for 2030-01-01",
+            "only you can tell whether its wait is over",
+        ] {
+            assert!(
+                seen.contains(expected),
+                "{ending:?}: missing {expected}: {seen}"
+            );
+        }
+        assert!(!seen.contains("coverage unknown"), "{seen}");
+        assert!(!seen.contains("some cards are unknown"), "{seen}");
+        ouro_daemon::heart::obligations::sweep(&arc, &root, T1430);
+        assert_eq!(
+            arc.get_record(ouro_arc::KIND_OBLIGATIONS, "boat")
+                .unwrap()
+                .unwrap()
+                .body,
+            ask
+        );
+        assert_eq!(
+            std::fs::read(root.join("desk/trips/boat/task.md")).unwrap(),
+            raw.as_bytes()
+        );
+        boards.push(
+            seen.lines()
+                .filter(|line| line.contains("trips/boat"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    assert_eq!(boards[0], boards[1]);
+    assert_eq!(boards[1], boards[2]);
+    println!(
+        "Synthetic now board (identical for LF, CRLF, and LF again):\n{}",
+        boards[1]
+    );
+}
+
+#[test]
 fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
@@ -1124,6 +1211,66 @@ fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch
     let seen = board();
     assert!(seen.contains("paused; nobody linked: #1 hire;"), "{seen}");
     assert!(seen.contains("0 done, paused: #1 hire;"), "{seen}");
+}
+
+#[test]
+fn a_standing_watch_is_said_to_name_no_card_only_when_it_names_none() {
+    for (prompt, names_one) in [
+        ("Call Sam about trips/open", true),
+        ("Call Sam about trips/paused", true),
+        ("Call Sam about trips/done.", true),
+        ("Call Sam about trips/archived", true),
+        ("Call Sam\nPromise-Step: boat#1", true),
+        ("Read desk/trips/_archive/open/task.md", true),
+        ("Run cat \"${D:-~/desk}/trips/open/log\"", true),
+        ("Keep an eye on trips/open… then rest", true),
+        ("看trips/船的记录", true),
+        ("Call Sam about trips/photos", false),
+        ("Run sh /work/trips/open.sh", false),
+        ("Call Sam", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let d = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::new(ManualClock::new(T1430)));
+        let arc = d.arc_store().unwrap();
+        for (card, status) in [
+            ("ferry", "processing"),
+            ("open", "processing"),
+            ("paused", "paused"),
+            ("done", "done"),
+            ("船", "done"),
+            ("_archive/archived", "done"),
+        ] {
+            let card = format!("desk/trips/{card}/task.md");
+            write(&root, &card, &format!("---\nstatus: {status}\n---\n"));
+        }
+        let ask = json!({"status":"asked", "origin":{"friendId":"friend-owner"},
+            "words":"tell Sam", "keptBy":"trips/paused", "steps":[{"step":"tell"}]});
+        arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
+            .unwrap();
+        let watch = json!({"id":"crew", "title":"Crew", "prompt":prompt, "schedule":"once",
+            "status":ouro_arc::TASK_WATCHING, "enabled":true, "one_shot":true});
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "crew", &watch)
+            .unwrap();
+        let monitor = json!({"job_id":"", "command":"", "cwd":"/", "wake_on":"event",
+            "pattern":"^crew", "expires_at_ms":T1430 + 60 * MIN, "max_wakes":3});
+        arc.put_record(ouro_arc::KIND_JOB_MONITORS, "crew", &monitor)
+            .unwrap();
+        let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+        assert!(seen.contains("trips/ferry"), "{prompt}: {seen}");
+        assert_eq!(
+            seen.contains("name no card and may cover some"),
+            !names_one,
+            "{prompt}: {seen}"
+        );
+        assert_eq!(
+            seen.contains("trips/open"),
+            !(names_one && prompt.contains("open")),
+            "{prompt}: {seen}"
+        );
+    }
 }
 
 /// On 2026-12-27, 13 of one agent's 30 open promises had a part whose wait was already over. Each
@@ -2100,9 +2247,8 @@ fn a_busy_board_keeps_every_gap_on_its_asks_line() {
         "desk/show/open-day/task.md",
         "---\nstatus: processing\n---\n",
     );
-    let d = Daemon::open(&root)
-        .unwrap()
-        .with_clock(Arc::new(ManualClock::new(T1430)));
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
     let arc = d.arc_store().unwrap();
     let mut prompt = String::from("Read show/open-day.");
     for n in 1..=24 {
@@ -2126,16 +2272,27 @@ fn a_busy_board_keeps_every_gap_on_its_asks_line() {
         24,
         "{seen}"
     );
-    assert_eq!(
-        seen.matches("task crew: #1 paint; #3 inspect").count(),
-        24,
-        "{seen}"
+    // The steps with work on them are counted, and one call says what that work is.
+    assert_eq!(seen.matches(", 2 covered; on ").count(), 24, "{seen}");
+    clock.advance(1);
+    let all = asked(
+        &d,
+        "cli:reader",
+        Trust::Family,
+        r#"/tool track_promise {"action":"list"}"#,
     );
-    // One line per ask, one for their card and a shared hint, not a line per step.
+    let all = serde_json::to_string(&all.last().unwrap().messages).unwrap();
+    assert_eq!(
+        all.matches("task crew: #1 paint; #3 inspect").count(),
+        24,
+        "{all}"
+    );
+    // One line per ask, one for their card, one for what is counted and a shared hint, not a line
+    // per step.
     let now = seen.split_once("now (your other sessions").unwrap().1;
     assert_eq!(
         now.lines().filter(|l| l.starts_with("- ")).count(),
-        26,
+        27,
         "{seen}"
     );
 }
@@ -2976,7 +3133,13 @@ fn a_refused_chat_leaves_no_retired_note_waiting_on_the_board() {
     let mut req = TurnRequest::new(&chat, "read");
     req.inbound_key = Some("refused-chat".into());
     let model = ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
-    assert_eq!(d.run_turn(&req, &model).unwrap().status, "refused");
+    for _ in 0..2 {
+        assert_eq!(d.run_turn(&req, &model).unwrap().status, "refused");
+        let told = d.telemetry().into_iter();
+        let got_ready = told.filter(|event| event.name == "turn_preparation");
+        // The one that left the note, and this one.
+        assert_eq!(got_ready.count(), 2, "asking again gets no turn ready");
+    }
     let store = d.arc_store().unwrap();
     assert_eq!(
         store
@@ -3924,10 +4087,12 @@ fn a_retried_group_turn_sees_its_own_step_but_not_an_intervening_family_limit() 
         name: None,
         participants: vec![
             Participant {
+                saved: None,
                 handle: OWNER.into(),
                 friend: Some(("Pat".into(), "friend-owner".into())),
             },
             Participant {
+                saved: None,
                 handle: PEER.into(),
                 friend: Some(("Biscuit".into(), "friend-peer".into())),
             },
@@ -4021,6 +4186,7 @@ fn a_chat_a_friend_reads_does_not_get_an_unlinked_send() {
         .unwrap();
     }
     let who = |handle: &str, id: &str| Participant {
+        saved: None,
         handle: handle.into(),
         friend: Some((id.into(), id.into())),
     };

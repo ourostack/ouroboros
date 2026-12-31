@@ -440,6 +440,7 @@ Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in
 - `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
 - `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.
 - `engine/crates/ouro-daemon/examples/told_more.rs`: `track_promise` finishing a step with less than the person was told they'd get. It has a workflow of its own: `gh workflow run told-more.yml -f rounds=10`.
+- `engine/crates/ouro-daemon/examples/many_asks.rs`: a person with 117 open asks wants all of them listed, and then the ones nobody is on. `gh workflow run moments.yml --ref <branch> -f play=many-asks -f rounds=3` plays it on the board that showed every ask in full (`before`) and on yours (`now`), and the table gives each board's length.
 - `engine/crates/ouro-daemon/examples/on_a_call.rs`: `rest` on a phone call, with the caller still talking, after a goodbye, and after a goodbye when nothing can be spoken.
 
 For the fictional shared-login check, run `gh workflow run moments.yml --ref <branch> -f play=shared-login -f rounds=10`. This selects only `shared_lookup.rs`. Each configured model chooses its first call on v2-2.0.29 (`before`) and the branch (`now`). The job summary gives the engine commit. Both use that version's real prompt and `shared_login` description with a list-only stand-in. It cannot check a transaction. These results describe each model with one tool, not the full tool set.

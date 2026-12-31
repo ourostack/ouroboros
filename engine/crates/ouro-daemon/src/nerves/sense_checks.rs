@@ -37,6 +37,7 @@ pub mod codes {
     pub const SENSE_DISCONNECTED: &str = "sense_disconnected";
     /// The sense told the daemon it is broken, or needs setting up.
     pub const SENSE_REPORTS_ERROR: &str = "sense_reports_error";
+    pub const INTAKE_BUSY: &str = "intake_busy";
     /// Replies on the sense went out with no delivery receipt.
     pub const SENSE_SENDS_UNCONFIRMED: &str = "sense_sends_unconfirmed";
     /// The latest message on a chat sense has waited too long with no reply.
@@ -246,6 +247,82 @@ fn live_entry<'a>(live: &'a Value, id: &str) -> Option<&'a Value> {
         .find(|s| s["id"].as_str() == Some(id))
 }
 
+fn oldest_turn(
+    intake: &Value,
+    sense: Option<&str>,
+    now: u64,
+    redactor: &SecretRedactor,
+) -> Option<String> {
+    let (started, turn) = intake["turns"]
+        .as_array()?
+        .iter()
+        .filter(|t| sense.is_none_or(|id| t["sense"] == id))
+        .filter_map(|t| Some((t["started_ms"].as_u64()?, t)))
+        .filter(|(started, t)| {
+            sense.is_none()
+                || (now.saturating_sub(*started) >= UNANSWERED_AFTER_MS
+                    && (t["joined"].as_u64() > Some(0) || t["queued"].as_u64() > Some(0)))
+        })
+        .min_by_key(|(started, _)| *started)?;
+    Some(format!(
+        "; {} running for {} ({} joined, {} waiting)",
+        redactor.redact(turn["session"].as_str()?),
+        age(now.saturating_sub(started)),
+        turn["joined"],
+        turn["queued"]
+    ))
+}
+
+/// The chats of one sense with no room for more from people the agent doesn't know, whether any
+/// of what waits there waits for a turn here, and whether any is kept for another copy of the
+/// agent.
+fn crowded(refused: &Value, now: u64, redactor: &SecretRedactor) -> Option<(String, bool, bool)> {
+    let mut chats: Vec<_> = refused["chats"].as_array()?.iter().collect();
+    chats.sort_by_key(|chat| chat["since_ms"].as_u64());
+    let since = |chat: &Value, name: &str| Some(age(now.saturating_sub(chat[name].as_u64()?)));
+    let held = |chat: &Value| chat["held"].as_u64().unwrap_or(0);
+    let here = |chat: &Value| chat["waiting"].as_u64().unwrap_or(0) > held(chat);
+    let first = chats.first()?;
+    let turn = match since(first, "started_ms") {
+        Some(age) => format!("behind a turn running for {age}"),
+        None => "for a turn".into(),
+    };
+    let other = "to see whether another copy of the agent answers";
+    let behind = match held(first) {
+        0 => format!(" {turn}"),
+        _ if !here(first) => format!(" {other}"),
+        n => format!(" ({n} {other}, the rest {turn})"),
+    };
+    let more: u64 = (chats[1..].iter())
+        .filter_map(|c| c["count"].as_u64())
+        .sum();
+    // What some wait for in the other chats and none here does.
+    let too = if held(first) == 0 && chats.iter().any(|c| held(c) > 0) {
+        format!(", where some wait {other}")
+    } else if !here(first) && chats.iter().any(|c| here(c)) {
+        ", where some wait for a turn".into()
+    } else {
+        String::new()
+    };
+    let others = match chats.len() - 1 {
+        0 => String::new(),
+        1 => format!(", and {more} in 1 more chat{too}"),
+        n => format!(", and {more} in {n} more chats{too}"),
+    };
+    let says = format!(
+        "{} busy for {}: {} messages from people it doesn't know waiting{behind}, {} more refused{others}; those from people it knows are kept",
+        redactor.redact(first["chat"].as_str()?),
+        since(first, "since_ms")?,
+        first["waiting"],
+        first["count"],
+    );
+    let (queued, kept) = (
+        chats.iter().any(|c| here(c)),
+        chats.iter().any(|c| held(c) > 0),
+    );
+    Some((says, queued, kept))
+}
+
 fn verdict(
     id: &str,
     live: Option<&Value>,
@@ -308,10 +385,12 @@ fn verdict(
             RepairActor::AgentRunnable,
         );
     }
+    let intake = &live["intake"];
+    let running = oldest_turn(intake, Some(id), now_ms, redactor).unwrap_or_default();
     if activity.unconfirmed_sends > 0 {
         return red(
             format!(
-                "{} repl{} sent with no delivery receipt, so people may not have them",
+                "{} repl{} sent with no delivery receipt, so people may not have them{running}",
                 activity.unconfirmed_sends,
                 if activity.unconfirmed_sends == 1 {
                     "y was"
@@ -327,6 +406,57 @@ fn verdict(
                     "read sense-{id}'s log for the failed sends, fix the cause, and resend what didn't arrive"
                 )
             },
+            RepairActor::AgentRunnable,
+        );
+    }
+    let turned_away = &intake["refused_on"][id];
+    let crowded = crowded(turned_away, now_ms, redactor);
+    let full = intake["since_ms"].as_u64().map(|since| {
+        format!(
+            "daemon busy for {}: {} turns running, {} chats waiting, {} messages from people it doesn't know refused; those from people it knows are kept",
+            age(now_ms.saturating_sub(since)),
+            intake["running"],
+            intake["waiting"],
+            // This sense's own. A daemon that doesn't count by sense has only the total.
+            match intake.get("refused_on") {
+                Some(_) => turned_away["count"].as_u64().unwrap_or(0),
+                None => intake["refused"].as_u64().unwrap_or(0),
+            }
+        )
+    });
+    // Every credit in use for a moment is ordinary; a message turned away is not.
+    let window = &entry["health"]["inbound_busy"];
+    let refusing = window["since_ms"]
+        .as_u64()
+        .filter(|_| window["refused"].as_u64() > Some(0));
+    let busy = match refusing {
+        Some(since) => Some(format!(
+            "busy for {}: {} inbound messages awaiting acknowledgement, {} refused",
+            age(now_ms.saturating_sub(since)),
+            window["inflight"],
+            window["refused"]
+        )),
+        None => (full.clone()).filter(|_| id == "a2a" || turned_away["count"].as_u64() > Some(0)),
+    };
+    let turn = || oldest_turn(intake, None, now_ms, redactor).unwrap_or_default();
+    let busy = busy.map(|says| says + &turn());
+    // Nothing here is slow when all that waits is kept for another copy of the agent.
+    let (queued, kept) =
+        (crowded.as_ref()).map_or((false, false), |(_, queued, kept)| (*queued, *kept));
+    let mut fix = Vec::new();
+    if busy.is_some() || queued {
+        fix.push("check running turns with `ouro-v2 status`; run `ouro-v2 doctor` again when capacity returns");
+    }
+    if kept {
+        fix.push("run `ouro-v2 doctor` on the agent's other computers, where the messages kept for another copy may be answered; this one takes them if the others stay silent");
+    }
+    let crowded = crowded.map(|(says, ..)| says);
+    let busy: Vec<_> = busy.into_iter().chain(crowded.clone()).collect();
+    if !busy.is_empty() {
+        return red(
+            busy.join("; "),
+            codes::INTAKE_BUSY,
+            fix.join(". Also "),
             RepairActor::AgentRunnable,
         );
     }
@@ -350,8 +480,9 @@ fn verdict(
     {
         return red(
             format!(
-                "the latest message came in {} ago and has no reply; {turn}",
-                age(waited.unwrap_or(0))
+                "the latest message came in {} ago and has no reply; {turn}{running}{}",
+                age(waited.unwrap_or(0)),
+                (full.or(crowded).map(|why| format!("; {why}"))).unwrap_or_default()
             ),
             codes::SENSE_MESSAGE_UNANSWERED,
             "read the turn in the daemon's log (`ouro-v2 status` shows what's running), fix what stopped it, and answer the person".into(),
@@ -359,6 +490,7 @@ fn verdict(
         );
     }
     let mut says = connected_says(&activity, now_ms);
+    says += &running;
     if let Some(detail) = entry["health"]["detail"].as_str() {
         says += &format!("; {}", redactor.redact(detail));
     }
@@ -857,6 +989,142 @@ mod tests {
         );
         assert_eq!(moved[0].says, "runs on other, not here");
         assert!(moved[0].to_json()["incoming"].is_null());
+    }
+
+    #[test]
+    fn busy_names_the_running_chat_and_clears_without_another_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"a2a": {"enabled":true}}));
+        let (_, db) = store(&b);
+        let mut l = live(json!([connected("a2a")]), false);
+        l["intake"] = json!({"since_ms": NOW - 2 * MIN, "running": 2, "refused": 3,
+            "waiting": 1, "turns": [{"sense":"a2a", "session":"a2a:example",
+                "started_ms": NOW - 180 * MIN, "joined": 100, "queued": 4}]});
+        let v = &run(&b, &db, Some(&l))[0];
+        assert!(!v.ok());
+        for text in [
+            "busy",
+            "2 min",
+            "3 messages from people it doesn't know refused",
+            "a2a:example",
+            "3 h",
+            "100 joined",
+            "4 waiting",
+        ] {
+            assert!(v.says.contains(text), "{}", v.says);
+        }
+        assert!(!v.problem.as_ref().unwrap().fix.contains("fix what sense-"));
+        l["intake"]["since_ms"] = Value::Null;
+        let v = &run(&b, &db, Some(&l))[0];
+        assert!(v.ok() && v.says.contains("100 joined"), "{}", v.says);
+        l["senses"][0]["health"]["inbound_busy"] = json!({"since_ms": NOW - MIN,
+            "refused": 7, "inflight": 8});
+        let v = &run(&b, &db, Some(&l))[0];
+        assert!(!v.ok() && v.says.contains("7 refused") && v.says.contains("8 inbound"));
+        l["senses"][0]["health"]["inbound_busy"]["refused"] = json!(0);
+        let v = &run(&b, &db, Some(&l))[0];
+        assert!(v.ok(), "nothing was turned away: {}", v.says);
+        l["senses"][0] = connected("a2a");
+        assert!(run(&b, &db, Some(&l))[0].ok());
+    }
+
+    #[test]
+    fn a_chat_with_no_room_is_named_with_its_own_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"teams": {"enabled":true}}));
+        let (_, db) = store(&b);
+        let mut l = live(json!([connected("teams")]), false);
+        let chat = |name: &str, since: u64, count: u64, started: Value, held: Value| {
+            json!({"chat": name, "since_ms": NOW - since * MIN, "count": count, "waiting": 64,
+                "started_ms": started, "held": held})
+        };
+        let hour = json!(NOW - 60 * MIN);
+        let group = chat("teams:group", 5, 1, hour.clone(), Value::Null);
+        l["intake"] = json!({"since_ms": null, "running": 2, "refused": 0, "waiting": 0,
+            "refused_on": {"teams": {"count": 0, "chats": [group]}},
+            "turns": [{"sense": "teams", "session": "teams:older",
+                "started_ms": NOW - 180 * MIN, "joined": 0, "queued": 0}]});
+        let check = |l: &Value, has: &[&str], lacks: &[&str]| {
+            let v = &run(&b, &db, Some(l))[0];
+            assert!(!v.ok(), "{}", v.says);
+            for text in has {
+                assert!(v.says.contains(text), "{text}: {}", v.says);
+            }
+            for text in lacks {
+                assert!(!v.says.contains(text), "{text}: {}", v.says);
+            }
+            v.problem.as_ref().unwrap().fix.clone()
+        };
+        let one = [
+            "teams:group busy for 5 min",
+            "64 messages",
+            "a turn running for 60 min",
+            "1 more refused;",
+        ];
+        let fix = check(&l, &one, &["teams:older", "daemon busy", "more chat"]);
+        assert!(fix.contains("ouro-v2 status"));
+
+        // Every turn busy too, with nobody refused for that.
+        l["intake"]["since_ms"] = json!(NOW - MIN);
+        check(&l, &one, &["daemon busy"]);
+        // And with some who were: each cause has its own count.
+        l["intake"]["refused"] = json!(13);
+        l["intake"]["refused_on"]["teams"]["count"] = json!(7);
+        let both = ["daemon busy for 60 s", "7 messages", "teams:older"];
+        check(&l, &[&both[..], &one[..]].concat(), &[]);
+        l["intake"]["since_ms"] = Value::Null;
+        l["intake"]["refused_on"]["teams"]["count"] = json!(0);
+
+        let louder = chat("teams:louder", 1, 40, hour, Value::Null);
+        l["intake"]["refused_on"]["teams"]["chats"] = json!([louder, group]);
+        check(
+            &l,
+            &["teams:group", "1 more refused, and 40 in 1 more chat"],
+            &[],
+        );
+
+        // Kept for another copy of the agent: no turn here has anything to do with it, even
+        // while one is running.
+        for started in [Value::Null, json!(NOW - 60 * MIN)] {
+            let kept = chat("teams:group", 5, 1, started, json!(64));
+            l["intake"]["refused_on"]["teams"]["chats"] = json!([kept]);
+            let fix = check(&l, &["another copy of the agent"], &["running for"]);
+            assert!(fix.contains("other computers") && !fix.contains("status"));
+        }
+        // One chat of each, in either order: the text gives both causes the advice covers.
+        let queued = |since| chat("teams:queued", since, 2, json!(NOW - 60 * MIN), json!(0));
+        let kept = |since| chat("teams:kept", since, 40, Value::Null, json!(64));
+        for (chats, says) in [
+            (
+                json!([queued(9), kept(5)]),
+                [
+                    "waiting behind a turn running for 60 min",
+                    "40 in 1 more chat, where some wait to see whether another copy",
+                ],
+            ),
+            (
+                json!([queued(5), kept(9)]),
+                [
+                    "waiting to see whether another copy",
+                    "2 in 1 more chat, where some wait for a turn;",
+                ],
+            ),
+        ] {
+            l["intake"]["refused_on"]["teams"]["chats"] = chats;
+            let fix = check(&l, &says, &[]);
+            assert!(fix.contains("other computers") && fix.contains("status"));
+        }
+        // Some of each in one chat.
+        let some = chat("teams:group", 5, 1, json!(NOW - 60 * MIN), json!(63));
+        l["intake"]["refused_on"]["teams"]["chats"] = json!([some]);
+        let both = [
+            "(63 to see whether another copy of the agent answers, the rest behind a turn running for 60 min)",
+        ];
+        let fix = check(&l, &both, &[]);
+        assert!(fix.contains("other computers") && fix.contains("status"));
+
+        l["intake"]["refused_on"] = json!({"a2a": l["intake"]["refused_on"]["teams"]});
+        assert!(run(&b, &db, Some(&l))[0].ok(), "another sense's refusals");
     }
 
     #[test]

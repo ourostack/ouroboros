@@ -85,6 +85,15 @@ pub struct SealedKeyStore {
     still_plaintext: Mutex<Option<String>>,
 }
 
+struct SealedDirectoryLock(std::fs::File);
+
+impl Drop for SealedDirectoryLock {
+    fn drop(&mut self) {
+        // A fork can retain a copy after the key-store operation returns.
+        let _ = self.0.unlock();
+    }
+}
+
 impl SealedKeyStore {
     pub(super) fn new(dir: PathBuf) -> Self {
         Self::with_machine_id(dir, Box::new(host_machine_id))
@@ -214,10 +223,10 @@ impl SealedKeyStore {
 
     /// Held while a key is read and perhaps moved, so two processes starting together never see
     /// it halfway. Where a folder cannot be locked, reading goes on without.
-    fn locked(&self) -> Option<std::fs::File> {
+    fn locked(&self) -> Option<SealedDirectoryLock> {
         let dir = std::fs::File::open(&self.dir).ok()?;
         dir.lock().ok()?;
-        Some(dir)
+        Some(SealedDirectoryLock(dir))
     }
 
     /// Replaces the identity's key with a new one. `hand_off` gets the old and new identities
@@ -478,6 +487,49 @@ impl A2AKeyStore for SealedKeyStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn sealed_directory_lock_releases_with_a_copied_file_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SealedKeyStore::with_machine_id(
+            dir.path().to_path_buf(),
+            Box::new(|_| Some("synthetic-machine".into())),
+        );
+        let owner = store.locked().unwrap();
+        let copy = owner.0.try_clone().unwrap();
+        let observer = std::fs::File::open(dir.path()).unwrap();
+        assert!(matches!(
+            observer.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let independent = tempfile::tempdir().unwrap();
+        let other_store = SealedKeyStore::with_machine_id(
+            independent.path().to_path_buf(),
+            Box::new(|_| Some("synthetic-other-machine".into())),
+        );
+        let other = other_store.locked().unwrap();
+        drop(other);
+        drop(owner);
+        observer.try_lock().unwrap();
+        drop(copy);
+        let contender = std::fs::File::open(dir.path()).unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        observer.unlock().unwrap();
+        // Prove release nonblockingly before asking the store for another blocking lock.
+        let successor = store.locked().unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(successor);
+        contender.try_lock().unwrap();
+        contender.unlock().unwrap();
+    }
 
     #[test]
     fn the_platform_uuid_is_read_from_ioreg_and_nothing_else_passes_for_one() {

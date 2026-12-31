@@ -57,7 +57,7 @@ impl Chat {
             FnRunner::new(move |req, _| {
                 s.lock().unwrap().push(req.text.clone());
                 g.lock().unwrap().push(req.group.clone());
-                TurnReply::Text(reply.into())
+                TurnReply::from_text(reply.into())
             }),
             |cfg| {
                 cfg.senses.push(SenseBinding::new(
@@ -492,10 +492,12 @@ fn a_group_message_tells_the_turn_who_is_in_the_chat() {
                 name: Some("Dinner".into()),
                 participants: vec![
                     Participant {
+                        saved: None,
                         handle: "dana-ext".into(),
                         friend: Some(("dana".into(), "dana".into())),
                     },
                     Participant {
+                        saved: None,
                         handle: "+15550102204".into(),
                         friend: None,
                     },

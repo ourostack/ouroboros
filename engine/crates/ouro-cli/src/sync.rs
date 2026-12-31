@@ -187,6 +187,39 @@ const CHANGED_HERE: &str = "changed here, deleted there";
 const CHANGED_THERE: &str = "deleted here, changed there";
 const CHANGED_BOTH: &str = "changed on both sides";
 
+fn habit_without_last_run(text: &str) -> Option<(Value, Option<u64>)> {
+    let mut body: Value = serde_json::from_str(text).ok()?;
+    let object = body.as_object_mut()?;
+    let mut times = Vec::new();
+    for key in ["lastRun", "last_run"] {
+        if let Some(value) = object.get_mut(key) {
+            times.push(std::mem::replace(value, Value::Null));
+        }
+    }
+    if let Some(frontmatter) = object.get_mut("frontmatter").and_then(Value::as_object_mut) {
+        for key in ["lastRun", "last_run"] {
+            if let Some(value) = frontmatter.get_mut(key) {
+                times.push(std::mem::replace(value, Value::Null));
+            }
+        }
+    }
+    let mut last = None;
+    for time in times {
+        if time.is_null() {
+            continue;
+        }
+        let ms = time.as_u64().or_else(|| {
+            time.as_str()
+                .and_then(|s| ouro_arc::parse_iso8601_utc_ms(s).ok())
+        })?;
+        if last.is_some_and(|previous| previous != ms) {
+            return None;
+        }
+        last = Some(ms);
+    }
+    Some((body, last))
+}
+
 struct Repo<'a> {
     root: &'a Path,
     to: &'a Settings,
@@ -1063,6 +1096,51 @@ impl Repo<'_> {
         )))
     }
 
+    /// Resolve only snapshots whose entire difference is a valid last-run time.
+    fn habit_entries(
+        &self,
+        ours: &str,
+        theirs: &str,
+        clashes: &[Clash],
+    ) -> Result<Vec<(String, String)>, String> {
+        let mut entries = Vec::new();
+        for (path, what) in clashes {
+            let Some(name) = path.strip_prefix("arc/habits/") else {
+                continue;
+            };
+            if *what != CHANGED_BOTH || !name.ends_with(".json") {
+                continue;
+            }
+            let (Some(here), Some(there)) = (self.entry(ours, path)?, self.entry(theirs, path)?)
+            else {
+                continue;
+            };
+            let (Some((mode, left)), Some((other_mode, right))) =
+                (here.split_once(' '), there.split_once(' '))
+            else {
+                continue;
+            };
+            if mode != other_mode || !["100644", "100755"].contains(&mode) {
+                continue;
+            }
+            let left = self.git(&["cat-file", "blob", left])?;
+            let right = self.git(&["cat-file", "blob", right])?;
+            let (Some((left, left_time)), Some((right, right_time))) = (
+                habit_without_last_run(&left),
+                habit_without_last_run(&right),
+            ) else {
+                continue;
+            };
+            if left == right && (left_time.is_some() || right_time.is_some()) {
+                entries.push((
+                    path.clone(),
+                    if left_time >= right_time { here } else { there },
+                ));
+            }
+        }
+        Ok(entries)
+    }
+
     /// `merged_tree`, with only the clashes that a person has to settle. A file under `arc/` that
     /// one side deleted and the other changed needs nobody. The merge keeps it, as git does: a
     /// machine deletes only its own export of a record it no longer has, and the change is the
@@ -1080,10 +1158,24 @@ impl Repo<'_> {
         let settle = |how: &str| {
             let merged = left(self.merged_tree(ours, theirs, how)?);
             // Git makes this merge too, so a clash it named no file for still shows.
-            match self.caught_up(ours, theirs, &merged.1)? {
-                Some((ours, theirs)) => self.merged_tree(&ours, &theirs, how).map(left),
-                None => Ok(merged),
+            let (ours, theirs, merged) = match self.caught_up(ours, theirs, &merged.1)? {
+                Some((ours, theirs)) => {
+                    let merged = left(self.merged_tree(&ours, &theirs, how)?);
+                    (ours, theirs, merged)
+                }
+                None => (ours.to_string(), theirs.to_string(), merged),
+            };
+            let entries = self.habit_entries(&ours, &theirs, &merged.1)?;
+            if entries.is_empty() {
+                return Ok(merged);
             }
+            let entries: Vec<(&str, String)> = entries
+                .iter()
+                .map(|(p, e)| (p.as_str(), e.clone()))
+                .collect();
+            let ours = self.with_entries(&ours, &entries)?;
+            let theirs = self.with_entries(&theirs, &entries)?;
+            self.merged_tree(&ours, &theirs, how).map(left)
         };
         let merged = settle("-Xfind-renames")?;
         // Records look alike, so git can take one deleted and another added for a rename.
@@ -3422,6 +3514,74 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
             waits_at("merge --quiet", NOTHING, true);
         }
 
+        /// Commits held.md after git's merge has read the branch and before it reads the index, so
+        /// that the merge writes its files over that commit's index. `after` runs when it has ended.
+        fn commits_inside_the_merge(after: &str) -> Option<World> {
+            // Git opens this file for the branch's commit, and waits there until the pipe closes.
+            // The step after the merge keeps the index it left.
+            let action = format!(
+                r#"case " $* " in
+*" merge --quiet "*) test -e state/index || {{
+ cp .git/index .git/next-index
+ echo held > held.md
+ GIT_INDEX_FILE="$PWD/.git/next-index" git add held.md
+ tree=$(GIT_INDEX_FILE="$PWD/.git/next-index" git write-tree)
+ held=$(git -c user.name=h -c user.email=h@x commit-tree "$tree" -p HEAD -m held)
+ echo "$held" > state/held
+ mkdir -p .git/info; mkfifo .git/info/grafts
+ (exec 3> .git/info/grafts
+  mv .git/info/grafts state/pipe
+  git update-ref refs/heads/main "$held"
+  mv .git/next-index .git/index) >/dev/null 2>&1 &
+ }} ;;
+*) test ! -e state/pipe || test -e state/index || {{ cp .git/index state/index
+ {after}
+ }} ;;
+esac"#
+            );
+            if !with_git(r#"-C /"*"/twin.ouro"#, &action) {
+                return None;
+            }
+            let w = World::new();
+            w.diverge();
+            let synced = w.sync();
+            // A merge that never opened the pipe leaves the commit's shell waiting: let it end.
+            w.sh(
+                "cd twin.ouro && if test -p .git/info/grafts; then sleep 1 <> .git/info/grafts; fi",
+            );
+            // Without both in the index, the commit didn't land where this test means it to.
+            let left = "cd twin.ouro && GIT_INDEX_FILE=state/index git show :held.md :b.md";
+            assert_eq!(w.sh(left), "held\nremote");
+            assert!(synced, "{:?}", w.line());
+            w.sh("git -C remote.git merge-base --is-ancestor \"$(cat twin.ouro/state/held)\" main");
+            assert_eq!(w.sh("git -C remote.git show main:held.md"), "held");
+            assert_eq!(w.sh("git -C remote.git show main:diary.md"), "local");
+            assert_eq!(w.sh("git -C remote.git show main:b.md"), "remote");
+            assert!(!w.bundle().join(INTERRUPTED).exists());
+            Some(w)
+        }
+
+        #[test]
+        fn a_commit_between_the_merges_looks_at_the_branch_and_the_index_reaches_the_remote_too() {
+            if let Some(w) = commits_inside_the_merge("") {
+                assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+            }
+        }
+
+        #[test]
+        fn files_written_after_such_a_merge_are_kept_and_sync_in_the_next_pass() {
+            let edits = "echo edit >> z.md; echo note > note.md";
+            if let Some(w) = commits_inside_the_merge(edits) {
+                assert_eq!(w.sh("cd twin.ouro && cat z.md note.md"), "base\nedit\nnote");
+                assert_eq!(w.sh("git -C remote.git show main:z.md"), "base");
+                assert_eq!(w.sh("git -C remote.git ls-tree main note.md"), "");
+                assert!(w.sync(), "{:?}", w.line());
+                assert_eq!(w.sh("git -C remote.git show main:z.md"), "base\nedit");
+                assert_eq!(w.sh("git -C remote.git show main:note.md"), "note");
+                assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+            }
+        }
+
         #[test]
         fn a_held_index_does_not_stop_sync_after_a_refused_merge() {
             waits_at("reset --quiet", REFUSED, false);
@@ -3728,6 +3888,178 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
         assert_eq!(w.sh("cat twin.ouro/theirs.md"), "theirs");
         let there = w.sh("git -C remote.git ls-tree --name-only main");
         assert!(there.contains("ours.md") && there.contains("theirs.md"));
+    }
+
+    fn habit(w: &World, copy: &str, last: &str, cadence: &str, words: &str) {
+        let dir = w.dir.path().join(copy).join("arc/habits");
+        fs::create_dir_all(&dir).unwrap();
+        let body = json!({
+            "id": "heartbeat", "file": "heartbeat.md", "source": "habits/heartbeat.md",
+            "title": "Heartbeat", "cadence": cadence, "status": null,
+            "lastRun": last, "frontmatter": {
+                "title": "Heartbeat", "cadence": cadence
+            }, "body": words
+        });
+        fs::write(
+            dir.join("heartbeat.json"),
+            format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
+        )
+        .unwrap();
+    }
+
+    fn sync_other(w: &World) -> bool {
+        let root = w.dir.path().join("other");
+        fs::create_dir_all(root.join("state")).unwrap();
+        let mut to = settings(&root).unwrap();
+        to.machine = Some("there".into());
+        sync(&root, &to, &AtomicBool::new(false))
+    }
+
+    #[test]
+    fn independently_started_agents_sync_their_first_heartbeat() {
+        let w = World::new();
+        habit(&w, "twin.ouro", "2026-01-01T00:00:01Z", "30m", "Check in.");
+        habit(&w, "other", "2026-01-01T00:00:02Z", "30m", "Check in.");
+        assert!(w.sync(), "{:?}", w.line());
+        assert!(
+            sync_other(&w),
+            "{:?}",
+            report(&w.dir.path().join("other"), SystemClock.now_ms())
+        );
+        assert!(w.sync(), "{:?}", w.line());
+        let remote = w.sh("git -C remote.git show main:arc/habits/heartbeat.json");
+        let record: Value = serde_json::from_str(&remote).unwrap();
+        assert_eq!(record["lastRun"], "2026-01-01T00:00:02Z");
+        assert!(record["frontmatter"].get("lastRun").is_none());
+        w.sh("echo later > other/desk.md");
+        assert!(sync_other(&w));
+        assert!(w.sync());
+        assert_eq!(w.sh("cat twin.ouro/desk.md"), "later");
+        assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+        assert_eq!(w.sh("git -C other status --porcelain"), "");
+    }
+
+    #[test]
+    fn established_agents_sync_different_last_run_times() {
+        let w = World::new();
+        habit(&w, "twin.ouro", "2026-01-01T00:00:00Z", "30m", "Check in.");
+        assert!(w.sync());
+        assert!(sync_other(&w));
+        habit(&w, "twin.ouro", "2026-01-01T00:00:05Z", "30m", "Check in.");
+        habit(&w, "other", "2026-01-01T00:00:04Z", "30m", "Check in.");
+        assert!(w.sync());
+        assert!(
+            sync_other(&w),
+            "{:?}",
+            report(&w.dir.path().join("other"), SystemClock.now_ms())
+        );
+        assert!(w.sync());
+        let remote = w.sh("git -C remote.git show main:arc/habits/heartbeat.json");
+        let record: Value = serde_json::from_str(&remote).unwrap();
+        assert_eq!(record["lastRun"], "2026-01-01T00:00:05Z");
+    }
+
+    #[test]
+    fn a_habit_with_a_tilde_in_its_name_syncs_too() {
+        let w = World::new();
+        for (copy, last) in [
+            ("twin.ouro", "2026-01-01T00:00:01Z"),
+            ("other", "2026-01-01T00:00:02Z"),
+        ] {
+            habit(&w, copy, last, "30m", "Check in.");
+            let dir = w.dir.path().join(copy).join("arc/habits");
+            let text = fs::read_to_string(dir.join("heartbeat.json"))
+                .unwrap()
+                .replace("heartbeat", "pulse~daily");
+            fs::remove_file(dir.join("heartbeat.json")).unwrap();
+            fs::write(dir.join("pulse~daily.json"), text).unwrap();
+        }
+        assert!(w.sync());
+        assert!(sync_other(&w));
+        let remote = w.sh("git -C remote.git show main:arc/habits/pulse~daily.json");
+        let record: Value = serde_json::from_str(&remote).unwrap();
+        assert_eq!(record["lastRun"], "2026-01-01T00:00:02Z");
+    }
+
+    #[test]
+    fn invalid_or_disagreeing_run_times_are_not_discarded() {
+        assert!(habit_without_last_run(r#"{"lastRun":"invalid"}"#).is_none());
+        assert!(
+            habit_without_last_run(
+                r#"{"lastRun":"2026-01-01T00:00:01Z","frontmatter":{"lastRun":"2026-01-01T00:00:02Z"}}"#
+            )
+            .is_none()
+        );
+        let (body, time) = habit_without_last_run(
+            r#"{"last_run":1767225600000,"frontmatter":{"last_run":"2026-01-01T00:00:00Z"},"body":"Keep this"}"#,
+        )
+        .unwrap();
+        assert_eq!(time, Some(1767225600000));
+        assert_eq!(body["body"], "Keep this");
+        assert!(body["last_run"].is_null());
+        assert!(body["frontmatter"]["last_run"].is_null());
+        let (top, _) =
+            habit_without_last_run(r#"{"lastRun":"2026-01-01T00:00:00Z","frontmatter":{}}"#)
+                .unwrap();
+        let (nested, _) =
+            habit_without_last_run(r#"{"frontmatter":{"lastRun":"2026-01-01T00:00:00Z"}}"#)
+                .unwrap();
+        assert_ne!(top, nested);
+    }
+
+    #[test]
+    fn a_habit_never_hides_an_unrelated_conflict() {
+        for last in ["invalid", "2026-01-01T00:00:01Z"] {
+            let w = World::new();
+            habit(&w, "twin.ouro", last, "30m", "Check in.");
+            habit(&w, "other", "2026-01-01T00:00:02Z", "30m", "Check in.");
+            w.sh("echo mine > twin.ouro/note.md; echo theirs > other/note.md");
+            assert!(sync_other(&w));
+            assert!(!w.sync());
+            let said = w.line().1;
+            assert_eq!(
+                said.contains("`arc/habits/heartbeat.json`"),
+                last == "invalid",
+                "{said}"
+            );
+            assert!(said.contains("`note.md` (changed on both sides)"), "{said}");
+        }
+    }
+
+    #[test]
+    fn different_habit_words_or_cadence_still_conflict() {
+        for ((here_cadence, here_words), (there_cadence, there_words)) in [
+            (("15m", "Check in."), ("60m", "Check in.")),
+            (("30m", "Look here."), ("30m", "Look there.")),
+        ] {
+            let w = World::new();
+            habit(&w, "twin.ouro", "2026-01-01T00:00:00Z", "30m", "Check in.");
+            assert!(w.sync());
+            assert!(sync_other(&w));
+            habit(
+                &w,
+                "twin.ouro",
+                "2026-01-01T00:00:01Z",
+                here_cadence,
+                here_words,
+            );
+            habit(
+                &w,
+                "other",
+                "2026-01-01T00:00:02Z",
+                there_cadence,
+                there_words,
+            );
+            assert!(sync_other(&w));
+            assert!(!w.sync());
+            assert!(
+                w.line()
+                    .1
+                    .contains("`arc/habits/heartbeat.json` (changed on both sides)"),
+                "{:?}",
+                w.line()
+            );
+        }
     }
 
     #[test]

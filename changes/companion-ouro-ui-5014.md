@@ -1,0 +1,1 @@
+The Windows companion app no longer shows a "…" button beside each conversation that did nothing when pressed. It now uses `Ouro.UI.Windows` 0.22.2. To get it, build the app again from the repository.

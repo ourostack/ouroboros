@@ -88,7 +88,7 @@ impl ClientHandler for LaneSampler {
     }
 
     fn create_message(&self, params: &Value) -> Result<Value, RpcError> {
-        let request = sampling_request(params, &self.model)?;
+        let mut request = sampling_request(params, &self.model)?;
         let executor = self
             .lanes
             .lock()
@@ -98,10 +98,18 @@ impl ClientHandler for LaneSampler {
             .ok_or_else(|| {
                 RpcError::new(-1, "the agent's model is not ready yet; ask again shortly")
             })?;
-        let response = executor
-            .complete(&request, &CancelToken::new())
-            .and_then(ouro_core::collect_response)
-            .map_err(|e| RpcError::new(-1, format!("the agent's inner lane failed: {e}")))?;
+        let ask = |request: &ouro_core::ModelRequest| {
+            executor
+                .complete(request, &CancelToken::new())
+                .and_then(ouro_core::collect_response)
+        };
+        let mut answer = ask(&request);
+        if let Err(ouro_core::ModelError::RefusedForNow { fallback, .. }) = &answer {
+            request.fallback = Some(fallback.clone());
+            answer = ask(&request);
+        }
+        let response =
+            answer.map_err(|e| RpcError::new(-1, format!("the agent's inner lane failed: {e}")))?;
         let stop = match &response.stop {
             StopReason::EndTurn => "endTurn",
             StopReason::ToolUse => "toolUse",
@@ -111,7 +119,7 @@ impl ClientHandler for LaneSampler {
         Ok(json!({
             "role": "assistant",
             "content": {"type": "text", "text": response.text()},
-            "model": self.model,
+            "model": request.fallback.map_or_else(|| self.model.clone(), |f| f.to),
             "stopReason": stop,
         }))
     }

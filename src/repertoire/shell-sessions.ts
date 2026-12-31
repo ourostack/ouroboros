@@ -2,6 +2,8 @@ import { spawn, type ChildProcess } from "child_process"
 import { randomUUID } from "crypto"
 import { emitNervesEvent } from "../nerves/runtime"
 import { valueHider } from "./hidden-values"
+import { commandStarted, commandsHaveEnded } from "./running-commands"
+import { groupRemains, inLaunchdJob, stopProcessTree } from "./stop-process-tree"
 import { TOOL_MAX_CHARS } from "./tool-limits"
 
 export interface ShellSession {
@@ -25,6 +27,8 @@ interface LiveSession {
 
 const sessions = new Map<string, LiveSession>()
 const MAX_OUTPUT_LINES = 200
+// 1 s: Claude 2026-12-29, soon enough that a number just freed isn't another program's yet; guess, not measured
+const LOOK_AGAIN_MS = 1_000
 
 /** The end of a line too long to keep, such as a progress bar's. Saved keys are hidden first, since the cut could leave half of one. */
 function lineTail(text: string, owner: ShellSessionOwner): string {
@@ -34,10 +38,16 @@ function lineTail(text: string, owner: ShellSessionOwner): string {
 
 /** Runs in `cwd` when given, else in the owner's home. */
 export function spawnBackgroundShell(command: string, owner: ShellSessionOwner, env?: NodeJS.ProcessEnv, cwd?: string): ShellSession {
+  if (commandsHaveEnded()) throw new Error("the command did not start because Ouro is stopping")
   const id = randomUUID()
-  const proc = spawn("sh", ["-c", command], {
+  // A group of its own lets us find what the command leaves running. In launchd's job it stays in ours, which launchd
+  // clears even after a crash.
+  const grouped = process.platform !== "win32" && !inLaunchdJob()
+  // A shell around the command's own leads the group, for the reason `runTurnCommand` gives.
+  const proc = spawn("sh", grouped ? ["-c", 'sh -c "$1"; exit $?', "sh", command] : ["-c", command], {
     cwd: cwd ?? owner.agentRoot,
     env,
+    detached: grouped,
     stdio: ["pipe", "pipe", "pipe"],
   })
 
@@ -53,6 +63,30 @@ export function spawnBackgroundShell(command: string, owner: ShellSessionOwner, 
       startedAt: Date.now(),
     },
     lines: [],
+  }
+
+  if (proc.pid) {
+    const pid = proc.pid
+    let stopping = false
+    let look: NodeJS.Timeout | undefined
+    const over = (): void => {
+      clearInterval(look)
+      commandOver()
+    }
+    const commandOver = commandStarted(pid, () => {
+      stopping = true
+      stopProcessTree(pid).catch((error: unknown) => {
+        emitNervesEvent({ level: "warn", component: "repertoire", event: "repertoire.shell.background_left", message: "could not end a background command as this process stops", meta: { id, pid, error: String(error) } })
+      }).finally(over)
+    })
+    // `server &` ends its shell at once and runs on, and may write to a file, so its output tells nothing. The number
+    // stays the group's while anything is in it. After that it may become another program's, so nothing is stopped by it.
+    proc.once("exit", () => {
+      if (stopping) return
+      if (!grouped || !groupRemains(pid)) return over()
+      look = setInterval(() => { if (!stopping && !groupRemains(pid)) over() }, LOOK_AGAIN_MS)
+      look.unref()
+    })
   }
 
   // Each stream's line that hasn't ended yet. A line can arrive in two pieces, and a saved key split over two lines isn't recognised.

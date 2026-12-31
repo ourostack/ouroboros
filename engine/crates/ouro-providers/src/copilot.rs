@@ -881,25 +881,16 @@ fn is_auth_rejected(err: &ModelError) -> bool {
     matches!(err, ModelError::SignInRefused { .. })
 }
 
-impl ModelExecutor for CopilotProvider {
-    fn cached_token_expiry_ms(&self) -> Option<u64> {
-        match self.session.lock().ok()?.as_ref()? {
-            CachedSession::Exchanged(token) => token.reported_expiry_ms,
-            CachedSession::Direct { .. } => None,
-        }
-    }
-
-    fn complete(
-        &self,
-        request: &ModelRequest,
-        cancel: &CancelToken,
-    ) -> Result<ModelStream, ModelError> {
+impl CopilotProvider {
+    fn ask(&self, request: &ModelRequest, cancel: &CancelToken) -> Result<ModelStream, ModelError> {
         if cancel.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
         let session = self.resolve_session_internal(false)?;
         // A cached listing error is not a completion rejection that a fresh bearer can retry.
-        let info = self.catalog.routing_info(&request.model)?;
+        let info = self
+            .catalog
+            .routing_info(&request.model, request.beside_another)?;
         let dispatch =
             |bearer: &str, base: &str| self.dispatch(request, cancel, bearer, base, &info);
         match session {
@@ -932,5 +923,25 @@ impl ModelExecutor for CopilotProvider {
                 Ok(stream)
             }
         }
+    }
+}
+
+impl ModelExecutor for CopilotProvider {
+    fn cached_token_expiry_ms(&self) -> Option<u64> {
+        match self.session.lock().ok()?.as_ref()? {
+            CachedSession::Exchanged(token) => token.reported_expiry_ms,
+            CachedSession::Direct { .. } => None,
+        }
+    }
+
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let request = &*request.for_its_fallback()?;
+        let answer = self.ask(request, cancel);
+        let offered = self.catalog.known_ids();
+        crate::refusal_fallback::naming_fallback(answer, &request.model, offered)
     }
 }

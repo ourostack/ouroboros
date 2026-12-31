@@ -184,6 +184,10 @@ pub fn handle_realtime_event(
             }
             RealtimeEventOutcome::Noop
         }
+        "input_audio_buffer.speech_stopped" => {
+            handler.on_caller_stopped(call_id);
+            RealtimeEventOutcome::Noop
+        }
         "conversation.item.input_audio_transcription.completed" => {
             let transcript = event
                 .get("transcript")

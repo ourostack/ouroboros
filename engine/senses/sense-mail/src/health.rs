@@ -9,6 +9,8 @@
 //! The listener binds loopback addresses only, and answers a caller on this machine only: a
 //! request through a proxy or from a web page gets `403`.
 
+#![deny(clippy::disallowed_methods)]
+
 use ouro_sense_sdk::{HealthPublisher, SenseClient};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -284,10 +286,7 @@ fn serve(stream: TcpStream, peer: SocketAddr, report: &ReportSource) {
     {
         return;
     }
-    let Ok(reader) = stream.try_clone() else {
-        return;
-    };
-    let (status, body) = match read_head(reader) {
+    let (status, body) = match read_head(&stream) {
         Some(head) => answer(&head, peer, report),
         None => (400, r#"{"ok":false,"problem":"bad request"}"#.to_string()),
     };
@@ -311,7 +310,7 @@ impl Head {
     }
 }
 
-fn read_head(stream: TcpStream) -> Option<Head> {
+fn read_head(stream: &TcpStream) -> Option<Head> {
     let mut reader = BufReader::new(stream.take(MAX_HEAD_BYTES));
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;

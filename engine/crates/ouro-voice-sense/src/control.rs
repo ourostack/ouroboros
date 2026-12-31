@@ -13,10 +13,12 @@ pub const MAX_DTMF_LEN: usize = 32;
 pub enum VoiceControlCommand {
     /// Dial `to` (E.164) and, once answered, hold the call on the same media path an incoming
     /// call takes. `purpose` is why the agent is calling, handed to the turn the answer starts;
-    /// `key` makes a retried request reuse the call it already placed.
+    /// `opening` is said as soon as they've said hello, before any turn; `key` makes a retried
+    /// request reuse the call it already placed.
     VoicePlaceCall {
         to: String,
         purpose: Option<String>,
+        opening: Option<String>,
         key: Option<String>,
     },
     /// Hand the live call off to a human destination (consequential: requires host authorization).
@@ -155,6 +157,7 @@ pub fn decode_control_request(req: &ActionRequest) -> Result<VoiceControlCommand
         ActionName::VoicePlaceCall => Ok(VoiceControlCommand::VoicePlaceCall {
             to: validate_e164(require_str(&req.args, "to")?)?,
             purpose: optional_str(&req.args, "purpose"),
+            opening: optional_str(&req.args, "opening"),
             key: optional_str(&req.args, "key"),
         }),
         ActionName::VoicePass => {

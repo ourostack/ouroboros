@@ -984,7 +984,13 @@ pub fn validate_answer_against_checkpoint(
     {
         return Err(ApprovalError::DigestMismatch);
     }
-    if answer.actor_trust < checkpoint.min_approver_trust {
+    let needed = if answer.approved {
+        checkpoint.min_approver_trust
+    } else {
+        // Whoever could have asked for the call can take it back.
+        (checkpoint.min_approver_trust).min(checkpoint.asker_trust.max(Trust::Friend))
+    };
+    if answer.actor_trust < needed {
         return Err(ApprovalError::InsufficientTrust(answer.actor_trust));
     }
     Ok(())

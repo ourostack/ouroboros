@@ -292,7 +292,9 @@ pub(crate) fn exchange_error(err: ModelError) -> ModelError {
         ModelError::Unavailable(why) => ModelError::Unavailable(format!("{EXCHANGE}: {why}")),
         ModelError::Unreachable(why) => ModelError::Unreachable(format!("{EXCHANGE}: {why}")),
         ModelError::QuotaExhausted(why) => ModelError::QuotaExhausted(format!("{EXCHANGE}: {why}")),
-        ModelError::Refused(_) => ModelError::Invalid(format!("{EXCHANGE}: refused by a policy")),
+        ModelError::Refused(_) | ModelError::RefusedForNow { .. } => {
+            ModelError::Invalid(format!("{EXCHANGE}: refused by a policy"))
+        }
         ModelError::Invalid(why)
         | ModelError::InvalidRequest(why)
         | ModelError::ContextOverflow(why)
@@ -350,6 +352,15 @@ pub(crate) fn refusal(code: &str, details: &Value) -> Option<ModelError> {
     let category = if given.as_str().is_some_and(|name| !name.trim().is_empty()) {
         // Its own words never leave here, only that it named one.
         Some(named(given).unwrap_or(ModelError::UNLISTED_REFUSAL))
+    } else if details["stop_details"]
+        .get("category")
+        .is_some_and(Value::is_null)
+        && details["stop_details"]["reason"].is_null()
+        && ["refusal_reason", "category", "reason"]
+            .iter()
+            .all(|k| details[*k].is_null())
+    {
+        Some(ModelError::NO_CATEGORY)
     } else {
         [
             &details["stop_details"]["reason"],
@@ -466,6 +477,28 @@ pub fn send_checked(
     req: HttpRequest,
 ) -> Result<HttpResponse, ModelError> {
     checked(transport.send(req).map_err(map_transport_error)?)
+}
+
+/// [`send_checked`] for a request to a model, which may have worked on one it got but never
+/// answered in time.
+pub(crate) fn send_to_model(
+    transport: &dyn HttpTransport,
+    req: HttpRequest,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, ModelError> {
+    let sent = transport.send(req);
+    // 524 is Cloudflare's own 504.
+    let unknown = match &sent {
+        Ok(resp) => matches!(resp.status, 408 | 504 | 524),
+        Err(error) => !matches!(error, TransportError::Connect(_)),
+    };
+    if unknown {
+        cancel.model_broke_off(Usage::default());
+    }
+    if sent.is_ok() {
+        cancel.heard();
+    }
+    checked(sent.map_err(map_transport_error)?)
 }
 
 /// `resp` as it came (unread) for 2xx, or the error it stands for.
@@ -767,6 +800,10 @@ pub trait Decoder: Send {
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ModelError>;
     /// True once the terminal event arrived; the driver stops reading.
     fn done(&self) -> bool;
+    /// Usage already received but not emitted when the response is interrupted.
+    fn interrupted_usage(&mut self) -> Usage {
+        Usage::default()
+    }
 }
 
 pub struct DecodedStream<D: Decoder> {
@@ -780,6 +817,8 @@ pub struct DecodedStream<D: Decoder> {
     thinking: Option<AliveWhile>,
     finished: bool,
     started: bool,
+    /// Whether the model sent anything but a refusal.
+    accepted: bool,
 }
 
 impl<D: Decoder + 'static> DecodedStream<D> {
@@ -793,13 +832,27 @@ impl<D: Decoder + 'static> DecodedStream<D> {
             thinking: None,
             finished: false,
             started: false,
+            accepted: false,
         })
+    }
+
+    /// Ends a response that broke off after the model had taken the request on.
+    fn fail(&mut self, error: ModelError) {
+        self.cancel
+            .model_broke_off(self.decoder.interrupted_usage());
+        self.refused(error);
+    }
+
+    fn refused(&mut self, error: ModelError) {
+        self.finished = true;
+        self.pending.push_back(Err(error));
     }
 
     fn decode(&mut self, events: Vec<SseEvent>) {
         for ev in events {
             match self.decoder.on_event(&ev) {
                 Ok(out) => {
+                    self.accepted = true;
                     if matches!(out.last(), Some(ModelEvent::TextDelta(_))) {
                         self.thinking = None;
                     } else if self.thinking.is_none() {
@@ -808,8 +861,11 @@ impl<D: Decoder + 'static> DecodedStream<D> {
                     self.pending.extend(out.into_iter().map(Ok));
                 }
                 Err(e) => {
-                    self.pending.push_back(Err(e));
-                    self.finished = true;
+                    if self.accepted || !is_json(&ev.data) || timed_out(&e) {
+                        self.fail(e);
+                    } else {
+                        self.refused(e);
+                    }
                     return;
                 }
             }
@@ -823,14 +879,11 @@ impl<D: Decoder + 'static> DecodedStream<D> {
     fn eof(&mut self) {
         let tail = self.parser.finish();
         // A complete last event without its blank line still counts.
-        if let Some(ev) = tail.iter().find(|ev| {
-            !ev.is_done() && serde_json::from_str::<serde::de::IgnoredAny>(&ev.data).is_err()
-        }) {
-            self.finished = true;
-            self.pending.push_back(Err(ModelError::Unavailable(format!(
+        if let Some(ev) = tail.iter().find(|ev| !ev.is_done() && !is_json(&ev.data)) {
+            self.fail(ModelError::Unavailable(format!(
                 "stream ended mid-event ({})",
                 event_shape(&ev.data)
-            ))));
+            )));
             return;
         }
         self.decode(tail);
@@ -840,7 +893,7 @@ impl<D: Decoder + 'static> DecodedStream<D> {
         self.finished = true;
         match self.decoder.on_eof() {
             Ok(out) => self.pending.extend(out.into_iter().map(Ok)),
-            Err(e) => self.pending.push_back(Err(e)),
+            Err(e) => self.fail(e),
         }
     }
 }
@@ -858,14 +911,14 @@ impl<D: Decoder + 'static> Iterator for DecodedStream<D> {
                 return None;
             }
             if self.cancel.is_cancelled() {
-                self.finished = true;
-                return Some(Err(ModelError::Cancelled));
+                self.fail(ModelError::Cancelled);
+                continue;
             }
             match self.reader.read(&mut buf) {
                 Ok(0) => self.eof(),
                 Ok(n) => {
                     // A model can think for long without an event to show for it.
-                    self.cancel.beat();
+                    self.cancel.heard();
                     if !self.started
                         && let Some(first) = buf[..n].iter().find(|b| !b.is_ascii_whitespace())
                     {
@@ -887,8 +940,12 @@ impl<D: Decoder + 'static> Iterator for DecodedStream<D> {
                                 _ => None,
                             };
                             if let Some(error) = error {
-                                self.finished = true;
-                                return Some(Err(error));
+                                if timed_out(&error) {
+                                    self.fail(error);
+                                } else {
+                                    self.refused(error);
+                                }
+                                continue;
                             }
                             self.eof();
                             continue;
@@ -899,14 +956,20 @@ impl<D: Decoder + 'static> Iterator for DecodedStream<D> {
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => {
-                    self.finished = true;
-                    return Some(Err(ModelError::Unavailable(format!(
-                        "stream read failed: {e}"
-                    ))));
+                    self.fail(ModelError::Unavailable(format!("stream read failed: {e}")));
                 }
             }
         }
     }
+}
+
+/// Whether the provider gave the request to the model and stopped waiting for it.
+fn timed_out(error: &ModelError) -> bool {
+    matches!(error, ModelError::Unavailable(why) if why.starts_with("timeout_error"))
+}
+
+fn is_json(data: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(data).is_ok()
 }
 
 /// Pulls the first item so an in-stream outage (e.g. an `overloaded_error` event) surfaces as a

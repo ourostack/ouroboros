@@ -863,6 +863,7 @@ mod tests {
         req.group = Some(GroupChat {
             name: None,
             participants: vec![Participant {
+                saved: None,
                 handle: "Pat".into(),
                 friend: None,
             }],

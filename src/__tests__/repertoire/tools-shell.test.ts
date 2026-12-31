@@ -31,9 +31,9 @@ vi.mock("child_process", () => ({
 
 // stop-process-tree.test.ts covers it, with real processes.
 vi.mock("../../repertoire/stop-process-tree", () => ({
-  commandsAreLeftRunning: vi.fn(() => false),
   endWithUs: vi.fn(() => vi.fn()),
   groupRemains: vi.fn(() => true),
+  inLaunchdJob: vi.fn(() => false),
   stopProcessTree: vi.fn(async () => undefined),
 }))
 
@@ -41,7 +41,13 @@ const habitOver = vi.hoisted(() => vi.fn())
 // habit-commands.test.ts covers it, with real processes.
 vi.mock("../../repertoire/habit-commands", () => ({
   habitCommandStarted: vi.fn(() => habitOver),
-  habitCommandsHaveEnded: vi.fn(() => false),
+}))
+
+// running-commands.test.ts covers it, with real processes.
+vi.mock("../../repertoire/running-commands", () => ({
+  commandIsKept: vi.fn(() => false),
+  commandStarted: vi.fn(() => vi.fn()),
+  commandsHaveEnded: vi.fn(() => false),
 }))
 
 vi.mock("../../repertoire/skills", () => ({
@@ -105,8 +111,9 @@ import { EventEmitter } from "events"
 import { getEventListeners } from "node:events"
 import { PassThrough } from "node:stream"
 import { resetShellSessions } from "../../repertoire/shell-sessions"
-import { habitCommandStarted, habitCommandsHaveEnded } from "../../repertoire/habit-commands"
-import { commandsAreLeftRunning, endWithUs, groupRemains, stopProcessTree } from "../../repertoire/stop-process-tree"
+import { habitCommandStarted } from "../../repertoire/habit-commands"
+import { commandIsKept, commandsHaveEnded } from "../../repertoire/running-commands"
+import { endWithUs, groupRemains, stopProcessTree } from "../../repertoire/stop-process-tree"
 
 const SHELL_OWNER = { agentName: "testagent", agentRoot: "/mock/repo/testagent" }
 
@@ -115,6 +122,18 @@ function mockShellOutput(output: string) {
     queueMicrotask(() => callback(null, output, ""))
     return {}
   }) as typeof exec)
+}
+
+/** The shell a call with a context starts: it prints what `output` makes of the command, and ends well. */
+function spawnPrinting(output: (command: string) => string) {
+  vi.mocked(spawn).mockImplementation(((_file: string, args: string[]) => {
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() })
+    queueMicrotask(() => {
+      child.stdout.emit("data", Buffer.from(output(args.at(-1)!)))
+      child.emit("close", 0, null)
+    })
+    return child
+  }) as never)
 }
 
 describe("shell tool", () => {
@@ -192,6 +211,7 @@ describe("shell tool", () => {
       if (explicit) {
         await expect(execTool("shell", { command: "pwd" }, { ...SHELL_OWNER, signin: async () => undefined })).rejects.toBe(error)
         expect(exec).not.toHaveBeenCalled()
+        expect(spawn).not.toHaveBeenCalled()
       } else {
         expect(await execTool("shell", { command: "pwd" })).toBe("legacy foreground")
         expect(exec).toHaveBeenCalledWith("pwd", expect.objectContaining({ timeout: 30000 }), expect.any(Function))
@@ -199,7 +219,7 @@ describe("shell tool", () => {
     })
 
     it("keeps legacy root-only context while naming its ambient owner explicitly", async () => {
-      mockShellOutput("legacy foreground")
+      spawnPrinting(() => "legacy foreground")
       await execTool("shell", { command: "pwd" }, { signin: async () => undefined, agentRoot: "/legacy/root" })
       expect(loadAgentConfig).toHaveBeenCalledWith({ agentName: "testagent", agentRoot: "/legacy/root" })
     })
@@ -333,9 +353,9 @@ describe("shell tool", () => {
       expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
     })
 
-    it("leaves a command running when the turn ends because this process is shutting down", async () => {
+    it("leaves a command running when it outlives this process", async () => {
       const { child, controller, kill, result } = await fixture()
-      vi.mocked(commandsAreLeftRunning).mockReturnValueOnce(true)
+      vi.mocked(commandIsKept).mockReturnValueOnce(true)
       controller.abort()
       child.stdout.write("replaced it")
       child.emit("close", 0, null)
@@ -364,7 +384,7 @@ describe("shell tool", () => {
       }
 
       vi.mocked(spawn).mockClear()
-      vi.mocked(habitCommandsHaveEnded).mockReturnValueOnce(true)
+      vi.mocked(commandsHaveEnded).mockReturnValueOnce(true)
       await expect(shellToolDefinitions[0].handler({ command: "fixture" }, habit)).rejects.toThrow("did not start")
       expect(spawn).not.toHaveBeenCalled()
     })
@@ -515,11 +535,13 @@ describe("shell tool", () => {
         name: "testagent", provider: "minimax", context: { maxTokens: 80000, contextMargin: 20 },
         shell: { defaultTimeout: owner?.agentRoot === "/bundles/a.ouro" ? 47000 : 30000 },
       }) as ReturnType<typeof loadAgentConfig>)
-      mockShellOutput("owned foreground")
+      spawnPrinting(() => "owned foreground")
+      const timer = vi.spyOn(globalThis, "setTimeout")
       const owner = { agentName: "owner-a", agentRoot: "/bundles/a.ouro" }
       expect(await execTool("shell", { command: "pwd" }, { ...owner, signin: async () => undefined })).toBe("owned foreground")
       expect(loadAgentConfig).toHaveBeenCalledWith(owner)
-      expect(exec).toHaveBeenCalledWith("pwd", expect.objectContaining({ timeout: 47000 }), expect.any(Function))
+      expect(timer).toHaveBeenCalledWith(expect.any(Function), 47000)
+      timer.mockRestore()
     })
 
     it("shell tool schema includes optional background parameter", async () => {

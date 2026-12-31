@@ -148,6 +148,10 @@ impl AssembledPrompt {
             max_tokens,
             thinking: None,
             effort: None,
+            fallback: None,
+            silent_chat: None,
+            ends_turn: Default::default(),
+            beside_another: false,
         }
     }
 }

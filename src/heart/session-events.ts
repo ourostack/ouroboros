@@ -1244,6 +1244,15 @@ function createEventTime(
   }
 }
 
+/**
+ * Who the transport says this message is, for `provenance.inbound`. A Telegram message is known by its own reference.
+ * One saved without it is from a version whose answers didn't always say which message they were for.
+ */
+export function inboundProvenance(relations: Pick<SessionIngressRelations, "references" | "inboundMessageId"> | null | undefined): Pick<SessionEventProvenance, "inbound"> {
+  const messageId = relations?.inboundMessageId ?? relations?.references.find((ref) => ref.startsWith("telegram-inbound:"))
+  return messageId ? { inbound: { messageId } } : {}
+}
+
 function buildEventFromMessage(
   message: OpenAI.ChatCompletionMessageParam,
   sequence: number,
@@ -1280,7 +1289,7 @@ function buildEventFromMessage(
       captureKind,
       legacyVersion,
       sourceMessageIndex,
-      ...(role === "user" && ingressRelations?.inboundMessageId ? { inbound: { messageId: ingressRelations.inboundMessageId } } : {}),
+      ...(role === "user" ? inboundProvenance(ingressRelations) : {}),
     },
   }
 }
@@ -1403,7 +1412,8 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
   let unansweredInboundCount = 0
   let currentInbound: SessionEvent | undefined
   let telegramRequest: string | undefined
-  const pendingTelegram = new Set<string>()
+  /** Waiting Telegram requests, oldest first, and whether an older version saved each. */
+  const pendingTelegram = new Map<string, { legacy: boolean }>()
 
   for (const [index, event] of events.entries()) {
     if (event.role === "system") continue
@@ -1413,7 +1423,7 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
       lastInboundAt = at
       currentInbound = event
       telegramRequest = event.relations.references.find((ref) => ref.startsWith("telegram-inbound:"))
-      if (telegramRequest) pendingTelegram.add(telegramRequest)
+      if (telegramRequest) pendingTelegram.set(telegramRequest, { legacy: !event.provenance.inbound })
       else unansweredInboundCount++
     }
     if (event.role !== "assistant") continue
@@ -1448,7 +1458,13 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
       ? event.relations.references.find((ref) => ref.startsWith("answer:telegram-inbound:"))?.slice("answer:".length)
       : telegramRequest
     if (answerTo) {
-      if (!event.relations.references.some((ref) => ref.startsWith("telegram-artifact:")) || !pendingTelegram.delete(answerTo)) continue
+      if (!event.relations.references.some((ref) => ref.startsWith("telegram-artifact:")) || !pendingTelegram.has(answerTo)) continue
+      // An older version could answer a request without saying so. A later answer is the only sign it was handled.
+      for (const [request, { legacy }] of pendingTelegram) {
+        if (request === answerTo) break
+        if (legacy) pendingTelegram.delete(request)
+      }
+      pendingTelegram.delete(answerTo)
       lastOutboundAt = lastReplyAt = at
       if (answerTo === telegramRequest) {
         currentInbound = undefined

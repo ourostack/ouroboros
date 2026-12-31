@@ -1,1 +1,0 @@
-The next model evaluation gives each builder Ouro UI's usage pages and its list of parts by job, inside the kit they build with. Before, the packager left them out, so a builder had to read a part's source to learn its props.

@@ -195,8 +195,11 @@ export interface ProductIntroduction {
   from: string
   /** What the owner is called. */
   owner: string
-  /** Why the notice is for the owner. */
-  why: string
+  /**
+   * Why every notice is for the owner. Leave it out unless it is true of each one: a reason that fits all of them tells
+   * the owner nothing about the one in front of them.
+   */
+  why?: string
 }
 
 export interface ProductOwnerSession {

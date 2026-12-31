@@ -10,7 +10,7 @@
  * - The writable paths are relative to the bundle, inside it, and each mounted over its read-only copy.
  *
  * `sanctuaryProfile` is the Butler's, and what every run used before profiles existed; it is still the default, so
- * the replay eval and the interviews run exactly as they did.
+ * the replay eval runs exactly as it did.
  */
 import path from "node:path"
 import { emitNervesEvent } from "../../nerves/runtime"

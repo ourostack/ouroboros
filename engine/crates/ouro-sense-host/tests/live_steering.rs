@@ -13,7 +13,8 @@ use ouro_core::{
     ToolOutcome,
 };
 use ouro_mind::testing::ScriptedModel;
-use ouro_sense_host::host::{Said, Told};
+use ouro_sense_host::config::{SenseBinding, TransportBinding};
+use ouro_sense_host::host::{Copies, Said, Say, Told};
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, CoreTurnRunner, TurnReply, TurnRequest, TurnRunner,
 };
@@ -81,6 +82,166 @@ fn connected(rig: &Rig, caps: Capabilities) -> (SenseClient, Arc<Recorder>) {
     let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
     assert!(client.wait_connected(T));
     (client, rec)
+}
+
+#[test]
+fn busy_chat_takes_a_hundred_joins_and_the_owner_gets_another_sense_at_once() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let rig = rig_with(
+        Scripted::new(move |req, _| {
+            if req.text == "stay here" {
+                g.pass();
+                let heard = req.cancel.take_steering();
+                g.pass();
+                return TurnReply::Text(heard.join(","));
+            }
+            TurnReply::Text(req.text.clone())
+        }),
+        |_| {},
+    );
+    let (owner, answer) = connected(&rig, text_caps());
+    let (other, heard) = connect(&rig.host, "voice", "tok-voice", text_caps());
+    assert!(other.wait_connected(T));
+    let message = |key: &str, text: &str| inbound("phone", "other", "+15550100", key, text);
+    other.send_inbound(&message("start", "stay here")).unwrap();
+    gate.wait_reached(1);
+    let words: Vec<_> = (0..100).map(|i| format!("follow-up-{i}")).collect();
+    for word in &words {
+        let ack = other.send_inbound(&message(word, word)).unwrap();
+        assert!(ack.accepted && ack.seq.is_some() && !ack.duplicate);
+    }
+    gate.release();
+    gate.wait_reached(2);
+    rig.host.turn_saved("voice:phone:start");
+    assert_eq!(rig.store.joined_to("voice:phone:start").unwrap().len(), 100);
+    assert_eq!(rig.host.intake_snapshot()["turns"][0]["joined"], 100);
+    assert!(
+        other
+            .send_inbound(&message(&words[0], &words[0]))
+            .unwrap()
+            .duplicate
+    );
+    assert!(
+        owner
+            .send_inbound(&dm("hello", "are you there"))
+            .unwrap()
+            .accepted
+    );
+    wait_for("the owner's reply before the first turn ends", || {
+        answer.texts() == ["are you there"]
+    });
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(heard.texts(), [words.join(",")]);
+    for word in words {
+        assert_eq!(
+            status(&rig, &format!("voice:phone:{word}")),
+            Some(TurnStatus::Completed)
+        );
+    }
+    owner.shutdown();
+    other.shutdown();
+}
+
+#[test]
+fn busy_chat_yields_its_slot_to_the_next_chat_without_refusing_waiting_messages() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let rig = rig_with(
+        Scripted::new(move |req, _| {
+            if req.text == "first" {
+                g.pass();
+            }
+            TurnReply::Text(req.text.clone())
+        }),
+        |cfg| cfg.max_queued_turns = 1,
+    );
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("a", "first")).unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&queued(dm("b", "second"))).unwrap();
+    let next = inbound("chat-dm", "c2", "bob-ext", "c", "another chat");
+    assert!(client.send_inbound(&next).unwrap().accepted);
+    assert_eq!(snapshot(&rig).len(), 1);
+    assert_eq!(status(&rig, "chat:chat-dm:c"), Some(TurnStatus::Pending));
+    let stranger = inbound("chat-dm", "elsewhere", "unknown", "d", "let me in");
+    assert_eq!(
+        client.send_inbound(&stranger),
+        Err(ClientError::Backpressure)
+    );
+    let load = rig.host.intake_snapshot();
+    assert!(load["since_ms"].is_u64());
+    assert_eq!(load["waiting"], 1);
+    assert_eq!(load["refused"], 1);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["first", "another chat", "second"]);
+    let load = rig.host.intake_snapshot();
+    assert!(load["since_ms"].is_null());
+    assert_eq!(load["refused"], 0);
+    client.shutdown();
+}
+
+#[test]
+fn a_strangers_flood_is_limited_while_turns_are_free_and_never_shuts_out_someone_known() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let rig = rig_with(
+        Scripted::new(move |req, _| {
+            if req.text == "first" {
+                g.pass();
+            }
+            TurnReply::Text(req.text.clone())
+        }),
+        |cfg| cfg.max_queued_turns = 2,
+    );
+    let (client, _) = connected(&rig, text_caps());
+    let opening = dm("a", "first");
+    let group = opening.conversation_id.clone();
+    client.send_inbound(&opening).unwrap();
+    gate.wait_reached(1);
+    let stranger =
+        |key: &str| client.send_inbound(&inbound("chat-dm", &group, "unknown", key, key));
+    for key in ["s1", "s2"] {
+        assert!(!stranger(key).unwrap().accepted);
+    }
+    assert!(stranger("s1").unwrap().duplicate);
+    assert_eq!(stranger("s3"), Err(ClientError::Backpressure));
+    let load = rig.host.intake_snapshot();
+    assert!(load["since_ms"].is_null());
+    let refused = load["refused_on"].clone();
+    assert_eq!(refused["chat"]["count"], 0, "no turn was wanting");
+    assert_eq!(load["refused"], 0);
+    let full = &refused["chat"]["chats"][0];
+    assert_eq!(full["chat"], load["turns"][0]["session"]);
+    assert_eq!((&full["waiting"], &full["count"]), (&json!(2), &json!(1)));
+    assert_eq!(full["started_ms"], load["turns"][0]["started_ms"]);
+    let elsewhere = inbound("chat-dm", "elsewhere", "somebody", "e", "hello");
+    client
+        .send_inbound(&elsewhere)
+        .expect("one chat's flood leaves other chats their room");
+    wait_for("the other chat's turn to end", || {
+        status(&rig, "chat:chat-dm:e") != Some(TurnStatus::Pending)
+            && rig.host.intake_snapshot()["running"] == 1
+    });
+    let load = rig.host.intake_snapshot();
+    assert_eq!(
+        load["refused_on"], refused,
+        "the first chat has no room yet"
+    );
+    assert!(
+        client
+            .send_inbound(&dm("b", "still here"))
+            .unwrap()
+            .accepted
+    );
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rig.host.intake_snapshot()["refused"], 0);
+    assert!(stranger("s3").is_ok(), "room comes back by itself");
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
 }
 
 /// The host's own events called `name`, in order.
@@ -260,11 +421,11 @@ fn a_message_that_joins_a_turn_says_where_its_answer_goes() {
                 g.pass();
                 let to = req.reply_to.as_ref().and_then(|to| to.in_reply_to.clone());
                 h.lock().unwrap().push((to, req.cancel.take_steering()));
-                TurnReply::Silent
+                TurnReply::Text("Here you go.".into())
             }),
             |_| {},
         );
-        let (client, _rec) = connected(&rig, text_caps());
+        let (client, rec) = connected(&rig, text_caps());
         let written = |key: &str, id: &str, thread: Option<&str>| {
             let mut p = steering(dm(key, "about this"));
             p.transport_meta["message_id"] = json!(id);
@@ -294,6 +455,71 @@ fn a_message_that_joins_a_turn_says_where_its_answer_goes() {
         assert!(read[0].contains("[message m2"), "{read:?}");
         let said = format!(", reply_to: {address}]\nabout this");
         assert!(read[0].ends_with(&said), "{read:?}");
+        // Plain words go where the turn opened, as the agent is told.
+        let sent: Vec<_> = (rec.outbound.lock().unwrap().iter())
+            .map(|o| o.in_reply_to.clone())
+            .collect();
+        let under = opened.map(|_| "m1".to_string());
+        assert_eq!(sent, [under], "{opened:?} {joins:?}");
+        client.shutdown();
+    }
+}
+
+/// After an approval the turn's own words go where the question was asked, so that is what a message
+/// that joins it is held against, not where the yes was written.
+#[test]
+fn a_message_that_joins_an_approved_turn_is_held_against_where_the_question_was_asked() {
+    for (asked_in, joins, apart) in [
+        (Some("t1"), None, true),
+        (Some("t1"), Some("t1"), false),
+        (None, None, false),
+        (None, Some("t1"), true),
+    ] {
+        let gate = Arc::new(Gate::default());
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let (g, h) = (gate.clone(), heard.clone());
+        let runner = Scripted::with_resume(
+            |_, _| {
+                TurnReply::NeedsApproval(ApprovalPrompt {
+                    checkpoint_id: "cp1".into(),
+                    digest: "dig1".into(),
+                    summary: "Run `deploy`".into(),
+                    min_trust: Trust::Friend,
+                    expires_at_ms: u64::MAX,
+                })
+            },
+            move |_, cancel| {
+                g.pass();
+                *h.lock().unwrap() = cancel.take_steering();
+                TurnReply::Text("Deployed.".into())
+            },
+        );
+        let rig = rig_with(runner, |_| {});
+        let (client, rec) = connected(&rig, text_caps());
+        let written = |id: &str, text: &str, thread: Option<&str>| {
+            let mut p = steering(dm(id, text));
+            p.transport_meta["message_id"] = json!(id);
+            if let Some(root) = thread {
+                p.transport_meta["reply_to"] = json!({"message_id": root});
+            }
+            client.send_inbound(&p).unwrap();
+        };
+        written("m1", "deploy it", asked_in);
+        assert!(rig.host.wait_idle(T));
+        written("m2", "1", None);
+        gate.wait_reached(1);
+        written("m3", "and the docs?", joins);
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+
+        let heard = heard.lock().unwrap().join("\n");
+        assert!(heard.contains("and the docs?"), "{heard}");
+        let noted = heard.contains("[This message's reply_to is not the one");
+        assert_eq!(noted, apart, "{asked_in:?} {joins:?}: {heard}");
+        let sent = rec.outbound.lock().unwrap();
+        let answer = sent.iter().find(|o| o.text == "Deployed.").unwrap();
+        assert_eq!(answer.in_reply_to.as_deref(), asked_in.map(|_| "m1"));
+        drop(sent);
         client.shutdown();
     }
 }
@@ -741,6 +967,60 @@ impl TurnRunner for DiesOnce {
     }
 }
 
+/// It goes on before the chat that was already waiting for its place, it can still be talked over,
+/// and it is let go of once.
+#[test]
+fn a_dead_turn_goes_on_before_the_chats_that_wait() {
+    for talked_over in [false, true] {
+        let gate = Arc::new(Gate::default());
+        let runner = Arc::new(DiesOnce {
+            between: gate.clone(),
+            ran: Mutex::default(),
+        });
+        let rig = rig_with(runner.clone(), |config| {
+            config.max_queued_turns = 1;
+            // As in the test below: the time a healthy turn may stand still on a busy machine.
+            config.ready_stall_ms = 10_000;
+        });
+        let (client, rec) = connected(&rig, text_caps());
+        let send = |chat: &str, from: &str, key: &str, text: &str| {
+            let message = inbound("chat-dm", chat, from, key, text);
+            client.send_inbound(&message).unwrap();
+        };
+        send("c1", "alice-ext", "a", "book a table");
+        wait_for("the first turn", || runner.ran.lock().unwrap().len() == 1);
+        send("c2", "bob-ext", "b", "another chat");
+        gate.wait_reached(1);
+        assert_eq!(rig.host.intake_snapshot()["waiting"], 1);
+        if talked_over {
+            client
+                .send_barge_in(&BargeIn {
+                    transport: "chat-dm".into(),
+                    call_id: "c1".into(),
+                })
+                .unwrap();
+            wait_for("barge-in handled", || {
+                !host_events(&rig, "turn_barged_in").is_empty()
+            });
+        }
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(
+            *runner.ran.lock().unwrap(),
+            [
+                ("book a table".to_string(), false),
+                ("book a table".to_string(), talked_over),
+                ("another chat".to_string(), false),
+            ]
+        );
+        let c1 = (!talked_over).then_some("fresh: book a table");
+        let said: Vec<_> = c1.into_iter().chain(["fresh: another chat"]).collect();
+        assert_eq!(rec.texts(), said);
+        assert_eq!(rig.host.idle_counts(), (0, 0), "each is let go of once");
+        client.shutdown();
+    }
+}
+
 #[test]
 fn a_turn_talked_over_between_dying_and_going_on_says_nothing() {
     let gate = Arc::new(Gate::default());
@@ -1062,6 +1342,43 @@ fn an_approval_answer_never_steers_and_a_resumed_turn_can_be_steered_and_talked_
             Some(TurnStatus::Completed)
         );
     }
+    client.shutdown();
+}
+
+/// The turn that follows a resumed one that failed got ready at once, however long that one worked.
+#[test]
+fn what_a_failed_resume_took_is_not_counted_as_getting_the_next_turn_ready() {
+    let taken = Arc::new(Mutex::new(Vec::new()));
+    let seen = taken.clone();
+    let runner = Scripted::with_resume(
+        move |req, _| {
+            seen.lock().unwrap().push(req.cancel.taken_at().is_some());
+            if req.text != "deploy it" {
+                return TurnReply::Text("It didn't work.".into());
+            }
+            TurnReply::NeedsApproval(ApprovalPrompt {
+                checkpoint_id: "cp1".into(),
+                digest: "dig1".into(),
+                summary: "Run `deploy`".into(),
+                min_trust: Trust::Friend,
+                expires_at_ms: u64::MAX,
+            })
+        },
+        |_, _| TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: "it broke".into(),
+        },
+    );
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("ask", "deploy it")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("decision", "1")).unwrap();
+    wait_for("the turn after it", || {
+        rec.texts().iter().any(|text| text == "It didn't work.")
+    });
+    assert_eq!(*taken.lock().unwrap(), [true, false]);
     client.shutdown();
 }
 
@@ -1759,6 +2076,11 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
         assert!(rig.host.wait_idle(T));
     }
     assert_eq!(rec.texts()[5..], ["a1", "main chat"]);
+    // What the agent writes as plain text goes to the same place.
+    for sent in rec.outbound.lock().unwrap().iter() {
+        let under = sent.in_reply_to.as_deref().unwrap_or("main chat");
+        assert_eq!(under, sent.text);
+    }
     client.shutdown();
 }
 
@@ -2082,5 +2404,494 @@ fn someone_waits_while_their_turn_gets_ready() {
     assert!(!rig.host.someone_waits(600_000), "its answer is on the way");
     gate.release();
     assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}
+
+/// A sense that knows everyone who writes, as Teams knows a colleague.
+#[derive(Default)]
+struct Vouches(Recorder);
+
+impl SenseHandler for Vouches {
+    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.0.outbound(p)
+    }
+    fn execute_action(&self, r: &ActionRequest) -> ActionResult {
+        ActionResult::ok(&r.request_id, json!({"known": true}))
+    }
+}
+
+/// It can't begin until a turn ends, so nothing else has to make way for it.
+#[test]
+fn a_chat_that_waits_for_a_place_is_not_someone_waiting() {
+    let gate = Arc::new(Gate::default());
+    let held = Arc::clone(&gate);
+    let runner = Scripted::new(move |req, _| {
+        req.cancel.set_ready(true);
+        held.pass();
+        TurnReply::Text("yes".into())
+    });
+    let rig = rig_with(runner, |cfg| (cfg.max_queued_turns, cfg.settle_ms) = (1, 0));
+    let (client, _) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    let send = |chat: &str, who: &str, key: &str| {
+        let sent = client.send_inbound(&inbound("chat-dm", chat, who, key, "are you there?"));
+        assert!(sent.unwrap().accepted);
+    };
+    send("c1", "alice-ext", "k1");
+    gate.wait_reached(1);
+    send("c2", "erin-ext", "k2");
+    assert!(!rig.host.someone_waits(600_000));
+    gate.release();
+    gate.wait_reached(2);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}
+
+/// Neither has a friend record. What waits for one's turn takes none of the other's room, and
+/// what the turn has read waits no longer.
+#[test]
+fn a_colleagues_long_turn_never_shuts_out_another_colleague() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let rig = rig_with(
+        Scripted::new(move |req, _| {
+            if req.text == "stay here" {
+                g.pass();
+                req.cancel.take_steering();
+                g.pass();
+            }
+            TurnReply::Text(req.text.clone())
+        }),
+        |cfg| cfg.max_queued_turns = 2,
+    );
+    let host = rig.host.clone();
+    let connector = move || -> std::io::Result<transport::Connection> {
+        let (plugin_end, host_end) = transport::duplex();
+        let host = host.clone();
+        std::thread::spawn(move || host.serve_connection(host_end));
+        Ok(plugin_end)
+    };
+    let mut caps = text_caps();
+    caps.actions = vec![ActionName::PersonVouch.as_str().into()];
+    let heard = Arc::new(Vouches::default());
+    let client = SenseClient::start(
+        ClientConfig::new("chat", "tok-chat", caps),
+        Arc::new(connector),
+        heard.clone(),
+        Arc::new(MemorySink::default()),
+    );
+    assert!(client.wait_connected(T));
+    let send = |chat: &str, key: &str, text: &str| {
+        client.send_inbound(&inbound("chat-dm", chat, chat, key, text))
+    };
+    let refused = || rig.host.intake_snapshot()["refused_on"].clone();
+    send("ann", "a", "stay here").unwrap();
+    gate.wait_reached(1);
+    send("ann", "a1", "one more").unwrap();
+    send("ann", "a2", "and another").unwrap();
+    assert_eq!(send("ann", "a3", "again"), Err(ClientError::Backpressure));
+    assert!(send("ben", "b", "are you there").unwrap().accepted);
+    wait_for("ben's answer while ann's turn runs", || {
+        heard.0.texts() == ["are you there"] && rig.host.intake_snapshot()["running"] == 1
+    });
+    assert_eq!(refused()["chat"]["chats"][0]["count"], 1);
+    gate.release();
+    gate.wait_reached(2);
+    assert_eq!(refused(), json!({}), "the turn read the others");
+    send("ann", "a3", "again").unwrap();
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}
+
+const CHAT: (&str, &str) = ("chat", "tok-chat");
+
+/// Connects `sense` with a handler of the test's own.
+fn connected_as(
+    host: &ouro_sense_host::host::Host,
+    (sense, token): (&str, &str),
+    caps: ouro_sense_sdk::Capabilities,
+    handler: Arc<dyn SenseHandler>,
+) -> SenseClient {
+    let host = host.clone();
+    let connector = move || -> std::io::Result<transport::Connection> {
+        let (plugin_end, host_end) = transport::duplex();
+        let host = host.clone();
+        std::thread::spawn(move || host.serve_connection(host_end));
+        Ok(plugin_end)
+    };
+    let client = SenseClient::start(
+        ClientConfig::new(sense, token, caps),
+        Arc::new(connector),
+        handler,
+        Arc::new(MemorySink::default()),
+    );
+    assert!(client.wait_connected(T));
+    client
+}
+
+/// Every turn is busy, one of them with her own: what she adds to it needs no other.
+#[test]
+fn a_colleague_reaches_her_own_running_turn_while_every_turn_is_busy() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let rig = rig_with(
+        Scripted::new(move |req, _| {
+            g.pass();
+            TurnReply::Text(req.cancel.take_steering().join(","))
+        }),
+        |cfg| cfg.max_queued_turns = 1,
+    );
+    let mut caps = text_caps();
+    caps.actions = vec![ActionName::PersonVouch.as_str().into()];
+    let heard = Arc::new(Vouches::default());
+    let client = connected_as(&rig.host, CHAT, caps, heard.clone());
+    let send = |chat: &str, who: &str, key: &str, text: &str| {
+        client.send_inbound(&inbound("chat-dm", chat, who, key, text))
+    };
+    let busy = Err(ClientError::Backpressure);
+    send("ann", "ann", "a", "do it").unwrap();
+    gate.wait_reached(1);
+    assert_eq!(send("ben", "ben", "b", "hello"), busy);
+    assert_eq!(send("ann", "ben", "b2", "hello"), busy);
+    assert_eq!(rig.host.intake_snapshot()["refused_on"]["chat"]["count"], 2);
+    assert!(send("ann", "ann", "a1", "stop").unwrap().accepted);
+    assert!(send("ann", "ann", "a1", "stop").unwrap().duplicate);
+    assert_eq!(send("ann", "ann", "a2", "wrong file"), busy);
+    let refused = rig.host.intake_snapshot()["refused_on"]["chat"].clone();
+    // Each once, by its cause.
+    assert_eq!(refused["count"], 2);
+    assert_eq!(refused["chats"][0]["count"], 1);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(heard.0.texts(), ["stop"]);
+    assert_eq!(rig.host.intake_snapshot()["refused_on"], json!({}));
+    client.shutdown();
+}
+
+#[test]
+fn a_refusal_is_told_under_no_cause_it_did_not_have() {
+    let (read, end) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let gates = (read.clone(), end.clone());
+    let rig = rig_with(
+        Scripted::new(move |req, _| {
+            if req.text == "do it" {
+                gates.0.pass();
+                req.cancel.take_steering();
+            }
+            gates.1.pass();
+            TurnReply::Silent
+        }),
+        |cfg| cfg.max_queued_turns = 2,
+    );
+    let mut caps = text_caps();
+    caps.actions = vec![ActionName::PersonVouch.as_str().into()];
+    let client = connected_as(&rig.host, CHAT, caps, Arc::new(Vouches::default()));
+    let send = |chat: &str, who: &str, key: &str, text: &str| {
+        client.send_inbound(&inbound("chat-dm", chat, who, key, text))
+    };
+    let refused = || rig.host.intake_snapshot()["refused_on"]["chat"].clone();
+    let busy = Err(ClientError::Backpressure);
+    send("ann", "ann", "a", "do it").unwrap();
+    read.wait_reached(1);
+    send("ann", "ann", "a1", "one").unwrap();
+    send("ann", "ann", "a2", "two").unwrap();
+    // Her chat is full, and a turn is free.
+    assert_eq!(send("ann", "ann", "a3", "three"), busy);
+    send("cat", "cat", "c", "hello").unwrap();
+    end.wait_reached(1);
+    // Every turn is busy, and then her chat is full too.
+    assert_eq!(send("ben", "ben", "b", "hello"), busy);
+    assert_eq!(send("ann", "ben", "b2", "hello"), busy);
+    let both = refused();
+    assert_eq!(both["count"], 1);
+    assert_eq!(both["chats"][0]["count"], 2);
+
+    read.release();
+    end.wait_reached(2);
+    assert_eq!(
+        refused(),
+        json!({"count": 2, "chats": []}),
+        "her chat has room, and the turns are as busy as when both of Ben's were refused"
+    );
+    end.release();
+    end.release();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}
+
+/// Another copy of the agent that may be answering, until it says it did.
+#[derive(Default)]
+struct AnswersLater(AtomicBool);
+
+impl Copies for AnswersLater {
+    fn alone(&self) -> bool {
+        false
+    }
+    fn done(&self, _: &str) -> bool {
+        false
+    }
+    fn given(&self, _: &str) -> Say {
+        Say::Act
+    }
+    fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        match self.0.load(Ordering::SeqCst) {
+            true => Say::Done,
+            false => Say::Wait,
+        }
+    }
+    fn nobody_on(&self, _: &str, _: u64) -> bool {
+        true
+    }
+}
+
+/// No turn ever runs here, so none ends to say there is room again.
+#[test]
+fn messages_held_for_another_copy_take_room_until_it_answers_them() {
+    let rig = rig_with(
+        Scripted::new(|_, _| panic!("the other copy answers")),
+        |cfg| {
+            cfg.max_queued_turns = 2;
+            let transports = vec![TransportBinding {
+                transport: "imessage".into(),
+                trust_ceiling: Trust::Family,
+            }];
+            (cfg.senses).push(SenseBinding::new("imessage", "tok-im", transports, true));
+        },
+    );
+    let other = Arc::new(AnswersLater::default());
+    rig.host.set_copies(other.clone());
+    let (client, _) = connect(&rig.host, "imessage", "tok-im", text_caps());
+    assert!(client.wait_connected(T));
+    let from = |client: &SenseClient, key: &str| {
+        client.send_inbound(&inbound("imessage", "group", "unknown", key, key))
+    };
+    let send = |key: &str| from(&client, key);
+    send("s1").unwrap();
+    send("s2").unwrap();
+    assert_eq!(send("s3"), Err(ClientError::Backpressure));
+    assert!(send("s2").unwrap().duplicate);
+    let refused = || rig.host.intake_snapshot()["refused_on"].clone();
+    let group = refused()["imessage"]["chats"][0].clone();
+    assert_eq!((&group["waiting"], &group["held"]), (&json!(2), &json!(2)));
+    assert!(group["started_ms"].is_null());
+    client.shutdown();
+
+    // The sense comes back, and its recovery is held up before it reaches them.
+    cut_off_send(&rig.store, "imessage", "out:crashed:1");
+    let stalled = Arc::new(StallsSends::default());
+    let client = connected_as(
+        &rig.host,
+        ("imessage", "tok-im"),
+        text_caps(),
+        stalled.clone(),
+    );
+    stalled.0.wait_reached(1);
+    assert_eq!(refused()["imessage"]["chats"][0], group, "each counts once");
+    other.0.store(true, Ordering::SeqCst);
+    wait_for("room again", || refused() == json!({}));
+    stalled.0.release();
+    wait_for("the next message", || from(&client, "s3").is_ok());
+    client.shutdown();
+}
+
+/// Blocks the worker that reports messages a turn never read.
+struct Stalls(Gate);
+
+impl ouro_core::telemetry::TelemetrySink for Stalls {
+    fn emit(&self, event: TelemetryEvent) {
+        if event.name == "steer_requeued" {
+            self.0.pass();
+        }
+    }
+}
+
+/// The worker that ran a chat's turn takes another chat, and one that ends meanwhile starts the
+/// first chat's next. What the first turn took in is settled by then.
+#[test]
+fn a_chats_next_turn_starts_after_what_the_last_one_took_in_is_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("staging")).unwrap();
+    let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    let [first, second] = <[Arc<Gate>; 2]>::default();
+    let (one, two, seen) = (first.clone(), second.clone(), store.clone());
+    let found = Arc::new(Mutex::new(None));
+    let find = found.clone();
+    let runner = Scripted::new(move |req, _| {
+        match req.text.lines().last().unwrap_or_default() {
+            "break" => {
+                one.pass();
+                req.cancel.take_steering();
+                one.pass();
+                panic!("the runner broke");
+            }
+            "hold" => two.pass(),
+            "last" => {
+                let took = seen.turn_attempt("chat:chat-dm:a2").unwrap().unwrap();
+                *find.lock().unwrap() = Some(took.status);
+            }
+            _ => {}
+        }
+        TurnReply::Silent
+    });
+    let mut cfg = config(dir.path());
+    (cfg.max_queued_turns, cfg.max_turn_attempts, cfg.settle_ms) = (2, 1, 0);
+    let stalls = Arc::new(Stalls(Gate::default()));
+    let host = ouro_sense_host::host::Host::new(ouro_sense_host::host::HostParts {
+        config: cfg,
+        store,
+        friends: Arc::new(ouro_sense_host::friends::StaticFriends(friends())),
+        runner,
+        clock: Arc::new(ouro_core::exec::SystemClock),
+        telemetry: stalls.clone(),
+    });
+    let (client, _) = connect(&host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    let bob = |chat: &str, key: &str, text: &str| {
+        let message = inbound("chat-dm", chat, "bob-ext", key, text);
+        client.send_inbound(&message).unwrap();
+    };
+    client.send_inbound(&dm("a", "break")).unwrap();
+    first.wait_reached(1);
+    client.send_inbound(&dm("a2", "taken in")).unwrap();
+    bob("c2", "b", "hold");
+    second.wait_reached(1);
+    bob("c3", "c", "waits");
+    first.release();
+    first.wait_reached(2);
+    client.send_inbound(&dm("a3", "last")).unwrap();
+    first.release();
+    // That worker is stuck telling of `a3`; the other one goes on to it.
+    stalls.0.wait_reached(1);
+    second.release();
+    wait_for("the chat's next turn", || found.lock().unwrap().is_some());
+    assert_eq!(*found.lock().unwrap(), Some(TurnStatus::Abandoned));
+    stalls.0.release();
+    assert!(host.wait_idle(T));
+    client.shutdown();
+}
+
+/// Holds every send at a gate.
+#[derive(Default)]
+struct StallsSends(Gate);
+
+impl SenseHandler for StallsSends {
+    fn recover_outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.outbound(p)
+    }
+    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.0.pass();
+        Ok(DeliveryReceipt {
+            external_message_id: p.idempotency_key,
+            delivered_at: 1,
+            other_message_ids: vec![],
+        })
+    }
+}
+
+/// Journals a send that a crash cut off just now.
+fn cut_off_send(store: &ouro_arc::ArcStore, transport: &str, key: &str) {
+    let payload = serde_json::to_value(OutboundParams {
+        in_reply_to: None,
+        meta: ouro_sense_sdk::HostMeta {
+            nonce: String::new(),
+            seq: 0,
+        },
+        idempotency_key: key.into(),
+        transport: transport.into(),
+        conversation_id: "elsewhere".into(),
+        thread_id: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: "half-sent".into(),
+        composed_ui: None,
+        attachments: vec![],
+    })
+    .unwrap();
+    let digest: String = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(ouro_sense_sdk::canonical_json(&payload).as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    store
+        .begin_side_effect_with_payload(
+            &ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: &digest,
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &payload,
+            None,
+            ouro_sense_sdk::now_ms(),
+        )
+        .unwrap();
+}
+
+/// What waited from people the agent doesn't know takes the same room after a restart.
+#[test]
+fn a_restart_gives_a_flooded_chat_no_more_room() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let runner = Scripted::new(move |req, _| {
+        if req.text.contains("first") {
+            g.pass();
+        }
+        TurnReply::Silent
+    });
+    let rig = rig_with(runner.clone(), |cfg| {
+        (cfg.max_queued_turns, cfg.settle_ms) = (2, 0);
+    });
+    let (client, _) = connected(&rig, text_caps());
+    let opening = dm("a", "first");
+    let group = opening.conversation_id.clone();
+    let stranger = |client: &SenseClient, key: &str| {
+        client.send_inbound(&inbound("chat-dm", &group, "unknown", key, key))
+    };
+    client.send_inbound(&opening).unwrap();
+    gate.wait_reached(1);
+    stranger(&client, "s1").unwrap();
+    stranger(&client, "s2").unwrap();
+    let mut cfg = config(rig.dir.path());
+    (cfg.max_queued_turns, cfg.settle_ms) = (2, 0);
+    let again = ouro_sense_host::host::Host::new(ouro_sense_host::host::HostParts {
+        config: cfg,
+        store: ouro_arc::ArcStore::open_bundle(rig.dir.path()).unwrap(),
+        friends: Arc::new(ouro_sense_host::friends::StaticFriends(friends())),
+        runner,
+        clock: Arc::new(ouro_core::exec::SystemClock),
+        telemetry: Arc::new(MemorySink::default()),
+    });
+    client.shutdown();
+    cut_off_send(&rig.store, "chat-dm", "out:crashed:1");
+    let stalled = Arc::new(StallsSends::default());
+    let client = connected_as(&again, CHAT, text_caps(), stalled.clone());
+    // The send is tried again first, so what waited isn't back yet, but its room is taken.
+    stalled.0.wait_reached(1);
+    std::thread::scope(|scope| {
+        // The sense hears the answer only once it is done with that send.
+        let s3 = scope.spawn(|| stranger(&client, "s3"));
+        let load = || again.intake_snapshot();
+        wait_for("the refusal", || load()["refused_on"].get("chat").is_some());
+        let load = load();
+        assert_eq!(load["turns"], json!([]));
+        let full = &load["refused_on"]["chat"]["chats"][0];
+        assert_eq!((&full["waiting"], &full["held"]), (&json!(2), &json!(0)));
+        stalled.0.release();
+        assert_eq!(s3.join().unwrap(), Err(ClientError::Backpressure));
+    });
+    gate.wait_reached(2);
+    wait_for("what waited", || {
+        again.intake_snapshot()["turns"][0]["queued"] == 2
+    });
+    assert_eq!(stranger(&client, "s3"), Err(ClientError::Backpressure));
+    gate.release();
+    gate.release();
+    assert!(again.wait_idle(T));
+    stranger(&client, "s3").expect("room again");
     client.shutdown();
 }

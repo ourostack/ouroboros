@@ -9,17 +9,22 @@
 use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
+use crate::hands::tools::CopiesSlot;
 use crate::heart::obligations::{
     ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, rows, steps_left, title,
     unfinished_ask, unkept,
 };
+use crate::proprioception::now_board::View;
+use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
     MAX_MEMORY_LIMIT, MEMORY_KINDS, Mark, MemoryHit, MemorySearchOptions, Moment, MomentKind,
     Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
-use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use ouro_core::{
+    Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -30,7 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Upper bound on a summary, reason, promise or note written by these tools.
 const MAX_MEMORY_TEXT_CHARS: usize = 2_000;
-const PROMISE_ACTIONS: &[&str] = &["open", "step", "link", "close"];
+const PROMISE_ACTIONS: &[&str] = &["open", "step", "link", "close", "list"];
 /// What `told` says when the person needs no message.
 const NOT_NEEDED: &str = "not needed";
 /// Messages a finished step shows.
@@ -45,6 +50,9 @@ pub struct MemoryTools {
     redactor: Arc<SecretRedactor>,
     on_arc_write: Option<Arc<dyn Fn() + Send + Sync>>,
     sequence: AtomicU64,
+    /// What else is running, here and on the agent's other machines, to say who has a step.
+    steering: Option<Arc<Steering>>,
+    copies: CopiesSlot,
 }
 
 fn optional_str<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
@@ -224,7 +232,19 @@ impl MemoryTools {
             redactor,
             on_arc_write: None,
             sequence: AtomicU64::new(0),
+            steering: None,
+            copies: CopiesSlot::default(),
         }
+    }
+
+    pub(crate) fn with_sessions(
+        mut self,
+        steering: Option<Arc<Steering>>,
+        copies: CopiesSlot,
+    ) -> Self {
+        self.steering = steering;
+        self.copies = copies;
+        self
     }
 
     /// Calls `hook` after every continuity record these tools write, so
@@ -397,11 +417,12 @@ impl MemoryTools {
 
     fn track_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         ctx.needs_own("track_promise")?;
-        match required_str(input, "action", "`open`, `step`, `link` or `close`")? {
+        match required_str(input, "action", "`open`, `step`, `link`, `close` or `list`")? {
             "open" => self.open_promise(input, ctx),
             "step" => self.finish_step(input, ctx),
             "link" => self.link_promise(input),
             "close" => self.close_promise(input),
+            "list" => self.list_promises(input, ctx),
             old @ ("done" | "cancel") => Err(format!(
                 "`{old}` is now `close` with an `outcome`: {}",
                 OUTCOMES.join(", ")
@@ -411,6 +432,38 @@ impl MemoryTools {
                 PROMISE_ACTIONS.join(", ")
             )),
         }
+    }
+
+    /// Every open promise, with who has each step: what the now board only counts is here in full.
+    fn list_promises(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        let steering = self.steering.as_ref();
+        let family = steering.is_some_and(|s| s.whole(&ctx.session_id));
+        let Some(steering) = steering.filter(|_| ctx.trust >= Trust::Family && family) else {
+            return Err(
+                "`list` shows everyone's promises, so it works only where nobody below Family reads. If \
+                 this chat is one, this turn went on after a restart or a long wait: call it again in \
+                 the next turn here"
+                    .into(),
+            );
+        };
+        let friend = optional_str(input, "friend")?
+            .map(|who| FriendRoster::load(&self.bundle_root).resolve_reference(who))
+            .transpose()?;
+        let view = View {
+            arc: &self.store,
+            bundle_root: &self.bundle_root,
+            steering,
+            session: &ctx.session_id,
+            friend_id: None,
+            whole: true,
+            copies: self.copies.get().map(|copies| &**copies),
+            hours: 0,
+        };
+        let friend = friend.as_ref().map(|f| f.id.as_str());
+        let text = view
+            .every_promise(friend, self.clock.now_ms())
+            .map_err(|e| format!("couldn't read every promise: {e}"))?;
+        Ok(self.redactor.redact_elsewhere(&text))
     }
 
     fn open_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -1259,7 +1312,7 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "recall_memory",
-                "Search what I remember: continuity records, diary, friend notes and profiles. This is history: for how something stands now, check its live source, such as App Store Connect, `gh` or CI. Hits with every word of `query` come newest first, cited like `[obligation:<id> status=pending]`; `newer_entry: <date>` marks one that may be out of date. The closest others follow. `found_as` marks a `warning`, which could keep somebody from harm, so read it whatever you were asked, and a `close` hit, which may be about something else. Read-only, redacts secrets, and needs Friend or Family trust.",
+                "Search what I remember: continuity records, diary, friend notes and profiles. This is history: for how something stands now, check its live source, such as App Store Connect, `gh` or CI. Hits with every word of `query` come newest first, cited like `[obligation:<id> status=pending]`; `newer_entry: <date>` marks one that may be out of date. The closest others follow. `found_as` marks a `warning`, which could keep somebody from harm, so read it whatever you were asked, and a `close` hit, which may be about something else. Read-only, redacts secrets, and needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1305,13 +1358,13 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask that outlasts this turn, give their exact `words` and its `steps`; run any `card_updates` through Desk. Check the result, then finish each `step` by original number; the last closes it. `kept_by`, or `link` later, names a card or task. Delivery closes it only with no steps left. After a card is done, tell them, then `close`. The now board shows unkept ones. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
+                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask outlasting this turn, give their exact `words` and its `steps`; run any `card_updates` through Desk. Check the result, then finish each `step` by original number; the last closes it. `kept_by`, or `link` later, names a card or task. Delivery closes it only with no steps left. After a card is done, tell them, then `close`. `list` shows all open ones in full. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, finish a `step` of it, `link` it to the work that keeps it, or `close` it. If I've since sent them messages about a step, `step` first shows me those and leaves it open; call again to finish it."},
-                        "friend": {"type": "string", "description": "For `open`: who the promise is to, as a friend id, a `transport:handle`, or a name only one friend has."},
+                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, finish a `step` of it, `link` it to the work that keeps it, `close` it, or `list` every open one with who has each step. If I've since sent them messages about a step, `step` first shows me those and leaves it open; call again to finish it."},
+                        "friend": {"type": "string", "description": "For `open`: who the promise is to; for `list`: only this person's. As a friend id, a `transport:handle`, or a name only one friend has."},
                         "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence; optional with `words`."},
                         "words": {"type": "string", "description": "For `open`: what the person asked, copied exactly from a message they sent me."},
                         "steps": {"type": "array", "items": {"type": "string"}, "description": "For `open` with `words`: each thing they asked for, in order. A few words each, or the exact id of a row that is already on the card in `kept_by`, e.g. [\"book-boat\", \"tell Sam\"]. Each one in words gets its own row there; the reply has the `card_updates` that add them. To show who has a step, put `Promise-Step: id#number` on its own line in the session brief or task/watch prompt."},

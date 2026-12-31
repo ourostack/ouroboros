@@ -1196,7 +1196,7 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       "perl -pi -e 's/a/b/' SOUL.md",
       "cat psyche/SOUL.md $(touch psyche/x)",
     ])("refuses an A2A peer's shell write: %s", async (command) => {
-      expect(await guard(command, peer)).toMatchObject({ allowed: false, reason: "that file is part of me; I change it when my owner asks me in our own chat." })
+      expect(await guard(command, peer)).toMatchObject({ allowed: false, reason: "that file is part of me and mine to change, but not in this turn: i change it at my heartbeat or in another habit, or one to one with my owner on Telegram, iMessage or Teams." })
     })
 
     it.each([
@@ -1518,7 +1518,7 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
   })
 
   describe("the psyche belongs to the agent, gated by trust", () => {
-    const REFUSAL = "that file is part of me; I change it when my owner asks me in our own chat."
+    const REFUSAL = "that file is part of me and mine to change, but not in this turn: i change it at my heartbeat or in another habit, or one to one with my owner on Telegram, iMessage or Teams."
     const family = (channel: string, over: Record<string, unknown> = {}) => ({ friendId: "f1", friendKind: "human" as const, trustLevel: "family" as const, channel, ...over })
     const ctx = (target: string, over: Record<string, unknown> = {}) => ({ readPaths: new Set([target]), agentRoot: "/bundle", ...over })
     const IDENTITY_FILES = ["SOUL.md", "IDENTITY.md", "LORE.md", "ASPIRATIONS.md"]
@@ -1561,6 +1561,14 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
           expect(guardInvocation(tool, { path: target }, ctx(target, who)), tool).toEqual({ allowed: false, reason: REFUSAL })
         }
       })
+    })
+
+    it.each(IDENTITY_FILES)("lets the agent change %s in a habit of its own", async (file) => {
+      const { guardInvocation } = await import("../../repertoire/guardrails")
+      const target = `/bundle/psyche/${file}`
+      for (const tool of ["write_file", "edit_file"]) {
+        expect(guardInvocation(tool, { path: target }, ctx(target, { ...family("inner", { friendId: "self", friendKind: undefined }), ownTurn: true })), tool).toEqual({ allowed: true })
+      }
     })
 
     it("lets a family human on telegram change SOUL through the relative form the file tools resolve from the repo root", async () => {

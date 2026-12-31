@@ -224,6 +224,7 @@ fn reminder(id: &str, at_ms: u64) -> ScheduledTask {
         created_at_ms: Some(at_ms),
         trust: Some("family".into()),
         machine_id: None,
+        peer_warnings: Default::default(),
     }
 }
 
@@ -414,6 +415,24 @@ fn interactive_turns_run_on_the_outward_executor_and_habits_on_the_inner_one() {
 
     // 08:30: the habit is due, and runs on the inner executor.
     clock.advance(15 * 60_000);
+    let stopped = BackgroundScheduler::with_lanes(
+        Arc::clone(&daemon),
+        lanes.clone(),
+        SchedulerConfig::default(),
+    )
+    .tick();
+    assert!(stopped.habits_ran.is_empty(), "{stopped:?}");
+    assert!(stopped.errors.is_empty(), "{stopped:?}");
+    assert!(inner.lanes().is_empty(), "a stopped daemon started a habit");
+    assert!(
+        daemon
+            .arc_store()
+            .unwrap()
+            .latest_habit_receipt("pulse")
+            .unwrap()
+            .is_none()
+    );
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
     let ran =
         BackgroundScheduler::with_lanes(Arc::clone(&daemon), lanes, SchedulerConfig::default())
             .tick();

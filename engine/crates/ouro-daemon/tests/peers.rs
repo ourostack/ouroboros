@@ -54,6 +54,13 @@ fn upgrade() -> Option<String> {
     Some("/Users/me/.local/bin/ouro-v2 update --version v2-alpha.68".into())
 }
 
+/// The process that restarts `agent` there.
+fn restart(agent: &str) -> String {
+    format!(
+        "/Users/me/.local/bin/ouro-v2 restart --bundle /Users/me/AgentBundles/{agent}.ouro --replacing 1798459000000"
+    )
+}
+
 fn no_kvm(_: &str) -> bool {
     false
 }
@@ -313,7 +320,72 @@ fn a_ship_wakes_nobody_while_the_new_daemon_waits_for_its_senses() {
     for runs in [None, Some(false), Some(false), Some(true), Some(true)] {
         assert_eq!(miss(runs, true), None);
     }
+    // It ended with the senses loaded, so they get three checks to answer.
+    for _ in 1..DARK_AFTER {
+        assert_eq!(miss(Some(true), false), None);
+    }
     assert!(miss(Some(true), false).unwrap().contains("link-broken"));
+}
+
+/// Each check is what the machine says of its daemon, and whether the restart runs there.
+#[test]
+fn a_restart_seen_once_gives_the_new_daemon_three_checks_to_answer() {
+    const UP: Option<bool> = Some(true);
+    const DOWN: Option<bool> = Some(false);
+    let told = |checks: &[(Option<bool>, bool)]| {
+        let mut seen = Seen {
+            agent: Some("pip".into()),
+            ..Seen::default()
+        };
+        let line = checks.iter().enumerate().find_map(|(n, (runs, restarts))| {
+            let running = if *restarts {
+                restart("pip")
+            } else {
+                "/sbin/launchd".into()
+            };
+            let line = observe(&mut seen, &mini(), false, &|| *runs, &|_| {
+                Some(running.clone())
+            })?;
+            Some((n + 1, line.split(' ').nth(2).unwrap().to_string()))
+        });
+        line.map(|(n, what)| (n, what, seen.daemon_down))
+    };
+    let link = |n: usize| Some((n, "link-broken".to_string(), false));
+    // Seen only before the third miss, or only at the first check where the new daemon runs.
+    let (on, off) = ((UP, true), (UP, false));
+    assert_eq!(told(&[(None, false), on, off, off, off]), link(5));
+    let stops = (DOWN, true);
+    assert_eq!(
+        told(&[(None, false), stops, stops, on, off, off, off]),
+        link(7)
+    );
+    // A new daemon too slow to say whether it runs isn't one that is down.
+    let slow = (None, false);
+    assert_eq!(told(&[slow, stops, stops, slow, slow]), None);
+    assert_eq!(told(&[slow, stops, stops, slow, slow, slow]).unwrap().0, 6);
+    // One that says it is down after the restart is told at once.
+    let dark = Some((4, "dark".to_string(), true));
+    assert_eq!(told(&[slow, stops, stops, (DOWN, false)]), dark);
+}
+
+#[test]
+fn an_update_that_waits_for_a_lull_hides_no_outage() {
+    let waits = "/Users/me/.local/bin/ouro-v2 update --at-lull --bundle /b/pip.ouro";
+    let restarts = format!("{waits}\n/x/ouro-v2 restart --bundle /b/pip.ouro --replacing 12");
+    let told = |running: &str, daemon: Option<bool>| {
+        let mut seen = Seen {
+            agent: Some("pip".into()),
+            ..Seen::default()
+        };
+        let commands = |_: &str| Some(running.to_string());
+        (1..=60).find(|_| observe(&mut seen, &mini(), false, &|| daemon, &commands).is_some())
+    };
+    let limit = (RESTART_TAKES.as_secs() / CHECK_EVERY.as_secs()) as u32;
+    for daemon in [None, Some(false), Some(true)] {
+        assert_eq!(told(waits, daemon), Some(DARK_AFTER));
+        // The restart it makes is planned, and one that hangs is still told.
+        assert_eq!(told(&restarts, daemon), Some(limit));
+    }
 }
 
 /// The lines for a peer whose card never answers while its machine says each of `runs` in turn.
@@ -668,11 +740,6 @@ fn a_planned_ship_wakes_nobody_and_one_that_hangs_still_does() {
 
 #[test]
 fn a_planned_restart_wakes_nobody_and_one_that_hangs_still_does() {
-    let restart = |agent: &str| {
-        format!(
-            "/Users/me/.local/bin/ouro-v2 restart --bundle /Users/me/AgentBundles/{agent}.ouro --replacing 1798459000000"
-        )
-    };
     // His card names him `Pip`, which his bundle spells in lower case.
     let gone_dark = |running: &str, daemon: Option<bool>| {
         let mut seen = Seen {
@@ -763,6 +830,7 @@ fn an_upgrade_is_known_by_its_command_line() {
         "node /opt/ouro/dist/heart/daemon/daemon-entry.js --package-managed-agent butler",
         "/Users/me/.local/bin/ouro-v2 up",
         "vi ouro-v2 update",
+        "/Users/me/.local/bin/ouro-v2 update --at-lull --bundle /b/pip.ouro",
         "apt upgrade",
         "node",
         "",

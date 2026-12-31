@@ -16,7 +16,8 @@ use crate::common::*;
 use ouro_arc::{ArcStore, InboundEvent};
 use ouro_core::exec::{CancelToken, Clock, ManualClock, Trust};
 use ouro_core::telemetry::MemorySink;
-use ouro_sense_host::config::HostConfig;
+use ouro_sense_host::config::{HostConfig, TransportBinding};
+use ouro_sense_host::contacts::{Card, Contacts};
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Host, HostParts, OWED_WINDOW_MS, owed_orientation};
 use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner};
@@ -27,6 +28,7 @@ use std::sync::{Arc, Mutex, mpsc};
 /// 2026-12-20T15:00:00Z, when the group's first message failed.
 const T15: u64 = 1_797_778_800_000;
 const HOUR: u64 = 60 * 60 * 1000;
+const KIT: &str = "kit@example.test";
 const OWNER_CHAT: &str = "dm;-;owner";
 const GROUP: &str = "group;+;book-club";
 
@@ -121,6 +123,11 @@ fn start_with(
     let sink = Arc::new(MemorySink::default());
     let mut people = friends();
     people.push(friend("juno", Trust::Friend, "chat-dm", "juno-ext"));
+    people.push(friend("kit", Trust::Friend, "imessage-handle", KIT));
+    let mut grouped = friend("g-1", Trust::Acquaintance, "imessage-handle", GROUPED);
+    let group = friend("g-1", Trust::Acquaintance, "imessage-handle", "group:g1");
+    grouped.external_ids.extend(group.external_ids);
+    people.push(grouped);
     let host = Host::new(HostParts {
         config: cfg,
         store: store.clone(),
@@ -530,6 +537,147 @@ fn a_pause_holds_the_owed_turn_until_resume() {
     wait_for("answered after resume", || sent_to(&rec, GROUP).len() == 1);
     assert!(owed(&d).is_empty());
     stop(d, client);
+}
+
+/// A chat that owes an answer, held by a pause, on a host whose sends are retried at once.
+fn held_by_a_pause() -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
+    held_by_a_pause_on(fixed_build())
+}
+
+fn held_by_a_pause_on(
+    (next_build, seen): (Arc<FnRunner>, Seen),
+) -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
+    let (runner, _) = poisoned_build();
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Still there?"));
+    d.rig.store.set_flag("paused", true, T15).unwrap();
+    let dir = stop(d, client);
+
+    let d = start_with(Some(dir), "v2", next_build, T15 + HOUR, |cfg| {
+        cfg.outbound_retry_ms = vec![0, 0];
+    });
+    let (client, rec) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert!(owed_turns(&seen).is_empty(), "held while paused");
+    (d, client, rec, seen)
+}
+
+/// Sets `flag` while the next message is on its way, and has the sense refuse that message.
+fn paused_during_the_next_send(d: &Daemon, rec: &Arc<Recorder>, flag: &str, error: RpcError) {
+    let (store, sense, flag) = (d.rig.store.clone(), Arc::downgrade(rec), flag.to_string());
+    *rec.during.lock().unwrap() = Some(Box::new(move || {
+        store.set_flag(&flag, true, T15 + HOUR + 1).unwrap();
+        *sense.upgrade().unwrap().refusal.lock().unwrap() = Some(error);
+    }));
+}
+
+fn resume(d: &Daemon, rec: &Recorder, flag: &str) {
+    *rec.refusal.lock().unwrap() = None;
+    d.rig.store.set_flag(flag, false, T15 + HOUR + 2).unwrap();
+    d.rig.host.notify_pause(false);
+    d.rig.host.poll_outage_replays();
+    assert!(d.rig.host.wait_idle(T));
+}
+
+#[test]
+fn a_reply_held_by_a_second_pause_goes_out_once_at_the_next_resume() {
+    for flag in ["paused", "paused:chat"] {
+        let (d, client, rec, _) = held_by_a_pause();
+        paused_during_the_next_send(&d, &rec, flag, RpcError::paused("sense is paused"));
+        resume(&d, &rec, "paused");
+        assert_eq!(sent_to(&rec, GROUP).len(), 1, "{flag}: tried once");
+        assert_eq!(owed(&d).len(), 1, "{flag}: still owed");
+        assert_eq!(d.rig.host.poll_outage_replays(), 0, "{flag}: held");
+
+        rec.outbound.lock().unwrap().clear();
+        resume(&d, &rec, flag);
+        assert_eq!(sent_to(&rec, GROUP).len(), 1, "{flag}: answered");
+        assert!(owed(&d).is_empty());
+        resume(&d, &rec, flag);
+        assert_eq!(sent_to(&rec, GROUP).len(), 1, "{flag}: answered once");
+        stop(d, client);
+    }
+}
+
+#[test]
+fn a_reply_held_by_a_second_pause_outlives_a_restart_during_it() {
+    // A restart soon after, and one so long after that the turn itself is too old to go on.
+    for later in [1, 2 * HOUR] {
+        let (d, client, rec, _) = held_by_a_pause();
+        paused_during_the_next_send(&d, &rec, "paused", RpcError::paused("sense is paused"));
+        resume(&d, &rec, "paused");
+        let dir = stop(d, client);
+
+        let (runner, seen) = fixed_build();
+        let d = start(Some(dir), "v2", runner, T15 + HOUR + later);
+        let (client, rec) = connected(&d);
+        assert!(d.rig.host.wait_idle(T));
+        assert!(owed_turns(&seen).is_empty(), "held after a restart");
+        resume(&d, &rec, "paused");
+        assert_eq!(sent_to(&rec, GROUP).len(), 1, "answered {later} ms later");
+        assert!(owed(&d).is_empty());
+        stop(d, client);
+    }
+}
+
+#[test]
+fn a_recovery_turns_reply_held_by_a_second_pause_goes_out_once_at_the_next_resume() {
+    let (d, client, rec, _) = held_by_a_pause_on(model(|req| {
+        if !req.clean_context {
+            return TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            };
+        }
+        TurnReply::Text("Sorry, something broke on my side.".into())
+    }));
+    paused_during_the_next_send(&d, &rec, "paused", RpcError::paused("sense is paused"));
+    resume(&d, &rec, "paused");
+    assert_eq!(sent_to(&rec, GROUP).len(), 1, "tried once");
+    rec.outbound.lock().unwrap().clear();
+    resume(&d, &rec, "paused");
+    resume(&d, &rec, "paused");
+    assert_eq!(sent_to(&rec, GROUP), ["Sorry, something broke on my side."]);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
+fn a_refusal_a_second_pause_held_is_kept_as_undelivered() {
+    let (d, client, rec, seen) = held_by_a_pause_on(model(|_| TurnReply::Refused {
+        reason: "declined".into(),
+        already_sent: false,
+    }));
+    paused_during_the_next_send(&d, &rec, "paused", RpcError::paused("sense is paused"));
+    resume(&d, &rec, "paused");
+    let turn = seen.lock().unwrap()[0].inbound_key.clone().unwrap();
+    let sent = d
+        .rig
+        .store
+        .get_side_effect(&format!("out:{turn}:1"))
+        .unwrap();
+    assert!(sent.is_some_and(|sent| sent.receipt.is_none()));
+    resume(&d, &rec, "paused");
+    assert_eq!(seen.lock().unwrap().len(), 1, "the refused turn is over");
+    stop(d, client);
+}
+
+#[test]
+fn a_reply_that_more_than_a_pause_refused_is_not_sent_again() {
+    for error in [
+        RpcError::new(code::RETRYABLE, "the service is busy"),
+        RpcError::new(code::UNCONFIRMED, "it may have arrived"),
+    ] {
+        let (d, client, rec, _) = held_by_a_pause();
+        paused_during_the_next_send(&d, &rec, "paused", error.clone());
+        resume(&d, &rec, "paused");
+        rec.outbound.lock().unwrap().clear();
+        resume(&d, &rec, "paused");
+        assert!(sent_to(&rec, GROUP).is_empty(), "{error}");
+        stop(d, client);
+    }
 }
 
 /// The daemon froze while it wrote, and was paused before it woke.
@@ -1360,6 +1508,166 @@ fn an_answer_leaves_a_later_message_that_was_still_being_tried() {
     stop(d, client);
 }
 
+/// A later message is answered while an earlier one still waits for its next try. The answer was
+/// given without it, so when it is given up it is still owed.
+#[test]
+fn an_answer_leaves_an_earlier_message_that_was_still_being_tried() {
+    let phase = Arc::new(Mutex::new("out"));
+    let p2 = phase.clone();
+    let (runner, _) = model(move |req| match *p2.lock().unwrap() {
+        "well" if req.text.contains("Thursday?") => TurnReply::Text("Thursday works.".into()),
+        "well" => TurnReply::Text("Friday too.".into()),
+        _ => unreachable_model(),
+    });
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.outage_replay.backoff_ms = vec![5 * MINUTE];
+    });
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    *phase.lock().unwrap() = "well";
+    send(&d, &client, &in_group("e2", "juno-ext", "And Friday?"));
+    assert_eq!(sent_to(&rec, GROUP), ["Friday too."]);
+    *phase.lock().unwrap() = "out";
+    over(&d, 20 * MINUTE);
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up, and owed");
+    *phase.lock().unwrap() = "well";
+    over(&d, HOUR);
+    assert_eq!(sent_to(&rec, GROUP), ["Friday too.", "Thursday works."]);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// The turn that answers the first message reads the third as it runs, while the second waits for
+/// its next try. Its answer covers those two and not the second.
+#[test]
+fn an_answer_leaves_a_waiting_message_between_two_it_read() {
+    let phase = Arc::new(Mutex::new("stuck"));
+    let p2 = phase.clone();
+    let (runner, seen) = model(move |req| match *p2.lock().unwrap() {
+        "well" => TurnReply::Text("Friday too.".into()),
+        "mixed" if req.text.starts_with("[harness: owed] These") => {
+            let end = std::time::Instant::now() + T;
+            while !req.cancel.has_steering() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(req.cancel.take_steering().len(), 1);
+            TurnReply::Text("Thursday works, and Saturday.".into())
+        }
+        "mixed" | "out" => unreachable_model(),
+        _ => TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        },
+    });
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.outage_replay.backoff_ms = vec![5 * MINUTE];
+    });
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    *phase.lock().unwrap() = "out";
+    send(&d, &client, &in_group("e2", "juno-ext", "And Friday?"));
+    *phase.lock().unwrap() = "mixed";
+    let before = seen.lock().unwrap().len();
+    d.clock.advance(MINUTE);
+    assert_eq!(d.rig.host.poll_outage_replays(), 1, "the first's try");
+    wait_for("the first message's try runs", || {
+        seen.lock().unwrap().len() > before
+    });
+    send(&d, &client, &in_group("e3", "juno-ext", "Saturday?"));
+    assert_eq!(sent_to(&rec, GROUP), ["Thursday works, and Saturday."]);
+    *phase.lock().unwrap() = "out";
+    over(&d, 20 * MINUTE);
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "the second is owed");
+    *phase.lock().unwrap() = "well";
+    over(&d, HOUR);
+    assert_eq!(
+        sent_to(&rec, GROUP),
+        ["Thursday works, and Saturday.", "Friday too."]
+    );
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// Two messages wait for their next tries and the first is given up. The second's next try answers
+/// it too if it is shown it, and not if it goes on from the steps it saved before.
+#[test]
+fn a_retried_turn_answers_what_was_given_up_since_only_if_shown_it() {
+    for goes_on in [false, true] {
+        let well = Arc::new(Mutex::new(false));
+        let w2 = well.clone();
+        // Only the second's own turn gets through, not the try at the first that is due as well.
+        let (runner, _) = model(move |req| {
+            if *w2.lock().unwrap() && !req.text.starts_with("[harness: owed] These") {
+                TurnReply::Text("Both work.".into())
+            } else {
+                unreachable_model()
+            }
+        });
+        runner
+            .goes_on
+            .store(goes_on, std::sync::atomic::Ordering::SeqCst);
+        let d = start_with(None, "v1", runner, T15, |c| {
+            c.outage_replay.backoff_ms = vec![5 * MINUTE];
+        });
+        let (client, rec) = connected(&d);
+        send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+        later(&d, 4 * MINUTE);
+        send(&d, &client, &in_group("e2", "juno-ext", "And Friday?"));
+        let gave_up = (0..30).any(|_| {
+            later(&d, MINUTE);
+            !owed(&d).is_empty()
+        });
+        assert!(gave_up, "the first is given up");
+        assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "and not yet the second");
+        *well.lock().unwrap() = true;
+        while sent_to(&rec, GROUP).is_empty() {
+            later(&d, MINUTE);
+        }
+        let left = if goes_on {
+            vec![(GROUP.to_string(), 1)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(owed(&d), left, "goes on from saved steps: {goes_on}");
+        stop(d, client);
+    }
+}
+
+/// A message is given up, and then somebody resumes check-ins. The host says so without the model,
+/// which answers nothing they asked before.
+#[test]
+fn what_the_host_says_itself_answers_no_earlier_message() {
+    let well = Arc::new(Mutex::new(false));
+    let w2 = well.clone();
+    let (runner, _) = model(move |_| {
+        if *w2.lock().unwrap() {
+            TurnReply::Text("Thursday works.".into())
+        } else {
+            unreachable_model()
+        }
+    });
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.outage_replay.backoff_ms = vec![5 * MINUTE];
+    });
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    over(&d, 20 * MINUTE);
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up");
+    send(&d, &client, &in_group("e2", "juno-ext", "/resume"));
+    assert_eq!(sent_to(&rec, GROUP).len(), 1, "the host says it resumed");
+    assert_eq!(
+        owed(&d),
+        [(GROUP.to_string(), 1)],
+        "and still owes the first"
+    );
+    *well.lock().unwrap() = true;
+    over(&d, HOUR);
+    assert_eq!(sent_to(&rec, GROUP)[1..], ["Thursday works."]);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
 /// The agent leaves the newest message. An older one that is given up after that is still tried.
 #[test]
 fn a_message_the_agent_left_does_not_hold_back_an_older_one() {
@@ -1555,4 +1863,212 @@ fn a_check_of_who_wrote_that_failed_in_passing_does_not_end_the_tries() {
 #[test]
 fn a_check_of_who_wrote_that_failed_for_good_does_not_end_the_tries() {
     answered_after_a_check_that_failed_with(code::TERMINAL);
+}
+
+/// Every place is taken when the message's next try is due, and a newer one from its chat already
+/// waits for a turn. That turn answers both, so the try isn't queued as well.
+#[test]
+fn a_chat_that_waits_for_a_turn_answers_what_it_owes_in_that_turn_only() {
+    let gate = Arc::new(Gate::default());
+    let well = Arc::new(Mutex::new(false));
+    let (busy, w2) = (gate.clone(), well.clone());
+    let (runner, seen) = model(move |req| {
+        if req.session_id.contains("c2") {
+            busy.pass();
+            TurnReply::Silent
+        } else if *w2.lock().unwrap() {
+            TurnReply::Text("Yes to both.".into())
+        } else {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        }
+    });
+    let d = start_with(None, "v1", runner, T15, |cfg| cfg.max_queued_turns = 1);
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    *well.lock().unwrap() = true;
+    client
+        .send_inbound(&inbound("chat-dm", "c2", "bob-ext", "b", "a long job"))
+        .unwrap();
+    gate.wait_reached(1);
+    client
+        .send_inbound(&in_group("e2", "juno-ext", "And Friday?"))
+        .unwrap();
+    assert_eq!(d.rig.host.intake_snapshot()["waiting"], 1);
+    d.clock.advance(2 * MINUTE);
+    assert_eq!(d.rig.host.poll_outage_replays(), 0);
+    gate.release();
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(sent_to(&rec, GROUP), ["Yes to both."]);
+    let last = seen.lock().unwrap().last().unwrap().text.clone();
+    assert!(
+        last.contains("Thursday?") && last.contains("And Friday?"),
+        "{last}"
+    );
+    assert!(owed(&d).is_empty());
+    assert_eq!(over(&d, 3 * HOUR), 0, "answered once");
+    stop(d, client);
+}
+
+/// A number that only Kit's contact card ties to them.
+const NUMBER: &str = "+15550100001";
+/// Another of Kit's, which has a record that only says it was in a group.
+const GROUPED: &str = "+15550100002";
+
+/// Contacts that say `0` when it holds an error, and who has [`NUMBER`] otherwise. They can't save
+/// the number to Kit's record.
+struct Cards(Arc<Mutex<Option<&'static str>>>, Mutex<usize>);
+
+impl Contacts for Cards {
+    fn cards(&self, _: &[String]) -> Result<Vec<Card>, String> {
+        *self.1.lock().unwrap() += 1;
+        match *self.0.lock().unwrap() {
+            Some(why) => Err(why.into()),
+            None => Ok(vec![Card {
+                name: "Kit".into(),
+                whose: None,
+                addresses: vec![NUMBER.into(), GROUPED.into(), KIT.into()],
+                shared: Vec::new(),
+            }]),
+        }
+    }
+
+    fn link(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("not saved".into())
+    }
+}
+
+fn imessage(cfg: &mut HostConfig) {
+    cfg.senses[0].transports.push(TransportBinding {
+        transport: "imessage".into(),
+        trust_ceiling: Trust::Family,
+    });
+}
+
+/// Kit's message `from` a number was given up, and the daemon that starts next can't read the
+/// contacts for `why`. Returns what was sent once they can be read.
+fn after_contacts_failed_with(why: &'static str, from: &str) -> Vec<String> {
+    let (well, failing) = (Arc::new(Mutex::new(false)), Arc::new(Mutex::new(None)));
+    let (runner, _) = stuck_until(&well, "Yes, Thursday works.");
+    let d = start_with(None, "v1", runner.clone(), T15, imessage);
+    let cards = || Arc::new(Cards(failing.clone(), Mutex::default()));
+    d.rig.host.set_contacts(cards(), T);
+    let (client, _) = connected(&d);
+    let mut message = in_group("e1", from, "Thursday?");
+    message.transport = "imessage".into();
+    send(&d, &client, &message);
+    over(&d, 10 * MINUTE);
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up, and owed");
+
+    *failing.lock().unwrap() = Some(why);
+    *well.lock().unwrap() = true;
+    let now = d.clock.now_ms();
+    let d = start_with(Some(stop(d, client)), "v1", runner, now, imessage);
+    let book = cards();
+    d.rig.host.set_contacts(book.clone(), T);
+    let (client, rec) = connected(&d);
+    over(&d, HOUR);
+    assert!(*book.1.lock().unwrap() > 0, "it was tried");
+    assert!(sent_to(&rec, GROUP).is_empty());
+
+    *failing.lock().unwrap() = None;
+    over(&d, 3 * HOUR);
+    let sent = sent_to(&rec, GROUP);
+    stop(d, client);
+    sent
+}
+
+/// As when the Mac with the contacts is asleep: that doesn't say its sender is a stranger.
+#[test]
+fn contacts_that_could_not_be_read_do_not_end_the_tries() {
+    for from in [NUMBER, GROUPED] {
+        let sent = after_contacts_failed_with("asleep", from);
+        assert_eq!(sent, ["Yes, Thursday works."], "{from}");
+    }
+}
+
+/// No family member's contacts are kept anywhere any more, so nothing is left to wait for.
+#[test]
+fn having_no_contacts_ends_the_tries_at_a_stranger() {
+    for from in [NUMBER, GROUPED] {
+        assert!(after_contacts_failed_with("", from).is_empty(), "{from}");
+    }
+}
+
+/// `messages` were given up with the contacts read, and the daemon that starts next can't read
+/// them, though its model is well.
+fn restarted_without_contacts(
+    messages: &[InboundParams],
+    failing: &Arc<Mutex<Option<&'static str>>>,
+) -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
+    let well = Arc::new(Mutex::new(false));
+    let (runner, seen) = stuck_until(&well, "Yes, that works.");
+    let d = start_with(None, "v1", runner.clone(), T15, imessage);
+    let cards = || Arc::new(Cards(failing.clone(), Mutex::default()));
+    d.rig.host.set_contacts(cards(), T);
+    let (client, _) = connected(&d);
+    for message in messages {
+        send(&d, &client, message);
+        over(&d, 10 * MINUTE);
+    }
+    assert_eq!(owed(&d), [(GROUP.to_string(), messages.len())]);
+    *failing.lock().unwrap() = Some("asleep");
+    *well.lock().unwrap() = true;
+    seen.lock().unwrap().clear();
+    let now = d.clock.now_ms();
+    let d = start_with(Some(stop(d, client)), "v1", runner, now, imessage);
+    d.rig.host.set_contacts(cards(), T);
+    let (client, rec) = connected(&d);
+    (d, client, rec, seen)
+}
+
+/// The newer message waits for the contacts, and an older one from someone known doesn't wait with
+/// it until nobody owes it an answer any more.
+#[test]
+fn a_message_that_waits_for_the_contacts_holds_up_no_older_one() {
+    let from = |key: &str, who: &str, text: &str| {
+        let mut message = in_group(key, who, text);
+        message.transport = "imessage".into();
+        message
+    };
+    let messages = [from("e1", KIT, "Thursday?"), from("e2", NUMBER, "Friday?")];
+    let failing = Arc::default();
+    let (d, client, rec, seen) = restarted_without_contacts(&messages, &failing);
+    over(&d, 5 * HOUR);
+    assert_eq!(sent_to(&rec, GROUP).len(), 1);
+    let turns = owed_turns(&seen);
+    assert!(turns.iter().all(|t| t.contains("Thursday?")), "{turns:?}");
+    assert!(!turns.iter().any(|t| t.contains("Friday?")), "{turns:?}");
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+
+    *failing.lock().unwrap() = None;
+    over(&d, 3 * HOUR);
+    assert_eq!(sent_to(&rec, GROUP).len(), 2);
+    assert!(owed_turns(&seen).last().unwrap().contains("Friday?"));
+    stop(d, client);
+}
+
+/// "Scrap that" is never left out of the answer to what it was about.
+#[test]
+fn what_one_person_wrote_is_answered_together_once_the_contacts_are_read() {
+    let messages = [("e1", "Dinner at 7?"), ("e2", "Scrap that")].map(|(key, text)| {
+        let mut message = in_group(key, NUMBER, text);
+        message.transport = "imessage".into();
+        message
+    });
+    let failing = Arc::default();
+    let (d, client, rec, seen) = restarted_without_contacts(&messages, &failing);
+    over(&d, 5 * HOUR);
+    assert!(sent_to(&rec, GROUP).is_empty());
+    *failing.lock().unwrap() = None;
+    over(&d, 3 * HOUR);
+    assert_eq!(sent_to(&rec, GROUP).len(), 1);
+    let turns = owed_turns(&seen);
+    let both = |t: &String| t.contains("Dinner at 7?") && t.contains("Scrap that");
+    assert!(!turns.is_empty() && turns.iter().all(both), "{turns:?}");
+    stop(d, client);
 }

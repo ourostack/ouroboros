@@ -1346,7 +1346,7 @@ impl DaemonTools {
         // Another agent also gets what this turn ran before it wrote; a retry, what went first.
         let ran = (self.steering.as_ref())
             .filter(|_| sense == receipts::PEERS)
-            .and_then(|steering| steering.ran(&ctx.session_id));
+            .and_then(|steering| steering.ran(&ctx.session_id, cancel));
         let earlier = host.store().get_side_effect_and_payload(&idempotency_key);
         let earlier = earlier.ok().and_then(|(_, sent)| sent);
         let tried = earlier.is_some();
@@ -1530,18 +1530,25 @@ impl DaemonTools {
         }
         let to = required_str(input, "to")?.trim();
         let purpose = input["purpose"].as_str().map(str::trim).unwrap_or("");
-        let content = phoned(to, purpose);
+        let content = phoned_by(input);
         let key = self.call_key(
             "voice_call",
             &ctx.session_id,
             action_id(ctx, call_id),
             &content,
         );
-        // One made for another machine goes no further, as with a message.
+        // One made for another machine goes no further, as with a message. An older machine gives no
+        // opening.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
+        let opening = match made_here {
+            true => required_str(input, "opening")?.trim(),
+            false => input["opening"].as_str().unwrap_or_default().trim(),
+        };
         if let Some(copies) = self.copies.get().filter(|_| made_here) {
             let here = self.host().is_some_and(|h| phones(&h));
-            let input = json!({"sense": VOICE_SENSE, "to": to, "purpose": purpose});
+            let input = json!({
+                "sense": VOICE_SENSE, "to": to, "purpose": purpose, "opening": opening
+            });
             if copies.carries(here, &ctx.session_id, &key, &input) {
                 return copies
                     .send_through_another(
@@ -1585,7 +1592,7 @@ impl DaemonTools {
             .request_action(
                 VOICE_SENSE,
                 ActionName::VoicePlaceCall,
-                json!({"to": to, "purpose": purpose, "key": key}),
+                json!({"to": to, "purpose": purpose, "opening": opening, "key": key}),
             )
             .map_err(|e| {
                 let _ = store.clear_side_effect(&key, self.clock.now_ms());
@@ -1612,7 +1619,7 @@ impl DaemonTools {
                 let outcome = call["outcome"].as_str().unwrap_or("").to_string();
                 let id = call["call_id"].as_str().unwrap_or("").to_string();
                 call["note"] = json!(match outcome.as_str() {
-                    "answered" => format!("they (or their voicemail) picked up; the call is its own session (`voice_pstn:{id}`), which has been told to speak first"),
+                    "answered" => format!("they (or their voicemail) picked up; the call is its own session (`voice_pstn:{id}`), which starts once they've answered your opening, or kept quiet for a few seconds after it"),
                     "ringing" => "still ringing when the wait ran out, so don't call again: if they pick up, the call starts its own session".into(),
                     "hung-up" => "they picked up but hung up before anything was said".into(),
                     _ => "they didn't pick up; nothing was said".into(),
@@ -2192,7 +2199,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "desk_search",
-                "Case-insensitive exact substring search across `desk/_record/diary/`, `desk/_record/notes/` and the typed records in `state/ouro.db`. Returns up to 50 redacted snippets, newest first, each with its `date` and where it came from. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history.",
+                "Case-insensitive exact substring search across `desk/_record/diary/`, `desk/_record/notes/` and the typed records in `state/ouro.db`. Returns up to 50 redacted snippets, newest first, each with its `date` and where it came from. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["query"],
@@ -2204,12 +2211,12 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "arc_query",
-                "Look something up in your own memory, `state/ouro.db`, read-only and with secrets redacted. Fields inside a row's JSON work as columns, and so do names like `ts`, `sense` and `session_id`: `SELECT received_at, sense, conversation_id, text FROM inbound_journal` (what people wrote to you). `read_as` says what each was read from. To search by words, use `recall_memory`. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`.",
+                "Query your memory, `state/ouro.db`, read-only with secrets redacted. Row JSON fields and names like `ts`, `sense` and `session_id` work as columns: `SELECT received_at, sense, conversation_id, text FROM inbound_journal` (what people wrote to you). `read_as` says where each came from. To search by words, use `recall_memory`. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
                         "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. What you promised: `SELECT status, content FROM obligations`. Background commands: `SELECT command, status, exit_code FROM jobs`. Mutually exclusive with `table`."},
-                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings and turn boundaries, read `daemon_events` (newest first, paired by `turn_id`). Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
+                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings, turn boundaries and how long chat, scheduled and command turns took to get ready (`preparation`; its `host` step is waiting for a model, checking the sender, reading attachments and, on Windows, a foreground command in the session; `friends` is telling the friends server, and starting the MCP servers for it), read `daemon_events` (newest first, matched by `turn_id`). Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
                         "id": {"type": "string", "description": "With `table`: only the row with this id."},
                         "lane": {"type": "string", "enum": ["outward", "inner"], "description": "With `table`: only rows in this lane (`obligations`)."},
                         "kind": {"type": "string", "description": "With `table`: only rows of this kind."},
@@ -2300,12 +2307,13 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "voice_call",
-                "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. When they answer, the call is its own session (named in the receipt): its first turn says who you called and why, and you speak first, so say who you are. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",
+                "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. They hear `opening` as soon as they've said hello. The call is then its own session (named in the receipt), whose first turn has what was said and why you called. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",
                 json!({
                     "type": "object",
-                    "required": ["to"],
+                    "required": ["to", "opening"],
                     "properties": {
                         "to": {"type": "string", "description": "The number to call, in E.164 form, for example `+15551234567`."},
+                        "opening": {"type": "string", "description": "Your first words, exactly as they'll hear them: who you are and what you'd like, in one or two short sentences. Whoever picks up hangs up on silence, so it's said for you, with no turn first."},
                         "purpose": {"type": "string", "description": "Why you're calling, in a sentence. You're reminded of it when they pick up."}
                     }
                 }),
@@ -2639,15 +2647,10 @@ pub(crate) fn phones(host: &Host) -> bool {
     host.offers(VOICE_SENSE, ActionName::VoicePlaceCall)
 }
 
-/// What a `voice_call` does, as its key digests it.
-fn phoned(to: &str, purpose: &str) -> String {
-    format!("{to}\0{purpose}")
-}
-
 /// What the `voice_call` with `input` does, as its key and its journal digest it.
 pub(crate) fn phoned_by(input: &Value) -> String {
     let word = |name: &str| input[name].as_str().unwrap_or_default().trim();
-    phoned(word("to"), word("purpose"))
+    format!("{}\0{}", word("to"), word("purpose"))
 }
 
 /// The key a `voice_call` made for another machine is journaled under.
@@ -3141,13 +3144,14 @@ pub fn build_base_tools_with_credentials(
         DaemonTools::new(spec.bundle_root.to_path_buf(), Arc::clone(&spec.clock))
             .with_redactor(Arc::clone(&spec.redactor))
             .with_store(Arc::clone(&spec.store))
-            .with_sense_host(spec.sense_host)
+            .with_sense_host(Arc::clone(&spec.sense_host))
             .with_session_locks(spec.session_locks)
-            .with_steering(spec.steering)
+            .with_steering(spec.steering.clone())
             .with_copies(Arc::clone(&spec.copies))
             .with_mcp_tools(Arc::clone(&spec.mcp_tools))
             .with_runtime_info(spec.runtime_info);
     let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))
+        .with_sense_host(spec.sense_host)
         .with_jobs(Arc::clone(&jobs))
         .with_redactor(Arc::clone(&spec.redactor))
         .with_runner_slot(habit_runner)
@@ -3163,7 +3167,8 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.store),
         Arc::clone(&spec.clock),
         Arc::clone(&spec.redactor),
-    );
+    )
+    .with_sessions(spec.steering, Arc::clone(&spec.copies));
     let skill_tools = SkillTools::new(spec.skills);
     let cards = cards_of(Arc::clone(&spec.store), spec.bundle_root.to_path_buf());
     let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));

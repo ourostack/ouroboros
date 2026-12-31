@@ -1,0 +1,2 @@
+- A notice sent to the owner's primary agent no longer has to say why only the owner can answer it. Before, every notice carried the same fixed reason, which said nothing about the question. A product can now leave `why` out, an agent without a product sends none, and approval cards say they need an approval only the owner can give.
+- `resolve_await` takes a `why` with `ask_owner`: what the agent already tried or looked at, and what only the owner can give. The owner reads it between the question and its choices.

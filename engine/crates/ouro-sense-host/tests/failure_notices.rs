@@ -137,6 +137,34 @@ fn a_failure_in_the_owners_own_chat_is_told_there_when_recovery_fails_too() {
     client.shutdown();
 }
 
+/// Where a thread runs in the chat's own session, the notice goes under the message.
+#[test]
+fn a_notice_goes_under_the_message_the_owner_wrote_in_a_thread() {
+    for (chat, who, under) in [
+        (OWNER_CHAT, "alice-ext", Some("m-3")),
+        ("dm;-;bob", "bob-ext", None),
+    ] {
+        // A chat is told of once, so each case has its own host.
+        let rig = rig_with(failing_on_fail(), |_| {});
+        let (client, rec) = connected(&rig);
+        owner_writes_first(&rig, &client, &rec);
+        let mut message = inbound("chat-dm", chat, who, "f1", "fail");
+        message.transport_meta = json!({"message_id": "m-3", "reply_to": {"message_id": "m-1"}});
+        client.send_inbound(&message).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let sent = rec.outbound.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[1].conversation_id, OWNER_CHAT);
+        assert!(
+            sent[1].text.contains("couldn't recover"),
+            "{}",
+            sent[1].text
+        );
+        assert_eq!(sent[1].in_reply_to.as_deref(), under);
+        client.shutdown();
+    }
+}
+
 #[test]
 fn a_notice_goes_in_the_thread_the_owner_wrote_in_and_nowhere_else() {
     let rig = rig_with(failing_on_fail(), |_| {});

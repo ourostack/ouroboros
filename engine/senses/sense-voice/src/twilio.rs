@@ -1,7 +1,9 @@
 //! Twilio webhook signature verification, TwiML admission, and Media Streams frame handling.
 
+use crate::dial::Answered;
 use crate::echo::TRIP_MARK;
 use crate::handler::VoiceHandler;
+use crate::opening::Called;
 use crate::{TRANSPORT_PSTN, VoiceConfig};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -295,6 +297,17 @@ pub(crate) fn process_media_stream_frame(
             if placed.is_some() {
                 handler.mark_placed(&rec.call_id);
             }
+            let opening = match &placed {
+                Some(call) => call.opening.clone(),
+                None => cfg.greeting.clone(),
+            };
+            if let Some(opening) = opening {
+                let called = placed.as_ref().map(|call| Called {
+                    to: call.to.clone(),
+                    purpose: call.purpose.clone(),
+                });
+                handler.open_with(&rec.call_id, opening, called);
+            }
             inbound(caller_inbound(
                 &rec.call_id,
                 &rec.caller_external_id,
@@ -305,7 +318,7 @@ pub(crate) fn process_media_stream_frame(
                     "call_id": rec.call_id,
                     "dialed_line": rec.dialed_line,
                     "direction": if placed.is_some() { "outbound" } else { "inbound" },
-                    "purpose": placed.and_then(|(_, purpose)| purpose),
+                    "purpose": placed.and_then(|call| call.purpose),
                     "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
                 }),
             ));
@@ -401,13 +414,13 @@ pub(crate) fn process_media_stream_frame(
     }
 }
 
-/// What the agent hears when a call connects. On a call it placed, the person who picked up is
-/// waiting for it to talk, so it is told to speak first and say who it is: whoever answers
-/// does not know who is calling, and the voice only says what the agent writes.
-fn connected_text(placed: Option<&(String, Option<String>)>) -> String {
+/// What the agent hears when a call connects and nothing was said for it. On a call it placed, the
+/// person who picked up is waiting for it to talk, so it is told to speak first and say who it is:
+/// whoever answers does not know who is calling, and the voice only says what the agent writes.
+fn connected_text(placed: Option<&Answered>) -> String {
     match placed {
         None => "[call connected]".into(),
-        Some((to, purpose)) => {
+        Some(Answered { to, purpose, .. }) => {
             let why = purpose
                 .as_deref()
                 .map(|p| format!(" You called to: {p}"))

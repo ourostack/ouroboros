@@ -85,6 +85,7 @@ pub enum For {
     SendMessage,
     VoiceCall,
     CancelScheduledTask,
+    TuneHabit,
     PeekSession,
     SteerSession,
     Whereabouts,
@@ -92,6 +93,8 @@ pub enum For {
     ListScheduledTasks,
     /// No tool: [`texts`] answers it.
     TakeText,
+    /// No tool: the host asks who is in a chat ([`crate::hands::contacts`]).
+    ContactCards,
 }
 
 impl For {
@@ -100,12 +103,14 @@ impl For {
             Self::SendMessage => "send_message",
             Self::VoiceCall => "voice_call",
             Self::CancelScheduledTask => "cancel_scheduled_task",
+            Self::TuneHabit => "tune_habit",
             Self::PeekSession => "peek_session",
             Self::SteerSession => "steer_session",
             Self::Whereabouts => "whereabouts",
             Self::ReadChat => "read_chat",
             Self::ListScheduledTasks => "list_scheduled_tasks",
             Self::TakeText => "take_text",
+            Self::ContactCards => "contact_cards",
         }
     }
 
@@ -117,13 +122,17 @@ impl For {
     /// Whether it can take a minute (a phone rings, Find My opens, a chat is long), which no other
     /// call waits for.
     fn is_slow(self) -> bool {
-        matches!(self, Self::VoiceCall | Self::Whereabouts | Self::ReadChat)
+        matches!(
+            self,
+            Self::VoiceCall | Self::Whereabouts | Self::ReadChat | Self::ContactCards
+        )
     }
 
     /// That it certainly didn't happen, and why.
     fn undone(self, why: impl std::fmt::Display) -> NoReceipt {
         let nothing = match self {
             Self::VoiceCall => "Nobody was called",
+            Self::TuneHabit => "No habit was changed",
             _ => "Nothing was sent",
         };
         NoReceipt {
@@ -138,6 +147,10 @@ impl For {
                 "so the phone may have rung. Making the same call again from this session, with the \
                  same number and purpose, asks about this one and doesn't ring twice; anything else \
                  is a new call."
+            }
+            Self::TuneHabit => {
+                "so the habit's status may have changed there. Repeating the same `tune_habit` \
+                 status is safe."
             }
             _ => {
                 "so it may have gone out. Sending the same message again from this session, with the \
@@ -154,6 +167,7 @@ impl For {
     fn blocked(self, why: String) -> NoReceipt {
         let check = match self {
             Self::VoiceCall => "check before calling again",
+            Self::TuneHabit => "retry the same `tune_habit` status there",
             _ => "check the chat with `peek_session` before sending again",
         };
         NoReceipt {
@@ -165,6 +179,7 @@ impl For {
     fn did_it(self) -> &'static str {
         match self {
             Self::VoiceCall => "made this call",
+            Self::TuneHabit => "changed this habit",
             _ => "sent this",
         }
     }
@@ -281,7 +296,7 @@ fn wants_files(tool: For, input: &Value) -> bool {
 }
 
 /// `session` as another machine knows it, never taken for one of its own.
-fn abroad(session: &str) -> String {
+pub(crate) fn abroad(session: &str) -> String {
     format!("{session} on another machine")
 }
 
@@ -528,6 +543,108 @@ impl Copies {
             }
         }
         Err(why.join("; "))
+    }
+
+    /// Applies a habit status change to every recent copy that can receive calls. The operation
+    /// is safe to repeat, so a missing receipt is reported for that copy without undoing changes
+    /// already acknowledged by the others.
+    pub fn tune_habit_on_others(
+        &self,
+        session: &str,
+        input: &Value,
+        trust: Trust,
+        cancel: &CancelToken,
+    ) -> Result<Vec<String>, String> {
+        let now = self.clock.now_ms();
+        let (targets, mut failures) = {
+            let state = lock(&self.state);
+            let mut targets = Vec::new();
+            let mut failures = state
+                .cant_tell(now)
+                .map(|why| vec![format!("another copy can't be reached ({why})")])
+                .unwrap_or_default();
+
+            for peer in state
+                .peers
+                .values()
+                .filter(|peer| now.saturating_sub(peer.moved_ms) < FORGOTTEN)
+            {
+                if !peer.alive(now) {
+                    failures.push(format!(
+                        "{} can't be reached and may still run this habit",
+                        peer.note.name
+                    ));
+                } else if !peer.note.takes_calls
+                    || !peer.note.answers.as_ref().is_some_and(|answers| {
+                        answers.iter().any(|tool| tool == For::TuneHabit.tool())
+                    })
+                {
+                    failures.push(format!(
+                        "{} can't receive habit changes from this Ouro; update it there",
+                        peer.note.name
+                    ));
+                } else {
+                    targets.push((peer.note.machine.clone(), peer.note.name.clone()));
+                }
+            }
+            (targets, failures)
+        };
+
+        let results = std::thread::scope(|scope| {
+            targets
+                .iter()
+                .map(|(machine, name)| {
+                    scope.spawn(move || {
+                        self.in_session_on(
+                            For::TuneHabit,
+                            (machine, name),
+                            "",
+                            session,
+                            trust,
+                            input,
+                            cancel,
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .zip(targets.iter())
+                .map(|(call, (_, name))| (name.clone(), call.join()))
+                .collect::<Vec<_>>()
+        });
+
+        let mut changed_on = Vec::new();
+        for (name, result) in results {
+            match result {
+                Ok(Ok(result))
+                    if result["status"]
+                        .as_str()
+                        .zip(input["status"].as_str())
+                        .is_some_and(|(actual, requested)| {
+                            actual.eq_ignore_ascii_case(requested)
+                        }) =>
+                {
+                    changed_on.push(name)
+                }
+                Ok(Ok(result)) => failures.push(format!(
+                    "{name} retained status `{}` instead of `{}`",
+                    result["status"].as_str().unwrap_or("unknown"),
+                    input["status"].as_str().unwrap_or("requested")
+                )),
+                Ok(Err(error)) => failures.push(format!("{name}: {}", error.why)),
+                Err(_) => failures.push(format!("{name} did not finish the habit change")),
+            }
+        }
+        if failures.is_empty() {
+            Ok(changed_on)
+        } else {
+            Err(format!(
+                "This copy's habit status changed, but not every other copy confirmed it: {}. \
+                 A copy that didn't confirm may still run the habit; retry the same `tune_habit` \
+                 status on each named copy.",
+                failures.join("; ")
+            ))
+        }
     }
 
     /// The agent's other machines, and whether each can be asked about its sessions.
@@ -958,7 +1075,8 @@ impl Copies {
             "once it hears of it on this version of Ouro or a newer one"
         };
         Ok(format!(
-            "{} The cancel is saved, and that machine stops the watch and its job {once}.",
+            "{} The cancel is saved, and that machine stops the watch and its job {once}. \
+             For matched lines you hadn't had, cancel it again after that.",
             watch.unconfirmed()
         ))
     }
@@ -980,7 +1098,9 @@ impl Copies {
         } else {
             format!("`{id}` isn't on this machine, and {on}")
         };
-        let maybe = if watch.known {
+        let maybe = if watch.known && watch.runs == Some(false) {
+            "so any matched lines you hadn't had are still there"
+        } else if watch.known {
             "so its job may still be running there"
         } else {
             "so it may be there"
@@ -1207,7 +1327,7 @@ impl Copies {
         let now = self.clock.now_ms();
         let mut found = Vec::new();
         for record in self.store.list(KIND_CALLS).map_err(|e| e.to_string())? {
-            let ours = record.body["key"] == key || record.body["input"] == *input;
+            let ours = record.body["key"] == key || asked(&record.body["input"]) == asked(input);
             let call: Call = match serde_json::from_value(record.body) {
                 Ok(call) => call,
                 Err(e) if ours => return Err(e.to_string()),
@@ -1221,7 +1341,7 @@ impl Copies {
             {
                 continue;
             }
-            let same = call.session == session && call.input == *input;
+            let same = call.session == session && asked(&call.input) == asked(input);
             match (call.key == key, same) {
                 (true, true) => return Ok(Some(call)),
                 (true, false) => {
@@ -1904,6 +2024,16 @@ impl Copies {
             }
         }
     }
+}
+
+/// What `input` asks for. The same phone call with its first words put another way, or with none
+/// from an older machine, is still that call.
+fn asked(input: &Value) -> Value {
+    let mut asked = input.clone();
+    if let Some(asked) = asked.as_object_mut() {
+        asked.remove("opening");
+    }
+    asked
 }
 
 #[cfg(test)]

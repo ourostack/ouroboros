@@ -886,11 +886,11 @@ describe("session events", () => {
 
     it("waits for Telegram to bind an accepted send to the answer, even after the engine reports delivery", async () => {
       const { deriveSessionChronology, parseSessionEnvelope } = await import("../../heart/session-events")
-      const request = { ...question, relations: { references: ["telegram-inbound:one"] } }
+      const request = { ...question, relations: { references: ["telegram-inbound:one"] }, provenance: { inbound: { messageId: "telegram-inbound:one" } } }
       const accepted = { ...settle, relations: { references: ["telegram-artifact:receipt", "telegram-message:42"] } }
       const notice = { role: "assistant", content: "A scheduled reminder", name: "telegram-butler",
         provenance: { captureKind: "synthetic" }, relations: { references: ["telegram-artifact:reminder"] } }
-      const next = { ...question, relations: { references: ["telegram-inbound:two"] } }
+      const next = { ...question, relations: { references: ["telegram-inbound:two"] }, provenance: { inbound: { messageId: "telegram-inbound:two" } } }
       const events = [request, settle, delivered, next, accepted, delivered, notice]
       const saved = parseSessionEnvelope({ version: 2, projection: {}, events })!.events
       expect(deriveSessionChronology(saved.slice(0, 3))).toMatchObject({ lastReplyAt: null, unansweredInboundCount: 1 })
@@ -902,13 +902,34 @@ describe("session events", () => {
 
     it("matches a late Telegram answer once to its own request without consuming the next one", async () => {
       const { deriveSessionChronology, parseSessionEnvelope } = await import("../../heart/session-events")
-      const request = (id: string) => ({ ...question, relations: { references: [`telegram-inbound:${id}`] } })
+      const request = (id: string) => ({ ...question, relations: { references: [`telegram-inbound:${id}`] }, provenance: { inbound: { messageId: `telegram-inbound:${id}` } } })
       const late = { role: "assistant", content: "10:02", provenance: { captureKind: "synthetic" },
         relations: { references: ["telegram-artifact:one", "answer:telegram-inbound:one"] } }
       const events = [request("one"), request("two"), late, late, call("observe"), result("(silenced)")]
       const saved = parseSessionEnvelope({ version: 2, projection: {}, events })!.events
       expect(deriveSessionChronology(saved.slice(0, 4)).unansweredInboundCount).toBe(1)
       expect(deriveSessionChronology(saved).unansweredInboundCount).toBe(0)
+    })
+
+    it("lets a later answer clear Telegram requests an older version saved, and no others", async () => {
+      const { deriveSessionChronology, inboundProvenance, parseSessionEnvelope } = await import("../../heart/session-events")
+      const old = (id: string) => ({ ...question, relations: { references: [`telegram-inbound:${id}`] } })
+      const current = (id: string) => ({ ...old(id), provenance: inboundProvenance(old(id).relations) })
+      const unbound = { role: "assistant", content: "10:02", name: "telegram-butler",
+        provenance: { captureKind: "synthetic" }, relations: { references: ["telegram-artifact:old"] } }
+      const answer = { ...settle, relations: { references: ["telegram-artifact:receipt"] } }
+      const late = (id: string) => ({ ...unbound, relations: { references: ["telegram-artifact:late", `answer:telegram-inbound:${id}`] } })
+      const waiting = (...events: object[]) =>
+        deriveSessionChronology(parseSessionEnvelope({ version: 2, projection: {}, events })!.events).unansweredInboundCount
+
+      const legacy = [old("answered"), unbound, old("failed")]
+      expect(waiting(...legacy)).toBe(2)
+      expect(waiting(...legacy, current("one"))).toBe(3)
+      expect(waiting(...legacy, current("one"), answer, delivered)).toBe(0)
+      expect(waiting(...legacy, current("one"), answer, delivered, current("two"))).toBe(1)
+      expect(waiting(...legacy, current("one"), current("two"), answer, delivered)).toBe(1)
+      expect(waiting(old("first"), old("second"), old("third"), late("second"))).toBe(1)
+      expect(waiting(...legacy, current("one"), unbound)).toBe(3)
     })
   })
 
@@ -2350,6 +2371,23 @@ describe("session events", () => {
       projectionBasis: { maxTokens: null, contextMargin: null, inputTokens: null },
     })
     expect(envelope.events[0]?.relations).toMatchObject({ replyToEventId: "evt-000040", threadRootEventId: "evt-000001", references: ["telegram-artifact:abc", "request:req-1"] })
+  })
+
+  it("saves a Telegram message's own reference as its transport id", async () => {
+    const { buildCanonicalSessionEnvelope, stampIngressRelations } = await import("../../heart/session-events")
+    const message: OpenAI.ChatCompletionMessageParam = { role: "user", content: "ok" }
+    stampIngressRelations(message, { replyToEventId: null, threadRootEventId: null, references: ["telegram-artifact:abc", "telegram-inbound:one"] })
+    const { envelope } = buildCanonicalSessionEnvelope({
+      existing: null,
+      previousMessages: [],
+      currentMessages: [message],
+      trimmedMessages: [message],
+      recordedAt: "2026-08-29T18:00:00.000Z",
+      lastUsage: null,
+      state: null,
+      projectionBasis: { maxTokens: null, contextMargin: null, inputTokens: null },
+    })
+    expect(envelope.events[0]?.provenance.inbound).toEqual({ messageId: "telegram-inbound:one" })
   })
 
   it("keeps a friend's message's transport id on its event, so a sense can find its own saved copy", async () => {

@@ -242,6 +242,7 @@ impl Cards {
         let mut result = CardRow {
             id: format!("{card}#{row}"),
             state: RowState::Missing,
+            gone: false,
             paused: false,
             evidence: None,
             needs_notice: false,
@@ -249,6 +250,7 @@ impl Cards {
         };
         let page = self.page(root, card);
         let Some(page) = page.filter(|page| page.status != "cancelled") else {
+            result.gone = true;
             return result;
         };
         result.paused = page.status == "paused";

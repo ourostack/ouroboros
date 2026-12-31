@@ -2,7 +2,9 @@
 
 use ouro_sense_sdk::{RpcError, code};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::cell::Cell;
+use std::io::{self, Read};
+use std::time::{Duration, Instant};
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -11,6 +13,64 @@ pub struct TelegramApiConfig {
     pub bot_token: String,
     pub allow_loopback_http: bool,
     pub timeout: Duration,
+}
+
+/// Where a message goes: a chat, its forum topic, and the message it quotes.
+#[derive(Debug, Clone, Copy)]
+pub struct Place<'a> {
+    pub chat_id: &'a str,
+    pub thread: Option<&'a str>,
+    pub reply_to: Option<&'a str>,
+}
+
+/// A file to upload.
+#[derive(Debug, Clone, Copy)]
+pub struct Upload<'a> {
+    pub name: &'a str,
+    pub mime: &'a str,
+    pub bytes: &'a [u8],
+}
+
+/// How Telegram shows an uploaded file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadAs {
+    Photo,
+    Document,
+}
+
+// 15 s: #5533 2026-12-30, how long an upload may make no progress at all; a guess, not measured
+const STALLED: Duration = Duration::from_secs(15);
+
+/// How much of a request's body was handed over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handed {
+    Some,
+    All,
+    /// Its time ran out first.
+    Late,
+}
+
+/// A request's body, which stops when its time is up.
+struct Body<'a> {
+    inner: Box<dyn Read + 'a>,
+    left: usize,
+    by: Instant,
+    handed: &'a Cell<Handed>,
+}
+
+impl Read for Body<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left > 0 && Instant::now() >= self.by {
+            self.handed.set(Handed::Late);
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let n = self.inner.read(buf)?;
+        self.left = self.left.saturating_sub(n);
+        if self.left == 0 {
+            self.handed.set(Handed::All);
+        }
+        Ok(n)
+    }
 }
 
 pub struct TelegramApi {
@@ -52,33 +112,29 @@ impl TelegramApi {
         })
     }
 
-    pub fn call(&self, method_name: &str, body: &Value) -> Result<Value, RpcError> {
+    fn method_url(&self, method_name: &str) -> Url {
         let mut url = self.root.clone();
         let base_path = url.path().trim_end_matches('/');
         url.set_path(&format!("{base_path}/bot{}/{method_name}", self.bot_token));
+        url
+    }
+
+    pub fn call(&self, method_name: &str, body: &Value) -> Result<Value, RpcError> {
         let resp = self
             .agent
-            .post(url.as_str())
+            .post(self.method_url(method_name).as_str())
             .set("Content-Type", "application/json")
             .send_string(&body.to_string());
         match resp {
             Ok(r) => parse_envelope(method_name, &r.into_string().unwrap_or_default()),
             Err(ureq::Error::Status(status, r)) => {
-                let text = r.into_string().unwrap_or_default();
-                let desc = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("description")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_else(|| format!("HTTP {status}"));
+                let desc = refusal(status, r);
                 let c = if status == 429 || status >= 500 {
                     code::RETRYABLE
                 } else {
                     code::TERMINAL
                 };
-                Err(RpcError::new(c, format!("telegram {method_name}: {desc}")))
+                Err(refused(c, method_name, &desc))
             }
             Err(_) => Err(RpcError::new(
                 code::RETRYABLE,
@@ -97,27 +153,161 @@ impl TelegramApi {
         reply_to: Option<&str>,
         inline_keyboard: Option<Value>,
     ) -> Result<String, RpcError> {
-        let mut payload = json!({
-            "chat_id": parse_chat_id(chat_id),
-            "text": text,
-        });
-        if let Some(obj) = payload.as_object_mut() {
-            if let Some(topic) = thread.and_then(|s| s.parse::<i64>().ok()) {
-                obj.insert("message_thread_id".into(), json!(topic));
-            }
-            if let Some(reply) = reply_to.and_then(|s| s.parse::<i64>().ok()) {
-                obj.insert("reply_parameters".into(), json!({"message_id": reply}));
-            }
-            if let Some(kb) = inline_keyboard {
-                obj.insert("reply_markup".into(), json!({"inline_keyboard": kb}));
-            }
+        let place = Place {
+            chat_id,
+            thread,
+            reply_to,
+        };
+        let res = self.call("sendMessage", &text_payload(place, text, inline_keyboard))?;
+        Ok(message_id(&res))
+    }
+
+    /// [`TelegramApi::send_message`] in at most `within`, with errors that mean what
+    /// [`TelegramApi::send_file`]'s do.
+    pub fn send_text(
+        &self,
+        place: Place<'_>,
+        text: &str,
+        inline_keyboard: Option<Value>,
+        within: Duration,
+    ) -> Result<String, RpcError> {
+        let body = text_payload(place, text, inline_keyboard).to_string();
+        self.post(
+            "sendMessage",
+            "application/json",
+            Box::new(body.as_bytes()),
+            body.len(),
+            within,
+            within,
+        )
+    }
+
+    /// Uploads `file` as a message of its own and returns that message's id. `TERMINAL` and
+    /// `RETRYABLE` mean it isn't there; `UNCONFIRMED` that it may be, so it must not be sent again.
+    /// The file has `hand_over` to go up, and Telegram then has `answer` to say it has it.
+    pub fn send_file(
+        &self,
+        place: Place<'_>,
+        file: Upload<'_>,
+        shown_as: UploadAs,
+        hand_over: Duration,
+        answer: Duration,
+    ) -> Result<String, RpcError> {
+        let (method_name, field) = match shown_as {
+            UploadAs::Photo => ("sendPhoto", "photo"),
+            UploadAs::Document => ("sendDocument", "document"),
+        };
+        let boundary = format!("ouro-{}", ouro_sense_sdk::random_token_hex(16));
+        let mut head = String::new();
+        let mut text_field = |name: &str, value: &str| {
+            head.push_str(&format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            ));
+        };
+        text_field("chat_id", place.chat_id);
+        if let Some(topic) = place.thread.and_then(|s| s.parse::<i64>().ok()) {
+            text_field("message_thread_id", &topic.to_string());
         }
-        let res = self.call("sendMessage", &payload)?;
-        Ok(res
-            .get("message_id")
-            .and_then(Value::as_i64)
-            .map(|id| id.to_string())
-            .unwrap_or_default())
+        if let Some(reply) = place.reply_to.and_then(|s| s.parse::<i64>().ok()) {
+            text_field(
+                "reply_parameters",
+                &json!({"message_id": reply}).to_string(),
+            );
+        }
+        head.push_str(&format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+            header_safe(file.name),
+            header_safe(file.mime),
+        ));
+        let tail = format!("\r\n--{boundary}--\r\n");
+        let length = head.len() + file.bytes.len() + tail.len();
+        self.post(
+            method_name,
+            &format!("multipart/form-data; boundary={boundary}"),
+            Box::new(head.as_bytes().chain(file.bytes).chain(tail.as_bytes())),
+            length,
+            hand_over,
+            answer,
+        )
+    }
+
+    /// Posts something that must not arrive twice, and says which side of arriving it failed on.
+    ///
+    /// Each gets a connection of its own: on a reused one `ureq` puts no limit on a write, and an
+    /// idle one Telegram has closed would look like a lost answer.
+    fn post(
+        &self,
+        method_name: &str,
+        content_type: &str,
+        body: Box<dyn Read + '_>,
+        length: usize,
+        hand_over: Duration,
+        answer: Duration,
+    ) -> Result<String, RpcError> {
+        // Zero means no limit to a socket.
+        let answer = answer.max(Duration::from_millis(1));
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(hand_over.min(answer))
+            .timeout_read(answer)
+            .timeout_write(answer.min(STALLED))
+            .max_idle_connections(0)
+            .redirects(0)
+            .build();
+        let handed = Cell::new(Handed::Some);
+        let resp = agent
+            .post(self.method_url(method_name).as_str())
+            .set("Content-Type", content_type)
+            .set("Content-Length", &length.to_string())
+            .send(Body {
+                inner: body,
+                left: length,
+                by: Instant::now() + hand_over,
+                handed: &handed,
+            });
+        let (c, why) = match resp {
+            Ok(r) => {
+                let raw = r.into_string().unwrap_or_default();
+                return match serde_json::from_str::<Value>(&raw) {
+                    Ok(v) if v["ok"] == true => Ok(message_id(&v["result"])),
+                    _ => Err(RpcError::new(
+                        code::UNCONFIRMED,
+                        format!("telegram {method_name}: unreadable answer"),
+                    )),
+                };
+            }
+            Err(ureq::Error::Status(status, r)) => (
+                match status {
+                    429 => code::RETRYABLE,
+                    400..=499 => code::TERMINAL,
+                    _ => code::UNCONFIRMED,
+                },
+                refusal(status, r),
+            ),
+            // Never the error's own text: it can hold the URL, and the URL holds the token.
+            Err(ureq::Error::Transport(t)) => match t.kind() {
+                ureq::ErrorKind::Dns
+                | ureq::ErrorKind::ConnectionFailed
+                | ureq::ErrorKind::ProxyConnect => {
+                    (code::RETRYABLE, "couldn't connect to Telegram".into())
+                }
+                // Telegram does nothing with a request it has only part of.
+                _ => match handed.get() {
+                    Handed::Late => (
+                        code::RETRYABLE,
+                        format!(
+                            "the connection was too slow to send it in {} s",
+                            hand_over.as_secs()
+                        ),
+                    ),
+                    Handed::Some => (
+                        code::RETRYABLE,
+                        "the connection was lost before all of it was sent".into(),
+                    ),
+                    Handed::All => (code::UNCONFIRMED, "Telegram's answer didn't come".into()),
+                },
+            },
+        };
+        Err(RpcError::new(c, format!("telegram {method_name}: {why}")))
     }
 
     pub fn edit_message_text(
@@ -207,6 +397,55 @@ impl TelegramApi {
     }
 }
 
+fn text_payload(place: Place<'_>, text: &str, inline_keyboard: Option<Value>) -> Value {
+    let mut payload = json!({
+        "chat_id": parse_chat_id(place.chat_id),
+        "text": text,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(topic) = place.thread.and_then(|s| s.parse::<i64>().ok()) {
+            obj.insert("message_thread_id".into(), json!(topic));
+        }
+        if let Some(reply) = place.reply_to.and_then(|s| s.parse::<i64>().ok()) {
+            obj.insert("reply_parameters".into(), json!({"message_id": reply}));
+        }
+        if let Some(kb) = inline_keyboard {
+            obj.insert("reply_markup".into(), json!({"inline_keyboard": kb}));
+        }
+    }
+    payload
+}
+
+fn message_id(result: &Value) -> String {
+    result
+        .get("message_id")
+        .and_then(Value::as_i64)
+        .map(|id| id.to_string())
+        .unwrap_or_default()
+}
+
+/// Telegram's own words for a refusal, or its status when it gave none.
+fn refusal(status: u16, r: ureq::Response) -> String {
+    let text = r.into_string().unwrap_or_default();
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| v["description"].as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("HTTP {status}"))
+}
+
+/// `value` as it can stand inside a quoted header parameter.
+fn header_safe(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| match c {
+            '"' => '\'',
+            '\\' => '_',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
 fn parse_chat_id(raw: &str) -> Value {
     if let Ok(n) = raw.parse::<i64>() {
         json!(n)
@@ -238,5 +477,14 @@ fn parse_envelope(method_name: &str, raw: &str) -> Result<Value, RpcError> {
     } else {
         code::TERMINAL
     };
-    Err(RpcError::new(c, format!("telegram {method_name}: {desc}")))
+    Err(refused(c, method_name, desc))
+}
+
+/// Only a message's first part quotes, so when the quoted message is gone nothing of it was sent.
+fn refused(code: i64, method_name: &str, desc: &str) -> RpcError {
+    let mut error = RpcError::new(code, format!("telegram {method_name}: {desc}"));
+    if desc.contains("message to be replied not found") {
+        error.data = Some(json!({"nothing_sent": true}));
+    }
+    error
 }

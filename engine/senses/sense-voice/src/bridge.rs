@@ -25,7 +25,7 @@ use ouro_sense_sdk::{RpcError, code, now_ms};
 use ouro_voice_sense::control::dtmf_mulaw;
 use ouro_voice_sense::reconnect::{AudioChunk, ReconnectConfig};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,6 +60,8 @@ const SPEECH_WAIT: Duration = Duration::from_secs(4);
 const MAX_MODEL_FRAME: usize = 16 * 1024 * 1024;
 /// 20 ms of 8 kHz mu-law: the frame size Twilio plays.
 const TWILIO_FRAME_BYTES: usize = 160;
+/// How many texts' sound is kept ready: the agent's greeting and the openings of the latest calls.
+const READY: usize = 16;
 
 /// Everything the media plane needs to reach Twilio and the model, on OpenAI or Azure OpenAI.
 #[derive(Debug, Clone)]
@@ -389,6 +391,20 @@ struct Inner {
     telemetry: Arc<dyn TelemetrySink>,
     /// Keeps the speech model's connection open between replies, so they start sooner.
     speech: ureq::Agent,
+    /// What was asked for ahead of time, latest last, and its sound once that has all arrived.
+    ready: Mutex<VecDeque<(String, Option<Vec<u8>>)>>,
+}
+
+impl Inner {
+    /// The sound of `text`, if it is ready. Marks it as the latest used.
+    fn ready(&self, text: &str) -> Option<Vec<u8>> {
+        let mut ready = lock(&self.ready);
+        let at = ready.iter().position(|(t, _)| t == text)?;
+        let entry = ready.remove(at)?;
+        let sound = entry.1.clone();
+        ready.push_back(entry);
+        sound
+    }
 }
 
 /// The production [`CallControlSink`]: a Twilio Media Streams call bridged to OpenAI Realtime.
@@ -405,6 +421,7 @@ impl TwilioRealtimeBridge {
                 legs: Mutex::new(HashMap::new()),
                 telemetry,
                 speech: speech_agent(),
+                ready: Mutex::default(),
             }),
         }
     }
@@ -454,8 +471,47 @@ impl CallControlSink for TwilioRealtimeBridge {
         }
     }
 
+    /// Has the speech model read `text` now, to be played later. Without a speech model there is
+    /// nothing to get ready.
+    fn get_ready(&self, text: &str) {
+        let Some(model) = self.inner.cfg.speech_model.clone() else {
+            return;
+        };
+        {
+            let mut ready = lock(&self.inner.ready);
+            if ready.iter().any(|(t, _)| t == text) {
+                return;
+            }
+            ready.push_back((text.into(), None));
+            while ready.len() > READY {
+                ready.pop_front();
+            }
+        }
+        let (inner, text) = (Arc::clone(&self.inner), text.to_string());
+        std::thread::spawn(move || {
+            let sound = read_ahead(&inner, &model, &text);
+            let mut ready = lock(&inner.ready);
+            ready.retain(|(t, _)| *t != text);
+            match sound {
+                Ok(sound) => ready.push_back((text, Some(sound))),
+                Err(why) => inner.telemetry.emit(
+                    TelemetryEvent::new("sense_voice", "not_ready", Level::Warn, now_ms())
+                        .attr("detail", why),
+                ),
+            }
+        });
+    }
+
     fn speak(&self, call_id: &str, response_id: &str, text: &str) -> Result<(), RpcError> {
         let leg = self.leg(call_id)?;
+        if let Some(sound) = self.inner.ready(text) {
+            // Half a second at a time.
+            for piece in sound.chunks(25 * TWILIO_FRAME_BYTES) {
+                leg.play(piece)?;
+            }
+            leg.mark(response_id);
+            return Ok(());
+        }
         if let Some(model) = self.inner.cfg.speech_model.clone() {
             let reading = Arc::new(Reading {
                 id: response_id.into(),
@@ -667,21 +723,14 @@ fn read_aloud(inner: &Inner, leg: &Leg, model: &str, reading: &Arc<Reading>) {
     );
 }
 
-/// One request to the speech model, played as it arrives. `Ok` too when the reply was cancelled,
-/// and then nothing is asked if it wasn't yet. If the model is busy or out of reach, `hold_off`
-/// is how long to leave it.
-fn read_once(
+/// The speech model's answer to one sentence. If it is busy or out of reach, `hold_off` is how
+/// long to leave it.
+fn ask_for_speech(
     inner: &Inner,
-    leg: &Leg,
     model: &str,
-    reading: &Arc<Reading>,
     sentence: &str,
-    heard: &mut Option<Instant>,
     hold_off: &mut Duration,
-) -> Result<(), String> {
-    if leg.while_reading(reading).is_none() {
-        return Ok(());
-    }
+) -> Result<ureq::Response, String> {
     let cfg = &inner.cfg;
     let (header, key) = cfg.auth();
     let ask = json!({
@@ -690,7 +739,6 @@ fn read_once(
         "input": sentence,
         "response_format": "pcm",
     });
-    let asked = Instant::now();
     let answer = inner
         .speech
         .post(&cfg.api("audio/speech"))
@@ -716,7 +764,61 @@ fn read_once(
             answer.status()
         ));
     }
-    let mut pcm = answer.into_reader();
+    Ok(answer)
+}
+
+/// Reads `text` for later: all of its sound, without the silence before the first word.
+fn read_ahead(inner: &Inner, model: &str, text: &str) -> Result<Vec<u8>, String> {
+    let mut sound = Vec::new();
+    for sentence in sentences(text) {
+        let mut hold_off = Duration::ZERO;
+        let mut read = Err(String::new());
+        for _ in 0..GOES {
+            std::thread::sleep(std::mem::take(&mut hold_off));
+            read = ask_for_speech(inner, model, sentence, &mut hold_off).and_then(|answer| {
+                let mut pcm = Vec::new();
+                let whole = answer.into_reader().read_to_end(&mut pcm);
+                whole.map_err(|e| format!("the speech model broke off: {e}"))?;
+                let mut to_phone = ToPhone::default();
+                let mut mulaw = to_phone.feed(&pcm);
+                mulaw.extend(to_phone.finish());
+                let voice = mulaw.chunks(TWILIO_FRAME_BYTES).position(has_voice);
+                let from = voice.ok_or("the speech model sent no voice")?;
+                // The first sentence starts at once; the others keep the breath before them.
+                // Two frames before it keep a soft first letter.
+                let from = if sound.is_empty() {
+                    from.saturating_sub(2)
+                } else {
+                    0
+                };
+                Ok(mulaw.split_off(from * TWILIO_FRAME_BYTES))
+            });
+            if read.is_ok() {
+                break;
+            }
+        }
+        sound.extend(read?);
+    }
+    Ok(sound)
+}
+
+/// One request to the speech model, played as it arrives. `Ok` too when the reply was cancelled,
+/// and then nothing is asked if it wasn't yet. If the model is busy or out of reach, `hold_off`
+/// is how long to leave it.
+fn read_once(
+    inner: &Inner,
+    leg: &Leg,
+    model: &str,
+    reading: &Arc<Reading>,
+    sentence: &str,
+    heard: &mut Option<Instant>,
+    hold_off: &mut Duration,
+) -> Result<(), String> {
+    if leg.while_reading(reading).is_none() {
+        return Ok(());
+    }
+    let asked = Instant::now();
+    let mut pcm = ask_for_speech(inner, model, sentence, hold_off)?.into_reader();
     let mut said = Duration::ZERO;
     let mut to_phone = ToPhone::default();
     // Kept back until there is a voice in it: now and then the model answers with silence.

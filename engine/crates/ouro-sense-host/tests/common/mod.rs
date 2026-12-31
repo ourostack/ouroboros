@@ -7,7 +7,7 @@ use ouro_sense_host::host::{Host, HostParts, Said};
 use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::runner::{
-    ApprovalDecision, FrictionNote, ReplyTo, TurnReply, TurnRequest, TurnRunner,
+    ApprovalDecision, FrictionNote, ReplyTo, TurnReply, TurnRequest, TurnRunner, Unplaced,
 };
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
@@ -359,12 +359,19 @@ type ResumeFn = dyn Fn(&ApprovalDecision) -> TurnReply + Send + Sync;
 /// have arrived.
 pub type LeftOut = (String, Vec<String>, bool);
 
+/// Their address, saved name and record.
+pub type UnplacedSender = (String, Option<String>, Option<String>);
+
 pub struct FnRunner {
     pub run: Box<RunFn>,
     pub resume: Box<ResumeFn>,
+    /// Whether its retried turns go on from saved steps.
+    pub goes_on: std::sync::atomic::AtomicBool,
     /// What the host recorded as friction.
     pub friction: Mutex<Vec<FrictionNote>>,
     pub left_out: Mutex<Vec<LeftOut>>,
+    /// Who the host asked to have placed.
+    pub unplaced: Mutex<Vec<UnplacedSender>>,
     /// The conversation and words of each answer the host said arrived.
     pub arrived: Mutex<Vec<(String, Said)>>,
     /// What the host said each of those had read.
@@ -382,8 +389,10 @@ impl FnRunner {
         Arc::new(Self {
             run: Box::new(run),
             resume: Box::new(|_| TurnReply::Silent),
+            goes_on: false.into(),
             friction: Mutex::default(),
             left_out: Mutex::default(),
+            unplaced: Mutex::default(),
             arrived: Mutex::default(),
             arrived_read: Mutex::default(),
             wrote: false.into(),
@@ -393,6 +402,9 @@ impl FnRunner {
 }
 
 impl TurnRunner for FnRunner {
+    fn goes_on(&self, _: &str, _: &str) -> Result<bool, String> {
+        Ok(self.goes_on.load(std::sync::atomic::Ordering::SeqCst))
+    }
     fn already_sent(
         &self,
         _: &str,
@@ -426,6 +438,12 @@ impl TurnRunner for FnRunner {
     ) -> Result<(), String> {
         let told = (handed.text.to_string(), got.to_vec(), unsure);
         self.left_out.lock().unwrap().push(told);
+        Ok(())
+    }
+    fn unplaced(&self, who: &Unplaced<'_>) -> Result<(), String> {
+        let own = |s: Option<&str>| s.map(str::to_string);
+        let who = (who.address.into(), own(who.saved), own(who.record));
+        self.unplaced.lock().unwrap().push(who);
         Ok(())
     }
     fn report_friction(&self, note: &FrictionNote) {

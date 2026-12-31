@@ -329,7 +329,7 @@ fn caller_trust(turn: Option<&str>, now_ms: u64) -> Result<Trust, (String, Strin
     } else {
         (
             format!(
-                "nothing ran, because a call from a turn's shell has that turn's trust, here {}, and a guest's turn can't use the agent's MCP servers: they can show other people's messages or private notes",
+                "nothing ran, because a call from a turn's shell has that turn's trust, here {}, and the agent's MCP servers need Own or Family trust: they can show other people's messages or private notes",
                 trust.as_str()
             ),
             "answer from this chat and its files, or have the owner ask in their own chat".into(),

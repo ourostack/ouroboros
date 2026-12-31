@@ -238,6 +238,8 @@ impl Shelf {
 pub(super) struct OpenCards {
     pub updated: BTreeMap<String, Option<u64>>,
     pub paused: HashSet<String>,
+    /// Every card read, finished and paused ones too.
+    pub known: Vec<String>,
     pub partial: bool,
 }
 
@@ -430,6 +432,7 @@ impl OpenCards {
             visit(id, entry.get(), &page);
         });
         open.partial |= partial;
+        open.known = folders.keys().cloned().collect();
         (open, folders)
     }
 }
@@ -468,13 +471,20 @@ impl Page {
     }
 
     pub(super) fn parse(raw: &str) -> Option<Self> {
-        let (front, body) = raw
+        let rest = raw
             .strip_prefix("---\n")
-            .and_then(|rest| rest.split_once("\n---\n"))?;
-        Some(Self {
-            front: front.to_string(),
-            body: body.to_string(),
-        })
+            .or_else(|| raw.strip_prefix("---\r\n"))?;
+        let mut consumed = 0;
+        for line in rest.split_inclusive('\n') {
+            if matches!(line, "---\n" | "---\r\n") {
+                return Some(Self {
+                    front: rest[..consumed].to_string(),
+                    body: rest[consumed + line.len()..].to_string(),
+                });
+            }
+            consumed += line.len();
+        }
+        None
     }
 
     /// The field `name` as its author wrote it: YAML may fold it over indented lines and quote it.
@@ -1121,6 +1131,60 @@ mod tests {
     }
 
     #[test]
+    fn lf_and_crlf_card_inventory_preserves_the_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("agent.json"), "{}").unwrap();
+        for ending in ["\n", "\r\n"] {
+            for (slug, status) in [
+                ("open", "processing"),
+                ("paused", "paused"),
+                ("done", "done"),
+                ("cancelled", "cancelled"),
+            ] {
+                let dir = root.join("desk/site").join(slug);
+                fs::create_dir_all(&dir).unwrap();
+                let body = "## Steps\n\n| Step | State |\n|---|---|\n| paint | pending |\n"
+                    .replace('\n', ending);
+                let raw = format!(
+                    "---\ntitle: 'Paint the gate'\nstatus: {status}\n\
+                     updated: 2026-12-20T14:30:00Z\n---\n"
+                )
+                .replace('\n', ending)
+                    + &body;
+                let path = dir.join("task.md");
+                fs::write(&path, &raw).unwrap();
+                let page = Page::read(&dir).expect("a readable card in either encoding");
+                assert_eq!(page.field("title").as_deref(), Some("Paint the gate"));
+                assert_eq!(page.body, body);
+                assert_eq!(fs::read(path).unwrap(), raw.as_bytes());
+            }
+            let (open, folders) = OpenCards::read(root, |_, _, _| {});
+            assert!(!open.partial, "{ending:?}");
+            assert_eq!(folders.len(), 4);
+            assert_eq!(open.updated.len(), 1);
+            assert_eq!(open.updated["site/open"], Some(1_797_777_000_000));
+            assert_eq!(open.paused.len(), 1);
+            assert!(open.paused.contains("site/paused"));
+        }
+        for malformed in [
+            "status: processing\n",
+            "---\r\nstatus: processing\r\n",
+            "---\nstatus: processing\n---not-a-delimiter\n",
+        ] {
+            assert!(Page::parse(malformed).is_none());
+        }
+        for opening in ["\n", "\r\n"] {
+            for closing in ["\n", "\r\n"] {
+                let raw = format!("---{opening}status: processing{opening}---{closing}body\r\n");
+                let page = Page::parse(&raw).unwrap();
+                assert_eq!(page.field("status").as_deref(), Some("processing"));
+                assert_eq!(page.body, "body\r\n");
+            }
+        }
+    }
+
+    #[test]
     fn the_first_readable_card_decides_even_when_paused_or_finished() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -1151,6 +1215,7 @@ mod tests {
         let ids: Vec<_> = open.updated.keys().map(String::as_str).collect();
         assert_eq!(ids, ["site/fallback", "site/open"]);
         assert!(open.partial);
+        assert!(open.known.contains(&"site/paused".to_string()));
         assert_eq!(folders["site/paused"], root.join("desk/site/paused"));
         assert_eq!(folders["site/fallback"], root.join("other/site/fallback"));
     }

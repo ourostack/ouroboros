@@ -4,7 +4,7 @@
 version: 2
 updates:
   - package-ecosystem: npm
-    directories: [/, /engine/actions, "/deploy/eval/u/**"]
+    directories: [/, /engine/actions]
     schedule:
       interval: weekly
     open-pull-requests-limit: 0

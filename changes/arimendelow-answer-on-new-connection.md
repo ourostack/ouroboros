@@ -1,0 +1,1 @@
+When a chat's sense restarts while the agent is writing, an answer that finishes just as it comes back now goes out on the new connection. Before, it could be sent on the old one, and arrive late or not at all.

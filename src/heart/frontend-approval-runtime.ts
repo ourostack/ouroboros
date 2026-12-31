@@ -463,6 +463,7 @@ export function createFrontendApprovalRuntime(options: {
               frozenAssistantMessage: request.frozenAssistantMessage as never,
             },
             preCallMessages: request.preCallMessages,
+            ...(request.heldCalls ? { heldCalls: request.heldCalls } : {}),
           })
           const decision = Promise.withResolvers<PermissionOptionId>()
           state.approvalStore.bindPrompt({

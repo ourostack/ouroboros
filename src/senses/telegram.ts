@@ -883,7 +883,10 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     }
     const effect = input.effect
     const choices = effect.buttons.flat().map((button) => button.text).join(", ")
-    const item = ownerRouteItem(input.idempotencyKey, `${effect.text}\n\nOptions: ${choices}. The buttons are on the card in ${routeWords().name}'s Telegram chat.`, true, routeWords().keyPrefix)
+    const item = {
+      ...ownerRouteItem(input.idempotencyKey, `${effect.text}\n\nOptions: ${choices}. The buttons are on the card in ${routeWords().name}'s Telegram chat.`, true, routeWords().keyPrefix),
+      why: `it needs an approval, which only ${routeWords().owner} can give`,
+    }
     const approvalId = /^approval:(.+):prompt$/u.exec(input.idempotencyKey)?.[1]
     let approvalRequest: ReturnType<typeof approvalRelayRequestFor>
     // Building the relay request never stops the card: any error builds none, and the card goes as before.

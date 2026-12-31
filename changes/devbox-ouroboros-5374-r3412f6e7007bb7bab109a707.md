@@ -1,0 +1,1 @@
+On Windows, a voice websocket now keeps its original connection through upgrade instead of duplicating a handle that a program started during the call could inherit. Windows regression tests also check that the daemon's sense socket duplicates are not inherited and that unread sense data survives a child program's exit.

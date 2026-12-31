@@ -2,3 +2,9 @@
 
 mod client;
 mod media;
+
+#[cfg(target_os = "linux")]
+#[path = "../../../test-support/paused_process.rs"]
+mod paused_process;
+#[cfg(target_os = "linux")]
+mod polled;

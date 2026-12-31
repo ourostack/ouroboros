@@ -1,0 +1,1 @@
+Handed-off jobs now answer main-chat requests in the main chat even when the agent copied the message ID into the reply address. Replies still follow existing threads, including ones started after the request.

@@ -14,7 +14,7 @@ use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
 use ouro_sense_sdk::{OffsetFile, RpcError, now_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,9 +45,8 @@ pub struct CatchUp {
     created_ms: u64,
     file: OffsetFile<Place>,
     place: Option<Place>,
-    /// The rows the last pass saw. A row waits one pass, so the webhook goes first and Messages
-    /// has finished writing it.
-    noted: HashSet<u64>,
+    /// When each row was first seen, so faster discovery doesn't shorten its settling time.
+    noted: HashMap<u64, u64>,
     handled: HashSet<u64>,
     problem: Option<String>,
     retry_since: Option<u64>,
@@ -60,7 +59,7 @@ impl CatchUp {
             webhook,
             created_ms: now_ms(),
             place: None,
-            noted: HashSet::new(),
+            noted: HashMap::new(),
             handled: HashSet::new(),
             problem: None,
             retry_since: None,
@@ -135,7 +134,11 @@ impl CatchUp {
             if self.handled.contains(id) {
                 continue;
             }
-            if !self.noted.contains(id) {
+            if self
+                .noted
+                .get(id)
+                .is_none_or(|seen| Duration::from_millis(now.saturating_sub(*seen)) < CONFIRM_AFTER)
+            {
                 confirm_soon |= message["isFromMe"] == false
                     && message["dateCreated"].as_u64().is_some_and(|sent| {
                         sent >= place.since_ms && now.saturating_sub(sent) > POST_WINDOW_MS
@@ -161,7 +164,10 @@ impl CatchUp {
             }
             self.handled.insert(*id);
         }
-        self.noted = rows.iter().map(|(id, _)| *id).collect();
+        self.noted = rows
+            .iter()
+            .map(|(id, _)| (*id, self.noted.get(id).copied().unwrap_or(now)))
+            .collect();
         // The rows looked at again are behind the place, and never move it back.
         let waiting = rows
             .iter()

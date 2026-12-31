@@ -1,7 +1,8 @@
 name: rust-v2
 
 # Ouroboros v2 engine (engine/): format, lint and test on every OS before a change to it merges. Pull requests
-# run Linux and Windows; the merge queue adds macOS.
+# run Linux and Windows. In the merge queue this does too, and rust-v2-macos.yml adds macOS; the required check
+# `rust-v2` is said there once both halves have passed.
 # Uses a fast path-detection job (`changes`) and a closing job (`rust-v2`),
 # so the check can be required on main without stalling non-engine PRs or merge-queue builds.
 
@@ -50,6 +51,7 @@ jobs:
         working-directory: .
     outputs:
       engine: ${{ steps.wait.outputs.engine || steps.detect.outputs.engine }}
+      base: ${{ steps.detect.outputs.base }}
     steps:
       # A download from GitHub sometimes hangs until the job's time limit. Stop it, and download again.
       - name: Checkout
@@ -88,18 +90,20 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
           WATCH_PATTERN: '^(engine/|\.github/workflows/rust-v2\.yml$)'
         run: |
+          BASE=""
+          TARGET=""
           emit() {
             echo "engine=$1" >> "$GITHUB_OUTPUT"
+            echo "base=$BASE" >> "$GITHUB_OUTPUT"
             echo "rust-v2 changes: engine=$1 ($2)"
             exit 0
           }
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            # Main as it is now and as it was where the branch left it: neither's advisories are the branch's to fix.
+            BASE="main...$COMMIT_SHA"
             emit "true" "workflow_dispatch always runs"
           fi
-
-          BASE=""
-          TARGET=""
 
           case "$EVENT_NAME" in
             pull_request)
@@ -270,21 +274,24 @@ jobs:
       # still shows every failure.
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
-        # GitHub has too few Macs for every pull request (#3074), so there the macOS jobs wait for the merge
-        # queue, which still runs them all before a change to engine/ merges. A run by hand tests Linux unless it
+        # GitHub has too few Macs for every pull request (#3074), so there the macOS tests wait for the merge
+        # queue, which still runs them all before a change to engine/ merges: rust-v2-macos.yml. A run by hand tests Linux unless it
         # names another system. Ask for macOS only to find a fault that shows there: each such run takes a
         # Mac that the queue is waiting for. gh workflow run rust-v2-by-hand.yml --ref <branch> -f system=macos
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || inputs.system == 'linux' && '["ubuntu-latest"]' || inputs.system == 'windows' && '["windows-latest"]' || inputs.system == 'macos' && '["macos-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+        os: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["ubuntu-latest", "windows-latest"]' || inputs.system == 'linux' && '["ubuntu-latest"]' || inputs.system == 'windows' && '["windows-latest"]' || inputs.system == 'macos' && '["macos-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         # ouro-daemon's tests run git thousands of times. On macOS and Windows, where starting a
-        # process is slow, they take longest. On Windows that is 25 to 29 minutes, so they get two jobs of
-        # their own there, and the tests named `copies::a_...` take half that time. Linux and macOS run
+        # process is slow, they take longest, so Windows gives them three jobs of their own: the tests named
+        # `copies::a_...`, the other `copies::` tests, and the rest. With those other `copies::` tests in it, the
+        # last took 26 minutes on average and was often stopped at its 30 (#3908). Linux and macOS run
         # everything in one job, with no part: Macs are scarce, and 12 tests at once fit on one (#3074).
-        part: ['', daemon-copies, daemon, rest]
+        part: ['', daemon-copies, daemon-more-copies, daemon, rest]
         exclude:
           - { os: ubuntu-latest, part: daemon-copies }
+          - { os: ubuntu-latest, part: daemon-more-copies }
           - { os: ubuntu-latest, part: daemon }
           - { os: ubuntu-latest, part: rest }
           - { os: macos-latest, part: daemon-copies }
+          - { os: macos-latest, part: daemon-more-copies }
           - { os: macos-latest, part: daemon }
           - { os: macos-latest, part: rest }
           - { os: windows-latest, part: '' }
@@ -348,7 +355,8 @@ jobs:
           cargo test --locked ${{ fromJSON('{
             "all": "--workspace",
             "daemon-copies": "-p ouro-daemon -- copies::a_",
-            "daemon": "-p ouro-daemon -- --skip copies::a_",
+            "daemon-more-copies": "-p ouro-daemon -- copies:: --skip copies::a_",
+            "daemon": "-p ouro-daemon -- --skip copies::",
             "rest": "--workspace --exclude ouro-daemon"
           }')[matrix.part || 'all'] }} ${{ matrix.os == 'ubuntu-latest' && '-- --test-threads=16' || '' }}
 
@@ -362,6 +370,10 @@ jobs:
           test --locked -p ouro-arc --target-dir target/arc-opening-no-sync
           --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked
           -- --ignored --exact
+
+      - name: Read a locked disposable keychain without repeated unlock requests
+        if: matrix.os == 'macos-latest'
+        run: cargo test -p ouro-core --locked --lib locked_disposable_keychain_is_bounded_retries_once_and_recovers -- --ignored --nocapture
 
       - name: Start a daemon after its login keychain was set aside
         if: matrix.os == 'macos-latest'
@@ -412,8 +424,8 @@ jobs:
         run: python3 -u tools/test_v2_install.py -v
 
   # RustSec advisories against engine/Cargo.lock. cargo-audit reads the lockfile alone, so this
-  # job builds nothing and runs in seconds. It fails on any vulnerability not ignored below and
-  # prints yanked crates as warnings.
+  # job builds nothing and runs in seconds. It fails for a vulnerability the change adds, names the
+  # ones the base already has, and prints yanked crates as warnings.
   audit:
     name: rustsec advisories
     needs: changes
@@ -422,9 +434,6 @@ jobs:
     timeout-minutes: 3
     defaults:
       run:
-        # cargo-audit runs `cargo --version` to read the crates.io index for yanked crates. From
-        # the repository root that is the runner's cargo; under engine/ it would first install
-        # the toolchain engine/rust-toolchain.toml pins.
         working-directory: .
     steps:
       - name: Checkout
@@ -433,14 +442,20 @@ jobs:
         continue-on-error: true
         uses: actions/checkout@v6
         with:
-          sparse-checkout: engine/Cargo.lock
+          sparse-checkout: |
+            /engine/Cargo.lock
+            /engine/.cargo/
+            /engine/tools/
           sparse-checkout-cone-mode: false
       - name: Checkout again after a hang
         if: steps.checkout.outcome == 'failure'
         timeout-minutes: 1
         uses: actions/checkout@v6
         with:
-          sparse-checkout: engine/Cargo.lock
+          sparse-checkout: |
+            /engine/Cargo.lock
+            /engine/.cargo/
+            /engine/tools/
           sparse-checkout-cone-mode: false
 
       # The release binary, pinned by its SHA-256: about a second to fetch, where building it
@@ -459,56 +474,30 @@ jobs:
           tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP" "$name/cargo-audit"
           echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
 
-      # Each ignored advisory needs a change beyond the lockfile; the pull request that makes it
-      # deletes its line here.
-      # RUSTSEC-2026-0459: libsqlite3-sys 0.35 bundles SQLite before 3.54.0. Fixed in 0.39, which
-      #   comes with rusqlite 0.41 (the workspace `rusqlite` in engine/Cargo.toml).
-      # RUSTSEC-2026-0620: curve25519-dalek 4.1 builds its AVX-512 backend only on nightly, and
-      #   engine/rust-toolchain.toml pins stable. Fixed in 5.1, which needs new ed25519-dalek and
-      #   x25519-dalek majors (sense-a2a).
+      - name: Test how it tells an added advisory from one the base has
+        run: python3 engine/tools/test_audit_lock.py
+
       - name: Audit engine/Cargo.lock
-        run: |
-          # cargo-audit has no limit on a whole fetch, and exits 1 both for a failed one and for a
-          # vulnerability, so only its words tell which to try again.
-          # 30 s: an agent 2026-12-28, #4484, six times the slowest of 11 usual runs (2 to 5 s); measured.
-          audit_seconds=30
-          log="$RUNNER_TEMP/audit.log"
-          yanked=()
-          for attempt in 1 2 3; do
-            status=0
-            # Each try gets its own database: one cut off partway can leave a lock behind.
-            timeout --kill-after=5 "$audit_seconds" cargo-audit audit --file engine/Cargo.lock "${yanked[@]}" \
-              --db "$RUNNER_TEMP/advisory-db-$attempt" \
-              --ignore RUSTSEC-2026-0459 \
-              --ignore RUSTSEC-2026-0620 > "$log" 2>&1 || status=$?
-            cat "$log"
-            # 124 and 137 mean timeout stopped it.
-            if [ "$status" -ne 124 ] && [ "$status" -ne 137 ] && ! grep -q "couldn't fetch advisory database" "$log"; then
-              exit "$status"
-            fi
-            echo "::warning::Audit try $attempt couldn't fetch what it needs within $audit_seconds seconds."
-            # Past the database, only crates.io can hold it up, and yanked crates are just warnings.
-            if grep -q "Loaded .* security advisories" "$log"; then
-              yanked=(--no-yanked)
-              echo "::warning::crates.io is slow, so this audit skips the check for yanked crates."
-            fi
-          done
-          echo "::error::The audit couldn't fetch what it needs in 3 tries. Run this job again."
-          exit 1
+        env:
+          BASE: ${{ needs.changes.outputs.base }}
+          # A pass in the merge queue can also merge the entries ahead (#3074), so there it's compared with main too.
+          QUEUE_BASE: ${{ github.event.merge_group.base_ref }}
+          GH_TOKEN: ${{ github.token }}
+          # cargo-audit runs `cargo --version` to read the crates.io index for yanked crates. In
+          # engine/ that would first install the toolchain engine/rust-toolchain.toml pins.
+          RUSTUP_TOOLCHAIN: stable
+        run: python3 engine/tools/audit_lock.py --base "$BASE" --base "$QUEUE_BASE"
 
   # The required check for pull requests and the merge queue. Passes when `changes` reports nothing to test; otherwise
   # requires the cross-OS `rust` matrix, `install` and `audit` to succeed.
   gate:
-    # Skipped when everything passed: a merge queue takes a skipped required check as a pass, and there a machine for this job
-    # took 5 minutes to come, 25 at worst (#3074). Anything else runs it, and it fails. A skipped job's name isn't worked out,
-    # so keep it plain text, or the check never reports.
-    name: rust-v2
+    # In the merge queue it's one of two halves (see `whole`), so there it has a name of its own. A skipped `rust-v2` lets a change
+    # land, and this job hasn't seen a Mac. It runs every time, because a skipped job's name isn't worked out (#3074), so the check
+    # wouldn't report.
+    name: ${{ github.event_name == 'merge_group' && 'rust-v2 on Linux and Windows' || 'rust-v2' }}
     needs: [changes, rust, install, audit]
-    if: >-
-      always() && !(needs.changes.result == 'success' && (needs.changes.outputs.engine == 'false' ||
-      (needs.changes.outputs.engine == 'true' && needs.rust.result == 'success' &&
-      needs.install.result == 'success' && needs.audit.result == 'success')))
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    if: always()
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 3
     defaults:
       run:
@@ -547,3 +536,56 @@ jobs:
 
           echo "::error::rust-v2 gate failed: engine changes require rust (got ${RUST_RESULT}), install (got ${INSTALL_RESULT}) and audit (got ${AUDIT_RESULT}) to succeed."
           exit 1
+
+  # A Mac takes most of an hour to come, so it's asked for at once. It tests whichever build needs it by then: rust-v2-macos.yml.
+  ask:
+    name: rust-v2, ask for a Mac
+    if: github.event_name == 'merge_group'
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    # A build doesn't fail because this couldn't ask. The next one asks too, and rust-v2-macos.yml looks every 15 minutes.
+    continue-on-error: true
+    permissions:
+      contents: read
+      checks: write
+      actions: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          filter: blob:none
+          sparse-checkout: engine/tools
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ASK_FROM: main
+        run: python3 engine/tools/queue_macos.py ask
+
+  # Says `rust-v2` for this build when a Mac has passed the same engine already, or when it failed above. Otherwise the Mac
+  # that passes it says so, whichever build asked for that Mac.
+  whole:
+    name: rust-v2, both halves
+    needs: gate
+    if: ${{ always() && github.event_name == 'merge_group' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          filter: blob:none
+          sparse-checkout: engine/tools
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.event.merge_group.head_sha }}
+        run: python3 engine/tools/queue_macos.py settle --commit "$COMMIT"

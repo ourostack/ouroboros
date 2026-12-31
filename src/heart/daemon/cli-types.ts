@@ -244,7 +244,7 @@ export interface OuroCliDeps {
   /** Opens an ouro-v2 agent's chat and resolves with its exit code, or null when ouro-v2 isn't installed; the real one is startV2Chat in v2-daemon.ts. */
   startV2Chat?: (agentName: string, bundleRoot: string) => Promise<number | null>
   /** Runs a command ouro-v2 does and resolves with its exit code, or null when ouro-v2 isn't installed; the real one is runV2Command in v2-daemon.ts. */
-  runV2Command?: (name: string, args: string[], options?: { input?: string }) => Promise<number | null>
+  runV2Command?: (name: string, args: string[], options?: { input?: string; aboutAgent?: string }) => Promise<number | null>
   /** Signs in to a model provider and resolves with the credential, stored nowhere; the real one is collectRuntimeAuthCredentials in auth-flow.ts. */
   collectAuthCredentials?: (input: import("../auth/auth-flow").RuntimeAuthInput) => Promise<import("../hatch/hatch-flow").HatchCredentialsInput>
   /** Saves a provider's credential in the agent's vault; the real one is storeProviderCredentials in auth-flow.ts. */
@@ -260,7 +260,7 @@ export interface OuroCliDeps {
   /** Installs or removes the daemon's supervised Linux service (`ouro service`). */
   linuxService?: {
     install: (request: { init: "sysv" | "systemd"; path?: string; print: boolean; supervision?: ServiceSupervision }) => { path: string; content: string; written: boolean }
-    uninstall: () => { path: string } | null
+    uninstall: () => Promise<{ path: string } | null>
   }
   /** Installs the portable git (`ouro git install`, and `ouro clone` on a host without git); unset where none exists for the platform. */
   installPortableGit?: (options: { force?: boolean }) => Promise<import("./portable-git-install").PortableGitInstallResult>

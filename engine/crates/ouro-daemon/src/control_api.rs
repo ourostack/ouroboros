@@ -2,6 +2,8 @@
 //! for `ouro-daemon`, serving Ouro Actions, Ouro Composed UI JSON trees (`structuredContent.ouro`),
 //! live `WS /v1/events`, and the typed [`ControlClient`] used by `ouro-cli` and companion apps.
 
+#![deny(clippy::disallowed_methods)]
+
 use crate::hands::outbound_record::SessionRecord;
 use crate::heart::launchd;
 use crate::heart::scheduler::{BackgroundScheduler, SchedulerConfig, SchedulerHandle};
@@ -185,22 +187,44 @@ pub fn read_descriptor(bundle_root: &Path) -> Option<DaemonDescriptor> {
 /// A lock alone could belong to another program. Its owner's identity lives beside it because
 /// Windows doesn't allow a second process to read an exclusively locked file.
 pub struct Startup {
-    lock: std::fs::File,
+    _lock: StartupLock,
     owner: PathBuf,
+}
+
+struct StartupLock(std::fs::File);
+
+impl StartupLock {
+    fn held(file: std::fs::File) -> bool {
+        match file.try_lock_shared() {
+            Ok(()) => {
+                let _probe = Self(file);
+                false
+            }
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(_)) => false,
+        }
+    }
+}
+
+impl Drop for StartupLock {
+    fn drop(&mut self) {
+        // A fork can retain a copy during setup, including before the owner is written.
+        let _ = self.0.unlock();
+    }
 }
 
 impl Startup {
     const LOCK: &str = "state/daemon.starting";
     const OWNER: &str = "state/daemon.starting.owner";
 
-    fn lock(root: &Path) -> std::io::Result<std::fs::File> {
+    fn lock(root: &Path) -> std::io::Result<StartupLock> {
         let lock = std::fs::File::options()
             .write(true)
             .create(true)
             .truncate(false)
             .open(root.join(Self::LOCK))?;
         lock.try_lock()?;
-        Ok(lock)
+        Ok(StartupLock(lock))
     }
 
     pub fn begin(root: &Path) -> std::io::Result<Self> {
@@ -208,13 +232,23 @@ impl Startup {
         std::fs::create_dir_all(&state)?;
         let lock = Self::lock(root)?;
         let pid = std::process::id();
-        let info = ouro_sandbox::inspect_process(pid)?
+        let identity =
+            ouro_sandbox::inspect_process(pid).map(|info| info.map(|info| (pid, info.start_token)));
+        Self::begin_identified(root, lock, identity)
+    }
+
+    fn begin_identified(
+        root: &Path,
+        lock: StartupLock,
+        identity: std::io::Result<Option<(u32, u64)>>,
+    ) -> std::io::Result<Self> {
+        let (pid, start_token) = identity?
             .ok_or_else(|| std::io::Error::other("cannot identify the starting process"))?;
         let owner = root.join(Self::OWNER);
-        let mut stamp = tempfile::NamedTempFile::new_in(state)?;
-        serde_json::to_writer(&mut stamp, &(pid, info.start_token))?;
+        let mut stamp = tempfile::NamedTempFile::new_in(root.join("state"))?;
+        serde_json::to_writer(&mut stamp, &(pid, start_token))?;
         stamp.persist(&owner)?;
-        Ok(Self { lock, owner })
+        Ok(Self { _lock: lock, owner })
     }
 
     pub fn in_progress(root: &Path) -> bool {
@@ -232,20 +266,13 @@ impl Startup {
 
     /// Whether any program holds the lock.
     pub fn held(root: &Path) -> bool {
-        std::fs::File::open(root.join(Self::LOCK)).is_ok_and(|file| {
-            matches!(
-                file.try_lock_shared(),
-                Err(std::fs::TryLockError::WouldBlock)
-            )
-        })
+        std::fs::File::open(root.join(Self::LOCK)).is_ok_and(StartupLock::held)
     }
 }
 
 impl Drop for Startup {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.owner);
-        // Closing isn't enough: a program being started holds a copy until it runs.
-        let _ = self.lock.unlock();
     }
 }
 
@@ -439,7 +466,7 @@ impl ControlServer {
         config: ControlConfig,
     ) -> std::result::Result<Self, DaemonError> {
         let listener =
-            bind_loopback(&config.bind_addr).map_err(|e| DaemonError::ControlApi(e.to_string()))?;
+            bind_loopback(&config.bind_addr).map_err(|e| DaemonError::Address(e.to_string()))?;
         let addr = listener
             .local_addr()
             .map_err(|e| DaemonError::ControlApi(format!("local_addr failed: {e}")))?;
@@ -547,9 +574,9 @@ impl ControlServer {
             listener,
             stop,
             MAX_CONNECTIONS,
-            |mut stream| {
+            |stream| {
                 let _ = write_http(
-                    &mut stream,
+                    &stream,
                     &HttpResp::json(
                         503,
                         "Service Unavailable",
@@ -646,7 +673,7 @@ impl HttpResp {
     }
 }
 
-fn write_http(stream: &mut TcpStream, resp: &HttpResp) -> std::io::Result<()> {
+fn write_http(mut stream: &TcpStream, resp: &HttpResp) -> std::io::Result<()> {
     let mut head = format!("HTTP/1.1 {} {}\r\n", resp.code, resp.reason);
     for (k, v) in &resp.headers {
         head.push_str(&format!("{k}: {v}\r\n"));
@@ -866,23 +893,20 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
+fn handle_connection(state: &Arc<ServerState>, stream: Arc<TcpStream>) {
     let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
-    let Ok(clone) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(PolledStream::new(clone));
+    let mut reader = BufReader::new(PolledStream::new(Arc::clone(&stream)));
     let req = match read_http_request(&mut reader) {
         Ok(r) => r,
         Err(resp) => {
-            let _ = write_http(&mut stream, &resp);
+            let _ = write_http(&stream, &resp);
             return;
         }
     };
     if !loopback_headers_ok(&req) {
         let _ = write_http(
-            &mut stream,
+            &stream,
             &HttpResp::err(
                 403,
                 "Forbidden",
@@ -906,7 +930,7 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
                 "Authorization: Bearer <token> header is required for WS /v1/events",
             );
             r.headers.push(("WWW-Authenticate", "Bearer".into()));
-            let _ = write_http(&mut stream, &r);
+            let _ = write_http(&stream, &r);
             return;
         }
         handle_websocket(state, &req, reader, stream);
@@ -920,7 +944,7 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
             "Authorization: Bearer <token> header is required",
         );
         r.headers.push(("WWW-Authenticate", "Bearer".into()));
-        let _ = write_http(&mut stream, &r);
+        let _ = write_http(&stream, &r);
         return;
     }
     if req.method == "POST" && req.path.trim_end_matches('/') == "/v1/turns/stream" {
@@ -928,7 +952,7 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
         return;
     }
     let resp = dispatch_http(state, &req, &stream);
-    let _ = write_http(&mut stream, &resp);
+    let _ = write_http(&stream, &resp);
 }
 
 fn parse_json_body(body: &[u8]) -> std::result::Result<Value, HttpResp> {
@@ -1057,7 +1081,7 @@ fn backup_reply(
     Ok(reply)
 }
 
-fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) -> HttpResp {
+fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream>) -> HttpResp {
     let segs: Vec<&str> = req
         .path
         .trim_matches('/')
@@ -1086,6 +1110,9 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
         ("GET", ["v1", "status"]) => match state.daemon.status_with_host(state.sense_host.as_ref())
         {
             Ok(mut data) => {
+                if let Some(files) = crate::process_files::snapshot() {
+                    data["process_files"] = files;
+                }
                 if let Some(installation) = &state.installation {
                     installation.add_status(&mut data);
                 }
@@ -1795,7 +1822,7 @@ fn matches_mcp_binding(state: &ServerState, req: &TurnRequest) -> bool {
 /// The rest of the turn can be stopped even while it waits for foreground exit.
 fn decide_listed(
     state: &ServerState,
-    client: &TcpStream,
+    client: &Arc<TcpStream>,
     answer: &ApprovalAnswer,
     session_override: Option<&str>,
     lane: LaneName,
@@ -1816,12 +1843,12 @@ fn decide_listed(
 }
 
 /// Lists the turn `req` asks for, whose reply `client` waits for, so it can be stopped.
-fn listed<'s>(state: &'s ServerState, req: &TurnRequest, client: &TcpStream) -> ApiTurn<'s> {
+fn listed<'s>(state: &'s ServerState, req: &TurnRequest, client: &Arc<TcpStream>) -> ApiTurn<'s> {
     state.turns.register(
         &state.daemon.canonical_session(&req.session),
         req.inbound_key.clone(),
         req.transport.as_deref(),
-        client.try_clone().ok(),
+        Some(Arc::clone(client)),
         state.daemon.clock().now_ms(),
     )
 }
@@ -1945,7 +1972,7 @@ fn turn_error(e: &DaemonError) -> Value {
 /// reply is saved to the session as always; `POST /v1/turns/{session}/cancel` stops it. A client
 /// that waits with nobody watching sends `"unattended": true`, so a turn that stands still is
 /// stopped as if the client had gone.
-fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
+fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, stream: Arc<TcpStream>) {
     let asked = parse_json_body(&req.body).and_then(|body| {
         let Some(session) = body
             .get("session")
@@ -1968,7 +1995,7 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
     let (turn_req, unattended) = match asked {
         Ok(r) => r,
         Err(resp) => {
-            let _ = write_http(&mut stream, &resp);
+            let _ = write_http(&stream, &resp);
             return;
         }
     };
@@ -1983,9 +2010,9 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
                 Connection: close\r\n\r\n";
     // Each event goes out as it is written, not held back to share a packet with the next.
     let _ = stream.set_nodelay(true);
-    if stream
+    if (&*stream)
         .write_all(head.as_bytes())
-        .and_then(|()| stream.flush())
+        .and_then(|()| (&*stream).flush())
         .is_err()
     {
         return;
@@ -2003,7 +2030,7 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
     };
     let model = turn_model(&turn, state.lanes.executor(lane), Some(Arc::new(narration)));
     let (delivered, ran) = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || write_frames(stream, &unsent));
+        let writer = scope.spawn(move || write_frames(&stream, &unsent));
         let last = LastFrame(Some(frames.clone()));
         let mut on_delta = |text: &str| {
             let _ = frames.send(Frame::event("delta", &json!({"text": text})));
@@ -2080,7 +2107,7 @@ impl Drop for LastFrame {
 /// Writes a streamed turn's frames as they come, and a comment when there has been nothing to
 /// say for [`STREAM_HEARTBEAT`], until the last frame. `false` when the client did not get them
 /// all.
-fn write_frames(mut stream: TcpStream, frames: &Receiver<Frame>) -> bool {
+fn write_frames(mut stream: &TcpStream, frames: &Receiver<Frame>) -> bool {
     loop {
         let (text, last) = match frames.recv_timeout(STREAM_HEARTBEAT) {
             Ok(Frame::Event(text)) => (text, false),
@@ -2421,11 +2448,11 @@ fn handle_websocket(
     state: &Arc<ServerState>,
     req: &HttpReq,
     mut reader: BufReader<PolledStream>,
-    mut stream: TcpStream,
+    stream: Arc<TcpStream>,
 ) {
     let Some(key) = req.header("sec-websocket-key") else {
         let _ = write_http(
-            &mut stream,
+            &stream,
             &HttpResp::err(
                 400,
                 "Bad Request",
@@ -2442,11 +2469,13 @@ fn handle_websocket(
          Connection: Upgrade\r\n\
          Sec-WebSocket-Accept: {accept}\r\n\r\n"
     );
+    let mut stream = PolledStream::new(stream);
     if stream.write_all(handshake.as_bytes()).is_err() || stream.flush().is_err() {
         return;
     }
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream
+        .get_ref()
+        .set_write_timeout(Some(Duration::from_secs(10)));
     let _ = reader
         .get_ref()
         .get_ref()
@@ -3055,7 +3084,12 @@ impl Iterator for TurnEvents {
 mod turn_watchdog;
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::disallowed_methods
+)]
 mod tests {
     use super::turn_watchdog::step;
     use super::*;
@@ -3510,10 +3544,74 @@ mod tests {
     #[test]
     fn a_start_that_is_over_frees_the_lock_a_new_program_still_holds() {
         let dir = tempfile::tempdir().unwrap();
-        let starting = Startup::begin(dir.path()).unwrap();
-        let _copied = starting.lock.try_clone().unwrap();
+        fs::create_dir(dir.path().join("state")).unwrap();
+        let lock = Startup::lock(dir.path()).unwrap();
+        let copy = lock.0.try_clone().unwrap();
+        let starting = Startup::begin_identified(dir.path(), lock, Ok(Some((7, 11)))).unwrap();
+        let owner = dir.path().join(Startup::OWNER);
+        assert_eq!(
+            serde_json::from_slice::<(u32, u64)>(&fs::read(&owner).unwrap()).unwrap(),
+            (7, 11)
+        );
+        assert!(Startup::lock(dir.path()).is_err());
+        assert!(Startup::held(dir.path()));
+        assert!(owner.exists());
         drop(starting);
-        assert!(Startup::begin(dir.path()).is_ok());
+        assert!(!owner.exists());
+        let successor = Startup::lock(dir.path()).unwrap();
+        drop(copy);
+        assert!(Startup::lock(dir.path()).is_err());
+        drop(successor);
+        assert!(Startup::lock(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn startup_setup_errors_release_copied_locks_without_removing_an_owner() {
+        for failure in ["inspection", "missing", "persist"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join("state")).unwrap();
+            let owner = dir.path().join(Startup::OWNER);
+            if failure == "persist" {
+                fs::create_dir(&owner).unwrap();
+            } else {
+                fs::write(&owner, "previous owner").unwrap();
+            }
+            let lock = Startup::lock(dir.path()).unwrap();
+            let copy = lock.0.try_clone().unwrap();
+            let identity = match failure {
+                "inspection" => Err(std::io::Error::other("synthetic inspection failure")),
+                "missing" => Ok(None),
+                _ => Ok(Some((7, 11))),
+            };
+            assert!(Startup::begin_identified(dir.path(), lock, identity).is_err());
+            if failure == "persist" {
+                assert!(owner.is_dir());
+            } else {
+                assert_eq!(fs::read_to_string(&owner).unwrap(), "previous owner");
+            }
+            let successor = Startup::lock(dir.path()).unwrap();
+            drop(copy);
+            assert!(Startup::lock(dir.path()).is_err());
+            drop(successor);
+            assert!(Startup::lock(dir.path()).is_ok());
+        }
+    }
+
+    #[test]
+    fn startup_shared_probe_releases_with_a_copied_file_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("state")).unwrap();
+        drop(Startup::lock(dir.path()).unwrap());
+        let probe = fs::File::open(dir.path().join(Startup::LOCK)).unwrap();
+        let copy = probe.try_clone().unwrap();
+        assert!(!StartupLock::held(probe));
+        let successor = Startup::lock(dir.path()).unwrap();
+        drop(copy);
+        assert!(Startup::held(dir.path()));
+        assert!(Startup::lock(dir.path()).is_err());
+        drop(successor);
+        assert!(!Startup::held(dir.path()));
+        assert!(Startup::lock(dir.path()).is_ok());
     }
 
     #[test]
@@ -3904,6 +4002,38 @@ mod tests {
             server.state.turns.steps("desk") == Some(2)
         });
         (model, clock, daemon, server, client)
+    }
+
+    /// On Windows the program used to get a copy of the connection, and its exit threw away the
+    /// reply (#5105).
+    #[test]
+    fn a_reply_not_read_yet_outlives_a_program_started_during_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, _clock, _daemon, _server, mut client) =
+            stalled_on(dir.path(), "conversations/desk/messages");
+        let name = if cfg!(windows) { "sort" } else { "cat" };
+        let mut program = std::process::Command::new(name)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        model.go.store(true, Ordering::SeqCst);
+        let mut waiting = vec![0; 64 * 1024];
+        client.set_read_timeout(Some(HTTP_IO_TIMEOUT)).unwrap();
+        until("the reply to arrive", || {
+            let n = client.peek(&mut waiting).unwrap();
+            String::from_utf8_lossy(&waiting[..n]).contains("\r\n\r\n{")
+        });
+        // Time for the daemon to close its own side, so that the program's copy is the last.
+        std::thread::sleep(Duration::from_millis(200));
+        program.kill().unwrap();
+        program.wait().unwrap();
+        let mut reply = String::new();
+        let read = client.read_to_string(&mut reply);
+        assert!(
+            read.is_ok() && reply.contains("\r\n\r\n{"),
+            "{read:?} {reply}"
+        );
     }
 
     /// Passes `minutes`, looking at the turns after each. The server looks every few seconds too, so

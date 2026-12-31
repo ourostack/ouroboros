@@ -411,11 +411,13 @@ fn resolved(dir: &Path) -> PathBuf {
 }
 
 /// One file in `state/backups/`.
-struct Listed {
+pub(crate) struct Listed {
     name: String,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     bytes: u64,
     created_at_ms: u64,
+    /// Its name says when it was made, so `created_at_ms` isn't a guess from the file.
+    pub(crate) dated: bool,
 }
 
 /// `ouro-v2 backup list`.
@@ -424,36 +426,8 @@ pub(crate) fn list(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     let scope = bundle_scope(p, root);
     let dir = backups_dir(root);
     let shown_dir = shown(root, &dir);
-    let mut backups = Vec::new();
-    match fs::read_dir(&dir) {
-        Ok(entries) => {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || !name.to_ascii_lowercase().ends_with(".db") {
-                    continue;
-                }
-                let path = entry.path();
-                let Ok(meta) = fs::metadata(&path) else {
-                    continue;
-                };
-                if !meta.is_file() {
-                    continue;
-                }
-                let changed_ms = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-                backups.push(Listed {
-                    created_at_ms: named_ms(&name).or(changed_ms).unwrap_or_default(),
-                    name,
-                    path,
-                    bytes: meta.len(),
-                });
-            }
-        }
-        // No folder yet, so no backups yet. Something else in its place is not "none".
-        Err(e) if e.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(&dir).is_err() => {}
+    let backups = match kept(&dir) {
+        Ok(backups) => backups,
         Err(e) => {
             let problem = match fs::metadata(&dir) {
                 Ok(meta) if !meta.is_dir() => format!("{} is a file, not a folder", dir.display()),
@@ -470,12 +444,7 @@ pub(crate) fn list(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
             );
             return reply(out, String::new());
         }
-    }
-    backups.sort_by(|a, b| {
-        b.created_at_ms
-            .cmp(&a.created_at_ms)
-            .then_with(|| b.name.cmp(&a.name))
-    });
+    };
 
     let (summary, mut lines) = if backups.is_empty() {
         (
@@ -967,8 +936,52 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// The bundle's `state/backups/`, beside `state/ouro.db`, where backups are kept.
-fn backups_dir(root: &Path) -> PathBuf {
+pub(crate) fn backups_dir(root: &Path) -> PathBuf {
     bundle_db_path(root).with_file_name(BACKUPS_DIR)
+}
+
+/// The backups kept in `dir`, newest first; none when there is no such folder yet.
+pub(crate) fn kept(dir: &Path) -> io::Result<Vec<Listed>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // Something else in its place is not "none".
+        Err(e) if e.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(dir).is_err() => {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e),
+    };
+    let mut backups = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !name.to_ascii_lowercase().ends_with(".db") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let changed_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        backups.push(Listed {
+            created_at_ms: named_ms(&name).or(changed_ms).unwrap_or_default(),
+            dated: named_ms(&name).is_some(),
+            name,
+            path,
+            bytes: meta.len(),
+        });
+    }
+    backups.sort_by(|a, b| {
+        b.created_at_ms
+            .cmp(&a.created_at_ms)
+            .then_with(|| b.name.cmp(&a.name))
+    });
+    Ok(backups)
 }
 
 /// ` --bundle <path>` for the commands a reply suggests, so running one reaches the same agent;

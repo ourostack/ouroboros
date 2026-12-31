@@ -1,5 +1,7 @@
 import * as fs from "node:fs"
 import { createHash } from "node:crypto"
+import { spawn } from "node:child_process"
+import { once } from "node:events"
 import { Socket } from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -78,6 +80,45 @@ afterEach(() => {
 })
 
 describe("ouro vault item get", () => {
+  it("pipes a plain password unchanged, including JSON scalar text", async ({ onTestFinished }) => {
+    const events: string[] = []
+    onTestFinished(registerGlobalLogSink(entry => { events.push(JSON.stringify(entry)) }))
+    for (const raw of [value, "null", '"quoted"', "42", "  "]) {
+      items.set(item, raw)
+      const digest = createHash("sha256").update(raw).digest("hex")
+      for (const flags of [[], ["--secret-field", "password"]]) {
+        let actual = ""
+        await runOuroCli([...get, ...flags], { ...deps, writePipe: async text => { actual = createHash("sha256").update(text).digest("hex") } })
+        expect(actual === digest).toBe(true)
+      }
+      await expect(runOuroCli([...get, "--secret-field", "other"], deps)).rejects.toMatchObject({ code: "vault-item-field" })
+    }
+    expect(JSON.stringify(output.mock.calls).includes(value)).toBe(false)
+    expect(events.some(event => event.includes(value))).toBe(false)
+  })
+
+  it("follows status into a real pipe for a plain password", async () => {
+    items.set(item, value)
+    const status = await runOuroCli(["vault", "item", "status", ...args], deps)
+    expect(read).not.toHaveBeenCalled()
+    expect(status).toContain("For a supported item")
+    const line = status.split("\n").find(line => line.includes("ouro vault item get"))!
+    const words = parse(line.slice(line.indexOf("ouro "), line.indexOf(" | ")))
+    const gate = gateCommandArgs(words.slice(1).map(String))
+    if (gate.kind !== "pass") throw new Error("status suggested an unusable command")
+    const receiver = spawn(process.execPath, ["-e", "const h = require('node:crypto').createHash('sha256'); process.stdin.on('data', chunk => h.update(chunk)); process.stdin.on('end', () => process.stdout.write(h.digest('hex')))"])
+    let digest = ""
+    receiver.stdout.setEncoding("utf8")
+    receiver.stdout.on("data", chunk => { digest += chunk })
+    const finished = once(receiver, "close")
+    await runOuroCli(gate.args, { ...deps, writePipe: stdoutPipeWriter(receiver.stdin) })
+    receiver.stdin.end()
+    const [exitCode] = await finished
+    expect(exitCode).toBe(0)
+    expect(digest === createHash("sha256").update(value).digest("hex")).toBe(true)
+    expect(JSON.stringify(output.mock.calls).includes(value)).toBe(false)
+  })
+
   it("pipes the saved value when untrusted records also match the owner", async () => {
     await runOuroCli(["vault", "item", "set", ...args, "--secret-field", "sample"], deps)
     const friends = path.join(root, "fixture.ouro", "friends")
@@ -101,7 +142,7 @@ describe("ouro vault item get", () => {
       code: "vault-item-denied", message: expect.stringMatching(/local.*family|family.*local/i),
     })
     expect(pipe).not.toHaveBeenCalled()
-    expect(JSON.stringify(output.mock.calls)).not.toContain(value)
+    expect(JSON.stringify(output.mock.calls).includes(value)).toBe(false)
   })
 
   it("pipes to the agent's own login, whatever it is called, and to no other that isn't linked", async () => {
@@ -114,7 +155,7 @@ describe("ouro vault item get", () => {
     await denied(/isn't the agent's own login/)
     uid = own
     await runOuroCli(get, deps)
-    expect(pipe).toHaveBeenCalledExactlyOnceWith(value)
+    expect(pipe.mock.calls.length === 1 && pipe.mock.calls[0][0] === value).toBe(true)
     const friends = path.join(root, "fixture.ouro", "friends")
     for (const kind of ["human", "agent"]) {
       fs.writeFileSync(path.join(friends, "revoked.json"), JSON.stringify({
@@ -135,7 +176,7 @@ describe("ouro vault item get", () => {
     await runOuroCli(["vault", "item", "set", ...args, "--secret-field", "sample", "--note", "not for the pipe"], deps)
     const status = await runOuroCli(["vault", "item", "status", ...args], deps)
     expect(read).not.toHaveBeenCalled()
-    expect(status).not.toContain(value)
+    expect(status.includes(value)).toBe(false)
     expect(status).toContain("ouro vault item get")
     const line = status.split("\n").find(line => line.includes("ouro vault item get"))!
     const words = parse(line.slice(line.indexOf("ouro "), line.indexOf(" | ")))
@@ -174,7 +215,9 @@ describe("ouro vault item get", () => {
     const denied = { code: "vault-item-denied" }
     await expect(runOuroCli(get, { ...deps, whoamiInfo: () => ({ agentName: "not-fixture", homePath: root, bonesVersion: "test" }) })).rejects.toMatchObject(denied)
     const lookup = vi.spyOn(FileFriendStore.prototype, "listAll").mockRejectedValueOnce(new Error(value))
-    await expect(runOuroCli(get, deps)).rejects.toMatchObject({ ...denied, message: expect.not.stringContaining(value) })
+    const refusal = await runOuroCli(get, deps).catch(error => error)
+    expect(refusal.code).toBe(denied.code)
+    expect(refusal.message.includes(value)).toBe(false)
     lookup.mockRestore()
     linkOwner("friend")
     await expect(runOuroCli(get, deps)).rejects.toMatchObject(denied)
@@ -222,16 +265,22 @@ describe("ouro vault item get", () => {
     expect(await runOuroCli(["vault", "item", "status", ...args], deps)).not.toContain("vault item get")
     await expect(runOuroCli(get, deps)).rejects.toMatchObject({ code: "vault-item-missing" })
     expect(read).not.toHaveBeenCalled()
-    for (const raw of [value, "null", '{"schemaVersion":2}', '{"schemaVersion":1,"secretFields":[]}', '{"schemaVersion":1,"secretFields":{"x":false}}']) {
+    for (const raw of [JSON.stringify({ schemaVersion: 2, sample: value }), "[]", '{"schemaVersion":1,"secretFields":[]}', '{"schemaVersion":1,"secretFields":{"x":false}}', '{"schemaVersion":1,"secretFields":{"x":" "}}']) {
       items.set(item, raw)
-      await expect(runOuroCli(get, deps)).rejects.toMatchObject({ code: "vault-read-failed", message: expect.not.stringContaining(value) })
+      const error = await runOuroCli(get, deps).catch(error => error)
+      expect(error.code).toBe("vault-item-format")
+      expect(error.message.includes(raw)).toBe(false)
     }
     read.mockRejectedValueOnce(new Error(value))
-    await expect(runOuroCli(get, deps)).rejects.toMatchObject({ code: "vault-read-failed", message: expect.not.stringContaining(value) })
+    const readError = await runOuroCli(get, deps).catch(error => error)
+    expect(readError.code).toBe("vault-read-failed")
+    expect(readError.message.includes(value)).toBe(false)
     expect(pipe).not.toHaveBeenCalled()
     items.set(item, JSON.stringify({ schemaVersion: 1, secretFields: { sample: value } }))
     const closed = new Socket().destroy()
-    await expect(runOuroCli(get, { ...deps, writePipe: stdoutPipeWriter(closed) })).rejects.toMatchObject({ code: "vault-pipe-failed", message: expect.not.stringContaining(value) })
+    const pipeError = await runOuroCli(get, { ...deps, writePipe: stdoutPipeWriter(closed) }).catch(error => error)
+    expect(pipeError.code).toBe("vault-pipe-failed")
+    expect(pipeError.message.includes(value)).toBe(false)
     expect(JSON.stringify(output.mock.calls)).not.toContain("harmless")
   })
 
@@ -252,7 +301,7 @@ describe("ouro vault item get", () => {
     }
     expect(pipe).not.toHaveBeenCalled()
     await runOuroCli([...get, "--secret-field", "second"], deps)
-    expect(pipe).toHaveBeenCalledExactlyOnceWith(` ${value}\n`)
+    expect(pipe.mock.calls.length === 1 && pipe.mock.calls[0][0] === ` ${value}\n`).toBe(true)
     expect(output).not.toHaveBeenCalled()
   })
 })

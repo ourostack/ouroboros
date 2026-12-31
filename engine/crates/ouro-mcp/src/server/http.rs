@@ -1,5 +1,7 @@
 //! Loopback-only Streamable HTTP server for [`McpServer`], hand-written on `std::net`.
 
+#![deny(clippy::disallowed_methods)]
+
 use super::{Connection, Delivery, McpServer};
 use crate::SUPPORTED_VERSIONS;
 use crate::error::{McpError, Result};
@@ -72,10 +74,10 @@ impl HttpServer {
             listener,
             Arc::default(),
             MAX_CONNECTIONS,
-            |mut stream| {
-                let _ = write_response(&mut stream, &Resp::status(503, "Service Unavailable"));
+            |stream| {
+                let _ = write_response(&stream, &Resp::status(503, "Service Unavailable"));
             },
-            move |stream| serve_connection(&state, stream),
+            move |stream| serve_connection(&state, &stream),
         )?;
         Ok(Self { accept })
     }
@@ -153,7 +155,7 @@ impl Resp {
     }
 }
 
-fn write_response(stream: &mut TcpStream, resp: &Resp) -> std::io::Result<()> {
+fn write_response(mut stream: &TcpStream, resp: &Resp) -> std::io::Result<()> {
     let mut head = format!("HTTP/1.1 {} {}\r\n", resp.code, resp.reason);
     for (k, v) in &resp.headers {
         head.push_str(&format!("{k}: {v}\r\n"));
@@ -176,7 +178,7 @@ fn bad(code: u16, reason: &'static str) -> ReadError {
     ReadError::Reply(Resp::status(code, reason))
 }
 
-fn read_line(reader: &mut BufReader<TcpStream>) -> std::result::Result<String, ReadError> {
+fn read_line(reader: &mut BufReader<&TcpStream>) -> std::result::Result<String, ReadError> {
     let mut line = String::new();
     let n = reader
         .by_ref()
@@ -193,7 +195,7 @@ fn read_line(reader: &mut BufReader<TcpStream>) -> std::result::Result<String, R
 }
 
 fn read_request(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut BufReader<&TcpStream>,
     max_body: usize,
 ) -> std::result::Result<Req, ReadError> {
     let request_line = read_line(reader)?;
@@ -252,7 +254,7 @@ fn read_request(
 }
 
 fn read_chunked(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut BufReader<&TcpStream>,
     max_body: usize,
 ) -> std::result::Result<Vec<u8>, ReadError> {
     let mut body = Vec::new();
@@ -281,21 +283,17 @@ fn read_chunked(
     }
 }
 
-fn serve_connection(state: &State, stream: TcpStream) {
+fn serve_connection(state: &State, stream: &TcpStream) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let Ok(clone) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(clone);
-    let mut stream = stream;
+    let mut reader = BufReader::new(stream);
     let resp = match read_request(&mut reader, state.max_body) {
         Ok(req) => route(state, &req),
         Err(ReadError::Reply(r)) => r,
         Err(ReadError::Gone) => return,
     };
     resp.delivery
-        .write(|| write_response(&mut stream, &resp).is_ok());
+        .write(|| write_response(stream, &resp).is_ok());
 }
 
 fn host_is_loopback(value: &str) -> bool {

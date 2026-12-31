@@ -3,6 +3,7 @@
 
 use crate::api::{BlueBubblesApi, ReplyTarget};
 use crate::format::Bubble;
+use crate::sent_row::{Content, Sought};
 use ouro_sense_sdk::{DeliveryReceipt, OutboundParams, RpcError, code, now_ms};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -34,7 +35,7 @@ fn fingerprint(value: impl Serialize) -> Result<String, RpcError> {
     Ok(hash(&serde_json::to_vec(&value).map_err(storage)?))
 }
 
-fn permanent(guid: &str) -> bool {
+pub(super) fn permanent(guid: &str) -> bool {
     !guid.trim().is_empty() && guid.trim() == guid && !guid.starts_with("ouro:")
 }
 
@@ -74,115 +75,38 @@ impl Part {
         until: u64,
         deadline: Instant,
     ) -> Result<String, RpcError> {
-        let (api, p) = (delivery.api, delivery.p);
-        let reply = delivery.reply_to.as_ref().map(ReplyTarget::guid);
-        let unknown = || uncertain(&format!("could not identify {} in the chat", self.label()));
-        let left = || {
-            deadline
-                .checked_duration_since(Instant::now())
-                .filter(|t| !t.is_zero())
-                .ok_or_else(unknown)
-        };
-        let rows = api
-            .recovery_rows(&p.conversation_id, since, left()?)
-            .map_err(|_| unknown())?;
-        let mut found = None;
-        let until = until.min(now_ms());
-        for row in &rows {
-            // Missing or malformed evidence cannot rule out a second matching message.
-            if !row["isFromMe"].as_bool().ok_or_else(unknown)? {
-                continue;
-            }
-            let at = row["dateCreated"].as_u64().ok_or_else(unknown)?;
-            if !(since..=until).contains(&at) {
-                continue;
-            }
-            if ["associatedMessageGuid", "threadOriginatorGuid", "text"]
-                .iter()
-                .any(|&field| !row[field].is_null() && !row[field].is_string())
-                || ["dateRetracted", "dateEdited"]
-                    .iter()
-                    .any(|&field| !row[field].is_null() && !row[field].is_u64())
-            {
-                return Err(unknown());
-            }
-            if !row["chatGuid"].is_null() && row["chatGuid"] != p.conversation_id
-                || !row["chats"].is_null()
-                    && !row["chats"].as_array().is_some_and(|chats| {
-                        !chats.is_empty() && chats.iter().all(|c| c["guid"] == p.conversation_id)
-                    })
-            {
-                return Err(uncertain(
-                    "the chat address could not be verified; check the current conversation_id",
-                ));
-            }
-            if !row["associatedMessageGuid"].is_null()
-                || !row["dateRetracted"].is_null()
-                || !row["dateEdited"].is_null()
-                || row["threadOriginatorGuid"] != serde_json::json!(reply)
-            {
-                continue;
-            }
-            let attachments = row["attachments"].as_array().ok_or_else(unknown)?;
-            if (attachments.is_empty() && !row["text"].is_string())
-                || attachments.iter().any(|a| {
-                    !a["transferName"].is_string()
-                        || !a["totalBytes"].is_u64()
-                        || a["guid"].as_str().is_none_or(|s| s.trim().is_empty())
-                })
-            {
-                return Err(unknown());
-            }
-            let blob = match self {
-                Self::Text { bubble, .. }
-                    if attachments.is_empty() && row["text"] == bubble.text =>
-                {
-                    None
-                }
-                Self::File {
-                    name,
-                    bytes,
-                    digest,
-                    ..
-                } if attachments.len() == 1
-                    && (row["text"].is_null()
-                        || matches!(row["text"].as_str(), Some("" | "\u{fffc}")))
-                    && attachments[0]["transferName"] == name.as_str()
-                    && attachments[0]["totalBytes"] == *bytes =>
-                {
-                    let guid = attachments[0]["guid"]
-                        .as_str()
-                        .filter(|g| !g.is_empty())
-                        .ok_or_else(unknown)?;
-                    Some((guid, *bytes, digest))
-                }
-                _ => continue,
-            };
-            let guid = row["guid"]
-                .as_str()
-                .filter(|g| permanent(g))
-                .ok_or_else(unknown)?;
-            if found.is_some()
-                || row["error"] != 0
-                || row["isSent"] != true
-                || !row["tempGuid"].is_null()
-                    && row["tempGuid"] != self.temp_guid(&p.idempotency_key)
-            {
-                return Err(unknown());
-            }
-            found = Some((guid, blob));
+        let label = self.label();
+        let row = Sought {
+            label: &label,
+            chat: &delivery.p.conversation_id,
+            reply: delivery.reply_to.as_ref().map(ReplyTarget::guid),
+            content: &self.content(),
+            temp: &self.temp_guid(&delivery.p.idempotency_key),
+            since,
+            until,
         }
-        let (guid, blob) = found.ok_or_else(unknown)?;
-        if let Some((blob, bytes, digest)) = blob {
-            let data = api
-                .download(blob, bytes, Some(left()?))
-                .map_err(|_| unknown())?;
-            if hash(&data) != *digest {
-                return Err(unknown());
-            }
+        .find(delivery.api, deadline)?;
+        row["guid"]
+            .as_str()
+            .filter(|_| row["error"] == 0 && row["isSent"] == true)
+            .map(Into::into)
+            .ok_or_else(|| uncertain(&format!("could not identify {label} in the chat")))
+    }
+
+    fn content(&self) -> Content {
+        match self {
+            Self::File {
+                name,
+                bytes,
+                digest,
+                ..
+            } => Content::File {
+                name: name.clone(),
+                bytes: *bytes,
+                digest: digest.clone(),
+            },
+            Self::Text { bubble, .. } => Content::text(&bubble.text),
         }
-        left()?;
-        Ok(guid.into())
     }
 }
 

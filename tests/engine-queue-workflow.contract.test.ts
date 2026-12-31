@@ -114,6 +114,11 @@ describe("what the merge queue tests of the engine", () => {
   })
 })
 
+it("compares the advisories of a run by hand with main and with where its branch left it", () => {
+  mkdirSync(checkout)
+  expect(runStep("rust-v2.yml", "Detect engine changes", { EVENT_NAME: "workflow_dispatch", COMMIT_SHA: "abc" })).toBe("engine=true\nbase=main...abc")
+})
+
 describe("waiting for the engine tests ahead", () => {
   // The queue is main <- engine <- docs <- near <- this entry. Each answer is what GitHub gives to one ask, and the last one
   // repeats. "refused" is a failed call, "hangs" one that never ends and "none" no runs. Only the commits the step names are
@@ -196,9 +201,10 @@ else {
 })
 
 describe.each([
-  ["rust-v2.yml", "rust-v2", ["rust", "install", "audit"]],
-  ["rust-v2-sim.yml", "rust-v2-sim", ["sim-and-eval", "lived-in"]],
-])("the required check at the end of %s", (workflow, check, tests) => {
+  // In the merge queue `rust-v2` also needs a Mac's pass, which this job hasn't seen. A skip would let the change land without it.
+  ["rust-v2.yml", "rust-v2", ["rust", "install", "audit"], "passes"],
+  ["rust-v2-sim.yml", "rust-v2-sim", ["sim-and-eval", "lived-in"], "skipped"],
+] as const)("the required check at the end of %s", (workflow, check, tests, whenAllPassed) => {
   const text = readFileSync(join(process.cwd(), ".github", "workflows", workflow), "utf8")
   const gate = text.slice(text.indexOf("\n  gate:\n"))
 
@@ -206,7 +212,7 @@ describe.each([
   const report = (changes: string, engine: string, results: string[]): "skipped" | "passes" | "fails" => {
     const values: Record<string, string> = { "needs.changes.result": changes, "needs.changes.outputs.engine": engine }
     tests.forEach((job, at) => (values[`needs.${job}.result`] = results[at]!))
-    const condition = /\n    if: >-\n((?: {6}.*\n)+)/.exec(gate)![1]!
+    const condition = (/\n    if: >-\n((?: {6}.*\n)+)/.exec(gate) ?? /\n    if: (.+)\n/.exec(gate))![1]!
       .replace(/needs\.[\w.-]+/g, (name) => JSON.stringify(values[name]))
       .replace("always()", "true")
       .replace(/==/g, "===")
@@ -222,9 +228,9 @@ describe.each([
   }
   const all = (result: string): string[] => tests.map(() => result)
 
-  it("needs no machine when everything passed, or there was nothing to test", () => {
-    expect(report("success", "true", all("success"))).toBe("skipped")
-    expect(report("success", "false", all("skipped"))).toBe("skipped")
+  it("passes when everything passed, or there was nothing to test", () => {
+    expect(report("success", "true", all("success"))).toBe(whenAllPassed)
+    expect(report("success", "false", all("skipped"))).toBe(whenAllPassed)
   })
 
   it("fails for anything else", () => {
@@ -236,7 +242,10 @@ describe.each([
     expect(report("success", "", all("skipped"))).toBe("fails")
   })
 
-  it("keeps the required name when it's skipped, which GitHub reports unevaluated", () => {
-    expect(gate).toContain(`\n    name: ${check}\n`)
+  it("reports the required name where its own pass is enough", () => {
+    const name = /\n    name: (.+)\n/.exec(gate)![1]!
+    // GitHub reports a skipped job's name unevaluated, so one that can be skipped has a plain one.
+    if (whenAllPassed === "skipped") expect(name).toBe(check)
+    else expect(name).toBe(`\${{ github.event_name == 'merge_group' && '${check} on Linux and Windows' || '${check}' }}`)
   })
 })

@@ -26,8 +26,9 @@
 //! A peer can also answer and still be half alive: a sense down, a lane without its credential. So
 //! each peer's own doctor is read too, on its machine over ssh, by the agent and machine its card
 //! names ([`READ_EVERY`]). A line that turned red wakes the agent, with its fix, and what is still
-//! red after [`SAY_AGAIN`] is said again unless it needs a person. A machine this one can't ssh into is only not read,
-//! which doctor's `peers` line says.
+//! red after [`SAY_AGAIN`] is said again unless it needs a person. Copies share the time each
+//! warning was given only after its turn finishes. A machine this one can't ssh into is only
+//! not read, which doctor's `peers` line says.
 //!
 //! The agent's own doctor on this machine is run too, peers or none ([`watch_own`]).
 //!
@@ -35,6 +36,7 @@
 
 use crate::Daemon;
 use crate::senses::events::{TAILNET, append, remember, remembered};
+use ouro_arc::{PeerDoctorWake, PeerWarning};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,6 +45,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+
+mod warnings;
+pub use warnings::{FleetReads, heard_warnings, include_local, warning_id};
+pub(crate) use warnings::{
+    already_heard, completed_warnings, fleet_finished, remember_warnings, wake_finished,
+};
 
 /// How often each peer is asked.
 pub const CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -143,6 +151,9 @@ pub struct Seen {
     /// How many checks it may miss for the planned work last seen on its machine.
     #[serde(default)]
     pub planned: u32,
+    /// The missed check at which that work was last seen running.
+    #[serde(default)]
+    pub worked: u32,
     /// What was last read of its own doctor.
     #[serde(default)]
     pub doctor: Doctor,
@@ -182,9 +193,26 @@ pub struct Doctor {
     error: Option<String>,
     /// The red lines the agent was woken for and that are still red ([`problem`]).
     red: BTreeSet<String>,
-    /// When all of those were last said.
+    /// Older watches kept one reminder time for the whole peer.
     #[serde(default)]
     said_ms: Option<u64>,
+    #[serde(default)]
+    notices: BTreeMap<String, Notice>,
+    /// Last complete read of each area missing from the latest report.
+    #[serde(default)]
+    unread: BTreeMap<String, Option<u64>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Notice {
+    id: String,
+    /// Another copy's note is evidence only while this copy can read it.
+    local_ms: Option<u64>,
+    /// While this task is pending, do not queue it a second time.
+    #[serde(default)]
+    pending: Option<String>,
+    /// A notice from before the last green read belongs to a different streak.
+    after_ms: Option<u64>,
 }
 
 /// `text` without its numbers, commits and the units of its ages, so "64 min ago" becoming
@@ -252,23 +280,28 @@ fn planned(commands: &str, agent: &str) -> Duration {
     }
 }
 
-/// Whether planned work on `peer`'s machine explains `misses` checks without an answer. A loaded
-/// machine may not say at every check, so what it said last holds until it says otherwise.
-fn shipping(
-    seen: &mut Seen,
-    peer: &Peer,
-    misses: u32,
-    commands: &dyn Fn(&str) -> Option<String>,
-) -> bool {
-    if CHECK_EVERY * misses >= READ_EVERY {
-        return false;
-    }
+/// Notes the planned work running on `peer`'s machine. A loaded machine may not say at every check,
+/// so what it said last holds until it says otherwise.
+fn note_work(seen: &mut Seen, peer: &Peer, commands: &dyn Fn(&str) -> Option<String>) {
     if let Some(commands) = commands(&peer.host) {
         let agent = seen.agent.as_deref().unwrap_or(&peer.name);
         let checks = planned(&commands, agent).as_secs() / CHECK_EVERY.as_secs();
         seen.planned = u32::try_from(checks).unwrap_or(u32::MAX);
+        if seen.planned > 0 {
+            seen.worked = seen.misses;
+        }
     }
-    misses < seen.planned
+}
+
+/// Whether planned work explains `waited` checks without an answer.
+fn shipping(seen: &Seen, waited: u32) -> bool {
+    CHECK_EVERY * waited < READ_EVERY && waited < seen.planned
+}
+
+/// Whether planned work ended so lately that the new daemon may still be coming up. A restart ends
+/// once its senses are loaded, so the peer then gets as long to answer as any silence.
+fn settling(seen: &Seen) -> bool {
+    seen.planned == 0 && seen.worked > 0 && seen.misses - seen.worked < DARK_AFTER
 }
 
 /// Whether one of these command lines is the process that replaces `agent`'s daemon: what
@@ -287,13 +320,16 @@ pub fn names_a_restart(commands: &str, agent: &str) -> bool {
     })
 }
 
-/// Whether one of these command lines is Ouro's `upgrade`, `update` or `rollback`, run directly or by `node`.
+/// Whether one of these command lines is Ouro's `upgrade`, `update` or `rollback`, run directly or
+/// by `node`. The hourly `update --at-lull` isn't one: it mostly waits, for up to an hour, and
+/// each agent it does stop is stopped by a restart of its own ([`names_a_restart`]).
 pub fn names_an_upgrade(commands: &str) -> bool {
     commands.lines().any(|line| {
         let mut words = line.split_whitespace().peekable();
         words.next_if(|w| w.rsplit('/').next() == Some("node"));
         words.next().is_some_and(|program| program.contains("ouro"))
             && matches!(words.next(), Some("upgrade" | "update" | "rollback"))
+            && !words.any(|word| word == "--at-lull")
     })
 }
 
@@ -347,10 +383,19 @@ pub fn say_again(at: u64, now_ms: u64) -> bool {
 /// The lines in `lines` that turned red since `seen`, which then holds those red now. Once
 /// [`SAY_AGAIN`] has passed, those that don't need a person.
 pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String> {
-    let again = seen.said_ms.is_some_and(|at| say_again(at, now_ms));
-    if again || seen.red.is_empty() || seen.said_ms.is_none() {
-        seen.said_ms = Some(now_ms);
-    }
+    red_notices(seen, lines, now_ms, "", &BTreeMap::new())
+        .into_iter()
+        .map(|line| line.text)
+        .collect()
+}
+
+fn red_notices(
+    seen: &mut Doctor,
+    lines: &[Value],
+    now_ms: u64,
+    agent: &str,
+    heard: &BTreeMap<String, u64>,
+) -> Vec<PeerWarning> {
     let mut fresh = Vec::new();
     let mut red = BTreeSet::new();
     let mut sent: BTreeMap<String, (usize, bool)> = BTreeMap::new();
@@ -365,15 +410,33 @@ pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String
             continue;
         }
         let key = problem(area, text("problem"), says);
-        let was = seen.red.contains(&key);
+        let id = warning_id(agent, &key);
+        let previous = seen.notices.get(&key);
+        let was = seen.red.contains(&key) && previous.is_none_or(|n| n.id == id);
+        let after_ms = if was {
+            previous.and_then(|n| n.after_ms)
+        } else {
+            seen.unread.get(area).copied().unwrap_or(seen.read_ms)
+        };
+        let local = if was {
+            previous.map_or_else(|| Some(seen.said_ms.unwrap_or(now_ms)), |n| n.local_ms)
+        } else {
+            None
+        };
+        let other = heard.get(&id).copied().filter(|at| Some(*at) > after_ms);
+        let at = local.max(other);
         let human = needs_person(text("actor"));
-        if !was || (again && !human) {
+        if at.is_none_or(|at| !human && say_again(at, now_ms)) {
             let fix = text("fix").map_or_else(String::new, |fix| {
                 let actor = text("actor").map_or_else(String::new, |a| format!(" ({a})"));
                 format!(" Fix{actor}: {fix}")
             });
-            let still = if was { "still red, " } else { "" };
-            let notice = format!("- {area}: {still}{says}.{fix}");
+            let still = if at.is_some() { "still red, " } else { "" };
+            let notice = PeerWarning {
+                id: id.clone(),
+                after_ms,
+                text: format!("- {area}: {still}{says}.{fix}"),
+            };
             match sent.get_mut(&key) {
                 None => {
                     sent.insert(key.clone(), (fresh.len(), human));
@@ -386,12 +449,35 @@ pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String
                 _ => {}
             }
         }
-        red.insert(key);
+        if red.insert(key.clone()) && (!was || previous.is_none()) {
+            seen.notices.insert(
+                key,
+                Notice {
+                    id,
+                    local_ms: local,
+                    pending: None,
+                    after_ms,
+                },
+            );
+        }
     }
     // An area that couldn't be read in full may still hold what was red in it.
-    for area in lines.iter().filter(|l| l["unread"] == true) {
-        let area = format!("{}:", area["area"].as_str().unwrap_or_default());
-        red.extend(seen.red.iter().filter(|k| k.starts_with(&area)).cloned());
+    let mut unread = BTreeMap::new();
+    for line in lines.iter().filter(|l| l["unread"] == true) {
+        let area = line["area"].as_str().unwrap_or_default();
+        unread.insert(
+            area.to_string(),
+            seen.unread.get(area).copied().unwrap_or(seen.read_ms),
+        );
+        let prefix = format!("{area}:");
+        red.extend(seen.red.iter().filter(|k| k.starts_with(&prefix)).cloned());
+    }
+    seen.unread = unread;
+    seen.notices.retain(|k, _| red.contains(k));
+    for key in sent.keys() {
+        if let Some(notice) = seen.notices.get_mut(key) {
+            notice.local_ms = Some(now_ms);
+        }
     }
     seen.red = red;
     fresh
@@ -470,7 +556,8 @@ pub fn observe(
     if answered {
         let told = seen.dark || seen.link_broken;
         (seen.misses, seen.ran_at_miss, seen.ran) = (0, 0, 0);
-        (seen.down, seen.flips, seen.planned) = (0, 0, 0);
+        (seen.down, seen.flips) = (0, 0);
+        (seen.planned, seen.worked) = (0, 0);
         (seen.dark, seen.link_broken, seen.daemon_down) = (false, false, false);
         seen.sense_told = false;
         return told.then(|| line("back")).flatten();
@@ -494,6 +581,21 @@ pub fn observe(
         }
         None => {}
     }
+    let silent = seen.misses.saturating_sub(seen.ran_at_miss);
+    let waited = if seen.link_broken {
+        silent
+    } else {
+        seen.misses
+    };
+    // Asked at each check while something may still be said: a short restart shows at only one.
+    let settled = if runs == Some(true) {
+        seen.link_broken
+    } else {
+        seen.dark
+    };
+    if !settled && CHECK_EVERY * waited < READ_EVERY {
+        note_work(seen, peer, commands);
+    }
     if seen.misses < DARK_AFTER {
         return None;
     }
@@ -506,7 +608,7 @@ pub fn observe(
             seen.planned = 0;
             return None;
         }
-        if shipping(seen, peer, seen.misses, commands) {
+        if shipping(seen, waited) || settling(seen) {
             return None;
         }
         // Told already where to look, which the daemon's answer doesn't change.
@@ -521,16 +623,17 @@ pub fn observe(
         seen.daemon_down |= down;
         return None;
     }
-    let silent = seen.misses.saturating_sub(seen.ran_at_miss);
     // A daemon that keeps crashing is caught running now and then, so how often it was down counts
     // too, and a peer nothing was said of yet isn't left in doubt for long.
-    let (gone, waited) = if seen.link_broken {
-        (silent >= hold || seen.down >= DARK_AFTER, silent)
+    let gone = if seen.link_broken {
+        silent >= hold || seen.down >= DARK_AFTER
     } else {
         let unsettled = seen.misses >= 2 * DARK_AFTER;
-        (silent >= DARK_AFTER || down || unsettled, seen.misses)
+        silent >= DARK_AFTER || down || unsettled
     };
-    if runs == Some(true) || !gone || shipping(seen, peer, waited, commands) {
+    // Right after planned work, a machine that could say until now has a daemon slow to come up.
+    let slow = runs.is_none() && seen.ran + seen.down > 0 && settling(seen);
+    if runs == Some(true) || !gone || shipping(seen, waited) || slow {
         return None;
     }
     // Only if that was the last it said: it may have run since, and then gone silent.
@@ -740,14 +843,53 @@ pub fn check(
                 let read = doctor(&host, agent);
                 seen.doctor.error = read.as_ref().err().map(|e| daemon.redactor().redact(e));
                 if let Ok(lines) = read {
+                    if seen
+                        .doctor
+                        .notices
+                        .values()
+                        .any(|notice| notice.pending.is_some())
+                    {
+                        let store = daemon.arc_store().map_err(std::io::Error::other)?;
+                        warnings::settle_pending(&store, &mut seen.doctor)
+                            .map_err(std::io::Error::other)?;
+                    }
+                    let heard = warnings::known_warnings(daemon);
+                    let mut fresh = red_notices(&mut seen.doctor, &lines, now_ms, agent, &heard);
                     seen.doctor.read_ms = Some(now_ms);
-                    let fresh = turned_red(&mut seen.doctor, &lines, now_ms);
                     if !fresh.is_empty() {
                         let title = format!("{} on {host} has a red doctor line", peer.name);
-                        let prompt = red_prompt(&peer.name, &host, agent, &fresh);
-                        daemon
-                            .wake_agent(title, daemon.redactor().redact(&prompt))
+                        for line in &mut fresh {
+                            line.text = daemon.redactor().redact(&line.text);
+                        }
+                        let wake = PeerDoctorWake {
+                            name: daemon.redactor().redact(&peer.name),
+                            host: daemon.redactor().redact(&host),
+                            agent: daemon.redactor().redact(agent),
+                            lines: fresh,
+                        };
+                        let id = format!(
+                            "{}{now_ms}-{}",
+                            warnings::WAKE_PREFIX,
+                            ouro_core::random_hex(&ouro_core::OsRng, 4)
+                        );
+                        for notice in seen.doctor.notices.values_mut() {
+                            if wake.lines.iter().any(|line| line.id == notice.id) {
+                                notice.pending = Some(id.clone());
+                            }
+                        }
+                        let store = daemon.arc_store().map_err(std::io::Error::other)?;
+                        let mut task = store.wake_task(
+                            id,
+                            title,
+                            red_prompt(&wake),
+                            ouro_core::Trust::Family.as_str(),
+                            now_ms,
+                        );
+                        task.peer_warnings = Some(wake);
+                        store
+                            .create_scheduled_task(&task)
                             .map_err(std::io::Error::other)?;
+                        daemon.mark_snapshots_dirty();
                     }
                 }
             }
@@ -793,14 +935,24 @@ pub fn check(
 }
 
 /// What the agent is told when lines of a peer's doctor turned red.
-fn red_prompt(name: &str, host: &str, agent: &str, fresh: &[String]) -> String {
+fn red_prompt(wake: &PeerDoctorWake) -> String {
+    let PeerDoctorWake {
+        name,
+        host,
+        agent,
+        lines,
+    } = wake;
     format!(
         "{name}'s own doctor on {host} has {} line(s) that turned red:\n{}\n{name} may not have \
          noticed. Ask it whether it is on this, and help where you can. Reminders after {} \
          hours skip fixes that need a person. Now: \
          `ssh {host} '~/.local/bin/ouro-v2 doctor --bundle ~/AgentBundles/{agent}.ouro'`.",
-        fresh.len(),
-        fresh.join("\n"),
+        lines.len(),
+        lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
         SAY_AGAIN.as_secs() / 3600,
     )
 }
@@ -1079,11 +1231,17 @@ mod tests {
         let first = turned_red(&mut seen, &lines, 0);
         assert_eq!(first.len(), 2);
         assert!(first[0].contains("login unverified"));
-        let prompt = red_prompt("Peer", "box", "peer", &first);
+        let prompt = red_prompt(&PeerDoctorWake {
+            name: "Peer".into(),
+            host: "box".into(),
+            agent: "peer".into(),
+            lines: red_notices(&mut Doctor::default(), &lines, 0, "peer", &BTreeMap::new()),
+        });
         assert!(prompt.contains("need a person"), "{prompt}");
 
         let mut saved = serde_json::to_value(&seen)?;
         let mut seen: Doctor = serde_json::from_value(saved.clone())?;
+        saved["notices"] = json!({});
         saved["said_ms"] = Value::Null;
         let mut legacy: Doctor = serde_json::from_value(saved)?;
         assert!(turned_red(&mut legacy, &lines, 1).is_empty());
@@ -1125,6 +1283,33 @@ mod tests {
         assert!(turned_red(&mut seen, std::slice::from_ref(&line), 0).is_empty());
         line["ends_ms"] = Value::Null;
         assert_eq!(turned_red(&mut seen, &[line], 1).len(), 1);
+    }
+
+    #[test]
+    fn a_peer_reminder_is_due_from_the_other_copys_turn_not_from_the_next_read() {
+        let lines = [json!({"area":"mail","ok":false,"says":"no reply for 2 h"})];
+        let heard = BTreeMap::from([(warning_id("Other", "mail: no reply for"), 0)]);
+        let mut seen = Doctor::default();
+        let due = SAY_AGAIN.as_millis() as u64;
+        let first = red_notices(&mut seen, &lines, due - 1, "other", &heard);
+        assert!(first.is_empty());
+        let again = red_notices(&mut seen, &lines, due, "other", &heard);
+        assert_eq!(again[0].text, "- mail: still red, no reply for 2 h.");
+        let different = red_notices(&mut seen, &lines, due, "another", &heard);
+        assert_eq!(different[0].text, "- mail: no reply for 2 h.");
+    }
+
+    #[test]
+    fn an_unread_first_look_does_not_clear_a_warning_another_copy_handled() {
+        let heard = BTreeMap::from([(warning_id("other", "mail: offline"), 10)]);
+        let mut seen = Doctor::default();
+        for at in [20, 30] {
+            let unread = [json!({"area":"mail","ok":true,"unread":true})];
+            assert!(red_notices(&mut seen, &unread, at, "other", &heard).is_empty());
+            seen.read_ms = Some(at);
+        }
+        let red = [json!({"area":"mail","ok":false,"says":"offline"})];
+        assert!(red_notices(&mut seen, &red, 40, "other", &heard).is_empty());
     }
 
     #[test]

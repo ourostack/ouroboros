@@ -1,5 +1,4 @@
-//! Programs v2 needs that a new Mac lacks. One a person installed is used as it is; a missing one
-//! is downloaded, so an agent works on a Mac it just moved to with nobody installing anything.
+//! Programs v2 can get for a new computer, shared across the agents on it.
 
 use crate::exec::OutputOnceEnded;
 use sha2::{Digest, Sha256};
@@ -35,10 +34,6 @@ fn node() -> Download {
 
 fn why_file(to: &Path) -> PathBuf {
     to.with_extension("why")
-}
-
-fn archive(to: &Path) -> PathBuf {
-    to.with_extension("tar.gz")
 }
 
 /// The programs on this computer, and those it can get.
@@ -147,6 +142,8 @@ pub struct Download {
     pub sha256: String,
 }
 
+type CheckPrograms = fn(&Path) -> Result<(), String>;
+
 impl Download {
     /// Puts the file at `to`. Its bytes collect in a `.part` file beside it, so a download that was
     /// cut off goes on from where it stopped. They come through this process, so `curl` ends when it does.
@@ -155,7 +152,7 @@ impl Download {
     }
 
     /// Keeps why the last try for `to` failed beside it, for doctor, which is another process.
-    fn note(to: &Path, got: Result<(), String>) -> Result<(), String> {
+    pub fn note(to: &Path, got: Result<(), String>) -> Result<(), String> {
         let _ = match &got {
             Ok(()) => std::fs::remove_file(why_file(to)),
             Err(why) => std::fs::write(why_file(to), why),
@@ -168,15 +165,23 @@ impl Download {
         /// Several tries' worth, so a slow or flaky connection that gets on isn't called stuck.
         /// Claude 2026-12-23; guess, not measured.
         const LATELY: Duration = Duration::from_secs(300);
-        let why = (std::fs::read_to_string(why_file(to)).ok()).filter(|why| !why.is_empty());
+        let failure = why_file(to);
+        let why = (std::fs::read_to_string(&failure).ok()).filter(|why| !why.is_empty());
+        // A failed transfer may have left fresh bytes to resume from. Only newer bytes
+        // show that the next attempt is making progress.
+        let failed_at = why
+            .as_ref()
+            .and_then(|_| std::fs::metadata(failure).ok()?.modified().ok());
         // An archive has its own name while it is unpacked.
-        let here = [self.part(to), archive(to)]
+        let here = [self.part(to), self.archive(to)]
             .iter()
             .find_map(|file| std::fs::metadata(file).ok())
             .filter(|file| file.len() > 0 || why.is_none())
             .filter(|file| {
-                file.modified()
-                    .is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago < LATELY))
+                file.modified().is_ok_and(|at| {
+                    failed_at.is_none_or(|failed| at > failed)
+                        && at.elapsed().is_ok_and(|ago| ago < LATELY)
+                })
             });
         match here {
             Some(file) => Waiting::Coming(file.len()),
@@ -191,6 +196,14 @@ impl Download {
 
     fn part(&self, to: &Path) -> PathBuf {
         to.with_file_name(format!("{}.part", self.sha256))
+    }
+
+    fn archive(&self, to: &Path) -> PathBuf {
+        to.with_extension(if self.url.ends_with(".tar.xz") {
+            "tar.xz"
+        } else {
+            "tar.gz"
+        })
     }
 
     fn download(&self, to: &Path) -> Result<(), String> {
@@ -256,31 +269,65 @@ impl Download {
 
     /// Downloads an archive and puts the one folder in it at `to`, whole or not at all.
     fn unpack(&self, to: &Path) -> Result<(), String> {
-        Self::note(to, self.download_and_unpack(to))
+        Self::note(to, self.download_and_unpack(to, None))
     }
 
-    fn download_and_unpack(&self, to: &Path) -> Result<(), String> {
-        let archive = archive(to);
-        self.download(&archive)?;
-        let scratch = to.with_extension(std::process::id().to_string());
-        let unpacked = std::fs::create_dir_all(&scratch)
-            .and_then(|()| {
-                Command::new("/usr/bin/tar")
-                    .args(["--strip-components", "1", "-xzf"])
-                    .args([&archive, Path::new("-C"), &scratch])
-                    .output_once_ended()
-            })
-            .and_then(|out| {
-                if out.status.success() {
-                    std::fs::rename(&scratch, to)
-                } else {
-                    Err(std::io::Error::other(
-                        String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-                    ))
+    /// Check the extracted programs before making them visible to another agent.
+    pub fn unpack_checked(&self, to: &Path, check: CheckPrograms) -> Result<(), String> {
+        Self::note(to, self.download_and_unpack(to, Some(check)))
+    }
+
+    fn download_and_unpack(&self, to: &Path, check: Option<CheckPrograms>) -> Result<(), String> {
+        let archive = self.archive(to);
+        // The caller locks checked installs. Recheck the saved archive on each
+        // retry so a missing local dependency (such as xz) costs no more downloads.
+        let cached = check.is_some() && archive.is_file();
+        if !cached || !self.is(&archive) {
+            if cached {
+                std::fs::remove_file(&archive)
+                    .map_err(|e| format!("could not replace {}: {e}", archive.display()))?;
+            }
+            self.download(&archive)?;
+            if !self.is(&archive) {
+                let _ = std::fs::remove_file(&archive);
+                return Err(format!("archive checksum mismatch: {}", archive.display()));
+            }
+        }
+        let unpacked = (|| {
+            let io = |e: std::io::Error| e.to_string();
+            let scratch = tempfile::tempdir_in(to.parent().unwrap_or(to)).map_err(io)?;
+            let out = Command::new("/usr/bin/tar")
+                .args(["--strip-components", "1", "-xf"])
+                .args([&archive, Path::new("-C"), scratch.path()])
+                .output_once_ended()
+                .map_err(|e| format!("tar could not start: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+            }
+            if let Some(check) = check {
+                check(scratch.path())?;
+                // The caller holds the installation lock. Keep a damaged pair in place
+                // until its replacement is verified, and restore it if publication fails.
+                if to.try_exists().map_err(io)? {
+                    let backup = tempfile::tempdir_in(to.parent().unwrap_or(to)).map_err(io)?;
+                    let old = backup.path().join("previous");
+                    std::fs::rename(to, &old).map_err(io)?;
+                    if let Err(error) = std::fs::rename(scratch.path(), to) {
+                        let saved = backup.keep();
+                        std::fs::rename(&old, to).map_err(|e| {
+                            format!("{error}; could not restore {}: {e}", old.display())
+                        })?;
+                        let _ = std::fs::remove_dir(saved);
+                        return Err(io(error));
+                    }
+                    return Ok(());
                 }
-            });
-        let _ = std::fs::remove_dir_all(&scratch);
-        let _ = std::fs::remove_file(&archive);
+            }
+            std::fs::rename(scratch.path(), to).map_err(io)
+        })();
+        if unpacked.is_ok() || check.is_none() {
+            let _ = std::fs::remove_file(&archive);
+        }
         unpacked.map_err(|e| format!("could not unpack {}: {e}", archive.display()))
     }
 
@@ -339,7 +386,12 @@ mod tests {
         let part = home
             .join("tools")
             .join(format!("{}.part", tools.builds[0].1.sha256));
+        let failure = std::fs::File::open(home.join("tools/node.why")).unwrap();
+        std::fs::write(&part, "stopped here").unwrap();
+        failure.set_modified(std::time::SystemTime::now()).unwrap();
+        assert!(matches!(tools.waiting("node"), Some(Waiting::Failed(_))));
         // After a failed try, an empty file only says that another one began.
+        failure.set_modified(std::time::UNIX_EPOCH).unwrap();
         std::fs::write(&part, "").unwrap();
         assert!(matches!(tools.waiting("node"), Some(Waiting::Failed(_))));
         std::fs::write(&part, "some").unwrap();

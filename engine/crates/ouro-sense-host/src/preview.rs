@@ -10,6 +10,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 /// Frames on a contact sheet, as a square grid.
 const SHEET_SIDE: u32 = 3;
 /// Past this length a contact sheet is made from keyframes only, so it doesn't decode the
@@ -33,20 +36,70 @@ pub struct Ffmpeg {
 }
 
 impl Ffmpeg {
+    fn new(ffmpeg: PathBuf, ffprobe: PathBuf) -> Self {
+        Self {
+            ffmpeg,
+            ffprobe,
+            timeout: Duration::from_secs(120),
+        }
+    }
+
     /// Finds `ffmpeg` and `ffprobe` where this computer keeps its tools, or says what's missing.
     pub fn discover() -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        {
+            linux::Linux::here().find()
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self::installed()
+    }
+
+    /// Videos and ordinary stills can use an older system installation.
+    pub fn installed() -> Result<Self, String> {
         let tools = Tools::of_this_computer();
-        Ok(Self {
-            ffmpeg: tools.find("ffmpeg")?,
-            ffprobe: tools.find("ffprobe")?,
-            timeout: Duration::from_secs(120),
-        })
+        Ok(Self::new(tools.find("ffmpeg")?, tools.find("ffprobe")?))
+    }
+
+    pub fn can_download() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            linux::build().is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        cfg!(target_os = "macos")
+    }
+
+    /// The same local check as discovery, plus the daemon's last download result.
+    pub fn missing_for_photos() -> Option<(String, Option<ouro_core::tools::Waiting>)> {
+        #[cfg(target_os = "linux")]
+        {
+            linux::Linux::here().missing()
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
+    /// Download progress without probing the caller's own PATH.
+    pub fn photo_download() -> Option<ouro_core::tools::Waiting> {
+        #[cfg(target_os = "linux")]
+        {
+            linux::build().map(|(build, to)| build.waiting(&to))
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
     }
 
     /// Downloads what [`Self::discover`] misses.
     pub fn get() -> Result<(), String> {
-        let tools = Tools::of_this_computer();
-        tools.get("ffmpeg").and_then(|()| tools.get("ffprobe"))
+        #[cfg(target_os = "linux")]
+        {
+            linux::Linux::here().get()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let tools = Tools::of_this_computer();
+            tools.get("ffmpeg").and_then(|()| tools.get("ffprobe"))
+        }
     }
 
     /// How long the file plays, in seconds.

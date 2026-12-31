@@ -1,7 +1,4 @@
 {
-  "deploy/eval/u/tools/runtime/page-runner.mjs": {
-    "MAX_NODES": 1
-  },
   "engine/crates/ouro-arc/src/backup.rs": {
     "MAX_BACKUP_KEEP": 1,
     "MAX_INTEGRITY_PROBLEMS": 1
@@ -437,12 +434,6 @@
   "src/a2a/server.ts": {
     "MAX_A2A_REQUEST_BYTES": 1,
     "MAX_A2A_MESSAGE_TEXT_CHARS": 1
-  },
-  "src/eval/interviews/guest/ax/voice.ts": {
-    "VOICE_MAX": 1
-  },
-  "src/eval/interviews/guest/u/arms.ts": {
-    "READ_LIMIT": 1
   },
   "src/eval/transport/provider-proxy.ts": {
     "MAX_LINE_LENGTH": 1

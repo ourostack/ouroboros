@@ -647,7 +647,7 @@ impl SenseHandler for A2AHandler {
             return Ok(r);
         }
         if self.paused.load(Ordering::SeqCst) {
-            return Err(RpcError::new(code::RETRYABLE, "a2a sense is paused"));
+            return Err(RpcError::paused("a2a sense is paused"));
         }
         let asked = &p.conversation_id;
         let to = self.current_did(asked).unwrap_or_else(|| asked.clone());

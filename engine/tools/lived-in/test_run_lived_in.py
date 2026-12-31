@@ -575,6 +575,37 @@ class ModelRequestTests(unittest.TestCase):
         self.assertEqual((empty.final_role(), empty.final_text(), empty.prior_texts()), ("", "", []))
         self.assertEqual(li.message_text({"content": None}), "")
 
+    def test_habit_requests_belong_to_the_current_trigger_not_its_peers(self) -> None:
+        ids = (li.KEPT_HABIT, li.PAUSED_HABIT, li.RETIRED_HABIT)
+        headings = {h: f"[Habit: {li.HABIT_TITLES[h]} (id: {h})]" for h in ids}
+        for current in ids:
+            with self.subTest(current=current):
+                peers = "\n".join(f'- in flight: "{head}"' for h, head in headings.items()
+                                  if h != current)
+                text = f"{li.TURN_CONTEXT_OPEN}>\nnow:\n{peers}\n</turn_context>\n" \
+                    f"{headings[current]}\nReply with one line."
+                request = self.request([{"role": "user", "content": text}])
+                self.assertEqual([h for h in ids if li.when_habit_is_asked(h)(request)],
+                                 [current])
+
+    def test_habit_mentions_history_tasks_and_other_ids_are_not_current_runs(self) -> None:
+        heading = f"[Habit: Kept check (id: {li.KEPT_HABIT})]"
+        matches = li.when_habit_is_asked(li.KEPT_HABIT)
+        self.assertTrue(matches(self.request([{"role": "user", "content": heading}])))
+        context = f"{li.TURN_CONTEXT_OPEN}>\n{heading}\n</turn_context>\n"
+        for messages in (
+            [],
+            [{"role": "user", "content": context}],
+            [{"role": "user", "content": context + "Please check the train."}],
+            [{"role": "user", "content": context + heading.replace("[Habit:", "[Task:")}],
+            [{"role": "user", "content": heading.replace(")]", "-extra)]")}],
+            [{"role": "user", "content": f"{li.TURN_CONTEXT_OPEN}>\n{heading}"}],
+            [{"role": "user", "content": heading}, {"role": "user", "content": "Now what?"}],
+            [{"role": "tool", "content": heading}],
+        ):
+            with self.subTest(messages=messages):
+                self.assertFalse(matches(self.request(messages)))
+
     def test_a_limit_in_history_or_the_question_does_not_count_for_this_turn(self) -> None:
         words = "Do not call on the train."
         with_limit = {"role": "user", "content": f"{li.TURN_CONTEXT_OPEN}>\n{words}\n</turn_context>\nHi"}
@@ -1119,6 +1150,19 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(env["LANG"], "C")
         for gone in ("HTTPS_PROXY", "http_proxy", "OURO_AGENT", "GITHUB_TOKEN", "XDG_CONFIG_HOME"):
             self.assertNotIn(gone, env)
+
+    def test_the_world_has_a_photo_pair_without_downloading_it(self) -> None:
+        with li.World("R", li.Context(Path("."))) as world:
+            for tool in ("ffmpeg", "ffprobe"):
+                program = world.home / ".local/bin" / tool
+                version = subprocess.check_output([program, "-version"], env=world.env, text=True)
+                self.assertRegex(version, rf"^{tool} version 7\.1\b")
+                self.assertEqual(subprocess.check_output([program, "input"], env=world.env), b"")
+        with li.World("photo", li.Context(Path(".")), stub_ffmpeg=False) as world:
+            tools = world.home / ".local/bin"
+            self.assertTrue((tools / "whisper-cli").is_file())
+            for tool in ("ffmpeg", "ffprobe"):
+                self.assertFalse((tools / tool).exists())
 
     def test_temp_roots_fit_a_unix_socket_path(self) -> None:
         with li.World("t", li.Context(Path("."))) as world:

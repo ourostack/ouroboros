@@ -465,6 +465,8 @@ fn a_call_from_a_turns_shell_has_that_turns_trust() {
     for guest in ["friend", "acquaintance", "stranger"] {
         let problem = refused(&json!({"trust": guest}).to_string());
         assert!(problem.contains(&format!("here {guest}")), "{problem}");
+        assert!(problem.contains("need Own or Family trust"), "{problem}");
+        assert!(!problem.contains("guest"), "{problem}");
     }
     for stale in [
         "",

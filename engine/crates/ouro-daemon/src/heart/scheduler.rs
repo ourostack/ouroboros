@@ -11,8 +11,8 @@
 //!    pace.
 //! 3. A run waits only for its own session (`scheduled:<id>`, `habit:<id>`), never for the chat
 //!    that made it or the one it writes to: a send there reaches a turn already running. In the
-//!    background each task's turn gets a thread of its own, however many are going, and habits
-//!    run one after another on another, so neither waits for a task's turn to end.
+//!    background each task and habit gets a thread of its own, so no other due work waits for
+//!    its turn to end.
 //!
 //! Each tick first picks up edits to the bundle, as a turn does when it starts, so the scheduler
 //! never runs on a stale copy when no chat turn came between. A habit paused or edited in
@@ -54,7 +54,7 @@ use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -273,6 +273,9 @@ pub(crate) fn retire_removed_habits(
                 },
             };
             tx.delete_record(KIND_HABITS, id, rec.generation)?;
+            if let Some(first) = tx.get_record("habit_first_due", id)? {
+                tx.delete_record("habit_first_due", id, first.generation)?;
+            }
             retired.push(habit);
         }
         Ok(retired)
@@ -376,14 +379,90 @@ pub(super) fn manual_habit_trust(rec: &Record) -> std::result::Result<Trust, Str
 
 /// A habit that can't run as written, for a setting that can't be read.
 pub const HABIT_CANNOT_RUN: &str = "habit_cannot_run";
+/// A due habit has not started within a scheduler interval.
+pub const HABIT_LATE: &str = "habit_late";
 
 /// What `doctor` says of the habits: each that can't run, with the line to change, and what the
 /// heartbeat does, unless it is one of those.
 pub(crate) fn check_habits(
+    daemon: &Daemon,
     arc: &ArcStore,
-    root: &std::path::Path,
+    live: Option<&Value>,
     now_ms: u64,
 ) -> ouro_arc::Result<(Vec<Diagnostic>, Option<String>)> {
+    let root = daemon.bundle().root();
+    let interval = live
+        .and_then(|s| s["scheduler_tick_ms"].as_u64())
+        .unwrap_or_else(|| daemon.scheduler_tick_ms.load(Ordering::Relaxed));
+    let empty = Vec::new();
+    let active_turns = live
+        .and_then(|s| s["active_turns"].as_array())
+        .unwrap_or(&empty);
+    let running_here = live
+        .and_then(|s| s["running_habits"].as_array())
+        .unwrap_or(&empty);
+    let process_waits = live.and_then(|s| s["habit_process_waits"].as_array());
+    let after_person = match live.and_then(|s| s.get("habits_after_person")) {
+        Some(ids) => ids.clone(),
+        None => json!(
+            *daemon
+                .habits_after_person
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        ),
+    };
+    // One held back for a person's turn is on time until it would start all the same.
+    let among_copies = live
+        .and_then(|s| s["habit_copies_take_ms"].as_u64())
+        .unwrap_or_else(|| daemon.copies().map_or(0, |c| c.habits_take_ms()));
+    let allowed_ms = |id: &str| {
+        let held = (after_person.as_array()).is_some_and(|ids| ids.iter().any(|held| held == id));
+        // The copies agree between two looks of the scheduler.
+        let copies = if among_copies > 0 {
+            among_copies + interval
+        } else {
+            0
+        };
+        interval + copies + if held { LATE_ENOUGH_MS } else { 0 }
+    };
+    let running_elsewhere = live
+        .and_then(|s| s["running_habits_elsewhere"].as_array())
+        .cloned()
+        .unwrap_or_else(|| {
+            daemon
+                .copies()
+                .map(|c| c.running_habits())
+                .unwrap_or_default()
+                .into_iter()
+                .map(Value::String)
+                .collect()
+        });
+    let credentials = live
+        .and_then(|s| s["credential_waits"].as_array())
+        .cloned()
+        .unwrap_or_else(|| daemon.credentials.credential_waits(now_ms));
+    let copy_waits = match live.and_then(|s| s.get("habit_copy_waits")) {
+        Some(waits) => waits.clone(),
+        None => json!(
+            daemon
+                .copies()
+                .map(|c| c.habit_waits())
+                .transpose()?
+                .unwrap_or_default()
+        ),
+    };
+    // Those whose home machine this copy can't hear.
+    let unheard = match live.and_then(|s| s.get("waiting_for_home")) {
+        Some(waits) => waits.clone(),
+        None => json!(daemon.copies().map(|c| c.waiting()).transpose()?),
+    };
+    let home_unheard = |id: &str| {
+        (unheard.as_array())
+            .is_some_and(|all| all.iter().any(|w| w["what"] == "habit" && w["title"] == id))
+    };
+    let paused = live
+        .and_then(|s| s["paused"].as_bool())
+        .unwrap_or_else(|| daemon.is_paused());
     let (mut faults, mut heartbeat, mut others) = (Vec::new(), None, String::new());
     for rec in arc.list(KIND_HABITS)? {
         let status = extract_habit_status(&rec.body);
@@ -454,6 +533,78 @@ pub(crate) fn check_habits(
                 ),
                 RepairActor::AgentRunnable,
                 format!("in a turn with Family trust, change {place} to {instead}"),
+            ));
+        } else if active
+            && let Some(at) = due
+                .next_ms
+                .filter(|at| now_ms.saturating_sub(*at) > allowed_ms(&rec.id))
+            && !daemon.is_session_busy(&format!("habit:{}", rec.id))
+            && !running_here
+                .iter()
+                .any(|id| id.as_str() == Some(rec.id.as_str()))
+            && !running_elsewhere
+                .iter()
+                .any(|id| id.as_str() == Some(rec.id.as_str()))
+            && !active_turns
+                .iter()
+                .any(|turn| turn["session_id"] == format!("habit:{}", rec.id))
+        {
+            let lane = &daemon.bundle().agent;
+            let provider = if lane.inner.is_complete() {
+                lane.inner.provider.as_deref()
+            } else {
+                lane.outward.provider.as_deref()
+            };
+            let wait = credentials
+                .iter()
+                .find(|w| w["provider"].as_str() == provider);
+            let stage = live
+                .and_then(|s| s["habit_workers"][&rec.id].as_str().map(str::to_string))
+                .or_else(|| {
+                    daemon
+                        .habit_runs
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(&rec.id)
+                        .map(|s| s.to_string())
+                });
+            let blocker = if paused {
+                "the agent is paused".to_string()
+            } else if let Some(wait) = wait {
+                format!("waiting for its model: {}", wait["why"])
+            } else if process_waits
+                .map(|waits| waits.iter().any(|id| id.as_str() == Some(rec.id.as_str())))
+                .unwrap_or_else(|| daemon.is_session_taken(&format!("habit:{}", rec.id)))
+            {
+                "waiting for its previous process to finish".to_string()
+            } else if let Some(stage) = stage {
+                format!("waiting for {stage}")
+            } else if let Some(wait) = copy_waits[&rec.id].as_str() {
+                wait.to_string()
+            } else {
+                "waiting for scheduler dispatch; no running turn is recorded".to_string()
+            };
+            // #5033, Ouroboros, 2026-12-29: allow one actual scheduler interval for dispatch.
+            // This is derived from its polling cadence, not a change to the habit's rhythm.
+            let late_ms = now_ms.saturating_sub(at);
+            let late = if late_ms >= 60_000 {
+                format!("{} min", late_ms / 60_000)
+            } else {
+                format!("{} s", late_ms / 1_000)
+            };
+            // A pause is somebody's choice. A model that doesn't answer and a machine that can't be
+            // heard each have a line of their own.
+            let severity = if paused || wait.is_some() || home_unheard(&rec.id) {
+                Severity::Info
+            } else {
+                Severity::Error
+            };
+            faults.push(Diagnostic::new(
+                severity,
+                HABIT_LATE,
+                format!("the habit `{}` is {late} late (due {}), and has not started: {blocker}", rec.id, format_iso8601_utc(at)),
+                RepairActor::AgentRunnable,
+                "read `ouro-v2 status --json` for the scheduler's waits; resolve the named blocker, then run `ouro-v2 doctor` again",
             ));
         } else if rec.id == "heartbeat" {
             heartbeat = Some((status.to_string(), due.rhythm().filter(|_| active)));
@@ -832,6 +983,53 @@ const HABITS: usize = 1;
 
 /// Starts a claimed task's turn beside the loop that claimed it, given the pass's time.
 type StartRun<'a> = &'a dyn Fn(&ArcStore, &ClaimedScheduledTask, u64) -> std::io::Result<()>;
+type StartHabit<'a> =
+    &'a dyn Fn(&ArcStore, &Record, &TurnRequest, HabitRun, Arc<AtomicUsize>) -> std::io::Result<()>;
+
+fn admit_habit_run(remaining: &AtomicUsize) -> bool {
+    remaining
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+}
+
+struct HabitRun {
+    daemon: Arc<Daemon>,
+    id: String,
+    owns_copy: bool,
+}
+
+impl HabitRun {
+    fn reserve(daemon: &Arc<Daemon>, id: &str) -> Option<Self> {
+        let mut running = daemon
+            .habit_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if running.contains_key(id) {
+            return None;
+        }
+        running.insert(id.to_string(), "the scheduler's model readiness check");
+        Some(Self {
+            daemon: Arc::clone(daemon),
+            id: id.to_string(),
+            owns_copy: false,
+        })
+    }
+}
+
+impl Drop for HabitRun {
+    fn drop(&mut self) {
+        if self.owns_copy
+            && let Some(copies) = self.daemon.copies()
+        {
+            copies.habit_ended(&self.id);
+        }
+        self.daemon
+            .habit_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
 
 /// Deterministic scheduler driving due `scheduled_tasks` and synced `habits` in `ouro.db`.
 /// Each run goes to the executor for its own lane (habits and tasks run on the inner lane when
@@ -848,6 +1046,8 @@ pub struct BackgroundScheduler {
     swept_at_ms: AtomicU64,
     /// A due task let a person's turn get ready first, and is looked at again once that is over.
     held_back: AtomicBool,
+    /// When this last saw to the update job, in ms; 0 before the first.
+    update_job_at_ms: AtomicU64,
     /// The jobs that wait for a yes.
     asks: crate::heart::asks::Asks,
     /// Reads a GitHub REST path.
@@ -883,6 +1083,7 @@ impl BackgroundScheduler {
             waiting: Default::default(),
             swept_at_ms: AtomicU64::new(0),
             held_back: AtomicBool::new(false),
+            update_job_at_ms: AtomicU64::new(0),
             asks: Default::default(),
             github: crate::heart::notes::on_github,
             checking_waits: Arc::default(),
@@ -923,7 +1124,7 @@ impl BackgroundScheduler {
         for (arc, due) in self.asks_due() {
             self.asks.work(&self.daemon, &arc, &self.lanes, &due);
         }
-        self.tick_habits(&mut report);
+        self.tick_habits(None, &mut report);
         report
     }
 
@@ -945,6 +1146,7 @@ impl BackgroundScheduler {
         self.daemon.refresh_bundle();
         self.sweep_state();
         let now_ms = self.daemon.clock().now_ms();
+        self.start_auto_update(now_ms);
         let monitors = crate::heart::monitors::scan(&self.daemon, now_ms);
         let mut report = TickReport {
             monitors_fired: monitors.fired,
@@ -960,12 +1162,25 @@ impl BackgroundScheduler {
     }
 
     /// The half that runs due habits, on a thread of its own in [`BackgroundScheduler::spawn`].
-    fn tick_habits(&self, report: &mut TickReport) {
+    fn tick_habits(&self, start: Option<StartHabit>, report: &mut TickReport) {
         self.daemon.refresh_bundle();
         let now_ms = self.daemon.clock().now_ms();
+        // Habits saved directly in the store need the same first due time as file-backed ones,
+        // even while paused. Do not create a store on an untouched bundle just to poll it.
+        if bundle_db_path(self.daemon.bundle().root()).exists() {
+            match self
+                .daemon
+                .arc_store()
+                .and_then(|arc| Ok(arc.anchor_first_habit_due(now_ms)?))
+            {
+                Ok(0) => {}
+                Ok(_) => self.daemon.mark_snapshots_dirty(),
+                Err(e) => report.errors.push(e.to_string()),
+            }
+        }
         let mut waiting = None;
         if let Some(arc) = self.ready(now_ms, report) {
-            waiting = self.run_habits(&arc, now_ms, report);
+            waiting = self.run_habits(&arc, now_ms, start, report);
         }
         self.waits(HABITS, waiting);
     }
@@ -1041,7 +1256,6 @@ impl BackgroundScheduler {
             return;
         }
         self.swept_at_ms.store(now_ms.max(1), Ordering::SeqCst);
-        self.start_auto_update(now_ms);
         let now = std::time::UNIX_EPOCH + Duration::from_millis(now_ms);
         let root = self.daemon.bundle().root();
         let swept = crate::heart::upkeep::sweep(root, now);
@@ -1124,15 +1338,23 @@ impl BackgroundScheduler {
         });
     }
 
-    /// With `autoUpdate` on, starts the launchd job that installs a newer release at the next
-    /// lull (`ouro-v2 update --at-lull`), at most once an hour since it runs with the sweep. The
-    /// job, not the daemon, waits for the lull, so a daemon it restarts cannot cut it off. Only a
-    /// Mac's launchd runs it; doctor says so elsewhere.
+    /// With `autoUpdate` on, sees to it every minute that the launchd job runs that looks for a
+    /// newer release and installs it at a lull (`ouro-v2 update --at-lull`), so turning updates on
+    /// again takes effect at once. The job, not the daemon, waits for the lull, so a daemon it
+    /// restarts cannot cut it off. Only a Mac's launchd runs it; doctor says so elsewhere.
     fn start_auto_update(&self, now_ms: u64) {
         let bundle = self.daemon.bundle();
-        if !cfg!(target_os = "macos") || !bundle.agent.auto_update {
+        // 1 min: butler-sanctuary for #5583 12-31, as often as the job itself looks, and each check
+        // is one `plutil` and one `launchctl list`; derived from auto_update's LOOK_EVERY.
+        const EVERY_MS: u64 = 60 * 1000;
+        let last = self.update_job_at_ms.load(Ordering::SeqCst);
+        if !cfg!(target_os = "macos")
+            || !bundle.agent.auto_update
+            || (last != 0 && now_ms.saturating_sub(last) < EVERY_MS)
+        {
             return;
         }
+        self.update_job_at_ms.store(now_ms.max(1), Ordering::SeqCst);
         let (run, agents) = (
             &crate::heart::launchd::system,
             crate::heart::launchd::agents_dir(),
@@ -1282,7 +1504,7 @@ impl BackgroundScheduler {
                 }
             }
             let claim_token = format!("sched-{now_ms}-{}", random_hex(&OsRng, 4));
-            let claimed = match arc.claim_due_scheduled_task(
+            let mut claimed = match arc.claim_due_scheduled_task(
                 now_ms,
                 &claim_token,
                 false,
@@ -1328,7 +1550,10 @@ impl BackgroundScheduler {
                 }),
                 None => Vec::new(),
             };
-            if given_up.contains(&run_key) || copies.is_some_and(|c| c.ran(&run_key)) {
+            if given_up.contains(&run_key)
+                || copies.is_some_and(|c| c.ran(&run_key))
+                || crate::senses::peers::already_heard(&self.daemon, &mut claimed.task)
+            {
                 let done = arc.complete_scheduled_task(&claimed.task.id, &claim_token, "completed");
                 report.errors.extend(done.err().map(|e| e.to_string()));
                 continue;
@@ -1582,6 +1807,11 @@ impl BackgroundScheduler {
                     .and_then(|a| a.get("tool"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                if r.status == "completed"
+                    && let Err(error) = crate::senses::peers::wake_finished(arc, &claimed.task)
+                {
+                    report.errors.push(error.to_string());
+                }
                 // The daemon stopped after the turn finished and before the task was settled.
                 let status = match r.status.as_str() {
                     "duplicate" => "completed".into(),
@@ -1931,13 +2161,15 @@ impl BackgroundScheduler {
         &self,
         arc: &ArcStore,
         now_ms: u64,
+        start: Option<StartHabit>,
         report: &mut TickReport,
     ) -> Option<CredentialWait> {
         let (mut waiting, mut held) = (None, 0);
         // Every copy of the agent has the same habits: one of them runs each.
         let copies = self.daemon.copies();
         let max_runs = self.config.max_runs_per_tick.max(1);
-        let mut runs = 0usize;
+        let remaining = Arc::new(AtomicUsize::new(max_runs));
+        let mut started_any = false;
         let habit_records = match arc.list(KIND_HABITS) {
             Ok(list) => list,
             Err(e) => {
@@ -1947,7 +2179,7 @@ impl BackgroundScheduler {
         };
 
         for rec in habit_records {
-            if runs >= max_runs {
+            if remaining.load(Ordering::SeqCst) == 0 {
                 break;
             }
             if self.daemon.is_paused() {
@@ -1962,11 +2194,27 @@ impl BackgroundScheduler {
                         .attr("schedule", due.cadence.as_deref().unwrap_or("")),
                 );
             }
+            let held_back =
+                || (self.daemon.habits_after_person.lock()).unwrap_or_else(PoisonError::into_inner);
             let Some(due_ms) = due.next_ms.filter(|at| *at <= now_ms) else {
+                held_back().remove(&rec.id);
                 continue;
             };
-            // One that never ran is due anew at each look, so it would never count as late.
-            if due.last_ms.is_some() && !late_enough(due_ms, now_ms) && self.person_first() {
+            // A habit's first run doesn't wait.
+            let after_person =
+                due.last_ms.is_some() && !late_enough(due_ms, now_ms) && self.person_first();
+            if after_person {
+                held_back().insert(rec.id.clone());
+                continue;
+            }
+            let Some(mut run) = HabitRun::reserve(&self.daemon, &rec.id) else {
+                continue;
+            };
+            if arc
+                .habit_due(&rec, now_ms)
+                .next_ms
+                .is_none_or(|at| at > now_ms)
+            {
                 continue;
             }
             if let Some(wait) = self.held_up(held + 1, now_ms) {
@@ -1992,7 +2240,7 @@ impl BackgroundScheduler {
             };
 
             let run_session = format!("habit:{}", rec.id);
-            if self.daemon.is_session_busy(&run_session) {
+            if self.daemon.is_session_taken(&run_session) {
                 report.skipped_session_busy += 1;
                 self.emit(
                     TelemetryEvent::new("scheduler", "session_busy", Level::Debug, now_ms)
@@ -2004,7 +2252,7 @@ impl BackgroundScheduler {
             // A run earlier in this tick can take minutes, and the habit may have been paused,
             // edited or removed on disk meanwhile: run it only as it still stands, and leave a
             // changed one for the next tick to judge afresh.
-            if runs > 0 && !self.habit_unchanged_since_listed(arc, &rec) {
+            if started_any && !self.habit_unchanged_since_listed(arc, &rec) {
                 self.emit(
                     TelemetryEvent::new(
                         "scheduler",
@@ -2024,10 +2272,10 @@ impl BackgroundScheduler {
                 if !copies.runs_habit(&rec.id, home) {
                     continue;
                 }
+                run.owns_copy = true;
                 // Asking may have brought word that another copy just ran it.
                 let due = arc.habit_due(&rec, now_ms).next_ms;
                 if due.is_none_or(|at| at > now_ms) {
-                    copies.habit_ended(&rec.id);
                     continue;
                 }
                 given_up = copies.give_up_old_runs(&run_session).unwrap_or_else(|e| {
@@ -2045,40 +2293,86 @@ impl BackgroundScheduler {
             }
             req.lane = scheduler_lane(&self.daemon);
             req.inbound_key = Some(inbound_key);
-            let ran = self.run_habit_turn(arc, &rec, &req, report);
-            if let Some(copies) = copies {
-                copies.habit_ended(&rec.id);
+            self.habit_stage(&rec.id, "its worker to start the turn");
+            if !admit_habit_run(&remaining) {
+                break;
             }
-            if let Some(completed) = ran {
-                runs += 1;
-                if rec.id == "heartbeat"
-                    && completed
-                    && trust == Trust::Family
-                    && runs < max_runs
-                    && self.habit_unchanged_since_listed(arc, &rec)
-                    && !self.daemon.is_paused()
-                    && scheduler_lane(&self.daemon) == LaneName::Inner
-                {
-                    match crate::proprioception::inner::fix::dispatch(
-                        &self.daemon,
-                        arc,
-                        self.lanes.executor(LaneName::Inner),
-                    ) {
-                        Ok(true) => {
-                            runs += 1;
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            report
-                                .errors
-                                .push(self.daemon.redactor().redact(&e.to_string()));
-                            return None;
-                        }
-                    }
+            if let Some(start) = start {
+                if let Err(e) = start(arc, &rec, &req, run, Arc::clone(&remaining)) {
+                    self.emit(
+                        TelemetryEvent::new("scheduler", "habit_not_started", Level::Warn, now_ms)
+                            .attr("habit_id", rec.id.as_str())
+                            .attr("error", e.to_string()),
+                    );
+                    report.errors.push(e.to_string());
+                    break;
                 }
+                started_any = true;
+            } else {
+                started_any |= self.run_habit(arc, &rec, &req, &remaining, report) > 0;
             }
         }
         waiting
+    }
+
+    fn run_habit(
+        &self,
+        arc: &ArcStore,
+        rec: &Record,
+        req: &TurnRequest,
+        remaining: &AtomicUsize,
+        report: &mut TickReport,
+    ) -> usize {
+        if self.daemon.is_paused()
+            || self.daemon.stopping.is_cancelled()
+            || !self.habit_unchanged_since_listed(arc, rec)
+            || arc
+                .habit_due(rec, self.daemon.clock().now_ms())
+                .next_ms
+                .is_none_or(|at| at > self.daemon.clock().now_ms())
+        {
+            remaining.fetch_add(1, Ordering::SeqCst);
+            return 0;
+        }
+        self.habit_stage(&rec.id, "its habit turn to start");
+        let Some(completed) = self.run_habit_turn(arc, rec, req, report) else {
+            remaining.fetch_add(1, Ordering::SeqCst);
+            return 0;
+        };
+        if rec.id == "heartbeat"
+            && completed
+            && req.trust == Trust::Family
+            && self.habit_unchanged_since_listed(arc, rec)
+            && !self.daemon.is_paused()
+            && scheduler_lane(&self.daemon) == LaneName::Inner
+        {
+            self.habit_stage(&rec.id, "the previous heartbeat's followup to finish");
+            match crate::proprioception::inner::fix::dispatch(
+                &self.daemon,
+                arc,
+                self.lanes.executor(LaneName::Inner),
+                || admit_habit_run(remaining),
+            ) {
+                Ok(true) => return 2,
+                Ok(false) => {}
+                Err(e) => report
+                    .errors
+                    .push(self.daemon.redactor().redact(&e.to_string())),
+            }
+        }
+        1
+    }
+
+    fn habit_stage(&self, id: &str, stage: &'static str) {
+        if let Some(current) = self
+            .daemon
+            .habit_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(id)
+        {
+            *current = stage;
+        }
     }
 
     /// Runs one habit turn in `habit:<habit_id>` and records its receipt. `None` when the
@@ -2158,6 +2452,10 @@ impl BackgroundScheduler {
         crate::senses::events::spawn_tailscale(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
         crate::senses::peers::spawn(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
         let interval = self.config.tick_interval.max(Duration::from_millis(1));
+        self.daemon.scheduler_tick_ms.store(
+            u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         let run_on_start = self.config.run_on_start;
         let thread = std::thread::Builder::new()
             .name("ouro-scheduler".into())
@@ -2209,8 +2507,36 @@ impl BackgroundScheduler {
                     // day never make the heartbeat wait its turn behind them.
                     threads.spawn(|| {
                         let start = AtomicBool::new(run_on_start);
+                        let start_habit =
+                            |arc: &ArcStore,
+                             rec: &Record,
+                             req: &TurnRequest,
+                             run: HabitRun,
+                             remaining: Arc<AtomicUsize>| {
+                                let (arc, rec, req) = (arc.clone(), rec.clone(), req.clone());
+                                let bg_pair = Arc::clone(&bg_pair);
+                                std::thread::Builder::new()
+                                    .name("ouro-habit-run".into())
+                                    .spawn_scoped(threads, move || {
+                                        let _run = run;
+                                        let stopped = *bg_pair
+                                            .0
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner);
+                                        if !stopped {
+                                            this.run_habit(
+                                                &arc,
+                                                &rec,
+                                                &req,
+                                                &remaining,
+                                                &mut TickReport::default(),
+                                            );
+                                        }
+                                    })
+                                    .map(|_| ())
+                            };
                         while wait(interval, &start) {
-                            self.tick_habits(&mut TickReport::default());
+                            self.tick_habits(Some(&start_habit), &mut TickReport::default());
                         }
                     });
                     // This thread alone claims tasks, and each turn it starts gets its own, so a
@@ -2542,7 +2868,7 @@ impl HabitRunner for LiveHabitRunner {
                 );
             }
         };
-        let handed_off = InTurn::begin(&self.store, &self.redactor, &session, trust);
+        let handed_off = InTurn::begin(&self.store, &self.redactor, &session, &cancel, trust);
         let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
         let mut news = |history: &[Message]| {
             let news = view.news(self.clock.now_ms());
@@ -2555,6 +2881,7 @@ impl HabitRunner for LiveHabitRunner {
             on_delta: None,
             on_step_complete: Some(&mut checkpoint),
             news: Some(&mut news),
+            turn_id: None,
         };
         let outcome = run_turn_observed(
             &deps,
@@ -2642,5 +2969,138 @@ impl HabitRunner for LiveHabitRunner {
             summary,
             receipt,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn a_habit_held_by_its_previous_process_leaves_the_pass_slot_for_other_due_work() {
+        for held_id in ["alpha", "heartbeat"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::create_dir(root.join("habits")).unwrap();
+            std::fs::write(
+            root.join("agent.json"),
+            r#"{"name":"synthetic","outward":{"provider":"synthetic","model":"synthetic-1"},"inner":{"provider":"synthetic","model":"synthetic-1"}}"#,
+        ).unwrap();
+            for id in [held_id, "beta"] {
+                std::fs::write(
+                    root.join(format!("habits/{id}.md")),
+                    format!("---\ncadence: 1h\n---\nRun {id}.\n"),
+                )
+                .unwrap();
+            }
+            let now = 1_800_000;
+            let clock = Arc::new(ouro_core::ManualClock::new(now));
+            let daemon = Arc::new(Daemon::open(root).unwrap().with_clock(clock.clone()));
+            let arc = daemon.arc_store().unwrap();
+            let session = format!("habit:{held_id}");
+            let key = format!("{session}:{now}");
+            let mut req = TurnRequest::new(&session, &format!("Run {held_id}."));
+            req.lane = LaneName::Inner;
+            req.trust = Trust::Family;
+            req.inbound_key = Some(key.clone());
+            let mut payload = serde_json::to_value(req).unwrap();
+            payload["owner"] = json!({"boot":"synthetic", "owner_pid":0, "owner_start":0});
+            arc.record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "scheduler",
+                    idempotency_key: &key,
+                    payload: &payload,
+                },
+                now,
+            )
+            .unwrap();
+            arc.begin_turn(&key, 9, now).unwrap();
+            assert!(daemon.recover_turns(|_| false).unwrap().is_empty());
+            assert!(daemon.is_session_taken(&session));
+            let scheduler = BackgroundScheduler::new(
+                daemon.clone(),
+                Arc::new(SyntheticModel),
+                SchedulerConfig {
+                    max_runs_per_tick: 1,
+                    ..SchedulerConfig::default()
+                },
+            );
+            let queued = RefCell::new(Vec::new());
+            let mut report = TickReport::default();
+            {
+                let start = |arc: &ArcStore,
+                             rec: &Record,
+                             req: &TurnRequest,
+                             run: HabitRun,
+                             remaining: Arc<AtomicUsize>| {
+                    queued.borrow_mut().push((
+                        arc.clone(),
+                        rec.clone(),
+                        req.clone(),
+                        run,
+                        remaining,
+                    ));
+                    Ok(())
+                };
+                scheduler.run_habits(&arc, now, Some(&start), &mut report);
+            }
+            // No worker runs until admission has finished, so refunds cannot rescue this pass.
+            for (arc, rec, req, run, remaining) in queued.into_inner() {
+                let _run = run;
+                scheduler.run_habit(&arc, &rec, &req, &remaining, &mut report);
+            }
+            assert!(report.errors.is_empty(), "{report:?}");
+            assert_eq!(report.skipped_session_busy, usize::from(held_id == "alpha"));
+            assert_eq!(report.habits_ran, ["beta"]);
+            assert!(arc.list_habit_receipts(Some(held_id)).unwrap().is_empty());
+            assert_eq!(
+                arc.turn_attempt(&key).unwrap().unwrap().status,
+                ouro_arc::TurnStatus::Running
+            );
+            assert!(daemon.is_session_taken(&session));
+
+            clock.advance(120_000);
+            let live = daemon.status().unwrap();
+            assert_eq!(live["habit_process_waits"], json!([held_id]));
+            let observer = Daemon::open(root).unwrap().with_clock(clock.clone());
+            for report in [daemon.doctor(), observer.doctor_with_status(Some(&live))] {
+                let fault = report["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|fault| {
+                        fault["code"] == HABIT_LATE
+                            && fault["message"]
+                                .as_str()
+                                .is_some_and(|says| says.contains(&format!("`{held_id}`")))
+                    })
+                    .unwrap();
+                let says = fault["message"].as_str().unwrap();
+                assert!(
+                    says.contains("2 min late") && says.contains("previous process"),
+                    "{report}"
+                );
+            }
+
+            assert!(daemon.recover_turns(|_| true).unwrap().is_empty());
+            assert!(!daemon.is_session_taken(&session));
+            assert_eq!(daemon.status().unwrap()["habit_process_waits"], json!([]));
+            assert_eq!(
+                arc.turn_attempt(&key).unwrap().unwrap().status,
+                ouro_arc::TurnStatus::Pending
+            );
+            let mut after = TickReport::default();
+            scheduler.run_habits(&arc, daemon.clock.now_ms(), None, &mut after);
+            assert!(after.errors.is_empty(), "{after:?}");
+            assert_eq!(after.habits_ran, [held_id]);
+            assert_eq!(
+                arc.turn_attempt(&key).unwrap().unwrap().status,
+                ouro_arc::TurnStatus::Completed
+            );
+            assert_eq!(arc.turn_attempt(&key).unwrap().unwrap().attempts, 2);
+            assert_eq!(arc.list_habit_receipts(Some(held_id)).unwrap().len(), 1);
+            assert_eq!(arc.list_habit_receipts(Some("beta")).unwrap().len(), 1);
+        }
     }
 }

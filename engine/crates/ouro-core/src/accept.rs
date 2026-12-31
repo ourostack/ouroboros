@@ -1,8 +1,10 @@
 //! The accept loop the loopback HTTP servers share: one thread per connection up to a limit, and
 //! a stop that always ends.
 
+#![deny(clippy::disallowed_methods)]
+
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -37,12 +39,17 @@ pub struct AcceptLoop {
 impl AcceptLoop {
     /// Runs `serve` on a thread of its own for each connection, or `refuse` in place of it while
     /// `max` are being served. Once `stop` is set no further connection is served.
+    ///
+    /// Share a connection with `Arc::clone`, never `TcpStream::try_clone`: on Windows a program
+    /// started meanwhile gets a copy of what `try_clone` makes, and its exit can reset the
+    /// connection, which throws away what the client hasn't read yet (#5105). A module that uses
+    /// this loop denies `clippy::disallowed_methods`, so that clippy refuses `try_clone` there.
     pub fn start(
         listener: TcpListener,
         stop: Arc<AtomicBool>,
         max: usize,
-        refuse: impl Fn(TcpStream) + Send + 'static,
-        serve: impl Fn(TcpStream) + Send + Sync + 'static,
+        refuse: impl Fn(Arc<TcpStream>) + Send + 'static,
+        serve: impl Fn(Arc<TcpStream>) + Send + Sync + 'static,
     ) -> io::Result<Self> {
         struct Serving(Arc<AtomicUsize>);
         impl Drop for Serving {
@@ -63,16 +70,20 @@ impl AcceptLoop {
                     std::thread::sleep(RETRY);
                     continue;
                 };
+                let stream = Arc::new(stream);
+                let closing = Arc::clone(&stream);
                 let busy = active.fetch_add(1, Ordering::SeqCst) >= max;
                 let serving = Serving(Arc::clone(&active));
                 if busy {
                     refuse(stream);
+                    let _ = closing.shutdown(Shutdown::Write);
                     continue;
                 }
                 let serve = Arc::clone(&serve);
                 std::thread::spawn(move || {
                     let _serving = serving;
                     serve(stream);
+                    let _ = closing.shutdown(Shutdown::Write);
                 });
             }
         });
@@ -124,10 +135,10 @@ mod tests {
             bind_loopback("127.0.0.1:0").unwrap(),
             Arc::default(),
             max,
-            |mut stream| stream.write_all(b"busy").unwrap(),
-            |mut stream| {
-                stream.write_all(b"hello").unwrap();
-                let _ = stream.read(&mut [0]);
+            |stream| (&*stream).write_all(b"busy").unwrap(),
+            |stream| {
+                (&*stream).write_all(b"hello").unwrap();
+                let _ = (&*stream).read(&mut [0]);
             },
         )
         .unwrap()
@@ -175,6 +186,38 @@ mod tests {
         assert_eq!(&greeting(&mut connect()), b"busy");
         drop(first);
         while &greeting(&mut connect()) == b"busy" {}
+    }
+
+    fn whole_reply(accept: &AcceptLoop) -> io::Result<String> {
+        let mut client = TcpStream::connect(accept.local_addr())?;
+        client.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut said = String::new();
+        client.read_to_string(&mut said).map(|_| said)
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_reply_ends_when_it_was_served_though_a_copy_of_the_connection_is_still_open() {
+        for (max, expected) in [(1, "hello"), (0, "busy")] {
+            let copies = Arc::new(Mutex::new(Vec::new()));
+            let answer = |text: &'static str| {
+                let copies = Arc::clone(&copies);
+                move |stream: Arc<TcpStream>| {
+                    copies.lock().unwrap().push(stream.try_clone().unwrap());
+                    (&*stream).write_all(text.as_bytes()).unwrap();
+                }
+            };
+            let accept = AcceptLoop::start(
+                bind_loopback("127.0.0.1:0").unwrap(),
+                Arc::default(),
+                max,
+                answer("busy"),
+                answer("hello"),
+            )
+            .unwrap();
+            assert_eq!(whole_reply(&accept).unwrap(), expected);
+            assert_eq!(copies.lock().unwrap().len(), 1);
+        }
     }
 
     #[test]

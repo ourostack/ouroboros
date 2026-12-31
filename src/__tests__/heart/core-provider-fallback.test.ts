@@ -124,7 +124,7 @@ vi.mock("../../mind/note-search", () => ({
 
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks } from "../../heart/core"
-import { setProviderFallbackOwnerNotifier } from "../../heart/provider-fallback"
+import { coolDownProviderEntry, setProviderFallbackOwnerNotifier } from "../../heart/provider-fallback"
 import { clearProviderReadinessCache, readProviderLaneReadiness, recordProviderLaneReadiness } from "../../heart/provider-readiness-cache"
 import { createProviderCredentialRecord, readProviderCredentialRecord } from "../../heart/provider-credentials"
 
@@ -419,11 +419,100 @@ describe("automatic provider fallback within a turn", () => {
     const { result, callbacks } = await runTurnWithTimers()
     expect(result.outcome).toBe("errored")
     expect(result.errorClassification).toBe("auth-failure")
+    expect(result.askingAgainWontHelp).toBe(true)
     expect(callbacks.errors.filter((error) => error.severity === "terminal")).toHaveLength(1)
     expect(eventsNamed("engine.provider_served")).toEqual([])
     // Nobody got an answer, and waiting won't fix credit or a key, so the owner hears it without a model.
     expect(eventsNamed("engine.provider_chain_failed")).toHaveLength(1)
     expect(notices).toEqual([expect.objectContaining({ text: expect.stringContaining("I can't answer anyone right now: Claude is out of credit or over its usage limit, and MiniMax is") })])
+  })
+
+  it("tells the owner when MiniMax, both the main model and the backup, has no balance left", async () => {
+    vi.mocked(identity.loadAgentConfig).mockReturnValue({ name: "testagent", humanFacing: MINIMAX, agentFacing: MINIMAX, providerFallback: [MINIMAX] } as any)
+    mockOpenAICreate.mockRejectedValue(httpError("insufficient balance (1008)", 429))
+    vi.useFakeTimers()
+
+    for (let turn = 0; turn < 2; turn += 1) {
+      const { result } = await runTurnWithTimers()
+      expect(result.errorClassification).toBe("usage-limit")
+      expect(result.askingAgainWontHelp).toBe(true)
+    }
+    expect(notices).toEqual([expect.objectContaining({ text: "I can't answer anyone right now: MiniMax is out of credit or over its usage limit. I keep trying, and I answer again as soon as one of them does." })])
+  })
+
+  it.each([
+    ["is out of credit", () => httpError("insufficient balance (1008)", 429)],
+    ["refuses the key", () => httpError("401 invalid api key", 401)],
+  ])("says asking again won't help when the only provider %s", async (_name, error) => {
+    vi.mocked(identity.loadAgentConfig).mockReturnValue({ name: "testagent", humanFacing: MINIMAX, agentFacing: MINIMAX } as any)
+    mockOpenAICreate.mockRejectedValue(error())
+    vi.useFakeTimers()
+
+    expect((await runTurnWithTimers()).result.askingAgainWontHelp).toBe(true)
+  })
+
+  it.each([
+    ["is overloaded", () => httpError("overloaded", 529)],
+    ["is throttling", () => httpError("rate limit exceeded", 429)],
+    ["can't be reached", () => Object.assign(new Error("fetch failed"), { code: "ECONNRESET" })],
+  ])("leaves asking again open when the only provider %s", async (_name, error) => {
+    vi.mocked(identity.loadAgentConfig).mockReturnValue({ name: "testagent", humanFacing: MINIMAX, agentFacing: MINIMAX } as any)
+    mockOpenAICreate.mockRejectedValue(error())
+    vi.useFakeTimers()
+
+    const { result } = await runTurnWithTimers()
+    expect(result.outcome).toBe("errored")
+    expect(result.askingAgainWontHelp).toBeUndefined()
+  })
+
+  it("leaves asking again open when another chat benches the backup for an outage during the turn", async () => {
+    setConfig([MINIMAX])
+    mockAnthropicCreate.mockImplementation(async () => {
+      coolDownProviderEntry(identity.getAgentRoot(), MINIMAX, "server-error", httpError("overloaded", 529))
+      throw CREDIT()
+    })
+
+    const { result } = await runTurn()
+    expect(result.errorClassification).toBe("usage-limit")
+    expect(mockOpenAICreate).not.toHaveBeenCalled()
+    expect(result.askingAgainWontHelp).toBeUndefined()
+  })
+
+  it.each([
+    ["in the same turn", {}],
+    ["in the same turn, with a wait shorter than the turn", { headers: { "retry-after": "0.001" } }],
+  ])("leaves asking again open when the main model is only overloaded %s", async (_name, extra) => {
+    setConfig([MINIMAX])
+    mockAnthropicCreate.mockRejectedValue(Object.assign(httpError("overloaded", 529), extra))
+    mockOpenAICreate.mockRejectedValue(httpError("insufficient balance (1008)", 429))
+    vi.useFakeTimers()
+
+    for (let turn = 0; turn < 2; turn += 1) {
+      const { result } = await runTurnWithTimers()
+      expect(result.errorClassification).toBeDefined()
+      expect(result.askingAgainWontHelp).toBeUndefined()
+    }
+  })
+
+  it.each([
+    ["is still benched", 0],
+    ["comes off the bench during the turn", 600_000],
+  ])("leaves asking again open when an earlier turn benched the main model for an outage and it %s", async (_name, turnMs) => {
+    setConfig([MINIMAX])
+    mockAnthropicCreate.mockRejectedValue(httpError("overloaded", 529))
+    mockOpenAICreate.mockImplementation(async () => openAIStream("minimax here"))
+    vi.useFakeTimers()
+    expect((await runTurnWithTimers()).result.outcome).not.toBe("errored")
+    const claudeCalls = mockAnthropicCreate.mock.calls.length
+
+    mockOpenAICreate.mockImplementation(async () => {
+      vi.setSystemTime(Date.now() + turnMs)
+      throw httpError("insufficient balance (1008)", 429)
+    })
+    const { result } = await runTurnWithTimers()
+    expect(result.errorClassification).toBe("usage-limit")
+    expect(mockAnthropicCreate.mock.calls.length).toBe(claudeCalls)
+    expect(result.askingAgainWontHelp).toBeUndefined()
   })
 
   it("skips a fallback entry with no credentials", async () => {

@@ -1,3 +1,9 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+
+# Only a module with `#![deny(clippy::disallowed_methods)]` refuses it, such as each one that uses
+# `AcceptLoop`. Cargo.toml allows it everywhere else.
+[[disallowed-methods]]
+path = "std::net::TcpStream::try_clone"
+reason = "on Windows a program started meanwhile gets a copy of the connection, and its exit can throw away the reply (#5105); share it with Arc::clone"

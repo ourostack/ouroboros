@@ -1,0 +1,32 @@
+#!/bin/bash
+# What a Mac runs on one build of the merge queue: see queue_macos.py. One Mac runs this for many builds, one after another.
+set -euo pipefail
+# The tests at the end leave a login keychain of their own, so every build starts with a new, empty one, which is open once it's
+# made. The old one is locked and moved, as those tests do it (ouro-vault/tests/keychain.rs): with its file only deleted, macOS
+# went on asking for the old password (31 December 2026, #5604).
+if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+  login="$(security login-keychain | tr -d '" ')"
+  if [ -e "$login" ]; then
+    security lock-keychain "$login"
+    mv "$login" "$(mktemp -d)/"
+  fi
+  security create-keychain -p synthetic "$login"
+  security set-keychain-settings "$login"
+  security list-keychains -d user -s "$login"
+  security default-keychain -d user -s "$login"
+fi
+cd engine
+export RUSTFLAGS="-C debuginfo=0" OURO_SIM_SEEDS=16
+# Most of the daemon's tests wait for a clock or another process, so a Mac's 3 processors sat idle at the default of 3 at once.
+# 24 at once was no faster than 12 (28 Dec, #3074).
+export RUST_TEST_THREADS=12
+# engine/rust-toolchain.toml pins the exact toolchain and its components.
+rustup show active-toolchain || rustup toolchain install
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --locked --workspace
+# Only this test uses SQLite's file layer that doesn't sync. A target of its own keeps that SQLite out of the other builds.
+cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"' test --locked -p ouro-arc --target-dir target/arc-opening-no-sync \
+  --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked -- --ignored --exact
+# A daemon that starts after its login keychain was set aside. These replace the login keychain, so they go last.
+cargo test -p ouro-daemon --locked sign_ins -- --ignored
+cargo test -p ouro-vault --locked -- --ignored

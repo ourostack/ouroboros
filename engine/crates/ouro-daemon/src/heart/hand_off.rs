@@ -17,12 +17,13 @@ use ouro_arc::{
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    ContentBlock, Message, OsRng, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome, Trust, deed, random_hex, telling_arg,
+    CancelToken, ContentBlock, Message, OsRng, Role, ToolCall, ToolContext, ToolDescriptor,
+    ToolExecutor, ToolOutcome, Trust, deed, random_hex, telling_arg,
 };
 use ouro_hands::CompositeTools;
 use ouro_hands::alarms::brief;
 use ouro_mind::now::{NEWS_PREFIX, gist};
+use ouro_sense_host::host::Host;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -329,9 +330,94 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input[key].as_str().filter(|s| !s.trim().is_empty())
 }
 
+/// A message id alone doesn't mean there is a thread. Keep an unknown address (the message
+/// may be on another machine), and a thread started since the request by either side.
+fn answer_to(store: &ArcStore, host: Option<&Host>, input: &Value) -> Result<Value, String> {
+    let to = crate::hands::tools::destination(input).map_err(|e| format!("`answer_to`: {e}"))?;
+    let Some(id) = to.in_reply_to else {
+        return Ok(input.clone());
+    };
+    let (transport, chat) = host.map_or_else(
+        || (to.sense.into(), to.conversation_id.into()),
+        |h| h.goes_to(to.sense, to.conversation_id),
+    );
+    let reply = store
+        .find_payload(REPLY_DESTINATION, &[&transport, &chat, id, to.sense])
+        .map_err(|e| format!("could not check the thread for `answer_to`: {e}"))?;
+    let mut address = input.clone();
+    if let (Some(reply), Some(fields)) = (reply, address.as_object_mut()) {
+        if reply.is_null() {
+            fields.remove("in_reply_to");
+        } else {
+            // A short id that is unique now may be ambiguous by the time the job ends.
+            fields.insert("in_reply_to".into(), reply);
+        }
+    }
+    Ok(address)
+}
+
+// The host journals each message; a directly run turn journals its ReplyTo. Reactions can
+// reuse the original id. A send's thread_id alone doesn't put it in a thread, only in_reply_to.
+// iMessage accepts an exact id first, then a unique case-insensitive prefix in that chat.
+// A message brought by another machine can tell us its address, but its own GUID isn't
+// a local prefix candidate. Judge an acknowledgement against ids known when it was sent.
+// No row means unknown; JSON null means the main chat; a string names an existing thread.
+const REPLY_DESTINATION: &str = "
+WITH received AS NOT MATERIALIZED (
+    SELECT trim(coalesce(payload ->> '$.params.transport_meta.message_id',
+                         payload ->> '$.params.transport_meta.message_guid')) AS id,
+           coalesce(nullif(trim(payload ->> '$.params.transport_meta.reply_to.message_id'), ''),
+                    nullif(trim(payload ->> '$.params.thread_id'), '')) AS parent,
+           received_at_ms AS at, payload ->> '$.params.transport_meta.brought_by' IS NOT NULL AS brought
+    FROM inbound_journal
+    WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
+      AND coalesce(payload ->> '$.sense_id', transport) = ?4
+      AND payload ->> '$.params.transport_meta.reaction' IS NULL
+      AND payload ->> '$.params.content_blocks[0].kind' IS NOT 'reaction'
+      AND payload ->> '$.params.transport_meta.late_transcript' IS NULL
+    UNION ALL
+    SELECT trim(payload ->> '$.reply_to.message_id'), nullif(trim(payload ->> '$.reply_to.in_reply_to'), ''),
+           received_at_ms, 0
+    FROM inbound_journal
+    WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') IS NULL
+      AND payload ->> '$.reply_to.conversation_id' = ?2 AND payload ->> '$.reply_to.sense' = ?4
+), sent AS NOT MATERIALIZED (
+    SELECT j.receipt, p.payload ->> '$.in_reply_to' AS parent, j.attempted_at_ms AS at
+    FROM side_effect_journal j JOIN side_effect_payloads p USING (idempotency_key)
+    WHERE j.action = 'sense.outbound' AND j.status = 'receipt'
+      AND p.payload ->> '$.transport' = ?1 AND p.payload ->> '$.conversation_id' = ?2
+), ids(id, at) AS (
+    SELECT id, at FROM received WHERE NOT brought
+    UNION ALL SELECT parent, at FROM received WHERE parent NOT IN
+        (SELECT id FROM received WHERE brought AND id IS NOT NULL)
+    UNION ALL SELECT receipt ->> '$.external_message_id', at FROM sent
+    UNION ALL SELECT part.value, at FROM sent, json_each(receipt, '$.other_message_ids') part
+), target AS (
+    SELECT CASE WHEN ?1 != 'imessage' OR EXISTS (SELECT 1 FROM received WHERE id = ?3)
+        OR EXISTS (SELECT 1 FROM ids WHERE id = ?3)
+        THEN ?3 ELSE (SELECT min(id) FROM ids
+            WHERE substr(id, 1, length(?3)) = ?3 COLLATE NOCASE HAVING count(DISTINCT id) = 1)
+        END AS id
+), request AS (
+    SELECT t.id, min(m.at) AS at, max(m.parent) AS parent, min(m.brought) AS brought
+    FROM target t LEFT JOIN received m ON m.id = t.id WHERE t.id IS NOT NULL GROUP BY t.id
+)
+SELECT json_quote(CASE WHEN r.brought AND r.parent IS NOT NULL THEN r.parent
+  WHEN r.at IS NULL OR r.parent IS NOT NULL
+  OR EXISTS (SELECT 1 FROM received WHERE parent = r.id)
+  OR EXISTS (
+    SELECT 1 FROM sent s WHERE s.at >= r.at AND (s.parent = r.id OR (
+        ?1 = 'imessage' AND length(s.parent) > 0
+        AND substr(r.id, 1, length(s.parent)) = s.parent COLLATE NOCASE
+        AND NOT EXISTS (SELECT 1 FROM ids WHERE id != r.id AND at <= s.at
+            AND substr(id, 1, length(s.parent)) = s.parent COLLATE NOCASE)
+    ))
+  ) THEN r.id END) FROM request r";
+
 /// The `hand_off` tool: hands a job off, says something to one, or asks from inside one.
 pub(crate) fn call(
     store: &ArcStore,
+    host: Option<&Host>,
     redactor: &SecretRedactor,
     now_ms: u64,
     input: &Value,
@@ -340,7 +426,7 @@ pub(crate) fn call(
     ctx.needs_friend("hand_off")?;
     let given = |key: &str| text(input, key).is_some();
     match (given("job"), given("say") || given("id"), given("ask")) {
-        (true, false, false) => start(store, now_ms, input, ctx),
+        (true, false, false) => start(store, host, now_ms, input, ctx),
         (false, true, false) => say(store, input, ctx),
         (false, false, true) => ask(store, redactor, input, ctx),
         _ => Err(
@@ -351,7 +437,13 @@ pub(crate) fn call(
     }
 }
 
-fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Result<Value, String> {
+fn start(
+    store: &ArcStore,
+    host: Option<&Host>,
+    now_ms: u64,
+    input: &Value,
+    ctx: &ToolContext,
+) -> Result<Value, String> {
     if job_in(&ctx.session_id).is_some_and(|id| of(store, id).is_some()) {
         return Err(
             "you are in a job that was handed off, and nothing would come back to it from another; \
@@ -365,7 +457,7 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
     let answer_to = match &input["answer_to"] {
         Value::Null => None,
         to if text(to, "sense").is_some() && text(to, "conversation_id").is_some() => {
-            Some(to.clone())
+            Some(answer_to(store, host, to)?)
         }
         _ => {
             return Err(
@@ -1056,19 +1148,25 @@ fn heard(history: &[Message], id: &str, n: u32) -> Option<bool> {
     answered_since(history, |text| text.contains(&mark))
 }
 
-type Running = HashMap<(PathBuf, String), Trust>;
+type Running = HashMap<(PathBuf, String), Vec<(CancelToken, Trust)>>;
 
-/// The trust of the turns running in this process, by their bundle's database and session.
+/// The turns running in this process and their trust, by their bundle's database and session.
 fn running_turns() -> MutexGuard<'static, Running> {
     static RUNNING: OnceLock<Mutex<Running>> = OnceLock::new();
     let running = RUNNING.get_or_init(Mutex::default);
     running.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether a turn runs in `session` that may hear what a job with `trust` says.
+/// Whether a turn runs in `session` that may hear what a job with `trust` says. One left behind for
+/// dead may never return, so it hears nothing.
 fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust) -> bool {
-    let turn = running_turns().get(&turn_key(arc, session)).copied();
-    turn.is_some_and(|turn| turn >= trust)
+    running_turns()
+        .get(&turn_key(arc, session))
+        .is_some_and(|turns| {
+            turns
+                .iter()
+                .any(|(turn, may)| *may >= trust && !turn.is_abandoned())
+        })
 }
 
 /// A running turn's hold on the news of the jobs its chat handed off, and on what its own job is
@@ -1077,6 +1175,7 @@ pub(crate) struct InTurn<'a> {
     arc: &'a ArcStore,
     redactor: &'a SecretRedactor,
     key: (PathBuf, String),
+    turn: CancelToken,
     trust: Trust,
 }
 
@@ -1085,14 +1184,20 @@ impl<'a> InTurn<'a> {
         arc: &'a ArcStore,
         redactor: &'a SecretRedactor,
         session: &str,
+        turn: &CancelToken,
         trust: Trust,
     ) -> Self {
         let key = turn_key(arc, session);
-        running_turns().insert(key.clone(), trust);
+        let running = (turn.clone(), trust);
+        running_turns()
+            .entry(key.clone())
+            .or_default()
+            .push(running);
         Self {
             arc,
             redactor,
             key,
+            turn: turn.clone(),
             trust,
         }
     }
@@ -1114,7 +1219,13 @@ impl<'a> InTurn<'a> {
 
 impl Drop for InTurn<'_> {
     fn drop(&mut self) {
-        running_turns().remove(&self.key);
+        let mut running = running_turns();
+        if let Some(turns) = running.get_mut(&self.key) {
+            turns.retain(|(turn, _)| !turn.shares_mailbox(&self.turn));
+            if turns.is_empty() {
+                running.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -1198,4 +1309,106 @@ fn asked_here(arc: &ArcStore, session: &str, trust: Trust) -> Vec<(String, HandO
         may.then_some((rec.id, job))
     });
     jobs.collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod turn_tests {
+    use super::*;
+
+    #[test]
+    fn an_older_turn_ending_leaves_the_newer_turn_to_hear_news() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let redactor = SecretRedactor::new();
+        let older = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Friend);
+        let newer = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Family);
+        drop(older);
+        assert!(turn_that_may_hear(&arc, "chat", Trust::Family));
+        drop(newer);
+        assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend));
+    }
+
+    #[test]
+    fn overlapping_turns_hold_only_news_they_may_hear() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let redactor = SecretRedactor::new();
+        let older = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Family);
+        let newer = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Friend);
+        let another = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Friend);
+        assert!(turn_that_may_hear(&arc, "chat", Trust::Family));
+        drop(older);
+        assert!(!turn_that_may_hear(&arc, "chat", Trust::Family));
+        assert!(turn_that_may_hear(&arc, "chat", Trust::Friend));
+        drop(newer);
+        assert!(turn_that_may_hear(&arc, "chat", Trust::Friend));
+        drop(another);
+        assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend));
+    }
+
+    #[test]
+    fn a_turn_left_behind_for_dead_holds_no_news() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let redactor = SecretRedactor::new();
+        let stuck = CancelToken::new();
+        let older = InTurn::begin(&arc, &redactor, "chat", &stuck, Trust::Family);
+        stuck.abandon();
+        assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend));
+        let newer = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Friend);
+        assert!(turn_that_may_hear(&arc, "chat", Trust::Friend));
+        assert!(!turn_that_may_hear(&arc, "chat", Trust::Family));
+        drop(newer);
+        assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend));
+        drop(older);
+        assert!(running_turns().get(&turn_key(&arc, "chat")).is_none());
+    }
+
+    #[test]
+    fn news_waits_for_the_remaining_turn_then_wakes_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let redactor = SecretRedactor::new();
+        let task = arc.wake_task("job".into(), "Job".into(), "Work".into(), "family", 1);
+        arc.put_record(
+            KIND_SCHEDULED_TASKS,
+            "job",
+            &serde_json::to_value(task).unwrap(),
+        )
+        .unwrap();
+        let mut job = HandOff {
+            asker: "chat".into(),
+            job: "Work".into(),
+            ..HandOff::default()
+        };
+        job.tell(Kind::Asks, "Which one?".into());
+        arc.put_record(KIND_HAND_OFFS, "job", &serde_json::to_value(&job).unwrap())
+            .unwrap();
+        let record = arc.list(KIND_HAND_OFFS).unwrap().pop().unwrap();
+        let mut row = Row {
+            id: "job".into(),
+            generation: record.generation,
+            kept: job.clone(),
+            job,
+            task: arc.get_scheduled_task("job").unwrap(),
+        };
+        let older = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Family);
+        let newer = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Family);
+        drop(older);
+        let mut scan = Scan::default();
+        wake(&arc, &mut row, 2, &mut scan).unwrap();
+        assert!(scan.fired.is_empty());
+        assert!(
+            newer
+                .news(&[])
+                .iter()
+                .any(|text| text.contains("Which one?"))
+        );
+        drop(newer);
+        wake(&arc, &mut row, 3, &mut scan).unwrap();
+        assert_eq!(scan.fired, ["wake-job-1"]);
+        let wake = arc.get_scheduled_task("wake-job-1").unwrap().unwrap();
+        assert!(wake.body.prompt.contains("Which one?"));
+    }
 }

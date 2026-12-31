@@ -1,0 +1,1 @@
+- A merged fix is released sooner. It used to wait for a build Mac twice: once while the release before it waited for its own, then again for itself. Now the first Mac that comes builds the newest merged change. Release numbers skip ahead, because they count changes.

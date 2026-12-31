@@ -15,7 +15,8 @@ import { shellCommandLooksUp } from "../repertoire/guardrails";
 import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelection } from "../repertoire/tools-base";
 import { withCode } from "../repertoire/tools-base";
 import { FLOW_TOOL_REFUSALS, SETTLE_CHECK_BACK_CADENCE } from "../repertoire/tools-flow";
-import { createKeepInTouch, offersMidTurnSpeech, type KeepInTouch } from "./keep-in-touch";
+import { heldCallsNotRun, heldCallsReminder, listHeldCalls, neverRan, NEVER_RAN_RESULT, type PausedHeldCalls } from "./held-calls";
+import { createKeepInTouch, isHeldWork, offersMidTurnSpeech, type KeepInTouch } from "./keep-in-touch";
 import { buildToolImagesMessage, canModelSeeToolImages, toolImagesNote, type ToolCallImages } from "./tool-images";
 import { digestJson, validateAdvertisedToolArguments } from "../repertoire/tool-arguments";
 import type { ApprovalContinuationClaim, ApprovalRecord, JsonObject } from "./approval-store";
@@ -114,9 +115,11 @@ import { readProviderLaneReadiness, recordProviderLaneReadiness, type ProviderRe
 import {
   coolDownProviderEntry,
   fallsBackOn,
+  chainMayRecoverSoon,
   firstReadyChainIndex,
   nextReadyChainIndex,
   noteProviderChainFailed,
+  waitsOnAPerson,
   noteProviderServed,
   providerFallbackChain,
   type ProviderChainEntry,
@@ -517,6 +520,8 @@ function createFinalOnlyTextBuffer(callbacks: ChannelCallbacks): HabitCallbackBu
 }
 
 export interface RunAgentOptions {
+  /** Set when this turn goes on after an approval: what the paused part of it passed on. `messages` counts back from the end of the history. */
+  pausedHeldCalls?: PausedHeldCalls;
   toolChoiceRequired?: boolean;
   /** Turn-local reads that must actually reach their handlers before any terminal response can complete. */
   requiredToolCalls?: {
@@ -610,6 +615,10 @@ export const STEP_BUDGET_EXTENSION = 4
 const DELIVERY_TOOLS = new Set(["report_failure", "speak", "surface", "send_message", "send_file", "mail_send", "teams_send_message"])
 /** 3: the butler-sanctuary lane, 2026-12-27, room for a mixed step and a badly filled-in try before the good one; guess, not measured. */
 const WRAP_UP_REPORT_TRIES = 3
+/** 3: this repo's #5267 lane, 2026-12-30, one step each to speak, to make a held call and to answer; reasoned, not measured. */
+const HELD_CALL_STEPS = 3
+/** 2: the same lane and day, copied from NO_TOOL_CALL_MAX_RETRIES, which bounds the same kind of empty reply; guess, not measured. */
+const HELD_ANSWER_MAX_RETRIES = 2
 const DELIVERIES_ONLY = "not executed: the step budget for this turn is used up, so only a report or a message still goes through. send that alone, without other calls beside it, or finish the turn."
 
 const STEP_BUDGET_REPORT_INSTRUCTION = "the step budget for this turn is used up: the last few steps brought nothing new. do not call any more work tools; none of the tool calls in your last message were executed. call settle now with a short progress report: what is done (with evidence from tool results above), what is still in flight, and what you will do next. say you can continue where you left off when the conversation resumes."
@@ -640,6 +649,8 @@ export interface ApprovalProposalRequest {
   actionClass: string
   /** Exact in-memory execution context used to classify this proposal. Never persisted. */
   liveToolContext?: ToolContext
+  /** Set when a call held in this turn hasn't run or an answer went back over one. Saved with the checkpoint. */
+  heldCalls?: PausedHeldCalls
 }
 
 export interface ApprovalCoordinator {
@@ -771,12 +782,14 @@ export async function resumeApprovalContinuation(options: ResumeApprovalContinua
   const outward = { value: "" }
   const callbacks = continuationCallbacks(options.callbacks, outward, options.deliver)
   await options.markContinuationAttempted()
+  const heldCalls = options.checkpoint.heldCalls
   const result = await options.runAgent(
     materialized.messages,
     callbacks,
     options.channel,
     options.signal,
-    currentOptions,
+    // The approved call and its result, 2 messages, follow the ones saved before it.
+    heldCalls ? { ...currentOptions, pausedHeldCalls: { ...heldCalls, messages: heldCalls.messages + 2 } } : currentOptions,
   )
   if (result.outcome === "suspended") {
     await options.completeContinuation()
@@ -1122,16 +1135,6 @@ function answerSaysItFailed(toolName: string, result: string): boolean {
   }
 }
 
-const NEVER_RAN = "not run:"
-
-/** A held call's answer in history. Nothing was tried, so it neither settles an earlier failed change nor leaves a new one owed. */
-function neverRan(text: string): string {
-  return `${NEVER_RAN} ${text.replace(/^rejected: /, "")}`
-}
-
-/** Results the runtime writes when it stops a call before the tool runs. Saved history holds the unmarked forms too. */
-const NEVER_RAN_RESULT = /^(?:not run:|invalid tool arguments:|rejected: this tool was not advertised for this channel;|blocked: [\s\S]*\. No tool side effects from this assistant message were executed\.)/
-
 function requiredToolResultSucceeded(name: string, content: string, args: Record<string, string>, validate?: (name: string, result: string, args: Record<string, string>) => boolean): boolean {
   if (toolResultIndicatesFailure(content)) return false
   return validate?.(name, content, args) ?? true
@@ -1307,16 +1310,29 @@ function claimsPrivateReturnQueued(answer: string | undefined): boolean {
     && /\b(private|inner|return|queued|later)\b/.test(normalized)
 }
 
+/** For a turn with no `ponder`, as every guest's is: nothing it says is queued will ever run, so it must answer now. */
+function nothingQueuedThisTurn(canAwait: boolean): string {
+  const wait = canAwait ? " or file await_condition if something has to happen first;" : ""
+  return `this turn can't queue private work, so nothing was queued. say what you can do for them now, or plainly that you can't do it;${wait} then settle without saying it is queued.`
+}
+
+/** "(or a, b)" from the ways to end this turn that it was really offered, or nothing when there are none. */
+function otherWaysToEnd(names: readonly string[], offered: ReadonlySet<string>, separator: string): string {
+  const usable = names.filter((name) => offered.has(name))
+  return usable.length > 0 ? ` (or ${usable.join(separator)})` : ""
+}
+
 function privateReturnMissingPonderError(input: {
   latestUserRequest: string
   answer: string | undefined
   sawPonder: boolean
-  guestTurn: boolean
+  /** What a turn with no `ponder` is told, or null for a turn that has it. */
+  withoutPonder: string | null
 }): string | null {
   if (input.sawPonder) return null
   if (!looksLikePrivateReturnRequest(input.latestUserRequest)) return null
   if (!claimsPrivateReturnQueued(input.answer)) return null
-  if (input.guestTurn) return "this turn can't queue private work, so nothing was queued. say what you can do for them now, or file await_condition if something has to happen first; then settle without saying it is queued."
+  if (input.withoutPonder !== null) return input.withoutPonder
   return "private-return acknowledgement claimed work was queued, but no ponder packet was created this turn. Call ponder(action=create, ...) first so the return has a packet, return obligation, and private-runtime wake; then settle with only a queued acknowledgement. If you cannot create the packet, ask a blocking clarification without saying it is queued."
 }
 
@@ -1409,13 +1425,15 @@ export function getSettleRetryError(
   currentObligation?: string | null,
   innerJob?: InnerJob,
   _sawExternalStateQuery?: boolean,
+  offersPonder = true,
 ): string | null {
   // Delegation adherence removed: the delegation decision is surfaced in the
   // system prompt as a suggestion. Hard-gating settle caused infinite
   // rejection loops where the agent couldn't respond to the user at all.
   // The agent is free to follow or ignore the delegation hint.
-  // 2. Pending obligation not addressed
-  if (innerJob?.obligationStatus === "pending" && !sawSendMessageSelf && !sawPonder) {
+  // 2. Pending obligation not addressed. The work is the agent's own, maybe nothing to do with this person, so a turn
+  // without ponder answers them: refused, it could only burn its steps and leave them with nothing.
+  if (offersPonder && innerJob?.obligationStatus === "pending" && !sawSendMessageSelf && !sawPonder) {
     return "you're still holding something from an earlier conversation -- someone is waiting for your answer. finish the thought first, or ponder to keep working on it privately.";
   }
   // 3. mustResolveBeforeHandoff + missing intent
@@ -1816,7 +1834,7 @@ function buildAuthFailureGuidance(provider: ProviderId, model: string, agentName
   return lines.join("\n")
 }
 
-type RunAgentResult = { usage?: UsageData; outcome: RunAgentOutcome; completion?: CompletionMetadata; suspension?: ApprovalSuspensionResult; error?: Error; errorClassification?: ProviderErrorClassification }
+type RunAgentResult = { usage?: UsageData; outcome: RunAgentOutcome; completion?: CompletionMetadata; suspension?: ApprovalSuspensionResult; error?: Error; errorClassification?: ProviderErrorClassification; askingAgainWontHelp?: boolean }
 
 /** The window in estimated tokens: the budget counts characters ÷ 4, so shrink it by what the provider measured those to be worth. */
 function budgetWindow(model: string): number {
@@ -1971,10 +1989,14 @@ async function runCountedTurn(
   const rebuildCurrentRuntime = (): Promise<ProviderRuntime> => chainIndex === 0
     ? getProviderRuntime(facing, owner)
     : getChainEntryRuntime(fallbackChain[chainIndex], owner);
+  // Read before the turn: a bench that ends while it runs still means the next ask may work.
+  let providerMayRecoverSoon = fallbackChain.length > 0 && chainMayRecoverSoon(fallbackRoot(), fallbackChain);
   const fallBackAfterTerminalError = async (error: Error, classification: ProviderErrorClassification): Promise<boolean> => {
     recordReadiness("failed", chainIndex === 0 ? error : undefined);
     if (fallbackChain.length === 0 || !fallsBackOn(classification)) return false;
     coolDownProviderEntry(fallbackRoot(), fallbackChain[chainIndex], classification, error);
+    // Read again: another chat may have benched an entry for an outage since this turn began.
+    if (!waitsOnAPerson(classification) || chainMayRecoverSoon(fallbackRoot(), fallbackChain)) providerMayRecoverSoon = true;
     const from = chainIndex;
     if (!await switchToChainEntry(from, nextReadyChainIndex(fallbackRoot(), fallbackChain, from), { classification, error })) return false;
     providerRuntime.resetTurnState(messages);
@@ -2181,6 +2203,13 @@ async function runCountedTurn(
   // a hard no-tool guard: a text-only "queued" acknowledgement is false unless
   // a ponder packet created the return obligation in this turn.
   let noToolCallRetries = 0;
+  // A turn without ponder can't do what the private-return refusal is for, and its wording match is loose ("later" is
+  // enough), so it is told once and never on the last step: after that the person gets the answer as written.
+  let toldNothingQueued = false;
+  const privateReturnRefusal = (answer: string, withoutPonder: string | null): string | null =>
+    withoutPonder !== null && (toldNothingQueued || stepReportIteration !== null)
+      ? null
+      : privateReturnMissingPonderError({ latestUserRequest: latestUserMessageText(messages), answer, sawPonder, withoutPonder })
   const NO_TOOL_CALL_MAX_RETRIES = 2;
   let unresolvedHistoricalEffects: HistoricalFailedEffect[] = [];
   let historicalToolFailureRetries = 0;
@@ -2294,6 +2323,61 @@ async function runCountedTurn(
     if (searchLeftUnused) return FLOW_TOOL_REFUSALS.settleSearchedWithoutReport
     return reportNudge === "search" ? FLOW_TOOL_REFUSALS.answerSaysNoTool : FLOW_TOOL_REFUSALS.settleBlockedWithoutReport
   }
+  // The holds the agent has already been told about.
+  const heldCallsAsked = new WeakSet<object>()
+  const heldCallsFrom = Math.max(0, messages.length - (options?.pausedHeldCalls?.messages ?? 0))
+  const heldCallsOwed = () => heldCallsNotRun(messages.slice(heldCallsFrom))
+  // An answer went back over a held call. Until another ends the turn, or a speak comes after the last piece of work, the person
+  // has been told nothing that takes its place.
+  let heldAnswerWentBack = options?.pausedHeldCalls?.answerOwed ?? false
+  let spokeAfterWork = false
+  let heldAnswerRetries = 0
+  // A draft from before a held call was dealt with may be untrue by the time another answer comes, so it never replaces one.
+  let callsWereHeld = options?.pausedHeldCalls !== undefined
+  let noteEchoAsked = false
+  const dropDraftFromBeforeHold = (): void => { if (callsWereHeld) lastRealDraft = null }
+  /** With no draft left to send instead, a reply that talks about the runtime's note goes back once. An honest one can be sent again. */
+  const noteEchoNudge = (answer: string): string | null => {
+    if (!heldAnswerWentBack || noteEchoAsked || lastRealDraft !== null || stepReportIteration !== null || !GATE_NOTE_ECHO.test(answer)) return null
+    noteEchoAsked = true
+    spokeAfterWork = false
+    leaveRoomToAnswer()
+    return FLOW_TOOL_REFUSALS.answerEchoesNote
+  }
+  const heldAnswerOwed = (): boolean => heldAnswerWentBack && !spokeAfterWork
+  // Asking mustn't cost the turn its answer: it leaves room to make the call and to answer, however late the turn is.
+  const leaveRoomToAnswer = (): void => { stepBudget = Math.max(stepBudget, providerIterations + HELD_CALL_STEPS) }
+  /** Why a turn about to end goes back while calls held in it never ran, or null. The last progress report can't go back. */
+  const heldCallNudge = (ending: "answer" | "silence"): string | null => {
+    const calls = stepReportIteration === null ? heldCallsReminder(heldCallsOwed(), heldCallsAsked) : null
+    if (!calls) return null
+    if (ending === "answer") {
+      heldAnswerWentBack = true
+      spokeAfterWork = false
+    }
+    leaveRoomToAnswer()
+    return FLOW_TOOL_REFUSALS.heldCallsNotRun(calls, ending)
+  }
+  /** Why a turn can't end in silence yet, or null. */
+  const silentEndNudge = (): string | null => {
+    if (!heldAnswerOwed()) return heldCallNudge("silence")
+    if (stepReportIteration !== null || heldAnswerRetries >= HELD_ANSWER_MAX_RETRIES) return null
+    heldAnswerRetries += 1
+    leaveRoomToAnswer()
+    emitNervesEvent({ level: "warn", component: "engine", event: "engine.held_answer_still_owed", message: "turn about to end in silence after its answer went back; asking for one", meta: { attempt: heldAnswerRetries, cap: HELD_ANSWER_MAX_RETRIES } })
+    return FLOW_TOOL_REFUSALS.heldAnswerStillOwed
+  }
+  /** Ends a turn that gave no answer it could send after its first went back. The draft may be untrue, so it never goes out in place of one. */
+  const endWithoutHeldAnswer = (): void => {
+    const blockedAnswer = "I stopped before I'd finished, so what you asked for may not be done."
+    emitNervesEvent({ level: "error", component: "engine", event: "engine.held_answer_never_came", message: "the agent gave no answer after its first went back; telling the person the work may not be done", meta: { attempts: heldAnswerRetries } })
+    callbacks.onClearText?.()
+    pushGenerated({ role: "assistant", content: blockedAnswer })
+    callbacks.onTextChunk(blockedAnswer)
+    completion = { answer: blockedAnswer, intent: "blocked" }
+    outcome = "blocked"
+    done = true
+  }
   // The tools this step offered, so a whole-batch rejection can carry the step-budget note too.
   let budgetNoteToolNames: ReadonlySet<string> = new Set()
   const refusalResults = (assistant: OpenAI.ChatCompletionAssistantMessageParam, reasons: string[]): OpenAI.ChatCompletionToolMessageParam[] => {
@@ -2326,7 +2410,11 @@ async function runCountedTurn(
       : null;
   };
   const queueRequiredCorrection = (assistant: OpenAI.ChatCompletionAssistantMessageParam, message: string, limitContext: string): void => {
-    if (budgetExhausted()) throw new Error(`provider iteration limit exhausted at response ${stepBudget} ${limitContext}`)
+    if (budgetExhausted()) {
+      // The answer that went back could have gone out, so asking about it never ends the turn in an error.
+      if (heldAnswerWentBack) return endWithoutHeldAnswer()
+      throw new Error(`provider iteration limit exhausted at response ${stepBudget} ${limitContext}`)
+    }
     // A rejected tool call (settle, a terminal tool) is answered by its own tool result, so the agent reads why and corrects course.
     if (assistant.tool_calls?.length) rejectToolBatch(assistant, assistant.tool_calls.map(() => message))
     else rejectAttempt(assistant, [{ role: "user", content: message }])
@@ -2508,6 +2596,10 @@ async function runCountedTurn(
       ? []
       : ordinaryActiveTools;
     const candidateToolNames = new Set(candidateActiveTools.map((tool) => tool.function.name))
+    const offersPonder = candidateToolNames.has("ponder")
+    // await_condition usually waits behind find_tools, but calling it by name works, so ask the full list.
+    const nothingQueued = nothingQueuedThisTurn(scopedOrdinaryActiveTools.some((tool) => tool.function.name === "await_condition"))
+    const withoutPonder = offersPonder ? null : nothingQueued
     turnTally.offer(candidateActiveTools, deferralPool, ordinaryDefinitionsByName)
     budgetNoteToolNames = candidateToolNames
     const unadvertisedRequiredTool = requiredToolCallNames.find((name) => !candidateToolNames.has(name))
@@ -2581,7 +2673,11 @@ async function runCountedTurn(
       // Sent with each request while it holds and never kept, so the history has no stale word about a server.
       const toolServerNote = toolServers.note(ordinaryDefinitionsByName)
       if (toolServerNote) attemptMessages.push({ role: "user", content: toolServerNote })
-      if (rejectedAttempt.length > 0 || canonicalBudget.status !== "within_budget" || replayedReasoningDropped || toolServerNote || toolServerNoteSent) providerRuntime.resetTurnState(attemptMessages)
+      // The last report can't go back, so each request for it names every held call that hasn't run, asked about before or not. A
+      // report_failure filed first drops the instruction that came with the stop.
+      const heldAtLastReport = stepReportIteration === null ? [] : heldCallsOwed()
+      if (heldAtLastReport.length > 0) attemptMessages.push({ role: "user", content: FLOW_TOOL_REFUSALS.heldCallsAtLastReport(listHeldCalls(heldAtLastReport)) })
+      if (rejectedAttempt.length > 0 || canonicalBudget.status !== "within_budget" || replayedReasoningDropped || toolServerNote || toolServerNoteSent || heldAtLastReport.length > 0) providerRuntime.resetTurnState(attemptMessages)
       const turnCallbackBufferRef: { current: HabitCallbackBuffer | null } = { current: null };
       const callProviderTurn = async (): Promise<TurnResult> => {
         callbacks.onModelStart();
@@ -2760,6 +2856,11 @@ async function runCountedTurn(
         }
         const settledReport = reports || (result.toolCalls.length === 1 && result.toolCalls[0].name === stepReportTool)
         if (providerIterations > stepReportIteration || (result.toolCalls.length > 0 && !settledReport)) {
+          if (heldAnswerWentBack) {
+            turnCallbackBufferRef.current?.discard()
+            endWithoutHeldAnswer()
+            continue
+          }
           throw new Error(`provider iteration limit exhausted at response ${providerIterations} before the progress report settled`)
         }
       }
@@ -2825,7 +2926,11 @@ async function runCountedTurn(
       if (printedCall) {
         streamCallbackBuffer?.discard();
         callbacks.onClearText?.();
-        if (noToolCallRetries >= NO_TOOL_CALL_MAX_RETRIES) throw new Error("the model kept writing its tool calls out as text instead of making them")
+        if (noToolCallRetries >= NO_TOOL_CALL_MAX_RETRIES) {
+          if (!heldAnswerWentBack) throw new Error("the model kept writing its tool calls out as text instead of making them")
+          endWithoutHeldAnswer();
+          continue;
+        }
         noToolCallRetries++;
         // A provider refuses an assistant message with nothing in it.
         if (!msg.content && !msg.tool_calls) msg.content = "(nothing was sent)";
@@ -2892,12 +2997,7 @@ async function runCountedTurn(
         && stripThinkBlocksForViolationCheck(result.content).length === 0
         && result.content.length > 0;
       const privateReturnTextAckRetryError = !result.toolCalls.length
-        ? privateReturnMissingPonderError({
-            latestUserRequest: latestUserMessageText(messages),
-            answer: stripThinkBlocksForViolationCheck(result.content),
-            sawPonder,
-            guestTurn,
-          })
+        ? privateReturnRefusal(stripThinkBlocksForViolationCheck(result.content), withoutPonder)
         : null;
 
       if (!result.toolCalls.length) {
@@ -2963,7 +3063,8 @@ async function runCountedTurn(
           emitNervesEvent({ level: "warn", component: "engine", event: "engine.required_tool_answer_rejected", message: "unsupported terminal answer rejected after required reads", meta: { answerLength: String(msg.content ?? "").length } })
           continue
         }
-        if (privateReturnTextAckRetryError) {
+        if (privateReturnTextAckRetryError && (offersPonder || noToolCallRetries < NO_TOOL_CALL_MAX_RETRIES)) {
+          toldNothingQueued ||= !offersPonder
           streamCallbackBuffer?.discard();
           callbacks.onClearText?.();
           if (noToolCallRetries < NO_TOOL_CALL_MAX_RETRIES) {
@@ -2984,7 +3085,9 @@ async function runCountedTurn(
             });
             rejectAttempt(msg, [{
               role: "user",
-              content: `${privateReturnTextAckRetryError} Emit the ponder(action=create, ...) tool call now, or ask a blocking clarification without saying the private work is queued.`,
+              content: offersPonder
+                ? `${privateReturnTextAckRetryError} Emit the ponder(action=create, ...) tool call now, or ask a blocking clarification without saying the private work is queued.`
+                : privateReturnTextAckRetryError,
             }]);
             continue;
           }
@@ -3035,13 +3138,28 @@ async function runCountedTurn(
             content: isPrivateRuntimeChannel
               ? augmentedToolContext?.noSend === true
                 ? "no tool was called this turn. this is an immutable no-send turn; call rest now without creating a continuation."
-                : "no tool was called this turn. you must end every turn by calling rest (or surface, ponder, observe). emit the tool call now."
-              : "no tool was called this turn. you must end every turn by calling settle with your answer (or ponder/observe). emit the tool call now.",
+                : `no tool was called this turn. you must end every turn by calling rest${otherWaysToEnd(["surface", "ponder"], activeToolNames, ", ")}. emit the tool call now.`
+              : `no tool was called this turn. you must end every turn by calling settle with your answer${otherWaysToEnd(["ponder", "observe"], activeToolNames, "/")}. emit the tool call now.`,
           }]);
           continue;
         }
         // A plain-text reply reaches the person just as a settle answer does, so the answer gates hold it too.
         const textAnswer = isPrivateRuntimeChannel ? "" : stripThinkBlocksForViolationCheck(result.content).trim()
+        // An empty reply ends the turn too, and what the agent said before it stands.
+        const textHeldNudge = isPrivateRuntimeChannel ? null : textAnswer ? heldCallNudge("answer") ?? noteEchoNudge(textAnswer) : silentEndNudge()
+        if (textHeldNudge) {
+          // A provider refuses an assistant message with nothing in it.
+          if (!msg.content) msg.content = "(nothing was sent)"
+          streamCallbackBuffer?.discard();
+          callbacks.onClearText?.();
+          rejectAttempt(msg, [{ role: "user", content: textAnswer ? privateGateNote(textHeldNudge) : textHeldNudge }]);
+          continue;
+        }
+        if (!textAnswer && heldAnswerOwed()) {
+          streamCallbackBuffer?.discard();
+          endWithoutHeldAnswer();
+          continue;
+        }
         const textVerdict = textAnswer ? answerGateVerdict(textAnswer) : null
         if (textVerdict?.error) {
           streamCallbackBuffer?.discard();
@@ -3322,27 +3440,25 @@ async function runCountedTurn(
           // The provider finalizer has already established a top-level string
           // answer before ordinary settle handling reaches this point.
           const deliveredAnswer = answer as string
+          // Before the other gates: they keep the draft they turn down as one that may still go out, and this one may be untrue.
+          const skipsHeldCalls = heldCallNudge("answer") ?? noteEchoNudge(deliveredAnswer)
           // Never spend the last provider iteration on this optional retry: delivering the recap beats delivering nothing.
-          const contentMismatch = sawSettleContentMismatch || providerIterations >= stepBudget - 1 ? null : settleContentMismatchError(msg.content, deliveredAnswer)
+          const contentMismatch = skipsHeldCalls !== null || sawSettleContentMismatch || providerIterations >= stepBudget - 1 ? null : settleContentMismatchError(msg.content, deliveredAnswer)
           if (contentMismatch) {
             sawSettleContentMismatch = true
             emitNervesEvent({ level: "warn", component: "engine", event: "engine.settle_content_mismatch", message: "settle answer differs from the reply text written beside it; asking once for the reply as the answer", meta: { answerLength: deliveredAnswer.length, contentLength: (msg.content as string).length } })
           }
-          const { error: answerGateError, replacement } = answerGateVerdict(deliveredAnswer, intent)
+          const { error: answerGateError, replacement } = skipsHeldCalls === null ? answerGateVerdict(deliveredAnswer, intent) : { error: null, replacement: null }
           // A gap with no report ends at a polite no and fails the same way next time (#1660), so a blocked settle with
           // report_failure on offer and unused is asked once, and only while there are iterations left to file it: a reply beats none.
           // A settle straight after a tool search that led to nothing is the same gap, even when it calls the polite no complete.
-          const blockedWithoutReport = contentMismatch ? null : unfiledReportNudge(deliveredAnswer, intent, scopedOrdinaryActiveTools)
-          const retryError = contentMismatch
+          const blockedWithoutReport = contentMismatch || skipsHeldCalls ? null : unfiledReportNudge(deliveredAnswer, intent, scopedOrdinaryActiveTools)
+          const retryError = skipsHeldCalls
+            ?? contentMismatch
             ?? blockedWithoutReport
             ?? answerGateError
             ?? privateReturnAckLeakError(deliveredAnswer, privateReturnHeldTokens)
-            ?? privateReturnMissingPonderError({
-              latestUserRequest: latestUserMessageText(messages),
-              answer: deliveredAnswer,
-              sawPonder,
-              guestTurn,
-            })
+            ?? privateReturnRefusal(deliveredAnswer, withoutPonder)
             ?? getSettleRetryError(
               mustResolveBeforeHandoffActive,
               intent,
@@ -3352,10 +3468,12 @@ async function runCountedTurn(
               sawPonder,
               sawQuerySession,
               options?.currentObligation ?? null,
-              // A guest's turn can't take up what I still hold, so it isn't kept from answering for it.
-              guestTurn ? undefined : options?.activeWorkFrame?.inner?.job,
+              options?.activeWorkFrame?.inner?.job,
               sawExternalStateQuery,
+              // This step's tools: the last step offers only settle, so nobody could act on being told to ponder there.
+              activeToolNames.has("ponder"),
             )
+          toldNothingQueued ||= retryError === nothingQueued
           const validDirectReply = mustResolveBeforeHandoffActive && intent === "direct_reply" && sawSteeringFollowUp;
 
           // A check-back is filed only once every gate has passed, through await_condition itself, so it is bound and
@@ -3418,6 +3536,7 @@ async function runCountedTurn(
               continue
             }
             callbacks.onToolEnd("settle", summarizeArgs("settle", settleArgs, toolSelection), true);
+            heldAnswerWentBack = false
             completion = {
               answer: finalAnswer,
               intent: validDirectReply ? "direct_reply" : intent === "blocked" ? "blocked" : "complete",
@@ -3456,6 +3575,17 @@ async function runCountedTurn(
           let reason: string | undefined;
           if (typeof observeArgs?.reason === "string") reason = observeArgs.reason;
           callbacks.onToolStart("observe", observeArgs);
+          const observeHeldNudge = silentEndNudge()
+          if (observeHeldNudge) {
+            callbacks.onToolEnd("observe", summarizeArgs("observe", observeArgs, toolSelection), false);
+            rejectToolBatch(msg, [observeHeldNudge]);
+            continue;
+          }
+          if (heldAnswerOwed()) {
+            callbacks.onToolEnd("observe", summarizeArgs("observe", observeArgs, toolSelection), false);
+            endWithoutHeldAnswer();
+            continue;
+          }
           emitNervesEvent({
             component: "engine",
             event: "engine.observe",
@@ -3592,7 +3722,7 @@ async function runCountedTurn(
           if (forcingHistoricalEffect && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
             refusals.set(entry.call, { reason: "inadmissible", text: "this turn is retrying an unresolved historical effect, and these mutation arguments do not match it. Read current state or retry the exact failed effect." })
           } else if (entry.call.name === "send_message" && args.friendId === "self" && !isPrivateRuntimeChannel && looksLikePrivateReturnRequest(latestUserMessageText(messages))) {
-            refusals.set(entry.call, { reason: "inadmissible", text: "private-return requests must use ponder, not send_message(friendId=self). Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued." })
+            refusals.set(entry.call, { reason: "inadmissible", text: !activeToolNames.has("ponder") ? nothingQueued : "private-return requests must use ponder, not send_message(friendId=self). Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued." })
           } else if (entry.call.name !== "speak" && entry.call.name !== "ponder") {
             const loop = detectToolLoop(toolLoopState, entry.call.name, args)
             if (loop.stuck) {
@@ -3612,7 +3742,10 @@ async function runCountedTurn(
           const reason = keepInTouchHold.kind === "ack"
             ? FLOW_TOOL_REFUSALS.speakFirstAck(Math.round(keepInTouchHold.quietMs / 1000))
             : FLOW_TOOL_REFUSALS.speakFirstUpdate(Math.round(keepInTouchHold.quietMs / 60_000))
-          rejectRefused(msg, refusalTexts(refusals.size ? reason.replace("make these calls again", "resend only the calls that weren't refused") : reason))
+          callsWereHeld = true
+          dropDraftFromBeforeHold()
+          // Kept, so the agent can still see after it speaks that these calls were held and never ran.
+          keepRefusedToolBatch(msg, refusalTexts(refusals.size ? reason.replace("make these calls again", "resend only the calls that weren't refused") : neverRan(reason)))
           continue
         }
         const approvalCalls = await Promise.all(validCalls.map(async (entry) => {
@@ -3675,6 +3808,11 @@ async function runCountedTurn(
             policyId: protectedCall.policy.policyId,
             actionClass: protectedCall.policy.actionClass,
             liveToolContext: augmentedToolContext,
+            // Counted as preCallMessages is, without the system prompt.
+            // The approved call runs after anything the agent has said, so an answer that went back is owed again.
+            ...(heldAnswerWentBack || heldCallsOwed().length > 0
+              ? { heldCalls: { messages: messages.slice(heldCallsFrom).filter((message) => message.role !== "system").length, answerOwed: heldAnswerWentBack } }
+              : {}),
           })
           pushGenerated(msg)
           suspension = {
@@ -3803,6 +3941,7 @@ async function runCountedTurn(
               continue;
             }
             keepInTouch?.spoke();
+            spokeAfterWork = true
             callbacks.onToolEnd("speak", argSummary, true);
             const ack = withBudgetNote("(spoken)", isLastCall(tc), candidateToolNames);
             pushGenerated({ role: "tool", tool_call_id: tc.id, content: ack });
@@ -4032,6 +4171,10 @@ async function runCountedTurn(
           }
           if (invoked && requiredToolCallNames.includes(tc.name) && !options?.requiredToolCalls?.requireSuccessfulResults) dispatchedRequiredToolCalls.add(tc.name);
           turnToolRecords.push({ name: tc.name, args, result: toolResult });
+          if (isHeldWork(tc.name)) {
+            spokeAfterWork = false
+            dropDraftFromBeforeHold()
+          }
           searchLeftUnused = false;
           for (const saved of surfacesReachedLater(turnToolRecords)) {
             try { withdrawDeferredReturn(getAgentName(), saved.friendId, saved.content) } catch { /* a stale saved copy only repeats the news */ }
@@ -4138,11 +4281,13 @@ async function runCountedTurn(
     message: "runAgent turn completed",
     meta: { done, sawPonder, sawQuerySession, sawBridgeManage },
   });
+  const askingAgainWontHelp = terminalErrorClassification !== undefined && waitsOnAPerson(terminalErrorClassification) && !providerMayRecoverSoon
   return {
     usage: lastUsage,
     outcome,
     completion,
     ...(suspension ? { suspension } : {}),
     ...(terminalError ? { error: terminalError, errorClassification: terminalErrorClassification } : {}),
+    ...(askingAgainWontHelp ? { askingAgainWontHelp } : {}),
   };
 }

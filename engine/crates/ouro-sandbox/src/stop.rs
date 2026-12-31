@@ -222,7 +222,7 @@ impl Foreground {
         prepared: impl FnOnce(&windows_spawn::SuspendedChild),
     ) -> Result<(Child, Self), SandboxError> {
         let (suspended, job, observer) =
-            crate::windows::prepare_foreground(&launch.command, _cancel, deadline)
+            crate::windows::prepare_foreground(launch, _cancel, deadline)
                 .map_err(|e| SandboxError::Spawn(e.to_string()))?;
         prepared(&suspended);
         // A slow observer must not hold the process-wide shutdown lock.

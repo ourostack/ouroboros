@@ -194,6 +194,7 @@ impl Request {
             created_at_ms: Some(now_ms),
             trust: Some(ctx.trust.as_str().into()),
             machine_id: store.machine(),
+            peer_warnings: Default::default(),
         };
         let monitor = JobMonitor {
             job_id: job_id.to_string(),

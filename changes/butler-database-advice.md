@@ -1,0 +1,1 @@
+When `ouro-v2 up` can't open an agent's database, it now says where the database is and how to put a good copy in its place without losing the old one. It used to suggest another `--addr`, which can't help; that fix now shows only when the address is the problem.

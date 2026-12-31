@@ -16,6 +16,7 @@ pub mod protocol;
 mod retired;
 pub mod testing;
 pub mod transport;
+pub mod upload;
 pub mod waiting;
 
 pub use client::{ClientConfig, ClientError, ReconnectPolicy, SenseClient, SenseHandler, now_ms};
@@ -25,6 +26,7 @@ pub use ouro_core::telemetry::{self, MemorySink, NullSink, TelemetrySink};
 pub use ouro_core::turn::{read_local_machine_id, read_local_machine_name};
 pub use protocol::*;
 pub use retired::{RETIRED_DIDS, current_did, past_dids};
+pub use upload::UploadTimes;
 
 /// Generates `bytes` of OS-CSPRNG randomness encoded as lowercase hex (for nonces and tokens).
 pub fn random_token_hex(bytes: usize) -> String {

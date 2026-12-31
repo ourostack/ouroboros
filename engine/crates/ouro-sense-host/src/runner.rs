@@ -261,6 +261,23 @@ pub struct FrictionNote {
     pub evidence: String,
 }
 
+/// Someone no person has vouched for, who wrote and may be known all the same.
+#[derive(Debug, Clone, Copy)]
+pub struct Unplaced<'a> {
+    pub sense: &'a str,
+    pub conversation_id: &'a str,
+    /// The session `peek_session` shows their message in.
+    pub session: &'a str,
+    /// The number or email they wrote from.
+    pub address: &'a str,
+    /// What the family member's contacts say of it.
+    pub saved: Option<&'a str>,
+    /// The friend record that has it, which says nothing of who they are.
+    pub record: Option<&'a str>,
+    /// Whether that record was only made from being in a group together.
+    pub from_a_group: bool,
+}
+
 /// The chat's replies since this particular line was handed over, oldest first.
 pub struct Omission<'a> {
     pub line: Handed<'a>,
@@ -303,6 +320,12 @@ pub trait TurnRunner: Send + Sync {
     /// when the runner stops first, which leaves the turn for the next start.
     fn wait_ready(&self) -> bool {
         true
+    }
+
+    /// Whether the turn for `key` would go on from what an earlier attempt saved, without being
+    /// shown its message again or what the host puts before it.
+    fn goes_on(&self, _session: &str, _key: &str) -> Result<bool, String> {
+        Ok(false)
     }
 
     /// A durable runner can confirm a prior send when a restart separated the turn's
@@ -416,6 +439,13 @@ pub trait TurnRunner: Send + Sync {
     /// Other runners keep their independent per-line outcomes, including retries.
     fn omission_batcher(&self) -> Option<&dyn OmissionBatcher> {
         None
+    }
+
+    /// Someone wrote and got no turn, though the agent's family member may well know them. Called
+    /// for each of their messages: a runner that can wakes the agent once for each person, to ask
+    /// who they are.
+    fn unplaced(&self, _who: &Unplaced<'_>) -> Result<(), String> {
+        Ok(())
     }
 
     /// Records `note` where the agent's `report_friction` tool writes. A runner with no friction

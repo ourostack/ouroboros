@@ -647,6 +647,37 @@ fn low_trust_cannot_approve() {
 }
 
 #[test]
+fn a_friend_can_take_back_a_call_only_the_owner_can_approve() {
+    let mut runner = approval_runner();
+    Arc::get_mut(&mut runner).unwrap().run = Box::new(|_, _| {
+        TurnReply::NeedsApproval(ApprovalPrompt {
+            checkpoint_id: "cp1".into(),
+            digest: "dig1".into(),
+            summary: "Pay Robin".into(),
+            min_trust: Trust::Own,
+            expires_at_ms: u64::MAX,
+        })
+    });
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    let bob = |key: &str, text: &str| inbound("chat-dm", "c1", "bob-ext", key, text);
+    for (n, (key, text, said)) in [
+        ("f1", "pay Robin", "Family trust or higher"),
+        ("f2", "1", "higher trust"),
+        ("f3", "2", "approved=false"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        client.send_inbound(&bob(key, text)).unwrap();
+        wait_for(said, || rec.texts().len() == n + 1);
+        assert!(rec.texts()[n].contains(said), "{:?}", rec.texts());
+        assert!(rig.host.wait_idle(T));
+    }
+    client.shutdown();
+}
+
+#[test]
 fn streams_always_finish_even_when_the_turn_fails() {
     let rig = rig_with(
         FnRunner::new(|req, on_delta| {
@@ -2164,6 +2195,164 @@ fn ffmpeg_is_looked_for_when_a_file_comes_not_only_at_the_start() {
     client.shutdown();
 }
 
+fn peer_binding() -> SenseBinding {
+    SenseBinding::new(
+        "a2a",
+        "tok-a2a",
+        vec![TransportBinding {
+            transport: "a2a".into(),
+            trust_ceiling: Trust::Family,
+        }],
+        true,
+    )
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_photos_follow_each_peer_message_once_and_ordinary_pictures_do_not_wait() {
+    use ouro_sense_host::preview::Ffmpeg;
+    static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static PROGRAM: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s = seen.clone();
+    let runner = FnRunner::new(move |req, _| {
+        let pictures: Vec<_> = req.media.iter().map(|m| m.mime.clone()).collect();
+        s.lock().unwrap().push((req.text.clone(), pictures));
+        TurnReply::Text("ok".into())
+    });
+    let rig = rig_with(runner, |cfg| {
+        cfg.senses.push(peer_binding());
+        cfg.media.set_up_retry = Duration::from_millis(20);
+        cfg.media.get_ffmpeg = Some(|| Err("no network".into()));
+        cfg.media.basic_ffmpeg = Some(|| {
+            Ok(Ffmpeg {
+                ffmpeg: "/old/ffmpeg".into(),
+                ffprobe: "/old/ffprobe".into(),
+                timeout: T,
+            })
+        });
+        cfg.media.ffmpeg = || {
+            if !READY.load(Ordering::SeqCst) {
+                return Err("ffmpeg 6.1 is too old".into());
+            }
+            let program = PROGRAM.get().unwrap();
+            Ok(Ffmpeg {
+                ffmpeg: program.clone(),
+                ffprobe: program.clone(),
+                timeout: T,
+            })
+        };
+    });
+    rig.host.get_ready_for_files();
+    wait_for("photo setup before the first attachment", || {
+        rig.host
+            .photo_setup()
+            .is_some_and(|state| state.failure.as_deref() == Some("no network"))
+    });
+    let (client, _rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    let peer = "did:key:butler";
+    let mut p = inbound("a2a", peer, peer, "a2a:first", "look");
+    p.transport_meta = json!({"peer": true});
+    for (name, mime, bytes) in [
+        ("phone", "image/heic", &b"\0\0\0\x18ftypheic\0\0\0\0"[..]),
+        ("small", "image/png", &b"\x89PNG\r\n\x1a\n"[..]),
+        (
+            "video",
+            "video/quicktime",
+            &b"\0\0\0\x18ftypqt  \0\0\0\0"[..],
+        ),
+    ] {
+        let path = rig.dir.path().join("staging").join(name);
+        std::fs::write(&path, bytes).unwrap();
+        p.attachments.push(AttachmentRef {
+            handle: format!("attachment:a2a:{name}"),
+            mime: mime.into(),
+            bytes: bytes.len() as u64,
+            name: None,
+            path: Some(path.to_string_lossy().into()),
+        });
+    }
+    client.send_inbound(&p).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let first = seen.lock().unwrap()[0].clone();
+    assert!(
+        first.0.contains("[image:") && first.0.contains("will follow"),
+        "{first:?}"
+    );
+    assert_eq!(first.1, ["image/png"]);
+    // The older pair was used right away for the video. This stand-in can't run.
+    assert!(first.0.contains("ffprobe could not start"), "{first:?}");
+    // A2A uses the same handle when a different message carries identical bytes.
+    p.attachments.truncate(1);
+    p.idempotency_key = "a2a:second".into();
+    client.send_inbound(&p).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert!(client.send_inbound(&p).unwrap().duplicate);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    let stand_in = crate::transcribe::script(
+        rig.dir.path(),
+        "ffmpeg",
+        r#"for a; do last=$a; done; printf '\377\330\377\331' > "$last""#,
+    );
+    PROGRAM.set(stand_in).unwrap();
+    READY.store(true, Ordering::SeqCst);
+    wait_for("both delayed photos", || seen.lock().unwrap().len() == 4);
+    assert!(rig.host.wait_idle(T));
+    for late in &seen.lock().unwrap()[2..] {
+        assert!(late.0.contains("image they sent earlier"), "{late:?}");
+        assert_eq!(late.1, ["image/jpeg"]);
+    }
+    p.idempotency_key = "a2a:ready".into();
+    client.send_inbound(&p).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let ready = seen.lock().unwrap()[4].clone();
+    assert!(!ready.0.contains("will follow"), "{ready:?}");
+    assert_eq!(ready.1, ["image/jpeg"]);
+    assert!(rig.host.photo_setup().unwrap().missing.is_none());
+    client.shutdown();
+}
+
+fn peer_video(rig: &Rig, id: &str) -> InboundParams {
+    let peer = "did:key:butler";
+    let path = rig.dir.path().join("staging/a.mov");
+    let bytes = b"\0\0\0\x18ftypqt  \0\0\0\0";
+    std::fs::write(&path, bytes).unwrap();
+    let mut p = inbound("a2a", peer, peer, &format!("a2a:mid:{peer}:{id}"), "look");
+    p.transport_meta = json!({"peer": true, "binding_id": id});
+    p.attachments = vec![AttachmentRef {
+        handle: "attachment:a2a:movie".into(),
+        mime: "video/quicktime".into(),
+        bytes: bytes.len() as u64,
+        name: None,
+        path: Some(path.to_string_lossy().into()),
+    }];
+    p
+}
+
+#[test]
+fn replay_keeps_a_peers_old_video_follow_up_with_its_original_message() {
+    let heard = Arc::new(NamedTranscriber::default());
+    let rig = rig_with(echo_runner(), |cfg| {
+        cfg.senses.push(peer_binding());
+        cfg.media.transcriber = Some(heard.clone());
+    });
+    let mut old = peer_video(&rig, "first");
+    journal_turn(&rig, "a2a", &old);
+    old.idempotency_key = format!("heard:{}", old.attachments[0].handle);
+    old.transport_meta["late_transcript"] = json!(true);
+    journal_turn(&rig, "a2a", &old);
+    let (client, rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    wait_for("the original and its follow-up", || rec.texts().len() == 2);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(heard.0.lock().unwrap().len(), 1);
+    client.send_inbound(&peer_video(&rig, "second")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(heard.0.lock().unwrap().len(), 2);
+    client.shutdown();
+}
+
 #[test]
 fn a_video_sent_while_ffmpeg_is_still_coming_is_opened_once_it_is_there() {
     static HERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2174,6 +2363,7 @@ fn a_video_sent_while_ffmpeg_is_still_coming_is_opened_once_it_is_there() {
         TurnReply::Text("ok".into())
     });
     let rig = rig_with(runner, |cfg| {
+        cfg.senses.push(peer_binding());
         cfg.media.transcriber = Some(Arc::new(NamedTranscriber::default()));
         cfg.media.set_up_retry = Duration::from_millis(20);
         cfg.media.get_ffmpeg = Some(|| {
@@ -2191,19 +2381,9 @@ fn a_video_sent_while_ffmpeg_is_still_coming_is_opened_once_it_is_there() {
             })
         };
     });
-    let (client, _rec) = connected(&rig, text_caps());
-    let mov = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/IMG_0524.mov");
-    let path = rig.dir.path().join("staging/a.mov");
-    let bytes = std::fs::copy(mov, &path).unwrap();
-    let mut p = dm("v1", "look");
-    p.attachments = vec![AttachmentRef {
-        handle: "attachment:chat-dm:v1".into(),
-        mime: "video/quicktime".into(),
-        bytes,
-        name: None,
-        path: Some(path.to_string_lossy().into()),
-    }];
-    client.send_inbound(&p).unwrap();
+    let (client, _rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    client.send_inbound(&peer_video(&rig, "v1")).unwrap();
     assert!(rig.host.wait_idle(T));
     let first = seen.lock().unwrap().join("|");
     assert!(first.contains("look"), "{first}");
@@ -2230,6 +2410,15 @@ fn a_video_sent_while_ffmpeg_is_still_coming_is_opened_once_it_is_there() {
     );
     // It was opened with what came, which here is a program that can't run.
     assert!(late.contains("ffprobe could not start"), "{late}");
+
+    // A new message with the same video should be heard right away.
+    client.send_inbound(&peer_video(&rig, "v2")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let again = seen.lock().unwrap()[2].clone();
+    assert!(
+        again.contains("call me back") && !again.contains("will follow"),
+        "{again}"
+    );
     client.shutdown();
 }
 
@@ -2332,7 +2521,9 @@ fn ffmpeg_shows_a_photo_whole_and_the_right_way_up_or_says_why_not() {
 fn a_phone_video_and_photo_reach_the_model_as_pictures_and_words() {
     // An iPhone sends video as QuickTime `.mov` and photos as HEIC: neither may be refused, and
     // the model, which takes neither, gets pictures of them, the video's sound and its length.
-    if ouro_sense_host::preview::Ffmpeg::discover().is_err() {
+    use ouro_sense_host::preview::Ffmpeg;
+    let photos = Ffmpeg::discover().is_ok();
+    if !photos && Ffmpeg::installed().is_err() {
         eprintln!("skipped: ffmpeg is not installed here");
         return;
     }
@@ -2347,7 +2538,8 @@ fn a_phone_video_and_photo_reach_the_model_as_pictures_and_words() {
         }),
         |cfg| {
             cfg.media.transcriber = Some(t);
-            cfg.media.ffmpeg = ouro_sense_host::preview::Ffmpeg::discover;
+            cfg.media.ffmpeg = Ffmpeg::discover;
+            cfg.media.basic_ffmpeg = Some(Ffmpeg::installed);
         },
     );
     let (client, _rec) = connected(&rig, text_caps());
@@ -2404,10 +2596,17 @@ fn a_phone_video_and_photo_reach_the_model_as_pictures_and_words() {
         text.contains("[attached below: a contact sheet of 9 frames across this 2.0 s video]"),
         "{text}"
     );
-    assert!(
-        text.contains("[attached below: IMG_0525.heic as JPEG]"),
-        "{text}"
-    );
+    if photos {
+        assert!(
+            text.contains("[attached below: IMG_0525.heic as JPEG]"),
+            "{text}"
+        );
+    } else {
+        assert!(
+            text.contains("iPhone photos need ffmpeg and ffprobe"),
+            "{text}"
+        );
+    }
     assert!(
         text.contains("[video: no picture of it, ffprobe failed"),
         "{text}"
@@ -2426,13 +2625,11 @@ fn a_phone_video_and_photo_reach_the_model_as_pictures_and_words() {
     assert!(!text.contains("HTTP 500"), "{text}");
     assert_eq!(*heard.0.lock().unwrap(), vec!["IMG_0524.mov", "trick.mp4"]);
     let handles: Vec<&str> = media.iter().map(|m| m.handle.as_str()).collect();
-    assert_eq!(
-        handles,
-        vec![
-            "attachment:chat-dm:v1:preview",
-            "attachment:chat-dm:h1:preview"
-        ]
-    );
+    let mut expected = vec!["attachment:chat-dm:v1:preview"];
+    if photos {
+        expected.push("attachment:chat-dm:h1:preview");
+    }
+    assert_eq!(handles, expected);
     for m in &media {
         let bytes = std::fs::read(&m.original).unwrap();
         assert!(m.vlm_safe && m.mime == "image/jpeg", "{m:?}");
@@ -2908,6 +3105,46 @@ impl TurnRunner for NeverReady {
     fn resume(&self, _: &str, _: &ApprovalDecision, _: &CancelToken) -> TurnReply {
         panic!("a turn that isn't ready must not run")
     }
+}
+
+#[test]
+fn busy_chat_reopens_a_hundred_waiting_messages_and_answers_each_once() {
+    let rig = rig_with(Arc::new(NeverReady), |cfg| cfg.max_queued_turns = 0);
+    let (client, _) = connected(&rig, text_caps());
+    let messages: Vec<_> = (0..100).map(|i| format!("waiting-{i}")).collect();
+    for text in &messages {
+        let mut p = dm(text, text);
+        p.transport_meta = json!({"mode": "queue"});
+        assert!(client.send_inbound(&p).unwrap().accepted);
+    }
+    assert!(rig.host.running_sessions().is_empty());
+    client.shutdown();
+    rig.host.shutdown();
+    for text in &messages {
+        let turn = rig
+            .store
+            .turn_attempt(&format!("chat:chat-dm:{text}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((turn.status, turn.attempts), (TurnStatus::Pending, 0));
+    }
+    let rig = reopen(rig, echo_runner());
+    let (client, rec) = connected(&rig, text_caps());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        rec.texts(),
+        messages
+            .iter()
+            .map(|s| format!("echo: {s}"))
+            .collect::<Vec<_>>()
+    );
+    client.shutdown();
+    rig.host.shutdown();
+    let rig = reopen(rig, echo_runner());
+    let (client, rec) = connected(&rig, text_caps());
+    assert!(rig.host.wait_idle(T));
+    assert!(rec.texts().is_empty());
+    client.shutdown();
 }
 
 /// However many restarts it waits through, a message uses none of its attempts until it starts.

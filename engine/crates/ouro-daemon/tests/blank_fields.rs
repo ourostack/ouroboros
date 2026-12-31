@@ -69,7 +69,7 @@ fn calls() -> Vec<(&'static str, Value)> {
         ("tune_habit", json!({"id": "heartbeat", "cadence": "2h"})),
         ("tune_habit", json!({"id": "heartbeat", "status": "paused"})),
         ("view_image", json!({"path": "dot.png"})),
-        ("voice_call", json!({"to": "+15550142"})),
+        ("voice_call", json!({"to": "+15550142", "opening": "Hi!"})),
         ("whereabouts", json!({"friend_id": "friend-pat"})),
     ]
 }

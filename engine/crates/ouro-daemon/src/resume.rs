@@ -188,6 +188,17 @@ pub(crate) fn delivered(mut history: &[Message], key: &str) -> Vec<Delivered> {
     sent
 }
 
+/// Turn `key`'s own messages from all its attempts, without what another turn wrote between them.
+pub(crate) fn own<'h>(history: &'h [Message], key: &str) -> impl Iterator<Item = &'h Message> {
+    let mut own = false;
+    history.iter().filter(move |message| {
+        if let Some(turn) = turn_key(message) {
+            own = turn == key;
+        }
+        own
+    })
+}
+
 /// `history` with what the step `waiting` stopped had finished by then, which only the checkpoint
 /// holds until the turn goes on.
 pub(crate) fn with_cut_step(history: &[Message], waiting: &ApprovalCheckpoint) -> Vec<Message> {
@@ -288,6 +299,20 @@ fn left_with(store: &ArcStore, key: &str) -> ouro_arc::Result<Vec<String>> {
     Ok(left)
 }
 
+/// Whether other turns ran in this conversation since one left off, given what follows its steps.
+/// It is then told again which message it is about.
+fn others_ran(since: &[Message]) -> bool {
+    since.iter().any(|m| m.role == Role::User)
+}
+
+/// Whether turn `key` goes on from saved steps without being shown its message again ([`find`]).
+pub(crate) fn goes_on(history: &[Message], key: &str) -> bool {
+    span(history, key).is_some_and(|(start, _, end)| {
+        !others_ran(&history[end..])
+            || ouro_core::turn::finished_reply(&history[start + 1..end]).is_some()
+    })
+}
+
 /// Finds what an earlier attempt of turn `key` left in `history`, answering in place the calls
 /// it was cut off in.
 pub(crate) fn find(
@@ -370,8 +395,7 @@ pub(crate) fn find(
     if !changed.is_empty() {
         ask = format!("{ask}\n\n{CHANGED}\n{}", changed.join("\n"));
     }
-    // Other turns ran in this conversation since: say which message this is about.
-    if history[end..].iter().any(|m| m.role == Role::User) {
+    if others_ran(&history[end..]) {
         ask = format!("{ask}\n\nThe message you were answering:\n{}", req.message);
     }
     Ok(Found::Steps { start, ask, added })
@@ -661,6 +685,9 @@ mod tests {
             opening("thanks", "next"),
             Message::assistant_text("Any time."),
         ];
+        assert!(!goes_on(&history, "k"), "it is shown its message again");
+        assert!(goes_on(&history[..3], "k"), "nothing ran since");
+        assert!(!goes_on(&history[..1], "k"), "it saved nothing");
         assert!(matches!(
             found(&store, &mut history),
             Found::Steps { start: 1, ask, .. } if ask.ends_with("The message you were answering:\nbook it")

@@ -1675,7 +1675,30 @@ fn own_description(server: &str, tool: &Tool) -> String {
     }
 }
 
-fn tool_description(server: &str, tool: &Tool) -> String {
+/// Who may call the tool, as [`ToolContext::needs_own`] and [`ToolContract::below_family`] decide it.
+fn trust_needed(tool: &Tool, needs_approval: bool) -> String {
+    let own = "Needs Own or Family trust";
+    let mut needed = match tool.meta.as_ref().and_then(|meta| meta.get(NEEDS_FAMILY)) {
+        None | Some(Value::Null | Value::Bool(false)) => own.to_string(),
+        Some(Value::Array(names)) if names.iter().all(Value::is_string) => {
+            let names: Vec<_> = (names.iter().filter_map(Value::as_str))
+                .map(|name| format!("`{name}`"))
+                .collect();
+            if names.is_empty() {
+                own.to_string()
+            } else {
+                format!("{own}, and Family trust with {}", names.join(" or "))
+            }
+        }
+        Some(_) => "Needs Family trust".to_string(),
+    };
+    if needs_approval {
+        needed.push_str("; a call that waits for approval runs with its approver's trust");
+    }
+    needed
+}
+
+fn tool_description(server: &str, tool: &Tool, needs_approval: bool) -> String {
     let base = own_description(server, tool);
     let ended = if base.ends_with(['.', '!', '?']) {
         base
@@ -1683,8 +1706,9 @@ fn tool_description(server: &str, tool: &Tool) -> String {
         format!("{base}.")
     };
     format!(
-        "{ended} Runs through the configured `{server}` MCP server (`{}`). A guest's turn can't use it, and all returned outputs are scrubbed through SecretRedactor. Prefer this over shell or fetch_url when interacting with capabilities owned by `{server}`.",
-        tool.name
+        "{ended} Runs through the configured `{server}` MCP server (`{}`). {}. All returned outputs are scrubbed through SecretRedactor. Prefer this over shell or fetch_url when interacting with capabilities owned by `{server}`.",
+        tool.name,
+        trust_needed(tool, needs_approval)
     )
 }
 
@@ -3034,7 +3058,7 @@ impl ToolExecutor for McpClientTools {
                 let (effect, confirm) = classify_tool_effect(tool, slot.entry.require_approval);
                 let mut listed = ToolDescriptor::new(
                     name,
-                    tool_description(&slot.entry.name, tool),
+                    tool_description(&slot.entry.name, tool, confirm),
                     normalize_input_schema(&tool.input_schema),
                 )
                 .with_effect(effect, confirm)
@@ -3382,6 +3406,17 @@ mod tests {
 
     fn tool(value: Value) -> Tool {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn a_tool_that_waits_for_approval_says_whose_trust_it_runs_with() {
+        let lookup = tool(json!({"name": "lookup", "inputSchema": {}}));
+        assert!(!tool_description("example", &lookup, false).contains("approv"));
+        let waits = tool_description("example", &lookup, true);
+        assert!(
+            waits.contains("Needs Own or Family trust; a call that waits for approval runs with its approver's trust."),
+            "{waits}"
+        );
     }
 
     fn entry(transport: McpEntryTransport, require_approval: bool) -> McpServerEntry {
