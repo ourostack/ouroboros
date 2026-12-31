@@ -1050,7 +1050,7 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         let hangs = Home::new("exec sleep 60", &agents);
         let time = Duration::from_millis(200);
         let said = run_within(hangs.path(), &[], &no_job, 1_000, time).unwrap();
-        assert!(said.contains("was stopped"), "{said}");
+        assert!(said.says.contains("was stopped"), "{}", said.says);
         assert!(hangs.red());
     }
 
