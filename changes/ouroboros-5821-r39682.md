@@ -1,0 +1,1 @@
+A private link sent in one chat could show its key in another when it was quoted inside other text with its slashes escaped, as in `https:\/\/plans.example\/s\/…`. The key is now hidden there too, however many times the slashes were escaped. The chat the link was sent to still gets it whole.
