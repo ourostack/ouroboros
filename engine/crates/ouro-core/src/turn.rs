@@ -2533,7 +2533,10 @@ pub fn resume_turn_durable_with_liveness(
             // `history`; record the authoritative shared disposition and retire the spent
             // checkpoint conditionally on our generation while preserving the model error
             // for outage retry handling.
-            if let TurnError::Model(ModelError::Refused(reason)) = &err {
+            // An attempt left behind only retires it: the one in its place decides how the turn ends.
+            if let TurnError::Model(ModelError::Refused(reason)) = &err
+                && !deps.cancel.is_abandoned()
+            {
                 let retired = deps.approvals.retire_refused_if_generation(
                     &checkpoint.id,
                     final_gen,

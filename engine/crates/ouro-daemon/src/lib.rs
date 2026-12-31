@@ -2163,8 +2163,8 @@ struct TrimmingExecutor<'a> {
     clock: &'a dyn Clock,
     guard: TurnGuard,
     /// Where the turn's own steps start, before `guard.start` in a turn that goes on after a
-    /// restart or an approval. Their output goes only when taking all that is older isn't enough
-    /// ([`Self::own_before`]), and their messages never do.
+    /// restart or an approval, which a later refusal must hide too. Their output goes only when
+    /// taking all that is older isn't enough ([`Self::own_before`]), and their messages never do.
     keep_from: usize,
     /// The session's measure from before the turn.
     earlier_measure: Option<Measure>,
@@ -2314,12 +2314,17 @@ impl<'a> TrimmingExecutor<'a> {
     /// `history` as it should be checkpointed and saved: defused, without what a step trimmed.
     fn saved<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
         let state = self.state();
-        match self.guard.apply(history) {
+        let dropped = state.dropped.min(history.len());
+        let mut saved = match self.guard.apply(history) {
             Cow::Borrowed(h) if state.outputs_before <= state.dropped => {
-                Cow::Borrowed(h.get(state.dropped..).unwrap_or_default())
+                Cow::Borrowed(&h[dropped..])
             }
             h => Cow::Owned(self.trimmed(&state, &h)),
+        };
+        if history[..dropped].iter().any(|m| !m.read_notes.is_empty()) {
+            outbound_record::keep_send_ids(&history[..dropped], saved.to_mut());
         }
+        saved
     }
 
     /// Marks the turn's saved `opening` with a cut that no model has answered since, for the next
@@ -5419,6 +5424,10 @@ impl Daemon {
     /// the session's lock. Never fails a turn: a record that can't be written keeps waiting for
     /// the next turn boundary, and the failure is reported as `outbound_record_failed`.
     fn drain_outbound_records(&self, session: &str) {
+        self.drain_at_boundary(session, None);
+    }
+
+    fn drain_at_boundary(&self, session: &str, finished: Option<&str>) {
         match outbound_record::has_pending_records(self.bundle().root(), session) {
             Ok(false) => return,
             Ok(true) => {}
@@ -5454,7 +5463,7 @@ impl Daemon {
             }
         };
         if let Err(error) =
-            outbound_record::drain_pending_with_store(self.bundle().root(), &shared.arc, session)
+            outbound_record::drain_at_boundary(self.bundle().root(), &shared.arc, session, finished)
         {
             self.sink.emit(
                 TelemetryEvent::new(
@@ -7062,6 +7071,9 @@ impl Daemon {
             arc.refuse_turn(key, reason, notice.as_ref(), &[], &notes, now)?;
             self.mark_snapshots_dirty();
         }
+        // Only after the journal hides the refused span can the drain tell which
+        // delivered sends need a standalone record. The session is still locked.
+        self.drain_outbound_records(&req.session);
         let mut result = report(key, "refused", REFUSAL_REPLY);
         result.delivered = resume::delivered(history, key);
         result.undelivered_guidance = missed;
@@ -7616,6 +7628,8 @@ impl Daemon {
         let trim = trim_report(&history, &sent, &budget, measured, own, own);
         if trim.trimmed() {
             drop_tool_outputs(&mut history, trim.outputs_before, self.bundle().root());
+            let (dropped, kept) = history.split_at_mut(trim.messages_dropped);
+            outbound_record::keep_send_ids(dropped, kept);
             history.drain(..trim.messages_dropped);
             // The trim may have dropped the message that told of the late skills.
             opening_message = with_evidence(&history);
@@ -7664,7 +7678,8 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
-        // A retry adds a new opening, and the steps of its earlier attempts are still its own.
+        // A retry adds a new opening, and the steps of its earlier attempts are still its own: a
+        // refusal covers every attempt of this key.
         looped.keep_from = mine;
         looped.earlier_measure = self.saved_measure(&req.session);
         let deps = self.deps(
@@ -7758,7 +7773,9 @@ impl Daemon {
             if private_notice {
                 return Ok(Vec::new());
             }
-            let mut news = waiting(history)?;
+            // Clean recovery saves after the old history. Consult it for delivery
+            // ownership without putting its contents back into the model's request.
+            let mut news = waiting(if req.clean_context { &kept } else { history })?;
             news.extend(self.news(req, &shared.arc));
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
             news.extend(handed_off.news(history));
@@ -7774,7 +7791,14 @@ impl Daemon {
             turn_id: Some(preparation.turn_id()),
         };
         account_idle_notes(&cancel, &history[..mine]);
-        resume::restore_read_notes(&history[mine..], key, &cancel);
+        // A clean retry drops old words from the prompt, not the receipt that
+        // prevents a late live enqueue from presenting the same send again.
+        let prior = if req.clean_context {
+            &kept
+        } else {
+            &history[mine..]
+        };
+        resume::restore_read_notes(prior, key, &cancel);
         preparation.finish();
         let outcome = run_turn_observed(&deps, &cfg, &mut history, opening_message, observer);
         // Another attempt has this turn now, and settles whatever is left of it.
@@ -7816,7 +7840,8 @@ impl Daemon {
             // A clean turn's prompt left the stored history out, so it measures none of it.
             self.save_measure(&req.session, looped.measure());
         }
-        self.drain_outbound_records(&req.session);
+        let finished = matches!(outcome, TurnOutcome::Completed { .. }).then_some(key);
+        self.drain_at_boundary(&req.session, finished);
         // The loop's own history keeps every message of the turn, trimmed or not.
         let own = own - trim.messages_dropped;
         let delivered = delivered_by(history.get(own..).unwrap_or_default(), &outcome, sent_in);
@@ -8545,7 +8570,7 @@ impl Daemon {
         }
         let refused = match (&resume.result, original_key.as_deref()) {
             (Err(TurnError::Model(ModelError::Refused(reason))), Some(key))
-                if resume.checkpoint_retired =>
+                if resume.checkpoint_retired && !cancel.is_abandoned() =>
             {
                 let result = if listing.is_some() {
                     self.settle_refusal(req, key, reason, &history, listing.as_mut(), true)
@@ -8594,8 +8619,19 @@ impl Daemon {
                 };
             }
         };
+        // Another attempt has this turn now, and settles whatever is left of it.
+        if cancel.is_abandoned() {
+            return DaemonResumeOutcome {
+                disposition,
+                checkpoint_retired,
+                result: Ok(report("resume", "cancelled", "")),
+            };
+        }
         self.save_measure(&req.session, looped.measure());
-        self.drain_outbound_records(&req.session);
+        let finished = original_key
+            .as_deref()
+            .filter(|_| matches!(outcome, TurnOutcome::Completed { .. }));
+        self.drain_at_boundary(&req.session, finished);
         self.after_turn();
         let delivered = delivered_by(
             history.get(opened..).unwrap_or_default(),
