@@ -274,6 +274,23 @@ fn a_turn_knows_the_version_it_last_acted_on() {
 }
 
 #[test]
+fn a_kept_call_result_lasts_until_its_step_is_saved() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.record_inbound(&inbound("k", &json!({"k": "k"})), 1)
+        .unwrap();
+    s.begin_turn("k", 2, 10).unwrap();
+    assert!(s.kept_call_results("k").unwrap().is_empty());
+    let (first, second) = (json!({"id": "a"}), json!({"id": "b"}));
+    s.keep_call_result("k", &first).unwrap();
+    s.keep_call_result("k", &second).unwrap();
+    assert_eq!(s.kept_call_results("k").unwrap(), [first, second]);
+    assert!(s.kept_call_results("other").unwrap().is_empty());
+    s.note_turn_step("k", "v2-0.0.1").unwrap();
+    assert!(s.kept_call_results("k").unwrap().is_empty());
+}
+
+#[test]
 fn only_starts_since_the_last_finished_step_count_toward_the_bound() {
     let b = bundle();
     let s = store_in(b.path());

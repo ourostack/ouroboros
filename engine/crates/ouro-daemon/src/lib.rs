@@ -7746,10 +7746,30 @@ impl Daemon {
             news.extend(own_jobs.news(history));
             Ok(news)
         };
+        let mut keep_result = |result: &ContentBlock| {
+            let kept = serde_json::to_value(result)
+                .map_err(ouro_arc::ArcError::from)
+                .and_then(|result| shared.arc.keep_call_result(key, &result));
+            if let Err(error) = kept {
+                // If this turn is cut off now, the next attempt reads that nobody knows how this
+                // call ended.
+                self.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "call_result_not_kept",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("inbound_key", key)
+                    .attr("error", error.to_string()),
+                );
+            }
+        };
         let observer = TurnObserver {
             // Reborrowed so the observer's lifetime can be the local checkpoint's.
             on_delta: on_delta.map(|cb| -> &mut dyn FnMut(&str) { cb }),
             on_step_complete: Some(&mut checkpoint),
+            on_call_end: Some(&mut keep_result),
             news: Some(&mut news),
         };
         account_idle_notes(&cancel, &history[..mine]);

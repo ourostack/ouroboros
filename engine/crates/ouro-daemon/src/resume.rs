@@ -354,8 +354,19 @@ pub(crate) fn find(
         if let Some(checkpoint) = waiting {
             return Ok(Found::Approval(Box::new(checkpoint)));
         }
+        let kept: Vec<ContentBlock> = store
+            .kept_call_results(key)?
+            .into_iter()
+            .filter_map(|result| serde_json::from_value(result).ok())
+            .collect();
+        let of = |b: &ContentBlock, call: &str| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == call);
         let mut results = Vec::new();
         for (id, name, input) in calls {
+            // It had ended, and only a later call of its step was cut off.
+            if let Some(result) = kept.iter().find(|b| of(b, id)) {
+                results.push(result.clone());
+                continue;
+            }
             let receipt = match name {
                 "send_message" => tools::sent_receipt(
                     store,
@@ -502,6 +513,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ArcStore::open_bundle(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn a_call_that_had_ended_keeps_its_result_when_a_later_one_is_cut_off() {
+        let (_dir, store) = store();
+        let ended = ContentBlock::tool_result("t1", "sent it", false);
+        store
+            .keep_call_result("k", &serde_json::to_value(&ended).unwrap())
+            .unwrap();
+        let both = ["t1", "t2"].map(|id| ContentBlock::tool_use(id, "shell", json!({})));
+        let mut history = vec![opening("book it", "k"), Message::assistant(both.into())];
+        let Found::Steps { ask, .. } = found(&store, &mut history) else {
+            panic!("the turn goes on from its steps")
+        };
+        let unknown = ContentBlock::tool_result("t2", OUTCOME_UNKNOWN, true);
+        assert_eq!(history[2].content, [ended, unknown]);
+        assert!(ask.contains(GO_ON));
     }
 
     #[test]

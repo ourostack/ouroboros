@@ -200,6 +200,7 @@ pub const STEP_END: &str = "\u{1e}";
 
 type OnDelta<'a> = &'a mut dyn FnMut(&str);
 type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
+type OnCallEnd<'a> = &'a mut dyn FnMut(&ContentBlock);
 type News<'a> = &'a mut dyn FnMut(&[Message]) -> Result<Vec<String>, String>;
 
 /// Optional callbacks into a running turn; all default to none.
@@ -211,6 +212,10 @@ pub struct TurnObserver<'a> {
     /// results, delivered guidance, a continuation request, or the final reply. A host that saves
     /// history here knows, after a crash, which calls may have run without a result.
     pub on_step_complete: Option<OnStep<'a>>,
+    /// Receives the result of a call that has ended while later calls of its step still have to
+    /// run. The history gets a step's results together, once the last one has ended, so a host
+    /// that keeps these knows more after a crash in the middle.
+    pub on_call_end: Option<OnCallEnd<'a>>,
     /// Asked before each model step, with the history the step goes on from, for what the turn
     /// should know that happened since the last one. It joins the history with the step's results; it never skips a tool call or waits.
     pub news: Option<News<'a>>,
@@ -221,6 +226,12 @@ impl TurnObserver<'_> {
     fn step_end(&mut self, said: bool) {
         if said && let Some(cb) = self.on_delta.as_deref_mut() {
             cb(STEP_END);
+        }
+    }
+
+    fn calls_ended(&mut self, results: &[ContentBlock]) {
+        if let Some(cb) = self.on_call_end.as_deref_mut() {
+            results.iter().for_each(cb);
         }
     }
 
@@ -1627,7 +1638,7 @@ pub fn resume_turn_durable_with_liveness(
                         predecessor_disposition: None,
                         ownership_fence: Some(fence),
                     };
-                    let step = process_calls(&fenced_deps, cfg, batch, &mut breaker);
+                    let step = process_calls(&fenced_deps, cfg, batch, &mut breaker, None);
                     if fence.is_lost() {
                         return Err(fence.lost_error());
                     }
@@ -6325,7 +6336,7 @@ fn drive(
             predecessor_disposition: dctx.predecessor_disposition,
             ownership_fence: dctx.ownership_fence,
         };
-        match process_calls(deps, cfg, batch, &mut breaker).step {
+        match process_calls(deps, cfg, batch, &mut breaker, Some(&mut *dctx.observer)).step {
             Step::Rested(results) => {
                 history.push(Message::user(results));
                 commit_step(
@@ -6892,6 +6903,7 @@ fn process_calls(
     cfg: &TurnConfig,
     batch: CallBatch<'_>,
     breaker: &mut LoopBreaker,
+    mut observer: Option<&mut TurnObserver<'_>>,
 ) -> CallStep {
     let CallBatch {
         calls,
@@ -7026,6 +7038,7 @@ fn process_calls(
             }
         };
         let took = started.elapsed();
+        let before = results.len();
         let mut broken: Option<BreakReason> = None;
         let mut cancelled = false;
         for (idx, (member, outcome)) in group.iter().zip(outcomes).enumerate() {
@@ -7089,6 +7102,12 @@ fn process_calls(
                 step: Step::Cancelled(results),
                 forced_disposition,
             };
+        }
+        // After the last call its step is saved at once, with all of them.
+        if i < calls.len()
+            && let Some(observer) = observer.as_deref_mut()
+        {
+            observer.calls_ended(&results[before..]);
         }
         let Some(call) = approval else {
             continue;

@@ -1331,10 +1331,44 @@ impl ArcStore {
         })
     }
 
+    /// Keeps `result`, of a call that ended while its step goes on, for the next attempt of turn
+    /// `inbound_key` should this one be cut off in that step.
+    pub fn keep_call_result(&self, inbound_key: &str, result: &Value) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO runtime_blobs (key, body) \
+                 VALUES ('call_results:' || ?1, json_array(json(?2))) \
+                 ON CONFLICT(key) DO UPDATE SET body = json_insert(body, '$[#]', json(?2))",
+                params![inbound_key, serde_json::to_string(result)?],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The results of [`Self::keep_call_result`] for the step turn `inbound_key` is in.
+    pub fn kept_call_results(&self, inbound_key: &str) -> Result<Vec<Value>> {
+        self.read_transaction(|tx| {
+            let kept: Option<String> = tx
+                .conn()
+                .query_row(
+                    "SELECT body FROM runtime_blobs WHERE key = 'call_results:' || ?1",
+                    [inbound_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(kept.map_or(Ok(Vec::new()), |kept| serde_json::from_str(&kept))?)
+        })
+    }
+
     /// Notes that a turn's running attempt finished a step, as `stepped` in its inbound payload,
-    /// and that it did so on `version` ([`Self::turn_ran_on`]).
+    /// and that it did so on `version` ([`Self::turn_ran_on`]). The step's results are saved, so
+    /// those kept one by one go.
     pub fn note_turn_step(&self, inbound_key: &str, version: &str) -> Result<()> {
         self.transaction(|tx| {
+            tx.conn().execute(
+                "DELETE FROM runtime_blobs WHERE key = 'call_results:' || ?1",
+                [inbound_key],
+            )?;
             tx.conn().execute(
                 "UPDATE inbound_journal SET payload = json_set(payload, '$.stepped', t.attempts, \
                  '$.ran_on', json_object('version', ?2, 'attempt', t.attempts)) \

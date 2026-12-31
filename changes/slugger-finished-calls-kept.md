@@ -1,0 +1,1 @@
+When `ouro-v2` stops in the middle of a step that runs several commands or other calls one after another, the agent keeps the result of each one that had ended. Before, it was told that nobody knew how any of them ended, so it could do finished work again.
