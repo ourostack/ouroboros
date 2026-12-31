@@ -98,6 +98,7 @@ type PromptHook = Box<dyn Fn(&str) + Send + Sync>;
 struct Recorder {
     prompts: Mutex<Vec<String>>,
     on_prompt: Option<PromptHook>,
+    on_ready: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Recorder {
@@ -109,6 +110,7 @@ impl Recorder {
         Arc::new(Self {
             prompts: Mutex::new(Vec::new()),
             on_prompt: Some(Box::new(hook)),
+            on_ready: None,
         })
     }
 
@@ -128,6 +130,13 @@ impl Recorder {
 }
 
 impl ModelExecutor for Recorder {
+    fn not_yet(&self) -> Option<ouro_core::exec::NotYet> {
+        if let Some(hook) = &self.on_ready {
+            hook();
+        }
+        None
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
@@ -684,4 +693,349 @@ fn doctor_names_each_habit_that_cannot_run_and_the_line_to_change() {
     let (says, faults) = doctor_habits(&daemon);
     assert_eq!(says, "the heartbeat's rhythm is 30m");
     assert!(faults.is_empty(), "{faults:?}");
+}
+
+#[test]
+fn doctor_names_overdue_habits_including_the_heartbeat_and_their_blocker() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path());
+    for id in ["heartbeat", "standup"] {
+        write_file(
+            &root,
+            &format!("habits/{id}.md"),
+            &habit("active", "30m", STANDUP),
+        );
+    }
+    let (clock, daemon) = open(&root, at("2026-12-10T08:29:00Z"));
+    daemon.arc_store().unwrap();
+    let late = |report: &Value| {
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "habit_late")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert!(late(&daemon.doctor()).is_empty());
+    clock.advance(MINUTE_MS + 30_000);
+    assert!(
+        late(&daemon.doctor()).is_empty(),
+        "one tick is ordinary dispatch latency"
+    );
+    clock.advance(1);
+    assert_eq!(late(&daemon.doctor()).len(), 2);
+    clock.advance(60 * MINUTE_MS - 30_001);
+    let report = daemon.doctor();
+    let faults = late(&report);
+    assert_eq!(faults.len(), 2, "{report}");
+    assert_eq!(report["ok"], false, "{report}");
+    assert!(report["heartbeat"].is_null(), "{report}");
+    for (fault, id) in faults.iter().zip(["heartbeat", "standup"]) {
+        let says = fault["message"].as_str().unwrap();
+        assert_eq!(fault["severity"], "error", "{fault}");
+        assert!(says.contains(&format!("`{id}`")), "{says}");
+        assert!(says.contains("60 min late"), "{says}");
+        assert!(says.contains("scheduler"), "{says}");
+    }
+    daemon.set_paused(true).unwrap();
+    assert!(
+        late(&daemon.doctor())
+            .iter()
+            .all(|d| d["message"].as_str().unwrap().contains("paused"))
+    );
+    daemon.set_paused(false).unwrap();
+    scheduler_for(&daemon, &Recorder::new()).tick();
+    assert!(late(&daemon.doctor()).is_empty());
+}
+
+#[test]
+fn a_running_heartbeat_is_not_late_in_the_daemon_or_a_separate_doctor() {
+    running_heartbeat_is_not_late(false);
+}
+
+#[test]
+fn a_manually_running_heartbeat_is_not_late_in_a_separate_doctor() {
+    running_heartbeat_is_not_late(true);
+}
+
+fn running_heartbeat_is_not_late(manual: bool) {
+    use ouro_daemon::DEFAULT_SCHEDULER_TICK;
+    use std::sync::{Condvar, mpsc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path());
+    write_file(
+        &root,
+        "habits/heartbeat.md",
+        &habit("active", "30m", HEARTBEAT),
+    );
+    let (clock, daemon) = open(&root, at("2026-12-10T08:30:00Z"));
+    let held = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::clone(&held);
+    let (started, arrived) = mpsc::channel();
+    let model = Recorder::with_hook(move |prompt| {
+        if prompt.contains(HEARTBEAT) {
+            started.send(()).unwrap();
+            let (lock, changed) = &*held;
+            let _guard = changed
+                .wait_timeout_while(
+                    lock.lock().unwrap(),
+                    DEFAULT_SCHEDULER_TICK * 2,
+                    |released| !*released,
+                )
+                .unwrap();
+        }
+    });
+    let (handle, manual_turn) = if manual {
+        daemon.set_model(model.clone());
+        let daemon = daemon.clone();
+        let model = model.clone();
+        (
+            None,
+            Some(std::thread::spawn(move || {
+                let mut req = ouro_daemon::TurnRequest::new(
+                    "cli",
+                    r#"/tool run_habit_now {"id":"heartbeat"}"#,
+                );
+                req.trust = ouro_core::Trust::Family;
+                daemon.run_turn_arc(&req, model).unwrap()
+            })),
+        )
+    } else {
+        (Some(scheduler_for(&daemon, &model).spawn()), None)
+    };
+    let began = arrived.recv_timeout(DEFAULT_SCHEDULER_TICK);
+    let reports = began.as_ref().ok().map(|_| {
+        clock.advance(61 * MINUTE_MS);
+        let local = daemon.doctor();
+        let status = daemon.status().unwrap();
+        let (_, other) = open(&root, clock.now_ms());
+        (local, other.doctor_with_status(Some(&status)))
+    });
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    drop(handle);
+    if let Some(turn) = manual_turn {
+        assert_eq!(turn.join().unwrap().status, "completed");
+    }
+    assert!(began.is_ok(), "{began:?}");
+    for report in [reports.as_ref().unwrap().0.clone(), reports.unwrap().1] {
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["code"] != "habit_late"),
+            "{report}"
+        );
+        assert_eq!(report["heartbeat"], "the heartbeat's rhythm is 30m");
+    }
+}
+
+#[test]
+fn never_run_interval_habits_keep_their_first_due_time_across_pause_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path());
+    for id in ["heartbeat", "standup"] {
+        write_file(
+            &root,
+            &format!("habits/{id}.md"),
+            "---\ncadence: 30m\nstatus: active\n---\nCheck promises.\n",
+        );
+    }
+    let (clock, daemon) = open(&root, at("2026-12-10T08:00:00Z"));
+    daemon
+        .arc_store()
+        .unwrap()
+        .put_record(
+            KIND_HABITS,
+            "fileless",
+            &json!({"cadence":"30m","after_activity":"10m","status":"active","body":"Keep the daily promise."}),
+        )
+        .unwrap();
+    daemon.set_paused(true).unwrap();
+    let model = Recorder::new();
+    let activity = |key, at_ms| {
+        daemon
+            .arc_store()
+            .unwrap()
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "synthetic",
+                    idempotency_key: key,
+                    payload: &json!({"sense_id":"synthetic"}),
+                },
+                at_ms,
+            )
+            .unwrap();
+    };
+    activity("earlier", clock.now_ms() - 20 * MINUTE_MS);
+    assert!(scheduler_for(&daemon, &model).tick().errors.is_empty());
+    let handle = scheduler_for(&daemon, &model).spawn();
+    clock.advance(60 * MINUTE_MS);
+    activity("later", clock.now_ms());
+    assert!(scheduler_for(&daemon, &model).tick().errors.is_empty());
+    let report = daemon.doctor();
+    drop(handle);
+    assert_eq!(model.count(), 0);
+    let late = |report: &Value| {
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "habit_late")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let faults = late(&report);
+    assert_eq!(faults.len(), 3, "{report}");
+    let habits_ok = |report: &Value| {
+        let checks = report["checks"].as_array().unwrap();
+        checks
+            .iter()
+            .find(|c| c["check"] == "habits_can_run")
+            .unwrap()["ok"]
+            .clone()
+    };
+    assert_eq!(habits_ok(&report), true, "a pause is no fault: {report}");
+    for fault in faults {
+        assert_eq!(fault["severity"], "info");
+        let says = fault["message"].as_str().unwrap();
+        assert!(
+            says.contains("60 min late") && says.contains("paused"),
+            "{says}"
+        );
+    }
+    drop(daemon);
+    let (_, restarted) = open(&root, clock.now_ms());
+    restarted.arc_store().unwrap();
+    assert_eq!(late(&restarted.doctor()), late(&report));
+    restarted.set_paused(false).unwrap();
+    assert_eq!(
+        habits_ok(&restarted.doctor()),
+        false,
+        "nothing holds them back now"
+    );
+    assert_eq!(scheduler_for(&restarted, &model).tick().habits_ran.len(), 3);
+    assert!(late(&restarted.doctor()).is_empty());
+}
+
+#[test]
+fn a_never_run_cron_stays_late_across_midnights_and_restart_but_not_a_cadence_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path());
+    pause_heartbeat(&root);
+    write_file(
+        &root,
+        "habits/standup.md",
+        "---\ncadence: 0 9 * * *\n---\nDraft the standup notes.\n",
+    );
+    let (clock, daemon) = open(&root, at("2026-12-10T08:00:00Z"));
+    daemon.arc_store().unwrap();
+    daemon.set_paused(true).unwrap();
+    let lateness = |daemon: &Daemon| {
+        daemon.doctor()["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == "habit_late")
+            .map(|d| d["message"].as_str().unwrap().to_string())
+    };
+    assert!(lateness(&daemon).is_none());
+    clock.advance(2 * 60 * MINUTE_MS);
+    assert!(lateness(&daemon).unwrap().contains("60 min late"));
+    clock.advance(22 * 60 * MINUTE_MS);
+    assert!(lateness(&daemon).unwrap().contains("1380 min late"));
+    drop(daemon);
+    let (clock, daemon) = open(&root, clock.now_ms());
+    daemon.arc_store().unwrap();
+    assert!(lateness(&daemon).unwrap().contains("1380 min late"));
+    clock.advance(24 * 60 * MINUTE_MS);
+    assert!(lateness(&daemon).unwrap().contains("2820 min late"));
+    write_file(
+        &root,
+        "habits/standup.md",
+        "---\ncadence: 0 10 * * *\n---\nDraft the standup notes.\n",
+    );
+    let edited = scheduler_for(&daemon, &Recorder::new()).tick();
+    assert!(edited.errors.is_empty(), "{edited:?}");
+    assert!(lateness(&daemon).is_none());
+    clock.advance(3 * 60 * MINUTE_MS);
+    assert!(lateness(&daemon).unwrap().contains("60 min late"));
+    let anchored = daemon
+        .arc_store()
+        .unwrap()
+        .get_record("habit_first_due", "standup")
+        .unwrap()
+        .unwrap();
+    assert_eq!(anchored.body["cadence"], "0 10 * * *");
+    daemon.set_paused(false).unwrap();
+    let model = Recorder::new();
+    assert_eq!(
+        scheduler_for(&daemon, &model).tick().habits_ran,
+        ["standup"]
+    );
+    assert!(
+        lateness(&daemon).is_none(),
+        "a receipt supersedes the first due"
+    );
+}
+
+#[test]
+fn an_admitted_heartbeat_waiting_for_model_readiness_is_still_unstarted_and_late() {
+    use ouro_daemon::DEFAULT_SCHEDULER_TICK;
+    use std::sync::{Condvar, mpsc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path());
+    write_file(
+        &root,
+        "habits/heartbeat.md",
+        &habit("active", "30m", HEARTBEAT),
+    );
+    let (clock, daemon) = open(&root, at("2026-12-10T08:30:00Z"));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::clone(&gate);
+    let (started, arrived) = mpsc::channel();
+    let model = Arc::new(Recorder {
+        on_ready: Some(Box::new(move || {
+            let guard = gate.0.lock().unwrap();
+            if !*guard {
+                started.send(()).unwrap();
+                let _guard = gate
+                    .1
+                    .wait_timeout_while(guard, DEFAULT_SCHEDULER_TICK * 2, |released| !*released)
+                    .unwrap();
+            }
+        })),
+        ..Recorder::default()
+    });
+    let handle = scheduler_for(&daemon, &model).spawn();
+    let began = arrived.recv_timeout(DEFAULT_SCHEDULER_TICK);
+    let reports = began.as_ref().ok().map(|_| {
+        clock.advance(60 * MINUTE_MS);
+        assert!(daemon.active_turns(None).is_empty());
+        let status = daemon.status().unwrap();
+        let (_, other) = open(&root, clock.now_ms());
+        [daemon.doctor(), other.doctor_with_status(Some(&status))]
+    });
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    drop(handle);
+    assert!(began.is_ok(), "{began:?}");
+    for report in reports.unwrap() {
+        let late = report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == "habit_late")
+            .unwrap();
+        let says = late["message"].as_str().unwrap();
+        assert!(
+            says.contains("60 min late") && says.contains("readiness"),
+            "{report}"
+        );
+    }
+    assert!(model.count() <= 1, "an admission is not a second run");
 }
