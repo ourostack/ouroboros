@@ -282,6 +282,16 @@ pub(crate) fn annotate(reply: &mut Value, body: &Value) {
     }
 }
 
+/// Which steps of `body` can be worked on now. An older ask has no decision, so all of its can.
+pub(crate) fn agreed(body: &Value) -> impl Fn(&str) -> bool + use<> {
+    let ask = Ask::read(body);
+    move |step| match &ask {
+        Ok(Some(ask)) => ask.ready(step),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 pub(crate) fn has_work(body: &Value) -> bool {
     match Ask::read(body) {
         Ok(Some(ask)) => steps_left(body).iter().any(|s| ask.ready(s)),

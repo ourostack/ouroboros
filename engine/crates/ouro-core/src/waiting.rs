@@ -196,7 +196,7 @@ mod tests {
         let mut wrote = ari().wait;
         wrote.wrote(47_000);
         let line = threaded.line(48_000, &wrote, true).unwrap();
-        assert!(line.ends_with("then call rest. The message that opened this turn is in a thread, so its answer goes there: in_reply_to \"m-7\".]"), "{line}");
+        assert!(line.ends_with("then choose no reply. The message that opened this turn is in a thread, so its answer goes there: in_reply_to \"m-7\".]"), "{line}");
     }
 
     #[test]
