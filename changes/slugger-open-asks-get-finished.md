@@ -1,0 +1,3 @@
+- On v2, an agent with an ask that has been open for over a day takes one turn a day to finish what it can of it: it opens the real thing, ticks what is done and told, tells people what is done and untold, and gives a part nobody is on to somebody. An agent with nothing waiting gets no extra turn. A habit named `open-asks` in the agent's bundle replaces it.
+- `track_promise` asks for steps that can each be finished and told by itself, so one "tell them" step no longer keeps finished news waiting for the slowest part.
+- Agents are told to track what somebody says yes to, as well as what they ask for. A yes in the middle of other talk used to be saved about half the time.

@@ -19,6 +19,7 @@ use ouro_mind::{DeskKind, DeskRecord};
 use serde_json::{Value, json};
 use std::path::Path;
 
+pub(crate) mod look;
 pub(crate) mod rows;
 pub(crate) mod waits;
 

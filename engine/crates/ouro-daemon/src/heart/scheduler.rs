@@ -24,7 +24,7 @@ use crate::Delivered;
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
 use crate::credentials::CredentialWait;
-use crate::heart::copies::turn_of;
+use crate::heart::copies::{Turn, turn_of};
 use crate::heart::hand_off::{self, InTurn, Went};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
@@ -1265,6 +1265,7 @@ impl BackgroundScheduler {
                 Ok(arc) => {
                     promises = crate::heart::obligations::sweep(&arc, root, now_ms);
                     self.check_waits(&arc);
+                    self.look_at_open_asks(&arc, now_ms);
                 }
                 Err(e) => promises.fold_error = Some(e.to_string()),
             }
@@ -1297,6 +1298,25 @@ impl BackgroundScheduler {
                     .attr("promises_folded", promises.folded as u64)
                     .attr("cares_moved", promises.cares_moved as u64),
             );
+        }
+    }
+
+    /// Starts the day's look at what people are still waiting for
+    /// ([`crate::heart::obligations::look`]). One copy of the agent does it for all of them, and
+    /// a paused agent has none to catch up on.
+    fn look_at_open_asks(&self, arc: &ArcStore, now_ms: u64) {
+        let root = self.daemon.bundle().root();
+        let turn = turn_of(self.daemon.copies(), root, "open-asks");
+        if self.daemon.is_paused() || matches!(turn, Turn::Later | Turn::Unsure) {
+            return;
+        }
+        match crate::heart::obligations::look::start(arc, now_ms) {
+            Ok(true) => self.daemon.mark_snapshots_dirty(),
+            Ok(false) => {}
+            Err(e) => self.emit(
+                TelemetryEvent::new("scheduler", "open_asks_not_looked_at", Level::Warn, now_ms)
+                    .attr("error", e.to_string()),
+            ),
         }
     }
 
