@@ -1082,6 +1082,77 @@ fn a_message_whose_sense_gives_no_id_is_told_again_under_the_same_one() {
     host.shutdown();
 }
 
+/// Re-entered by the test below: a daemon killed in a chat turn that read one message, wrote, and
+/// only then read another, sent before it wrote.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_dies_after_reading_a_message_late() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(line.trim());
+    let note = || vec![("note", json!({}))];
+    let steps = vec![note(), vec![sends("sam", ANSWER)], note()];
+    let model = Script::new(steps, Ok("NO_REPLY"));
+    model.let_on(0);
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_host, sense, outbox, clock) = chatting(root, Arc::new(Stuck(None)), brain, NOON);
+    let asked = |requests: usize| {
+        until("the turn stopped", root, || {
+            model.asked.load(Ordering::SeqCst) == requests
+        });
+        clock.advance(MIN);
+    };
+    say(&sense, "m1", "note it", NOON);
+    asked(1);
+    say(&sense, "m2", READ[0], NOON + MIN);
+    model.let_on(1);
+    asked(2);
+    model.let_on(2);
+    asked(3);
+    assert_eq!(*outbox.0.lock().unwrap(), [ANSWER]);
+    say(&sense, "m3", UNREAD, NOON + MIN);
+    model.let_on(3);
+    asked(4);
+    println!("{STUCK}");
+    std::thread::sleep(PATIENCE);
+}
+
+/// friends goes by the order it is told. A turn that went on after a restart told it all it had read
+/// and then what it had written, so what it read last looked answered (ouroboros#3981).
+#[test]
+#[cfg(unix)]
+fn a_message_read_after_the_answer_is_still_owed_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let heard = listened_on(&root, "0.1.0-alpha.62");
+    killed_once_stuck(
+        "restart_resumes_turns::daemon_that_dies_after_reading_a_message_late",
+        &root,
+    );
+    // As when friends was down until the restart.
+    let path = root.join("heard.jsonl");
+    std::fs::write(&path, "").unwrap();
+
+    let model = Script::new(vec![], Ok("NO_REPLY"));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let alive = Arc::new(Stuck(None));
+    let (host, sense, _outbox, _) = chatting(&root, alive, brain, NOON + 6 * MIN);
+    until_over(&ArcStore::open_bundle(&root).unwrap(), &[CHAT]);
+    assert!(host.wait_idle(PATIENCE));
+    let heard = heard();
+    let heard: Vec<_> = heard.iter().map(|(_, id, _)| id.as_str()).collect();
+    assert_eq!(heard[..4], ["m1", "m2", "sent-1", "m3"]);
+    assert_eq!(model.owed.lock().unwrap()[0], "\"m3\"");
+    let events = std::fs::read_to_string(&path).unwrap();
+    let answer: Value = serde_json::from_str(events.lines().nth(2).unwrap()).unwrap();
+    assert_eq!(answer["replyTo"], "m2", "the last it had read by then");
+    sense.shutdown();
+    host.shutdown();
+}
+
 /// friends heard what a turn sent only once the turn was over (ouroboros#3695).
 #[test]
 fn friends_hears_an_answer_while_the_turn_that_sent_it_still_runs() {

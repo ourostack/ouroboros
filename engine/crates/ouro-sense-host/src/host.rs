@@ -574,6 +574,16 @@ pub struct Said {
     pub at_ms: Option<u64>,
 }
 
+/// One message a turn opened with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    pub said: Said,
+    /// When an earlier attempt of the turn, before a restart or a retry, had read it and saved
+    /// its steps.
+    /// `None` for the message that started the turn, and for one no earlier attempt read.
+    pub read_ms: Option<u64>,
+}
+
 /// What [`Host::said`]'s listener hears while a turn runs, in the order it happened.
 #[derive(Debug)]
 pub enum Told {
@@ -2123,18 +2133,29 @@ impl Host {
     /// The messages the turn answering `turn_key` opened with, and then each one it reads while
     /// it runs, once its steps are saved, until [`Host::all_said`]. `None` when no such turn runs
     /// here. Words another of the agent's sessions handed over are no message of theirs.
-    pub fn said(&self, turn_key: &str) -> Option<(Vec<Said>, Receiver<Told>)> {
-        self.on_turn(turn_key, |turn| {
+    pub fn said(&self, turn_key: &str) -> Option<(Vec<Opened>, Receiver<Told>)> {
+        let (opening, read, started_ms, told) = self.on_turn(turn_key, |turn| {
             let (tell, told) = std::sync::mpsc::channel();
             turn.tell = Some(tell);
-            turn.tell_read();
-            let read = told.try_iter().filter_map(|told| match told {
-                Told::Read(said) => Some(said),
-                Told::Wrote { .. } => None,
+            let read = turn.read().filter(|job| !job.told).filter_map(|job| {
+                job.told = true;
+                Some((job.key.clone(), job.said()?))
             });
-            let opened = turn.opening.said().into_iter().chain(read).collect();
-            (opened, told)
-        })
+            let read: Vec<_> = read.collect();
+            (turn.opening.said(), read, turn.started_ms, told)
+        })?;
+        let opening = opening.map(|said| Opened {
+            said,
+            read_ms: None,
+        });
+        let read = read.into_iter().map(|(key, said)| {
+            let joined = self.inner.store.joined_at(turn_key, &key).ok().flatten();
+            Opened {
+                said,
+                read_ms: joined.filter(|at| *at < started_ms),
+            }
+        });
+        Some((opening.into_iter().chain(read).collect(), told))
     }
 
     /// Gives [`Host::said`]'s listener the messages the turn wrote to the chat it answers.

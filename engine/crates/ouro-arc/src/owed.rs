@@ -398,9 +398,32 @@ impl ArcStore {
     }
 
     /// Records that a message joined a running turn, before that turn's answer is sent: whatever
-    /// becomes of the answer is then true of the message too, across a crash.
+    /// becomes of the answer is then true of the message too, across a crash. Joining it again
+    /// keeps when it first did ([`Self::joined_at`]).
     pub fn join_turn(&self, turn_key: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
-        self.set_flag(&joined_flag(turn_key, inbound_key), true, now_ms)
+        let now = to_i64(now_ms, "now_ms")?;
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2) \
+                 ON CONFLICT(name) DO NOTHING",
+                params![joined_flag(turn_key, inbound_key), now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// When a message joined turn `turn_key`, if it did.
+    pub fn joined_at(&self, turn_key: &str, inbound_key: &str) -> Result<Option<u64>> {
+        self.read_transaction(|tx| {
+            let at: Option<i64> = (tx.conn())
+                .query_row(
+                    "SELECT changed_at_ms FROM control_flags WHERE name = ?1",
+                    [joined_flag(turn_key, inbound_key)],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(at.and_then(|at| u64::try_from(at).ok()))
+        })
     }
 
     /// Records that the side turn `side_turn` answers `inbound_key`, for [`Self::read_by_answer`].
@@ -762,6 +785,19 @@ mod tests {
     use crate::journals::{InboundEvent, TurnStatus};
     use rusqlite::StatementStatus;
     use serde_json::json;
+
+    #[test]
+    fn a_message_that_joins_its_turn_again_keeps_when_it_first_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        assert_eq!(store.joined_at("turn", "m1").unwrap(), None);
+        store.join_turn("turn", "m1", 5).unwrap();
+        store.join_turn("turn", "m1", 9).unwrap();
+        assert_eq!(store.joined_at("turn", "m1").unwrap(), Some(5));
+        store.leave_turn("turn", "m1").unwrap();
+        store.join_turn("turn", "m1", 9).unwrap();
+        assert_eq!(store.joined_at("turn", "m1").unwrap(), Some(9));
+    }
 
     /// SQLite's steps for looking over 40 turns, each its own chat's message, when `joined` of the
     /// agent's messages were read by another turn.
