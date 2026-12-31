@@ -9,6 +9,7 @@
 //! only when the actuator did it.
 
 use crate::dial::{Dialer, OUTCOME_WAIT, PlacedCall};
+use crate::opening::{Called, Due, Opening};
 use crate::outbox::Outbox;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
@@ -102,6 +103,8 @@ pub trait CallControlSink: Send + Sync {
     }
     /// The call's media stream closed.
     fn detach(&self, _call_id: &str) {}
+    /// `text` will be said soon: gets its sound ready, so it starts at once.
+    fn get_ready(&self, _text: &str) {}
     /// Starts playing `text` to the caller as reply `response_id`.
     fn speak(&self, call_id: &str, response_id: &str, text: &str) -> Result<(), RpcError>;
     /// Carries one chunk of caller audio to the model. Chunks for a call arrive in `seq` order.
@@ -213,6 +216,10 @@ pub struct ActiveCallState {
     caller_audio_failing: bool,
     /// The agent placed this call.
     placed: bool,
+    /// Its first words, until they've been said and answered.
+    opening: Option<Opening>,
+    /// How often the agent has been put on the line. 0 at the end means they heard nothing.
+    replies: u32,
 }
 
 /// How the prompt asking the caller to repeat themselves fared.
@@ -356,17 +363,25 @@ impl VoiceHandler {
         &self,
         to: &str,
         purpose: Option<String>,
+        opening: Option<String>,
         key: Option<String>,
     ) -> Result<Value, RpcError> {
         let deadline = Instant::now() + OUTCOME_WAIT;
         let base = &self.public_base_url;
-        let (call_sid, dialed) = self.dialer.place(to, purpose, key, now_ms(), || {
+        let words = opening.clone();
+        let dial = || {
+            if let Some(words) = &words {
+                self.control.get_ready(words);
+            }
             self.control.place_call(
                 to,
                 &format!("{base}/incoming"),
                 &format!("{base}/call-status"),
             )
-        })?;
+        };
+        let (call_sid, dialed) = self
+            .dialer
+            .place(to, purpose, opening, key, now_ms(), dial)?;
         if dialed {
             self.telemetry.emit(
                 TelemetryEvent::new("sense_voice", "call_placed", Level::Info, now_ms())
@@ -379,16 +394,20 @@ impl VoiceHandler {
     }
 
     /// Sends a caller's words (or the call's connection) to the host as an inbound turn, without
-    /// waiting for it. A lost connection only delays them, in order. Words the host never takes
+    /// waiting for it. Until the opening is over they are held, and then go together. A lost
+    /// connection only delays them, in order. Words the host never takes
     /// are logged, never dropped: a call the mind never hears is a broken call.
     pub fn deliver(&self, client: &Arc<SenseClient>, params: &InboundParams) {
         let mut params = params.clone();
         // Whoever the agent called is no stranger on that call.
-        if lock(&self.calls)
-            .get(&params.conversation_id)
-            .is_some_and(|c| c.placed)
-        {
-            params.transport_meta["admitted"] = json!(true);
+        if let Some(call) = lock(&self.calls).get_mut(&params.conversation_id) {
+            if call.placed {
+                params.transport_meta["admitted"] = json!(true);
+            }
+            if let Some(opening) = &mut call.opening {
+                opening.hold(params);
+                return;
+            }
         }
         self.outbox.send(client, params);
     }
@@ -436,6 +455,8 @@ impl VoiceHandler {
             speech_turn: Arc::new(Mutex::new(())),
             caller_audio_failing: false,
             placed: false,
+            opening: None,
+            replies: 0,
         };
         lock(&self.calls).insert(call_id.into(), state);
     }
@@ -444,6 +465,83 @@ impl VoiceHandler {
     pub fn mark_placed(&self, call_id: &str) {
         if let Some(call) = lock(&self.calls).get_mut(call_id) {
             call.placed = true;
+        }
+    }
+
+    /// Gives a call its first words, to be said without a turn. `called` is who the agent phoned.
+    pub(crate) fn open_with(&self, call_id: &str, text: String, called: Option<Called>) {
+        if let Some(call) = lock(&self.calls).get_mut(call_id) {
+            call.opening = Some(Opening::new(text, called));
+        }
+    }
+
+    pub(crate) fn get_ready(&self, text: &str) {
+        self.control.get_ready(text);
+    }
+
+    /// Says the opening once it is due, and hands the agent the call once they've answered it.
+    pub(crate) fn open_when_due(&self, client: &Arc<SenseClient>, call_id: &str) {
+        let (text, waited) = {
+            let mut calls = lock(&self.calls);
+            let Some(call) = calls.get_mut(call_id) else {
+                return;
+            };
+            let Some(opening) = &mut call.opening else {
+                return;
+            };
+            match opening.due() {
+                None => return,
+                Some(Due::Say(text)) => {
+                    let waited = opening.waited();
+                    // They've stopped, whether or not their words are written down yet.
+                    call.floor.on_caller_unheard();
+                    (text, waited)
+                }
+                Some(Due::Tell(message)) => {
+                    call.opening = None;
+                    // Queued before anyone can see the opening gone, so it stays first.
+                    self.outbox.send(client, *message);
+                    return;
+                }
+            }
+        };
+        let said = self.speak_through_floor(call_id, &opening_id(call_id), &text);
+        let said = matches!(said, Ok(Speech::Spoken));
+        self.telemetry.emit(
+            TelemetryEvent::new("sense_voice", "opening", Level::Info, now_ms())
+                .attr("call_id", call_id)
+                .attr("said", said)
+                .attr("waited_ms", waited.as_millis() as u64),
+        );
+        if !said {
+            self.opening_over(call_id, false);
+        }
+    }
+
+    /// The line is closing: what was held for the agent goes to it, so no words are lost.
+    pub(crate) fn hand_over(&self, client: &Arc<SenseClient>, call_id: &str) {
+        let mut calls = lock(&self.calls);
+        let opening = calls.get_mut(call_id).and_then(|c| c.opening.take());
+        if let Some(message) = opening.and_then(|mut o| o.hung_up()) {
+            self.outbox.send(client, message);
+        }
+    }
+
+    fn opening_over(&self, call_id: &str, said: bool) {
+        if let Some(call) = lock(&self.calls).get_mut(call_id)
+            && let Some(opening) = &mut call.opening
+            && let Some(item) = opening.over(said)
+        {
+            let _ = call.floor.on_caller_speech_started(item);
+        }
+    }
+
+    /// The model heard the caller stop talking.
+    pub(crate) fn on_caller_stopped(&self, call_id: &str) {
+        if let Some(call) = lock(&self.calls).get_mut(call_id)
+            && let Some(opening) = &mut call.opening
+        {
+            opening.stops();
         }
     }
 
@@ -496,6 +594,9 @@ impl VoiceHandler {
         let (cancel, turn) = {
             let mut calls = lock(&self.calls);
             let call = calls.get_mut(call_id)?;
+            if call.opening.as_mut().is_some_and(|o| o.talks(item_id)) {
+                return None;
+            }
             let cancel = call.floor.on_caller_speech_started(item_id)?;
             (cancel, Arc::clone(&call.speech_turn))
         };
@@ -525,10 +626,17 @@ impl VoiceHandler {
         item_id: &str,
         now: u64,
     ) -> Option<TranscriptionRecovery> {
-        let outcome = lock(&self.calls)
-            .get_mut(call_id)?
-            .floor
-            .on_transcription_failed(item_id);
+        let outcome = {
+            let mut calls = lock(&self.calls);
+            let call = calls.get_mut(call_id)?;
+            // The opening answers a hello, and the agent an answer to it.
+            if let Some(opening) = &mut call.opening {
+                opening.unclear(item_id);
+                call.floor.on_caller_transcript_final(item_id);
+                return None;
+            }
+            call.floor.on_transcription_failed(item_id)
+        };
         let TranscriptionFailureOutcome::Recover {
             consecutive_failures,
             recovery_prompt,
@@ -558,8 +666,13 @@ impl VoiceHandler {
     }
 
     pub fn on_assistant_speech_done(&self, call_id: &str, response_id: &str) {
+        let mut whole = true;
         if let Some(call) = lock(&self.calls).get_mut(call_id) {
             call.floor.on_assistant_speech_done(response_id);
+            whole = call.cut_short.as_deref() != Some(response_id);
+        }
+        if is_opening(response_id, call_id) {
+            self.opening_over(call_id, whole);
         }
         self.speech_over.notify_all();
     }
@@ -578,6 +691,10 @@ impl VoiceHandler {
         let call = calls.get_mut(call_id)?;
         let _ = call.link.on_socket_drop(now);
         call.floor.on_caller_unheard();
+        // The next session never says that they stopped.
+        if let Some(opening) = &mut call.opening {
+            opening.stops();
+        }
         Some(call.link.state())
     }
 
@@ -708,7 +825,8 @@ impl VoiceHandler {
         self.telemetry.emit(
             TelemetryEvent::new("sense_voice", "call_ended", Level::Info, now_ms())
                 .attr("call_id", call_id)
-                .attr("reason", why),
+                .attr("reason", why)
+                .attr("replies", call.replies),
         );
     }
 
@@ -718,9 +836,12 @@ impl VoiceHandler {
             return Err(media_unavailable(req.action.as_str()));
         }
         match cmd {
-            VoiceControlCommand::VoicePlaceCall { to, purpose, key } => {
-                self.place_call(&to, purpose, key)
-            }
+            VoiceControlCommand::VoicePlaceCall {
+                to,
+                purpose,
+                opening,
+                key,
+            } => self.place_call(&to, purpose, opening, key),
             VoiceControlCommand::ResponseCancel {
                 call_id,
                 response_id,
@@ -828,6 +949,9 @@ impl VoiceHandler {
             self.speech_over.notify_all();
             return Err(e);
         }
+        if let Some(call) = lock(&self.calls).get_mut(call_id) {
+            call.replies += 1;
+        }
         Ok(Speech::Spoken)
     }
 
@@ -893,6 +1017,15 @@ impl VoiceHandler {
         }
         !failing
     }
+}
+
+/// The reply id of a call's opening.
+fn opening_id(call_id: &str) -> String {
+    format!("open:{call_id}")
+}
+
+pub(crate) fn is_opening(response_id: &str, call_id: &str) -> bool {
+    response_id.strip_prefix("open:") == Some(call_id)
 }
 
 /// The error for a reply the floor did not let through. A held reply can be retried once the
