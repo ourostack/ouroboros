@@ -13,7 +13,7 @@ use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
 use ouro_daemon::heart::launchd;
 use ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS;
-use ouro_daemon::providers::{LaneProbe, Silence, lane_probe_diagnostics};
+use ouro_daemon::providers::{LaneProbe, NONE_REACHED, Silence, lane_probe_diagnostics};
 use ouro_daemon::senses::peers::SIGN_IN_ENDS;
 use ouro_daemon::{Daemon, HABIT_CANNOT_RUN, nerves::imessage_health};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
@@ -239,6 +239,7 @@ pub(super) fn report_with(
         data["sync"] = sync;
     }
     if let Some(memory) = crate::memory::read() {
+        note_memory(&mut data, &memory);
         data["memory"] = memory;
     }
     let mut copies =
@@ -2417,9 +2418,27 @@ const LANE_RED_CODES: [&str; 5] = [
     "lane_model_busy",
 ];
 
+/// Says so in the finding that no model could be reached when memory pressure is critical too. A
+/// Mac that swaps hard can fail to connect, but this run doesn't prove that it did.
+fn note_memory(data: &mut Value, memory: &Value) {
+    if memory["pressure"] != "critical" {
+        return;
+    }
+    let found = data["diagnostics"].as_array_mut().into_iter().flatten();
+    for d in found.filter(|d| d["code"] == NONE_REACHED) {
+        d["message"] = json!(format!(
+            "{}. Memory pressure here is critical too: look at that as well, though it may not be the cause",
+            text(&d["message"])
+        ));
+    }
+}
+
 /// The model a lane finding is about, which stays its problem whichever way it fails. The words
 /// alone can't tell two models apart: a line is compared without its numbers.
 fn silent_model(d: &Value) -> Option<String> {
+    if d["code"] == NONE_REACHED {
+        return Some("no model can be reached".into());
+    }
     let message = text(&d["message"]);
     let mut quoted = message.split('`').skip(1).step_by(2);
     let model = match d["code"].as_str() {
@@ -2632,6 +2651,8 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     } else {
         out.extend(lane_red.iter().map(|d| Line {
             problem: silent_model(d),
+            // It says nothing of each model, so one told earlier hasn't cleared.
+            unread: d["code"] == NONE_REACHED,
             ..Line::red("lanes", d)
         }));
         for l in incomplete.into_iter().filter(|_| !says_incomplete) {
@@ -4481,6 +4502,38 @@ for line in sys.stdin:
                 "{printed:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_machine_that_reaches_no_model_says_when_it_is_also_short_of_memory() {
+        let unreached = || {
+            let mut d = data();
+            d["diagnostics"] = json!([{"severity": "error", "code": NONE_REACHED,
+                "message": "this machine couldn't reach any", "repair": "r", "actor": "agent-runnable"}]);
+            d
+        };
+        for (pressure, says) in [("critical", true), ("warning", false)] {
+            let mut d = unreached();
+            note_memory(&mut d, &json!({"pressure": pressure}));
+            let lanes: Vec<_> = lines(&d)
+                .into_iter()
+                .filter(|l| l.area == "lanes")
+                .collect();
+            assert_eq!(lanes.len(), 1);
+            assert!(!lanes[0].ok);
+            assert_eq!(
+                lanes[0].says.contains("Memory pressure here is critical"),
+                says,
+                "{}",
+                lanes[0].says
+            );
+        }
+        let mut other = data();
+        other["diagnostics"] = json!([{"severity": "error", "code": "lane_model_unanswered",
+            "message": "m", "repair": "r"}]);
+        let before = other.clone();
+        note_memory(&mut other, &json!({"pressure": "critical"}));
+        assert_eq!(other, before);
     }
 
     #[test]
