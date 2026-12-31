@@ -484,7 +484,8 @@ describe("nobody is left on read (keep in touch)", () => {
         await shutdownMcpFixtures()
       }
 
-      expect(lastSent(1)).toContain("newer-message-first")
+      // The person's newer message comes after it, so it isn't the last thing sent.
+      expect(JSON.stringify(mockCreate.mock.calls[1]![0].messages)).toContain("newer-message-first")
       expect(work).toEqual([])
       expect(nudges()).toBe(0)
       expect(answered(callbacks)).toBe("It's port 8080.")
