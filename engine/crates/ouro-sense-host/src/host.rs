@@ -103,12 +103,13 @@ const IMESSAGE_CHECK_BUDGET: Duration = Duration::from_secs(12);
 fn receipt_timeout(transport: &str, files: usize) -> Duration {
     // #4015, 2026-12-27: allow a second send for the caption if an older peer
     // declines files. One window can expire after a card lookup and two routes.
-    let sends = if transport == "a2a" && files > 0 {
-        2
-    } else {
-        1
+    // Telegram gets the words, then uploads each file, and once more when it won't draw a picture.
+    let sends = match transport {
+        "a2a" if files > 0 => files.max(2),
+        "telegram" => 1 + files * 4,
+        _ => files.max(1),
     };
-    SEND_TIMEOUT * u32::try_from(files.max(sends)).unwrap_or(u32::MAX)
+    SEND_TIMEOUT * u32::try_from(sends).unwrap_or(u32::MAX)
 }
 
 /// A reply held while someone on the call is talking is offered again every second for a
@@ -6222,8 +6223,8 @@ impl Host {
     }
 
     /// [`Host::send_proactive`] with files [`Host::prepare_attachments`] staged. The sense
-    /// sends them before the text, and the text may be empty when there is at least one. The
-    /// journal keeps the staged copies' paths, never their bytes.
+    /// sends them before the text, or after it on Telegram, and the text may be empty when there
+    /// is at least one. The journal keeps the staged copies' paths, never their bytes.
     pub fn send_proactive_with_attachments(
         &self,
         sense_id: &str,
@@ -8358,6 +8359,8 @@ mod card_tests {
         assert_eq!(receipt_timeout("imessage", 1), SEND_TIMEOUT);
         assert_eq!(receipt_timeout("imessage", 12), SEND_TIMEOUT * 12);
         assert!(receipt_timeout("a2a", 1) >= SEND_TIMEOUT * 2);
+        assert_eq!(receipt_timeout("telegram", 0), SEND_TIMEOUT);
+        assert_eq!(receipt_timeout("telegram", 2), SEND_TIMEOUT * 9);
     }
 
     #[test]
