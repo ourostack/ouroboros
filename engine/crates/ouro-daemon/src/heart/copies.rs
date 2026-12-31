@@ -785,7 +785,9 @@ fn unseal_bytes(line: &str, key: &XChaCha20Poly1305) -> Option<Vec<u8>> {
 /// The git locks under `repo` last written over `age` ago, by this machine's clock.
 fn locks_older_than(repo: &Path, age: Duration) -> Vec<PathBuf> {
     let mut old = Vec::new();
-    let mut dirs = vec![repo.to_path_buf()];
+    // Nor is one followed in place of `repo`, which could point at another repository.
+    let real = std::fs::symlink_metadata(repo).is_ok_and(|m| m.is_dir());
+    let mut dirs: Vec<_> = real.then(|| repo.to_path_buf()).into_iter().collect();
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             // A link is neither followed nor removed, so nothing outside `repo` is touched.

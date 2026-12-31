@@ -620,6 +620,22 @@ mod left_lock {
         assert!(!a.copies.observing(), "every read of the notes fails");
         assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 0));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn none_is_removed_through_a_link_to_another_repository() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        w.pass(2 * MINUTE, &[&a, &b]);
+        let repo = w.root("mini").join("state/copies.git");
+        let other = w.root("mini").join("state/other.git");
+        std::fs::rename(&repo, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &repo).unwrap();
+        let lock = leave(&w, "mini", Duration::from_secs(60 * 60));
+        assert_eq!(left_lock(&w.root("mini")), None);
+        w.pass(2 * MINUTE, &[&a, &b]);
+        assert!(lock.exists());
+    }
 }
 
 #[test]
