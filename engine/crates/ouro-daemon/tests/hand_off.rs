@@ -1508,7 +1508,7 @@ fn texts_during_a_change(
                 call("off", "hand_off", comparison())
             });
         }
-        words.lock().unwrap().push(prompt);
+        words.lock().unwrap().push(prompt.to_string());
         match (begun.fetch_add(1, Ordering::SeqCst), by_helper) {
             (0, _) => {}
             (1, true) => {
@@ -1528,12 +1528,12 @@ fn texts_during_a_change(
         let mut jobs = store.list_scheduled_tasks().unwrap().into_iter();
         let id = jobs.find(|t| t.id.starts_with("handoff-")).unwrap().id;
         let (started, starts) = std::sync::mpsc::channel();
-        for session in &sessions {
+        for &session in &sessions {
             let (daemon, chat) = (Arc::clone(daemon.get().unwrap()), Arc::clone(&chat));
             let (file, id, started) = (file.clone(), id.clone(), started.clone());
             open.lock().unwrap().push(std::thread::spawn(move || {
                 let mut req = text_from_nora("teams", Trust::Family, "one more thing");
-                req.session = (*session).into();
+                req.session = session.into();
                 let model = ScriptedModel::new(move |_, request| {
                     let _ = started.send(());
                     chat(&file, session, &id, request)
