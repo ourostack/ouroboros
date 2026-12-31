@@ -43,7 +43,7 @@ export default defineConfig({
     include: ["src/__tests__/eval/e2e.integration.test.ts", "src/__tests__/eval/profile.integration.test.ts", "src/__tests__/eval/u-e2e.integration.test.ts"],
     exclude: ["dist/**", "node_modules/**", "packages/**", ".claude/**"],
     maxWorkers: 1,
-    setupFiles: ["src/__tests__/nerves/global-capture.ts"],
+    setupFiles: ["src/__tests__/test-helpers/patient-waits.ts", "src/__tests__/nerves/global-capture.ts"],
     testTimeout: 300_000,
     hookTimeout: 600_000,
   },
