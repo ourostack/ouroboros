@@ -6,10 +6,14 @@ use crate::lanes_reminders_checkpoints::{
 };
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
 use ouro_core::{
-    Clock, ContentBlock, ManualClock, Message, ModelError, ModelExecutor, ModelRequest, Role, Trust,
+    Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelExecutor, ModelRequest,
+    Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_daemon::heart::monitors::scan;
-use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
+use ouro_daemon::{
+    BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
+    TurnRequest,
+};
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -1583,6 +1587,17 @@ fn a_job_changes_nothing_while_its_chat_has_an_unread_message() {
 
 #[test]
 fn a_job_that_goes_on_after_a_yes_reads_its_chat_first_too() {
+    texts_after_a_yes(false);
+}
+
+#[test]
+fn a_job_that_goes_on_after_a_yes_lets_the_daemon_stop_too() {
+    texts_after_a_yes(true);
+}
+
+/// Has Nora write while a job that got its yes is about to touch a file. Her chat's turn passes on
+/// that it mustn't or, with `stops`, is still open when the daemon stops.
+fn texts_after_a_yes(stops: bool) {
     let dir = tempfile::tempdir().unwrap();
     let ran = dir.path().join("ran");
     let w = world_with_tool(
@@ -1615,6 +1630,9 @@ fn a_job_that_goes_on_after_a_yes_reads_its_chat_first_too() {
     };
     let (daemon, file) = (Arc::clone(&w.daemon), ran.clone());
     let turn = Arc::new(std::sync::Mutex::new(None));
+    let server = Arc::new(std::sync::Mutex::new(stops.then(|| serve(&w))));
+    let over = Arc::new(AtomicBool::new(false));
+    let ended = Arc::clone(&over);
     let open = Arc::clone(&turn);
     let resumed = ScriptedModel::new(move |n, _| {
         if n > 0 {
@@ -1622,6 +1640,7 @@ fn a_job_that_goes_on_after_a_yes_reads_its_chat_first_too() {
         }
         let (started, starts) = std::sync::mpsc::channel();
         let (daemon, seen, id) = (Arc::clone(&daemon), file.clone(), id.clone());
+        let (server, ended) = (Arc::clone(&server), Arc::clone(&ended));
         *open.lock().unwrap() = Some(std::thread::spawn(move || {
             let model = ScriptedModel::new(move |_, request| {
                 let _ = started.send(());
@@ -1630,6 +1649,16 @@ fn a_job_that_goes_on_after_a_yes_reads_its_chat_first_too() {
                 }
                 std::thread::sleep(Duration::from_millis(1_500));
                 assert!(!seen.exists(), "it changed something before Nora was read");
+                if let Some(mut server) = server.lock().unwrap().take() {
+                    server.shutdown();
+                    for _ in 0..200 {
+                        if ended.load(Ordering::SeqCst) {
+                            return Ok(say("At nine."));
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    panic!("the job kept the daemon from stopping");
+                }
                 let words = json!({"id": id, "say": "Don't touch the file."});
                 Ok(call("tell", "hand_off", words))
             });
@@ -1643,9 +1672,97 @@ fn a_job_that_goes_on_after_a_yes_reads_its_chat_first_too() {
     let model = Arc::clone(&resumed) as Arc<dyn ModelExecutor>;
     let lane = ouro_mind::LaneName::Outward;
     let result = w.daemon.decide_approval_arc(&answer, None, lane, model);
-    assert_eq!(result.unwrap().text, "I left the file alone.");
+    over.store(true, Ordering::SeqCst);
+    if stops {
+        let why = result.unwrap_err().to_string();
+        assert!(why.contains("the daemon is stopping"), "{why}");
+        assert_eq!(resumed.requests().len(), 1);
+    } else {
+        assert_eq!(result.unwrap().text, "I left the file alone.");
+    }
     turn.lock().unwrap().take().unwrap().join().unwrap();
     assert!(!ran.exists(), "it did what Nora had just stopped");
+}
+
+/// Starts the daemon's own server, which stops the daemon as `ouro down` does.
+fn serve(w: &World) -> ControlServer {
+    let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    let config = ControlConfig {
+        write_descriptor: false,
+        ..ControlConfig::default()
+    };
+    ControlServer::start(Arc::clone(&w.daemon), model, None, config).unwrap()
+}
+
+#[test]
+fn a_job_that_waits_for_its_chat_lets_the_daemon_stop_and_goes_on_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let command = format!("touch '{}'", ran.display());
+    let running = Arc::new(OnceLock::<Arc<Daemon>>::new());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (waits, waiting) = std::sync::mpsc::channel();
+    let chat = std::sync::Mutex::new(Some((released, waits)));
+    let (daemon, asked) = (Arc::clone(&running), AtomicUsize::new(0));
+    let turn = Arc::new(std::sync::Mutex::new(None));
+    let open = Arc::clone(&turn);
+    let mut w = world(model(move |_, request| {
+        let of_the_job = |m: &Message| m.text().contains("This job was handed to you");
+        if !request.messages.iter().any(of_the_job) {
+            return Ok(if has_result(request) {
+                say("On it.")
+            } else {
+                call("off", "hand_off", comparison())
+            });
+        }
+        if let Some((released, waits)) = chat.lock().unwrap().take() {
+            let (started, starts) = std::sync::mpsc::channel();
+            let daemon = Arc::clone(daemon.get().unwrap());
+            *open.lock().unwrap() = Some(std::thread::spawn(move || {
+                let released = std::sync::Mutex::new(released);
+                let model = ScriptedModel::new(move |_, _| {
+                    let _ = started.send(());
+                    let _ = released.lock().unwrap().recv();
+                    Ok(say("At nine."))
+                });
+                let req = text_from_nora("teams", Trust::Family, "one more thing");
+                daemon.run_turn_arc(&req, model).unwrap();
+            }));
+            starts.recv_timeout(Duration::from_secs(30)).unwrap();
+            let _ = waits.send(());
+        }
+        Ok(match asked.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => call("own", "shell", json!({"command": command})),
+            _ => say("Tram A is 2 euros cheaper."),
+        })
+    }));
+    let _ = running.set(Arc::clone(&w.daemon));
+    let req = text_from_nora("teams", Trust::Family, "compare the trams");
+    let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    w.daemon.run_turn_arc(&req, model).unwrap();
+    w.clock.advance(1_000);
+    let mut server = serve(&w);
+    waiting.recv_timeout(Duration::from_secs(60)).unwrap();
+    std::thread::sleep(Duration::from_millis(1_500));
+    let (stopped, stops) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        server.shutdown();
+        let _ = stopped.send(());
+    });
+    let in_time = stops.recv_timeout(Duration::from_secs(20)).is_ok();
+    assert!(in_time, "the job kept the daemon from stopping");
+    assert!(!ran.exists(), "it changed something before Nora was read");
+    release.send(()).unwrap();
+    turn.lock().unwrap().take().unwrap().join().unwrap();
+
+    w.teams.take().unwrap().close(&w.daemon);
+    (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
+    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    w.settle();
+    assert!(ran.exists(), "it never went on");
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("It finished"), "{}", sent[0]);
 }
 
 #[test]
