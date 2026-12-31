@@ -1244,6 +1244,35 @@ fn a_turn_paused_during_its_last_reply_is_not_over_and_writes_it_again_after_new
     }
 }
 
+/// Has the turn told to wait, and then something else, while its first reply is on its way.
+struct CorrectedAsItAnswers<'a>(&'a Scripted, Arc<Pause>);
+
+impl ModelExecutor for CorrectedAsItAnswers<'_> {
+    fn complete(&self, req: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        if self.0.seen.lock().unwrap().is_empty() {
+            self.1.pause();
+            self.1.stop_commands();
+            self.1.carry_on();
+        }
+        self.0.complete(req, c)
+    }
+}
+
+#[test]
+fn a_last_reply_corrected_while_it_was_written_is_written_again() {
+    let rig = Rig::new(vec![say("done"), say("changed")]);
+    let pause = Arc::new(Pause::default());
+    rig.cancel.heed_pause(&pause);
+    let model = CorrectedAsItAnswers(&rig.model, pause);
+    let mut deps = rig.deps();
+    deps.model = &model;
+    let out = run_turn(&deps, &cfg(), &mut Vec::new(), Message::user_text("go")).unwrap();
+    let TurnOutcome::Completed { text, .. } = out else {
+        panic!("{out:?}");
+    };
+    assert_eq!(text, "changed");
+}
+
 #[test]
 fn a_paused_turn_can_be_cancelled() {
     let rig = Rig::new(vec![say("done")]);

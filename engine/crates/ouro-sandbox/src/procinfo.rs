@@ -503,6 +503,20 @@ pub(crate) fn freeze(pid: u32, mut note: impl FnMut(&[[u32; 2]])) -> Vec<u32> {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn is_in_group(pid: u32, group: u32) -> bool {
+    // SAFETY: a plain query about a process id; no memory is passed.
+    #[allow(unsafe_code)]
+    let its = unsafe { libc::getpgid(pid as libc::pid_t) };
+    u32::try_from(its) == Ok(group)
+}
+
+/// Windows writes no groups down.
+#[cfg(not(unix))]
+pub(crate) fn is_in_group(_pid: u32, _group: u32) -> bool {
+    false
+}
+
 /// Lets the groups [`freeze`] returned go on.
 #[cfg(unix)]
 pub(crate) fn thaw(frozen: &[u32]) {

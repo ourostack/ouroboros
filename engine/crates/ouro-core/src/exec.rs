@@ -706,9 +706,17 @@ impl CancelToken {
         self.gate_says(BeforeChange::Stop)
     }
 
-    /// Whether the turn was told something it hasn't read.
-    pub(crate) fn has_words_to_read(&self) -> bool {
-        self.gate_says(BeforeChange::Reread)
+    /// Waits until the turn isn't paused, and says whether the last reply it wrote meanwhile still
+    /// answers all it was told. A hold that came and went during that reply counts too.
+    pub(crate) fn reply_stands(&self) -> bool {
+        let held = self.is_paused();
+        self.stand_still();
+        let stops = self.0.root().stops_seen.load(Ordering::SeqCst);
+        self.command_stops() == stops
+            && !(held
+                && (self.is_paused()
+                    || self.is_cancelled()
+                    || self.gate_says(BeforeChange::Reread)))
     }
 
     /// Returns once the turn isn't paused, or is cancelled or its daemon stops. The calls it takes
