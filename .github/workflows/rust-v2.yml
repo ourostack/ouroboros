@@ -260,7 +260,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.engine == 'true'
     runs-on: ${{ github.event_name == 'merge_group' && matrix.os == 'ubuntu-latest' && 'ubuntu-26.04' || matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 30 }}
+    # A Mac took 41 minutes on 31 December, up from 33 the day before, and 45 stopped builds with no failed test.
+    # 80 min: Claude 12-31, twice the usual time, so it stops only a job that hangs; measured.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 80 || 30 }}
     env:
       RUSTFLAGS: "-C debuginfo=0"
       SLICES: ${{ matrix.os == 'windows-latest' && 6 || matrix.os == 'ubuntu-latest' && 2 || 1 }}
