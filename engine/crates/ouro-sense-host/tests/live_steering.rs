@@ -2024,6 +2024,7 @@ fn an_owed_message_is_tried_again_after_somebody_talks_over_its_answer() {
             .send_barge_in(&BargeIn {
                 transport: "phone".into(),
                 call_id: "call-1".into(),
+                message: None,
             })
             .unwrap();
         wait_for("barge-in handled", || {
