@@ -1,0 +1,30 @@
+name: release check 4741 4742
+on: { push: { branches: ["probe/release-check-4741"] } }
+permissions: { contents: read }
+jobs:
+  imessage:
+    name: "4741 ${{ matrix.npm }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { v2: v2-2.0.33, npm: 0.1.0-alpha.3340 }
+          - { v2: v2-2.0.306, npm: 0.1.0-alpha.3748 }
+    runs-on: macos-26
+    timeout-minutes: 45
+    env: { NEWV: "${{ matrix.v2 }}", NEWN: "${{ matrix.npm }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: bash t/im4758.sh released
+  keychain:
+    name: "4742 0.1.0-alpha.3748"
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: mkdir -p "$RUNNER_TEMP/rel" "$RUNNER_TEMP/new" && npm install --prefix "$RUNNER_TEMP/rel" --no-audit --no-fund --loglevel=error @ouro.bot/cli@0.1.0-alpha.3405 && npm install --prefix "$RUNNER_TEMP/new" --no-audit --no-fund --loglevel=error @ouro.bot/cli@0.1.0-alpha.3748
+      - run: python3 keychain4759.py

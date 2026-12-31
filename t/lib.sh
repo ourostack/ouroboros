@@ -1,8 +1,8 @@
 # source t/lib.sh; then: use <copy> <v2 tag> <npm version>
 R="$PWD"; REAL_HOME="${REAL_HOME:-$HOME}"; export PORT=18081; unset GITHUB_TOKEN GH_TOKEN
-NEWV=v2-2.0.33; NEWN=0.1.0-alpha.3340; BASEPATH="${BASEPATH:-$PATH}"
+NEWV="${NEWV:?}"; NEWN="${NEWN:?}"; BASEPATH="${BASEPATH:-$PATH}"
 use() { # each copy has its own home, npm folder and programs
-  [ "$(uname)-${3##*.}" = Darwin-3340 ] && { SAMEHOME=1; export HOME="$REAL_HOME"; } # launchd's own home is the machine's
+  [ "$(uname)" = Darwin ] && { SAMEHOME=1; export HOME="$REAL_HOME"; } # launchd's own home is the machine's
   W="$(dirname "$R")/w/$1"; mkdir -p "$W/home"; [ "${SAMEHOME:-}" ] || export HOME="$W/home"
   export NPM_CONFIG_PREFIX="$W/npm" PATH="$W/npm/bin:$HOME/.local/bin:$BASEPATH"
   [ -e "$W/ok" ] || (cd "$W" && bash "$R/t/setup.sh" "$2" "0.1.0-alpha.${3#0.1.0-alpha.}" && touch ok) 2>&1 | grep -v '^sense-'
