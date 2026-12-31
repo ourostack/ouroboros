@@ -287,6 +287,10 @@ pub(crate) struct TeamsSense {
 
 impl TeamsSense {
     pub(crate) fn connect(daemon: &Arc<Daemon>, root: &Path) -> Self {
+        Self::with_threading(daemon, root, false)
+    }
+
+    pub(crate) fn with_threading(daemon: &Arc<Daemon>, root: &Path, threading: bool) -> Self {
         let host = build_sense_host(
             Arc::clone(daemon),
             Arc::new(SyntheticModel),
@@ -297,7 +301,14 @@ impl TeamsSense {
         let (_path, token) = ensure_sense_token(root, "teams").unwrap();
         let handler = Arc::new(CaptureHandler::default());
         let client = SenseClient::start(
-            ClientConfig::new("teams", token.trim(), Capabilities::default()),
+            ClientConfig::new(
+                "teams",
+                token.trim(),
+                Capabilities {
+                    threading,
+                    ..Default::default()
+                },
+            ),
             Arc::new(DuplexConnector(host.clone())),
             Arc::clone(&handler) as Arc<dyn SenseHandler>,
             Arc::new(NullSink),
@@ -771,6 +782,51 @@ fn a_handed_reminder_needs_each_line_and_retires_a_late_recovered_sender() {
     assert_eq!(task().status, "failed");
     assert!(store.cut_off_turns("scheduled:two").unwrap().is_empty());
     assert_eq!(model.count(), 0);
+}
+
+#[test]
+fn a_fallback_does_not_settle_a_reminder_to_a_native_id_with_a_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "native-chat", json!({}));
+    let t0 = ms("2026-12-10T17:00:00Z");
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let sense = TeamsSense::connect(&daemon, &root);
+    let store = daemon.arc_store().unwrap();
+    let mut task = reminder("native", t0);
+    task.target_conversation_id = Some("club#fares".into());
+    store.create_scheduled_task(&task).unwrap();
+    let model = ScriptedModel::new(|step, _| {
+        let chat = match step {
+            0 => "teams:club#fares",
+            2 => "club#fares",
+            _ => return Ok(say("Sent.")),
+        };
+        Ok(call(
+            "send",
+            "send_message",
+            json!({
+                "sense":"teams", "conversation_id":chat, "text":"Ready."
+            }),
+        ))
+    });
+    let scheduler = BackgroundScheduler::new(daemon.clone(), model, SchedulerConfig::default());
+    let status = || {
+        store
+            .get_scheduled_task("native")
+            .unwrap()
+            .unwrap()
+            .body
+            .status
+    };
+    assert_eq!(scheduler.tick().tasks_ran, ["native"]);
+    assert_eq!(sense.sent()[0].conversation_id, "club");
+    assert_eq!(status(), "active");
+    clock.advance(60_000);
+    assert_eq!(scheduler.tick().tasks_ran, ["native"]);
+    assert_eq!(sense.sent()[1].conversation_id, "club#fares");
+    assert_eq!(status(), "completed");
+    sense.close(&daemon);
 }
 
 #[test]

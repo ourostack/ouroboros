@@ -1200,6 +1200,46 @@ fn a_side_turn_sees_what_the_busy_one_is_at_and_starts_nothing_that_is_not_its_o
 }
 
 #[test]
+fn a_side_turn_in_a_native_chat_does_not_read_the_threads_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Arc::new(Daemon::open(bundle(dir.path())).unwrap());
+    let chat = "teams:group#one";
+    daemon
+        .arc_store()
+        .unwrap()
+        .put_session_history_blob_cas(chat, &crate::scheduler::hash_chat_history(), 0)
+        .unwrap()
+        .unwrap();
+    let model = Arc::new(ScriptedModel::new(Box::new(|_, _| Ok(says("Soon.")))));
+    let runner = DaemonTurnRunner::new(daemon, model.clone(), LaneName::Outward);
+    let mut ask = from_sam(&format!("{chat}#side"), None, "Any news?");
+    ask.clean_context = true;
+    ask.sender.transport = "teams".into();
+    ask.sender.friend_trust = Trust::Friend;
+    ask.sender.effective = Trust::Friend;
+    ask.reply_to = Some(ouro_sense_host::runner::ReplyTo {
+        sense: "teams".into(),
+        conversation_id: "group#one".into(),
+        message_id: None,
+        in_reply_to: None,
+    });
+    runner.run_beside(
+        &ask,
+        &Beside {
+            chat: chat.into(),
+            takes: false,
+        },
+    );
+    let asked = model.requests().pop().unwrap();
+    let heard = asked.messages.last().map(own_words).unwrap_or_default();
+    assert!(heard.contains("Native answer"), "{heard}");
+    assert!(
+        !heard.contains("Thread answer") && !heard.contains("q7Zt0VbX"),
+        "{heard}"
+    );
+}
+
+#[test]
 fn a_side_turn_is_briefed_at_its_own_trust() {
     for (trust, told) in [(Trust::Friend, false), (Trust::Family, true)] {
         let dir = tempfile::tempdir().unwrap();

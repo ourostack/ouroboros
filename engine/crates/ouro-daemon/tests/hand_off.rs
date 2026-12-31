@@ -68,18 +68,19 @@ fn has_result(request: &ModelRequest) -> bool {
 }
 
 fn world(model: Arc<ScriptedModel>) -> World {
-    world_with_tool(model, None)
+    world_with(model, None, false)
 }
 
-fn world_with_tool(
+fn world_with(
     model: Arc<ScriptedModel>,
     tool: Option<Arc<dyn ouro_core::ToolExecutor>>,
+    threading: bool,
 ) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "handy", json!({}));
     let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
     let (daemon, scheduler) = open_with_tool(&root, &clock, &model, tool);
-    let teams = Some(TeamsSense::connect(&daemon, &root));
+    let teams = Some(TeamsSense::with_threading(&daemon, &root, threading));
     World {
         teams,
         scheduler,
@@ -410,9 +411,10 @@ fn an_approved_job_still_owes_a_result_without_repeating_the_approved_effect() {
 
     for ending in ["blank", "answer", "rest"] {
         let effects = Arc::new(AtomicUsize::new(0));
-        let w = world_with_tool(
+        let w = world_with(
             model(|_, _| Ok(call("step", "synthetic_step", json!({})))),
             Some(Arc::new(Step(Arc::clone(&effects)))),
+            false,
         );
         w.hand_off(&comparison());
         w.settle();
@@ -477,6 +479,37 @@ fn a_job_is_told_to_report_what_a_tool_of_its_own_let_it_down_on() {
     w.hand_off(&comparison());
     w.settle();
     assert!(w.sent()[0].contains("It finished"), "{:#?}", w.sent());
+}
+
+#[test]
+fn a_finished_job_answers_its_thread_once_and_completes_the_wake() {
+    check_thread_wake(true);
+}
+
+#[test]
+fn a_thread_wake_that_falls_back_to_main_is_not_retried() {
+    check_thread_wake(false);
+}
+
+fn check_thread_wake(threading: bool) {
+    let w = world_with(model(|_, _| Ok(say("Tram A."))), None, threading);
+    let mut input = comparison();
+    input["answer_to"] = ReplyTo {
+        sense: "teams".into(),
+        conversation_id: "teams:conv-nora#fares".into(),
+        message_id: None,
+        in_reply_to: None,
+    }
+    .arguments();
+    let id = w.hand_off(&input).remove(0);
+    w.settle();
+    assert_eq!(w.status(&format!("wake-{id}-1")), "completed");
+    w.clock.advance(10 * MINUTE);
+    w.settle();
+    let sent = w.teams.as_ref().unwrap().sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].conversation_id, "conv-nora");
+    assert_eq!(sent[0].thread_id.as_deref(), threading.then_some("fares"));
 }
 
 #[test]
