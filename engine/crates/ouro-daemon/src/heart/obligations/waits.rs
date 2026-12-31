@@ -741,6 +741,7 @@ mod tests {
         CardRow {
             id: "site/art#ship".into(),
             state: RowState::Recorded(state.into()),
+            gone: false,
             evidence: Some(evidence.into()),
             paused: false,
             needs_notice: false,
