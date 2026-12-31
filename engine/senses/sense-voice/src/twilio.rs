@@ -98,32 +98,9 @@ pub(crate) fn escape_xml(s: &str) -> String {
 }
 
 pub fn stream_failure_twiml() -> String {
-    say_and_hang_up(STREAM_FAILURE_LINE)
-}
-
-/// What a caller the agent takes no call from hears before the line ends: who they reached and
-/// that it can't take their call, and nothing about the people the agent knows.
-pub fn turned_away_twiml(agent_id: &str) -> String {
-    let name = spoken_name(agent_id);
-    say_and_hang_up(&format!(
-        "Hi, this is {name}. I'm sorry, I can't take your call. Goodbye."
-    ))
-}
-
-/// `agent_id` as a name to say aloud: `front-desk` is "Front Desk".
-fn spoken_name(agent_id: &str) -> String {
-    let words = agent_id.split(['-', '_']).filter(|word| !word.is_empty());
-    let words = words.map(|word| {
-        let (first, rest) = word.split_at(word.chars().next().map_or(0, char::len_utf8));
-        first.to_uppercase() + rest
-    });
-    words.collect::<Vec<_>>().join(" ")
-}
-
-fn say_and_hang_up(line: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Say>{}</Say><Hangup/></Response>",
-        escape_xml(line)
+        escape_xml(STREAM_FAILURE_LINE)
     )
 }
 

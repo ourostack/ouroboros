@@ -122,7 +122,7 @@ pub fn let_in(sense_id: &str, vouches: bool) -> String {
     let known = "people the agent has a friend record for, at acquaintance or above";
     let also = match sense_id {
         "voice" => {
-            "and, as an acquaintance at most, whoever answers a call the agent placed, or calls from a number it phoned in the last week or a known friend's number. Caller ID can be faked. Anybody else who rings hears who this is and that the agent can't take their call, then the line ends"
+            "and, as an acquaintance at most, whoever answers a call the agent placed, or calls from a number it phoned in the last week or a known friend's number. Caller ID can be faked"
         }
         "a2a" => {
             "those not in its peers file as a friend at most; and, as an acquaintance at most, agents in its peers file"

@@ -808,17 +808,6 @@ fn a_hang_up_waits_for_a_reply_that_got_in_first_and_stays_if_they_talk_over_it(
 }
 
 #[test]
-fn someone_the_agent_rang_is_hung_up_on_not_turned_away() {
-    let (host, _connector) = MockHost::new("tok-voice", Limits::default(), true);
-    let (leg, handler) = quiet_call();
-    handler.mark_placed("CA1");
-    let args = json!({"call_id": "CA1", "reason": ouro_sense_sdk::UNKNOWN_CALLER});
-    let end = handler.execute_action(&action(&host, "end-1", ActionName::VoiceEndCall, args));
-    assert_eq!(end.status, ActionStatus::Ok);
-    assert!(leg.events().iter().any(|e| e.starts_with("hangup:")));
-}
-
-#[test]
 fn a_hang_up_stays_if_they_speak_in_the_silence_after_the_last_words() {
     let (host, _connector) = MockHost::new("tok-voice", Limits::default(), true);
     let (leg, handler) = quiet_call();

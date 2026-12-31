@@ -48,8 +48,7 @@ use ouro_sense_sdk::{
     ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn,
     ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
     HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, ReactionParams,
-    RpcError, SILENT_BEATS, TypingParams, TypingState, UNKNOWN_CALLER, UiAction, UiFact, UiStyle,
-    code, method,
+    RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle, code, method,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -3341,9 +3340,8 @@ impl Host {
 
     /// The note about a stranger's call: who rang, how often, and what becomes of such a call.
     fn stranger_rang(&self, number: &str) -> String {
-        const TOLD: &str = "Strangers don't start a turn. The phone line is meant to tell them who \
-                            this is and that you can't take their call; this note doesn't say \
-                            whether they heard it";
+        const TOLD: &str = "Strangers don't start a turn, so the call is meant to end there; this \
+                            note doesn't say what they heard";
         if hides_number(number) {
             return format!("a stranger whose number doesn't show rang. {TOLD}");
         }
@@ -3403,9 +3401,9 @@ impl Host {
                 ("transport", json!(p.transport)),
             ],
         );
-        // No turn will speak on this call. The sense tells them so and ends the line.
+        // Nobody will speak on this call, so the line is not left open.
         if call {
-            let ended = self.end_call(&job.sense_id, &p.conversation_id, "", UNKNOWN_CALLER);
+            let ended = self.end_call(&job.sense_id, &p.conversation_id, "", "unknown caller");
             if let Err(e) = ended {
                 self.alert("stranger_call_not_ended", &job.key, &e);
             }

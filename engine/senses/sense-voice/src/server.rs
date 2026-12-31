@@ -6,7 +6,7 @@ use crate::handler::VoiceHandler;
 use crate::http::{HttpListener, HttpRequest, HttpResponse, HttpService};
 use crate::twilio::{
     admit_incoming_call, is_outbound, parse_form_urlencoded, stream_failure_twiml,
-    turned_away_twiml, verify_twilio_signature,
+    verify_twilio_signature,
 };
 use crate::{TRANSPORT_PSTN, VoiceConfig, capabilities};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -167,9 +167,7 @@ fn route(req: &HttpRequest, st: &ServerState) -> HttpResponse {
         ));
     }
     // `/stream-ended`: Twilio asks what to do once the media stream closes.
-    if st.handler.was_turned_away(call_sid) {
-        xml(turned_away_twiml(&st.cfg.agent_id))
-    } else if status == "failed" || st.handler.caller_external_id(call_sid).is_none() {
+    if status == "failed" || st.handler.caller_external_id(call_sid).is_none() {
         xml(stream_failure_twiml())
     } else {
         xml(HANGUP_TWIML.into())

@@ -353,7 +353,7 @@ fn a_strangers_call_is_noted_once_with_how_often_that_number_rang() {
     for (n, from) in [
         "+266696687",
         "7378742833",
-        "+86282452253",
+        "86282452253",
         "2562533",
         "+8656696",
         "464",

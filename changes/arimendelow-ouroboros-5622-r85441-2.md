@@ -1,0 +1,2 @@
+- When the agent phones a number, whoever is there can ring it back for a week and talk to it, unless the agent has shut them out. Before, it hung up on them. The agent is told when it phoned them, why, and whether they picked up.
+- The agent can see afterwards that a stranger rang and how often that number has. Each call is one note, however much they said.
