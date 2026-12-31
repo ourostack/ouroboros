@@ -268,8 +268,8 @@ impl FakeCloud {
             let _ = write_response(stream, &answer(status, why.to_string().into_bytes()));
             return;
         }
-        self.speech.lock().unwrap().push(asked);
         let said = self.speech_answers.lock().unwrap().pop_front();
+        self.speech.lock().unwrap().push(asked);
         let held = self.held_speech.lock().unwrap().take();
         if let Some(held) = held {
             held.arrived.send(()).unwrap();
@@ -1308,10 +1308,10 @@ fn the_voice_reports_an_extra_word_without_replaying_or_logging_the_line() {
 
 #[test]
 fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
-    speech_model_readback(false);
+    speech_model_readback(false, false);
 }
 
-fn speech_model_readback(wait_for_stop_before_receipt: bool) {
+fn speech_model_readback(wait_for_stop_before_receipt: bool, retry_before_stop: bool) {
     let (cloud, addr) = FakeCloud::start();
     let telemetry = Arc::new(MemorySink::default());
     let mut cfg = bridge_config(addr);
@@ -1423,21 +1423,29 @@ fn speech_model_readback(wait_for_stop_before_receipt: bool) {
         arrived,
         release: paused,
     });
-    let (go_on, rest) = mpsc::channel();
-    cloud
-        .speech_answers
-        .lock()
-        .unwrap()
-        .push_back(Said::LateOutage(rest));
+    let mut releases = Vec::new();
+    {
+        let mut answers = cloud.speech_answers.lock().unwrap();
+        if retry_before_stop {
+            answers.push_back(Said::Outage);
+        }
+        // The bridge makes at most three attempts before giving up on a sentence.
+        for _ in 0..3 {
+            let (go_on, rest) = mpsc::channel();
+            releases.push(go_on);
+            answers.push_back(Said::LateOutage(rest));
+        }
+    }
     let reply = outbound(&host, "CA-TTS", "dropped", "One more thing.");
     assert!(host.push(method::OUTBOUND, &reply, Some(8)));
-    // The receipt can arrive after the speech model's retry deadline. Observe the request and
-    // interrupt it first, while its held answer still belongs to that one request.
+    // Keep every attempt unanswered until the interruption, even if a retry starts first.
     arrivals.recv_timeout(WAIT).unwrap();
     if !wait_for_stop_before_receipt {
         resume.send(()).unwrap();
     }
-    assert_eq!(asked(), before + 1);
+    if retry_before_stop {
+        assert!(wait_until(WAIT, || asked() == before + 2));
+    }
     cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "again"}));
     if wait_for_stop_before_receipt {
         assert!(wait_until(WAIT, || telemetry.events().iter().any(|e| {
@@ -1447,8 +1455,17 @@ fn speech_model_readback(wait_for_stop_before_receipt: bool) {
     // Unlike the support helper, this keeps a barge-in that precedes the receipt.
     assert!(host.recv_response(8, WAIT).unwrap().is_ok());
     assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
-    assert_eq!(asked(), before + 1);
-    go_on.send(()).unwrap();
+    let stopped_at = asked();
+    assert!(stopped_at > before);
+    assert!(
+        cloud.speech.lock().unwrap()[before..stopped_at]
+            .iter()
+            .all(|request| request["input"] == "One more thing.")
+    );
+    cloud.speech_answers.lock().unwrap().clear();
+    for go_on in releases {
+        let _ = go_on.send(());
+    }
     cloud.push(
         json!({"type": "conversation.item.input_audio_transcription.completed",
         "item_id": "again", "transcript": "Yes?"}),
@@ -1462,12 +1479,16 @@ fn speech_model_readback(wait_for_stop_before_receipt: bool) {
     send(9, "trickle", "Nearly done.", vec![Said::Trickle]);
     if wait_for_stop_before_receipt {
         assert!(caller.hear_until(|h| played(h) > heard_before));
-        assert_eq!(asked(), before + 2);
+        assert_eq!(asked(), stopped_at + 1);
         resume.send(()).unwrap();
     }
     assert!(recv_response(&host, 9, WAIT).is_ok());
     assert!(caller.hear_within(3 * WAIT, |h| heard_mark(h, "cut:resp:trickle")));
-    assert_eq!(asked(), before + 2);
+    assert_eq!(asked(), stopped_at + 1);
+    assert_eq!(
+        cloud.speech.lock().unwrap()[stopped_at]["input"],
+        "Nearly done."
+    );
     assert!(!heard_mark(&caller.heard, "resp:dropped"));
     caller.acknowledge_mark(&host);
 
@@ -1542,7 +1563,12 @@ fn speech_model_readback(wait_for_stop_before_receipt: bool) {
 
 #[test]
 fn a_late_host_receipt_does_not_delay_stopping_an_unheard_speech_reply() {
-    speech_model_readback(true);
+    speech_model_readback(true, false);
+}
+
+#[test]
+fn a_retry_before_interruption_does_not_retry_afterwards() {
+    speech_model_readback(false, true);
 }
 
 #[test]
