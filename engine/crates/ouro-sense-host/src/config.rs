@@ -67,7 +67,7 @@ pub struct HostConfig {
     pub limits: Limits,
     /// How many attempts in a row a turn may have without finishing a step.
     pub max_turn_attempts: u32,
-    /// Turns queued or running beyond this are refused with backpressure before journaling.
+    /// Concurrent turns. Waiting messages and joins use no slots.
     pub max_queued_turns: usize,
     pub notice_backoff: BackoffPolicy,
     pub media: MediaPolicy,

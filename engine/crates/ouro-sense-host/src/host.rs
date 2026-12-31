@@ -54,12 +54,11 @@ use ouro_sense_sdk::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 // The host's own store of approvals and the decisions turns made on them.
@@ -208,6 +207,10 @@ struct Job {
     ask: Option<asks::AskReading>,
     /// The machine that took it in, when it was another one and came with its database.
     came_from: Option<String>,
+    /// Whether another copy of the agent may be on it by now, so it is asked about before it starts.
+    ask_again: bool,
+    /// Whether the agent didn't know its sender when it came in.
+    unknown: bool,
 }
 
 /// What the agent gets of one attachment.
@@ -358,8 +361,7 @@ impl Job {
     }
 }
 
-/// A conversation with a worker: the turn in progress and the messages waiting behind it. It
-/// exists exactly while its worker runs, so a status read never finds one without a turn.
+/// A conversation's opening message and the messages waiting behind it.
 struct Conv {
     turn: Turn,
     queue: VecDeque<Job>,
@@ -379,6 +381,131 @@ struct OmittedLine {
     job: Job,
     attempt: u32,
     got: Vec<String>,
+}
+
+/// One place in line per conversation, not per message. A worker hands its slot to the
+/// oldest waiting conversation after each turn, even when its own chat has more to do.
+#[derive(Default)]
+struct Conversations {
+    running: HashMap<String, Conv>,
+    waiting: HashMap<String, Conv>,
+    order: VecDeque<String>,
+    full_since_ms: Option<u64>,
+    /// By sense, and by the chat that had no room, or `None` when every turn was busy. Kept until
+    /// there is room again.
+    refused: HashMap<(String, Option<String>), Refused>,
+}
+
+/// Messages refused for one reason.
+struct Refused {
+    since_ms: u64,
+    count: u64,
+    /// How many of them a full chat refused while every turn was busy too.
+    also_busy: u64,
+}
+
+/// Messages from people the agent doesn't know that recoveries are about to bring back in, by
+/// recovery and key, each with its chat. Two connections of one sense may both plan one message.
+#[derive(Default)]
+struct Returning(BTreeMap<u64, HashMap<String, String>>);
+
+impl Returning {
+    /// Starts a recovery, and returns its number.
+    fn begin(&mut self) -> u64 {
+        let id = self.0.last_key_value().map_or(0, |(id, _)| id + 1);
+        self.0.insert(id, HashMap::new());
+        id
+    }
+
+    /// Lets go of a message that is back in, or never will be, for every recovery.
+    fn settled(&mut self, key: &str) {
+        for theirs in self.0.values_mut() {
+            theirs.remove(key);
+        }
+    }
+
+    /// Each message once, with its chat.
+    fn all(&self) -> HashMap<&String, &String> {
+        self.0.values().flatten().collect()
+    }
+}
+
+/// Messages from people the agent doesn't know that one chat has outside its conversation.
+#[derive(Clone, Copy, Default)]
+struct Outside {
+    /// Kept back for another copy of the agent.
+    held: usize,
+    /// On their way back in after a restart or reconnect.
+    returning: usize,
+}
+
+impl Conversations {
+    fn full(&self, limit: usize) -> bool {
+        self.running.len() >= limit
+    }
+
+    fn occupied(&mut self, limit: usize, now: u64) {
+        if self.full(limit) {
+            self.full_since_ms.get_or_insert(now);
+        }
+    }
+
+    fn wait(&mut self, ck: String, conv: Conv) {
+        self.order.push_back(ck.clone());
+        self.waiting.insert(ck, conv);
+    }
+
+    /// Before every other chat: its turn isn't over.
+    fn wait_first(&mut self, ck: String, conv: Conv) {
+        self.order.push_front(ck.clone());
+        self.waiting.insert(ck, conv);
+    }
+
+    /// The chat that takes a slot just given back.
+    fn next(&mut self, now: u64) -> Option<(String, Job)> {
+        let Some(ck) = self.order.pop_front() else {
+            self.full_since_ms = None;
+            self.refused.retain(|(_, chat), refused| {
+                refused.also_busy = 0;
+                chat.is_some()
+            });
+            return None;
+        };
+        let mut conv = self.waiting.remove(&ck)?;
+        conv.turn.started_ms = now;
+        let first = conv.turn.opening.clone();
+        self.running.insert(ck.clone(), conv);
+        Some((ck, first))
+    }
+
+    /// How many messages from people the agent doesn't know no turn has read in this chat.
+    fn strangers_waiting(&self, ck: &str, outside: &HashMap<String, Outside>) -> usize {
+        let next = self.waiting.get(ck);
+        (self.running.get(ck).into_iter().chain(next))
+            .map(Conv::strangers_waiting)
+            .chain(next.map(|conv| usize::from(conv.turn.opening.unknown)))
+            .chain(outside.get(ck).map(|o| o.held + o.returning))
+            .sum()
+    }
+
+    /// Drops the refusals of chats that have room again, however they got it. Those made while
+    /// every turn was busy too go on counting for that.
+    fn forget_refusals(&mut self, limit: usize, outside: &HashMap<String, Outside>) {
+        let mut over = Vec::new();
+        for ((sense, chat), refused) in std::mem::take(&mut self.refused) {
+            let room = |ck: &String| self.strangers_waiting(ck, outside) < limit;
+            if chat.as_ref().is_some_and(room) {
+                over.push((sense, refused.also_busy));
+            } else {
+                self.refused.insert((sense, chat), refused);
+            }
+        }
+        for (sense, count) in over {
+            if let Some(all_busy) = self.refused.get_mut(&(sense, None)) {
+                all_busy.count += count;
+            }
+        }
+    }
 }
 
 /// The turn a conversation's worker is on, from taking up its job until it is finished.
@@ -580,6 +707,45 @@ impl Conv {
             queue: VecDeque::new(),
             left_out: Vec::new(),
         }
+    }
+
+    /// Its opening message and those behind it, in order.
+    fn jobs(&mut self) -> impl Iterator<Item = &mut Job> {
+        std::iter::once(&mut self.turn.opening).chain(&mut self.queue)
+    }
+
+    /// Takes the messages `out` picks out of a chat whose turn hasn't begun; the next one left
+    /// opens the turn. The `bool` says whether one is left.
+    fn take_out(
+        &mut self,
+        ck: &str,
+        now_ms: u64,
+        mut out: impl FnMut(&Job) -> bool,
+    ) -> (Vec<Job>, bool) {
+        let opening = out(&self.turn.opening);
+        let mut gone = Vec::from_iter(opening.then(|| self.turn.opening.clone()));
+        let (more, rest): (VecDeque<_>, _) =
+            std::mem::take(&mut self.queue).into_iter().partition(out);
+        gone.extend(more);
+        self.queue = rest;
+        if opening {
+            let Some(next) = self.queue.pop_front() else {
+                return (gone, false);
+            };
+            self.turn = Turn::new(&next, ck, now_ms);
+        }
+        (gone, true)
+    }
+
+    /// How many messages from people the agent doesn't know the running turn hasn't read.
+    fn strangers_waiting(&self) -> usize {
+        let steers = self.turn.mailbox.iter().flat_map(|mailbox| {
+            let read = (mailbox.steers.len()).saturating_sub(mailbox.token.steering_len());
+            mailbox.steers.iter().skip(read).flatten()
+        });
+        (self.queue.iter().chain(steers))
+            .filter(|job| job.unknown)
+            .count()
     }
 
     /// The rest of the burst `first` opened, taken off the queue: the same person's waiting
@@ -792,8 +958,10 @@ struct Inner {
     /// Dropping a sender ends that silence watch, even if the new link soon goes away.
     silent: Mutex<HashMap<String, Sender<()>>>,
     health: Mutex<HashMap<String, HealthReport>>,
-    convs: Mutex<HashMap<String, Conv>>,
+    convs: Mutex<Conversations>,
     active_keys: Mutex<HashSet<String>>,
+    /// How many threads read the files of follow-ups, and the messages waiting for one.
+    readers: Mutex<(usize, VecDeque<(String, Job)>)>,
     queued: AtomicUsize,
     /// The agent's other copies, when it may have any.
     copies: OnceLock<Arc<dyn Copies>>,
@@ -805,6 +973,7 @@ struct Inner {
     cannot_open: Mutex<String>,
     closed: AtomicBool,
     recovering: AtomicUsize,
+    returning: Mutex<Returning>,
     idle: (Mutex<HashSet<String>>, Condvar),
     /// When the shared wait runs out, start with the skipped send next time.
     next_check: Mutex<HashMap<String, String>>,
@@ -825,6 +994,8 @@ pub struct Host {
 
 struct RecoveryGuard {
     inner: Arc<Inner>,
+    /// Its number in [`Inner::returning`].
+    id: u64,
 }
 
 /// Held from the decision to retry to settlement, including backoff. Expiry and a
@@ -844,6 +1015,7 @@ impl Drop for SendClaim {
 
 impl Drop for RecoveryGuard {
     fn drop(&mut self) {
+        lock(&self.inner.returning).0.remove(&self.id);
         self.inner.recovering.fetch_sub(1, Ordering::SeqCst);
         let (m, cv) = &self.inner.idle;
         let _g = lock(m);
@@ -1072,6 +1244,10 @@ fn under(line: Option<&str>, words: String) -> String {
     }
 }
 
+fn inbound_key(sense_id: &str, p: &InboundParams) -> String {
+    format!("{sense_id}:{}:{}", p.transport, p.idempotency_key)
+}
+
 fn conv_key(transport: &str, conversation_id: &str) -> String {
     format!("{transport}:{conversation_id}")
 }
@@ -1109,8 +1285,9 @@ impl Host {
                 links: Mutex::new(HashMap::new()),
                 silent: Mutex::new(HashMap::new()),
                 health: Mutex::new(HashMap::new()),
-                convs: Mutex::new(HashMap::new()),
+                convs: Mutex::default(),
                 active_keys: Mutex::new(HashSet::new()),
+                readers: Mutex::default(),
                 queued: AtomicUsize::new(0),
                 copies: OnceLock::new(),
                 held: Mutex::new(Vec::new()),
@@ -1118,6 +1295,7 @@ impl Host {
                 cannot_open: Mutex::new(String::new()),
                 closed: AtomicBool::new(false),
                 recovering: AtomicUsize::new(0),
+                returning: Mutex::default(),
                 idle: (Mutex::new(HashSet::new()), Condvar::new()),
                 next_check: Mutex::default(),
                 approvals: Mutex::new(HashMap::new()),
@@ -1282,6 +1460,7 @@ impl Host {
         let written: Vec<_> = {
             let convs = lock(&self.inner.convs);
             let turn = convs
+                .running
                 .values()
                 .map(|c| &c.turn)
                 .find(|t| t.key == answer && t.attempt == Some(attempt));
@@ -1348,6 +1527,66 @@ impl Host {
         lock(&self.inner.health).get(sense_id).cloned()
     }
 
+    /// Live capacity and the work holding it, without any message text. A join is not a
+    /// waiting turn, even while its journal row is pending.
+    pub fn intake_snapshot(&self) -> Value {
+        let (mut convs, outside) = self.load();
+        convs.forget_refusals(self.inner.config.max_queued_turns, &outside);
+        let turns: Vec<_> = convs
+            .running
+            .values()
+            .map(|conv| {
+                let t = &conv.turn;
+                let joined = t.absorbed.len()
+                    + t.mailbox
+                        .as_ref()
+                        .map_or(0, |m| m.steers.iter().flatten().count());
+                json!({"sense": t.sense_id, "session": t.session_id, "started_ms": t.started_ms,
+                "joined": joined, "queued": conv.queue.len()})
+            })
+            .collect();
+        // Each refusal is told once, by its cause: every turn busy, or a chat with no room.
+        let mut refused_on = serde_json::Map::new();
+        let mut refused = 0;
+        for ((sense, chat), r) in &convs.refused {
+            let on = (refused_on.entry(sense.as_str()))
+                .or_insert_with(|| json!({"count": 0, "chats": []}));
+            if let (Some(ck), Some(chats)) = (chat, on["chats"].as_array_mut()) {
+                chats.push(json!({"chat": ck, "since_ms": r.since_ms, "count": r.count,
+                    "waiting": convs.strangers_waiting(ck, &outside),
+                    "held": outside.get(ck).map_or(0, |o| o.held),
+                    "started_ms": convs.running.get(ck).map(|conv| conv.turn.started_ms)}));
+            } else {
+                on["count"] = json!(r.count);
+                refused += r.count;
+            }
+        }
+        json!({"since_ms": convs.full_since_ms, "refused": refused, "refused_on": refused_on,
+            "running": turns.len(), "waiting": convs.waiting.len(), "turns": turns})
+    }
+
+    /// The conversations, and by chat what is outside them. Each message counts once: one being
+    /// let in counts in its conversation, and one kept back no longer counts as returning.
+    fn load(&self) -> (MutexGuard<'_, Conversations>, HashMap<String, Outside>) {
+        let held = lock(&self.inner.held);
+        let convs = lock(&self.inner.convs);
+        let active = lock(&self.inner.active_keys);
+        let mut chats: HashMap<String, Outside> = HashMap::new();
+        for job in held.iter().filter(|job| job.unknown) {
+            if !active.contains(&job.key) {
+                let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+                chats.entry(ck).or_default().held += 1;
+            }
+        }
+        let returning = lock(&self.inner.returning);
+        for (key, ck) in returning.all() {
+            if !active.contains(key) && !held.iter().any(|job| job.key == *key) {
+                chats.entry(ck.clone()).or_default().returning += 1;
+            }
+        }
+        (convs, chats)
+    }
+
     pub fn is_connected(&self, sense_id: &str) -> bool {
         lock(&self.inner.links)
             .get(sense_id)
@@ -1358,7 +1597,7 @@ impl Host {
     /// answers.
     pub fn running_sessions(&self) -> HashMap<String, (String, Progress)> {
         let convs = lock(&self.inner.convs);
-        let turns = convs.values().map(|c| &c.turn);
+        let turns = convs.running.values().map(|c| &c.turn);
         turns
             .map(|t| {
                 let progress = t.mailbox.as_ref().map(|m| m.token.progress());
@@ -1499,6 +1738,7 @@ impl Host {
         self.inner.recovering.fetch_add(1, Ordering::SeqCst);
         RecoveryGuard {
             inner: Arc::clone(&self.inner),
+            id: lock(&self.inner.returning).begin(),
         }
     }
 
@@ -1506,6 +1746,7 @@ impl Host {
     /// behind it, and whether guidance reaches it now. Oldest first; empty when idle.
     pub fn active_turns_snapshot(&self) -> Vec<ActiveTurn> {
         let mut turns: Vec<ActiveTurn> = lock(&self.inner.convs)
+            .running
             .values()
             .map(|conv| conv.snapshot(self.now()))
             .collect();
@@ -1523,7 +1764,7 @@ impl Host {
     /// took it up. Another agent's doesn't count, nor what this agent's own sessions hand a chat.
     pub fn someone_waits(&self, within_ms: u64) -> bool {
         let now = self.now();
-        lock(&self.inner.convs).values().any(|conv| {
+        lock(&self.inner.convs).running.values().any(|conv| {
             let turn = &conv.turn;
             let getting_ready = match &turn.mailbox {
                 Some(mailbox) => mailbox.token.getting_ready(),
@@ -1567,7 +1808,7 @@ impl Host {
         let ck = conv_key(transport, conversation_id);
         let (session_id, added) = {
             let mut convs = lock(&self.inner.convs);
-            convs.get_mut(&ck).and_then(|conv| {
+            convs.running.get_mut(&ck).and_then(|conv| {
                 let mailbox = conv.turn.open_mailbox()?;
                 let added = mailbox.token.steer_note(message, note_id, urgent);
                 if added {
@@ -1628,8 +1869,7 @@ impl Host {
         }
         // Sent before a turn started here: the caller's send says so.
         if store.get_side_effect(handed.key).map_err(unread)?.is_some()
-            || !lock(&self.inner.convs).contains_key(&ck)
-            || self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns
+            || !lock(&self.inner.convs).running.contains_key(&ck)
         {
             return Ok(Relayed::NoRunningTurn);
         }
@@ -1719,10 +1959,13 @@ impl Host {
             bound_approval: IngressApprovalContext::NoneOpen,
             ask: None,
             came_from: None,
+            ask_again: false,
+            unknown: false,
         };
         // The turn can't end between this look and the hand-off: ending takes the same lock.
         let mut convs = lock(&self.inner.convs);
         let Some(conv) = convs
+            .running
             .get_mut(&ck)
             .filter(|conv| handed.from != ck && handed.from != conv.turn.session_id)
         else {
@@ -1762,7 +2005,7 @@ impl Host {
     /// Notes that the turn running in the chat `ck` (`transport:conversation`) just wrote there
     /// with `send_message`: it has had its say on what it had been handed by then.
     pub fn turn_wrote(&self, ck: &str) {
-        if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
+        if let Some(conv) = lock(&self.inner.convs).running.get_mut(ck) {
             self.had_its_say(conv);
             conv.turn.written_through = conv.turn.absorbed.len();
         }
@@ -1771,7 +2014,7 @@ impl Host {
     /// Notes that words the turn in `ck` wrote before a tool call went out as a message. That is
     /// its say on what it had been handed by then too, but no answer to what the person asked.
     fn turn_spoke(&self, ck: &str) {
-        if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
+        if let Some(conv) = lock(&self.inner.convs).running.get_mut(ck) {
             self.had_its_say(conv);
             conv.turn.spoken_through = conv.turn.absorbed.len();
         }
@@ -1802,7 +2045,7 @@ impl Host {
     /// A resumed session can be answering a card from another thread. Its mailbox,
     /// not the session name or the original request, identifies the answer in flight.
     pub fn mailbox_turn(&self, token: &CancelToken) -> Option<String> {
-        lock(&self.inner.convs).values().find_map(|conv| {
+        lock(&self.inner.convs).running.values().find_map(|conv| {
             let mailbox = conv.turn.mailbox.as_ref()?;
             mailbox
                 .token
@@ -1876,7 +2119,7 @@ impl Host {
 
     fn on_turn<T>(&self, turn_key: &str, f: impl FnOnce(&mut Turn) -> T) -> Option<T> {
         let mut convs = lock(&self.inner.convs);
-        let mut turns = convs.values_mut().map(|conv| &mut conv.turn);
+        let mut turns = convs.running.values_mut().map(|conv| &mut conv.turn);
         turns.find(|turn| turn.key == turn_key).map(f)
     }
 
@@ -2260,7 +2503,7 @@ impl Host {
             "" => String::new(),
             why => format!(" ({why}; trying again)"),
         };
-        Some(match self.admit(&job.sense_id, p, None) {
+        Some(match self.admit(&job.sense_id, p, None, false) {
             Ok(_) => format!(
                 "[{what}: this computer is still getting what it needs to open it{so_far}; \
                  what is in it will follow by itself]"
@@ -2475,12 +2718,12 @@ impl Host {
         ));
         // Snapshot pre-existing crash recovery synchronously BEFORE answering handshake so
         // newly arriving inbound frames can never be double-enqueued by `recover_incomplete`.
-        let (retries, replays) = self.plan_recovery(&hello.sense_id);
-        // Claim recovery BEFORE answering the handshake so a caller that sees the sense
+        let recovery = self.begin_recovery();
+        let (retries, replays) = self.plan_recovery(&hello.sense_id, &recovery);
+        // Recovery is claimed BEFORE answering the handshake so a caller that sees the sense
         // connected and calls `wait_idle` waits for `execute_recovery` (including non-enqueued
         // settlements like `turn_already_answered` and their telemetry) to finish.
         // The same holds for the turns that answer owed messages, which follow it.
-        let recovery = self.begin_recovery();
         // Registered before the plugin can see the answer: a sense that has seen its handshake
         // succeed is already addressable by `request_action`.
         let mut replaced = None;
@@ -2698,19 +2941,92 @@ impl Host {
         let may_vouch = || self.offers(sense_id, ActionName::PersonVouch);
         let sender = identity::bind_inbound(binding, self.inner.friends.as_ref(), &p, may_vouch)
             .map_err(|e| RpcError::new(code::FORBIDDEN, e.to_string()))?;
-        if self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns {
-            return Err(RpcError::new(code::BACKPRESSURE, "too many turns queued"));
+        let unknown = sender.friend_trust == Trust::Stranger || self.unproven(sense_id, &p);
+        if unknown {
+            self.room_for_a_stranger(sense_id, &p)?;
         }
         let bound_approval =
             self.capture_approval_binding(&conv_key(&p.transport, &p.conversation_id));
         let seq = self
-            .admit(sense_id, p, bound_approval)
+            .admit(sense_id, p, bound_approval, unknown)
             .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
         Ok(InboundAck {
             accepted: sender.friend_trust > Trust::Stranger,
             duplicate: seq.is_none(),
             seq,
         })
+    }
+
+    /// Whether only the sense can say who sent this, and hasn't been asked yet.
+    fn unproven(&self, sense_id: &str, p: &InboundParams) -> bool {
+        let (from, tenant) = (p.sender_external_id.as_str(), tenant_of(p));
+        self.offers(sense_id, ActionName::PersonVouch)
+            && !(self.inner.friends)
+                .lookup_in_tenant(&p.transport, from, tenant)
+                .is_some_and(|f| f.trust_level > Trust::Stranger)
+    }
+
+    /// A known sender's message is always kept. Anyone can send the agent one, so those from people
+    /// it doesn't know are refused while as many of theirs wait in that chat as turns may run, or
+    /// while every turn is busy, unless it is for the sender's own running turn. What a turn has
+    /// read waits no longer, and no chat uses up another's room.
+    fn room_for_a_stranger(&self, sense_id: &str, p: &InboundParams) -> Result<(), RpcError> {
+        let ck = conv_key(&p.transport, &p.conversation_id);
+        let limit = self.inner.config.max_queued_turns;
+        let steers = self.steer_guidance(sense_id, p).is_some();
+        let room = || {
+            let (mut convs, outside) = self.load();
+            convs.forget_refusals(limit, &outside);
+            let joins = steers
+                && convs.running.get(&ck).is_some_and(|conv| {
+                    conv.turn.sense_id == sense_id
+                        && conv.turn.sender == p.sender_external_id
+                        && conv.turn.session_id == session_of(&ck, p)
+                });
+            let crowded = convs.strangers_waiting(&ck, &outside) >= limit;
+            let full = convs.full(limit) && !joins;
+            (convs, crowded, full)
+        };
+        let (crowded, full) = {
+            let (_convs, crowded, full) = room();
+            (crowded, full)
+        };
+        // One that came before is a duplicate, not one to try again.
+        let key = inbound_key(sense_id, p);
+        if !(crowded || full) || matches!(self.inner.store.turn_attempt(&key), Ok(Some(_))) {
+            return Ok(());
+        }
+        let (mut convs, crowded, full) = room();
+        if !(crowded || full) {
+            return Ok(());
+        }
+        let now = self.now();
+        let mut refused = |chat, count, also_busy| {
+            let key = (sense_id.into(), chat);
+            let said = convs.refused.entry(key).or_insert(Refused {
+                since_ms: now,
+                count: 0,
+                also_busy: 0,
+            });
+            said.count = said.count.saturating_add(count);
+            said.also_busy = said.also_busy.saturating_add(also_busy);
+        };
+        if full {
+            refused(None, u64::from(!crowded), 0);
+        }
+        if crowded {
+            refused(Some(ck.clone()), 1, u64::from(full));
+        }
+        if full {
+            convs.full_since_ms.get_or_insert(now);
+        }
+        Err(RpcError::new(
+            code::BACKPRESSURE,
+            match crowded {
+                true => "too many messages waiting in this chat",
+                false => "all turns busy",
+            },
+        ))
     }
 
     /// Journals an inbound item and, the first time, admits it to its conversation. Returns its
@@ -2720,17 +3036,21 @@ impl Host {
         sense_id: &str,
         p: InboundParams,
         bound_approval: Option<InboundApprovalBinding>,
+        unknown: bool,
     ) -> Result<Option<u64>, String> {
-        let key = format!("{sense_id}:{}:{}", p.transport, p.idempotency_key);
+        let key = inbound_key(sense_id, &p);
         // Read once, as it comes in, and journaled with it: a replay answers what was open then.
         let mut ask = self.read_ask(sense_id, &p, bound_approval.as_ref());
-        let payload = json!({
+        let mut payload = json!({
             "sense_id": sense_id,
             "key": key,
             "params": p,
             "bound_approval": bound_approval,
             "ask": ask,
         });
+        if unknown {
+            payload["unknown"] = json!(true);
+        }
         let outcome = self
             .inner
             .store
@@ -2769,6 +3089,8 @@ impl Host {
                 None => IngressApprovalContext::NoneOpen,
             },
             came_from: None,
+            ask_again: false,
+            unknown,
         });
         Ok(Some(seq))
     }
@@ -2794,44 +3116,93 @@ impl Host {
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let now = self.now();
         let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
-        let (start, joined) = {
+        let (start, joined, follow_up) = {
             let mut convs = lock(&self.inner.convs);
-            let (conv, first) = match convs.entry(ck.clone()) {
-                Entry::Occupied(conv) => (conv.into_mut(), false),
-                Entry::Vacant(at) => (at.insert(Conv::new(&job, &ck, now)), true),
-            };
-            match first {
-                true => (Some(job), 0),
-                false => (None, conv.admit(job, &ck)),
+            let Conversations {
+                running, waiting, ..
+            } = &mut *convs;
+            if let Some(conv) = running.get_mut(&ck) {
+                (None, conv.admit(job, &ck), true)
+            } else if let Some(conv) = waiting.get_mut(&ck) {
+                self.let_go([&mut job]);
+                (None, conv.admit(job, &ck), true)
+            } else {
+                if convs.full(self.inner.config.max_queued_turns) {
+                    self.let_go([&mut job]);
+                }
+                let conv = Conv::new(&job, &ck, now);
+                if convs.full(self.inner.config.max_queued_turns) {
+                    convs.wait(ck.clone(), conv);
+                    (None, 0, false)
+                } else {
+                    convs.running.insert(ck.clone(), conv);
+                    convs.occupied(self.inner.config.max_queued_turns, now);
+                    (Some(job), 0, false)
+                }
             }
         };
         self.emit_steered(&transport, joined);
-        let host = self.clone();
         let Some(job) = start else {
             // It joins once its files are read; if the turn ends first, its own turn uses them.
-            if let Some(job) = unread {
-                std::thread::spawn(move || {
-                    host.read_files(&job);
-                    let joined = (lock(&host.inner.convs).get_mut(&ck)).map_or(0, |c| c.join(&ck));
-                    host.emit_steered(&transport, joined);
-                });
+            if let Some(job) = unread.filter(|_| follow_up) {
+                self.read_behind(ck, job);
             }
             return;
         };
+        self.work(ck, job);
+    }
+
+    /// Reads the files of a message that came behind a turn, then lets the turn take it in. No
+    /// more threads read at once than turns may run; the rest wait, oldest first.
+    fn read_behind(&self, ck: String, job: Job) {
+        {
+            let mut readers = lock(&self.inner.readers);
+            readers.1.push_back((ck, job));
+            if readers.0 >= self.inner.config.max_queued_turns.max(1) {
+                return;
+            }
+            readers.0 += 1;
+        }
+        let host = self.clone();
+        std::thread::spawn(move || {
+            loop {
+                let (ck, job) = {
+                    let mut readers = lock(&host.inner.readers);
+                    let Some(next) = readers.1.pop_front() else {
+                        readers.0 -= 1;
+                        return;
+                    };
+                    next
+                };
+                if let Err(said) = ouro_core::panics::catch(|| host.read_files(&job)) {
+                    host.alert("file_reader_panicked", &job.key, &said);
+                    continue;
+                }
+                let joined =
+                    (lock(&host.inner.convs).running.get_mut(&ck)).map_or(0, |c| c.join(&ck));
+                host.emit_steered(&job.params.transport, joined);
+            }
+        });
+    }
+
+    /// Starts a worker on `job`, which holds a slot in chat `ck`.
+    fn work(&self, ck: String, job: Job) {
+        let host = self.clone();
         let worker = std::thread::Builder::new().name(CHAT_WORKER.into());
         worker
-            .spawn(move || host.drain(&ck, job))
+            .spawn(move || host.drain(ck, job))
             .unwrap_or_else(|why| std::panic::resume_unwind(Box::new(why)));
     }
 
-    /// One worker per conversation: FIFO, so a conversation never has two turns in flight.
-    /// `first` is the job its turn record was opened with.
-    fn drain(&self, ck: &str, first: Job) {
-        let mut next = Some(first);
-        while let Some(mut job) = next {
-            self.gather(&mut job, ck);
+    fn drain(&self, ck: String, first: Job) {
+        let mut next = Some((ck, first));
+        while let Some((ck, first)) = next {
+            let Some((ck, mut job)) = self.take_up(ck, first) else {
+                return;
+            };
+            self.gather(&mut job, &ck);
             let key = job.key.clone();
-            let outcome = ouro_core::panics::catch(|| self.process(&job, ck));
+            let outcome = ouro_core::panics::catch(|| self.process(&job, &ck));
             let settled = outcome.unwrap_or_else(|said| {
                 let why = format!("turn worker panicked: {said}");
                 let store = &self.inner.store;
@@ -2844,10 +3215,10 @@ impl Host {
                     let tried = store.turn_attempt(&key).ok().flatten();
                     self.book_replay(&job, tried.map_or(1, |turn| turn.attempts));
                 } else {
-                    let session = session_of(ck, &job.params);
+                    let session = session_of(&ck, &job.params);
                     let wrote = ouro_core::panics::catch(|| self.wrote_in(&session, &key, &job));
                     if wrote.unwrap_or(false) {
-                        self.settle_read(ck, &key, false);
+                        self.settle_read(&ck, &key, false);
                     }
                     // A message that crashed its own turn may not crash the one that tries again.
                     self.note_tried(&key, &job.sense_id, !owed::is_owed_replay(&key));
@@ -2855,16 +3226,19 @@ impl Host {
                 self.alert("turn_panic", &key, &why);
                 false
             });
-            let (absorbed, following) = self.finish_turn(ck);
+            // Settled while the chat still holds its place, so its next turn, whoever runs it,
+            // sees what became of them.
+            let (absorbed, unseen) = self.close_turn(&ck);
             if !absorbed.is_empty() {
                 self.settle_absorbed(&key, settled, &absorbed);
             }
+            let (goes_on, following) = self.finish_turn(&ck, &unseen);
             for steer in absorbed {
                 self.release(&steer.key);
             }
             // `finish_turn` lets go of a handed message. A turn that died goes on under the same
             // key, still at work.
-            if !job.is_handed() && following.as_ref().is_none_or(|job| job.key != key) {
+            if !job.is_handed() && !goes_on {
                 self.release(&key);
             }
             next = following;
@@ -2884,7 +3258,7 @@ impl Host {
         }
         let settle = Duration::from_millis(self.inner.config.settle_ms);
         let burst = loop {
-            let waiting = (lock(&self.inner.convs).get_mut(ck))
+            let waiting = (lock(&self.inner.convs).running.get_mut(ck))
                 .map_or(Ok(Vec::new()), |conv| conv.burst(job, ck, settle));
             match waiting {
                 Ok(burst) => break burst,
@@ -2996,25 +3370,32 @@ impl Host {
         }
     }
 
-    /// Ends the conversation's turn record and takes up the next waiting job in the same step,
-    /// or retires the conversation when none waits. Returns the steering messages the finished
-    /// turn took in, and the next job.
-    fn finish_turn(&self, ck: &str) -> (Vec<Job>, Option<Job>) {
+    /// Closes the turn, unless it was already, and returns what it took in. One that died gives
+    /// that back instead, to read again as it goes on.
+    fn close_turn(&self, ck: &str) -> (Vec<Job>, Unseen) {
+        (lock(&self.inner.convs).running.get_mut(ck)).map_or_else(Default::default, |conv| {
+            // Closed already unless the turn's runner panicked.
+            let unseen = conv.close();
+            if conv.turn.goes_on {
+                conv.go_on();
+            }
+            (conv.turn.absorbed.clone(), unseen)
+        })
+    }
+
+    /// Rotate this conversation behind the others and hand off the slot under the same lock. A
+    /// turn that died goes on before the others, and the `bool` says it does.
+    fn finish_turn(&self, ck: &str, unseen: &Unseen) -> (bool, Option<(String, Job)>) {
         let now = self.now();
         let mut release = None;
         let mut wakes = Vec::new();
-        let (absorbed, following, unseen) = {
+        let (goes_on, following) = {
             let mut convs = lock(&self.inner.convs);
-            let Some(conv) = convs.get_mut(ck) else {
-                return (Vec::new(), None);
+            let Some(mut conv) = convs.running.remove(ck) else {
+                return (false, None);
             };
-            // Closed already unless the turn's runner panicked.
-            let unseen = conv.close();
             let goes_on = conv.turn.goes_on;
             let talked_over = conv.turn.talked_over;
-            if goes_on {
-                conv.go_on();
-            }
             // Keep omitted hand-offs active until the wake is durable, so reconnect can't
             // reclaim them. Even a final hand-off that was said or deferred ends the batch.
             if let Some(line) = conv.turn.left_out.take() {
@@ -3034,34 +3415,41 @@ impl Host {
             if !conv.queue.front().is_some_and(Job::is_handed) {
                 wakes = std::mem::take(&mut conv.left_out);
             }
-            let absorbed = std::mem::take(&mut conv.turn.absorbed);
             let following = conv.queue.pop_front();
-            match &following {
-                Some(job) => {
-                    conv.turn = Turn::new(job, ck, now);
-                    conv.turn.carries_on = goes_on;
-                    conv.turn.talked_over = goes_on && talked_over;
-                }
-                None => {
-                    convs.remove(ck);
+            if let Some(first) = following {
+                conv.turn = Turn::new(&first, ck, now);
+                conv.turn.carries_on = goes_on;
+                conv.turn.talked_over = goes_on && talked_over;
+                if goes_on {
+                    convs.wait_first(ck.to_string(), conv);
+                } else {
+                    convs.wait(ck.to_string(), conv);
                 }
             }
-            (absorbed, following, unseen)
+            let following = convs.next(now);
+            if let Some(conv) = convs.waiting.get_mut(ck) {
+                self.let_go(conv.jobs());
+            }
+            (goes_on, following)
         };
-        self.report_unseen(&unseen);
+        self.report_unseen(unseen);
         for wake in wakes {
             self.flush_left_out(wake);
         }
         if let Some(key) = release {
             self.release(&key);
         }
-        (absorbed, following)
+        (goes_on, following)
     }
 
     /// Lets go of a job the worker held: it no longer counts as queued or running.
     fn release(&self, key: &str) {
         lock(&self.inner.active_keys).remove(key);
-        self.inner.queued.fetch_sub(1, Ordering::SeqCst);
+        self.no_longer_queued(1);
+    }
+
+    fn no_longer_queued(&self, jobs: usize) {
+        self.inner.queued.fetch_sub(jobs, Ordering::SeqCst);
         let (m, cv) = &self.inner.idle;
         let _g = lock(m);
         cv.notify_all();
@@ -3132,7 +3520,7 @@ impl Host {
             }
             Ok(_) => return false,
         };
-        if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
+        if let Some(conv) = lock(&self.inner.convs).running.get_mut(ck) {
             conv.turn.attempt = Some(attempt);
         }
         // What can't be read counts as unseen: asking about a message twice is better than never.
@@ -3887,6 +4275,7 @@ impl Host {
                     .transpose();
                 let reason = ouro_core::ModelError::refusal_category(&reason).unwrap_or("refusal");
                 let (mut joined, notes): (Vec<String>, _) = lock(&self.inner.convs)
+                    .running
                     .get(ck)
                     .map(|c| {
                         (
@@ -4668,7 +5057,7 @@ impl Host {
         }
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
         let mut convs = lock(&self.inner.convs);
-        let conv = convs.get_mut(&ck).filter(|conv| conv.turn.key == job.key);
+        let conv = (convs.running.get_mut(&ck)).filter(|conv| conv.turn.key == job.key);
         conv.map(|conv| conv.turn.goes_on = true).is_some()
     }
 
@@ -4935,6 +5324,7 @@ impl Host {
             // Only the guarded stop transaction owns the written prefix. The generic
             // settler would also complete a member that another worker has started.
             let handled = lock(&self.inner.convs)
+                .running
                 .get_mut(ck)
                 .map(|conv| std::mem::take(&mut conv.turn.absorbed))
                 .unwrap_or_default();
@@ -5353,7 +5743,7 @@ impl Host {
     fn open_mailbox(&self, ck: &str, session_id: &str, token: &CancelToken) {
         let (taken, transport) = {
             let mut convs = lock(&self.inner.convs);
-            match convs.get_mut(ck) {
+            match convs.running.get_mut(ck) {
                 Some(conv) => (
                     conv.open(ck, session_id, token.clone()),
                     conv.turn.transport.clone(),
@@ -5377,7 +5767,7 @@ impl Host {
         let answers = heard && matches!(reply, TurnReply::Text(_));
         let asks = matches!(reply, TurnReply::NeedsApproval(_));
         let unconfirmed = matches!(reply, TurnReply::RefusalUnconfirmed | TurnReply::Deferred);
-        let closed = lock(&self.inner.convs).get_mut(ck).map(|conv| {
+        let closed = lock(&self.inner.convs).running.get_mut(ck).map(|conv| {
             let written = conv.turn.written_through;
             let unseen = conv.close();
             let own = Some(conv.turn.key.clone());
@@ -7136,8 +7526,8 @@ impl Host {
     /// Stop-and-reconcile after a crash or reconnect: finish what is provably safe, surface
     /// the rest, never send something twice on a guess.
     pub fn recover_for(&self, link: &Arc<SenseLink>) {
-        let _guard = self.begin_recovery();
-        let (retries, replays) = self.plan_recovery(&link.sense_id);
+        let guard = self.begin_recovery();
+        let (retries, replays) = self.plan_recovery(&link.sense_id, &guard);
         self.execute_recovery(link, retries, replays);
         self.replay_owed(&link.sense_id);
     }
@@ -7402,7 +7792,8 @@ impl Host {
         handled
     }
 
-    fn plan_recovery(&self, sense_id: &str) -> (Vec<PlannedRetry>, Vec<Job>) {
+    /// What `by` is to do. The messages it brings back count in their chats' room from here on.
+    fn plan_recovery(&self, sense_id: &str, by: &RecoveryGuard) -> (Vec<PlannedRetry>, Vec<Job>) {
         self.retry_saved_receipts();
         let store = &self.inner.store;
         let now = self.now();
@@ -7534,13 +7925,24 @@ impl Host {
         }
         // Only this sense's turns, and never one a worker holds: another sense's live turn, or
         // one of this sense's still queued or running, is left exactly as it is. The live set
-        // stays locked across the recovery, so no turn can start between check and reset.
+        // stays locked across the recovery, so no turn can start between check and reset. What
+        // comes back is counted under it too, so none that another recovery already brought in is.
         let turns = {
             let active = lock(&self.inner.active_keys);
-            store.recover_incomplete_where(self.inner.config.max_turn_attempts, |t| {
+            let turns = store.recover_incomplete_where(self.inner.config.max_turn_attempts, |t| {
                 !active.contains(&t.inbound_key)
                     && t.payload.get("sense_id").and_then(Value::as_str) == Some(sense_id)
-            })
+            });
+            let unknown = (turns.iter().flat_map(|turns| &turns.replay))
+                .filter(|t| t.payload["unknown"] == true)
+                .filter_map(|t| {
+                    let chat = t.payload["params"]["conversation_id"].as_str()?;
+                    Some((t.inbound_key.clone(), conv_key(&t.transport, chat)))
+                });
+            let mut returning = lock(&self.inner.returning);
+            returning.0.entry(by.id).or_default().extend(unknown);
+            drop(returning);
+            turns
         };
         if let Ok(turns) = turns.inspect_err(|e| {
             self.alert("turn_recovery_failed", sense_id, &e.to_string());
@@ -7561,6 +7963,7 @@ impl Host {
                     && !ouro_arc::HEARD_BY_EVERY_COPY.contains(&sense_id)
                 {
                     let _ = store.fail_turn(&t.inbound_key, "another machine is answering it", 0);
+                    lock(&self.inner.returning).settled(&t.inbound_key);
                     continue;
                 }
                 // However late, a handed line is sent or told about, never dropped unsaid.
@@ -7571,6 +7974,7 @@ impl Host {
                         self.note_outage(&t.inbound_key, true);
                     }
                     let _ = store.fail_turn(&t.inbound_key, STALE_TURN_REASON, 0);
+                    lock(&self.inner.returning).settled(&t.inbound_key);
                     self.alert("turn_abandoned", &t.inbound_key, STALE_TURN_REASON);
                     continue;
                 }
@@ -7632,10 +8036,11 @@ impl Host {
             }
         }
         for job in replays {
-            if owed::is_owed_replay(&job.key) && self.held_by_pause(&job.key, &job.sense_id) {
-                continue;
+            let key = job.key.clone();
+            if !owed::is_owed_replay(&key) || !self.held_by_pause(&key, &job.sense_id) {
+                self.replay(job);
             }
-            self.replay(job);
+            lock(&self.inner.returning).settled(&key);
         }
     }
 
@@ -7686,6 +8091,7 @@ impl Host {
         let steer = steer.map(|words| under(waited.as_deref(), words));
         Some(Job {
             sense_id: sense_id.to_string(),
+            ask_again: !relay::is_relay(&params.transport_meta),
             key: t.inbound_key,
             steer,
             waited,
@@ -7693,6 +8099,7 @@ impl Host {
             told: false,
             files: unread_files(&params),
             params,
+            unknown: t.payload["unknown"] == true,
             burst: None,
             at: Instant::now(),
             bound_approval,
@@ -8151,7 +8558,8 @@ impl Host {
             return;
         }
         let ck = conv_key(&b.transport, &b.call_id);
-        let barged = lock(&self.inner.convs).get_mut(&ck).and_then(Conv::barge);
+        // One that died may be waiting to go on.
+        let barged = self.on_conv(&ck, Conv::barge).flatten();
         let _ = self.request_action(
             &link.sense_id,
             ActionName::ResponseCancel,
@@ -8604,6 +9012,26 @@ pub(crate) fn tenant_of(p: &InboundParams) -> Option<&str> {
 #[cfg(test)]
 mod card_tests {
     use super::*;
+
+    #[test]
+    fn a_message_two_recoveries_plan_waits_once_until_it_is_back_whichever_ends_first() {
+        let mut returning = Returning::default();
+        let (a, b) = (returning.begin(), returning.begin());
+        for by in [a, b] {
+            let theirs = returning.0.get_mut(&by).unwrap();
+            theirs.insert("m1".into(), "chat".into());
+            theirs.insert("m2".into(), "chat".into());
+        }
+        assert_eq!(returning.all().len(), 2, "each counts once");
+        returning.0.remove(&a);
+        assert_eq!(returning.all().len(), 2, "the other still brings them back");
+        let c = returning.begin();
+        assert!(c != b);
+        returning.settled("m1");
+        assert_eq!(returning.all().len(), 1, "back in, for every recovery");
+        returning.0.remove(&b);
+        assert!(returning.all().is_empty());
+    }
 
     #[test]
     fn a_message_gets_a_sends_time_for_each_file() {

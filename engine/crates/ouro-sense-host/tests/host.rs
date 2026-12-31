@@ -2941,6 +2941,46 @@ impl TurnRunner for NeverReady {
     }
 }
 
+#[test]
+fn busy_chat_reopens_a_hundred_waiting_messages_and_answers_each_once() {
+    let rig = rig_with(Arc::new(NeverReady), |cfg| cfg.max_queued_turns = 0);
+    let (client, _) = connected(&rig, text_caps());
+    let messages: Vec<_> = (0..100).map(|i| format!("waiting-{i}")).collect();
+    for text in &messages {
+        let mut p = dm(text, text);
+        p.transport_meta = json!({"mode": "queue"});
+        assert!(client.send_inbound(&p).unwrap().accepted);
+    }
+    assert!(rig.host.running_sessions().is_empty());
+    client.shutdown();
+    rig.host.shutdown();
+    for text in &messages {
+        let turn = rig
+            .store
+            .turn_attempt(&format!("chat:chat-dm:{text}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((turn.status, turn.attempts), (TurnStatus::Pending, 0));
+    }
+    let rig = reopen(rig, echo_runner());
+    let (client, rec) = connected(&rig, text_caps());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        rec.texts(),
+        messages
+            .iter()
+            .map(|s| format!("echo: {s}"))
+            .collect::<Vec<_>>()
+    );
+    client.shutdown();
+    rig.host.shutdown();
+    let rig = reopen(rig, echo_runner());
+    let (client, rec) = connected(&rig, text_caps());
+    assert!(rig.host.wait_idle(T));
+    assert!(rec.texts().is_empty());
+    client.shutdown();
+}
+
 /// However many restarts it waits through, a message uses none of its attempts until it starts.
 #[test]
 fn a_message_that_waits_through_restarts_is_answered_on_its_first_attempt() {

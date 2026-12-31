@@ -1716,3 +1716,52 @@ fn a_check_of_who_wrote_that_failed_in_passing_does_not_end_the_tries() {
 fn a_check_of_who_wrote_that_failed_for_good_does_not_end_the_tries() {
     answered_after_a_check_that_failed_with(code::TERMINAL);
 }
+
+/// Every place is taken when the message's next try is due, and a newer one from its chat already
+/// waits for a turn. That turn answers both, so the try isn't queued as well.
+#[test]
+fn a_chat_that_waits_for_a_turn_answers_what_it_owes_in_that_turn_only() {
+    let gate = Arc::new(Gate::default());
+    let well = Arc::new(Mutex::new(false));
+    let (busy, w2) = (gate.clone(), well.clone());
+    let (runner, seen) = model(move |req| {
+        if req.session_id.contains("c2") {
+            busy.pass();
+            TurnReply::Silent
+        } else if *w2.lock().unwrap() {
+            TurnReply::Text("Yes to both.".into())
+        } else {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        }
+    });
+    let d = start_with(None, "v1", runner, T15, |cfg| cfg.max_queued_turns = 1);
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    *well.lock().unwrap() = true;
+    client
+        .send_inbound(&inbound("chat-dm", "c2", "bob-ext", "b", "a long job"))
+        .unwrap();
+    gate.wait_reached(1);
+    client
+        .send_inbound(&in_group("e2", "juno-ext", "And Friday?"))
+        .unwrap();
+    assert_eq!(d.rig.host.intake_snapshot()["waiting"], 1);
+    d.clock.advance(2 * MINUTE);
+    assert_eq!(d.rig.host.poll_outage_replays(), 0);
+    gate.release();
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(sent_to(&rec, GROUP), ["Yes to both."]);
+    let last = seen.lock().unwrap().last().unwrap().text.clone();
+    assert!(
+        last.contains("Thursday?") && last.contains("And Friday?"),
+        "{last}"
+    );
+    assert!(owed(&d).is_empty());
+    assert_eq!(over(&d, 3 * HOUR), 0, "answered once");
+    stop(d, client);
+}
