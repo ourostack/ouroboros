@@ -44,8 +44,9 @@
 //! * **Nothing answered 200 is lost.** Teams sends nothing again after a 200, and
 //!   [doesn't promise to after a 503](https://learn.microsoft.com/en-us/azure/reliability/reliability-ai-bot-service),
 //!   so a message with files, and any message while the host is away, is on disk before its 200
-//!   (`<staging>/.waiting/`). It stays there until the host has it, however long that takes, and
-//!   the next start takes up what is left. The host's journal knows a message handed over twice.
+//!   (`<staging>/.waiting/`). It stays there until the host has it or refuses it for good,
+//!   however long that takes, and the next start takes up what is left. The host's journal knows
+//!   a message handed over twice. A file that can't be fetched is asked for again for a minute.
 //! * **Health.** `GET /health`, for callers on this machine only, reports whether the host link
 //!   is up, how many conversation references persist, consecutive send failures, when a send
 //!   last worked and when Teams last got through, and how many webhook deliveries were turned
@@ -327,6 +328,9 @@ impl TeamsSense {
             app_id: cfg.app_id.clone(),
             probes: Probes::default(),
         });
+        // Before it reads what an earlier process left: that one has ended once its port is free,
+        // so it leaves nothing more.
+        let listener = std::net::TcpListener::bind(&cfg.listen)?;
         let webhook = Arc::new(Webhook::new(
             JwtValidator::new(keys, &cfg.app_id),
             WebhookConfig {
@@ -338,7 +342,7 @@ impl TeamsSense {
             Arc::clone(&client) as Arc<dyn InboundSink>,
             telemetry,
         ));
-        let server = WebhookServer::start(&cfg.listen, Arc::clone(&webhook), health)?;
+        let server = WebhookServer::start_on(listener, Arc::clone(&webhook), health)?;
         let upkeep = {
             let handler = Arc::clone(&handler);
             let shutdown = Arc::clone(&shutdown);
