@@ -135,14 +135,32 @@ impl DaemonDescriptor {
     #[cfg(windows)]
     pub fn remove_if_current(&self, root: &Path) -> std::io::Result<()> {
         let path = Self::path_for(root);
-        if !path.try_exists()? {
-            return Ok(());
+        match path.try_exists() {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(error) => {
+                if matches!(path.try_exists(), Ok(false)) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
         }
-        let lock = Startup::lock(root)?;
+        let lock = match Startup::lock(root) {
+            Ok(lock) => lock,
+            Err(_) if matches!(path.try_exists(), Ok(false)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
         if read_descriptor(root).as_ref() != Some(self) {
+            if !path.try_exists()? {
+                return Ok(());
+            }
             return Err(std::io::Error::other("the daemon record changed"));
         }
-        std::fs::remove_file(path)?;
+        if let Err(error) = std::fs::remove_file(&path)
+            && path.try_exists()?
+        {
+            return Err(error);
+        }
         drop(lock);
         Ok(())
     }
