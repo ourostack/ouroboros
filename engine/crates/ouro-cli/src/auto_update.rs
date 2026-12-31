@@ -35,13 +35,16 @@ use std::time::Duration;
 // 15 min: coordinating session for #2979 12-22, the issue's unnamed N, long enough for a
 // conversation to have paused and short enough for a lull most hours; guess, not measured.
 pub(crate) const QUIET_MS: u64 = 15 * 60 * 1000;
-// 3 min: Slugger 12-31, for Ari's "TEN MINUTES" from a finished fix to running. A restart loses no turn, so waiting only saves
-// one from being cut off, and the longest of 13 real answers measured on 12-31 took 187 s. It was 24 h, which an agent wrote in
+// 3 min: Slugger 12-31, for Ari's "TEN MINUTES" from a finished fix to running; long enough for 12 of 13 real answers measured
+// that day to end by themselves. A turn that is cut off goes on from its last saved step. It was 24 h, which an agent wrote in
 // #2979; Ari had said "at next lull", and an agent that works all day has none.
 pub(crate) const FALLBACK_MS: u64 = 3 * 60 * 1000;
 // 1 min: coordinating session for #2979 12-22, fine next to the 15-minute window; guess, not
 // measured.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
+// 3 looks: Slugger 12-31, a daemon that misses three in a row is stuck and not just slow; guess, not
+// measured.
+const SILENT_LOOKS: u32 = 3;
 // 60 looks: coordinating session for #2979 12-22, one hour, after which launchd starts the job
 // again, which also updates v1's `ouro` hourly; derived from that hour.
 const LOOKS: u32 = 60;
@@ -293,8 +296,8 @@ fn calls(status: &Value) -> u64 {
 
 /// The agents that run and those still not back after [`BACK_LOOKS`], when all can update now; or
 /// everything that holds them. Once the wait is `overdue`, only an agent that is on a live call,
-/// doesn't answer or is on its way back holds it. `back` counts the looks in a row that found each agent on its way
-/// back.
+/// doesn't answer or is on its way back holds it. `back` counts the looks in a row that found each
+/// agent on its way back.
 fn at_lull(
     host: &dyn Host,
     agents: &[Agent],
@@ -494,14 +497,23 @@ fn restart_one(
     let mut why = String::new();
     'restart: for again in [false, true] {
         let mut idle = false;
+        let (mut silent, mut on_call) = (0, false);
         let began = host.now_ms();
         for _ in 0..LOOKS {
             let over = cut || host.now_ms().saturating_sub(began) >= FALLBACK_MS;
             idle = match host.live(agent) {
                 Live::Down => true,
                 // A call can have started since the install.
-                Live::Up(status) => calls(&status) == 0 && (over || turns(&status) == Some(0)),
-                Live::Unsure(_) => cut,
+                Live::Up(status) => {
+                    silent = 0;
+                    on_call = calls(&status) > 0;
+                    !on_call && (over || turns(&status) == Some(0))
+                }
+                // A busy Mac misses a look now and then, and a call may be on meanwhile.
+                Live::Unsure(_) => {
+                    silent += 1;
+                    cut && !on_call && silent >= SILENT_LOOKS
+                }
             };
             if idle {
                 break;
@@ -974,9 +986,7 @@ fn begin(
             // And BlueBubbles, which updates itself.
             before.remove(crate::doctor_bluebubbles::AREA);
             // And a turn the restart cuts off for good.
-            if cut {
-                before.remove("work");
-            }
+            before.remove("work");
             // This one goes when macOS clears its crash reports away.
             before.remove(crate::launchd_check::MACOS_KILLS);
             (a, before)
@@ -1814,6 +1824,8 @@ mod tests {
         call_until: Cell<u64>,
         /// Whether the first agent starts a turn that doesn't end once the new build is installed.
         turn_after_install: bool,
+        /// The minutes at which the first agent doesn't answer once the new build is installed.
+        no_answer: std::ops::Range<u64>,
         /// How long the first agent is on a call that starts with the install.
         call_after_install: u64,
         /// Whether a second agent starts a turn once the new build is installed, and the first
@@ -1890,6 +1902,7 @@ mod tests {
                 may_cut: false,
                 call_until: Cell::new(0),
                 turn_after_install: false,
+                no_answer: 0..0,
                 call_after_install: 0,
                 busy_neighbour: false,
                 on_call: false,
@@ -1995,6 +2008,9 @@ mod tests {
                 || self.now.get() < self.back_at.get()
             {
                 return Live::Down;
+            }
+            if *self.installed.borrow() != OLD && self.no_answer.contains(&self.minute()) {
+                return Live::Unsure("timed out".into());
             }
             let mut status = json!({"active_turns": vec![json!({}); self.turns.borrow()[0]],
                 "senses": {"senses": [{"connected": true,
@@ -2922,6 +2938,25 @@ mod tests {
             assert_eq!(run(&world), onto(NEW), "{urgent:?}");
             assert_eq!(world.minute(), 20, "{urgent:?}");
         }
+    }
+
+    #[test]
+    fn a_missed_look_does_not_end_a_call() {
+        let mut world = World::new(true);
+        world.urgent = Some(NEW);
+        world.call_after_install = 20 * MIN;
+        // The call was seen before the silence, however long that is.
+        world.no_answer = 5..12;
+        assert_eq!(run(&world), onto(NEW));
+        assert_eq!(world.minute(), 20);
+
+        // Silent from the start, so nothing says whether a call is on.
+        let mut world = World::new(true);
+        world.urgent = Some(NEW);
+        world.call_after_install = 20 * MIN;
+        world.no_answer = 0..2;
+        assert_eq!(run(&world), onto(NEW));
+        assert_eq!(world.minute(), 20);
     }
 
     #[test]

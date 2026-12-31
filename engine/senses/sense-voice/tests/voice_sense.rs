@@ -391,6 +391,7 @@ fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
     };
     dialer.record(placed("CA-A"), "+15550142", None, None, Some("k".into()), 0);
     assert!(dialer.is_ringing("CA-A"));
+    assert_eq!(dialer.ringing(u64::MAX), 0, "it rang out long ago");
     assert_eq!(
         dialer.reusable(Some("k"), "+15550100").as_deref(),
         Some("CA-A")

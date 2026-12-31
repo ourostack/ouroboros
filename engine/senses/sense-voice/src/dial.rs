@@ -165,6 +165,15 @@ impl Dialer {
             .is_some_and(|d| d.outcome == DialOutcome::Ringing)
     }
 
+    /// How many calls placed here are ringing.
+    pub fn ringing(&self, now_ms: u64) -> usize {
+        let rings = |d: &&Dialed| {
+            d.outcome == DialOutcome::Ringing
+                && now_ms.saturating_sub(d.placed_at_ms) < OUTCOME_WAIT.as_millis() as u64
+        };
+        lock(&self.book).calls.values().filter(rings).count()
+    }
+
     /// The call was answered and its media stream admitted: returns who was called, why, and what
     /// to open with.
     pub fn answered(&self, call_sid: &str) -> Option<Answered> {
