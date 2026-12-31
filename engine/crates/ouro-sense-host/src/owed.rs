@@ -568,7 +568,11 @@ impl Host {
                 conv_key(&job.params.transport, &job.params.conversation_id) == ck
             };
             let key = format!("{OWED_REPLAY_PREFIX}{build}:{}", newest.inbound_key);
-            if lock(&self.inner.convs).contains_key(&ck)
+            let scheduled = {
+                let convs = lock(&self.inner.convs);
+                convs.running.contains_key(&ck) || convs.waiting.contains_key(&ck)
+            };
+            if scheduled
                 || lock(&self.inner.held).iter().any(waits)
                 // Its last try is still being put away: `start` would drop it.
                 || lock(&self.inner.active_keys).contains(&key)

@@ -94,7 +94,12 @@ impl Conv {
 
 impl Host {
     pub(super) fn on_conv<T>(&self, ck: &str, f: impl FnOnce(&mut Conv) -> T) -> Option<T> {
-        lock(&self.inner.convs).get_mut(ck).map(f)
+        let mut convs = lock(&self.inner.convs);
+        let Conversations {
+            running, waiting, ..
+        } = &mut *convs;
+        // A line sent here may be the one a waiting chat has queued.
+        (running.get_mut(ck).or_else(|| waiting.get_mut(ck))).map(f)
     }
 
     /// Tells the turn running in a chat what went there beside it.

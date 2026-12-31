@@ -402,6 +402,47 @@ impl Peer {
 }
 
 impl State {
+    /// The claims at `stage`, each as it was made: one given up and made again is another.
+    fn claims_at(&self, stage: Stage) -> Vec<(String, u64)> {
+        let claims = self.claims.iter().filter(|(_, c)| c.stage == stage);
+        claims.map(|(key, c)| (key.clone(), c.id)).collect()
+    }
+
+    fn move_claims(&mut self, claims: Vec<(String, u64)>, to: Stage) {
+        for (key, id) in claims {
+            if let Some(claim) = self.claims.get_mut(&key).filter(|c| c.id == id) {
+                claim.stage = to;
+            }
+        }
+    }
+
+    /// Whether the other copies have been told of `key` and heard since. Asks for it if not.
+    fn claim(&mut self, key: &str, chat: &str, now: u64) -> bool {
+        // The others count a claim that nothing comes of for only so long.
+        self.claims
+            .retain(|_, c| now.saturating_sub(c.began_ms) < SILENT);
+        let ids = &mut self.claims_made;
+        let claim = self.claims.entry(key.into()).or_insert_with(|| {
+            *ids += 1;
+            Claim {
+                id: *ids,
+                chat: chat.into(),
+                began_ms: now,
+                stage: Stage::Untold,
+            }
+        });
+        // A copy that can read the notes but not write its own acts late rather than never.
+        let mute = now.saturating_sub(claim.began_ms) >= SETTLE && self.read_ms >= claim.began_ms;
+        claim.stage == Stage::Heard || mute
+    }
+
+    /// Whether this copy claimed other work in `chat` that it is still on.
+    fn has_claimed(&self, chat: &str) -> bool {
+        self.acting
+            .iter()
+            .any(|(key, (at, _))| self.claimed.contains(key) && same_chat(at) == same_chat(chat))
+    }
+
     fn alone(&self, now: u64) -> bool {
         // A machine that slept, or can't read the others, doesn't know.
         now >= self.settle_until
@@ -494,6 +535,33 @@ enum Absence {
     Checked { at: u64, queued: HashSet<String> },
 }
 
+/// Work asked for. Of two copies that both say so before they listen, at least one hears the other.
+struct Claim {
+    id: u64,
+    chat: String,
+    began_ms: u64,
+    stage: Stage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Untold,
+    /// A note that has it reached the remote.
+    Told,
+    /// The others' notes were read after that.
+    Heard,
+}
+
+/// Why [`Copies::turn_of`] is asked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asks {
+    First,
+    /// It waited, or was tried before, so another copy may be on it.
+    Again,
+    /// It has had its place in line, and starts now if no other copy is on it.
+    Now,
+}
+
 #[derive(Default)]
 struct State {
     peers: BTreeMap<String, Peer>,
@@ -520,6 +588,12 @@ struct State {
     acts_blind: bool,
     /// Work this copy is on, with its chat and when it began.
     acting: HashMap<String, (String, u64)>,
+    /// Shared work this copy asks for: the others are told it is on it, and it begins once it
+    /// has heard them after that.
+    claims: HashMap<String, Claim>,
+    claims_made: u64,
+    /// The keys in `acting` that were claimed first.
+    claimed: HashSet<String>,
     takeovers: HashMap<String, takeover::Active>,
     /// Since when each piece of shared work waits its turn, when it was last asked about here, and
     /// when it was first.
@@ -938,7 +1012,12 @@ impl Copies {
     /// This copy's note as things stand.
     fn note(&self, now: u64, stopped: bool) -> Result<Note, String> {
         // Taken before the store is read: work that ends in between still reads as going on.
-        let mut acting = lock(&self.state).acting.clone();
+        let (mut acting, mut claims) = {
+            let state = lock(&self.state);
+            let claims = state.claims.iter();
+            let claims = claims.map(|(key, c)| (key.clone(), (c.chat.clone(), c.began_ms)));
+            (state.acting.clone(), claims.collect::<HashMap<_, _>>())
+        };
         let since = now.saturating_sub(NOTE_WINDOW);
         let store = &self.store;
         let err = |e: ouro_arc::ArcError| e.to_string();
@@ -955,6 +1034,10 @@ impl Copies {
             .collect();
         let acted_ms = turns.iter().filter_map(|t| t.started_ms).max();
         for turn in &mut turns {
+            if let Some((_, began)) = claims.remove(&turn.key).filter(|_| turn.state != "done") {
+                turn.state = "running".into();
+                turn.started_ms = Some(began);
+            }
             let Some((_, began)) = acting.remove(&turn.key) else {
                 continue;
             };
@@ -973,6 +1056,7 @@ impl Copies {
             }
         }
         acting.retain(|key, _| !ended.contains(key));
+        acting.extend(claims);
         turns.extend(acting.into_iter().map(|(key, (chat, began))| RecentTurn {
             key,
             chat,
@@ -1168,6 +1252,7 @@ impl Copies {
     fn publish(&self, stopped: bool) -> Result<(), String> {
         let _git = lock(&self.git);
         let now = self.clock.now_ms();
+        let claims = lock(&self.state).claims_at(Stage::Untold);
         let note = self.note(now, stopped)?;
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
@@ -1188,6 +1273,7 @@ impl Copies {
         let tidy = {
             let mut state = lock(&self.state);
             state.noted_ms = now;
+            state.move_claims(claims, Stage::Told);
             state.told_teams = teams;
             let told = self.clock.now_ms();
             state.told_ms.retain(|sense, _| senses.contains(sense));
@@ -1220,6 +1306,7 @@ impl Copies {
     fn read(&self, connected: &[String]) -> Result<(), String> {
         let _git = lock(&self.git);
         let from = self.clock.now_ms();
+        let told = lock(&self.state).claims_at(Stage::Told);
         let refs = format!("+{REFS}*:{REFS}*");
         let fetched = self.git(
             &[
@@ -1335,6 +1422,7 @@ impl Copies {
                 state.settle_until = now + SETTLE;
             }
             state.read_ms = from;
+            state.move_claims(told, Stage::Heard);
             state.blind_since = None;
             state.acts_blind = false;
         } else if !self.stop.load(Ordering::SeqCst) {
@@ -1471,7 +1559,7 @@ impl Copies {
     /// so once the run is on record. `home` is the machine the habit says it belongs to.
     pub fn runs_habit(&self, id: &str, home: Option<&str>) -> bool {
         let key = format!("habit:{id}");
-        self.turn_of(&key, &key, None, home) == Say::Act
+        self.turn_of(&key, &key, None, home, Asks::First) == Some(Say::Act)
     }
 
     pub fn habit_ended(&self, id: &str) {
@@ -1725,8 +1813,16 @@ impl Copies {
 
     /// Whether this copy does the work `key` of `chat` now. Work with a `home` is that machine's
     /// for as long as its note is fresh and `sense` is connected there, and any copy's once this
-    /// one has read the notes and seen it go quiet.
-    fn turn_of(&self, key: &str, chat: &str, sense: Option<&str>, home: Option<&str>) -> Say {
+    /// one has read the notes and seen it go quiet. `None` while the other copies are being told
+    /// that this one is on it, which takes one exchange of notes.
+    fn turn_of(
+        &self,
+        key: &str,
+        chat: &str,
+        sense: Option<&str>,
+        home: Option<&str>,
+        asks: Asks,
+    ) -> Option<Say> {
         // An answer that never left its home machine can still be given here, and one that may
         // have left can't.
         let over = |t: &RecentTurn| match t.went_out.filter(|_| home.is_some()) {
@@ -1746,14 +1842,20 @@ impl Copies {
                     .get(key)
                     .is_some_and(|caller| caller != &self.place.machine)
         }) {
-            return Say::Wait;
+            self.unclaim(&mut state, key);
+            return Some(Say::Wait);
         }
         if state.any_says(key, over) {
-            return Say::Done;
+            self.unclaim(&mut state, key);
+            return Some(Say::Done);
         }
         let now = self.clock.now_ms();
+        if asks != Asks::First {
+            // What this copy said of an earlier try doesn't make it the one to do it now.
+            state.acting.remove(key);
+        }
         if state.acting.contains_key(key) {
-            return Say::Act;
+            return Some(Say::Act);
         }
         // Work asked about long ago is asked about afresh.
         state
@@ -1781,11 +1883,12 @@ impl Copies {
                 && state.blind_since.is_none();
             // Its turn to act is counted from when it can tell.
             state.asked.insert(key.into(), (now, now, heard));
+            self.unclaim(&mut state, key);
             drop(state);
             if refresh || alone.is_some() {
                 self.kick();
             }
-            return Say::Wait;
+            return Some(Say::Wait);
         }
         let queued_on_return = matches!(returning, Some(Absence::Checked { queued, .. }) if queued.contains(answers(key)));
         let (mut ahead, mut on_it) = (0, false);
@@ -1834,26 +1937,54 @@ impl Copies {
         if on_it {
             // Should it stop before it is done, the wait begins there.
             state.asked.insert(key.into(), (now, now, heard));
-            return Say::Wait;
+            self.unclaim(&mut state, key);
+            return Some(Say::Wait);
         }
-        if now.saturating_sub(first) < ahead * TURN_TO_ACT {
-            return Say::Wait;
+        if asks != Asks::Now && now.saturating_sub(first) < ahead * TURN_TO_ACT {
+            self.unclaim(&mut state, key);
+            return Some(Say::Wait);
         }
         // The first in line answers a person at once. Any other work can wait for a fresh look:
         // another copy may have done it while this one was busy.
         let person_waits = sense.is_some() && home.is_none();
         let look = ahead > 0 || (!person_waits && state.heard_within(now, SILENT));
-        if look && state.read_ms < first + ahead * TURN_TO_ACT {
+        // A copy whose turns are all busy lets its messages go and may take one up at any moment, so
+        // a message is claimed before it is begun by any copy but the first to hear of it in line.
+        let claims = sense.is_some()
+            && (look || asks != Asks::First)
+            && alone.is_none()
+            && state.peers.values().any(|p| p.alive(now))
+            && !state.has_claimed(chat);
+        if claims {
+            if !state.claim(key, chat, now) {
+                drop(state);
+                self.kick();
+                return None;
+            }
+            state.claimed.insert(key.into());
+        } else if look && asks != Asks::Now && state.read_ms < first + ahead * TURN_TO_ACT {
             drop(state);
             self.kick();
-            return Say::Wait;
+            return Some(Say::Wait);
         }
         state.asked.remove(key);
+        state.claims.remove(key);
         state.acting.insert(key.into(), (chat.into(), now));
+        let State {
+            claimed, acting, ..
+        } = &mut *state;
+        claimed.retain(|key| acting.contains_key(key));
         Self::remember_takeover(&mut state, key, chat, now);
         drop(state);
         self.kick();
-        Say::Act
+        Some(Say::Act)
+    }
+
+    /// Takes back what this copy asked for, so the others needn't wait for it.
+    fn unclaim(&self, state: &mut State, key: &str) {
+        if state.claims.remove(key).is_some() {
+            self.kick();
+        }
     }
 
     /// The due tasks to leave for now, asked before each run: all but the first that is this
@@ -1901,7 +2032,7 @@ impl Copies {
             if held.contains(&task.id)
                 || holding.contains_key(&key)
                 || on.is_some()
-                || self.turn_of(&key, &chat, None, home) == Say::Wait
+                || self.turn_of(&key, &chat, None, home, Asks::First) == Some(Say::Wait)
             {
                 leave.push(task.id);
             } else {
@@ -2180,14 +2311,35 @@ impl OtherCopies for Copies {
     }
 
     fn say(&self, key: &str, chat: &str, sense: &str, home: Option<&str>) -> Say {
-        self.turn_of(key, chat, Some(sense), home)
+        self.turn_of(key, chat, Some(sense), home, Asks::First)
+            .unwrap_or(Say::Wait)
+    }
+
+    fn say_again(&self, key: &str, chat: &str, sense: &str, home: Option<&str>) -> Say {
+        self.turn_of(key, chat, Some(sense), home, Asks::Again)
+            .unwrap_or(Say::Wait)
+    }
+
+    fn take(&self, key: &str, chat: &str, sense: &str, home: Option<&str>) -> Option<Say> {
+        self.turn_of(key, chat, Some(sense), home, Asks::Now)
+    }
+
+    fn let_go(&self, key: &str) {
+        let mut state = lock(&self.state);
+        let was_on = state.acting.remove(key).is_some();
+        self.unclaim(&mut state, key);
+        if was_on {
+            self.kick();
+        }
     }
 
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool {
         let now = self.clock.now_ms();
         let state = lock(&self.state);
         let mut others = state.peers.values().filter(|p| p.alive(now));
-        others.all(|p| p.moved_ms >= since_ms + BEAT && !p.trails.contains_key(key))
+        others.all(|p| {
+            p.moved_ms >= since_ms + BEAT && !p.trails.keys().any(|on| answers(on) == answers(key))
+        })
     }
 }
 
