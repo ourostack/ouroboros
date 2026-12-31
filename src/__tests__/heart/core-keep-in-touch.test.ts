@@ -315,6 +315,37 @@ describe("nobody is left on read (keep in touch)", () => {
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("resend only the calls that weren't refused")
   })
 
+  it.each([
+    ["earlier", 0, 1],
+    ["last", 3, 0],
+  ] as const)("in the last report, holds a message for a word to the person only while both still go through: the %s one", async (_which, spokenFirst, holds) => {
+    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    const tell = () => call("tell_sam", "send_message", { friendId: "sam", channel: "bluebubbles", content: "the folder is half sorted" })
+    const sendAt = MAX_PROVIDER_ITERATIONS + spokenFirst + 1
+    let step = 0
+    mockCreate.mockImplementation(() => {
+      step += 1
+      if (step < MAX_PROVIDER_ITERATIONS) return batch(call(`read_${step}`, "read_file", { path: "/tmp/same" }))
+      if (step === MAX_PROVIDER_ITERATIONS) return batch(call("stale", "settle", { answer: "stale", intent: "complete" }))
+      if (step < sendAt) return batch(call(`speak_${step}`, "speak", { message: `${PROGRESS} ${step}` }))
+      if (step === sendAt) { advance(6 * 60_000); return batch(tell()) }
+      if (step <= sendAt + holds) return batch(call("speak_first", "speak", { message: ACK }), { ...tell(), id: "tell_sam_again" })
+      return batch(call("settle_last", "settle", { answer: "Half of it is sorted.", intent: "complete" }))
+    })
+    const { visible, work, run } = harness({ toolMs: 0, run: {
+      tools: ["read_file", "send_message"].map((name) => ({ type: "function", function: { name, description: name, parameters: { type: "object", properties: {} } } })),
+      requiredToolCalls: { names: [], retryMessage: "unused", validateTerminalAnswer: (answer: string) => answer === "stale" ? "Use current evidence." : undefined },
+    } })
+
+    expect((await run()).outcome).toBe("settled")
+
+    expect(work.filter(({ name }) => name === "send_message")).toHaveLength(1)
+    expect(visible.filter(({ text }) => text === ACK)).toHaveLength(holds)
+    const afterMessage = JSON.stringify(mockCreate.mock.calls[sendAt]![0].messages)
+    expect(afterMessage.includes("so nothing in this batch ran")).toBe(holds > 0)
+    expect(afterMessage.includes("no more messages go through this turn")).toBe(holds === 0)
+  })
+
   it("stays out of group chats, where staying quiet can be the right reply", async () => {
     quietModel()
     const { visible, run } = harness({ context: { isGroupChat: true } })
@@ -883,6 +914,55 @@ describe("nobody is left on read (keep in touch)", () => {
       if (how.otherWords) expect(atReport[0]).toContain("since then you ran: write_file")
       expect(answered(callbacks)).toContain("It isn't changed yet.")
       expect(answered(callbacks)).not.toContain(FALSE_DONE)
+    })
+
+    it.each([
+      ["settles that don't parse", () => makeStream([makeChunk(undefined, [{ index: 0, id: "torn", function: { name: "settle", arguments: "{\"answer\":" } }])])],
+      ["calls to closed tools", () => batch(call("closed", "not_a_tool", {}))],
+    ])("tells the person the work may not be done when the last report is turned down each time: %s", async (_what, turnedDown) => {
+      let step = 0
+      let reports = 0
+      mockCreate.mockImplementation((request: any) => {
+        advance(step === 0 ? 20_000 : 500)
+        step += 1
+        if (step === 1) return batch(call("write_1", "write_file", CHANGE))
+        if (step === 2) return batch(...settle("settle_2", FALSE_DONE))
+        if (JSON.stringify(request.messages.at(-1)).includes("before you report")) {
+          reports += 1
+          return reports === 1 ? makeStream([makeChunk(undefined, [{ index: 0, id: "torn_1", function: { name: "settle", arguments: "{\"answer\":" } }])]) : turnedDown()
+        }
+        return batch(call(`bad_${step}`, "not_a_tool", {}))
+      })
+      const { work, callbacks, run } = harness({ toolMs: 100 })
+
+      expect((await run()).outcome).toBe("blocked")
+
+      expect(reports).toBe(3)
+      expect(work).toEqual([])
+      expect(answered(callbacks)).toContain("I stopped before I'd finished, so what you asked for may not be done.")
+      expect(answered(callbacks)).not.toContain(FALSE_DONE)
+      expect(callbacks.onError).not.toHaveBeenCalledWith(expect.anything(), "terminal")
+    })
+
+    it("tells the person the work may not be done when every later answer fails its check until the steps run out", async () => {
+      let step = 0
+      mockCreate.mockImplementation(() => {
+        advance(step === 0 ? 20_000 : 500)
+        step += 1
+        if (step === 1) return batch(call("write_1", "write_file", CHANGE))
+        if (step === 2) return batch(...settle("settle_2", FALSE_DONE))
+        return makeStream([makeChunk("It's at 12 now.")])
+      })
+      const { work, callbacks, run } = harness({
+        toolMs: 100,
+        run: { requiredToolCalls: { names: [], retryMessage: "unused", validateTerminalAnswer: (answer: string) => answer.includes("12") ? "It isn't at 12." : undefined } },
+      })
+
+      expect((await run()).outcome).toBe("blocked")
+
+      expect(work).toEqual([])
+      expect(answered(callbacks)).toBe("I stopped before I'd finished, so what you asked for may not be done.")
+      expect(callbacks.onError).not.toHaveBeenCalledWith(expect.anything(), "terminal")
     })
   })
 })

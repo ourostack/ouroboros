@@ -1051,6 +1051,30 @@ describe("ponder packets in runAgent", () => {
     expect(retry).not.toContain("Call ponder")
   })
 
+  it("out of steps, says that private work already given to ponder in this turn stays queued", async () => {
+    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    const named = (name: string, keys: string[]) => ({ type: "function", function: { name, description: name, parameters: { type: "object", properties: Object.fromEntries(keys.map((key) => [key, { type: "string" }])) } } })
+    mockCreate.mockReturnValueOnce(makeStream(ponderCreateChunks({
+      action: "create", kind: "research", objective: "Check it privately", summary: "Private check", success_criteria: "- an answer", payload_json: "{}",
+    })))
+    for (let step = 2; step < MAX_PROVIDER_ITERATIONS; step += 1) {
+      mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: `look_${step}`, function: { name: "probe", arguments: JSON.stringify({ value: "same" }) } }])]))
+    }
+    mockCreate.mockReturnValueOnce(makeStream(sendMessageSelfChunks("think about it")))
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("The private pass is queued.")))
+
+    const result = await runAgent([{ role: "user", content: "Please think privately and come back to me." }], makeCallbacks(), "mcp", undefined, {
+      tools: [named("probe", ["value"]), named("send_message", ["friendId", "channel", "content"])], execTool: vi.fn(async () => "ok"),
+      toolContext: { currentSession: { friendId: "ari", channel: "mcp", key: "session" } },
+    })
+
+    expect(mockCreatePonderPacket).toHaveBeenCalledTimes(1)
+    const last = JSON.stringify(mockCreate.mock.calls.at(-1)![0].messages)
+    expect(last).toContain("what you already gave it in this turn stays queued")
+    expect(last).not.toContain("nothing was queued in this turn")
+    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "The private pass is queued." } })
+  })
+
   it("allows a blocking clarification for private-return requests without a ponder packet", async () => {
     mockCreate.mockReturnValueOnce(makeStream(settleChunks("Which MCP session should receive the private return?")))
 

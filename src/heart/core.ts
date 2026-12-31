@@ -637,6 +637,15 @@ export function stepBudgetNotice(left: number, wrapUpTool: "settle" | "rest"): s
 
 const STEP_BUDGET_REST_INSTRUCTION = "the step budget for this turn is used up: the last few steps brought nothing new. do not call any more work tools; none of the tool calls in your last message were executed. call rest now with a short note: what is done, what is still open, and what to pick up next time."
 
+/**
+ * How many times a turn may put its last report, counting the first, before it ends with the engine's own words instead.
+ * 3 tries: ourostack/ouroboros#4581's worker 12-28, one to report and two to put right what the refusals named; guess, not measured
+ */
+export const LAST_REPORT_TRIES = 3
+/** `messages` are the tools that can still tell someone something. */
+const lastReportOnly = (tool: "settle" | "rest", messages: readonly string[]): string => `the step budget for this turn is used up, so the tools for more work are closed. call ${tool} now with what is done and what is still open.${messages.length > 0 ? ` if someone is owed a message, send it first: ${messages.join(", ")} still go${messages.length === 1 ? "es" : ""} through, with no other call beside it. then call ${tool}.` : ""}`
+const lastReportAgain = (tool: "settle" | "rest", messages: readonly string[]): string => `your last call was turned down for the reason above, and nobody has seen it. ${lastReportOnly(tool, messages)} put right what you can in the report itself.`
+
 export interface ApprovalProposalRequest {
   toolCall: OpenAI.ChatCompletionMessageToolCall
   arguments: JsonObject
@@ -1303,8 +1312,7 @@ function privateReturnAckLeakError(answer: string | undefined, heldTokens: Reado
   return null
 }
 
-function claimsPrivateReturnQueued(answer: string | undefined): boolean {
-  if (!answer) return false
+function claimsPrivateReturnQueued(answer: string): boolean {
   const normalized = answer.toLowerCase()
   return /\b(queued|queue|will return|return when|when .*complete|when .*completes|private pass|private runtime completes|inner dialog completes|later)\b/.test(normalized)
     && /\b(private|inner|return|queued|later)\b/.test(normalized)
@@ -1322,17 +1330,24 @@ function otherWaysToEnd(names: readonly string[], offered: ReadonlySet<string>, 
   return usable.length > 0 ? ` (or ${usable.join(separator)})` : ""
 }
 
+/** Holds whatever was queued before: in an earlier turn, or before this one paused for an approval. */
+const PONDER_CLOSED = "ponder is closed for the rest of this turn, and you've queued nothing with it since the turn started or last resumed. If private work is still queued from before, you can say so. If not, say plainly that no private work was started, and what you can tell them now."
+const ANSWER_SPEAKS_OF_PRIVATE_WORK = `your answer wasn't sent, because it speaks of private work. ${PONDER_CLOSED} If your answer already fits that, or it only means a check-back you file with it, send it again as it is.`
+
 function privateReturnMissingPonderError(input: {
   latestUserRequest: string
-  answer: string | undefined
+  answer: string
   sawPonder: boolean
   /** What a turn with no `ponder` is told, or null for a turn that has it. */
   withoutPonder: string | null
+  /** Whether ponder is closed from this step on. Asked only about a claim, because asking may extend the step budget. */
+  ponderClosed: () => boolean
 }): string | null {
   if (input.sawPonder) return null
   if (!looksLikePrivateReturnRequest(input.latestUserRequest)) return null
   if (!claimsPrivateReturnQueued(input.answer)) return null
   if (input.withoutPonder !== null) return input.withoutPonder
+  if (input.ponderClosed()) return ANSWER_SPEAKS_OF_PRIVATE_WORK
   return "private-return acknowledgement claimed work was queued, but no ponder packet was created this turn. Call ponder(action=create, ...) first so the return has a packet, return obligation, and private-runtime wake; then settle with only a queued acknowledgement. If you cannot create the packet, ask a blocking clarification without saying it is queued."
 }
 
@@ -2186,6 +2201,7 @@ async function runCountedTurn(
   let groundingRejections = 0; let brevityRejections = 0;
   let lastRealDraft: string | null = null;
   const privateReturnHeldTokens = new Set<string>();
+  let askedAboutPrivateWork = false
   // Once-per-turn flag for the fresh-work rest gate. Without this, an agent
   // that called rest, was told "fresh work arrived", processed the items,
   // and called rest again would get the same message forever — the gate
@@ -2203,13 +2219,6 @@ async function runCountedTurn(
   // a hard no-tool guard: a text-only "queued" acknowledgement is false unless
   // a ponder packet created the return obligation in this turn.
   let noToolCallRetries = 0;
-  // A turn without ponder can't do what the private-return refusal is for, and its wording match is loose ("later" is
-  // enough), so it is told once and never on the last step: after that the person gets the answer as written.
-  let toldNothingQueued = false;
-  const privateReturnRefusal = (answer: string, withoutPonder: string | null): string | null =>
-    withoutPonder !== null && (toldNothingQueued || stepReportIteration !== null)
-      ? null
-      : privateReturnMissingPonderError({ latestUserRequest: latestUserMessageText(messages), answer, sawPonder, withoutPonder })
   const NO_TOOL_CALL_MAX_RETRIES = 2;
   let unresolvedHistoricalEffects: HistoricalFailedEffect[] = [];
   let historicalToolFailureRetries = 0;
@@ -2228,6 +2237,15 @@ async function runCountedTurn(
   // Before that last call the agent may file a failure report: a turn that got stuck often has one to file.
   let wrapUpReportTries = 0;
   const mayReportInWrapUp = () => wrapUpReportTries < WRAP_UP_REPORT_TRIES
+  // Once a closing call was refused, the refusal may ask for a message, so messages go through too, within the same few steps.
+  let mayMessageInWrapUp = false
+  const goesThroughInWrapUp = (name: string): boolean => name === "report_failure"
+    ? mayReportInWrapUp()
+    : mayMessageInWrapUp && deliverySteps < STEP_BUDGET_EXTENSION && DELIVERY_TOOLS.has(name)
+  // Set on the step that spends the last message, so the next request says so even when that step was refused.
+  let messagesSpentNote: string | null = null
+  // The message tools this step had, held back ones among them.
+  let messageToolNames: readonly string[] = []
   // A sole call's contract becomes advisory after two rejections. A batch must never
   // spend that allowance or treat another call as proof of an unmet prerequisite.
   const requiredDispatchRejectionCounts = new Map<string, number>();
@@ -2262,9 +2280,64 @@ async function runCountedTurn(
   }
   const requiredToolCallNames = [...new Set(options?.requiredToolCalls?.names ?? [])];
   const dispatchedRequiredToolCalls = new Set<string>();
+  const closesTurn = (calls: readonly { name: string }[]): boolean => calls.length === 1 && (calls[0].name === "settle" || calls[0].name === "rest")
+  const isClosing = (assistant: OpenAI.ChatCompletionAssistantMessageParam): boolean =>
+    closesTurn((assistant.tool_calls ?? []).map((call) => (call as OpenAI.ChatCompletionMessageFunctionToolCall).function))
+  let lastReportsTurnedDown = 0
+  const ponderClosed = (): boolean => stepReportIteration !== null || budgetExhausted()
+  /** Closes the tools for more work from the next step on. The one that reports stays, and those that tell someone something. */
+  const startLastReport = (): void => {
+    const tool = budgetNoteToolNames.has("settle") ? "settle" : budgetNoteToolNames.has("rest") ? "rest" : null
+    if (!tool) throw new Error(`provider iteration limit exhausted at response ${providerIterations} with no way to report`)
+    stepReportIteration = providerIterations + 1
+    stepReportTool = tool
+    mayMessageInWrapUp = true
+    turnTally.stepBudgetExhausted()
+    emitNervesEvent({ level: "warn", component: "engine", event: "engine.step_budget_exhausted", message: `step budget used up at a closing call; requesting a ${tool} progress report`, meta: { stepBudget, providerIterations } })
+  }
+  /**
+   * What to tell the agent next when the step it was just refused on was, or now must be, its last report; null when it still
+   * has other steps. A closing call skips the budget check, so one that kept being turned down would otherwise go round for ever.
+   */
+  const lastReportAfterRefusal = (assistant: OpenAI.ChatCompletionAssistantMessageParam): string | null => {
+    if (stepReportIteration === null) {
+      if (!isClosing(assistant) || !budgetExhausted()) return null
+      startLastReport()
+    } else {
+      if (providerIterations < stepReportIteration) return null
+      lastReportsTurnedDown += 1
+      if (lastReportsTurnedDown >= LAST_REPORT_TRIES) {
+        if (heldAnswerWentBack) {
+          endWithoutHeldAnswer()
+          return null
+        }
+        throw new Error(`provider iteration limit exhausted at response ${providerIterations}: the progress report was turned down ${lastReportsTurnedDown} times`)
+      }
+      stepReportIteration = providerIterations + 1
+      mayMessageInWrapUp = true
+    }
+    return lastReportAgain(stepReportTool, messageToolNames.filter(goesThroughInWrapUp))
+  }
+  /**
+   * Why an answer that speaks of private work goes back, or null. While ponder is open the agent can still make its promise true,
+   * so a false one never goes out. A turn that can't use ponder is asked only once: the wording match is loose ("later" is enough),
+   * and with ponder closed only the agent can tell a false promise from the truth about work queued earlier. What it sends after
+   * that goes out. A turn that never had ponder isn't asked about its last report.
+   */
+  const privateReturnNudge = (answer: string, withoutPonder: string | null): string | null => {
+    if (withoutPonder !== null && stepReportIteration !== null) return null
+    const refusal = privateReturnMissingPonderError({ latestUserRequest: latestUserMessageText(messages), answer, sawPonder, withoutPonder, ponderClosed })
+    if (refusal === null || (refusal !== withoutPonder && refusal !== ANSWER_SPEAKS_OF_PRIVATE_WORK)) return refusal
+    if (askedAboutPrivateWork) return null
+    askedAboutPrivateWork = true
+    // Being asked costs a last report none of its tries, or the asking could cost the person the answer.
+    if (stepReportIteration !== null) lastReportsTurnedDown -= 1
+    return refusal
+  }
   const rejectAttempt = (assistant: OpenAI.ChatCompletionAssistantMessageParam, controls: OpenAI.ChatCompletionMessageParam[]): void => {
+    const again = lastReportAfterRefusal(assistant) ?? messagesSpentNote
     rejectedAttempt = [structuredClone(assistant)]
-    nextAttemptControls = controls
+    nextAttemptControls = again ? [...controls, { role: "user", content: again }] : controls
   }
   // Answer gates run only for agents that opt in (ToolContext.answerGates), on every reply the person would receive: a settle answer
   // and a plain-text reply with no tool call alike (alpha.886 replay: a plain-text reply skipped them and an invented cast went out).
@@ -2398,7 +2471,10 @@ async function runCountedTurn(
     if (settles || new Set(calls.map((call) => call.id)).size < calls.length) rejectToolBatch(assistant, reasons)
     // Text written beside the call was held back with it, so only the call is kept.
     else {
-      pushGenerated({ ...assistant, content: null }, ...refusalResults(assistant, reasons))
+      const results = refusalResults(assistant, reasons)
+      pushGenerated({ ...assistant, content: null }, ...results)
+      const again = lastReportAfterRefusal(assistant)
+      if (again) nextAttemptControls = [{ role: "user", content: again }]
       // A provider that keeps its own copy of the turn has the call but not its answer, and would refuse the next request.
       providerRuntime.resetTurnState(messages)
     }
@@ -2410,7 +2486,9 @@ async function runCountedTurn(
       : null;
   };
   const queueRequiredCorrection = (assistant: OpenAI.ChatCompletionAssistantMessageParam, message: string, limitContext: string): void => {
-    if (budgetExhausted()) {
+    // A report has its own tries once the budget is used up, but none can make up for a required call: the tools are closed.
+    const reporting = stepReportIteration !== null || isClosing(assistant)
+    if ((stepReportIteration !== null || budgetExhausted()) && (!reporting || pendingRequiredToolCalls())) {
       // The answer that went back could have gone out, so asking about it never ends the turn in an error.
       if (heldAnswerWentBack) return endWithoutHeldAnswer()
       throw new Error(`provider iteration limit exhausted at response ${stepBudget} ${limitContext}`)
@@ -2602,6 +2680,8 @@ async function runCountedTurn(
     const withoutPonder = offersPonder ? null : nothingQueued
     turnTally.offer(candidateActiveTools, deferralPool, ordinaryDefinitionsByName)
     budgetNoteToolNames = candidateToolNames
+    const messageTools = [...candidateActiveTools, ...deferralPool.filter((tool) => !candidateToolNames.has(tool.function.name))].filter((tool) => DELIVERY_TOOLS.has(tool.function.name))
+    messageToolNames = messageTools.map((tool) => tool.function.name)
     const unadvertisedRequiredTool = requiredToolCallNames.find((name) => !candidateToolNames.has(name))
     if (unadvertisedRequiredTool && !signal?.aborted) {
       emitNervesEvent({ level: "error", component: "engine", event: "engine.required_tool_unadvertised", message: "required tool is not advertised for the active channel", meta: { toolName: unadvertisedRequiredTool, channel: String(channel) } })
@@ -2614,7 +2694,7 @@ async function runCountedTurn(
     )
     const forcingHistoricalEffect = forcedHistoricalToolNames.size > 0
     const activeTools = stepReportIteration !== null
-      ? candidateActiveTools.filter((tool) => tool.function.name === stepReportTool || (tool.function.name === "report_failure" && mayReportInWrapUp()))
+      ? [...new Set([...candidateActiveTools, ...messageTools])].filter((tool) => tool.function.name === stepReportTool || goesThroughInWrapUp(tool.function.name))
       : forcingHistoricalEffect
       ? candidateActiveTools.filter((tool) => forcedHistoricalToolNames.has(tool.function.name))
       : candidateActiveTools
@@ -2655,7 +2735,8 @@ async function runCountedTurn(
       const currentUserMessage = budgetOptions.requiredPromptEvidence?.currentUserMessage
         ?? canonicalBudget.messages.findLast((message) => message.role === "user")
       // Keep retry controls attached to the genuine request, not to canonical history.
-      let attemptMessages = rejectedAttempt.length > 0
+      const corrected = rejectedAttempt.length > 0 || nextAttemptControls.length > 0
+      let attemptMessages = corrected
         ? [...applyPromptBudget({
             ...budgetOptions,
             requiredPromptEvidence: budgetOptions.requiredPromptEvidence ?? (currentUserMessage ? { currentUserMessage } : undefined),
@@ -2671,13 +2752,13 @@ async function runCountedTurn(
       const currentTurnStart = (): number => currentUserMessage ? Math.max(0, attemptMessages.indexOf(currentUserMessage)) : 0
       if (replayedReasoningDropped) attemptMessages = dropReplayedReasoning(attemptMessages, currentTurnStart())
       // Sent with each request while it holds and never kept, so the history has no stale word about a server.
-      const toolServerNote = toolServers.note(ordinaryDefinitionsByName)
+      const toolServerNote = toolServers.note(ordinaryDefinitionsByName, stepReportIteration !== null)
       if (toolServerNote) attemptMessages.push({ role: "user", content: toolServerNote })
-      // The last report can't go back, so each request for it names every held call that hasn't run, asked about before or not. A
-      // report_failure filed first drops the instruction that came with the stop.
+      // A last report can't go back over a held call, so each request for it names every one that hasn't run, asked about before or
+      // not. A report_failure filed first drops the instruction that came with the stop.
       const heldAtLastReport = stepReportIteration === null ? [] : heldCallsOwed()
       if (heldAtLastReport.length > 0) attemptMessages.push({ role: "user", content: FLOW_TOOL_REFUSALS.heldCallsAtLastReport(listHeldCalls(heldAtLastReport)) })
-      if (rejectedAttempt.length > 0 || canonicalBudget.status !== "within_budget" || replayedReasoningDropped || toolServerNote || toolServerNoteSent || heldAtLastReport.length > 0) providerRuntime.resetTurnState(attemptMessages)
+      if (corrected || canonicalBudget.status !== "within_budget" || replayedReasoningDropped || toolServerNote || toolServerNoteSent || heldAtLastReport.length > 0) providerRuntime.resetTurnState(attemptMessages)
       const turnCallbackBufferRef: { current: HabitCallbackBuffer | null } = { current: null };
       const callProviderTurn = async (): Promise<TurnResult> => {
         callbacks.onModelStart();
@@ -2843,19 +2924,30 @@ async function runCountedTurn(
       toolServerNoteSent = toolServerNote !== null
       toolServers.told()
       let reportNotAlone = false
+      let calledClosedTool = false
       nextAttemptControls = [];
+      messagesSpentNote = null
       providerIterations += 1
       turnTally.step(result.usage, providerRuntime.id, providerRuntime.model)
       if (stepReportIteration !== null) {
-        // The progress-report call is the last one: it must settle (or rest), or the turn errors.
-        const reports = mayReportInWrapUp() && result.toolCalls.some((call) => call.name === "report_failure")
+        // Only the report is left: a settle or rest, which gets a few tries. Telling someone something comes before it.
+        const telling = result.toolCalls.filter((call) => goesThroughInWrapUp(call.name)).map((call) => call.name)
+        const reports = telling.length > 0
         if (reports) {
-          wrapUpReportTries += 1
+          if (telling.includes("report_failure")) wrapUpReportTries += 1
+          if (telling.some((name) => name !== "report_failure")) deliverySteps += 1
           stepReportIteration = providerIterations + 1
-          reportNotAlone = result.toolCalls.length > 1
+          reportNotAlone = telling.length < result.toolCalls.length || (telling.length > 1 && telling.includes("report_failure"))
+          // The step that spends the last message says so, or the agent would go on sending what no longer goes through.
+          if (mayMessageInWrapUp && deliverySteps >= STEP_BUDGET_EXTENSION && telling.some((name) => name !== "report_failure")) {
+            messagesSpentNote = `no more messages go through this turn; whatever is still held stays held for the next one. ${lastReportOnly(stepReportTool, [])}`
+            nextAttemptControls = [{ role: "user", content: messagesSpentNote }]
+          }
         }
-        const settledReport = reports || (result.toolCalls.length === 1 && result.toolCalls[0].name === stepReportTool)
-        if (providerIterations > stepReportIteration || (result.toolCalls.length > 0 && !settledReport)) {
+        const settledReport = reports || closesTurn(result.toolCalls)
+        // A refusal can itself ask for more work, so once one closed the tools, calling one costs a try and not the whole report.
+        calledClosedTool = mayMessageInWrapUp && result.toolCalls.length > 0 && !settledReport
+        if (providerIterations > stepReportIteration || (result.toolCalls.length > 0 && !settledReport && !calledClosedTool)) {
           if (heldAnswerWentBack) {
             turnCallbackBufferRef.current?.discard()
             endWithoutHeldAnswer()
@@ -2937,6 +3029,29 @@ async function runCountedTurn(
         queueRequiredCorrection(msg, printedCall, "after a tool call written as text");
         continue;
       }
+      // A call to a missing server's tool waits for that server's next start, and runs if it brings the tool.
+      const offeredNames = new Set([...activeToolNames, ...deferralPool.map((tool) => tool.function.name)])
+      const missingServerFor = (name: string) => offeredNames.has(name) || resolveToolDefinition(name) ? undefined : toolServers.serverFor(name)
+      const lateNames = activeTools === candidateActiveTools ? result.toolCalls.map((call) => call.name).filter((name) => missingServerFor(name)) : []
+      const calledLate: OpenAI.ChatCompletionFunctionTool[] = []
+      if (lateNames.length > 0) {
+        if (await toolServers.waitFor(lateNames, signal)) {
+          takeUpLateTools()
+          calledLate.push(...baseTools.filter((tool) => lateNames.includes(tool.function.name)))
+          for (const tool of calledLate) loadedDeferredTools.push(tool.function.name)
+        }
+        if (signal?.aborted) {
+          streamCallbackBuffer?.discard()
+          continue
+        }
+      }
+      // Coming up on the turn's last step must not cost a server the call that waited for it. It gets a few steps, because the
+      // call may first be held until the person has been spoken to.
+      const lateServers = result.toolCalls.map((call) => ordinaryDefinitionsByName.get(call.name)?.mcpServer).filter((server) => toolServers.joinedLate(server))
+      if (stepReportIteration === null && lateServers.length > 0 && budgetExhausted() && lateServers.some((server) => toolServers.takeFirstCall(server))) {
+        stepBudget = providerIterations + STEP_BUDGET_EXTENSION
+        deliverySteps = 0
+      }
       if (result.settleFinalization && !result.settleFinalization.ok) {
         // An unparseable settle is the agent's own output: nothing reached anyone, so the agent reads why and settles again.
         // Retractable callbacks have already cleared; core-owned callback buffers are discarded with the attempt.
@@ -2944,9 +3059,23 @@ async function runCountedTurn(
         queueRequiredCorrection(msg, `settle was not delivered: its arguments did not parse (${result.settleFinalization.errorCode}). Call settle again with valid JSON arguments.`, "after an unparseable settle");
         continue;
       }
+      if (calledClosedTool) {
+        streamCallbackBuffer?.discard()
+        // Cleared first: the refusal can end the turn with an answer of its own.
+        callbacks.onClearText?.()
+        rejectToolBatch(msg, result.toolCalls.map((call) => call.name === stepReportTool
+          ? `not executed: call ${stepReportTool} without other calls beside it.`
+          : "not executed: the step budget for this turn is used up, and this tool is closed until the next turn."))
+        continue
+      }
       if (reportNotAlone) {
         streamCallbackBuffer?.discard()
-        rejectToolBatch(msg, result.toolCalls.map(() => `not executed: call report_failure alone, then ${stepReportTool} in the next step.`))
+        // This step may have spent the last such call, so say only what the next one can still do.
+        const stillGo = result.toolCalls.map((call) => call.name).filter(goesThroughInWrapUp)
+        const next = stillGo.includes("report_failure") ? `call report_failure alone, then ${stepReportTool} in the next step`
+          : stillGo.length > 0 ? `send the message without other calls beside it, then ${stepReportTool} in the next step`
+          : `no more of these go through this turn. call ${stepReportTool} alone in the next step`
+        rejectToolBatch(msg, result.toolCalls.map(() => `not executed: ${next}.`))
         callbacks.onClearText?.()
         continue
       }
@@ -2996,9 +3125,6 @@ async function runCountedTurn(
         && typeof result.content === "string"
         && stripThinkBlocksForViolationCheck(result.content).length === 0
         && result.content.length > 0;
-      const privateReturnTextAckRetryError = !result.toolCalls.length
-        ? privateReturnRefusal(stripThinkBlocksForViolationCheck(result.content), withoutPonder)
-        : null;
 
       if (!result.toolCalls.length) {
         if (forcingHistoricalEffect) {
@@ -3035,9 +3161,18 @@ async function runCountedTurn(
               cap: NO_TOOL_CALL_MAX_RETRIES,
             },
           });
+          // This refusal lets messages through, so an effect that is itself a message can still be tried again.
+          if (stepReportIteration !== null) mayMessageInWrapUp = true
+          const stillSent = retryableHistoricalTools.filter(goesThroughInWrapUp)
+          const closed = retryableHistoricalTools.filter((name) => !stillSent.includes(name))
           rejectAttempt(msg, [{
             role: "user",
-            content: `this exact request previously reached a tool that is advertised again now. Its unresolved historical effect is through ${retryableHistoricalTools.join(", ")}. Only that tool is available now. Read current state if needed, then retry the exact failed effect. Do not report completion until the effect succeeds.`,
+            content: stepReportIteration !== null
+              ? [
+                closed.length > 0 ? `this exact request failed before through ${closed.join(", ")}, and that change is still unconfirmed. It can't be tried again in this turn. Say plainly that it isn't confirmed; don't report it as done.` : "",
+                stillSent.length > 0 ? `what failed before through ${stillSent.join(", ")} can still be sent in this turn: send exactly that again, and don't report it as done unless it succeeds.` : "",
+              ].filter(Boolean).join(" ")
+              : `this exact request previously reached a tool that is advertised again now. Its unresolved historical effect is through ${retryableHistoricalTools.join(", ")}. Only that tool is available now. Read current state if needed, then retry the exact failed effect. Do not report completion until the effect succeeds.`,
           }]);
           continue;
         }
@@ -3063,10 +3198,18 @@ async function runCountedTurn(
           emitNervesEvent({ level: "warn", component: "engine", event: "engine.required_tool_answer_rejected", message: "unsupported terminal answer rejected after required reads", meta: { answerLength: String(msg.content ?? "").length } })
           continue
         }
-        if (privateReturnTextAckRetryError && (offersPonder || noToolCallRetries < NO_TOOL_CALL_MAX_RETRIES)) {
-          toldNothingQueued ||= !offersPonder
+        // Last of these checks: it asks once, so only an answer the agent is asked about may use that up.
+        // For the same reason a turn without ponder isn't asked once its retries are gone: its answer goes out as written.
+        const privateReturnTextAckRetryError = offersPonder || noToolCallRetries < NO_TOOL_CALL_MAX_RETRIES
+          ? privateReturnNudge(stripThinkBlocksForViolationCheck(result.content), withoutPonder)
+          : null
+        if (privateReturnTextAckRetryError) {
           streamCallbackBuffer?.discard();
           callbacks.onClearText?.();
+          if (privateReturnTextAckRetryError === ANSWER_SPEAKS_OF_PRIVATE_WORK) {
+            rejectAttempt(msg, [{ role: "user", content: privateGateNote(privateReturnTextAckRetryError) }])
+            continue
+          }
           if (noToolCallRetries < NO_TOOL_CALL_MAX_RETRIES) {
             noToolCallRetries++;
             emitNervesEvent({
@@ -3198,22 +3341,6 @@ async function runCountedTurn(
           : []
         // Not advertised means not yet loaded, so each is new to the loaded list.
         for (const tool of calledHeldBack) loadedDeferredTools.push(tool.function.name)
-        // A call to a missing server's tool waits for that server's next start, and runs if it brings the tool.
-        const offeredNames = new Set([...activeToolNames, ...deferralPool.map((tool) => tool.function.name)])
-        const missingServerFor = (name: string) => offeredNames.has(name) || resolveToolDefinition(name) ? undefined : toolServers.serverFor(name)
-        const lateNames = activeTools === candidateActiveTools ? result.toolCalls.map((call) => call.name).filter((name) => missingServerFor(name)) : []
-        const calledLate: OpenAI.ChatCompletionFunctionTool[] = []
-        if (lateNames.length > 0) {
-          if (await toolServers.waitFor(lateNames, signal)) {
-            takeUpLateTools()
-            calledLate.push(...baseTools.filter((tool) => lateNames.includes(tool.function.name)))
-            for (const tool of calledLate) loadedDeferredTools.push(tool.function.name)
-          }
-          if (signal?.aborted) {
-            streamCallbackBuffer?.discard()
-            continue
-          }
-        }
         const callableTools = [...activeTools, ...calledHeldBack, ...calledLate]
         const callableToolNames = new Set(callableTools.map((tool) => tool.function.name))
         const validatedCalls = validateToolCallBatchAtProductionBoundary(result.toolCalls, callableTools)
@@ -3283,11 +3410,15 @@ async function runCountedTurn(
           }
           return reason === "dependency_rejected" || reason === "inadmissible" ? neverRan(text) : text
         }
+        // Whether the next step can still make such a call. Past the budget only a few steps of messages are left, before the report and during it.
+        const messageStepsLeft = stepReportIteration === null && !deliversPastBudget ? Infinity : STEP_BUDGET_EXTENSION - deliverySteps
+        const goesThroughNext = (name: string): boolean => stepReportIteration === null ? messageStepsLeft > 0 : goesThroughInWrapUp(name)
+        const sendAgain = (how: string): string => result.toolCalls.some((call) => goesThroughNext(call.name)) ? ` ${how}` : ""
         const refusalTexts = (fallback: string) => result.toolCalls.map((call) => reportRefusal(call) ?? (refusals.size ? neverRan(fallback) : fallback))
         // Duplicate ids cannot be paired with results, even if a third call has a unique id.
         if (new Set(result.toolCalls.map((call) => call.id)).size < result.toolCalls.length) {
           streamCallbackBuffer?.discard()
-          rejectToolBatch(msg, refusalTexts("rejected: duplicate tool call id in this batch. Retry with distinct ids."))
+          rejectToolBatch(msg, refusalTexts(`rejected: duplicate tool call id in this batch.${sendAgain("Retry with distinct ids.")}`))
           continue
         }
         for (const entry of validCalls) {
@@ -3302,7 +3433,7 @@ async function runCountedTurn(
         const stopRefusedBatch = (): boolean => {
           if (!refusals.size || (!habitSession && refusals.size < result.toolCalls.length)) return false
           streamCallbackBuffer?.discard()
-          rejectRefused(msg, refusalTexts("rejected: another call in this habit step was refused. Retry this call separately."))
+          rejectRefused(msg, refusalTexts(`rejected: another call in this habit step was refused.${sendAgain("Retry this call separately.")}`))
           return true
         }
         if (stopRefusedBatch()) continue
@@ -3458,7 +3589,7 @@ async function runCountedTurn(
             ?? blockedWithoutReport
             ?? answerGateError
             ?? privateReturnAckLeakError(deliveredAnswer, privateReturnHeldTokens)
-            ?? privateReturnRefusal(deliveredAnswer, withoutPonder)
+            ?? privateReturnNudge(deliveredAnswer, withoutPonder)
             ?? getSettleRetryError(
               mustResolveBeforeHandoffActive,
               intent,
@@ -3470,10 +3601,9 @@ async function runCountedTurn(
               options?.currentObligation ?? null,
               options?.activeWorkFrame?.inner?.job,
               sawExternalStateQuery,
-              // This step's tools: the last step offers only settle, so nobody could act on being told to ponder there.
+              // This step's tools: ponder is closed on the last step, so nobody could act on being told to use it there.
               activeToolNames.has("ponder"),
             )
-          toldNothingQueued ||= retryError === nothingQueued
           const validDirectReply = mustResolveBeforeHandoffActive && intent === "direct_reply" && sawSteeringFollowUp;
 
           // A check-back is filed only once every gate has passed, through await_condition itself, so it is bound and
@@ -3544,7 +3674,15 @@ async function runCountedTurn(
             // Retractable owners already hold the validated answer. Final-only
             // owners receive it here, after every semantic continuation gate.
             pushGenerated(rewritten ? withSettleAnswer(msg, settleArgs, finalAnswer) : msg);
-            if (validDirectReply) {
+            if (validDirectReply && (stepReportIteration !== null || budgetExhausted())) {
+              const delivered = "(delivered)";
+              pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: delivered });
+              providerRuntime.appendToolOutput(result.toolCalls[0].id, delivered);
+              // The person has this answer, but it doesn't say where their job stands, so the turn still owes its report.
+              if (stepReportIteration === null) startLastReport()
+              else lastReportAfterRefusal(msg)
+              nextAttemptControls = [{ role: "user", content: lastReportOnly(stepReportTool, messageToolNames.filter(goesThroughInWrapUp)) }]
+            } else if (validDirectReply) {
               pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: DIRECT_REPLY_DELIVERED });
               providerRuntime.appendToolOutput(result.toolCalls[0].id, DIRECT_REPLY_DELIVERED);
             } else {
@@ -3719,10 +3857,15 @@ async function runCountedTurn(
           if (refusals.has(entry.call)) continue
           const args = validatedCallArguments.get(entry.call)!
           const fingerprint = effectFingerprint(entry.call.name, entry.call.arguments, toolSelection)
-          if (forcingHistoricalEffect && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
+          // Past the step budget the failed effect's tool may be closed, so a message no longer waits for it.
+          if (messageStepsLeft === Infinity && forcingHistoricalEffect && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
             refusals.set(entry.call, { reason: "inadmissible", text: "this turn is retrying an unresolved historical effect, and these mutation arguments do not match it. Read current state or retry the exact failed effect." })
           } else if (entry.call.name === "send_message" && args.friendId === "self" && !isPrivateRuntimeChannel && looksLikePrivateReturnRequest(latestUserMessageText(messages))) {
-            refusals.set(entry.call, { reason: "inadmissible", text: !activeToolNames.has("ponder") ? nothingQueued : "private-return requests must use ponder, not send_message(friendId=self). Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued." })
+            refusals.set(entry.call, { reason: "inadmissible", text: messageStepsLeft === Infinity && !activeToolNames.has("ponder") ? nothingQueued : !offersPonder ? nothingQueuedThisTurn(false) : "private-return requests must use ponder, not send_message(friendId=self). " + (messageStepsLeft === Infinity
+              ? "Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued."
+              : sawPonder
+                ? "ponder is closed for the rest of this turn, but what you already gave it in this turn stays queued, so you can say that."
+                : PONDER_CLOSED) })
           } else if (entry.call.name !== "speak" && entry.call.name !== "ponder") {
             const loop = detectToolLoop(toolLoopState, entry.call.name, args)
             if (loop.stuck) {
@@ -3735,7 +3878,9 @@ async function runCountedTurn(
           !refusals.has(call) && independentRead(call.name, validatedCallArguments.get(call)!, toolSelection)
         // Judge the calls that will run. Beside a refusal that is only the independent reads: a speak sent with them is held too.
         const runnableCalls = refusals.size ? validCalls.map((entry) => entry.call).filter(runsBesideRefusal) : result.toolCalls
-        const keepInTouchHold = keepInTouch?.hold(runnableCalls.map((call) => call.name)) ?? null
+        // A held message needs two more steps, one to speak and one to send it again. With fewer it would be lost, so it goes
+        // through; the report follows at once.
+        const keepInTouchHold = messageStepsLeft < 2 ? null : keepInTouch?.hold(runnableCalls.map((call) => call.name)) ?? null
         if (keepInTouchHold) {
           // The person has waited long enough: nothing runs until the agent tells them something in its own words.
           streamCallbackBuffer?.discard()
@@ -4170,6 +4315,7 @@ async function runCountedTurn(
             if (visible) batchToolImages.push({ toolName: tc.name, callId: tc.id, images: toolImages })
           }
           if (invoked && requiredToolCallNames.includes(tc.name) && !options?.requiredToolCalls?.requireSuccessfulResults) dispatchedRequiredToolCalls.add(tc.name);
+          if (invoked) toolServers.takeFirstCall(ordinaryDefinitionsByName.get(tc.name)?.mcpServer)
           turnToolRecords.push({ name: tc.name, args, result: toolResult });
           if (isHeldWork(tc.name)) {
             spokeAfterWork = false
