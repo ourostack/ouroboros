@@ -173,7 +173,7 @@ fn unavailable(e: super::GhFailure) -> String {
 }
 
 /// Reuse the updater's credential custody and bounded JSON reads. A machine without GitHub
-/// access still gets ordinary quiet updates and the existing daily fallback.
+/// access still gets every release, after the ordinary short wait.
 pub(crate) fn released(
     base: &str,
     tag: &str,

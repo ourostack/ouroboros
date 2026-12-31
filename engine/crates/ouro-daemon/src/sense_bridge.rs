@@ -1426,6 +1426,7 @@ pub(crate) fn senses_with_pauses(
                 "detail": h.detail,
                 "commit": h.commit,
                 "cannot": h.cannot,
+                "live": h.live,
             })
         });
         let status = if let Some(h) = &health_report {
