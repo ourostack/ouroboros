@@ -1,0 +1,64 @@
+name: probe-4820
+on:
+  push:
+    branches: [probe/4820-time-zone]
+permissions:
+  contents: read
+jobs:
+  process-identity:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+      BASE: 5ca9a1011e17d3d958ba5a093e3a178b011fd08b
+    defaults:
+      run:
+        shell: bash
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-macos-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-macos-latest-
+      - name: The change keeps running jobs
+        run: |
+          set -o pipefail
+          ran() {
+            log="$RUNNER_TEMP/identity-$1.log"; shift
+            cargo test --locked "$@" 2>&1 | tee "$log"
+            grep -qE '^test result: ok\. [1-9][0-9]* passed' "$log" || { echo "no test ran: $*"; exit 1; }
+          }
+          ran sandbox -p ouro-sandbox --lib process_identity
+          ran restart -p ouro-hands --test ouro-hands process_identity::
+          ran jobs -p ouro-hands --lib jobs::
+          ran children -p ouro-daemon --lib child_registry::tests:: -- --test-threads=1
+          ran turns -p ouro-daemon --lib process_identity
+          ran watch -p ouro-daemon --test ouro-daemon process_identity_
+          ran storage -p ouro-arc job
+      - name: The parent fails the same restart test
+        if: always()
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE"
+          P="$RUNNER_TEMP/parent-4820"
+          git worktree add --detach "$P" "$BASE"
+          cp crates/ouro-hands/tests/process_identity.rs "$P/engine/crates/ouro-hands/tests/"
+          printf '\n#[cfg(target_os = "macos")]\nmod process_identity;\n' >> "$P/engine/crates/ouro-hands/tests/main.rs"
+          cd "$P/engine"
+          set +e
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/engine/target" cargo test --locked -p ouro-hands --test ouro-hands process_identity::time_zone_restart_keeps_one_job -- --exact > "$RUNNER_TEMP/identity-baseline.log" 2>&1
+          result=$?
+          set -e
+          cat "$RUNNER_TEMP/identity-baseline.log"
+          test "$result" = 101
+          grep -F 'assertion failed: jobs.reconcile().unwrap().is_empty()' "$RUNNER_TEMP/identity-baseline.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: process-identity-proof
+          path: ${{ runner.temp }}/identity-*.log
