@@ -1592,8 +1592,8 @@ pub(crate) fn hold_of(arc: &ArcStore, session: &str) -> Option<u32> {
     job.held.is_some().then_some(job.waits)
 }
 
-/// The job in `session`, when it is one handed off.
-fn job_in(session: &str) -> Option<&str> {
+/// The job whose own session is `session`.
+fn job_of_session(session: &str) -> Option<&str> {
     let id = session.strip_prefix("scheduled:")?;
     is_of_one(id).then_some(id)
 }
@@ -1601,7 +1601,7 @@ fn job_in(session: &str) -> Option<&str> {
 /// They said yes to what the job in `session` asks to do when `wait` was their newest. One that
 /// came since is newer than their yes, and stays.
 pub(crate) fn may_go_on(arc: &ArcStore, session: &str, wait: u32) {
-    let Some(id) = job_in(session) else {
+    let Some(id) = job_of_session(session) else {
         return;
     };
     let mut words = one_word_at_a_time();
@@ -1618,7 +1618,7 @@ pub(crate) fn may_go_on(arc: &ArcStore, session: &str, wait: u32) {
 
 /// The message at `seq` in the journal said yes to what the job in `session` asks to do.
 pub(crate) fn heard_yes(arc: &ArcStore, session: &str, seq: u64, now_ms: u64) {
-    if let Some(id) = job_in(session) {
+    if let Some(id) = job_of_session(session) {
         job_heard(arc, id, (WaitWord::GoOn, "", seq), now_ms);
     }
 }
@@ -1721,11 +1721,13 @@ fn save_word(
 
 /// Whether job `id` surely has no record that can be changed.
 fn is_gone(arc: &ArcStore, id: &str) -> bool {
-    let job = arc.get_record(KIND_HAND_OFFS, id).map(|rec| {
-        rec.and_then(|rec| serde_json::from_value::<HandOff>(rec.body).ok())
-            .is_none()
-    });
-    job.unwrap_or(false) || matches!(arc.get_record(KIND_SCHEDULED_TASKS, id), Ok(None))
+    fn none<T: serde::de::DeserializeOwned>(arc: &ArcStore, kind: &str, id: &str) -> bool {
+        arc.get_record(kind, id).is_ok_and(|rec| {
+            rec.and_then(|rec| serde_json::from_value::<T>(rec.body).ok())
+                .is_none()
+        })
+    }
+    none::<HandOff>(arc, KIND_HAND_OFFS, id) || none::<ScheduledTask>(arc, KIND_SCHEDULED_TASKS, id)
 }
 
 /// A running turn's hold on the news of the jobs its chat handed off, and on what its own job is
