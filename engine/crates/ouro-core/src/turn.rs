@@ -6677,25 +6677,27 @@ fn untried_matches(
             continue;
         }
         let results = history.get(index + 1).map_or(completed, |m| &m.content[..]);
-        let calls = message.tool_uses();
-        let paired = |id: &str| {
-            results.iter().find(|b| {
-                matches!(
-                    b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id
-                )
-            })
-        };
+        // Pair in call order before looking back for the latest search. A
+        // provider can give several siblings the same id, including failures.
+        let mut answers = HashMap::<&str, Vec<_>>::new();
+        for block in results.iter().rev() {
+            if let ContentBlock::ToolResult { tool_use_id, .. } = block {
+                answers.entry(tool_use_id).or_default().push(block);
+            }
+        }
+        let calls: Vec<_> = message
+            .tool_uses()
+            .into_iter()
+            .map(|(id, name, _)| (name, answers.get_mut(id).and_then(Vec::pop)))
+            .collect();
         if index + 1 < history.len()
-            && let Some((id, _, _)) = calls
-                .iter()
-                .rev()
-                .find(|(_, name, _)| *name == "find_tools")
+            && let Some((_, result)) = calls.iter().rev().find(|(name, _)| *name == "find_tools")
         {
             let Some(ContentBlock::ToolResult {
                 media,
                 is_error: false,
                 ..
-            }) = paired(id)
+            }) = result
             else {
                 return HashSet::new();
             };
@@ -6711,9 +6713,9 @@ fn untried_matches(
                 })
                 .collect();
         }
-        for (id, name, _) in calls {
+        for (name, result) in calls {
             if matches!(
-                paired(id),
+                result,
                 Some(ContentBlock::ToolResult {
                     is_error: false,
                     ..

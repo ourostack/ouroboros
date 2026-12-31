@@ -471,6 +471,115 @@ fn a_later_search_still_pays_for_a_schema_after_its_older_call_leaves() {
 }
 
 #[test]
+fn stop_trimming_between_siblings_when_the_listing_alone_makes_room() {
+    use ouro_mind::context::{
+        OUTPUT_LEFT, estimate_sent_tokens, replayed_schema_tokens, trim_report_with_tools,
+    };
+    use ouro_providers::chat::{self, ChatOptions, MaxTokensField};
+    let tool = ToolDescriptor::new(
+        "library_queue",
+        "Progress",
+        json!({"type":"object","description":"x".repeat(4_000)}),
+    );
+    let tools = [
+        ToolDescriptor::new("find_tools", "Find", json!({})),
+        tool.clone().deferred(),
+    ];
+    let call = |id, name| ContentBlock::tool_use(id, name, json!({}));
+    let history = vec![
+        Message::user_text("Keep my place."),
+        Message::assistant(vec![
+            call("receipt", "send_message"),
+            call("listing", "read_file"),
+            call("search", "find_tools"),
+        ]),
+        Message::user(vec![
+            ContentBlock::tool_result("receipt", "sent".repeat(100), false),
+            ContentBlock::tool_result("listing", "y".repeat(100_000), false),
+            ContentBlock::tool_result_with_media(
+                "search",
+                "found",
+                false,
+                vec![ContentBlock::ToolReference {
+                    tool_name: "library_queue".into(),
+                }],
+            ),
+        ]),
+        Message::assistant_text("Noted."),
+    ];
+    let budget = ouro_mind::ContextBudget::new(20_000, 50).with_fixed(5_000);
+    let size = |chat: &[Message]| {
+        budget.fixed_tokens + estimate_sent_tokens(chat) + replayed_schema_tokens(chat, &tools)
+    };
+    let trim = trim_report_with_tools(
+        &history,
+        &history,
+        &budget,
+        size(&history),
+        history.len(),
+        history.len(),
+        &tools,
+    );
+    assert_eq!(trim.target_tokens, 12_500);
+    assert_eq!((trim.outputs_dropped, trim.messages_dropped), (1, 0));
+    let mut expected = history.clone();
+    expected[2].content[1] = ContentBlock::tool_result("listing", OUTPUT_LEFT, false);
+    assert!(size(&expected) <= trim.target_tokens);
+    let mut kept = history.clone();
+    trim.outputs.apply(&mut kept, 0, Path::new(""));
+    assert_eq!(kept, expected);
+    let protected =
+        trim_report_with_tools(&history, &history, &budget, size(&history), 1, 1, &tools);
+    assert_eq!(protected.outputs_dropped, 0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(
+        dir.path(),
+        json!({"desk":false,"context":{"maxTokens":20_000}}),
+    );
+    seed_history(&root, "siblings", &history);
+    let d = daemon(&root)
+        .0
+        .with_extra_tools(Arc::new(Fictional(vec![tool])));
+    let model = Scripted::new(|_, _| reply("Ready.", Usage::default()));
+    let report = d
+        .run_turn(&turn("siblings", "Next?", "now"), model.as_ref())
+        .unwrap();
+    assert_completed(&report);
+    assert_eq!(report.trimmed_messages, 0);
+    assert_eq!(saved_history(&root, "siblings")[..expected.len()], expected);
+    let sent = &model.requests(Call::Loop)[0];
+    assert_eq!(
+        unmarked(&sent.messages[..expected.len()]),
+        unmarked(&expected)
+    );
+    let options = ChatOptions {
+        max_tokens_field: MaxTokensField::MaxTokens,
+        reasoning_effort: None,
+        max_output_tokens_limit: None,
+    };
+    for wire in [
+        chat::build_body(sent, &options).unwrap(),
+        ouro_providers::responses::build_body(sent, None).unwrap(),
+    ] {
+        let wire = wire.to_string();
+        assert!(wire.contains("input schema:") && wire.contains(&"x".repeat(4_000)));
+        assert!(!wire.contains(&"y".repeat(100_000)));
+    }
+    let native = ouro_providers::anthropic::build_body(sent).unwrap();
+    assert!(native["messages"].to_string().contains("tool_reference"));
+    assert!(
+        native["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "library_queue"
+                && t["defer_loading"] == true
+                && t["input_schema"]["description"] == "x".repeat(4_000))
+    );
+}
+
+#[test]
 fn a_reused_call_id_only_charges_and_cuts_the_result_that_loaded_the_schema() {
     use ouro_mind::context::OUTPUT_LEFT;
 
@@ -725,6 +834,11 @@ fn a_parallel_call_cannot_have_used_its_siblings_search_result() {
 
 #[test]
 fn a_same_key_retry_counts_the_search_once_even_after_a_restart() {
+    check_restarted_search(false);
+    check_restarted_search(true);
+}
+
+fn check_restarted_search(reused: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({"desk":false}));
     let open = || {
@@ -733,7 +847,20 @@ fn a_same_key_retry_counts_the_search_once_even_after_a_restart() {
             .with_extra_tools(Arc::new(Fictional::catalog()))
     };
     let req = turn("queue", "check progress", "first");
-    let interrupted = Scripted::new(|n, _| match n {
+    let interrupted = Scripted::new(move |n, _| match n {
+        0 if reused => stream(vec![
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "same",
+                "house_status",
+                json!({"record":"sample"}),
+            ))),
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "same",
+                "find_tools",
+                json!({"names":["library_queue"]}),
+            ))),
+            Ok(ModelEvent::Stop(StopReason::ToolUse)),
+        ]),
         0 => ask("find", "find_tools", json!({"names":["library_queue"]})),
         _ => Err(ModelError::Unavailable("synthetic outage".into())),
     });
@@ -743,9 +870,24 @@ fn a_same_key_retry_counts_the_search_once_even_after_a_restart() {
     assert!(err.to_string().contains("synthetic outage"));
     let d = open();
     let run = |req: &TurnRequest| {
-        let model = Scripted::new(|n, _| match n {
-            0 => ask("use", "library_queue", json!({"record":"sample"})),
-            1 => ask("repeat", "library_queue", json!({"record":"sample"})),
+        let model = Scripted::new(move |n, _| match (reused, n) {
+            // A successful read with the same id must not make the failed use
+            // count as a success and consume the match.
+            (true, 0) => stream(vec![
+                Ok(ModelEvent::Block(ContentBlock::tool_use(
+                    "same",
+                    "house_status",
+                    json!({"record":"sample"}),
+                ))),
+                Ok(ModelEvent::Block(ContentBlock::tool_use(
+                    "same",
+                    "library_queue",
+                    json!({}),
+                ))),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]),
+            (false, 0) | (true, 1) => ask("use", "library_queue", json!({"record":"sample"})),
+            (false, 1) | (true, 2) => ask("repeat", "library_queue", json!({"record":"sample"})),
             _ => reply("finished", Usage::default()),
         });
         assert_completed(
@@ -762,10 +904,14 @@ fn a_same_key_retry_counts_the_search_once_even_after_a_restart() {
         let usage = |name: &str| report.iter().find(|row| row.name == name).unwrap();
         assert_eq!(usage("find_tools").calls, 1);
         let used = usage("library_queue");
-        (used.calls, used.after_search)
+        (used.calls, used.errors, used.after_search)
     };
-    assert_eq!(run(&turn("queue", "another request", "other")), (2, 0));
-    assert_eq!(run(&req), (4, 1));
+    let failures = u64::from(reused);
+    assert_eq!(
+        run(&turn("queue", "another request", "other")),
+        (2 + failures, failures, 0)
+    );
+    assert_eq!(run(&req), (4 + 2 * failures, 2 * failures, 1));
 }
 
 #[test]

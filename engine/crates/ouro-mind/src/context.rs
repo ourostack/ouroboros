@@ -349,6 +349,9 @@ pub fn trim_report_with_tools(
             for (result, freed) in old_outputs(sent, at, &schemas[at]) {
                 *remaining -= share * freed as f64;
                 report.drop_output(at, result);
+                if *remaining <= target as f64 {
+                    return;
+                }
             }
         }
     };
