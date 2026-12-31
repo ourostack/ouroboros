@@ -4399,8 +4399,7 @@ fn posted_through_the_other(chat: &str, answered: bool) -> Vec<String> {
         w.pass(15 * SECOND, &up);
         second.copies.make_calls();
     }
-    let sent = there.sent.lock().unwrap().clone();
-    sent
+    there.sent.lock().unwrap().clone()
 }
 
 #[test]
