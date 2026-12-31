@@ -1,0 +1,5647 @@
+{
+  "assignment": "5198 independent released-binary synthetic comparison",
+  "platform": "Windows x86_64",
+  "runtime": "v24.12.0",
+  "probe_commit": "d7c021349a97ed968eaf04b63aa41e714440fea0",
+  "corrected_merge_commit": "a440de979d455c80d9b85fe4c2d2511df0d7933e",
+  "versions": [
+    {
+      "engine": "ouro-v2 v2-2.0.329 (88226860c9140b8c3bdf36766959dca3b8323094)",
+      "sense": "sense-imessage v2-2.0.329 (88226860c9140b8c3bdf36766959dca3b8323094)"
+    },
+    {
+      "engine": "ouro-v2 v2-2.0.378 (d85569f8a17beaafcb2756fac7d2499f9f7e9c89)",
+      "sense": "sense-imessage v2-2.0.378 (d85569f8a17beaafcb2756fac7d2499f9f7e9c89)"
+    }
+  ],
+  "releases": [
+    {
+      "tag": "v2-2.0.329",
+      "target": "x86_64-pc-windows-msvc",
+      "archive_url": "https://github.com/ourostack/ouroboros/releases/download/v2-2.0.329/ouro-v2-v2-2.0.329-x86_64-pc-windows-msvc.zip",
+      "archive_sha256": "3ea26f4a8e41025b7f96661aa4e2f9c0f8f32e7c6b432c21730a6c4d80476aaf",
+      "binaries": [
+        {
+          "name": "ouro-v2.exe",
+          "sha256": "3fa4145a9a87b3b785371e79f6148f2bbe6742550b015b6737f21e180d9b30db"
+        },
+        {
+          "name": "sense-imessage.exe",
+          "sha256": "15976c73a392dfe5afc8d0d74730dd287bd136f50ccd88d2566ece2b71797592"
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.378",
+      "target": "x86_64-pc-windows-msvc",
+      "archive_url": "https://github.com/ourostack/ouroboros/releases/download/v2-2.0.378/ouro-v2-v2-2.0.378-x86_64-pc-windows-msvc.zip",
+      "archive_sha256": "e37426f15f24af3fa04085e08eac7b237eb6bdba5a67625737ef241fa1cf6334",
+      "binaries": [
+        {
+          "name": "ouro-v2.exe",
+          "sha256": "2515481b6c3f1d293245fb6fb6f8004fe36e8f3a1cff9d83a94903f12db9c9dd"
+        },
+        {
+          "name": "sense-imessage.exe",
+          "sha256": "a74ce018d26ba283fe0f4c47824f31f7d027b43b94f828a4d9a23c0cbd24566a"
+        }
+      ]
+    }
+  ],
+  "method": {
+    "independent_fixtures": 16,
+    "late_trials_per_release": 6,
+    "normal_trials_per_release": 2,
+    "phases_ms": [
+      0,
+      73,
+      211,
+      397,
+      503,
+      887
+    ],
+    "timing": "performance.now: row insertion to receipt of sense.inbound over stdio",
+    "synthetic_history_row": 0,
+    "initial_next_row": 1,
+    "since_ms": "fixture creation time minus 240000 ms",
+    "readiness": "completed initial query responses (at least four), handshake and loopback health HTTP 200",
+    "normal_control": "current-dated row plus synthetic authenticated webhook",
+    "late_control": "three-minute-old row with no webhook until after delivery",
+    "duplicates": "two authenticated posts of the identical row after first delivery; host acknowledges every inbound",
+    "duplicate_observation_ms": {
+      "late": 1600,
+      "normal": 11500
+    },
+    "safety": "loopback synthetic servers only; no product build, installed daemon, provider, real account, message or history",
+    "limitation": "not a busy-Mac or naturally late-message observation; no screenshot-capable interactive surface"
+  },
+  "process_cleanup": {
+    "started": 16,
+    "exited": 16,
+    "termination_signals": [
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      },
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      },
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      },
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      },
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      },
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      },
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      },
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      },
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      },
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      },
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      },
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      },
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      },
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      },
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      },
+      {
+        "code": null,
+        "signal": "SIGTERM"
+      }
+    ],
+    "note": "Fixture shutdown requested; owned child processes still running after five seconds were terminated by exact child PID."
+  },
+  "trials": [
+    {
+      "tag": "v2-2.0.329",
+      "index": 1,
+      "mode": "late",
+      "phase_ms": 0,
+      "insertion_utc": "2026-12-31T23:48:57.692Z",
+      "age_at_insertion_ms": 180000,
+      "delivery_ms": 10953.357399999999,
+      "within_two_seconds": false,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 0,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 10,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 9938.298100000002,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 9939.2443,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 9940.1192,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 10951.131,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 10952.2249,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 10952.993199999999,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 10953.357399999999,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic late text 1"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798760757692,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.329",
+      "index": 2,
+      "mode": "late",
+      "phase_ms": 73,
+      "insertion_utc": "2026-12-31T23:49:25.433Z",
+      "age_at_insertion_ms": 180000,
+      "delivery_ms": 10939.196699999993,
+      "within_two_seconds": false,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 0,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 10,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 9924.549599999998,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 9925.443699999996,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 9926.136699999995,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 10937.231999999996,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 10938.0484,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 10938.864799999996,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 10939.196699999993,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic late text 2"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798760785433,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.329",
+      "index": 3,
+      "mode": "late",
+      "phase_ms": 211,
+      "insertion_utc": "2026-12-31T23:49:53.334Z",
+      "age_at_insertion_ms": 180000,
+      "delivery_ms": 10796.498599999992,
+      "within_two_seconds": false,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 0,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 10,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 9780.86099999999,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 9781.732399999994,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 9782.489099999992,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 10794.567299999995,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 10795.499199999991,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 10796.133600000001,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 10796.498599999992,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic late text 3"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798760813334,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.329",
+      "index": 4,
+      "mode": "late",
+      "phase_ms": 397,
+      "insertion_utc": "2026-12-31T23:50:21.250Z",
+      "age_at_insertion_ms": 180000,
+      "delivery_ms": 10604.503899999996,
+      "within_two_seconds": false,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 0,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 10,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 9590.12939999999,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 9590.987599999993,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 9591.637299999988,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 10602.755799999999,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 10603.538499999995,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 10604.195699999997,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 10604.503899999996,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic late text 4"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798760841250,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.329",
+      "index": 5,
+      "mode": "late",
+      "phase_ms": 503,
+      "insertion_utc": "2026-12-31T23:50:49.070Z",
+      "age_at_insertion_ms": 180000,
+      "delivery_ms": 10513.731,
+      "within_two_seconds": false,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 0,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 10,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 9496.883299999987,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 9497.654999999999,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 9498.364299999987,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 10511.796499999997,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 10512.628200000006,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 10513.309999999998,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 10513.731,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic late text 5"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798760869070,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.329",
+      "index": 6,
+      "mode": "late",
+      "phase_ms": 887,
+      "insertion_utc": "2026-12-31T23:51:17.204Z",
+      "age_at_insertion_ms": 180000,
+      "delivery_ms": 10103.991399999999,
+      "within_two_seconds": false,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 0,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 10,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 9089.372899999988,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 9090.159199999995,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 9090.795299999998,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 10102.230100000015,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 10103.03270000001,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 10103.643700000015,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 10103.991399999999,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic late text 6"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798760897204,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.329",
+      "index": 1,
+      "mode": "normal",
+      "phase_ms": 100,
+      "insertion_utc": "2026-12-31T23:51:44.127Z",
+      "age_at_insertion_ms": 0,
+      "delivery_ms": 1.1014999999897555,
+      "within_two_seconds": true,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 1,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 7,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 9890.217399999994,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 9891.104599999991,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 9891.692500000005,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 1.1014999999897555,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic normal text 1"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798761104127,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.329",
+      "index": 2,
+      "mode": "normal",
+      "phase_ms": 100,
+      "insertion_utc": "2026-12-31T23:52:10.827Z",
+      "age_at_insertion_ms": 0,
+      "delivery_ms": 0.6884999999892898,
+      "within_two_seconds": true,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 1,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 7,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 9891.216199999995,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 9892.041100000002,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 9892.650300000008,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 0.6884999999892898,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic normal text 2"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798761130827,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.378",
+      "index": 1,
+      "mode": "late",
+      "phase_ms": 0,
+      "insertion_utc": "2026-12-31T23:52:27.949Z",
+      "age_at_insertion_ms": 180000,
+      "delivery_ms": 1489.8513000000094,
+      "within_two_seconds": true,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 0,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 19,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 475.613400000002,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 476.371599999984,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 476.96040000001085,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 981.8111999999965,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 982.5444999999891,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 983.1238000000012,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1488.3096000000078,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 1488.9720999999845,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1489.5613000000012,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1994.8770999999833,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 1995.6477000000014,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 2501.262699999992,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 2502.0274999999965,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 3007.5464999999967,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 3008.205500000011,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 1489.8513000000094,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic late text 1"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798760967949,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.378",
+      "index": 2,
+      "mode": "late",
+      "phase_ms": 73,
+      "insertion_utc": "2026-12-31T23:52:36.733Z",
+      "age_at_insertion_ms": 180000,
+      "delivery_ms": 1429.8070000000007,
+      "within_two_seconds": true,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 0,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 19,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 412.70960000000196,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 413.731300000014,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 414.3888999999908,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 920.3853999999992,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 921.3446000000113,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 921.9433000000136,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1428.0755000000063,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 1428.8858999999939,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1429.4967999999935,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1934.7503000000142,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 1935.514599999995,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 2441.1061000000045,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 2441.839000000007,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 2947.9991000000155,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 2948.7860999999975,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 1429.8070000000007,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic late text 2"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798760976733,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.378",
+      "index": 3,
+      "mode": "late",
+      "phase_ms": 211,
+      "insertion_utc": "2026-12-31T23:52:45.614Z",
+      "age_at_insertion_ms": 180000,
+      "delivery_ms": 1284.3516000000236,
+      "within_two_seconds": true,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 0,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 19,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 269.75700000001234,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 270.41010000000824,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 271.03270000001066,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 776.1852000000072,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 776.9361999999965,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 777.570000000007,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1282.6512999999977,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 1283.3384000000078,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1283.9916000000085,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1789.0290000000095,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 1789.767600000021,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 2295.4337000000232,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 2296.135800000018,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 2801.7651000000187,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 2802.449099999998,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 1284.3516000000236,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic late text 3"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798760985614,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.378",
+      "index": 4,
+      "mode": "late",
+      "phase_ms": 397,
+      "insertion_utc": "2026-12-31T23:52:54.524Z",
+      "age_at_insertion_ms": 180000,
+      "delivery_ms": 1095.6277999999875,
+      "within_two_seconds": true,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 0,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 19,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 80.00539999999455,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 80.76019999998971,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 81.36799999998766,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 586.9876999999979,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 587.7369999999937,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 588.3066000000108,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1093.8875000000116,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 1094.6782999999996,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1095.3197999999975,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1601.2553999999946,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 1601.995900000009,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 2107.9070000000065,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 2108.6440000000002,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 2615.2061000000103,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 2615.903099999996,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 1095.6277999999875,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic late text 4"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798760994524,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.378",
+      "index": 5,
+      "mode": "late",
+      "phase_ms": 503,
+      "insertion_utc": "2026-12-31T23:53:03.342Z",
+      "age_at_insertion_ms": 180000,
+      "delivery_ms": 1505.6166000000085,
+      "within_two_seconds": true,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 0,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 21,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 491.24009999999544,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 491.94390000001295,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 492.50760000001173,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 997.5694000000076,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 998.284799999994,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 998.8595999999961,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1503.9702000000107,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 1504.678500000009,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1505.270600000018,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 2010.2799999999988,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 2011.0329000000202,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 2516.7906000000075,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 2517.6398000000045,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 3022.987300000008,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 3023.7456999999995,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 1505.6166000000085,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic late text 5"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798761003342,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.378",
+      "index": 6,
+      "mode": "late",
+      "phase_ms": 887,
+      "insertion_utc": "2026-12-31T23:53:12.978Z",
+      "age_at_insertion_ms": 180000,
+      "delivery_ms": 1110.1282999999821,
+      "within_two_seconds": true,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 0,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 21,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 95.77469999995083,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 96.39639999996871,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 96.96389999997336,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 602.1195999999763,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 602.849499999953,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 603.3999999999651,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1108.465599999996,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 1109.2131999999983,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1109.8088999999454,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1614.8935999999521,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 1615.6836999999941,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 2121.1059999999707,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 2121.822499999951,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 2628.0554999999586,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 2628.935099999944,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 1110.1282999999821,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic late text 6"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798761012978,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.378",
+      "index": 1,
+      "mode": "normal",
+      "phase_ms": 100,
+      "insertion_utc": "2026-12-31T23:53:21.413Z",
+      "age_at_insertion_ms": 0,
+      "delivery_ms": 0.7608999999938533,
+      "within_two_seconds": true,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 1,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 51,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 396.22550000000047,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 397.09679999999935,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 397.7125000000233,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 902.6846000000369,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 903.3907999999938,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 904.0188000000198,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1408.9800000000396,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 1409.617200000037,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1410.1622000000207,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1915.3145000000368,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 1915.9575000000186,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 2421.7248000000254,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 2422.6117000000086,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 2928.2185000000172,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 2928.951800000039,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 3434.515300000028,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 3435.181099999987,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 3940.836100000015,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 3941.4823000000324,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 4447.408999999985,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 4448.1488000000245,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 4953.591599999985,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 4954.261600000027,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 5460.081500000029,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 5460.865500000014,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 5966.782799999986,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 5967.617900000012,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 6472.935600000026,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 6473.927499999991,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 6979.222200000018,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 6979.940400000021,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 7485.643900000025,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 7486.402200000011,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 7992.157999999996,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 7993.014200000034,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 8498.522300000011,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 8499.269100000034,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 9006.094600000011,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 9006.983200000017,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 9513.321600000025,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 9514.085599999991,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 10021.089000000036,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 10021.825100000016,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 10527.607799999998,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 10528.336300000024,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 11034.006500000018,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 11034.688399999985,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 0.7608999999938533,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic normal text 1"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798761201413,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tag": "v2-2.0.378",
+      "index": 2,
+      "mode": "normal",
+      "phase_ms": 100,
+      "insertion_utc": "2026-12-31T23:53:38.634Z",
+      "age_at_insertion_ms": 0,
+      "delivery_ms": 0.7736000000149943,
+      "within_two_seconds": true,
+      "inbound_count": 1,
+      "webhook_calls_before_delivery": 1,
+      "duplicate_webhook_posts_after_delivery": 2,
+      "unsupported_requests": 0,
+      "query_count": 51,
+      "queries_after_insertion": [
+        {
+          "elapsed_ms": 396.40300000004936,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 397.133600000001,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 397.6930000000284,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 902.6835000000428,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 903.3726000000024,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 903.9804000000004,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1409.0999000000302,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 0,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 1409.818499999994,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1410.4312999999966,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 200,
+                  "row": 1
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1"
+          ]
+        },
+        {
+          "elapsed_ms": 1915.5106000000378,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 1916.2101000000257,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 2421.8130000000237,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 2422.5114000000176,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 2928.0750000000116,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 2928.8961000000127,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 3434.5459000000264,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 3435.553600000043,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 3940.9769000000088,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 3941.73470000003,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 4447.32150000002,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 4448.077400000009,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 4953.667200000025,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 4954.303600000043,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 5460.109200000006,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 5460.863100000017,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 5969.40360000002,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 5971.762800000026,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 6473.666599999997,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 6474.391000000003,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 6979.949200000032,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 6980.614700000035,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 7486.365700000024,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 7487.154600000009,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 7992.440900000045,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 7993.1417000000365,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 8498.850399999996,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 8499.675000000047,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 9005.345499999996,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 9006.041100000031,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 9512.637400000007,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 9513.616600000008,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 10019.391600000032,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 10020.209800000011,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 10537.76490000001,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 10538.577500000014,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        },
+        {
+          "elapsed_ms": 11043.938100000028,
+          "ask": {
+            "limit": 200,
+            "where": [
+              {
+                "args": {
+                  "end": 1,
+                  "row": 0
+                },
+                "statement": "message.ROWID >= :row AND message.ROWID <= :end"
+              }
+            ],
+            "with": [
+              "chat",
+              "attachment"
+            ]
+          },
+          "returned": [
+            "synthetic-1",
+            "synthetic-0"
+          ]
+        },
+        {
+          "elapsed_ms": 11044.63990000001,
+          "ask": {
+            "limit": 1,
+            "where": [
+              {
+                "args": {
+                  "row": 2
+                },
+                "statement": "message.ROWID >= :row"
+              }
+            ],
+            "with": [
+              "chat"
+            ]
+          },
+          "returned": []
+        }
+      ],
+      "host_frames_after_insertion": [
+        {
+          "elapsed_ms": 0.7736000000149943,
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "sense.inbound",
+            "params": {
+              "attachments": [],
+              "content_blocks": [
+                {
+                  "kind": "text",
+                  "text": "synthetic normal text 2"
+                }
+              ],
+              "conversation_id": "any;-;+15550199",
+              "idempotency_key": "bb:msg:synthetic-1",
+              "sender_external_id": "+15550199",
+              "sent_at": 1798761218634,
+              "transport": "imessage",
+              "transport_meta": {
+                "event_type": "new-message",
+                "is_group": false,
+                "message_id": "synthetic-1",
+                "participant_count": 0,
+                "participants": []
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
