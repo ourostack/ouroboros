@@ -1057,7 +1057,10 @@ fn heard(history: &[Message], id: &str, n: u32) -> Option<bool> {
     answered_since(history, |text| text.contains(&mark))
 }
 
-type Running = HashMap<(PathBuf, String), (Trust, Option<Arc<AtomicU64>>)>;
+type Running = HashMap<(PathBuf, String), (Trust, Option<Heeds>)>;
+
+/// What a job's turn has read, and what tells that the daemon stops.
+type Heeds = (Arc<AtomicU64>, CancelToken);
 
 /// The trust of the turns running in this process, by their bundle's database and session, and what
 /// one that [heeds its chat](InTurn::heeds_its_chat) has read.
@@ -1104,23 +1107,33 @@ impl<'a> InTurn<'a> {
 
     /// Has a job's turn change nothing while its chat has a message the chat's own turn isn't done
     /// with: what the person just wrote may be about this job. Words the chat then passes on are
-    /// read before the next change.
-    pub(crate) fn heeds_its_chat(&self, cancel: &CancelToken) {
+    /// read before the next change. Nor does it change anything once the daemon is `stopping`.
+    pub(crate) fn heeds_its_chat(&self, cancel: &CancelToken, stopping: &CancelToken) {
         if let Some(id) = self.key.1.strip_prefix("scheduled:") {
             if let Some(turn) = running_turns().get_mut(&self.key) {
-                turn.1 = Some(Arc::clone(&self.read));
+                turn.1 = Some((Arc::clone(&self.read), stopping.clone()));
             }
-            heeds(self.arc, id, Arc::clone(&self.read), cancel);
+            heeds(
+                self.arc,
+                id,
+                (Arc::clone(&self.read), stopping.clone()),
+                cancel,
+            );
         }
     }
 
     /// [`Self::heeds_its_chat`] for a job that goes on from `history` after a yes. What it was told
     /// while it waited is read before the calls that came with the one the yes allowed.
-    pub(crate) fn heeds_its_chat_again(&self, history: &[Message], cancel: &CancelToken) {
+    pub(crate) fn heeds_its_chat_again(
+        &self,
+        history: &[Message],
+        cancel: &CancelToken,
+        stopping: &CancelToken,
+    ) {
         if self.key.1.starts_with("scheduled:") && !self.news(history).is_empty() {
             self.read.store(u64::MAX, Ordering::SeqCst);
         }
-        self.heeds_its_chat(cancel);
+        self.heeds_its_chat(cancel, stopping);
     }
 
     /// The news held for this turn that `history` doesn't show yet, to call at each step.
@@ -1160,20 +1173,22 @@ fn told(job: &HandOff, task: &ScheduledTask) -> u64 {
 pub(crate) fn sub_agent_heeds(arc: &ArcStore, session: &str, cancel: &CancelToken) {
     let Some(id) = job_in(session) else { return };
     let key = turn_key(arc, &format!("scheduled:{id}"));
-    let read = running_turns()
-        .get(&key)
-        .and_then(|t| Some(t.1.as_ref()?.load(Ordering::SeqCst)));
-    if let Some(read) = read {
-        heeds(arc, id, Arc::new(AtomicU64::new(read)), cancel);
+    let its_job = running_turns().get(&key).and_then(|t| t.1.clone());
+    if let Some((read, stopping)) = its_job {
+        let read = Arc::new(AtomicU64::new(read.load(Ordering::SeqCst)));
+        heeds(arc, id, (read, stopping), cancel);
     }
 }
 
-fn heeds(arc: &ArcStore, id: &str, read: Arc<AtomicU64>, cancel: &CancelToken) {
+fn heeds(arc: &ArcStore, id: &str, (read, stopping): Heeds, cancel: &CancelToken) {
     if !is_job(id) {
         return;
     }
     let (arc, id) = (arc.clone(), id.to_owned());
     cancel.before_changes(move || {
+        if stopping.is_cancelled() {
+            return BeforeChange::Stop;
+        }
         let (Some(job), Ok(Some(task))) = (of(&arc, &id), arc.get_scheduled_task(&id)) else {
             return BeforeChange::Go;
         };

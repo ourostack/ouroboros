@@ -463,6 +463,10 @@ where
         let Some(sign_ins) = &self.sign_ins else {
             return self.model.complete(request, cancel);
         };
+        // A job changes nothing more once the daemon stops, and the next one goes on with it.
+        if sign_ins.stopping.is_cancelled() && cancel.asks_before_changes() {
+            return Err(self.leave("the daemon is stopping"));
+        }
         let ask = || {
             let Some((model, name)) = self.moved() else {
                 return self.model.complete(request, cancel);

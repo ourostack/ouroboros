@@ -8,10 +8,10 @@
 
 use crate::breaker::{BreakReason, LoopBreaker};
 use crate::exec::{
-    Alive, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor, ModelRequest,
-    OutputOnceEnded, Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext,
-    ToolExecutor, ToolOutcome, Trust, Usage, collect_response, collect_response_streaming,
-    offered_tools, random_hex,
+    Alive, BeforeChange, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor,
+    ModelRequest, OutputOnceEnded, Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall,
+    ToolContext, ToolExecutor, ToolOutcome, Trust, Usage, collect_response,
+    collect_response_streaming, offered_tools, random_hex,
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
@@ -57,6 +57,10 @@ const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with i
 const TOLD_SKIP: &str = "this did not run: the conversation this job came from said something new. \
     Read it when it comes, then re-plan. If you are a sub-agent it won't come to you: change \
     nothing more, and end with what is done and what is left";
+
+/// Why a call a job was about to make did not run when the daemon stops.
+const STOP_SKIP: &str = "this did not run: Ouro is restarting. Make the call again if it is still \
+    needed";
 
 /// Added when the skipped call could have said it is safe to finish first.
 const STEERED_FINISH: &str = "If it still stands, run it now; with `repeatable: true` a call that is safe to run twice is finished before new guidance is read";
@@ -6974,13 +6978,18 @@ fn process_calls(
                 if deps.cancel.is_cancelled() {
                     continue;
                 }
-                if !may {
+                let why = match may {
+                    BeforeChange::Reread => Some(TOLD_SKIP),
+                    BeforeChange::Stop => Some(STOP_SKIP),
+                    BeforeChange::Go | BeforeChange::Wait => None,
+                };
+                if let Some(why) = why {
                     deps.telemetry.emit(
                         event(deps, cfg, "tool_calls_preempted", Level::Info)
                             .attr("tool", calls[i].name.as_str())
                             .attr("skipped", calls.len() - i),
                     );
-                    skipped(calls, i, &mut results, TOLD_SKIP);
+                    skipped(calls, i, &mut results, why);
                     return CallStep {
                         step: Step::Steered(results),
                         forced_disposition,

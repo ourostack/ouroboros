@@ -329,6 +329,8 @@ pub enum BeforeChange {
     Wait,
     /// The turn has words to read first.
     Reread,
+    /// The daemon stops, and the next one goes on with the turn.
+    Stop,
 }
 
 struct ChangeGate(Box<dyn Fn() -> BeforeChange + Send + Sync>);
@@ -495,22 +497,25 @@ impl CancelToken {
         let _ = self.0.root().before_change.set(ChangeGate(Box::new(gate)));
     }
 
-    /// Waits until the gate lets a change through, or the turn is cancelled. False when the turn
-    /// has to read something first.
-    pub(crate) fn may_change(&self) -> bool {
+    /// Whether the turn asks a gate before it changes something.
+    pub fn asks_before_changes(&self) -> bool {
+        self.0.root().before_change.get().is_some()
+    }
+
+    /// Waits until the gate lets a change through, or the turn is cancelled. Never `Wait`.
+    pub(crate) fn may_change(&self) -> BeforeChange {
         let Some(ChangeGate(gate)) = self.0.root().before_change.get() else {
-            return true;
+            return BeforeChange::Go;
         };
         let mut waits = None;
         while !self.is_cancelled() {
             match gate() {
-                BeforeChange::Go => return true,
-                BeforeChange::Reread => return false,
                 BeforeChange::Wait => {
                     waits.get_or_insert_with(|| {
                         self.alive_while(Alive::WaitingFor("its chat to answer a new message"))
                     });
                 }
+                settled => return settled,
             }
             for _ in 0..10 {
                 if self.is_cancelled() {
@@ -519,7 +524,7 @@ impl CancelToken {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        true
+        BeforeChange::Go
     }
 
     /// A child can lose ownership independently, but still reads the same mailbox.
