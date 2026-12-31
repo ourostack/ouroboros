@@ -1145,6 +1145,72 @@ fn cancellation_stops_the_turn() {
     assert_eq!(out, TurnOutcome::Cancelled);
 }
 
+/// Pauses the turn as its first call ends.
+struct PausesAfterOne<'a>(&'a Tools, Arc<Pause>);
+
+impl ToolExecutor for PausesAfterOne<'_> {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        self.0.descriptors()
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        let done = self.0.execute(call, ctx);
+        if self.0.log.lock().unwrap().len() == 1 {
+            self.1.pause();
+        }
+        done
+    }
+}
+
+#[test]
+fn a_paused_turn_starts_nothing_until_it_may_go_on_and_then_finishes() {
+    let mut both = call("t1", "write_note", json!({"n": 1}));
+    both.insert(2, call("t2", "write_note", json!({"n": 2})).remove(1));
+    let rig = Rig::new(vec![both, say("done")]);
+    let pause = Arc::new(Pause::default());
+    rig.cancel.heed_pause(&pause);
+    let tools = PausesAfterOne(&rig.tools, Arc::clone(&pause));
+    let mut cfg = cfg();
+    // Passed on the clock while it's paused, which doesn't count.
+    cfg.deadline_ms = Some(1_050);
+    let out = std::thread::scope(|scope| {
+        let turn = scope.spawn(|| {
+            let mut deps = rig.deps();
+            deps.tools = &tools;
+            run_turn(&deps, &cfg, &mut Vec::new(), Message::user_text("go")).unwrap()
+        });
+        while !pause.is_paused() && !turn.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(rig.tools.log.lock().unwrap().len(), 1, "it went on");
+        assert!(matches!(rig.cancel.alive_inside(), Alive::WaitingFor(_)));
+        rig.clock.advance(200);
+        pause.carry_on();
+        turn.join().unwrap()
+    });
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    assert_eq!(rig.tools.log.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_paused_turn_can_be_cancelled() {
+    let rig = Rig::new(vec![say("done")]);
+    let pause = Arc::new(Pause::default());
+    rig.cancel.heed_pause(&pause);
+    pause.pause();
+    let out = std::thread::scope(|scope| {
+        let turn = scope.spawn(|| {
+            let user = Message::user_text("go");
+            run_turn(&rig.deps(), &cfg(), &mut Vec::new(), user).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        rig.cancel.cancel();
+        turn.join().unwrap()
+    });
+    assert!(matches!(out, TurnOutcome::Cancelled), "{out:?}");
+}
+
 #[test]
 fn resume_turn_with_wrong_session_does_not_burn_checkpoint() {
     let rig = Rig::new(vec![

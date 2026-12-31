@@ -5781,18 +5781,25 @@ fn append_uncached_system_note(system: &mut Vec<SystemBlock>, note: String) {
     system.push(SystemBlock::plain(note));
 }
 
+/// When the turn must be over, later by as long as it was paused.
+fn deadline_ms(cfg: &TurnConfig, cancel: &CancelToken) -> Option<u64> {
+    let paused = u64::try_from(cancel.paused_for().as_millis()).unwrap_or(u64::MAX);
+    cfg.deadline_ms.map(|d| d.saturating_add(paused))
+}
+
 fn format_bound_orientation(
     cfg: &TurnConfig,
     step: u32,
     usage: &Usage,
     now_ms: u64,
+    deadline_ms: Option<u64>,
 ) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(budget) = cfg.step_budget {
         let left = budget.saturating_sub(step);
         parts.push(format!("step {step}/{budget} ({left} remaining)"));
     }
-    if let Some(deadline) = cfg.deadline_ms {
+    if let Some(deadline) = deadline_ms {
         let secs = deadline.saturating_sub(now_ms).div_ceil(1000);
         parts.push(format!("{secs}s left"));
     }
@@ -5938,6 +5945,7 @@ fn drive(
         if wrote {
             dctx.observer.on_delta = None;
         }
+        deps.cancel.wait_while_paused();
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
         }
@@ -5945,7 +5953,8 @@ fn drive(
             return Ok(TurnOutcome::Cancelled);
         }
         let now_ms = deps.clock.now_ms();
-        if cfg.deadline_ms.is_some_and(|d| now_ms >= d) {
+        let deadline_ms = deadline_ms(cfg, &deps.cancel);
+        if deadline_ms.is_some_and(|d| now_ms >= d) {
             return Ok(TurnOutcome::TimedOut { usage: *usage });
         }
         if cfg
@@ -5993,7 +6002,8 @@ fn drive(
         };
 
         let mut system = cfg.system.clone();
-        if let Some(bounds) = format_bound_orientation(cfg, breaker.steps(), usage, now_ms) {
+        let steps = breaker.steps();
+        if let Some(bounds) = format_bound_orientation(cfg, steps, usage, now_ms, deadline_ms) {
             append_uncached_system_note(&mut system, bounds);
         }
 
@@ -6919,6 +6929,7 @@ fn process_calls(
     let mut forced_disposition: Option<ApprovalDisposition> = None;
     let mut i = start;
     while i < calls.len() {
+        deps.cancel.wait_while_paused();
         if let Some(fence) = ownership_fence
             && let Err(err) = fence.verify_still_owner()
         {

@@ -341,11 +341,60 @@ impl std::fmt::Debug for ChangeGate {
     }
 }
 
+/// Freezes everything a job has under way where it is: its turn and each of its sub-agents,
+/// attached with [`CancelToken::heed_pause`].
+#[derive(Debug, Default)]
+pub struct Pause(Mutex<Paused>);
+
+#[derive(Debug, Default)]
+struct Paused {
+    since: Option<Instant>,
+    /// How long it was paused before `since`.
+    before: Duration,
+    /// How many times the commands then under way were stopped.
+    stops: u64,
+}
+
+impl Pause {
+    fn state(&self) -> std::sync::MutexGuard<'_, Paused> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Freezes the commands under way, and starts nothing more until [`Self::carry_on`].
+    pub fn pause(&self) {
+        self.state().since.get_or_insert_with(Instant::now);
+    }
+
+    pub fn carry_on(&self) {
+        let mut state = self.state();
+        if let Some(since) = state.since.take() {
+            state.before += since.elapsed();
+        }
+    }
+
+    /// Ends the commands under way, frozen or not. What the turn does next is up to it.
+    pub fn stop_commands(&self) {
+        self.state().stops += 1;
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.state().since.is_some()
+    }
+
+    /// How long it has been paused in all.
+    fn total(&self) -> Duration {
+        let state = self.state();
+        state.before + state.since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+}
+
 #[derive(Debug, Default)]
 struct TurnSignals {
     cancelled: AtomicBool,
     /// Cancelled while the turn itself went on. Cancelling the turn later doesn't undo it.
     dropped: AtomicBool,
+    /// What can pause it, and how long that had been paused when it was attached.
+    pause: OnceLock<(Arc<Pause>, Duration)>,
     abandoned: AtomicBool,
     approval_stop: Option<ApprovalStop>,
     before_change: OnceLock<ChangeGate>,
@@ -421,6 +470,8 @@ struct Limit {
     limit: Duration,
     what: Alive,
     began: Instant,
+    /// How long the turn had been paused by then.
+    paused: Duration,
 }
 
 #[derive(Debug)]
@@ -582,6 +633,53 @@ impl CancelToken {
         BeforeChange::Go
     }
 
+    /// Has `pause` freeze the turn, and what runs in it. The first one set stays.
+    pub fn heed_pause(&self, pause: &Arc<Pause>) {
+        let paused = (Arc::clone(pause), pause.total());
+        let _ = self.0.root().pause.set(paused);
+    }
+
+    fn pause(&self) -> Option<&(Arc<Pause>, Duration)> {
+        self.0.root().pause.get()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.pause().is_some_and(|(pause, _)| pause.is_paused())
+    }
+
+    /// How long the turn has been paused: no deadline of its counts that time.
+    pub fn paused_for(&self) -> Duration {
+        self.pause().map_or(Duration::ZERO, |(pause, before)| {
+            pause.total().saturating_sub(*before)
+        })
+    }
+
+    /// Changes when the commands under way are to end, though the turn goes on.
+    pub fn command_stops(&self) -> u64 {
+        self.pause().map_or(0, |(pause, _)| pause.state().stops)
+    }
+
+    /// Returns once the turn isn't paused, or is cancelled or its daemon stops.
+    pub(crate) fn wait_while_paused(&self) {
+        if !self.is_paused() {
+            return;
+        }
+        let gate = self.0.root().before_change.get();
+        while self.is_paused() && !self.is_cancelled() {
+            if gate.is_some_and(|ChangeGate(gate)| gate() == BeforeChange::Stop) {
+                return;
+            }
+            for _ in 0..10 {
+                if !self.is_paused() || self.is_cancelled() {
+                    break;
+                }
+                self.beat();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        self.beat();
+    }
+
     /// A child can lose ownership independently, but still reads the same mailbox.
     pub fn shares_mailbox(&self, other: &Self) -> bool {
         std::ptr::eq(self.0.root(), other.0.root())
@@ -716,6 +814,7 @@ impl CancelToken {
             limit,
             what,
             began: Instant::now(),
+            paused: self.paused_for(),
         });
         Within(self.clone(), call)
     }
@@ -736,9 +835,14 @@ impl CancelToken {
 
     /// What is alive in the turn now. A call past the limit it named no longer is.
     pub fn alive_inside(&self) -> Alive {
+        if self.is_paused() {
+            return Alive::WaitingFor("the word to go on");
+        }
         let root = self.0.root();
         let limits = lock_limits(root);
-        let call = limits.iter().rev().find(|l| l.began.elapsed() < l.limit);
+        let paused = self.paused_for();
+        let call = (limits.iter().rev())
+            .find(|l| l.began.elapsed() < l.limit + paused.saturating_sub(l.paused));
         if let Some(call) = call {
             return call.what;
         }
