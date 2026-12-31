@@ -103,9 +103,9 @@ impl Outbox {
     }
 
     /// Gives up on a call the host has left alone too long, or that `must_end` now because the
-    /// sense is stopping, so its line can end. While `busy`, with somebody talking, nobody hears a silence yet. What
-    /// comes back tells the agent so. It is a message of its own because the host may have had the
-    /// others and lost only the answer, and it ignores a key it has seen.
+    /// sense is stopping, so its line can end. While `busy`, with somebody talking, nobody hears a
+    /// silence yet. What comes back tells the agent so. It is a message of its own because the host
+    /// may have had the others and lost only the answer, and it ignores a key it has seen.
     pub(crate) fn give_up(
         &self,
         client: &SenseClient,
@@ -277,11 +277,14 @@ impl Outbox {
                 return;
             };
             // One the sense stopped trying to send comes first, so the next start sends both.
-            if self.waits_behind_another(&params) {
-                continue;
-            }
-            if let Err(error) = self.send_until_taken(client, &params) {
-                self.log("inbound_refused", Level::Error, &params, &error.to_string());
+            let sent = if self.waits_behind_another(&params) {
+                Err("an earlier message on this call wasn't sent".to_string())
+            } else {
+                self.send_until_taken(client, &params)
+                    .map_err(|e| e.to_string())
+            };
+            if let Err(error) = sent {
+                self.log("inbound_refused", Level::Error, &params, &error);
             }
         }
     }
