@@ -766,9 +766,11 @@ fn cancelling_a_habit(remote_revision: Option<(&str, &str)>) {
             .get_record(ouro_arc::KIND_HABITS, "pulse")
             .unwrap()
             .unwrap();
+        // A copy that already had it cancelled keeps its own spelling.
+        let status = extract_habit_status(&habit.body).to_ascii_lowercase();
         assert!(
-            extract_habit_status(&habit.body).eq_ignore_ascii_case("cancelled"),
-            "{}",
+            ["cancelled", "canceled"].contains(&status.as_str()),
+            "{}: {status}",
             copy.machine
         );
     }
