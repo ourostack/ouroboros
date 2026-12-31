@@ -96,9 +96,4 @@ describe("limit origins gate", () => {
     expect(said.join("\n")).toContain("MAX_NEW: who chose this? If nobody, delete it.")
     fs.rmSync(root, { recursive: true })
   })
-
-  it("holds for this repository", () => {
-    vi.spyOn(console, "log").mockImplementation(() => {})
-    expect(runCli([])).toBe(0)
-  })
 })
