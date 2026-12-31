@@ -250,6 +250,9 @@ fn run() -> Result<(), String> {
         audio_root_dir,
     );
     cfg.greeting = Some(greeting(&agent_id));
+    #[cfg(unix)]
+    let mut ending = signal_hook::iterator::Signals::new([signal_hook::consts::SIGTERM])
+        .map_err(|e| format!("cannot start: {e}"))?;
     let sense = VoiceSense::start(
         cfg,
         &sense_token,
@@ -258,6 +261,16 @@ fn run() -> Result<(), String> {
         Arc::clone(&telemetry),
     )
     .map_err(|e| format!("cannot start: {e}"))?;
+    // An update or a restart ends the sense with SIGTERM. Callers get a word before it goes.
+    #[cfg(unix)]
+    {
+        let shutdown = sense.shutdown_signal();
+        std::thread::spawn(move || {
+            if ending.forever().next().is_some() {
+                shutdown.trigger();
+            }
+        });
+    }
     // What the host may ask of a sense is settled as it connects, so a new answer needs a new start.
     let mut over = false;
     while !over && !sense.shut_down(TRY_AGAIN) {

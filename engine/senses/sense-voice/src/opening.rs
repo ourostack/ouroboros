@@ -21,7 +21,7 @@ pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(6);
 /// How long the opening can wait for them to stop talking, or for Twilio to say it has played.
 /// Noise the model never hears the end of, or a lost mark, must not keep the call from the agent.
 /// Chosen by the agent on issue 5606 on 2026-12-31; fairly sure: no greeting or opening is as long.
-const LIMIT: Duration = Duration::from_secs(30);
+pub(crate) const LIMIT: Duration = Duration::from_secs(30);
 
 /// `Hi, this is <Name>.` for the agent `agent_id`.
 pub fn greeting(agent_id: &str) -> String {
@@ -191,22 +191,31 @@ impl Opening {
                     || !self.answer.is_empty()
                     || (silent && self.talking.is_none());
                 let message = tell.then(|| self.connected.take()).flatten()?;
-                return Some(Due::Tell(Box::new(self.told(message, said, false))));
+                return Some(Due::Tell(Box::new(self.told(message, said, None))));
             }
         }
         None
     }
 
-    /// The call ended before the agent was told of it.
-    pub fn hung_up(&mut self) -> Option<InboundParams> {
+    /// The call ended before the agent was told of it, because they `hung_up` or because we did.
+    pub fn ended(&mut self, hung_up: bool) -> Option<InboundParams> {
         let connected = self.connected.take()?;
         let said = matches!(self.state, State::Over { said: true, .. });
-        Some(self.told(connected, said, true))
+        let why = match hung_up {
+            true => " They've hung up, so nobody hears a reply.",
+            false => " The line has ended, so nobody hears a reply.",
+        };
+        Some(self.told(connected, said, Some(why)))
     }
 
     /// The call as the agent first hears of it: who it is with, what was said, and their answer. It
     /// goes out as the answer's own message, or as the connected one if there is no answer.
-    fn told(&mut self, connected: InboundParams, said: bool, gone: bool) -> InboundParams {
+    fn told(
+        &mut self,
+        connected: InboundParams,
+        said: bool,
+        gone: Option<&'static str>,
+    ) -> InboundParams {
         let opening = &self.text;
         let hello = self.before.iter().flat_map(|m| &m.content_blocks);
         let hello: Vec<&str> = hello
@@ -228,7 +237,7 @@ impl Opening {
             false => format!(" They haven't heard all of your opening: \"{opening}\""),
         };
         let now = match (gone, said) {
-            (true, _) => " They've hung up, so nobody hears a reply.",
+            (Some(why), _) => why,
             (_, false) => " Speak now: say who you are and why.",
             _ if self.unclear => {
                 " They answered, but it couldn't be made out. What to say to that is up to you."

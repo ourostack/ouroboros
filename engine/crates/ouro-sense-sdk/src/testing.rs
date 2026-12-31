@@ -201,6 +201,14 @@ impl MockHost {
         }
     }
 
+    /// Turns the plugin's request `id` down, for a host made without `auto_ack`.
+    pub fn refuse(&self, id: u64, error: RpcError) -> bool {
+        match lock(&self.to_plugin).as_mut() {
+            Some(w) => w.send(&Frame::err(id, error)).is_ok(),
+            None => false,
+        }
+    }
+
     /// The next frame the plugin sent, oldest first, including any [`MockHost::recv_response`]
     /// read past.
     pub fn recv(&self, timeout: Duration) -> Option<Frame> {

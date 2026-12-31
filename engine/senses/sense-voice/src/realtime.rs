@@ -212,11 +212,11 @@ pub fn handle_realtime_event(
                 let news = handler.on_transcription_failed(call_id, item_id);
                 if news { NOT_WRITTEN } else { "" }.to_string()
             } else {
-                handler.on_caller_transcript(call_id, item_id);
                 let words = event["transcript"].as_str().unwrap_or("");
                 words.trim().to_string()
             };
             if transcript.is_empty() {
+                handler.on_caller_transcript(call_id, item_id);
                 return RealtimeEventOutcome::Noop;
             }
             if let Some(c) = client
@@ -243,6 +243,8 @@ pub fn handle_realtime_event(
                     },
                 );
             }
+            // Freed only once the words are queued: a line may end as soon as nobody is talking.
+            handler.on_caller_transcript(call_id, item_id);
             RealtimeEventOutcome::TranscriptForwarded(transcript)
         }
         _ => RealtimeEventOutcome::Noop,

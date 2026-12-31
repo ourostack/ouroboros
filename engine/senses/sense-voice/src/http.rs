@@ -7,12 +7,15 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_POLL: Duration = Duration::from_millis(10);
+/// How long a stopping listener lets answers already being written go out. Chosen by the agent that
+/// fixed ourostack/ouroboros#5939 on 31 December 2026; fairly sure: they are a few hundred bytes.
+const LAST_ANSWERS: Duration = Duration::from_secs(1);
 
 /// One parsed request. `body` holds at most the listener's body limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +103,8 @@ pub trait HttpService: Send + Sync + 'static {
 pub struct HttpListener {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    /// Held once more for each request being answered.
+    answering: Arc<()>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -115,12 +120,17 @@ impl HttpListener {
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let answering = Arc::new(());
+        let answer = Arc::downgrade(&answering);
         let thread = std::thread::spawn(move || {
             while !stop_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let service = Arc::clone(&service);
-                        std::thread::spawn(move || serve_connection(stream, max_body, &service));
+                        let answer = answer.upgrade();
+                        std::thread::spawn(move || {
+                            serve_connection(stream, max_body, &service, answer);
+                        });
                     }
                     Err(_) => std::thread::sleep(ACCEPT_POLL),
                 }
@@ -129,6 +139,7 @@ impl HttpListener {
         Ok(Self {
             addr,
             stop,
+            answering,
             thread: Some(thread),
         })
     }
@@ -142,10 +153,20 @@ impl HttpListener {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        let since = Instant::now();
+        while Arc::strong_count(&self.answering) > 1 && since.elapsed() < LAST_ANSWERS {
+            std::thread::sleep(ACCEPT_POLL);
+        }
     }
 }
 
-fn serve_connection(mut stream: TcpStream, max_body: usize, service: &Arc<dyn HttpService>) {
+/// `answer` is held until a plain request has its answer.
+fn serve_connection(
+    mut stream: TcpStream,
+    max_body: usize,
+    service: &Arc<dyn HttpService>,
+    answer: Option<Arc<()>>,
+) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -154,7 +175,10 @@ fn serve_connection(mut stream: TcpStream, max_body: usize, service: &Arc<dyn Ht
             let resp = service.request(req);
             let _ = write_response(&mut stream, &resp);
         }
-        Ok(Incoming::Upgrade { request, leftover }) => service.upgrade(request, stream, leftover),
+        Ok(Incoming::Upgrade { request, leftover }) => {
+            drop(answer);
+            service.upgrade(request, stream, leftover);
+        }
         Err(resp) => {
             let _ = write_response(&mut stream, &resp);
         }

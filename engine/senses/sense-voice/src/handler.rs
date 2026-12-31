@@ -21,10 +21,12 @@ use ouro_sense_sdk::{
 use ouro_voice_sense::control::{
     Followed, VoiceAnswer, VoiceControlCommand, decode_control_request,
 };
-use ouro_voice_sense::floor::{BargeInCancel, FloorDecision, GateAction, VoiceFloorController};
+use ouro_voice_sense::floor::{
+    BargeInCancel, FloorDecision, GateAction, VoiceFloorController, VoiceFloorOwner,
+};
 use ouro_voice_sense::reconnect::{AudioChunk, LinkState, RealtimeSessionManager, ReconnectConfig};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -270,6 +272,15 @@ const STREAM_CLOSED: &str = "stream_closed";
 /// action has. Chosen by the agent on issue 5606 on 2026-12-31; fairly sure.
 const FOLLOW_WAIT: Duration = Duration::from_secs(45);
 
+/// How long a stopping sense lets whoever is talking finish. The agent that fixed
+/// ourostack/ouroboros#5939 chose it on 31 December 2026, as a guess: most sentences fit, and with
+/// [`TOLD`] it stays well inside the 20 seconds launchd gives a job to stop.
+const LAST_WORDS: Duration = Duration::from_secs(3);
+
+/// How long it then waits for Twilio to ask what to say on the calls it ended. Chosen with
+/// [`LAST_WORDS`]; fairly sure, because Twilio asks as soon as the stream closes.
+const TOLD: Duration = Duration::from_secs(3);
+
 pub struct VoiceHandler {
     public_base_url: String,
     /// Tells this process from another agent's or another Mac's, which may hold the same Twilio
@@ -298,6 +309,11 @@ pub struct VoiceHandler {
     talks: Mutex<HashMap<String, Talk>>,
     /// Woken when one of them has something for the agent.
     talk_news: Condvar,
+    /// Since when the sense is stopping, if it is: no call can go on.
+    stopping: OnceLock<Instant>,
+    /// The calls whose stream is open, or that we ended and Twilio has yet to ask what to say on.
+    lines: Mutex<HashSet<String>>,
+    line_over: Condvar,
 }
 
 impl VoiceHandler {
@@ -327,6 +343,9 @@ impl VoiceHandler {
             agent_id: OnceLock::new(),
             talks: Mutex::new(HashMap::new()),
             talk_news: Condvar::new(),
+            stopping: OnceLock::new(),
+            lines: Mutex::new(HashSet::new()),
+            line_over: Condvar::new(),
         }
     }
 
@@ -679,10 +698,72 @@ impl VoiceHandler {
         self.outbox.send(client, params);
     }
 
-    /// Gives up on a call the host has left waiting too long: the line is to end, and what comes
-    /// back is to be delivered.
-    pub(crate) fn give_up(&self, call_id: &str) -> Option<InboundParams> {
-        self.outbox.give_up(call_id)
+    /// Gives up on a call the host has left alone too long, or that can't go on because the sense
+    /// is stopping: the line is to end, and what comes back is to be delivered.
+    pub(crate) fn give_up(
+        &self,
+        client: &Arc<SenseClient>,
+        call_id: &str,
+    ) -> Option<InboundParams> {
+        let busy = self.is_busy(call_id);
+        let must_end = self.must_end(busy);
+        if must_end {
+            self.tell_held(client, call_id, false);
+        }
+        self.outbox.give_up(client, call_id, busy, must_end)
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.get().is_some()
+    }
+
+    /// Whether somebody is talking on the call.
+    fn is_busy(&self, call_id: &str) -> bool {
+        lock(&self.calls).get(call_id).is_some_and(|c| {
+            c.floor.active_response_id().is_some() || c.floor.owner() == VoiceFloorOwner::Caller
+        })
+    }
+
+    /// Whether a call has to end now because the sense is stopping.
+    fn must_end(&self, busy: bool) -> bool {
+        self.is_stopping() && (!busy || self.out_of_time())
+    }
+
+    /// Whether a call the model holds has to end now because the sense is stopping. The agent
+    /// staying with it hears so.
+    pub(crate) fn stops_talk(&self, call_id: &str) -> bool {
+        self.must_end(self.is_busy(call_id))
+            && self
+                .talk(call_id, |talk| {
+                    talk.ended("a stopping voice sense", Instant::now())
+                })
+                .is_some()
+    }
+
+    /// Whether a stopping sense has waited long enough for people to finish talking.
+    pub(crate) fn out_of_time(&self) -> bool {
+        let since = self.stopping.get();
+        since.is_some_and(|since| since.elapsed() >= LAST_WORDS)
+    }
+
+    pub(crate) fn line_open(&self, call_id: &str) {
+        lock(&self.lines).insert(call_id.into());
+    }
+
+    /// The caller is gone, or Twilio is being told what to say to them.
+    pub(crate) fn line_over(&self, call_id: &str) {
+        lock(&self.lines).remove(call_id);
+        self.line_over.notify_all();
+    }
+
+    /// Takes no more calls and ends those going on, each once nobody is talking. Waits until each
+    /// caller is told why.
+    pub(crate) fn end_lines(&self) {
+        let _ = self.stopping.set(Instant::now());
+        let lines = lock(&self.lines);
+        let _told = self
+            .line_over
+            .wait_timeout_while(lines, LAST_WORDS + TOLD, |lines| !lines.is_empty());
     }
 
     /// Sends what an earlier run of the sense couldn't, and keeps what this one can't in `folder`.
@@ -807,16 +888,20 @@ impl VoiceHandler {
 
     /// The line is closing: what was held for the agent goes to it, so no words are lost.
     pub(crate) fn hand_over(&self, client: &Arc<SenseClient>, call_id: &str) {
+        self.tell_held(client, call_id, true);
+        self.outbox.over(call_id);
+    }
+
+    fn tell_held(&self, client: &Arc<SenseClient>, call_id: &str, hung_up: bool) {
+        // The agent gets the words of a call the model holds when it asks for them.
         if lock(&self.talks).contains_key(call_id) {
             return;
         }
         let mut calls = lock(&self.calls);
         let opening = calls.get_mut(call_id).and_then(|c| c.opening.take());
-        if let Some(message) = opening.and_then(|mut o| o.hung_up()) {
+        if let Some(message) = opening.and_then(|mut o| o.ended(hung_up)) {
             self.outbox.send(client, message);
         }
-        drop(calls);
-        self.outbox.over(call_id);
     }
 
     fn opening_over(&self, call_id: &str, said: bool) {
@@ -921,7 +1006,6 @@ impl VoiceHandler {
         let Some(call) = calls.get_mut(call_id) else {
             return false;
         };
-        call.floor.on_caller_transcript_final(item_id);
         if let Some(opening) = &mut call.opening {
             opening.unclear(item_id);
             return false;

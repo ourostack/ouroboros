@@ -212,7 +212,14 @@ impl VoiceSense {
         self.shutdown.wait(for_up_to)
     }
 
+    /// What [`Self::shut_down`] waits for, for anything else that may end the sense.
+    pub fn shutdown_signal(&self) -> Arc<ShutdownSignal> {
+        Arc::clone(&self.shutdown)
+    }
+
+    /// Ends the calls going on, each with a word of why, then the sense.
     pub fn stop(mut self) {
+        self.handler.end_lines();
         if let Some(s) = self.server.take() {
             s.stop();
         }
