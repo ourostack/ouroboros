@@ -60,6 +60,8 @@ mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 mod takeover;
 
+pub(crate) use calls::{NO_ANSWER, NO_FILES, Unanswered};
+
 const REFS: &str = "refs/ouro/copies/";
 const MINUTE: u64 = 60_000;
 /// How often a copy with company publishes its note and reads the others'.

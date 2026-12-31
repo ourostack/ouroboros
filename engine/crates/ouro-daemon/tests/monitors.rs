@@ -93,7 +93,12 @@ fn open_world(dir: tempfile::TempDir, root: PathBuf) -> World {
     let clock = Arc::new(ManualClock::new(
         parse_iso8601_utc_ms("2026-12-21T17:00:00Z").unwrap(),
     ));
-    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let daemon = Arc::new(
+        Daemon::open(&root)
+            .unwrap()
+            .with_clock(clock.clone())
+            .with_messages_home(&root.join("home")),
+    );
     let model = Arc::new(Prompts::default());
     let scheduler = BackgroundScheduler::new(
         Arc::clone(&daemon),
@@ -208,6 +213,112 @@ fn wait_for(mut done: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(50));
     }
     false
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_that_goes_on_wakes_the_agent_once_it_can_have_the_answer() {
+    use std::io::{BufRead, BufReader, Write};
+    let w = world();
+    let folder = w.root.join("home/.ouro-cli/imsg");
+    std::fs::create_dir_all(&folder).unwrap();
+    let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
+    let (held, asked) = (Arc::new(Mutex::new(())), Arc::new(Mutex::new(0)));
+    let (hold, count) = (Arc::clone(&held), Arc::clone(&asked));
+    std::thread::spawn(move || {
+        for stream in imsg.incoming() {
+            let mut stream = stream.unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            *count.lock().unwrap() += 1;
+            drop(hold.lock().unwrap());
+            let said = json!([{"created_at": "T1", "sender": "Pat", "text": "at six"}]);
+            let answer = json!({"id": 7, "participants": ["Pat"], "messages": said});
+            writeln!(stream, "{}", json!({"result": answer})).unwrap();
+        }
+    });
+    let read = json!({"chat": 7});
+    // Reads while the clock runs fast, and gives the watch left.
+    let outlasts = || {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (said, failed) = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    w.clock.advance(5_000);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let said = w.call("read_chat", read.clone());
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            said
+        });
+        let said = said.as_str().unwrap();
+        assert!(
+            !failed && said.starts_with("Still reading the chat 7"),
+            "{said}"
+        );
+        let watches = w.arc().list(KIND_JOB_MONITORS).unwrap().into_iter();
+        let mut open = watches.filter(|m| m.body["done"] != true);
+        open.next().unwrap().id
+    };
+
+    let woken = |id: &str| {
+        let mut req = TurnRequest::new(
+            &format!("scheduled:{id}"),
+            &format!("/tool read_chat {read}"),
+        );
+        req.trust = Trust::Family;
+        w.daemon
+            .run_turn_arc(&req, Arc::new(SyntheticModel))
+            .unwrap();
+        let session = w.daemon.canonical_session(&req.session).to_string();
+        let history = w.arc().session_history_blob(&session).unwrap().unwrap();
+        assert!(history.contains("Pat: at six"), "{history}");
+    };
+
+    let holding = held.lock().unwrap();
+    let id = outlasts();
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    drop(holding);
+    assert!(wait_for(|| w.scheduler.tick().tasks_ran == [id.as_str()]));
+    let prompt = w.model.all().pop().unwrap();
+    assert!(
+        prompt.contains("call `read_chat` once more") && prompt.contains(&read.to_string()),
+        "{prompt}"
+    );
+    assert!(prompt.contains("in session `cli`"), "{prompt}");
+    assert!(
+        !prompt.contains("at six"),
+        "their words come from the tool: {prompt}"
+    );
+    assert!(!prompt.contains(&w.record(&id).job_id), "{prompt}");
+    // The turn it wakes has a session of its own, and gets the answer without a second read.
+    woken(&id);
+    // So does the chat that asked, once: after that it wants what is true now.
+    let (said, _) = w.call("read_chat", read.clone());
+    assert!(said.as_str().unwrap().ends_with("Pat: at six"), "{said}");
+    assert_eq!(*asked.lock().unwrap(), 2);
+
+    // Once the session has its answer, nothing wakes it.
+    w.scheduler.tick();
+    let holding = held.lock().unwrap();
+    let id = outlasts();
+    drop(holding);
+    let (said, _) = w.call("read_chat", read.clone());
+    assert!(said.as_str().unwrap().ends_with("Pat: at six"), "{said}");
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    assert_eq!(w.status(&id), "cancelled");
+
+    w.scheduler.tick();
+    // A wake on its way when the chat asks for itself doesn't read again either.
+    let holding = held.lock().unwrap();
+    let id = outlasts();
+    drop(holding);
+    assert!(wait_for(|| w.scheduler.tick().tasks_ran == [id.as_str()]));
+    w.call("read_chat", read.clone());
+    let read_so_far = *asked.lock().unwrap();
+    woken(&id);
+    assert_eq!(*asked.lock().unwrap(), read_so_far);
 }
 
 #[cfg(unix)]
