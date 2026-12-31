@@ -37,7 +37,7 @@ pub enum ArcError {
     #[error("database schema version {found} needs an upgrade to version {supported}")]
     SchemaTooOld { found: u32, supported: u32 },
     #[error(
-        "database compatibility: another migration or update is in progress; retry after it finishes; no engine or database was changed"
+        "another migration or update of the agent's database is in progress; no engine or database was changed. Run the same command again in a minute"
     )]
     CompatibilityBusy,
     #[error(

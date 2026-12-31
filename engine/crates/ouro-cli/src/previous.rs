@@ -173,6 +173,8 @@ pub(crate) fn command() -> ExecResult {
 fn refused(code: &str, why: String) -> (OutcomeBuilder, String) {
     let fix = if crate::schema_compatibility::refused(&why) {
         crate::schema_compatibility::REPAIR.to_owned()
+    } else if crate::schema_compatibility::busy(&why) {
+        format!("run `{TOOL_NAME} rollback` again in a minute")
     } else {
         format!(
             "pick a release at https://github.com/{}/releases and run `{TOOL_NAME} update --version <tag>`",

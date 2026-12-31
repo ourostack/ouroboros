@@ -134,6 +134,8 @@ jobs:
           for b in "${BINS[@]}"; do
             test -x "./target/release/$b"
           done
+          # Without it, no database is safe to open on this build, and nothing would say so (#5030).
+          test "$(LC_ALL=C grep -aoE $'\x1eouro-v2-schema:[0-9]{10}\x1e' "./target/release/ouro-v2" | wc -l)" -eq 1
           ./target/release/ouro-v2 --version | tee "$RUNNER_TEMP/version.txt"
           grep -qx "ouro-v2 v2-dryrun ($(git rev-parse HEAD))" "$RUNNER_TEMP/version.txt"
           ./target/release/ouro-v2 help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
@@ -351,6 +353,8 @@ jobs:
         run: |
           read -ra BINS < crates/ouro-core/release-binaries.txt
           BIN="target/$TARGET/release/ouro-v2${{ matrix.ext }}"
+          # Without it, no database is safe to open on this build, and nothing would say so (#5030).
+          test "$(LC_ALL=C grep -aoE $'\x1eouro-v2-schema:[0-9]{10}\x1e' "$BIN" | wc -l)" -eq 1
           if [ "$PUBLISH" = true ]; then
             "./$BIN" --version --json | jq -e \
               --arg tag "$VERSION" --arg commit "$(git rev-parse HEAD)" \
@@ -607,6 +611,10 @@ jobs:
         run: |
           read -ra BINS < ../crates/ouro-core/release-binaries.txt
           BIN=aarch64-apple-darwin/release/ouro-v2
+          # Without it, no database is safe to open on this build, and nothing would say so (#5030).
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            test "$(LC_ALL=C grep -aoE $'\x1eouro-v2-schema:[0-9]{10}\x1e' "$t/release/ouro-v2" | wc -l)" -eq 1
+          done
           if [ "$PUBLISH" = true ]; then
             "./$BIN" --version --json | jq -e \
               --arg tag "$VERSION" --arg commit "$(git rev-parse HEAD)" \
