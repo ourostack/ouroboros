@@ -204,6 +204,11 @@ pub fn kill_tree(pid: u32, container: Option<&ContainerHandle>) {
     }
 }
 
+/// How long a container runtime gets to answer.
+// 10s: agent slugger-mini 2026-12-30, ouroboros#4820, an answer takes about a second, and a
+// runtime that is stuck must not hold up the daemon's start; guess
+pub(crate) const RUNTIME_WAIT: Duration = Duration::from_secs(10);
+
 /// Unlike best-effort cleanup, a job stop needs to know whether anything was signalled.
 pub fn try_kill_tree(pid: u32, container: Option<&ContainerHandle>) -> std::io::Result<bool> {
     let stopped = procinfo::try_kill_group(pid)?;
@@ -214,8 +219,8 @@ pub fn try_kill_tree(pid: u32, container: Option<&ContainerHandle>) -> std::io::
     Ok(stopped)
 }
 
-pub(crate) fn remove_container(c: &ContainerHandle) {
-    let _ = try_remove_container(c);
+pub fn remove_container(c: &ContainerHandle) {
+    remove_container_by(c, Instant::now() + RUNTIME_WAIT);
 }
 
 pub(crate) fn container_removal(c: &ContainerHandle) -> Command {
@@ -253,20 +258,48 @@ pub(crate) fn on_container(c: &ContainerHandle, verb: &str) -> std::io::Result<(
     }
 }
 
-/// How long the runtime gets to list its containers.
-// 10s: agent slugger-mini 2026-12-30, ouroboros#4820, a list takes well under a second, and a
-// runtime that is stuck must not hold up the daemon's start; guess
-const LIST_WAIT: Duration = Duration::from_secs(10);
+pub(crate) fn remove_container_by(c: &ContainerHandle, deadline: Instant) {
+    let mut remove = Command::new(c.runtime.binary());
+    remove
+        .args(["rm", "-f", &c.name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(child) = remove.spawn() {
+        ended_by(child, deadline);
+    }
+}
+
+/// How `child` ended, or `None` when it hadn't by `deadline`, and is killed. One stuck in the system
+/// may not end even then, so another thread waits for that.
+fn ended_by(mut child: Child, deadline: Instant) -> Option<std::process::ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    std::thread::spawn(move || child.wait());
+    None
+}
 
 /// Whether the container still runs, or `None` when its runtime can't say: it isn't installed, it
 /// isn't up, or it doesn't answer in time.
 pub fn container_running(c: &ContainerHandle) -> Option<bool> {
-    let mut list = Command::new(c.runtime.binary());
-    list.args(["ps", "--format", "{{.Names}}"]);
-    listed(&mut list, &c.name, LIST_WAIT)
+    container_running_by(c, Instant::now() + RUNTIME_WAIT)
 }
 
-fn listed(list: &mut Command, name: &str, wait: Duration) -> Option<bool> {
+pub(crate) fn container_running_by(c: &ContainerHandle, deadline: Instant) -> Option<bool> {
+    let mut list = Command::new(c.runtime.binary());
+    list.args(["ps", "--format", "{{.Names}}"]);
+    listed(&mut list, &c.name, deadline)
+}
+
+fn listed(list: &mut Command, name: &str, deadline: Instant) -> Option<bool> {
     let mut child = list
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -281,11 +314,8 @@ fn listed(list: &mut Command, name: &str, wait: Duration) -> Option<bool> {
         let read = out.read_to_string(&mut names);
         let _ = tell.send(read.map(|_| names));
     });
-    let names = told.recv_timeout(wait);
-    if names.is_err() {
-        let _ = child.kill();
-    }
-    let ended = child.wait().ok()?;
+    let names = told.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    let ended = ended_by(child, deadline)?;
     let names = names.ok()?.ok()?;
     ended.success().then(|| {
         names
@@ -560,15 +590,20 @@ mod tests {
         let ask = |script: &str, wait| {
             let mut list = Command::new("/bin/sh");
             list.args(["-c", script]);
-            listed(&mut list, "ouro-a", Duration::from_millis(wait))
+            let deadline = Instant::now() + Duration::from_millis(wait);
+            listed(&mut list, "ouro-a", deadline)
         };
         assert_eq!(ask("printf 'ouro-ab\nouro-a\n'", 60_000), Some(true));
         assert_eq!(ask("echo ouro-ab", 60_000), Some(false));
         assert_eq!(ask("true", 60_000), Some(false));
         assert_eq!(ask("echo ouro-ab; exit 1", 60_000), None);
+        let asked = Instant::now();
         assert_eq!(ask("exec sleep 60", 50), None);
+        // It has given its whole answer, but never ends.
+        assert_eq!(ask("echo ouro-a; exec sleep 60 >&-", 1_000), None);
+        assert!(asked.elapsed() < Duration::from_secs(30));
         let mut missing = Command::new("/no/such/runtime");
-        assert_eq!(listed(&mut missing, "ouro-a", LIST_WAIT), None);
+        assert_eq!(listed(&mut missing, "ouro-a", Instant::now()), None);
     }
 
     fn worker(script: &str, turn: &CancelToken, timeout_ms: u64) -> RunOutput {

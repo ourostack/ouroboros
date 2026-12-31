@@ -10,7 +10,42 @@ pub struct ProcInfo {
     pub start_unix_us: Option<u64>,
 }
 
+/// How close together a process's start and a time written down may be before the clock could have
+/// put them in the wrong order.
+// 60s: agent slugger-mini 2026-12-31, ouroboros#4820, Slugger there: treat a close call as unknown
+// (issuecomment-8176043302); a clock is put right by seconds, a reused pid is hours later; guess
+const CLOSE_CALL_US: u64 = 60_000_000;
+
 impl ProcInfo {
+    /// Whether this is the process that had the pid at `written_us`, when something about it was
+    /// written down. No two processes have a pid at once, so one that started before then is that
+    /// process, and one that started after is another. `None` when that is a close call, when it
+    /// started so long before that a clock may have changed, or when its start isn't known.
+    pub fn matches_written(&self, written_us: u64) -> Option<bool> {
+        let start = self.started_us()?;
+        if start > written_us {
+            return (start - written_us > CLOSE_CALL_US).then_some(false);
+        }
+        (written_us - start <= CLOSE_CALL_US).then_some(true)
+    }
+
+    /// When it started, in Unix microseconds, by the machine's clock as it is now.
+    fn started_us(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        if self.start_unix_us.is_none() {
+            // Linux says how many ticks after the machine did.
+            // SAFETY: `sysconf` takes and returns plain integers.
+            #[allow(unsafe_code)]
+            let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+            let after = self
+                .start_token
+                .checked_mul(1_000_000)?
+                .checked_div(ticks)?;
+            return boot_second()?.checked_mul(1_000_000)?.checked_add(after);
+        }
+        self.start_unix_us
+    }
+
     /// `None` means the saved evidence cannot establish ownership, not that it changed.
     pub fn matches_start(&self, saved: u64, native: Option<u64>, mask: u64) -> Option<bool> {
         if let Some(native) = native {
@@ -1073,6 +1108,43 @@ mod tests {
             ..process
         };
         assert_eq!(unknown.matches_start(42, Some(42), u64::MAX), None);
+    }
+
+    #[test]
+    fn process_identity_from_when_something_was_written_leaves_a_close_call_open() {
+        let start = 1_798_500_000_000_000;
+        let process = ProcInfo {
+            start_token: 42,
+            start_unix_us: Some(start),
+            zombie: false,
+        };
+        for (written, same) in [
+            (start, Some(true)),
+            (start + CLOSE_CALL_US, Some(true)),
+            (start + CLOSE_CALL_US + 1, None),
+            (start - 1, None),
+            (start - CLOSE_CALL_US, None),
+            (start - CLOSE_CALL_US - 1, Some(false)),
+        ] {
+            assert_eq!(process.matches_written(written), same, "{written}");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_identity_knows_when_a_process_started_and_which_start_of_the_machine_this_is() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_micros() as u64;
+        let process = inspect(child.id()).unwrap().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // Linux gives the machine's start in whole seconds.
+        assert!(process.started_us().unwrap().abs_diff(now) < 10_000_000);
+        assert_eq!(boot_session_id().unwrap().len(), 36);
+        assert_eq!(boot_session_id(), boot_session_id());
     }
 
     #[test]
