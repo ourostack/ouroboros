@@ -150,6 +150,13 @@ class Say(unittest.TestCase):
         broken["whole"].append({"conclusion": "FAILURE", "title": q.BLAME})
         self.assertEqual(self.says(build(1, "e1", "P"), broken), [])
 
+    def test_every_check_is_read_once_however_github_lists_it(self):
+        """The fifth build of a trial queue, as GitHub gave it: nothing by the job's name, and each of the Mac's checks twice."""
+        mac = {"nodes": [{"databaseId": 163706129697, "conclusion": "NEUTRAL"}, {"databaseId": 163705120482, "conclusion": "NEUTRAL"}]}
+        others = {"nodes": [{"databaseId": 163702568714, "conclusion": "SUCCESS"}]}
+        found = q.checks({"mac": {"nodes": [{"mac": mac}, {"mac": mac}]}, "others": {"nodes": []}, "whole": None, "any": {"nodes": [{"mac": mac, "others": others, "whole": {"nodes": []}}]}})
+        self.assertEqual({half: [c["databaseId"] for c in of] for half, of in found.items()}, {"mac": [163705120482, 163706129697], "others": [163702568714], "whole": []})
+
     def test_the_names_of_failed_tests(self):
         log = "test a::b ... ok\ntest a::c ... \x1b[31mFAILED\x1b[0m\ntest result: FAILED. 1 passed\ntest a::c ... FAILED\n"
         self.assertEqual(q.failed_tests(log), ["a::c"])

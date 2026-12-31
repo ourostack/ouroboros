@@ -117,21 +117,40 @@ def api(path, *more):
 
 REPO = lambda: f"repos/{os.environ['GITHUB_REPOSITORY']}"
 # Every check of these names on a commit, also the ones a later one replaced. Asked for one by one they'd take most of what a
-# workflow's token may ask in an hour.
-CHECKS = " ".join(f"{half}:checkSuites(first:10,filterBy:{{appId:15368,checkName:%s}}){{nodes{{checkRuns(first:20,filterBy:{{checkName:%s,checkType:ALL}}){{nodes{{databaseId status conclusion completedAt title externalId}}}}}}}}" for half in ("mac", "others", "whole"))
+# workflow's token may ask in an hour. Each is asked for in two ways: suites found by a check's name leave out the checks that
+# workflow jobs make, and `main` has more suites than one answer holds. Seen on 31 December 2026 (#5604).
+RUNS = "checkRuns(first:20,filterBy:{checkName:%s,checkType:ALL}){nodes{databaseId status conclusion completedAt title externalId}}"
+HALVES = ("mac", "others", "whole")
+
+
+def checks_query():
+    names = {half: json.dumps(name) for half, name in zip(HALVES, (MAC, OTHERS, WHOLE))}
+    named = " ".join(f"{half}:checkSuites(first:10,filterBy:{{appId:15368,checkName:{name}}}){{nodes{{{half}:{RUNS % name}}}}}" for half, name in names.items())
+    return f"{named} any:checkSuites(first:30,filterBy:{{appId:15368}}){{nodes{{{' '.join(f'{half}:{RUNS % name}' for half, name in names.items())}}}}}"
+
+
+def checks(commit):
+    """{half: its checks on this commit, oldest first} from that answer, each once."""
+    found = {half: {} for half in HALVES}
+    for suites in (*HALVES, "any"):
+        for suite in (commit.get(suites) or {"nodes": []})["nodes"]:
+            for half in HALVES:
+                found[half].update({c["databaseId"]: c for c in (suite.get(half) or {"nodes": []})["nodes"]})
+    return {half: [c for _, c in sorted(of.items())] for half, of in found.items()}
+
+
 QUEUE = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{target{oid ... on Commit{oid %s}}} mergeQueue{entries(first:20){nodes{position headCommit{oid %s} pullRequest{number}}}}}}"
 
 
 def commits(just_places=False):
     """main's commit and then each queued build's, front first, as {oid, number, mac, others, whole}, each with its checks, oldest first."""
     owner, name = os.environ["GITHUB_REPOSITORY"].split("/")
-    asked = "" if just_places else CHECKS % tuple(json.dumps(n) for n in (MAC, MAC, OTHERS, OTHERS, WHOLE, WHOLE))
+    asked = "" if just_places else checks_query()
     found = api("graphql", "-f", f"query={QUEUE % (asked, asked)}", "-f", f"owner={owner}", "-f", f"name={name}")["data"]["repository"]
     entries = sorted((found["mergeQueue"] or {"entries": {"nodes": []}})["entries"]["nodes"], key=lambda e: e["position"])
     out = []
     for number, commit in [(0, found["defaultBranchRef"]["target"]), *((e["pullRequest"]["number"], e["headCommit"]) for e in entries if e["headCommit"])]:
-        of = lambda half: sorted((c for suite in (commit.get(half) or {"nodes": []})["nodes"] for c in suite["checkRuns"]["nodes"]), key=lambda c: c["databaseId"])
-        out.append({"number": number, "commit": commit["oid"], **{half: of(half) for half in ("mac", "others", "whole")}})
+        out.append({"number": number, "commit": commit["oid"], **checks(commit)})
     return out
 
 
