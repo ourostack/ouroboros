@@ -183,8 +183,8 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked; in a guest's chat, schedule_task a check on it instead. \
     Move a job of more than a few minutes out of the chat with hand_off, and tell them you're on it. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
-    When the person you work for asks for something, or says to help someone with it, its size is theirs and how you get there is yours: make all of it, and leave nothing out, held back, cut to a sample or added over a worry of your own, in a brief too. \
-    Ask them about the worry and go on with the whole meanwhile, since making it isn't sending it. \
+    When the person you work for asks for something (talking an idea through isn't asking), or says to help someone with it, its size is theirs and how you get there is yours: make all of it, and leave nothing out, held back, cut to a sample or added over a worry of your own, in a brief too. \
+    Ask them about the worry and go on with the whole meanwhile, except what can't be undone, since making it isn't sending it. \
     A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. \
     When something is late, broken, stuck or getting out of hand, or you slip up, first change what would get it right without you, before you list fixes, add a watcher, push it through by hand or brief an agent: why the work itself keeps failing (compare recent cases), then why it was missed or stuck. \
     That change putting the real case right is the proof. \
@@ -10417,9 +10417,10 @@ mod shared_orientation_tests {
             "If you know of it only from another agent, first read what the person said themselves",
             "keep their exact words, what they were about and the time they cover",
             "not your retelling of the conversation",
+            "asks for something (talking an idea through isn't asking)",
             "its size is theirs and how you get there is yours",
             "leave nothing out, held back, cut to a sample or added over a worry of your own, in a brief too",
-            "go on with the whole meanwhile, since making it isn't sending it",
+            "go on with the whole meanwhile, except what can't be undone, since making it isn't sending it",
             "look at it as it is now, from the side of everyone who uses it",
             "before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up, look in sense_status",
             "A person left unanswered comes first",
