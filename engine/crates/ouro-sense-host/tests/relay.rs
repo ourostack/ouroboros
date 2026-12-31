@@ -1182,7 +1182,8 @@ impl Clock for LostReceipt {
 }
 
 /// The turn rests, so the host sends the line as written, and that send is refused or never
-/// answered. It may have arrived: the agent judges, once, and the host sends no second copy.
+/// answered. Unless refused outright it may have arrived: the agent judges, once, and the host
+/// sends no second copy.
 #[test]
 fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
     let refused = [code::INTERNAL_ERROR, code::TERMINAL, code::UNCONFIRMED].map(Some);
@@ -1232,7 +1233,14 @@ fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
                 client.shutdown();
             }
             assert_eq!(send.attempts, 1);
-            assert_eq!(send.status, SideEffectStatus::Unknown);
+            assert_eq!(
+                send.status,
+                if code == Some(code::TERMINAL) {
+                    SideEffectStatus::Cleared
+                } else {
+                    SideEffectStatus::Unknown
+                }
+            );
             assert!(send.receipt.is_none());
             let line = rig.store.turn_attempt("chat:chat-dm:relay:h7").unwrap();
             assert_eq!(line.map(|l| l.status), Some(TurnStatus::Completed));

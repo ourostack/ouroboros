@@ -152,6 +152,44 @@ impl Rig {
     }
 }
 
+#[test]
+fn a_receipt_lookup_only_reads_the_matching_peers_acknowledgment() {
+    let (url, asked) = peer(vec![(
+        200,
+        r#"{"jsonrpc":"2.0","id":$ID,"result":{"status":{"state":"TASK_STATE_SUBMITTED"}}}"#,
+    )]);
+    let rig = Rig::new(Some(&url), None);
+    let params = message(&rig.peer_did, "accepted");
+    assert_eq!(
+        rig.handler
+            .outbound_receipt(params.clone())
+            .unwrap_err()
+            .code,
+        code::UNCONFIRMED
+    );
+    assert!(asked.lock().unwrap().is_empty());
+    let receipt = rig.handler.outbound(params.clone()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            rig.handler.outbound_receipt(params.clone()).unwrap(),
+            receipt
+        );
+    }
+    let mut other = params.clone();
+    other.conversation_id = did();
+    assert_eq!(
+        rig.handler.outbound_receipt(other).unwrap_err().code,
+        code::UNCONFIRMED
+    );
+    let mut unknown = params;
+    unknown.idempotency_key = "never-sent".into();
+    assert_eq!(
+        rig.handler.outbound_receipt(unknown).unwrap_err().code,
+        code::UNCONFIRMED
+    );
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
 fn named(events: &[TelemetryEvent], name: &str) -> Vec<TelemetryEvent> {
     events.iter().filter(|e| e.name == name).cloned().collect()
 }
