@@ -867,6 +867,17 @@ describe("tools-awaiting", () => {
       expect(readDoneFile(agentRoot, name)).not.toContain("Nobody was notified")
     })
 
+    it("does not apply an unscoped yes to a watch filed while the decision waited for cancellation", async () => {
+      await file("self")
+      const canceling = cancelAwaitDef.handler({ name }, undefined)
+      const stale = resolveAwaitDef.handler({ name, verdict: "yes", observation: "old check" }, undefined)
+      await canceling
+      await file("another")
+      expect(parse(await stale as string).code).toBe("await-not-found")
+      expect(readAwaitDefinition(agentRoot, name)?.filed_for_friend_id).toBe("another")
+      expect(mockDeliverAwaitAlert).not.toHaveBeenCalled()
+    })
+
     it("checks for a correction while preparing an owner question, then lets a fresh decision go through", async () => {
       await file("self")
       const notices: string[] = []
