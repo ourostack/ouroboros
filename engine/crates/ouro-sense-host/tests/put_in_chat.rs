@@ -279,10 +279,11 @@ fn a_disconnect_or_a_restart_gives_it_once() {
     client.shutdown();
 }
 
+/// Which of them the model refused isn't known, so each gets one turn that reads nothing else.
 #[test]
-fn news_a_refused_turn_had_read_is_still_owed() {
+fn what_was_refused_together_with_news_is_read_again_alone_and_once() {
     let gate = Arc::<Gate>::default();
-    let (run, log) = runner(&gate, |ran| match ran.asked.contains("wait") {
+    let (run, log) = runner(&gate, |ran| match ran.all().contains("a dreadful thing") {
         true => TurnReply::Refused {
             reason: "safety".into(),
             already_sent: false,
@@ -290,15 +291,60 @@ fn news_a_refused_turn_had_read_is_still_owed() {
         false => ok(ran),
     });
     let rig = rig_with(run, |_| {});
-    let (client, _) = open(&rig);
-    client.send_inbound(&dm("k1", "wait")).unwrap();
+    let (client, rec) = open(&rig);
+    client.send_inbound(&dm("k1", "wait: my question")).unwrap();
     gate.wait_reached(1);
-    put(&rig, &dm("k0", ""), Trust::Family, "job:1:1", "the news");
+    let news = "a dreadful thing happened";
+    put(&rig, &dm("k0", ""), Trust::Family, "job:1:1", news);
+    client.send_inbound(&dm("k2", "and one more")).unwrap();
+    wait_for("the second text to come in", || {
+        rig.store.turn_attempt("chat:chat-dm:k2").unwrap().is_some()
+    });
+    gate.release();
+    gate.wait_reached(2);
     gate.release();
     idle(&rig);
     let ran = ran(&log);
-    assert_eq!(ran.len(), 2, "{ran:?}");
-    assert!(ran[0].all().contains("the news") && ran[1].asked.contains("the news"));
+    assert_eq!(ran.len(), 4, "{ran:?}");
+    assert_eq!(ran[0].read.len(), 2, "{ran:?}");
+    assert_eq!(ran[1].asked, "wait: my question");
+    assert!(ran[1].read.is_empty(), "it is read alone: {ran:?}");
+    assert_eq!(ran[2].asked, "and one more");
+    assert!(ran[3].asked.ends_with(news) && ran[3].read.is_empty());
+    let said = rec.texts();
+    assert_eq!(said[..2], ["ok", "ok"], "{said:?}");
+    assert_eq!(said.len(), 3, "the refusal is said once: {said:?}");
+    client.shutdown();
+}
+
+/// The host stopped after it wrote down what to read again and before it wrote down the refusal.
+#[test]
+fn a_message_to_be_read_again_alone_is_read_once_after_a_crash() {
+    let (run, _) = runner(&Arc::default(), ok);
+    let rig = rig_with(run, |_| {});
+    rig.host.notices().set_paused(true, 1).unwrap();
+    put(&rig, &dm("k0", ""), Trust::Family, "job:1:1", "news");
+    let sql = "SELECT payload FROM inbound_journal WHERE transport = ?1";
+    let mut row = rig.store.find_payload(sql, &["chat-dm"]).unwrap().unwrap();
+    let key = |row: &serde_json::Value| row["key"].as_str().unwrap().to_string();
+    let first = key(&row);
+    row["key"] = json!(format!("{first}#alone"));
+    let id = row["params"]["idempotency_key"].as_str().unwrap();
+    row["params"]["idempotency_key"] = json!(format!("{id}#alone"));
+    let event = ouro_arc::InboundEvent {
+        transport: "chat-dm",
+        idempotency_key: &key(&row),
+        payload: &row,
+    };
+    rig.store.record_inbound(&event, 1).unwrap();
+    rig.host.notices().set_paused(false, 2).unwrap();
+    let (run, log) = runner(&Arc::default(), ok);
+    let rig = reopen(rig, run);
+    let (client, _) = open(&rig);
+    wait_for("the news to be read", || !ran(&log).is_empty());
+    idle(&rig);
+    assert_eq!(ran(&log).len(), 1, "{:?}", ran(&log));
+    assert!(rig.store.turn_refused(&first).unwrap());
     client.shutdown();
 }
 

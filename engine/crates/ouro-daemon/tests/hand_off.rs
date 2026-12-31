@@ -14,7 +14,8 @@ use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 const WORDS: &str = "  Compare the two trams —\n\n\t\"really\" compare, fares too 🙂  ";
 const MINUTE: u64 = 60_000;
@@ -2234,11 +2235,22 @@ fn nora_asked(
     job: impl Fn(&str, &ModelRequest) -> Reply + Send + Sync + 'static,
     tell: impl Fn(&str) -> Reply + Send + Sync + 'static,
 ) -> World {
+    nora_asked_with(job, move |request| {
+        let prompt = newest_prompt(request);
+        prompt.contains(NEWS).then(|| tell(&prompt))
+    })
+}
+
+/// [`nora_asked`], with `chat` answering whatever request it takes.
+fn nora_asked_with(
+    job: impl Fn(&str, &ModelRequest) -> Reply + Send + Sync + 'static,
+    chat: impl Fn(&ModelRequest) -> Option<Reply> + Send + Sync + 'static,
+) -> World {
     let model = ScriptedModel::new(move |_, request| {
         let prompt = newest_prompt(request);
         let mut texts = request.messages.iter().map(Message::text);
-        if prompt.contains(NEWS) {
-            tell(&prompt)
+        if let Some(reply) = chat(request) {
+            reply
         } else if !texts.any(|t| t.contains("compare the trams")) {
             job(&prompt, request)
         } else if has_result(request) {
@@ -2256,6 +2268,11 @@ fn nora_asked(
     });
     std::fs::create_dir_all(w.root.join("friends")).unwrap();
     std::fs::write(w.root.join("friends/nora.json"), friend.to_string()).unwrap();
+    let oli = json!({
+        "id": "oli", "name": "Oli", "kind": "human", "trustLevel": "friend",
+        "externalIds": [{"provider": "teams", "externalId": "oli-ext"}],
+    });
+    std::fs::write(w.root.join("friends/oli.json"), oli.to_string()).unwrap();
     w.teams.take().unwrap().close(&w.daemon);
     w.teams = Some(TeamsSense::connect_with(&w.daemon, &w.root, model));
     w.teams().nora_writes("msg-7", "compare the trams");
@@ -2388,6 +2405,131 @@ fn what_a_job_writes_to_its_chat_is_said_by_the_chats_own_turn() {
     assert!(texts.iter().all(|t| !t.contains("Halfway.")), "{texts:?}");
     assert_eq!(texts[1], "Half of it is done.");
     assert_eq!(texts.last().unwrap(), "All of it is done.");
+}
+
+/// The answer to news went out though a "stop" had come in while the model wrote it.
+#[test]
+fn what_a_person_writes_while_news_is_answered_is_read_before_the_answer_goes_out() {
+    let (writing, written) = std::sync::mpsc::channel();
+    let (go, gone) = std::sync::mpsc::channel::<()>();
+    let gone = Mutex::new(gone);
+    let w = nora_asked(
+        |_, _| Ok(say("Tram A is 2 euros cheaper.")),
+        move |prompt| {
+            if prompt.contains("leave the trams") {
+                return Ok(say("Stopped."));
+            }
+            writing.send(()).unwrap();
+            gone.lock().unwrap().recv().unwrap();
+            Ok(say("I'll book tram A."))
+        },
+    );
+    std::thread::scope(|s| {
+        s.spawn(|| w.run_on());
+        written.recv_timeout(Duration::from_secs(30)).unwrap();
+        w.teams().nora_sends("msg-8", "Please leave the trams.");
+        go.send(()).unwrap();
+    });
+    assert_eq!(w.texts(), ["On it.", "Stopped."]);
+}
+
+/// A turn refused with the news and a person's question in it lost the question.
+#[test]
+fn a_question_refused_together_with_news_is_answered_on_its_own() {
+    let refused = || Err(ModelError::Refused("safety".into()));
+    for news_first in [true, false] {
+        let (writing, written) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let gone = Mutex::new(gone);
+        let held = AtomicBool::new(false);
+        let w = nora_asked_with(
+            |_, _| Ok(say("Tram A is 2 euros cheaper.")),
+            move |request| {
+                // What it reads in this turn: all since the last answer.
+                let answered =
+                    |m: &&Message| m.role != Role::Assistant || !m.tool_uses().is_empty();
+                let turn = request.messages.iter().rev().take_while(answered);
+                let read: String = turn.map(Message::text).collect();
+                let asked = read.contains("Is it raining?");
+                let news = read.contains(NEWS);
+                if !news && !asked {
+                    return None;
+                }
+                let opens_it = if news_first { news } else { asked };
+                if opens_it && !(news && asked) && !held.swap(true, Ordering::SeqCst) {
+                    writing.send(()).unwrap();
+                    gone.lock().unwrap().recv().unwrap();
+                    // A step, so what came meanwhile is read in this turn.
+                    return Some(Ok(call("look", "read_file", json!({"path": "none.md"}))));
+                }
+                Some(match (news, asked) {
+                    (true, true) => refused(),
+                    (true, false) => Ok(say("Tram A it is.")),
+                    _ => Ok(say("No, it's dry.")),
+                })
+            },
+        );
+        std::thread::scope(|s| {
+            if news_first {
+                s.spawn(|| w.run_on());
+                written.recv_timeout(Duration::from_secs(30)).unwrap();
+                w.teams().nora_sends("msg-8", "Is it raining?");
+                go.send(()).unwrap();
+            } else {
+                w.teams().nora_sends("msg-8", "Is it raining?");
+                written.recv_timeout(Duration::from_secs(30)).unwrap();
+                for _ in 0..3 {
+                    w.clock.advance(MINUTE);
+                    w.scheduler.tick();
+                }
+                go.send(()).unwrap();
+            }
+        });
+        w.run_on();
+        assert_eq!(
+            w.texts(),
+            ["On it.", "No, it's dry.", "Tram A it is."],
+            "news first: {news_first}"
+        );
+    }
+}
+
+/// A job wrote straight to a friend whose chat had no message yet.
+#[test]
+fn a_job_writes_to_a_quiet_friend_through_their_chats_own_turn() {
+    let w = nora_asked(
+        |prompt, request| {
+            let to = |id: &str, chat: &str| {
+                let input = json!({"sense": "teams", "conversation_id": chat, "text": "Halfway."});
+                Ok(call(id, "send_message", input))
+            };
+            let results = request.messages.iter().filter(|m| {
+                (m.content.iter()).any(|b| matches!(b, ouro_core::ContentBlock::ToolResult { .. }))
+            });
+            // Oli isn't told which session brought it, so his chat's turn is answered here.
+            if prompt.contains("Halfway.") {
+                return Ok(say("Hi Oli, half of it is done."));
+            }
+            match results.count() {
+                0 => to("known", "oli-ext"),
+                1 => to("nobody", "conv-empty"),
+                _ => {
+                    let last = format!("{:?}", request.messages.last().unwrap());
+                    assert!(last.contains("nothing was sent"), "{last}");
+                    Ok(say("Both fares are in the table."))
+                }
+            }
+        },
+        |_| Ok(say("All of it is done.")),
+    );
+    w.run_on();
+    let sent = w.teams().sent();
+    let sent: Vec<_> = (sent.iter().skip(1))
+        .map(|p| (p.conversation_id.as_str(), p.text.as_str()))
+        .collect();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent.contains(&("oli-ext", "Hi Oli, half of it is done.")));
+    assert!(sent.contains(&("conv-nora", "All of it is done.")));
 }
 
 #[test]
