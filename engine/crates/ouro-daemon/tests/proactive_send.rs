@@ -3173,6 +3173,23 @@ impl HandedOff {
         this
     }
 
+    /// One whose approved call was cut off by a restart.
+    fn cut_off() -> Self {
+        let this = Self::asked();
+        this.world.ari_says("approve 101");
+        let store = this.world.daemon.arc_store().unwrap();
+        let id = store.list_approvals(None).unwrap()[0].id.clone();
+        store.incr_counter(&format!("asks_owed:{id}"), 1).unwrap();
+        let left = rusqlite::Connection::open(ouro_arc::bundle_db_path(&this.world.root))
+            .unwrap()
+            .execute(
+                "UPDATE approvals SET body = json_set(body, '$.stage', json(?1))",
+                [r#"{"stage":"executing","approved":true}"#],
+            );
+        assert_eq!(left.unwrap(), 1);
+        this
+    }
+
     /// Calls `tool` from a turn of his chat. Returns the start of what it gave back.
     fn tool(&self, tool: &str, input: &Value) -> String {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -3353,4 +3370,50 @@ fn telling_a_job_something_says_what_it_waits_for() {
         assert!(told.contains(after), "{after} in {told}");
         assert!(!told.contains("waits for a yes"), "{told}");
     }
+}
+
+/// A second answer finds the question settled.
+#[test]
+fn a_late_answer_changes_nothing_that_was_told() {
+    for late in ["approve 101", "deny 101"] {
+        let job = HandedOff::asked();
+        job.clock.advance(16 * 60 * 1000);
+        job.look(6);
+        let before = job.job_said();
+        assert_eq!(job.told_of("is over"), 1, "{before}");
+        job.world.ari_says(late);
+        job.look(6);
+        assert_eq!(job.told_of("is over"), 1);
+        assert_eq!(job.job_said(), before);
+    }
+}
+
+#[test]
+fn a_job_whose_approved_call_a_restart_cut_off_is_told_of_once() {
+    let job = HandedOff::cut_off();
+    for _ in 0..4 {
+        job.clock.advance(2 * 60 * 1000);
+        job.look(2);
+    }
+    assert_eq!(job.told_of("is over"), 1, "{}", job.job_said());
+    assert_eq!(job.world.waiting(), 0);
+}
+
+/// The daemon stopped after the job's last turn was kept and before its answer was settled.
+#[test]
+fn a_job_that_finished_just_before_a_restart_is_not_started_again() {
+    let job = HandedOff::asked();
+    let store = job.world.daemon.arc_store().unwrap();
+    let id = store.list_approvals(None).unwrap()[0].id.clone();
+    job.world.ari_says("approve 101");
+    job.look(4);
+    let before = job.job_said();
+    store.incr_counter(&format!("asks_owed:{id}"), 1).unwrap();
+    for _ in 0..3 {
+        job.clock.advance(2 * 60 * 1000);
+        job.look(2);
+    }
+    assert_eq!(job.job_said(), before);
+    assert_eq!(job.told_of("It finished"), 1, "{before}");
+    assert_eq!(job.told_of("is over"), 1);
 }

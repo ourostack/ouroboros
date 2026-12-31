@@ -10,6 +10,7 @@ use ouro_core::{
 };
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
+use ouro_mind::LaneName;
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -413,7 +414,6 @@ fn a_job_that_deliberately_rests_is_not_asked_for_another_result() {
 fn an_approved_job_still_owes_a_result_without_repeating_the_approved_effect() {
     use ouro_core::policy::ApprovalAnswer;
     use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
-    use ouro_mind::LaneName;
 
     struct Step(Arc<AtomicUsize>);
 
@@ -1591,6 +1591,74 @@ fn an_approved_try_keeps_its_result_while_another_try_waits() {
         .unwrap();
     assert!(end.contains("Second table checked."), "{end}");
     assert!(end.contains("First table booked."), "{end}");
+}
+
+#[test]
+fn a_try_that_waits_for_a_yes_holds_up_no_other() {
+    let w = approval_world(model(|_, request| {
+        let first = |m: &ouro_core::Message| m.text().contains("This is try 1 of 2");
+        if !request.messages.iter().any(first) {
+            Ok(say("Second table checked."))
+        } else if has_result(request) {
+            Ok(say("First table booked."))
+        } else {
+            Ok(call("reserve", "reserve", json!({})))
+        }
+    }));
+    let mut job = comparison();
+    job["tries"] = json!(2);
+    let ids = w.hand_off(&job);
+    w.settle();
+    let sent = w.sent().join("\n---\n");
+    assert!(sent.contains("1 of 2 tries are over."), "{sent}");
+    assert!(sent.contains("Try 1 (`"), "{sent}");
+    assert!(sent.contains("It waits for a yes."), "{sent}");
+    assert!(sent.contains("Second table checked."), "{sent}");
+    decide(&w, &ids[0], true);
+    w.settle();
+    w.settle();
+    let sent = w.sent().join("\n---\n");
+    for part in ["Second table checked.", "First table booked."] {
+        assert_eq!(sent.matches(part).count(), 1, "{part} in {sent}");
+    }
+}
+
+/// What nobody answered before says nothing of a yes that was given since.
+#[test]
+fn one_that_fails_after_a_yes_is_not_said_to_have_had_none() {
+    let w = approval_world(model(|_, request| {
+        if has_result(request) {
+            return Err(ModelError::Invalid("the tram site is down".into()));
+        }
+        let n = request.messages.len();
+        Ok(call(&format!("reserve-{n}"), "reserve", json!({})))
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    w.clock.advance(20 * MINUTE);
+    w.settle();
+    let sent = w.sent();
+    let none_came = "nobody approved what it asked for in time";
+    assert!(sent.last().unwrap().contains(none_came), "{sent:#?}");
+    w.say(&id, "Ask again");
+    w.settle();
+    let open = w.arc().list_approvals(None).unwrap();
+    let approval = open.iter().max_by_key(|cp| cp.expires_at_ms).unwrap();
+    let answer = ouro_core::policy::ApprovalAnswer {
+        checkpoint_id: approval.id.clone(),
+        digest: approval.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let went = w
+        .daemon
+        .decide_approval(&answer, None, LaneName::Inner, w.model.as_ref());
+    assert!(went.is_err());
+    w.settle();
+    let sent = w.sent();
+    let last = sent.last().unwrap();
+    assert!(last.contains("It stopped early"), "{sent:#?}");
+    assert!(!last.contains(none_came), "{last}");
 }
 
 #[test]

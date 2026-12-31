@@ -193,12 +193,21 @@ pub(super) fn unasked(
     Ok(open.into_iter().find(|cp| question_chat(arc, cp).is_none()))
 }
 
-/// Whether job `id`, which waits for nothing any more, was left without an answer. `asked` is the
-/// approval its asker was told of.
-pub(super) fn ran_out(arc: &ArcStore, id: &str, asked: Option<&str>) -> ouro_arc::Result<bool> {
+/// Whether job `id`, which waits for nothing any more, was left without an answer to what it asked
+/// since `began_ms`. `asked` is the approval its asker was told of since.
+pub(super) fn ran_out(
+    arc: &ArcStore,
+    id: &str,
+    began_ms: u64,
+    asked: Option<&str>,
+) -> ouro_arc::Result<bool> {
     let left = arc.list_session_approvals(&format!("{JOB}{id}"))?;
     let how = asked.map_or(Ok(None), |cp| arc.approval_disposition(cp))?;
-    Ok(left.iter().any(|cp| cp.stage.is_pending()) || how == Some(ApprovalDisposition::Expired))
+    // An older one that nobody answered stays there, and says nothing of this stretch of work.
+    let unanswered = |cp: &ApprovalCheckpoint| {
+        cp.stage.is_pending() && cp.created_at_ms.is_none_or(|at| at >= began_ms)
+    };
+    Ok(left.iter().any(unanswered) || how == Some(ApprovalDisposition::Expired))
 }
 
 /// How far the question of `cp` has come.
