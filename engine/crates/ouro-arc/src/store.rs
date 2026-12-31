@@ -1110,8 +1110,8 @@ fn convert<T: DeserializeOwned>(kind: &str, r: Record) -> Result<Record<T>> {
 mod tests {
     use super::*;
 
-    /// Before 3.51.3, two connections that write and checkpoint at the same instant can damage a
-    /// WAL database (<https://www.sqlite.org/wal.html#walresetbug>), and ours always has several.
+    /// Before 3.51.3 (and 3.50.7), two connections that write or checkpoint at the same instant can
+    /// damage a WAL database (<https://www.sqlite.org/wal.html#walresetbug>). Ours has several.
     #[test]
     fn the_sqlite_we_ship_has_the_wal_reset_fix() {
         assert!(
