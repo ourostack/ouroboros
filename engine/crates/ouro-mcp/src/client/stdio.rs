@@ -367,4 +367,41 @@ mod tests {
         );
         assert_eq!(transport.exit_status(), None);
     }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn escaped_workers_mcp_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            r#"alarm 12; my $pid = fork(); defined($pid) or die $!; if (!$pid) {{ setpgrp(0, 0) or die $!; $SIG{{TERM}} = "IGNORE"; open my $f, ">", "{}" or die $!; print $f "$$\n"; close $f; sleep 12; exit; }} sleep 12;"#,
+            dir.path().join("worker").display()
+        );
+        let transport =
+            StdioTransport::spawn("/usr/bin/perl", &["-e".into(), script], &[], None).unwrap();
+        eventually("the disposable worker", || {
+            dir.path().join("worker").is_file()
+        });
+        let pid = std::fs::read_to_string(dir.path().join("worker")).unwrap();
+        let running = || {
+            let output = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", pid.trim()])
+                .output()
+                .unwrap();
+            let state = String::from_utf8(output.stdout).unwrap();
+            !state.trim().is_empty() && !state.trim().starts_with('Z')
+        };
+        transport.close();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let survivor = running();
+        // A failed regression still waits for this exact fixture's twelve-second lifetime.
+        eventually("the disposable worker's finite exit", || !running());
+        eprintln!(
+            "test-owned MCP worker={}, survivor_after_close={survivor}",
+            pid.trim()
+        );
+        assert!(!survivor);
+    }
 }

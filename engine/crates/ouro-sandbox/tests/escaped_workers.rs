@@ -1,6 +1,6 @@
 //! Bounded, disposable commands only. The owner is a separate test process, never a live daemon.
 
-use ouro_sandbox::{CommandSpec, Sandbox, SandboxSpec, inspect_process, is_alive};
+use ouro_sandbox::{CommandSpec, Sandbox, SandboxSpec, inspect_process};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -71,7 +71,13 @@ impl Fixture {
     fn survivors(&self) -> Vec<u32> {
         self.workers
             .iter()
-            .filter_map(|&(pid, _)| is_alive(pid).then_some(pid))
+            .filter_map(|&(pid, start)| {
+                inspect_process(pid)
+                    .map_or(true, |found| {
+                        found.is_some_and(|found| found.start_token == start)
+                    })
+                    .then_some(pid)
+            })
             .collect()
     }
 

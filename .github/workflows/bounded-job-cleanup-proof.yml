@@ -10,6 +10,11 @@ on:
       - "engine/crates/ouro-core/src/hooks.rs"
       - "engine/crates/ouro-core/src/ouro_cli.rs"
       - "engine/crates/ouro-core/src/macos_keychain.rs"
+      - "engine/crates/ouro-core/src/process_tree.rs"
+      - "engine/crates/ouro-core/Cargo.toml"
+      - "engine/crates/ouro-hands/**"
+      - "engine/crates/ouro-mcp/**"
+      - "engine/Cargo.lock"
       - ".github/workflows/bounded-job-cleanup-proof.yml"
 
 permissions:
@@ -41,7 +46,15 @@ jobs:
           cp src/timeout "$GITHUB_WORKSPACE/engine/target/fixture-timeout"
       - name: Reproduce background, shutdown and left-behind workers
         working-directory: engine
-        run: cargo test --locked -p ouro-sandbox escaped_workers -- --nocapture --test-threads=1
+        run: |
+          cargo test --locked -p ouro-sandbox -p ouro-hands -p ouro-core -p ouro-mcp escaped_workers -- --nocapture --test-threads=1
+          cargo test --locked -p ouro-sandbox foreground -- --nocapture --test-threads=1
+          cargo test --locked -p ouro-core partial_discovery_still_stops_the_known_worker -- --nocapture
+      - name: Check the shared stopper
+        working-directory: engine
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked -p ouro-core -p ouro-sandbox -p ouro-hands -p ouro-mcp --all-targets -- -D warnings
       - name: Preserve proof
         if: always()
         run: echo "Commit ${{ github.sha }}; runner ${{ matrix.os }}. See the exact worker identities and survivor assertions in the test log." >> "$GITHUB_STEP_SUMMARY"

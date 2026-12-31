@@ -1,0 +1,1 @@
+Stopping a background job, shutting down foreground commands, recovering a killed daemon's commands, and closing a tool server or timed-out helper now follow workers that moved to a different process group. Cleanup shares the foreground command's bounded descendant search, pins process identities, and never signals a worker's new group.
