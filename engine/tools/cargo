@@ -7,7 +7,7 @@
 #   cargo on-macos test …     run on a macOS runner (on-windows likewise)
 #   cargo on-host test …      run on this Mac
 #   cargo --private test …    send the run to ourostack/ouroboros-private-builds instead of origin
-#   cargo --remote-only on-macos test …   require a runner and bound the wait
+#   cargo --remote-only on-macos test …   require a runner and bound failed calls
 set -uo pipefail
 
 workflow=cargo-off-host.yml
@@ -95,6 +95,64 @@ fi
 
 # 30s: launcher author 2026-12-24, allow a slow transfer without hanging on Git or gh; guess.
 call_limit=30
+
+# Validate only selectors we can identify unambiguously; Cargo remains authoritative.
+packages=() tests=() ambiguous=
+for ((i = 1; i < ${#args[@]}; i++)); do
+  case "${args[i]}" in
+    --) break ;;
+    -p | --package | --test)
+      option=${args[i]}; i=$((i + 1))
+      [ "$i" -lt "${#args[@]}" ] || { ambiguous=1; break; }
+      if [ "$option" = --test ]; then tests+=("${args[i]}"); else packages+=("${args[i]}"); fi ;;
+    --package=*) packages+=("${args[i]#*=}") ;;
+    -p=*) packages+=("${args[i]#*=}") ;;
+    -p?*) packages+=("${args[i]#-p}") ;;
+    --test=*) tests+=("${args[i]#*=}") ;;
+    --workspace | --all | --exclude | --exclude=*) ambiguous=1 ;;
+    --manifest-path | --features | -F | --target | --profile | --jobs | -j)
+      i=$((i + 1)) ;;
+  esac
+done
+for package in "${packages[@]}"; do
+  [[ "$package" =~ ^[a-zA-Z0-9_-]+$ ]] || ambiguous=1
+done
+if [ -z "$ambiguous" ] && [ $((${#packages[@]} + ${#tests[@]})) -gt 0 ] &&
+  metadata_timer=$(command -v timeout || command -v gtimeout) &&
+  metadata=$("$metadata_timer" -s KILL "$call_limit" bash -c \
+    'exec -a cargo "$@"' _ "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" metadata --locked --no-deps --format-version 1 \
+    --manifest-path "${manifest_path:-$manifest_dir/Cargo.toml}" 2>/dev/null) &&
+  jq -e '(.packages | type == "array") and (.workspace_members | type == "array") and
+    all(.packages[]; (.name | type == "string") and (.id | type == "string") and (.targets | type == "array"))' \
+    >/dev/null 2>&1 <<< "$metadata"; then
+  package_json=$(jq -cn '$ARGS.positional' --args -- "${packages[@]}")
+  test_json=$(jq -cn '$ARGS.positional' --args -- "${tests[@]}")
+  validation=$(jq -r --argjson requested "$package_json" --argjson tests "$test_json" '
+    .workspace_members as $members |
+    [.packages[] | select(.id as $id | $members | index($id))] as $available |
+    [$available[] | .name] as $names |
+    [$requested[] | select(. as $name | $names | index($name) | not)] as $missing |
+    (if ($requested | length) > 0 then
+      [$available[] | select(.name as $name | $requested | index($name))]
+    else
+      (.workspace_default_members // $members) as $defaults |
+      [$available[] | select(.id as $id | $defaults | index($id))]
+    end) as $selected |
+    [$selected[].targets[] | select(.kind | index("test")) | .name] | unique as $targets |
+    [$tests[] | select(. as $test | $targets | index($test) | not)] as $missing_tests |
+    (if ($missing | length) > 0 then
+      "Unknown package(s): \($missing | join(", ")). Available packages: \($names | sort | join(", "))."
+    else empty end),
+    (if ($missing_tests | length) > 0 and ($missing | length) == 0 then
+      "Unknown test target(s): \($missing_tests | join(", ")). Available test targets: \($targets | join(", "))."
+    else empty end)
+  ' <<< "$metadata" 2>/dev/null) || validation=
+  if [ -n "$validation" ]; then
+    say "$validation Nothing sent."
+    exit 1
+  fi
+fi
+
 network() {
   if [ -z "$remote_only" ]; then "$@"; return; fi
   "$timer" -s KILL "$call_limit" "$@"
@@ -273,6 +331,7 @@ start_wait() {
 
 check_wait() {
   local now
+  [ -n "${deadline-}" ] || return 0
   now=$(date +%s) || stop "couldn't read the clock while waiting for $url."
   remaining=$((deadline - now))
   [ "$remaining" -gt "$1" ] || stop "timed out waiting for $url."
@@ -299,7 +358,7 @@ read_api() {
   local status=0 limit=$call_limit refusal='' interrupted=''
   if [ -z "$remote_only" ]; then answer=$(gh api "$@" 2>&1); return; fi
   check_wait 0
-  if [ "$remaining" -lt "$limit" ]; then limit=$remaining; fi
+  if [ -n "${deadline-}" ] && [ "$remaining" -lt "$limit" ]; then limit=$remaining; fi
   # An interrupt must not send finish to the cancellation API before we know
   # whether this bounded status call already received a refusal.
   if [ -n "$run" ]; then trap 'interrupted=1' INT TERM HUP; fi
@@ -352,18 +411,20 @@ read_status() {
 
 SECONDS=0 seen='' attempt='' etag=''
 # 300s: tooling drain 2026-12-24, protect shared quota; documented in #3644.
-# Four checks: launcher author 2026-12-24, allow 15 minutes of queueing; guess.
-# Even a stalled API gets at most four calls and three sleeps (17 minutes total).
+# Four unanswered checks: launcher author 2026-12-24, allow transient errors; guess.
 checks=4 interval=300
-[ -z "$remote_only" ] || start_wait "$((checks * call_limit + (checks - 1) * interval))"
+deadline=
 # A dropped connection is worth waiting out; a run or sign-in that is gone is not. GitHub can also
 # answer 404 for a run it has just made: three did on 2026-12-23. The minute it gets to show up is
 # this script's author's guess.
-until read_status && [ "$answer" = completed ]; do
+while :; do
+  status_ok=
+  if read_status; then status_ok=1; fi
+  [ -z "$status_ok" ] || [ "$answer" != completed ] || break
   case "$answer" in
     *"HTTP 401"*) stop "can't follow $url: $answer" ;;
     *"HTTP 404"*) [ -z "$seen" ] && [ "$SECONDS" -lt 60 ] || stop "can't follow $url: $answer" ;;
-    queued | in_progress) seen=1 ;;
+    queued | in_progress) if [ -n "$status_ok" ]; then seen=1; checks=5; fi ;;
   esac
   if [ -n "$remote_only" ]; then
     # Even the first sleep takes us past the initial 404 grace period.
