@@ -47,7 +47,7 @@ use ouro_mcp::{
 use semver::Version;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -553,8 +553,7 @@ impl ToolContract {
         }
     }
 
-    /// Apply the dispatch rule with no arguments: if even that needs Family,
-    /// approval cannot make this a usable match for a lower-trust turn.
+    /// A restricted argument can be omitted or null only if the schema allows it.
     fn family_requirement(&self) -> FamilyRequirement {
         if self
             .below_family(&self.name, &Value::Null, Trust::Own)
@@ -562,16 +561,38 @@ impl ToolContract {
         {
             return FamilyRequirement::Always;
         }
-        match &self.needs_family {
-            Value::Array(names) if !names.is_empty() => FamilyRequirement::Arguments(
-                names
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect(),
-            ),
-            _ => FamilyRequirement::None,
+        let Some(names) = self
+            .needs_family
+            .as_array()
+            .filter(|names| !names.is_empty())
+        else {
+            return FamilyRequirement::None;
+        };
+        let restricted: BTreeSet<_> = names
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let schema = &self.input_schema;
+        let mut validator = SchemaValidator::new(schema);
+        let required = schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str);
+        for name in required.filter(|name| restricted.contains(*name)) {
+            if let Some(property) = schema["properties"]
+                .get(name)
+                .or_else(|| schema.get("additionalProperties"))
+            {
+                let mut problems = Vec::new();
+                validator.validate(property, &Value::Null, "$", 1, &mut problems);
+                if !problems.is_empty() {
+                    return FamilyRequirement::Always;
+                }
+            }
         }
+        FamilyRequirement::Arguments(restricted)
     }
 
     /// Why a turn with `trust` may not make this `call` with `args`, when the server keeps it to

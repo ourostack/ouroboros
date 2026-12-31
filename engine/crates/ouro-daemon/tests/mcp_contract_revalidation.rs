@@ -49,6 +49,7 @@ const FLOAT_ARRAY_BOUNDS: &str = "float_array_bounds";
 const DESTRUCTIVE: &str = "destructive";
 /// Every process adds tools whose `_meta` keeps some or all of their calls to Family trust.
 const NEEDS_FAMILY: &str = "needs_family";
+const UNRESTRICTED_TWIN: &str = "unrestricted_twin";
 /// Inert browser-named tools, with no executable input or browser implementation.
 const BROWSER: &str = "browser";
 const BROWSER_META: &str = "browser_meta";
@@ -125,7 +126,24 @@ fn v1_tools() -> Vec<Value> {
 /// Version 2's tools: version 1's, changed as `change` says.
 fn v2_tools(change: &str) -> Vec<Value> {
     let mut tools = v1_tools();
+    if matches!(change, NEEDS_FAMILY | UNRESTRICTED_TWIN) {
+        for (name, ty) in [
+            ("tickets", json!("string")),
+            ("receipts", json!(["string", "null"])),
+        ] {
+            let mut tool = json!({
+                "name":name,
+                "inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":ty}}},
+                "annotations":{"readOnlyHint":true}
+            });
+            if change == NEEDS_FAMILY {
+                tool["_meta"] = json!({"ouro.bot/needs-family":["id"]});
+            }
+            tools.push(tool);
+        }
+    }
     match change {
+        UNRESTRICTED_TWIN => {}
         BROWSER | BROWSER_META => {
             tools.push(json!({
                 "name": "browser_navigate",
@@ -291,7 +309,8 @@ fn mock_versioned_server() {
     let change = std::env::var("MOCK_V2").unwrap();
     let start = record_start(&dir);
     let version = if start == 1 { 1 } else { 2 };
-    let tools = if version == 1 && ![NEEDS_FAMILY, BROWSER, BROWSER_META].contains(&change.as_str())
+    let tools = if version == 1
+        && ![NEEDS_FAMILY, UNRESTRICTED_TWIN, BROWSER, BROWSER_META].contains(&change.as_str())
     {
         v1_tools()
     } else {
@@ -1042,7 +1061,7 @@ fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
         restricted.path(),
         vec![
             mock_entry("a", restricted.path(), "", NEEDS_FAMILY, false),
-            mock_entry("b", ordinary.path(), "", NOT_REPEATABLE, false),
+            mock_entry("b", ordinary.path(), "", UNRESTRICTED_TWIN, false),
         ],
     );
     let catalog = ouro_hands::toolset::Hidden::new(Arc::new(mcp), None);
@@ -1083,6 +1102,18 @@ fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
     assert_eq!(find(Trust::Own, json!({"names":both})), [both[1]]);
     assert_eq!(find(Trust::Family, json!({"names":both})), both);
     assert_eq!(find(Trust::Family, json!({"need":"ping"})), both);
+    let tickets = ["mcp__a__tickets", "mcp__b__tickets"];
+    assert!(!listing.contains(tickets[0]) && listing.contains(tickets[1]));
+    assert_eq!(find(Trust::Own, json!({"need":"tickets"})), [tickets[1]]);
+    assert_eq!(find(Trust::Own, json!({"names":tickets})), [tickets[1]]);
+    assert_eq!(find(Trust::Family, json!({"need":"tickets"})), tickets);
+    assert_eq!(find(Trust::Family, json!({"names":tickets})), tickets);
+    let args = json!({"id":"sample"});
+    assert!(!call_as(Trust::Own, &catalog, tickets[1], args.clone(), false).is_error);
+    assert!(!call_as(Trust::Family, &catalog, tickets[0], args, false).is_error);
+    let receipts = ["mcp__a__receipts", "mcp__b__receipts"];
+    assert_eq!(find(Trust::Own, json!({"need":"receipts"})), receipts);
+    assert!(!call_as(Trust::Own, &catalog, receipts[0], json!({"id":null}), false).is_error);
     // A conditional restriction changes the contract; an explicit false does not.
     assert_eq!(
         find(Trust::Own, json!({"need":"read"})),
