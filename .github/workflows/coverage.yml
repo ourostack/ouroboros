@@ -283,6 +283,8 @@ jobs:
   integration-windows-friends:
     if: github.event_name != 'schedule'
     runs-on: windows-latest
+    # 10 min: slugger-mini-ouroboros-3824 for #5358, 31 Dec, ten times the one run measured (1 min), for a slow npm install
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:

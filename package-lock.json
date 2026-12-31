@@ -12,7 +12,7 @@
       ],
       "dependencies": {
         "@anthropic-ai/sdk": "^0.78.0",
-        "@ouro.bot/friends": "0.1.0-alpha.30",
+        "@ouro.bot/friends": "0.1.0-alpha.77",
         "@types/react": "^17.0.91",
         "@types/ws": "^8.18.1",
         "ajv": "^8.20.0",
@@ -1914,9 +1914,9 @@
       }
     },
     "node_modules/@ouro.bot/friends": {
-      "version": "0.1.0-alpha.30",
-      "resolved": "https://registry.npmjs.org/@ouro.bot/friends/-/friends-0.1.0-alpha.30.tgz",
-      "integrity": "sha512-Z9fA6CsauYqTgtap2h0X30r5hT+X4jK/JzEVb3AunMmfhxdZRKOkwkcyaUaFcJX1ykbNVzVz+srHyJ2RjIxjCA==",
+      "version": "0.1.0-alpha.77",
+      "resolved": "https://registry.npmjs.org/@ouro.bot/friends/-/friends-0.1.0-alpha.77.tgz",
+      "integrity": "sha512-+rV/3O/E+zO1HLLYiq6dErcgasS7YGqhBq/glgzfnO7FkBKacyywx+1HqztiVO2iYLEvQAYrGQI264Svrl6cOw==",
       "inBundle": true,
       "license": "Apache-2.0",
       "dependencies": {
@@ -1924,6 +1924,9 @@
       },
       "bin": {
         "friends-mcp": "dist/mcp/bin.js"
+      },
+      "engines": {
+        "ouro-v2": ">=2.0.30"
       }
     },
     "node_modules/@oxc-project/types": {

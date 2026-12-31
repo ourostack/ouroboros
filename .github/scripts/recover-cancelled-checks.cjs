@@ -4,7 +4,7 @@ const FAILED = new Set(["failure", "timed_out", "action_required", "startup_fail
 // says "failure" though nothing failed. Each is named in coverage.yml, and a test holds the two together.
 const GATE_STEPS = {
   coverage: "Stop when the pre-pass or a shard failed",
-  integration: "Require both integration lanes",
+  integration: "Require all integration lanes",
   "package-e2e": "Require the package end-to-end lane",
 }
 

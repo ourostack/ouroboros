@@ -8,7 +8,7 @@ import {
   type LogLevel,
   type LogSink,
 } from "../../nerves"
-import { setNervesEmitter } from "@ouro.bot/friends"
+import { setNervesEmitter } from "@ouro.bot/friends/observability"
 
 import { emitNervesEvent, setRuntimeLogger } from "../../nerves/runtime"
 import { getAgentDaemonLoggingConfigPath, getAgentDaemonLogsDir, getAgentName, getAgentRoot } from "../identity"

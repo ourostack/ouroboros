@@ -1,0 +1,2 @@
+- On Windows, replies arrive again. Every turn that saved a friend's record failed with `EPERM: operation not permitted, fsync` after the model had answered, so the reply was never delivered (#5358). Linking an account to a friend works there too.
+- `ouro --version` and other short commands load only two small files of the friends package until they need more.
