@@ -1,5 +1,7 @@
 //! The loopback listener.
 
+#![deny(clippy::disallowed_methods)]
+
 use crate::conn;
 use crate::error::ServerError;
 use crate::hub::Hub;
