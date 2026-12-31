@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Re-entered by these tests: an MCP server with one tool that needs approval. While its folder
-/// holds `slow`, it doesn't list the tool until `release` appears, and exits if `broken` does.
+/// Re-entered by these tests: an MCP server with one tool that needs approval and one that only
+/// reads. While its folder holds `slow`, it doesn't list them until `release` appears, and exits if `broken` does.
 #[test]
 #[ignore = "child-process helper; run by the tests below"]
 fn mock_slow_server() {
@@ -51,6 +51,11 @@ fn mock_slow_server() {
                     "description": "Change something",
                     "inputSchema": {"type": "object"},
                     "annotations": {"destructiveHint": true},
+                }, {
+                    "name": "look",
+                    "description": "Read something",
+                    "inputSchema": {"type": "object"},
+                    "annotations": {"readOnlyHint": true},
                 }]})
             }
             "tools/call" => {
@@ -68,6 +73,9 @@ fn mock_slow_server() {
     }
 }
 
+/// How long the mock may take to start. It gives up by itself after 60 seconds.
+const START: Duration = Duration::from_secs(120);
+
 fn eventually(what: &str, mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !check() {
@@ -82,6 +90,21 @@ fn calls(dir: &Path) -> usize {
 
 fn runner(daemon: &Arc<Daemon>, model: Arc<dyn ModelExecutor>) -> DaemonTurnRunner {
     DaemonTurnRunner::new(Arc::clone(daemon), model, LaneName::Outward)
+}
+
+/// Answers in words, and keeps what it was last asked.
+#[derive(Default)]
+struct Hears(Mutex<String>);
+
+impl ModelExecutor for Hears {
+    fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        *self.0.lock().unwrap() = format!("{:?}", request.messages);
+        let events = [
+            ModelEvent::TextDelta("Here's your answer.".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ];
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
 }
 
 /// Starts a sub-agent once the approved call has answered, and keeps the tools it was offered.
@@ -122,13 +145,15 @@ fn approve_during_a_start(
     dir: &Path,
     then: impl FnOnce(&Arc<Daemon>, &CancelToken),
 ) -> (TurnReply, Duration, ApprovalDecision) {
-    approve_with(dir, Arc::new(SyntheticModel), then)
+    approve_with(dir, Arc::new(SyntheticModel), START, then)
 }
 
-/// [`approve_during_a_start`], with the `model` that goes on after the call.
+/// [`approve_during_a_start`], with the `model` that goes on after the call, and how long a turn
+/// waits for a server.
 fn approve_with(
     dir: &Path,
     model: Arc<dyn ModelExecutor>,
+    turn_wait: Duration,
     then: impl FnOnce(&Arc<Daemon>, &CancelToken),
 ) -> (TurnReply, Duration, ApprovalDecision) {
     let root = dir.join("mock.ouro");
@@ -174,10 +199,9 @@ fn approve_with(
 
     std::fs::write(dir.join("slow"), "").unwrap();
     let mut daemon = Daemon::open(&root).unwrap();
-    daemon
-        .mcp_tools_mut()
-        .unwrap()
-        .set_timeout(Duration::from_secs(120));
+    let servers = daemon.mcp_tools_mut().unwrap();
+    servers.set_timeout(START);
+    servers.set_turn_wait(turn_wait);
     let daemon = Arc::new(daemon);
     let cancel = CancelToken::new();
     let (reply, took) = std::thread::scope(|scope| {
@@ -213,21 +237,54 @@ fn an_approval_answered_while_its_server_starts_runs_once_the_server_is_up() {
 }
 
 #[test]
-fn a_message_that_comes_while_an_approved_calls_server_starts_is_answered_first() {
+fn a_message_that_comes_during_a_long_start_is_answered_without_waiting_for_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Hears::default());
+    let turn_wait = Duration::from_millis(100);
+    let (reply, took, _) = approve_with(dir.path(), model.clone(), turn_wait, |_, cancel| {
+        cancel.steer("What time is lunch?");
+    });
+    // The mock gives up after 60 seconds, which would end the wait too.
+    assert!(took < Duration::from_secs(30), "took {took:?}");
+    assert_eq!(calls(dir.path()), 0);
+    assert!(
+        matches!(&reply, TurnReply::Text(text) if text.contains("Here's your answer.")),
+        "{reply:?}"
+    );
+    let heard = model.0.lock().unwrap().clone();
+    assert!(heard.contains("What time is lunch?"), "{heard}");
+    assert!(
+        heard.contains("the `slow_one` MCP server is still starting"),
+        "{heard}"
+    );
+}
+
+#[test]
+fn a_message_that_comes_early_in_the_wait_does_not_cost_the_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Hears::default());
+    let (reply, ..) = approve_with(dir.path(), model.clone(), START, |_, cancel| {
+        cancel.steer("Thanks!");
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::write(dir.path().join("release"), "").unwrap();
+    });
+    assert_eq!(calls(dir.path()), 1, "{reply:?}");
+    let heard = model.0.lock().unwrap().clone();
+    assert!(
+        heard.contains("Thanks!") && heard.contains("poked"),
+        "{heard}"
+    );
+}
+
+#[test]
+fn a_message_run_as_its_own_turn_during_the_wait_does_not_lose_the_approved_call() {
     let dir = tempfile::tempdir().unwrap();
     let (reply, ..) = approve_during_a_start(dir.path(), |daemon, _| {
         let mut hello = TurnRequest::new("approval", "hello");
         hello.trust = Trust::Own;
-        let (tell, told) = std::sync::mpsc::channel();
         let daemon = Arc::clone(daemon);
-        std::thread::spawn(move || {
-            let answer = daemon.run_turn(&hello, &SyntheticModel);
-            let _ = tell.send(answer.map(|report| report.text));
-        });
-        // The mock holds its start for 60 seconds, so an answer before that didn't wait for it.
-        let answer = told.recv_timeout(Duration::from_secs(40));
-        assert!(matches!(&answer, Ok(Ok(_))), "{answer:?}");
-        assert_eq!(calls(dir.path()), 0);
+        std::thread::spawn(move || daemon.run_turn(&hello, &SyntheticModel));
+        std::thread::sleep(Duration::from_millis(500));
         std::fs::write(dir.path().join("release"), "").unwrap();
     });
     assert_eq!(calls(dir.path()), 1, "{reply:?}");
@@ -237,13 +294,13 @@ fn a_message_that_comes_while_an_approved_calls_server_starts_is_answered_first(
 fn a_sub_agent_started_after_the_wait_has_the_servers_tools() {
     let dir = tempfile::tempdir().unwrap();
     let model = Arc::new(Spawns::default());
-    let (reply, ..) = approve_with(dir.path(), model.clone(), |_, _| {
+    let (reply, ..) = approve_with(dir.path(), model.clone(), START, |_, _| {
         std::fs::write(dir.path().join("release"), "").unwrap();
     });
     let offered = model.0.lock().unwrap().clone();
     let offered = offered.unwrap_or_else(|| panic!("no sub-agent ran: {reply:?}"));
     assert!(
-        offered.iter().any(|t| t == "mcp__slow_one__poke"),
+        offered.iter().any(|t| t == "mcp__slow_one__look"),
         "{offered:?}"
     );
 }

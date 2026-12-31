@@ -2323,8 +2323,13 @@ impl McpClientTools {
     }
 
     /// How long a turn waits for a start before it goes on without that server.
-    pub fn with_turn_wait(mut self, wait: Duration) -> Self {
+    pub fn set_turn_wait(&mut self, wait: Duration) {
         self.set(|s| s.turn_wait = wait);
+    }
+
+    /// [`Self::set_turn_wait`].
+    pub fn with_turn_wait(mut self, wait: Duration) -> Self {
+        self.set_turn_wait(wait);
         self
     }
 

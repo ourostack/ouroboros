@@ -24,7 +24,8 @@ pub(crate) enum Waited {
 }
 
 /// Waits until the server `call` goes to has finished starting, within the time a start may take
-/// or until the turn is cancelled.
+/// or until the turn is cancelled. Someone who writes meanwhile is answered by this same turn, so
+/// their words end the wait once it has lasted as long as any turn waits for a server.
 pub(crate) fn wait_for_server(
     servers: &McpClientTools,
     call: &ToolCall,
@@ -42,7 +43,8 @@ pub(crate) fn wait_for_server(
         return Waited::GoOn;
     }
     let limit = servers.start_limit();
-    let deadline = Instant::now() + limit;
+    let began = Instant::now();
+    let deadline = began + limit;
     // Twice the limit, because the first look below may itself wait for a start.
     let _alive = cancel.within(limit * 2, Alive::WaitingFor("an MCP server to start"));
     // Starts what nobody has started. A start still going on is waited for below.
@@ -56,7 +58,16 @@ pub(crate) fn wait_for_server(
         if stopping.is_cancelled() {
             return Waited::Stopping;
         }
-        if found.iter().any(|s| s["status"] == "starting") && Instant::now() < deadline {
+        if let Some(starting) = found.iter().find(|s| s["status"] == "starting")
+            && Instant::now() < deadline
+        {
+            if cancel.has_steering() && began.elapsed() >= servers.turn_wait() {
+                return Waited::NotStarted(format!(
+                    "`{}` did not run: the `{}` MCP server is still starting, and a new message came meanwhile. Answer it, and call the tool again if it is still wanted",
+                    call.name,
+                    starting["name"].as_str().unwrap_or_default(),
+                ));
+            }
             std::thread::sleep(LOOK_AGAIN);
             continue;
         }

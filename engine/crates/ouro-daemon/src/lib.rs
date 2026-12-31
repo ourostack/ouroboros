@@ -8081,35 +8081,6 @@ impl Daemon {
             Ok(shared) => shared,
             Err(err) => return early_err(err),
         };
-        // Also before the answer is used up, and before the tools are gathered: a server still
-        // starting lists none yet, so the call would be refused as unknown and a sub-agent would
-        // go without them. And before the chat is taken, because a start can last minutes and a
-        // message that comes meanwhile is answered first.
-        let mut not_started = None;
-        if answer.approved && !already_stopped {
-            let asked = match shared.arc.get(&answer.checkpoint_id) {
-                Ok(checkpoint) => checkpoint.filter(|cp| cp.stage.is_pending()),
-                Err(error) => return early_err(TurnError::Approval(error).into()),
-            };
-            if let Some(cp) = asked {
-                let cancel = match &mailbox {
-                    TurnMailbox::Caller(token) => token.clone(),
-                    #[cfg(windows)]
-                    TurnMailbox::Own { cancel, .. } => cancel.clone(),
-                    #[cfg(not(windows))]
-                    TurnMailbox::Own { .. } => CancelToken::new(),
-                };
-                let (servers, call) = (&self.mcp_tools, &cp.tool_call);
-                match hands::approved_call::wait_for_server(servers, call, &cancel, &self.stopping)
-                {
-                    hands::approved_call::Waited::GoOn => {}
-                    hands::approved_call::Waited::NotStarted(why) => not_started = Some(why),
-                    hands::approved_call::Waited::Stopping => {
-                        return early_err(DaemonError::ApprovalStillWaits);
-                    }
-                }
-            }
-        }
         let mut session_lock = self.session_lock(&req.session);
         let _guard = loop {
             if let Some(guard) = self.take_session(&session_lock, &req.session) {
@@ -8204,14 +8175,24 @@ impl Daemon {
         let in_chat = HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
-        let not_started = checkpoint
+        // Before the answer is used up and the tools are gathered: a server still starting lists
+        // none yet, so the call would be refused as unknown and a sub-agent would go without them.
+        // While this turn holds the chat, because a message another turn added first would leave
+        // the approved call with nothing to go on from.
+        let asked = checkpoint
             .as_ref()
-            .filter(|cp| answer.approved && cp.stage.is_pending())
-            .filter(|cp| {
-                let listed = self.mcp_tools.descriptors();
-                !listed.iter().any(|tool| tool.name == cp.tool_call.name)
-            })
-            .zip(not_started);
+            .filter(|cp| answer.approved && cp.stage.is_pending());
+        let mut not_started = None;
+        if let Some(cp) = asked {
+            let (servers, call) = (&self.mcp_tools, &cp.tool_call);
+            match hands::approved_call::wait_for_server(servers, call, &cancel, &self.stopping) {
+                hands::approved_call::Waited::GoOn => {}
+                hands::approved_call::Waited::NotStarted(why) => not_started = Some((cp, why)),
+                hands::approved_call::Waited::Stopping => {
+                    return early_err(DaemonError::ApprovalStillWaits);
+                }
+            }
+        }
         let mut tools = self.tools_with_subagents(
             habit_origin,
             shared,

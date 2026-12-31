@@ -569,7 +569,7 @@ impl Servers {
     }
 
     /// How long a turn waits for a start. Tests that set `registry` wait for all of it.
-    pub(super) fn turn_wait(&self) -> Duration {
+    pub(crate) fn turn_wait(&self) -> Duration {
         match self.registry.get() {
             Some(_) => self.start_limit(),
             None => self.turn_wait.min(self.timeout),
