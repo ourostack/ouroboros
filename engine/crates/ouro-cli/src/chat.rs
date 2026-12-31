@@ -160,10 +160,10 @@ pub fn senses_line(status: &Value) -> String {
                 .map(|s| {
                     let name = s["name"].as_str().or(s["id"].as_str()).unwrap_or("?");
                     let state = s["status"].as_str().unwrap_or("unknown");
-                    let paused = if s["paused"] == json!(true) {
-                        ", paused"
-                    } else {
-                        ""
+                    let paused = match s.get("paused") {
+                        Some(Value::Bool(true)) => ", paused",
+                        Some(Value::Null) => ", pause unknown",
+                        _ => "",
                     };
                     format!("{name} {state}{paused}")
                 })
@@ -2313,9 +2313,9 @@ impl<'e> Chat<'e> {
             }
         };
         let status_label = st["status"].as_str().unwrap_or("unknown");
-        let paused = st["paused"].as_bool().unwrap_or(false);
-        let approvals = st["pending_approvals"].as_u64().unwrap_or(0);
-        let jobs = st["running_jobs"].as_u64().unwrap_or(0);
+        let approvals = crate::count_or_unknown(&st["pending_approvals"]);
+        let jobs = crate::count_or_unknown(&st["running_jobs"]);
+        let turns = st["active_turns"].as_array().map(Vec::len);
         let active = st["active_turns"].as_array().cloned().unwrap_or_default();
         let children = running_children(self.daemon.bundle().root());
         let used = self.backend.session_text_tokens(&self.session);
@@ -2344,10 +2344,13 @@ impl<'e> Chat<'e> {
             format!("  cache: {}", cache_line(self.last_usage, self.chat_usage)),
             format!(
                 "  work: {approvals} approval(s) waiting; {jobs} job(s) running; {} turn(s) running; {sub_agents}{}",
-                active.len(),
-                if paused { "; paused" } else { "" }
+                crate::count_or_unknown(&json!(turns)),
+                crate::pause_note(&st)
             ),
         ];
+        if let Some(line) = crate::partial_line(&st) {
+            out.push(format!("  {line}"));
+        }
         if !active.is_empty() {
             let now = self.daemon.clock().now_ms();
             out.push(format!("  running: {}", running_line(&active, now)));
@@ -2370,11 +2373,11 @@ impl<'e> Chat<'e> {
                 "chat": usage_json(&self.chat_usage),
             },
             "work": {
-                "approvals": approvals,
-                "jobs": jobs,
-                "turns": active.len(),
+                "approvals": st["pending_approvals"].as_u64(),
+                "jobs": st["running_jobs"].as_u64(),
+                "turns": turns,
                 "sub_agents": children.as_ref().ok(),
-                "paused": paused,
+                "paused": st["paused"].as_bool(),
             },
             "data": st,
         }));

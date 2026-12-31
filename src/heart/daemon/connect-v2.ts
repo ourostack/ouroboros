@@ -148,7 +148,7 @@ interface V2Data {
   providers?: Array<{ provider: string; error: string | null }>
   diagnostics?: Array<{ severity?: string; code?: string; message?: string }>
   self_healing?: { imessage_probe?: { reachable?: boolean; unproven_for_ms?: number | null } | null }
-  senses?: Array<{ id?: string; enabled?: boolean; sense?: string; ok?: boolean; code?: string; says?: string; fix?: string; runs_on?: string | null; incoming?: "usual" | "quiet" | "unproven" | null }>
+  senses?: Array<{ id?: string; enabled?: boolean; sense?: string; ok?: boolean; code?: string; says?: string; fix?: string; runs_on?: string | null; incoming?: "usual" | "quiet" | "unproven" | null; unread?: boolean }>
   configured?: boolean
 }
 
@@ -278,7 +278,7 @@ function channelRow(agent: string, names: string[], { on, checked, unread }: Sen
   const found = checked.find((sense) => names.includes(sense.sense!))
   if (!found) return { works: false, status: "needs attention", summary: "On, and doctor says nothing about it.", command: doctor }
   if (found.ok && found.runs_on) return { works: true, status: "ready", summary: `Runs on ${found.runs_on}, so leave it off here.`, elsewhere: found.runs_on }
-  if (found.ok) return { works: true, status: found.unproven || ["quiet", "unproven"].includes(found.incoming!) ? "attached" : "ready", summary: sentence(found.says!) }
+  if (found.ok) return { works: true, status: found.unproven || found.unread || ["quiet", "unproven"].includes(found.incoming!) ? "attached" : "ready", summary: sentence(found.says!) }
   if (found.code === "daemon_not_running") return { works: false, status: "needs attention", summary: `On, but ${agent} isn't running here.`, command: `ouro up --agent ${name}` }
   // What only a person can put right, as opening the app the channel stands on. Other fixes are commands, which doctor gives.
   const fix = found.code === "sense_probe_failed" && found.fix && !found.fix.includes("ouro-v2") ? ` To fix it, ${sentence(found.fix).replace(/^[A-Z](?=[a-z])/, (letter) => letter.toLowerCase())}` : ""

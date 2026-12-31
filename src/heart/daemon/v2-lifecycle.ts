@@ -186,26 +186,39 @@ async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promi
   }
   try {
     const answer = await askV2("status", agent, deps, json)
-    if (answer.exitCode !== 0) return failed(failure("status", agent, answer), answer.exitCode !== null)
+    const partial = answer.exitCode === 1 ? partialStatus(answer, json) : null
+    if (answer.exitCode !== 0 && partial === null) return failed(failure("status", agent, answer), answer.exitCode !== null)
+    const stdout = partial ?? answer.stdout
+    const told = (status: AgentStatus): AgentStatus => {
+      if (partial !== null) deps.setExitCode?.(1)
+      return status
+    }
     if (json) {
-      const data = jsonData(answer.stdout)
+      const data = jsonData(stdout)
       if (!data) return failed(`ouro-v2's answer made no sense. See it: ouro-v2 status --json --bundle ${shellArg(agent.bundleRoot)}`, true)
       const starting = data.status === "starting"
       if (agent.verifyStartup && !starting && data.daemon_running !== true) return null
       const live = !starting && (skipped || agent.verifyStartup ? data.daemon_running === true : running)
       if (skipped && !starting && !live) return skipped
-      return { text: "", json: { ...data, agent: agent.name, running: live, enabled: agent.enabled, here: agent.here || starting || live }, expected: true }
+      return told({ text: "", json: { ...data, agent: agent.name, running: live, enabled: agent.enabled, here: agent.here || starting || live }, expected: true })
     }
     // Its first line says "ready" for an agent whose daemon is stopped, because its settings are.
-    const [headline, ...details] = answer.stdout.trimEnd().split("\n")
+    const [headline, ...details] = stdout.trimEnd().split("\n")
     const reported = running || headline?.endsWith(": daemon is starting") || ((skipped || agent.verifyStartup) && headline?.includes(" (daemon "))
     if (agent.verifyStartup && !reported) return null
     if (skipped && !reported) return skipped
     const first = reported ? headline! : `${agent.name}: stopped. Start it: ${startIt(agent)}`
-    return { text: sayOuro([first, ...details].join("\n"), agent.name), json: {}, expected: true }
+    return told({ text: sayOuro([first, ...details].join("\n"), agent.name), json: {}, expected: true })
   } catch (error) {
     return failed((error as Error).message, true)
   }
+}
+
+/** The status ouro-v2 gives, with exit 1, when it couldn't read all of it; null when it gave an error instead. */
+function partialStatus({ stdout, stderr }: V2Answer, json: boolean): string | null {
+  // Its text goes to stderr, because it exits 1.
+  if (!json) return /^agent .+: [^]*/m.exec(stderr)?.[0] ?? null
+  return jsonData(stdout) !== null && (JSON.parse(stdout) as { state?: unknown }).state === "uncertain" ? stdout : null
 }
 
 /** The `data` of ouro-v2's JSON answer, or null when it isn't one. */

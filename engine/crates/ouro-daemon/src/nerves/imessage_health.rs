@@ -925,7 +925,10 @@ fn read_failed_turns(db: &Path, cutoff_ms: u64) -> ouro_arc::Result<FailedTurns>
 pub fn recent_turn_failures(db: &Path, now_ms: u64, redactor: &SecretRedactor) -> Value {
     let window_ms = SelfHealingThresholds::default().recent_failure_window_ms;
     let failed = if db.is_file() {
-        read_failed_turns(db, now_ms.saturating_sub(window_ms)).unwrap_or_default()
+        match read_failed_turns(db, now_ms.saturating_sub(window_ms)) {
+            Ok(failed) => failed,
+            Err(error) => return json!({"error": error.to_string(), "window_ms": window_ms}),
+        }
     } else {
         FailedTurns::default()
     };
@@ -1409,7 +1412,10 @@ impl SelfHealingScorecard {
                 "{} habit(s) failing repeatedly",
                 self.runtime.failing_habits.len()
             ),
-            codes::RUNTIME_STATE_UNREADABLE => "state/ouro.db unreadable".into(),
+            codes::RUNTIME_STATE_UNREADABLE => self.runtime.error.as_ref().map_or_else(
+                || "state/ouro.db unreadable".into(),
+                |why| format!("state/ouro.db unreadable: {why}"),
+            ),
             codes::IMESSAGE_WEBHOOK_REJECTED => format!(
                 "{} rejected iMessage webhook(s)",
                 imessage.map_or(0, |c| c.rejected_webhooks)
@@ -1439,20 +1445,26 @@ impl SelfHealingScorecard {
     }
 
     /// The scorecard as `ouro.self_healing.v1` JSON: every enabled sense under `senses` with its
-    /// `ok` and finding `code`, and sense-imessage's `/health` under `imessage_probe` (`null`
-    /// when off).
+    /// `ok` and finding `code` (`ok` null and why in `activity_error` when nothing was found but its
+    /// messages couldn't be read, and null too when nobody could read whether it is paused), and
+    /// sense-imessage's `/health` under `imessage_probe` (`null` when off).
     pub fn to_json(&self) -> Value {
         let age = |since: Option<u64>| since.map(|ms| self.checked_at_ms.saturating_sub(ms));
         let runtime = &self.runtime;
         let imessage = self.imessage.live();
         let mut senses = Map::new();
         for v in &self.senses {
-            senses.insert(
-                v.sense.clone(),
-                json!({"ok": v.ok(), "code": v.problem.as_ref().map(|p| p.code)}),
-            );
+            let mut entry = json!({"ok": v.ok(), "code": v.problem.as_ref().map(|p| p.code)});
+            if let Some(why) = &v.activity.unread {
+                entry["ok"] = json!((!v.ok()).then_some(false));
+                entry["activity_error"] = json!(why);
+            }
+            if v.unknown || v.pause_unread {
+                entry["ok"] = Value::Null;
+            }
+            senses.insert(v.sense.clone(), entry);
         }
-        json!({
+        let mut result = json!({
             "schema": SELF_HEALING_SCHEMA,
             "healthy": self.healthy(),
             "checked_at_ms": self.checked_at_ms,
@@ -1516,7 +1528,20 @@ impl SelfHealingScorecard {
                 probe
             }),
             "breaches": self.breaches.iter().map(|b| b.code.as_str()).collect::<Vec<_>>(),
-        })
+        });
+        if runtime.state_db == StateDb::Unreadable {
+            result["error"] = json!(runtime.error);
+            for name in [
+                "incomplete_turns",
+                "failed_turns",
+                "late_imessages",
+                "unresolved_outbound_sends",
+                "repeated_habit_failures",
+            ] {
+                result[name] = Value::Null;
+            }
+        }
+        result
     }
 }
 
@@ -2754,6 +2779,8 @@ mod tests {
             }),
             activity: Default::default(),
             runs_on: None,
+            unknown: false,
+            pause_unread: false,
         };
         diagnostics.extend(teams.diagnostic());
         // The same code twice is one breach.
@@ -2866,8 +2893,16 @@ mod tests {
             Vec::new(),
             &diagnostics,
         );
-        assert_eq!(scorecard.summary(), "state/ouro.db unreadable");
+        assert_eq!(
+            scorecard.summary(),
+            "state/ouro.db unreadable: sqlite: file is not a database"
+        );
         assert_eq!(scorecard.to_json()["state_db"], "unreadable");
+        assert_eq!(
+            scorecard.to_json()["error"],
+            "sqlite: file is not a database"
+        );
+        assert_eq!(scorecard.to_json()["incomplete_turns"], Value::Null);
         assert_eq!(scorecard.to_json()["senses"]["imessage"], Value::Null);
         assert_eq!(scorecard.to_json()["rejected_webhooks"], Value::Null);
     }
@@ -3034,6 +3069,30 @@ mod tests {
             none,
             json!({"count": 0, "window_ms": 24 * 60 * MIN, "latest": []})
         );
+    }
+
+    #[test]
+    fn a_sense_whose_messages_were_not_read_is_never_plainly_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        write_bundle(dir.path(), json!({"mail": {"enabled": true}}));
+        let daemon = Daemon::open(dir.path()).unwrap();
+        daemon.arc_store().unwrap();
+        let live = json!({"active_turns": [], "senses": {"paused": false,
+            "senses": [{"id": "mail", "connected": true}]}});
+        let read = || self_healing_scorecard(&daemon, Some(&live)).to_json()["senses"].clone();
+        {
+            let _budget = ouro_arc::ReadBudget::enter(Duration::ZERO, || false);
+            let mail = &read()["mail"];
+            assert!(mail["ok"].is_null(), "{mail}");
+            let why = mail["activity_error"].as_str().unwrap();
+            assert!(why.contains("deadline"), "{mail}");
+        }
+        assert_eq!(read()["mail"], json!({"ok": true, "code": null}));
+
+        let mut unread = live.clone();
+        unread["senses"]["paused"] = Value::Null;
+        let card = self_healing_scorecard(&daemon, Some(&unread)).to_json();
+        assert!(card["senses"]["mail"]["ok"].is_null(), "{card}");
     }
 
     #[test]

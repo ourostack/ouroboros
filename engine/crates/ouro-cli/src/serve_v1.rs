@@ -650,11 +650,12 @@ impl V1Driver for V1Link {
         if health["paused"] == true {
             first.push_str("\tpaused=true");
         }
-        let turns = status["active_turns"].as_array().map_or(0, Vec::len);
+        let turns = status["active_turns"].as_array().map(Vec::len);
         let work = format!(
-            "work: {turns} turn(s) running, {} approval(s) waiting, {} job(s) running",
-            status["pending_approvals"].as_u64().unwrap_or(0),
-            status["running_jobs"].as_u64().unwrap_or(0),
+            "work: {} turn(s) running, {} approval(s) waiting, {} job(s) running",
+            crate::count_or_unknown(&json!(turns)),
+            crate::count_or_unknown(&status["pending_approvals"]),
+            crate::count_or_unknown(&status["running_jobs"]),
         );
         let senses: Vec<String> = status["senses"]["senses"]
             .as_array()
@@ -736,25 +737,28 @@ impl V1Driver for V1Link {
         let running = self.request(&[], false, ControlClient::status);
         let background = match &running {
             Ok(status) => {
-                let turns: Vec<&str> = status["active_turns"]
-                    .as_array()
-                    .map(|all| {
-                        all.iter()
-                            .filter_map(|t| t["session_id"].as_str())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let jobs = status["running_jobs"].as_u64().unwrap_or(0);
-                if turns.is_empty() {
-                    lines.push(format!("Running now: no turns, {jobs} job(s)."));
-                } else {
-                    lines.push(format!(
+                let turns: Option<Vec<&str>> = status["active_turns"].as_array().map(|all| {
+                    all.iter()
+                        .filter_map(|t| t["session_id"].as_str())
+                        .collect()
+                });
+                let jobs = crate::count_or_unknown(&status["running_jobs"]);
+                lines.push(match &turns {
+                    None => format!("Running now: unknown turns, {jobs} job(s)."),
+                    Some(turns) if turns.is_empty() => {
+                        format!("Running now: no turns, {jobs} job(s).")
+                    }
+                    Some(turns) => format!(
                         "Running now: {} turn(s) ({}), {jobs} job(s).",
                         turns.len(),
                         turns.join(", ")
-                    ));
+                    ),
+                });
+                if let Some(line) = crate::partial_line(status) {
+                    lines.push(line);
                 }
-                json!({"daemon": "running", "active_turns": turns, "running_jobs": jobs})
+                json!({"daemon": "running", "active_turns": turns,
+                    "running_jobs": status["running_jobs"].as_u64()})
             }
             Err(LinkError::DaemonDown(_)) => {
                 lines.push(
@@ -1318,6 +1322,60 @@ mod tests {
             "{}",
             catchup.text
         );
+    }
+
+    #[test]
+    fn status_that_was_only_partly_read_gives_no_zero_nobody_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let body = json!({"ok": true, "status": "partial", "running_jobs": null,
+                "state": {"read_error": "too slow", "unread": ["running_jobs"]}})
+            .to_string();
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        ouro_daemon::write_descriptor(
+            &root,
+            &DaemonDescriptor {
+                pid: 1,
+                addr,
+                token: "t".into(),
+                agent: "keeper".into(),
+                started_at_ms: 1,
+                #[cfg(windows)]
+                windows_process: None,
+                sense_socket: None,
+                sense_socket_id: None,
+            },
+        )
+        .unwrap();
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let link = V1Link::new(daemon, None, "k", LaneName::Outward, None);
+        let status = link.status().text;
+        assert!(
+            status.contains(
+                "unknown turn(s) running, unknown approval(s) waiting, unknown job(s) running"
+            ),
+            "{status}"
+        );
+        let catchup = link.catchup(&|| true).unwrap();
+        assert!(
+            catchup.text.contains("unknown turns, unknown job(s)"),
+            "{}",
+            catchup.text
+        );
+        assert!(catchup.text.contains("too slow"), "{}", catchup.text);
     }
 
     #[test]

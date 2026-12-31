@@ -163,13 +163,19 @@ public sealed class OuroCompanionViewModel : INotifyPropertyChanged
     public OuroMcpServersStatus? McpServers => Status?.McpServers;
     public bool IsPaused => Status?.Paused ?? Health?.Paused ?? false;
 
-    public int ObligationsCount => Math.Max(
-        Obligations.Count,
-        (Status?.State?.RecordCount("obligations") ?? 0) + (Status?.State?.RecordCount("obligations/inner") ?? 0));
-    public int HabitsCount => Math.Max(Habits.Count, Status?.State?.RecordCount("habits") ?? 0);
-    public int ScheduledTasksCount => Math.Max(ScheduledTasks.Count, Status?.State?.RecordCount("scheduled_tasks") ?? 0);
-    public int EpisodesCount => Math.Max(Episodes.Count, Status?.State?.RecordCount("episodes") ?? 0);
-    public int ContinuityTotalCount => ObligationsCount + HabitsCount + ScheduledTasksCount + EpisodesCount;
+    // Each count is null when Ouro couldn't read its records and nothing is listed: unknown, never zero.
+    public int? ObligationsCount => Count(Obligations.Count, "obligations", "obligations/inner");
+    public int? HabitsCount => Count(Habits.Count, "habits");
+    public int? ScheduledTasksCount => Count(ScheduledTasks.Count, "scheduled_tasks");
+    public int? EpisodesCount => Count(Episodes.Count, "episodes");
+    public int? ContinuityTotalCount => ObligationsCount + HabitsCount + ScheduledTasksCount + EpisodesCount;
+
+    private int? Count(int listed, params string[] kinds)
+    {
+        if (Status?.State is not { } state) return listed;
+        if (state.Records is null) return listed > 0 ? listed : null;
+        return Math.Max(listed, kinds.Sum(kind => state.RecordCount(kind) ?? 0));
+    }
 
     /// <summary>Senses that need the person: an error or missing setup, or a sense that's on but not connected.</summary>
     public int SensesNeedingAttention => Senses.Count(sense => sense.Condition.NeedsAttention);
