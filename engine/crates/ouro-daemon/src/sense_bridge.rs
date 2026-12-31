@@ -577,7 +577,8 @@ impl TurnRunner for DaemonTurnRunner {
         if let Ok(arc) = self.daemon.arc_store()
             && let Ok(Some(asked)) = arc.get(checkpoint_id)
         {
-            hand_off::heard_yes(&arc, &asked.session_id, seq);
+            let now_ms = self.daemon.clock().now_ms();
+            hand_off::heard_yes(&arc, &asked.session_id, seq, now_ms);
         }
     }
 
