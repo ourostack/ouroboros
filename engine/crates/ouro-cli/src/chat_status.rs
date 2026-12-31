@@ -9,9 +9,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 
-/// Characters of a message and of a title. The protocol allows 2048 and 192 bytes; the shorter
-/// lengths are the ones `ouro chat` has used since #1544 (21 November 2026).
+/// Characters of a message. 240: pull request #1544 2026-11-21, kept so both chats look the same
+/// in Orca; guess, below the 2048 bytes the protocol allows.
 const MAX_MESSAGE: usize = 240;
+/// Characters of a title. 48: pull request #1544 2026-11-21, kept so both chats look the same in
+/// Orca; guess, below the 192 bytes the protocol allows.
 const MAX_TITLE: usize = 48;
 
 /// What the chat is doing.
