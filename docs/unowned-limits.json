@@ -89,9 +89,6 @@
     "MAX_ENUM_PREVIEW_ITEMS": 1,
     "MAX_COMBINATOR_PREVIEW_BRANCHES": 1
   },
-  "engine/crates/ouro-daemon/src/hands/memory_tools.rs": {
-    "MAX_MEMORY_TEXT_CHARS": 1
-  },
   "engine/crates/ouro-daemon/src/hands/outbound_record.rs": {
     "MAX_CAS_RETRIES": 1
   },

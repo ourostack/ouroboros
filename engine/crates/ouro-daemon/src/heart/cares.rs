@@ -129,11 +129,9 @@ fn said(value: &Value) -> Option<String> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::heart::obligations::{Swept, sweep};
     use ouro_arc::import_v1_arc;
 
-    /// 2026-12-19T12:00:00Z.
-    const NOW: u64 = 1_797_681_600_000;
+    const NOW: &str = "2026-12-19T12:00:00.000Z";
 
     #[test]
     fn old_cares_move_into_the_page_once() {
@@ -155,8 +153,7 @@ mod tests {
         let mine = "---\nown_beat_every: 2\n---\n- Already here\n- The garden";
         std::fs::write(&page, mine).unwrap();
 
-        let swept = sweep(&arc, dir.path(), NOW);
-        assert_eq!((swept.cares_moved, &swept.cares_error), (4, &None));
+        assert_eq!(move_to_page(&arc, dir.path(), NOW), (4, None));
         let read = || std::fs::read_to_string(&page).unwrap();
         assert_eq!(
             read(),
@@ -174,7 +171,7 @@ mod tests {
         for record in arc.list(KIND_CARES).unwrap() {
             assert_eq!(lifecycle_open(KIND_CARES, &record.body), Some(false));
         }
-        assert_eq!(sweep(&arc, dir.path(), NOW), Swept::default());
+        assert_eq!(move_to_page(&arc, dir.path(), NOW), (0, None));
     }
 
     #[test]
@@ -186,13 +183,13 @@ mod tests {
         std::fs::write(dir.path().join("arc/cares/care-1.json"), care.to_string()).unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         import_v1_arc(dir.path(), &arc).unwrap();
-        assert_eq!(sweep(&arc, dir.path(), NOW).cares_moved, 1);
+        assert_eq!(move_to_page(&arc, dir.path(), NOW), (1, None));
         let moved = std::fs::read_to_string(&page).unwrap();
         assert_eq!(moved, "From my old care records:\n- The site (dormant)\n");
 
         std::fs::write(&page, "- The garden\n").unwrap();
         import_v1_arc(dir.path(), &arc).unwrap();
-        assert_eq!(sweep(&arc, dir.path(), NOW), Swept::default());
+        assert_eq!(move_to_page(&arc, dir.path(), NOW), (0, None));
         assert_eq!(std::fs::read_to_string(&page).unwrap(), "- The garden\n");
     }
 
@@ -204,8 +201,8 @@ mod tests {
         arc.put_record(KIND_CARES, "care-1", &json!({"label": "Sam's knee"}))
             .unwrap();
         std::fs::write(&page, b"\xff\xfe").unwrap();
-        let swept = sweep(&arc, dir.path(), NOW);
-        assert!(swept.cares_error.unwrap().contains("cares.md"));
+        let (_, error) = move_to_page(&arc, dir.path(), NOW);
+        assert!(error.unwrap().contains("cares.md"));
         let kept = &arc.list(KIND_CARES).unwrap()[0].body;
         assert_eq!(lifecycle_open(KIND_CARES, kept), Some(true));
         assert_eq!(std::fs::read(&page).unwrap(), b"\xff\xfe");

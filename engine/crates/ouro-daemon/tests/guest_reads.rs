@@ -224,7 +224,7 @@ fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them
         w.daemon.run_turn(&turn, &offered).unwrap();
         offered.0.into_inner().unwrap()
     });
-    for name in ["look_up", "track_promise", "arc_query", "desk_search"] {
+    for name in ["look_up", "arc_query", "desk_search"] {
         assert!(friends.iter().all(|tool| tool.name != name), "{name}");
         let description = &tools
             .iter()
@@ -257,10 +257,6 @@ fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them
 
     for (name, input) in [
         ("look_up", json!({"query": "Robin"})),
-        (
-            "track_promise",
-            json!({"action": "open", "promise": "Write"}),
-        ),
         ("arc_query", json!({"sql": "SELECT 1"})),
         ("desk_search", json!({"query": "Robin"})),
         (
@@ -1281,7 +1277,7 @@ fn another_session_lists_a_task_without_its_link_key_and_reads_it_whole_by_id() 
 }
 
 #[test]
-fn a_guest_hears_nothing_of_the_agents_habits_promises_or_events() {
+fn a_guest_hears_nothing_of_the_agents_habits_or_events() {
     let w = world();
     let arc = w.daemon.arc_store().unwrap();
     let habit = json!({"title": "Tidy", "status": "active"});
@@ -1291,11 +1287,9 @@ fn a_guest_hears_nothing_of_the_agents_habits_promises_or_events() {
     arc.record_habit_receipt(&serde_json::from_value(receipt).unwrap())
         .unwrap();
     let habit = json!({"id": "tidy"});
-    let promise = json!({"action": "open", "friend": "robin", "promise": "Write to Robin"});
     let event = json!({"title": "Watch", "prompt": "Tell me.", "on_event": "."});
     let asks = [
         ("list_scheduled_tasks", habit.clone()),
-        ("track_promise", promise),
         ("schedule_task", event),
     ];
     for trust in GUESTS {
@@ -1348,10 +1342,11 @@ fn a_task_is_shown_only_a_chat_its_maker_may_read() {
 fn note_about_sam(w: &World) {
     let sam = json!({"id": "sam", "name": "Sam", "trustLevel": "friend"});
     write(&w.root, "friends/sam.json", &sam.to_string());
-    let promise = json!({"friendId": "sam", "content": format!("Robin's {PRIVATE} for Sam"),
-        "status": "pending", "dueAt": "2026-12-01"});
-    let arc = w.daemon.arc_store().unwrap();
-    arc.put_record("obligations/inner", "c1", &promise).unwrap();
+    write(
+        &w.root,
+        &format!("desk/orders/{PRIVATE}/task.md"),
+        "---\nstatus: processing\n---\nRobin's order for Sam.\n",
+    );
 }
 
 #[test]
@@ -1374,7 +1369,7 @@ fn a_guests_turn_is_not_handed_the_agents_notes_about_them() {
         w.daemon.run_turn(&turn, &model).unwrap();
         let heard = format!("{:?}", model.requests());
         assert!(!heard.contains(PRIVATE), "{trust:?}: {heard}");
-        let count = "nothing keeping them: 1, 1 of them due today or overdue";
+        let count = "set to wake me: 1 (";
         assert_eq!(heard.contains(count), counted, "{trust:?}: {heard}");
     }
 }

@@ -356,25 +356,8 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
         assert!(!volatile_ari.contains(injected), "{volatile_ari}");
     }
     assert!(
-        volatile_ari.contains("- promises due soon or with nothing keeping them: 1. "),
-        "{volatile_ari}"
-    );
-    assert!(
         !volatile_ari.contains("leak-me-not-555"),
         "secret leaked into volatile friend context: {volatile_ari}"
-    );
-    // The promise is behind the call beside the count, and its secret is taken out there too.
-    let mut ask = TurnRequest::new("cli:ari", r#"/tool track_promise {"action":"list"}"#);
-    ask.trust = Trust::Family;
-    daemon.run_turn(&ask, &SyntheticModel).unwrap();
-    let (listed, _) = last_tool_result_for_session(&root, "cli_ari");
-    assert!(
-        listed.contains("nothing is set to keep it: Follow up with Ari on search benchmarks"),
-        "{listed}"
-    );
-    assert!(
-        listed.contains("[REDACTED:vault]") && !listed.contains("leak-me-not-555"),
-        "{listed}"
     );
 
     // Turn 2 (no friend_id) does NOT contain Ari's friend context.
@@ -412,17 +395,7 @@ fn look_up_shows_no_part_of_a_secret_it_cut() {
     let (reply, is_err) = last_tool_result_for_session(&root, "cli_cut");
     assert!(!is_err, "{reply}");
     assert!(reply.contains("obl-lantern"), "{reply}");
-    let close = r#"/tool track_promise {"action":"close","id":"obl-lantern","outcome":"moot"}"#;
-    let mut turn = TurnRequest::new("cli:close", close);
-    turn.trust = Trust::Own;
-    d.run_turn(&turn, &SyntheticModel).unwrap();
-    let (closed, is_err) = last_tool_result_for_session(&root, "cli_close");
-    assert!(
-        !is_err && closed.contains("xxx [REDACTED:vault]"),
-        "{closed}"
-    );
     for piece in ["zeb", "quar", "77-"] {
         assert!(!reply.contains(piece), "{piece}: {reply}");
-        assert!(!closed.contains(piece), "{piece}: {closed}");
     }
 }

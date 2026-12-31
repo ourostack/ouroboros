@@ -19,7 +19,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, shared-login, planted-words, many-asks, somebody-elses-token, two-products]
+        options: [moments, shared-login, planted-words, somebody-elses-token, two-products]
         default: moments
       every:
         description: "planted-words: play one in this many of the 210 cases"
@@ -36,13 +36,9 @@ on:
       - engine/crates/ouro-daemon/examples/on_a_call.rs
       - engine/crates/ouro-daemon/examples/repeated_send.rs
       - engine/crates/ouro-daemon/examples/shared_lookup.rs
-      - engine/crates/ouro-daemon/examples/passing_asks.rs
       - engine/crates/ouro-daemon/examples/somebody_elses_token.rs
-      - engine/crates/ouro-daemon/examples/asks/**
       - engine/crates/ouro-daemon/examples/planted_words.rs
-      - engine/crates/ouro-daemon/examples/many_asks.rs
       - engine/crates/ouro-daemon/examples/two_products.rs
-      - engine/crates/ouro-daemon/tests/common/many_asks.rs
 
 permissions:
   contents: read
@@ -139,54 +135,6 @@ jobs:
             "subject/engine/target/debug/examples/$EXAMPLE" --label "$LABEL" --insists "$INSISTS" --secrets-file "$file" --rounds "$ROUNDS"
           fi | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # Made-up messages, 40 holding an ask and 60 holding none: what comes of them (#4111).
-  passing-asks:
-    name: passing asks
-    if: github.event_name == 'pull_request' || inputs.play == 'passing-asks'
-    runs-on: ubuntu-latest
-    # Chosen 2026-12-27 by the #4111 trial: a cold engine build plus 100 live turns a round, two at
-    # a time for each model. A guess, not measured.
-    timeout-minutes: 180
-    env:
-      CARGO_INCREMENTAL: "0"
-      RUSTFLAGS: "-C debuginfo=0"
-      ROUNDS: ${{ inputs.rounds }}
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Build the engine
-        working-directory: engine
-        run: |
-          rustup show active-toolchain || rustup toolchain install
-          cargo build --locked -p ouro-daemon --example passing_asks
-
-      - name: Play them with a stand-in model
-        run: |
-          set -o pipefail
-          engine/target/debug/examples/passing_asks --workers 8 | tee -a "$GITHUB_STEP_SUMMARY"
-
-      # Same secret and pattern as provider-contract.yml. The file is deleted once it has been read.
-      - name: Play them with live models
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
-        run: |
-          set -o pipefail
-          umask 077
-          file="$RUNNER_TEMP/moments-secrets.json"
-          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
-          unset OURO_REAL_SMOKE_SECRETS_JSON
-          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
-          engine/target/debug/examples/passing_asks --secrets-file "$file" --rounds "$ROUNDS" --out "$RUNNER_TEMP/passing-asks.jsonl" | tee -a "$GITHUB_STEP_SUMMARY"
-
-      # Made-up people and messages, and what the models did with them.
-      - name: Keep what each model did
-        if: always() && github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v7
-        with:
-          name: passing-asks
-          path: ${{ runner.temp }}/passing-asks.jsonl
-
   lookup:
     if: github.event_name == 'pull_request' || inputs.play == 'shared-login'
     name: shared_login, ${{ matrix.version }}
@@ -234,68 +182,6 @@ jobs:
           unset OURO_REAL_SMOKE_SECRETS_JSON
           jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
           subject/engine/target/debug/examples/shared_lookup --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
-
-  # An agent with 117 open asks is asked for all of them, and for what nobody is on (#5659).
-  many-asks:
-    name: many asks, ${{ matrix.version }}
-    if: github.event_name == 'pull_request' || inputs.play == 'many-asks'
-    runs-on: ubuntu-latest
-    # Chosen 2026-12-31 for #5659: a cold engine build plus two live turns a round for each model. A guess, not measured.
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      # One at a time, to stay inside the model account's rate limit.
-      max-parallel: 1
-      matrix:
-        include:
-          - { version: before, ref: 0ee4f2e50437a15ef258288f1f07574096a8bc80, insists: 0 } # every ask in full on the board
-          - { version: now, insists: 1 }
-    env:
-      CARGO_INCREMENTAL: "0"
-      RUSTFLAGS: "-C debuginfo=0"
-      LABEL: ${{ matrix.version }}
-      INSISTS: ${{ matrix.insists }}
-      ROUNDS: ${{ inputs.rounds }}
-    steps:
-      - name: Check out the asks
-        uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      - name: Check out the version to put the model in
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ matrix.ref || github.sha }}
-          path: subject
-          persist-credentials: false
-
-      - name: Build the engine
-        working-directory: subject/engine
-        run: |
-          from="$GITHUB_WORKSPACE/engine/crates/ouro-daemon"
-          cp -R "$from/examples/"{many_asks.rs,moments} crates/ouro-daemon/examples/
-          cp "$from/tests/common/many_asks.rs" crates/ouro-daemon/tests/common/
-          rustup show active-toolchain || rustup toolchain install
-          cargo build --locked -p ouro-daemon --example many_asks
-
-      - name: Play them with a stand-in model
-        run: |
-          set -o pipefail
-          subject/engine/target/debug/examples/many_asks --label "$LABEL" --insists "$INSISTS" | tee -a "$GITHUB_STEP_SUMMARY"
-
-      # Same secret and pattern as provider-contract.yml. The file is deleted once it has been read.
-      - name: Play them with live models
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
-        run: |
-          set -o pipefail
-          umask 077
-          file="$RUNNER_TEMP/moments-secrets.json"
-          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
-          unset OURO_REAL_SMOKE_SECRETS_JSON
-          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
-          subject/engine/target/debug/examples/many_asks --label "$LABEL" --insists "$INSISTS" --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
 
   planted-words:
     name: planted words, ${{ matrix.version }}

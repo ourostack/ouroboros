@@ -3005,7 +3005,7 @@ pub fn health(copies: &Value) -> Health {
 }
 
 #[test]
-fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_steps() {
+fn a_peers_watch_covers_the_card_it_names_until_expiry_and_notes_from_older_copies_still_read() {
     use crate::proprioception::{now_board::View, steering::Steering};
 
     let dir = tempfile::tempdir().unwrap();
@@ -3031,15 +3031,7 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
         )
     };
     let (here, peer) = (copy("here"), copy("studio"));
-    let ask = json!({"status":"asked", "words":"prepare proofs", "origin":{"friendId":"pat"},
-        "steps":[{"step":"front"}, {"step":"back"}]});
-    here.store
-        .put_record(ouro_arc::KIND_OBLIGATIONS, "proof", &ask)
-        .unwrap();
-    let prompt = format!(
-        "{}\nPromise-Step: proof#2",
-        "read the instructions ".repeat(10)
-    );
+    let prompt = "Print trips/boat\nPromise-Step: proof#2";
     let task = json!({"id":"print", "title":"Watch", "prompt":prompt, "schedule":"once",
         "enabled":true, "one_shot":true, "status":ouro_arc::TASK_WATCHING});
     let monitor = json!({"job_id":"j", "command":"wait", "cwd":"/", "wake_on":"exit",
@@ -3070,20 +3062,19 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
         copies: Some(&here),
         hours: 3,
     };
-    let board = |at| view.every_promise(None, at).unwrap();
-    let mut note = serde_json::to_value(peer.note(now, false).unwrap()).unwrap();
-    hear(note.clone());
-    let seen = board(now);
-    assert!(
-        seen.contains("nobody linked: #1 front; watch print on studio: #2 back"),
-        "{seen}"
-    );
-    assert!(board(now + 1).contains("nobody linked: #1 front; #2 back"));
-    // A desk or card kept only on this machine still counts, whatever part of the watch names it
-    // and though its own machine sent no cards.
+    let board = |at| view.board(at, None).render().unwrap_or_default();
+    let idle = |at| board(at).contains("nothing I can see running");
     let dir = here.place.bundle.join("desk/trips/boat");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+    let mut note = serde_json::to_value(peer.note(now, false).unwrap()).unwrap();
+    // An older copy also says which steps of an ask its watch has.
+    note["watching"][0]["steps"] = json!(["proof#2"]);
+    hear(note.clone());
+    assert!(!idle(now));
+    assert!(idle(now + 1));
+    // A desk or card kept only on this machine still counts, whatever part of the watch names it
+    // and though its own machine sent no cards.
     let covered = |watch: Value| {
         let mut note = note.clone();
         note["watching"] = json!([watch]);
@@ -3127,11 +3118,6 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
     assert!(!old("Call Sam about trips/boat…"));
     let cut = format!("Call Sam about trips/boat{}", ouro_mind::now::CUT);
     assert!(!old(&cut));
-    std::fs::remove_dir_all(&dir).unwrap();
-
-    note["watching"] = json!([{"what":"Promise-Step: proof#2", "cards":[], "standing":true}]);
-    hear(note);
-    assert!(board(now).contains("nobody linked: #1 front; #2 back"));
     // The last wake can still be waiting for its starter to finish. A match
     // outlives the deadline for new matches, but an expiry notice isn't work.
     for reason in ["expired", "matched"] {
@@ -3143,10 +3129,7 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
             .cas_update(kind, "print", row.generation, &row.body)
             .unwrap();
         hear(serde_json::to_value(peer.note(now, false).unwrap()).unwrap());
-        assert_eq!(
-            board(now + 1).contains("watch print on studio: #2 back"),
-            reason == "matched"
-        );
+        assert_eq!(idle(now + 1), reason == "expired");
         let watch = here.watch("studio", "print", None);
         assert!(watch.waking);
         assert_eq!(watch.expires_at_ms, Some(now + 1));
@@ -3160,7 +3143,7 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
     let note = peer.note(now, false).unwrap();
     assert!(note.watching.iter().all(|w| w.held && w.id == "print"));
     hear(serde_json::to_value(note).unwrap());
-    assert!(board(now).contains("nobody linked: #1 front; #2 back"));
+    assert!(idle(now));
 }
 
 #[test]

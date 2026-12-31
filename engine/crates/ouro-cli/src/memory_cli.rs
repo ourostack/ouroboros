@@ -28,10 +28,9 @@ use ouro_arc::{
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
-use ouro_daemon::heart::obligations::{PROMISE_KINDS, PRUNE_CLOSED_AFTER_MS};
 use ouro_daemon::{
-    ConversationSummary, Daemon, DaemonError, DaemonTools, MemoryTools, parse_promise_ref,
-    who_sessions_are_with,
+    ConversationSummary, Daemon, DaemonError, DaemonTools, MemoryTools, PROMISE_KINDS,
+    parse_promise_ref, who_sessions_are_with,
 };
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use serde_json::{Value, json};
@@ -517,16 +516,7 @@ fn promise_lines(shown: &Value) -> Vec<String> {
     );
     say("Due", when(&record["dueAt"]));
     let open = shown["open"] != json!(false);
-    say(
-        "Kept by",
-        match shown["kept_by"]["how"].as_str() {
-            Some(how) if open && shown["kept_by"]["state"] == "gone" => {
-                Some(format!("nothing now: {how}"))
-            }
-            Some(how) => Some(how.to_string()),
-            None => open.then(|| "nothing is set to keep it".to_string()),
-        },
-    );
+    say("Kept by", text(&record["keptBy"]));
     say(
         "Answer goes to",
         text(&record["returnTarget"]).map(|target| match target.as_str() {
@@ -622,9 +612,7 @@ fn show_promise(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
             None if ids.is_empty() => "this agent has no promises, open or closed".into(),
             None => format!("run `{list}` and pass one of the promise ids it lists"),
         };
-        let days = PRUNE_CLOSED_AFTER_MS / 86_400_000;
-        let problem =
-            format!("no promise has the id `{id}`; one is deleted {days} days after it closes");
+        let problem = format!("no promise has the id `{id}`");
         let valid = ids.into_iter().take(VALID_SESSIONS).collect();
         return not_found(problem, fix, valid);
     };
@@ -643,7 +631,7 @@ fn show_promise(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
     out.postcondition = Postcondition {
         checked: true,
         holds: Some(true),
-        how: "read the promise's record in state/ouro.db, and the card or scheduled task that keeps it; secrets redacted".into(),
+        how: "read the promise's record in state/ouro.db; secrets redacted".into(),
     };
     let session = shown["record"]["origin"]["key"]
         .as_str()
