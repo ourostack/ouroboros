@@ -2126,6 +2126,7 @@ fn a_host_that_is_there_but_busy_does_not_end_the_call() {
         Some(Frame::Request { id, .. }) => id,
         other => panic!("no message: {other:?}"),
     };
+    let busy = || RpcError::new(code::BACKPRESSURE, "all turns busy");
     let taken = json!({"accepted": true, "duplicate": false, "seq": 1});
     let mut caller = dial_in(sense.local_addr().unwrap(), "CA-BUSY");
     assert!(host.answer(asked(WAIT), &taken));
@@ -2134,11 +2135,23 @@ fn a_host_that_is_there_but_busy_does_not_end_the_call() {
     cloud.writes_down("i1", "Can you make it three?");
     let since = Instant::now();
     while since.elapsed() < Duration::from_secs(7) {
-        let busy = RpcError::new(code::BACKPRESSURE, "all turns busy");
-        assert!(host.refuse(asked(WAIT), busy));
+        assert!(host.refuse(asked(WAIT), busy()));
     }
     assert!(host.answer(asked(WAIT), &taken));
     assert!(!caller.closed_within(Duration::from_secs(1)));
+
+    // Still busy as the sense stops: what waits goes in order at the next start.
+    cloud.writes_down("i2", "Four would do too.");
+    let waiting = asked(WAIT);
+    sense.shutdown_signal().trigger();
+    assert!(host.refuse(waiting, busy()));
+    sense.stop();
+    let early = host.recv_method(method::INBOUND, Duration::ZERO);
+    assert!(early.is_none(), "{early:?}");
+    let (sense, host, _doors) = start_in(audio.path(), cloud_addr, true);
+    assert_eq!(inbound_text(&host), "Four would do too.");
+    let note = inbound_text(&host);
+    assert!(note.contains("your voice sense was stopping"), "{note}");
     sense.stop();
 }
 

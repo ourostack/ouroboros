@@ -437,14 +437,13 @@ impl VoiceHandler {
         client: &Arc<SenseClient>,
         call_id: &str,
     ) -> Option<InboundParams> {
-        let stopping = self.is_stopping();
-        if stopping {
-            self.tell_held(client, call_id, false);
-        }
         let busy = lock(&self.calls).get(call_id).is_some_and(|c| {
             c.floor.active_response_id().is_some() || c.floor.owner() == VoiceFloorOwner::Caller
         });
-        let must_end = stopping && (!busy || self.out_of_time());
+        let must_end = self.is_stopping() && (!busy || self.out_of_time());
+        if must_end {
+            self.tell_held(client, call_id, false);
+        }
         self.outbox.give_up(client, call_id, busy, must_end)
     }
 

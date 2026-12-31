@@ -186,6 +186,13 @@ impl Outbox {
         }
     }
 
+    fn waits_behind_another(&self, params: &InboundParams) -> bool {
+        lock(&self.unanswered)
+            .get(&params.conversation_id)
+            .and_then(|messages| messages.first())
+            .is_some_and(|first| first.idempotency_key != params.idempotency_key)
+    }
+
     /// Brings the file of the call that `params` is part of up to date.
     fn save(&self, params: &InboundParams, messages: &[InboundParams]) {
         let Some(file) = self.file(&params.conversation_id) else {
@@ -269,6 +276,10 @@ impl Outbox {
             let Some(params) = next else {
                 return;
             };
+            // One the sense stopped trying to send comes first, so the next start sends both.
+            if self.waits_behind_another(&params) {
+                continue;
+            }
             if let Err(error) = self.send_until_taken(client, &params) {
                 self.log("inbound_refused", Level::Error, &params, &error.to_string());
             }
