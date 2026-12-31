@@ -40,9 +40,9 @@ use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_EPISODES, KIND_OBLIGATIONS,
     KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind,
-    QUERYABLE_TABLES, QueryOptions, SideEffectAttempt, Span, TABLES_IN_WORDS, TableLookupFilter,
-    dated_lines, day_from_ms, format_iso8601_utc, inspect_db_stats, query_readonly_sql,
-    query_readonly_table, record_file_ms, record_time_ms,
+    QUERYABLE_TABLES, QueryOptions, SideEffectAttempt, SideEffectWithPayloadOutcome, Span,
+    TABLES_IN_WORDS, TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc,
+    inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};

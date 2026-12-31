@@ -1040,6 +1040,16 @@ fn conv_key(transport: &str, conversation_id: &str) -> String {
 
 /// The session an inbound message belongs to: its conversation, or the thread it was sent in on
 /// transports that keep a session per thread.
+/// Whether a call's caller ID is no phone number: empty, a word, or the digits that stand for
+/// ANONYMOUS, RESTRICTED, UNAVAILABLE, BLOCKED and UNKNOWN on a phone's keys, which carriers send
+/// for a caller who withholds theirs. Many people share each of them.
+fn hides_number(from: &str) -> bool {
+    let digits = from.trim_start_matches('+');
+    digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || ["266696687", "7378742833", "86282452253", "2562533", "8656696"].contains(&digits)
+}
+
 fn session_of(ck: &str, p: &InboundParams) -> String {
     match &p.thread_id {
         Some(t) if !unified_threads(&p.transport) => format!("{ck}#{t}"),
@@ -3266,20 +3276,22 @@ impl Host {
         }
     }
 
-    /// The call the agent made lately to the number `p` rings or speaks from, if it made one.
+    /// The call the agent made to the number `p` rings or speaks from, if it made one in the week
+    /// before they rang. Judged by when they rang, so nobody is cut off as the week runs out.
     fn phoned_lately(&self, p: &InboundParams) -> Option<CallMade> {
         if p.transport != PHONE {
             return None;
         }
-        let since = self.now().saturating_sub(RINGS_BACK_MS);
-        let call = self.inner.store.last_call_to(&p.sender_external_id, since);
+        let (from, ring) = (&p.sender_external_id, &p.conversation_id);
+        let store = &self.inner.store;
+        let call = store.call_before(from, ring, self.now(), RINGS_BACK_MS);
         call.unwrap_or_else(|e| {
             self.alert("calls_not_read", &p.conversation_id, &e.to_string());
             None
         })
     }
 
-    /// What the turn that answers `p` is told when they are ringing the agent back.
+    /// What the turn that answers someone who rang is told of a call the agent lately made to them.
     fn rang_back(&self, p: &InboundParams) -> Option<String> {
         if p.transport_meta["direction"] != "inbound" {
             return None;
@@ -3289,10 +3301,25 @@ impl Host {
             "" => String::new(),
             purpose => format!(" You called to: {purpose}."),
         };
-        let went = match (call.outcome.as_deref(), &call.call_id) {
-            (Some("answered"), Some(id)) => {
+        let went = match (&call.session, call.outcome.as_deref()) {
+            (Some(id), _) => {
                 format!("They or their voicemail picked up; that call is session `{PHONE}:{id}`.")
             }
+            (None, Some("answered")) => "They or their voicemail picked up.".into(),
+            (None, Some("hung-up")) => {
+                "They picked up but hung up before anything was said.".into()
+            }
+            (None, Some("no-answer" | "busy" | "failed" | "canceled")) => {
+                "They didn't pick up.".into()
+            }
+            _ => "Nothing says whether they picked up.".into(),
+        };
+        Some(format!(
+            "[You phoned this number {}.{why} {went} Caller ID can be faked, so say nothing \
+             private until you know who it is.]",
+            owed::ago(self.now(), call.at_ms)
+        ))
+    }
             (Some("hung-up"), _) => "They picked up but hung up before anything was said.".into(),
             (Some("no-answer" | "busy" | "failed" | "canceled"), _) => {
                 "They didn't pick up.".into()
@@ -3306,16 +3333,19 @@ impl Host {
         ))
     }
 
-    /// How often `number` has rung as a stranger with this call, for the note about it; empty for
-    /// its first call and for a caller who hides their number.
-    fn rung_before(&self, number: &str) -> String {
-        if !number.starts_with('+') {
-            return String::new();
+    /// The note about a stranger's call: who rang, how often, and what becomes of such a call.
+    fn stranger_rang(&self, number: &str) -> String {
+        const TOLD: &str = "Strangers don't start a turn. Unless they hang up first, they hear who \
+                            this is and that you can't take their call";
+        if hides_number(number) {
+            return format!("a stranger whose number doesn't show rang. {TOLD}");
         }
-        match self.inner.store.stranger_calls(number) {
-            Ok(0) | Err(_) => String::new(),
-            Ok(before) => format!(" ({} calls from this number so far)", before + 1),
-        }
+        let before = self.inner.store.stranger_calls(number).unwrap_or(0);
+        let often = match before {
+            0 => String::new(),
+            _ => format!(" ({} calls from this number so far)", before + 1),
+        };
+        format!("a stranger, {number}, rang{often}. {TOLD}")
     }
 
     /// Settles a stranger's message without a turn: no model, media, control or approval sees
@@ -3331,6 +3361,7 @@ impl Host {
                 "nothing proves that address wrote it, so it can't be let in"
             }
             Some(_) => "`mail_sender` lets them in or turns them away",
+            None if call && hides_number(who) => "nothing lets in a caller whose number doesn't show",
             None => "a friend record of acquaintance or above lets them in",
         };
         let told = match unchecked {
@@ -3338,11 +3369,7 @@ impl Host {
                 "{who} wrote and got no turn, because checking whether they are a colleague \
                  failed ({why}). They may be one"
             ),
-            None if call => format!(
-                "a stranger, {who}, rang{}. Strangers don't start a turn: they hear who this is \
-                 and that you can't take their call",
-                self.rung_before(who)
-            ),
+            None if call => self.stranger_rang(who),
             None => format!("a stranger, {who}, wrote, and strangers don't start a turn"),
         };
         let note = json!({

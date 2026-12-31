@@ -316,7 +316,8 @@ pub struct CallMade {
     pub purpose: String,
     /// How it went, as the voice sense said it; `None` when nobody knows.
     pub outcome: Option<String>,
-    pub call_id: Option<String>,
+    /// The conversation it became, when they or their voicemail picked up.
+    pub session: Option<String>,
     pub at_ms: u64,
 }
 
@@ -2254,29 +2255,53 @@ impl ArcStore {
         })
     }
 
-    /// The newest call the agent made to the number `to` since `since_ms`. One that never rang is
-    /// cleared from the journal, so it isn't one.
-    pub fn last_call_to(&self, to: &str, since_ms: u64) -> Result<Option<CallMade>> {
+    /// The newest call the agent made to the number `to` in the `within_ms` before the call `ring`
+    /// from it came in, or before `now_ms` when nothing of that call is journaled yet. One that
+    /// never rang is cleared from the journal, so it isn't one.
+    pub fn call_before(
+        &self,
+        to: &str,
+        ring: &str,
+        now_ms: u64,
+        within_ms: u64,
+    ) -> Result<Option<CallMade>> {
         self.read_transaction(|tx| {
             Ok(tx
                 .conn()
                 .query_row(
-                    "SELECT coalesce(json_extract(p.payload, '$.purpose'), ''),
-                       json_extract(j.receipt, '$.outcome'), json_extract(j.receipt, '$.call_id'),
+                    "WITH rang(at_ms) AS (SELECT coalesce(
+                       (SELECT received_at_ms FROM inbound_journal
+                        WHERE transport = 'voice_pstn'
+                          AND json_extract(payload, '$.params.conversation_id') = ?2
+                        ORDER BY seq LIMIT 1), ?3))
+                     SELECT coalesce(json_extract(p.payload, '$.purpose'), ''),
+                       json_extract(j.receipt, '$.outcome'),
+                       (SELECT json_extract(i.payload, '$.params.conversation_id')
+                        FROM inbound_journal i
+                        WHERE i.transport = 'voice_pstn' AND i.received_at_ms >= j.attempted_at_ms
+                          AND json_extract(i.payload, '$.params.sender_external_id') = ?1
+                          AND json_extract(i.payload, '$.params.transport_meta.direction')
+                            = 'outbound'
+                        ORDER BY i.seq LIMIT 1),
                        j.attempted_at_ms
-                     FROM side_effect_journal j
+                     FROM rang CROSS JOIN side_effect_journal j
                      LEFT JOIN side_effect_payloads p USING (idempotency_key)
                      WHERE j.action = 'voice_call' AND j.status <> 'cleared'
-                       AND j.attempted_at_ms >= ?2
+                       AND j.attempted_at_ms BETWEEN rang.at_ms - ?4 AND rang.at_ms
                        AND coalesce(json_extract(p.payload, '$.to'),
                          json_extract(j.receipt, '$.to')) = ?1
                      ORDER BY j.attempted_at_ms DESC LIMIT 1",
-                    params![to, to_i64(since_ms, "since_ms")?],
+                    params![
+                        to,
+                        ring,
+                        to_i64(now_ms, "now_ms")?,
+                        to_i64(within_ms, "within_ms")?
+                    ],
                     |r| {
                         Ok(CallMade {
                             purpose: r.get(0)?,
                             outcome: r.get(1)?,
-                            call_id: r.get(2)?,
+                            session: r.get(2)?,
                             at_ms: r.get(3)?,
                         })
                     },
