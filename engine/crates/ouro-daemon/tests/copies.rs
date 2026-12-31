@@ -966,11 +966,13 @@ fn pausing_a_habit_on_one_copy_pauses_all_live_copies_before_their_next_run() {
     second.copies.beat();
     first.copies.beat();
     let daemon = Arc::clone(&first.daemon);
+    let deadline = ouro_arc::format_iso8601_utc(w.clock.now_ms() + MINUTE);
+    let until_pause = deadline.clone();
     let pause = std::thread::spawn(move || {
         tool_by(
             &daemon,
             "tune_habit",
-            &json!({"id": "pulse", "status": "paused"}),
+            &json!({"id": "pulse", "status": "paused", "pause_reason": "Wait for Pat", "pause_until": until_pause}),
         )
     });
     let until = std::time::Instant::now() + Duration::from_secs(120);
@@ -998,9 +1000,12 @@ fn pausing_a_habit_on_one_copy_pauses_all_live_copies_before_their_next_run() {
             "{}",
             copy.machine
         );
+        assert_eq!(habit.body["frontmatter"]["pause_reason"], "Wait for Pat");
+        assert_eq!(habit.body["frontmatter"]["pause_until"], deadline);
     }
 
     w.pass(2 * 60 * MINUTE, &up);
+    assert_eq!(total(&up, "habit `pulse` back on?"), 1);
     for copy in up {
         assert!(
             copy.store.latest_habit_receipt("pulse").unwrap().is_none(),
@@ -1129,7 +1134,7 @@ fn concurrent_habit_status_changes_converge_on_both_copies() {
         tool_by(
             &first_daemon,
             "tune_habit",
-            &json!({"id": "pulse", "status": "paused"}),
+            &json!({"id": "pulse", "status": "paused", "pause_reason": "Replaced", "pause_until": "permanent"}),
         )
     });
     let resume = std::thread::spawn(move || {
@@ -1170,6 +1175,12 @@ fn concurrent_habit_status_changes_converge_on_both_copies() {
         first_habit.body["frontmatter"]["_ouro_status_revision"],
         second_habit.body["frontmatter"]["_ouro_status_revision"]
     );
+    for key in ["pause_reason", "pause_until", "review_at"] {
+        assert_eq!(
+            first_habit.body["frontmatter"][key],
+            second_habit.body["frontmatter"][key]
+        );
+    }
 }
 
 #[test]
@@ -2017,6 +2028,118 @@ fn a_good_morning_sent_meanwhile_does_not_swallow_the_answer() {
     w.pass_for_chats(4 * MINUTE, &[&a, &b]);
     assert_eq!(total(&[&a, &b], "question one"), 1);
     assert_eq!(a.sent() + b.sent(), 1);
+}
+
+#[test]
+fn a_question_imported_mid_pass_does_not_reserve_the_next_reminders_turn() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    for copy in [&a, &b] {
+        std::fs::write(
+            w.root(copy.machine).join("habits/errand.md"),
+            "---\nstatus: paused\nmachine: mini\npause_reason: Hold\npause_until: 2026-12-10T08:00:00Z\n---\nStay asleep.\n",
+        ).unwrap();
+    }
+    assert!(b.scheduler.tick().errors.is_empty());
+    let question = b.store.list_scheduled_tasks().unwrap().remove(0);
+    w.clock.advance(15 * SECOND);
+    b.copies.beat();
+    a.copies.beat();
+    a.remind("post", w.clock.now_ms());
+    assert!(a.store.get_scheduled_task(&question.id).unwrap().is_none());
+    let report = a.scheduler.tick();
+    assert_eq!(report.tasks_ran, ["post"], "{report:?}");
+    let imported = a.store.get_scheduled_task(&question.id).unwrap().unwrap();
+    assert_eq!(imported.body.created_at_ms, question.created_at_ms);
+    assert_eq!(a.asked("habit `errand` back on?"), 0);
+    w.pass(2 * MINUTE, &[&a, &b]);
+    assert_eq!(a.asked("habit `errand` back on?"), 1);
+    assert_eq!(b.asked("habit `errand` back on?"), 0);
+}
+
+#[test]
+fn a_pause_question_can_reach_its_machine_before_the_habit_file() {
+    let w = World::new();
+    let pause = "---\nstatus: paused\nmachine: studio\npause_reason: Hold\npause_until: 2026-12-10T08:00:00Z\n---\nRun the errand.\n";
+    let file = |machine| w.root(machine).join("habits/errand.md");
+    std::fs::write(file("mini"), pause).unwrap();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let both = [&a, &b];
+    let question = "habit `errand` back on?";
+
+    // Exchange task notes while the habit file is still on the first machine only.
+    a.remind("later", T0 + 30 * MINUTE);
+    w.pass(2 * MINUTE, &both);
+    assert!(b.store.get_scheduled_task("later").unwrap().is_some());
+    assert_eq!(total(&both, question), 0);
+
+    std::fs::write(file("studio"), pause).unwrap();
+    w.pass(3 * MINUTE, &both);
+    assert_eq!(total(&both, question), 1);
+    assert_eq!(b.asked(question), 1);
+    assert_eq!(total(&both, "Run the errand."), 0);
+    for copy in both {
+        assert_eq!(std::fs::read_to_string(file(copy.machine)).unwrap(), pause);
+    }
+}
+
+#[test]
+fn a_copied_database_without_the_habit_file_cannot_retire_the_original_question() {
+    copied_pause_question(false);
+    copied_pause_question(true);
+}
+
+fn copied_pause_question(on_studio: bool) {
+    let w = World::new();
+    let home = if on_studio { "machine: studio\n" } else { "" };
+    let pause = format!(
+        "---\nstatus: paused\n{home}pause_reason: Hold\npause_until: 2026-12-10T08:00:00Z\n---\nRun the errand.\n"
+    );
+    std::fs::write(w.root("mini").join("habits/errand.md"), &pause).unwrap();
+    let a = w.start("mini");
+    assert!(a.scheduler.tick().errors.is_empty());
+    let task = a.store.list_scheduled_tasks().unwrap().remove(0);
+    let session = format!("scheduled:{}", task.id);
+    let key = format!("{session}:{}", task.next_run_ms.unwrap());
+    w.copy_database();
+    let b = w.start("studio");
+    if !on_studio {
+        cut_off_in(&b.store, &session, &key, T0);
+    }
+    let backup = || b.store.get_scheduled_task(&task.id).unwrap().unwrap().body;
+    // Restoring assigns an unpinned task to the original machine. Let that machine
+    // go quiet so the backup actually takes over before the habit file arrives.
+    a.copies.beat();
+    w.pass(5 * MINUTE, &[&b]);
+    let question = "habit `errand` back on?";
+    assert_eq!(total(&[&a, &b], question), 0);
+    let waiting = backup();
+    assert!(
+        !waiting.enabled && waiting.next_run_ms.is_some(),
+        "{waiting:?}"
+    );
+    #[cfg(unix)]
+    {
+        let listed = tool_on(&b, "list_scheduled_tasks", json!({})).unwrap();
+        assert!(!listed["scheduled_tasks"].to_string().contains(&task.id));
+    }
+    if on_studio {
+        std::fs::write(w.root("studio").join("habits/errand.md"), &pause).unwrap();
+    } else {
+        assert_eq!(b.store.cut_off_turns(&session).unwrap(), [(key, T0)]);
+        w.pass(3 * MINUTE, &[&a, &b]);
+        assert_eq!(a.asked(question), 1);
+        // The file arrives after the completed turn has aged out of the copies' notes.
+        w.clock.advance(26 * 60 * MINUTE);
+        w.pass(3 * MINUTE, &[&a, &b]);
+        assert_eq!(backup().status, "completed");
+        std::fs::write(w.root("studio").join("habits/errand.md"), &pause).unwrap();
+    }
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], question), 1);
+    assert_eq!(b.asked(question), usize::from(on_studio));
+    assert_eq!(total(&[&a, &b], "Run the errand."), 0);
 }
 
 #[test]
