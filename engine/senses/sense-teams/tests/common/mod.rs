@@ -91,6 +91,7 @@ struct Scripted {
     status: u16,
     retry_after: Option<u64>,
     body: Option<String>,
+    only_stream: bool,
 }
 
 /// Run once Teams has taken the numbered request, whose answer is then lost.
@@ -176,6 +177,7 @@ pub struct Fake {
     get_script: Arc<Mutex<VecDeque<u16>>>,
     files: ServedFiles,
     lost: LostAnswer,
+    lost_stream: LostAnswer,
     stop: Arc<AtomicBool>,
 }
 
@@ -199,6 +201,8 @@ impl Fake {
         let ids = AtomicU64::new(1);
         let lost: LostAnswer = Arc::default();
         let losing = Arc::clone(&lost);
+        let lost_stream: LostAnswer = Arc::default();
+        let losing_stream = Arc::clone(&lost_stream);
         let shown = Arc::clone(&chat);
         std::thread::spawn(move || {
             while !st.load(Ordering::SeqCst) {
@@ -242,7 +246,20 @@ impl Fake {
                     body: serde_json::from_str(&body).unwrap_or(Value::Null),
                 };
                 r.lock().unwrap().push(request.clone());
-                let scripted = s.lock().unwrap().pop_front();
+                let is_stream = request.body["entities"].as_array().is_some_and(|entities| {
+                    entities.iter().any(|entity| entity["type"] == "streaminfo")
+                });
+                let scripted = {
+                    let mut script = s.lock().unwrap();
+                    if script
+                        .front()
+                        .is_some_and(|item| item.only_stream && !is_stream)
+                    {
+                        None
+                    } else {
+                        script.pop_front()
+                    }
+                };
                 let response = match scripted {
                     Some(sc) if sc.status >= 400 => {
                         let mut resp =
@@ -267,6 +284,11 @@ impl Fake {
                         }
                     }
                 };
+                let losing = if is_stream && losing_stream.lock().unwrap().is_some() {
+                    &losing_stream
+                } else {
+                    &losing
+                };
                 let next = losing.lock().unwrap().take();
                 let response = match next {
                     Some((1, then)) => {
@@ -290,6 +312,7 @@ impl Fake {
             get_script,
             files,
             lost,
+            lost_stream,
             stop,
         }
     }
@@ -299,12 +322,26 @@ impl Fake {
         *self.lost.lock().unwrap() = Some((n, Box::new(then)));
     }
 
+    pub fn lose_stream_answer(&self) {
+        *self.lost_stream.lock().unwrap() = Some((1, Box::new(|| {})));
+    }
+
+    pub fn fail_next_stream(&self, status: u16) {
+        self.script.lock().unwrap().push_back(Scripted {
+            status,
+            retry_after: None,
+            body: None,
+            only_stream: true,
+        });
+    }
+
     /// The next POST/PUT answers with this status instead of success.
     pub fn fail_next(&self, status: u16, retry_after: Option<u64>) {
         self.script.lock().unwrap().push_back(Scripted {
             status,
             retry_after,
             body: None,
+            only_stream: false,
         });
     }
 
@@ -314,6 +351,7 @@ impl Fake {
             status,
             retry_after,
             body: Some(body.into()),
+            only_stream: false,
         });
     }
 

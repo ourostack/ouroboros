@@ -1356,6 +1356,7 @@ impl DaemonTools {
         let goes = goes.as_deref().unwrap_or(text);
         if attachments.is_empty()
             && !tried
+            && !host.has_turn_answer(sense, conversation_id, goes)
             && !host
                 .was_handed(sense, &idempotency_key)
                 .map_err(|e| e.to_string())?
@@ -1386,6 +1387,7 @@ impl DaemonTools {
             // The turn there would say it, and nothing checks a turn's own words against this.
             if sense == IMESSAGE_SENSE
                 && !tried
+                && !host.has_turn_answer(sense, conversation_id, goes)
                 && let Some(why) = host.unsettled_repeat(conversation_id, to.in_reply_to, goes)?
             {
                 return Err(why);
@@ -1407,54 +1409,68 @@ impl DaemonTools {
                 return Ok(handed_over(sense, conversation_id, note));
             }
         }
-        let sent = self
-            .recorder()
-            .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
-                // An approval continuation may not have saved this step yet. Its
-                // cancellation fence still shares the answering turn's mailbox.
-                if sense == IMESSAGE_SENSE
-                    && made_here
-                    && ctx.subagent_depth == 0
-                    && let Some(turn) = host.mailbox_turn(cancel)
-                {
-                    host.store()
-                        .bind_imessage_turn(&turn, &idempotency_key)
-                        .map_err(|e| {
-                            format!("could not save the iMessage turn before sending: {e}")
-                        })?;
-                }
-                let (message_id, replayed) = host.send_proactive_with_receipt(
-                    sense,
-                    conversation_id,
-                    to.in_reply_to,
-                    goes,
-                    &attachments,
-                    &idempotency_key,
-                )?;
-                Ok(Sent {
-                    said: sent_text(
-                        text,
-                        if text_only(sense, &message_id) {
-                            &[]
-                        } else {
-                            &attachments
-                        },
-                    ),
-                    message_id,
-                    replayed,
-                })
-            })
-            .map_err(|error| {
-                // Only when it certainly didn't go out: "carry on another way" after a send that
-                // may have would send it twice.
-                let never_tried = !host.is_connected(sense)
-                    && matches!(host.store().get_side_effect(&idempotency_key), Ok(None));
-                if never_tried {
-                    harness_gap(error)
-                } else {
-                    error
-                }
-            })?;
+        if attachments.is_empty() && made_here {
+            host.reserve_turn_answer(
+                sense,
+                conversation_id,
+                &Handed {
+                    from: &ctx.session_id,
+                    text: goes,
+                    in_reply_to: to.in_reply_to,
+                    key: &idempotency_key,
+                },
+                cancel,
+            )?;
+        }
+        let sent =
+            self.recorder()
+                .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
+                    // An approval continuation may not have saved this step yet. Its
+                    // cancellation fence still shares the answering turn's mailbox.
+                    if sense == IMESSAGE_SENSE
+                        && made_here
+                        && ctx.subagent_depth == 0
+                        && let Some(turn) = host.mailbox_turn(cancel)
+                    {
+                        host.store()
+                            .bind_imessage_turn(&turn, &idempotency_key)
+                            .map_err(|e| {
+                                format!("could not save the iMessage turn before sending: {e}")
+                            })?;
+                    }
+                    let (message_id, replayed) = host.send_proactive_with_receipt(
+                        sense,
+                        conversation_id,
+                        to.in_reply_to,
+                        goes,
+                        &attachments,
+                        &idempotency_key,
+                    )?;
+                    Ok(Sent {
+                        said: sent_text(
+                            text,
+                            if text_only(sense, &message_id) {
+                                &[]
+                            } else {
+                                &attachments
+                            },
+                        ),
+                        message_id,
+                        replayed,
+                    })
+                });
+        host.finish_direct_answer(sense, conversation_id, &idempotency_key);
+        let sent = sent.map_err(|error| {
+            // Only when it certainly didn't go out: "carry on another way" after a send that
+            // may have would send it twice.
+            let never_tried = !host.is_connected(sense)
+                && matches!(host.store().get_side_effect(&idempotency_key), Ok(None));
+            if never_tried {
+                harness_gap(error)
+            } else {
+                error
+            }
+        })?;
         if !sent.replayed
             && sent.record == SessionRecord::SkippedCurrentSession
             && !text.trim().is_empty()
