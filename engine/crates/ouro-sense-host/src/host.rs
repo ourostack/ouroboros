@@ -6372,6 +6372,8 @@ impl Host {
         let reason = failure_detail(&self.inner.config.redactor, reason);
         let next = if params.transport == "imessage" {
             owed::CHECK_IMESSAGE
+        } else if partial && !sure {
+            "Check the chat, then send only what isn't there."
         } else if partial {
             "If it still matters, send only what didn't arrive."
         } else {

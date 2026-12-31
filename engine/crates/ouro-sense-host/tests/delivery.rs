@@ -370,7 +370,7 @@ fn an_answer_that_may_already_be_there_is_not_sent_again_and_the_agent_hears_so(
     assert!(
         turns[1..].iter().any(|t| {
             t.contains("may not have fully arrived (Only the first 1 of 3")
-                && t.contains("send only what didn't arrive")
+                && t.contains("Check the chat, then send only what isn't there")
                 && !t.contains("say it again")
         }),
         "{turns:#?}"
