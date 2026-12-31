@@ -5,8 +5,8 @@ use crate::copilot::is_sign_in_turned_away;
 use crate::retry::is_retryable;
 use crate::wire::{prime_stream, retry_after_hint_ms};
 use ouro_core::exec::{
-    Alive, AnsweredBy, CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StandIn,
+    Alive, AnsweredBy, BackupOutage, CancelToken, Clock, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, StandIn,
 };
 use ouro_core::message::{ContentBlock, Message, Role};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -72,8 +72,17 @@ fn decisive(out: &[(String, ModelError)], partway: bool) -> Option<ModelError> {
 
 /// Adds what the turn wants its backup model told to the end of the message it answers.
 fn tell_backup(req: &mut ModelRequest, entry: &FailoverEntry, out: &[(String, ModelError)]) {
+    let inherited = req
+        .fallback
+        .as_ref()
+        .and_then(|fallback| fallback.backup_outage.as_ref())
+        .filter(|outage| outage.backup == entry.name());
+    let out = inherited.map_or(out, |outage| outage.out.as_slice());
+    if out.is_empty() {
+        return;
+    }
     let stand_in = StandIn {
-        backup: &entry.name(),
+        backup: &format!("{}/{}", entry.provider, req.asked_model()),
         out,
     };
     let teller = req.on_backup.as_ref();
@@ -84,6 +93,23 @@ fn tell_backup(req: &mut ModelRequest, entry: &FailoverEntry, out: &[(String, Mo
         Some(last) if last.role == Role::User => last.content.push(ContentBlock::text(line)),
         _ => req.messages.push(Message::user_text(line)),
     }
+}
+
+/// Keep facts with the returned metadata, not on the chain or another concurrent request.
+fn with_backup_outage(
+    mut error: ModelError,
+    entry: &FailoverEntry,
+    out: &[(String, ModelError)],
+) -> ModelError {
+    if let ModelError::RefusedForNow { fallback, .. } = &mut error
+        && !out.is_empty()
+    {
+        fallback.backup_outage = Some(Arc::new(BackupOutage {
+            backup: entry.name(),
+            out: out.to_vec(),
+        }));
+    }
+    error
 }
 
 /// One recorded switch, kept so callers can tell the owner it happened.
@@ -331,7 +357,7 @@ impl FailoverStream {
                         .record(entry, self.state.after(next_idx, &req), &e, true, asked);
                     self.out.push((entry.name(), e));
                 }
-                Err(other) => return Err(other),
+                Err(other) => return Err(with_backup_outage(other, entry, &self.out)),
             }
         }
         Err(decisive(&self.out, true).unwrap_or(initial_err))
@@ -380,7 +406,11 @@ impl Iterator for FailoverStream {
                 Some(Err(e)) => {
                     self.done = true;
                     if !next_may_answer(&e) {
-                        return Some(Err(e));
+                        return Some(Err(with_backup_outage(
+                            e,
+                            &self.state.entries[self.index],
+                            &self.out,
+                        )));
                     }
                     let entry = &self.state.entries[self.index];
                     let e = entry.failed_with(e);
@@ -423,9 +453,7 @@ impl ModelExecutor for FailoverChain {
                 skipped.get_or_insert(why);
                 continue;
             }
-            if !out.is_empty() {
-                tell_backup(&mut req, entry, &out);
-            }
+            tell_backup(&mut req, entry, &out);
             cancel.asks_model(req.asked_model());
             let asked = Some(self.state.clock.now_ms());
             if i > 0 {
@@ -456,11 +484,71 @@ impl ModelExecutor for FailoverChain {
                         .record(entry, self.state.after(i, &req), &e, false, asked);
                     out.push((entry.name(), e));
                 }
-                Err(other) => return Err(other),
+                Err(other) => return Err(with_backup_outage(other, entry, &out)),
             }
         }
         Err(decisive(&out, request.partway)
             .or(skipped)
             .unwrap_or_else(|| ModelError::Invalid("failover chain has no entries".into())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ouro_core::ModelFallback;
+
+    #[test]
+    fn outage_facts_decorate_only_fabricated_fallback_metadata_without_observing_it() {
+        struct NeverCalled;
+        impl ModelExecutor for NeverCalled {
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                _: &CancelToken,
+            ) -> Result<ModelStream, ModelError> {
+                panic!("metadata decoration must not execute a request");
+            }
+        }
+        let entry = FailoverEntry::new("outward", "secondary", "newer", Arc::new(NeverCalled));
+        let error = ModelError::RefusedForNow {
+            category: "synthetic".into(),
+            fallback: ModelFallback {
+                from: "newer".into(),
+                to: "older".into(),
+                answered: false,
+                backup_outage: None,
+            },
+        };
+        assert_eq!(with_backup_outage(error.clone(), &entry, &[]), error);
+        let out = vec![(
+            "primary/main".into(),
+            ModelError::Unreachable("fabricated outage".into()),
+        )];
+        let decorated = with_backup_outage(error.clone(), &entry, &out);
+        let ModelError::RefusedForNow { category, fallback } = decorated else {
+            panic!("the existing decision must be preserved");
+        };
+        assert_eq!(category, "synthetic");
+        assert_eq!(
+            (&*fallback.from, &*fallback.to, fallback.answered),
+            ("newer", "older", false)
+        );
+        assert_eq!(
+            fallback.backup_outage,
+            Some(Arc::new(BackupOutage {
+                backup: "secondary/newer".into(),
+                out: out.clone(),
+            }))
+        );
+        assert_eq!(with_backup_outage(error.clone(), &entry, &[]), error);
+        for error in [
+            ModelError::Refused("synthetic".into()),
+            ModelError::InvalidRequest("synthetic".into()),
+            ModelError::Cancelled,
+            out[0].1.clone(),
+        ] {
+            assert_eq!(with_backup_outage(error.clone(), &entry, &out), error);
+        }
     }
 }

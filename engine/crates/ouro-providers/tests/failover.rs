@@ -239,6 +239,7 @@ fn a_blocked_turns_older_model_is_not_replaced_by_the_next_provider() {
         from: "m1".into(),
         to: "m0".into(),
         answered: false,
+        backup_outage: None,
     });
     assert!(matches!(fail(&c, &request), ModelError::QuotaExhausted(_)));
     assert_eq!((a.calls(), b.calls()), (1, 0));
@@ -499,10 +500,144 @@ fn an_older_models_answer_does_not_say_the_main_one_is_back() {
             from: blocked.into(),
             to: "m0".into(),
             answered: false,
+            backup_outage: None,
         });
         assert_eq!(text_of(&events(&chain, &request)), "older");
         assert_eq!((a.calls(), b.calls()), asked);
         assert!(teller.0.lock().unwrap().is_empty(), "{blocked}");
+    }
+}
+
+#[test]
+fn fabricated_fallback_metadata_keeps_the_outage_and_names_the_older_responder() {
+    let main = Scripted::new(vec![]);
+    let backup = Scripted::new(vec![Scripted::ok("synthetic answer")]);
+    let (chain, _) = chain(vec![
+        entry("primary", "main", &main),
+        entry("secondary", "newer", &backup),
+    ]);
+    let teller = Arc::new(Teller::default());
+    let mut request = req("main");
+    request.on_backup = Some(BackupTeller(teller.clone()));
+    request.fallback = Some(ouro_core::ModelFallback {
+        from: "newer".into(),
+        to: "older".into(),
+        answered: false,
+        backup_outage: Some(Arc::new(ouro_core::BackupOutage {
+            backup: "secondary/newer".into(),
+            out: vec![(
+                "primary/main".into(),
+                ModelError::Unreachable("fabricated outage".into()),
+            )],
+        })),
+    });
+    let original = request.clone();
+    assert_eq!(text_of(&events(&chain, &request)), "synthetic answer");
+    assert_eq!((main.calls(), backup.calls()), (0, 1));
+    let heard = backup.heard.lock().unwrap().concat();
+    assert!(
+        heard.contains("<secondary/older for primary/main>"),
+        "{heard}"
+    );
+    assert_eq!(heard.matches("<secondary/").count(), 1);
+    assert_eq!(request, original);
+    assert!(teller.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn fabricated_error_metadata_retains_outages_at_open_stream_and_continuation() {
+    let down = ModelError::Unreachable("fabricated outage".into());
+    let metadata = ModelError::RefusedForNow {
+        category: "synthetic".into(),
+        fallback: ouro_core::ModelFallback {
+            from: "newer".into(),
+            to: "older".into(),
+            answered: false,
+            backup_outage: None,
+        },
+    };
+    let part_then = |error| {
+        Ok(vec![
+            Ok(ModelEvent::TextDelta("synthetic".into())),
+            Err(error),
+        ])
+    };
+    for (first, second) in [
+        (Err(down.clone()), Err(metadata.clone())),
+        (Err(down.clone()), part_then(metadata.clone())),
+        (part_then(down.clone()), Err(metadata.clone())),
+    ] {
+        let main = Scripted::new(vec![first]);
+        let backup = Scripted::new(vec![second]);
+        let (chain, _) = chain(vec![
+            entry("primary", "main", &main),
+            entry("secondary", "newer", &backup),
+        ]);
+        let error = fail(&chain, &req("main"));
+        let ModelError::RefusedForNow { category, fallback } = error else {
+            panic!("expected fabricated metadata");
+        };
+        assert_eq!(category, "synthetic");
+        assert_eq!(
+            (&*fallback.from, &*fallback.to, fallback.answered),
+            ("newer", "older", false)
+        );
+        assert_eq!(
+            fallback.backup_outage.unwrap().as_ref(),
+            &ouro_core::BackupOutage {
+                backup: "secondary/newer".into(),
+                out: vec![("primary/main".into(), down.clone())],
+            }
+        );
+        assert_eq!((main.calls(), backup.calls()), (1, 1));
+    }
+}
+
+#[test]
+fn fabricated_outage_metadata_is_request_local_and_does_not_change_fallback_rules() {
+    let outage = Arc::new(ouro_core::BackupOutage {
+        backup: "secondary/newer".into(),
+        out: vec![(
+            "primary/main".into(),
+            ModelError::Unavailable("synthetic".into()),
+        )],
+    });
+    for (provider, snapshot, answered, told) in [
+        ("secondary", Some(outage.clone()), false, true),
+        ("secondary", Some(outage.clone()), true, true),
+        ("other", Some(outage.clone()), false, false),
+        ("secondary", None, false, false),
+    ] {
+        let model = Scripted::new(vec![Scripted::ok("synthetic answer")]);
+        let (chain, _) = chain(vec![entry(provider, "newer", &model)]);
+        let mut request = req("newer");
+        request.on_backup = Some(BackupTeller(Arc::new(Teller::default())));
+        request.fallback = Some(ouro_core::ModelFallback {
+            from: "newer".into(),
+            to: "older".into(),
+            answered,
+            backup_outage: snapshot,
+        });
+        let fallback = request.fallback.as_ref().unwrap();
+        assert_eq!(
+            fallback.label(),
+            "[Answered by Older, because a safety check stopped Newer.]"
+        );
+        assert!(request.may_ask("newer").is_ok());
+        assert!(request.may_ask("different").is_err());
+        let saved = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            saved["fallback"],
+            json!({
+                "from": "newer", "to": "older", "answered": answered,
+            })
+        );
+        let restored: ModelRequest = serde_json::from_value(saved).unwrap();
+        assert!(restored.fallback.unwrap().backup_outage.is_none());
+        events(&chain, &request);
+        let heard = model.heard.lock().unwrap().concat();
+        assert_eq!(heard.contains("<secondary/older for primary/main>"), told);
+        assert_eq!(heard.matches("<").count(), usize::from(told));
     }
 }
 

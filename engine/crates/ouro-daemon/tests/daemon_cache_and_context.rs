@@ -686,6 +686,7 @@ fn blocked() -> ModelError {
             from: "claude-opus-5.6".into(),
             to: "claude-opus-5".into(),
             answered: false,
+            backup_outage: None,
         },
     }
 }
