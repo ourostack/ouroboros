@@ -38,14 +38,16 @@ env:
 # Merge queue builds and pushes to main ask for ubuntu-26.04, the image ubuntu-latest is, by its own name. Runners are handed
 # out in a separate line for each name, so these don't wait behind pull requests: on 29 Dec, in the same 25 minutes, queue jobs
 # waited a median of 4 minutes and pushes, still in the pull requests' line, 15 (#3074). Keep pull requests off that name.
-# integration-eval-sandbox is the exception: it needs ubuntu-24.04, and pull requests use that too.
+# integration-eval-sandbox and changes are the exceptions: they use ubuntu-24.04, and pull requests use that too.
 jobs:
   # Most changes touch only engine/, and the 25 machines the tests below ask for then hold up everybody who waits for one. So
   # they're asked for only when something a TypeScript check reads has changed since main, which passed them.
+  # On ubuntu-24.04, because the tests now wait for this job, and few jobs ask for that name: on 31 December pull requests waited
+  # a median of 1 minute for one, and 11 for ubuntu-latest.
   changes:
     name: coverage changes
     if: github.event_name != 'schedule'
-    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       typescript: ${{ steps.look.outputs.typescript }}
@@ -68,16 +70,16 @@ jobs:
           fetch-depth: 0
 
       # In the merge queue the pull requests ahead count too: a pass here can land them all (#3074). On main and by hand
-      # everything runs.
+      # everything runs. The script comes from the base: a change to it can't decide that its own tests aren't needed.
       - name: What the TypeScript checks read
         id: look
         env:
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event_name == 'merge_group' && 'origin/main' || '' }}
         run: |
-          if [ -z "$BASE" ]; then
-            echo "typescript=true" | tee -a "$GITHUB_OUTPUT"
+          if [ -n "$BASE" ] && git show "$BASE:.github/scripts/typescript-checks.cjs" > "$RUNNER_TEMP/typescript-checks.cjs"; then
+            node "$RUNNER_TEMP/typescript-checks.cjs" changed "$BASE" | tee -a "$GITHUB_OUTPUT"
           else
-            node .github/scripts/typescript-checks.cjs changed "$BASE" | tee -a "$GITHUB_OUTPUT"
+            echo "typescript=true" | tee -a "$GITHUB_OUTPUT"
           fi
 
   # Fails in a minute or two on a release-metadata miss, a syntax error

@@ -25,7 +25,9 @@ const READ = [
 ]
 
 const git = (...args) => execFileSync("git", args, { encoding: "utf8", maxBuffer: 1 << 28 }).split("\0").filter(Boolean)
-const unread = (file) => UNREAD.test(file) && !READ.some((read) => (read.endsWith("/") ? file.startsWith(read) : file === read))
+// Vitest runs a file with such a name wherever it is.
+const TEST = /\.(?:test|spec)\.[cm]?[jt]sx?$/
+const unread = (file) => UNREAD.test(file) && !TEST.test(file) && !READ.some((read) => (read.endsWith("/") ? file.startsWith(read) : file === read))
 
 function changed(base, commit = "HEAD") {
   let files

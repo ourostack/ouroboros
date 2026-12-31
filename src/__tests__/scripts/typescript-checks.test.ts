@@ -57,6 +57,11 @@ describe("which changes the TypeScript checks can skip", { timeout: 30_000 }, ()
     expect(changed(base)).toBe("typescript=true")
   })
 
+  it("runs them for a test in the engine, which Vitest would pick up", () => {
+    commit({ "engine/tools/a.test.mjs": "a" })
+    expect(changed(base)).toBe("typescript=true")
+  })
+
   it("runs them when Git can't compare", () => {
     expect(changed("0000000000000000000000000000000000000001")).toBe("typescript=true")
   })

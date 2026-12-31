@@ -1,4 +1,6 @@
-import { readdirSync, readFileSync } from "fs"
+import { execFileSync } from "child_process"
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs"
+import { tmpdir } from "os"
 import { join } from "path"
 import { runInNewContext } from "vm"
 
@@ -42,6 +44,7 @@ describe("coverage workflow contract", () => {
       .flatMap(jobsIn)
       .filter(({ job }) => !job.includes(onlyOnPush.test(job) ? "runs-on: ubuntu-26.04\n" : queueAndMain))
     expect(outsideTheLine.map(({ name }) => name)).toEqual([
+      "coverage.yml changes", // others wait for it, and ubuntu-24.04 comes sooner
       "coverage.yml integration-eval-sandbox", // needs ubuntu-24.04
       "coverage.yml trust-canary", // runs only on the schedule
     ])
@@ -79,6 +82,44 @@ describe("coverage workflow contract", () => {
       expect(runs(job, undefined, { changes: "failure", ...all("skipped") })).toBe(true)
     }
     for (const name of ["prepass", "static-checks"]) expect(runs("coverage", "false", { "coverage-shard": "skipped", [name]: "failure" })).toBe(true)
+  })
+
+  it("lets no change to the script decide that its own tests aren't needed", () => {
+    const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "coverage.yml"), "utf8")
+    const step = workflow.split("      - name: What the TypeScript checks read\n")[1].split("        run: |\n")[1].split("\n\n")[0]
+    const dir = mkdtempSync(join(tmpdir(), "coverage-changes-"))
+    const repo = join(dir, "repo")
+    const scripts = join(repo, ".github", "scripts")
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: repo, stdio: "pipe" })
+    const commit = (file: string, text: string) => {
+      writeFileSync(join(repo, file), text)
+      git("add", "-A")
+      git("commit", "-qm", "c")
+    }
+    const says = (base: string) => {
+      const output = join(dir, "output")
+      writeFileSync(output, "")
+      execFileSync("bash", ["-eo", "pipefail", "-c", step], { cwd: repo, stdio: "pipe", env: { ...process.env, BASE: base, GITHUB_OUTPUT: output, RUNNER_TEMP: dir } })
+      return readFileSync(output, "utf8").trim()
+    }
+    try {
+      mkdirSync(join(repo, "engine"), { recursive: true })
+      mkdirSync(scripts, { recursive: true })
+      git("init", "-qb", "main")
+      commit("engine/a.rs", "a")
+      commit("engine/a.rs", "b")
+      // The base has no script yet, or there is no base, as on main.
+      expect(says("HEAD^1")).toBe("typescript=true")
+      expect(says("")).toBe("typescript=true")
+      copyFileSync(join(process.cwd(), ".github", "scripts", "typescript-checks.cjs"), join(scripts, "typescript-checks.cjs"))
+      commit("engine/a.rs", "c")
+      commit("engine/a.rs", "d")
+      expect(says("HEAD^1")).toBe("typescript=false")
+      commit(".github/scripts/typescript-checks.cjs", 'console.log("typescript=false")')
+      expect(says("HEAD^1")).toBe("typescript=true")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it("leaves out of every job it can skip the files whose change skips it", () => {
