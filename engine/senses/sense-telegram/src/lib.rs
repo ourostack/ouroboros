@@ -29,7 +29,7 @@ pub fn capabilities() -> Capabilities {
         typing: true,
         reactions: true,
         streaming_edits: true,
-        media_upload: false,
+        media_upload: true,
         voice_realtime: false,
         composed_ui: true,
         actions: vec![

@@ -2,24 +2,25 @@
 //! Markdown chunking, mobile formatting, throttled `editMessageText` streaming, typing
 //! keepalives, inline keyboard Composed UI, reactions, and channel actions.
 
-use crate::api::TelegramApi;
+use crate::api::{Place, TelegramApi, Upload, UploadAs};
 use crate::update::encode_approval_callback;
 use ouro_chat_sense::chunk::chunk_markdown;
+use ouro_chat_sense::files::{FileEnd, label, report};
 use ouro_chat_sense::format::mobile_format;
 use ouro_chat_sense::reaction::to_emoji;
 use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
 use ouro_chat_sense::typing::TypingKeepalive;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
-    ActionName, ActionRequest, ActionResult, ComposedUi, Decision, DeliveryReceipt, OutboundKind,
-    OutboundParams, ReactionParams, RpcError, SenseHandler, TypingParams, TypingState, UiStyle,
-    code, now_ms,
+    ActionName, ActionRequest, ActionResult, AttachmentRef, ComposedUi, Decision, DeliveryReceipt,
+    OutboundKind, OutboundParams, ReactionParams, RpcError, SenseHandler, TypingParams,
+    TypingState, UiStyle, code, media, now_ms,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -29,6 +30,11 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 const SETTLED_STREAM_RETENTION_MS: u64 = 600_000;
 /// Telegram's answer to an edit whose text is already on screen: nothing left to do.
 const NOT_MODIFIED: &str = "message is not modified";
+// 10 MB: Telegram 2026-12-30, the most its Bot API takes as a photo; documented
+const MAX_PHOTO_BYTES: usize = 10 * 1024 * 1024;
+// 55 s: #5533 2026-12-30, under the 60 s the host allows each file, so ours is the answer it
+// hears; a guess, not measured
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(55);
 
 #[derive(Debug, Clone)]
 pub struct OutboundConfig {
@@ -116,6 +122,15 @@ struct Stream {
     touched_ms: u64,
 }
 
+/// How far a message's files got, kept so the same send asked again goes on from there.
+#[derive(Clone, Default)]
+struct Files {
+    /// Each file done with: its message's id, or why it isn't there.
+    ends: Vec<Result<String, String>>,
+    /// Why the next file may or may not be there.
+    unanswered: Option<String>,
+}
+
 struct Typing {
     keep: TypingKeepalive,
     started_ms: u64,
@@ -128,6 +143,7 @@ pub struct TelegramHandler {
     shutdown: Arc<ShutdownSignal>,
     paused: AtomicBool,
     receipts: Mutex<BoundedMap<DeliveryReceipt>>,
+    files: Mutex<BoundedMap<Files>>,
     callbacks: Mutex<BoundedMap<(Decision, String, String)>>,
     streams: Mutex<HashMap<String, Arc<Mutex<Stream>>>>,
     typing: Mutex<HashMap<String, Typing>>,
@@ -147,6 +163,7 @@ impl TelegramHandler {
             shutdown,
             paused: AtomicBool::new(false),
             receipts: Mutex::new(BoundedMap::new(4096)),
+            files: Mutex::new(BoundedMap::new(4096)),
             callbacks: Mutex::new(BoundedMap::new(4096)),
             streams: Mutex::new(HashMap::new()),
             typing: Mutex::new(HashMap::new()),
@@ -179,7 +196,142 @@ impl TelegramHandler {
         r
     }
 
+    /// Sends the words, then each file under them as a message of its own.
     fn send_message(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        if p.attachments.is_empty() {
+            return self.send_words(p, &p.idempotency_key);
+        }
+        if p.text.trim().is_empty() && p.composed_ui.is_none() {
+            return self.send_files(p, None);
+        }
+        // An earlier try may have got the words there and no further.
+        let key = format!("{}:words", p.idempotency_key);
+        let there = lock(&self.receipts).get(&key).cloned();
+        let words = match there {
+            Some(words) => words,
+            None => self.send_words(p, &key).map_err(|mut e| {
+                e.message.push_str("; no file was tried");
+                e
+            })?,
+        };
+        self.send_files(p, Some(words))
+    }
+
+    /// Sends the files of `p`. A file Telegram refuses doesn't hold up the next one. When one
+    /// doesn't arrive the answer is an error that says what became of each.
+    fn send_files(
+        &self,
+        p: &OutboundParams,
+        words: Option<DeliveryReceipt>,
+    ) -> Result<DeliveryReceipt, RpcError> {
+        let key = &p.idempotency_key;
+        let mut done = lock(&self.files).get(key).cloned().unwrap_or_default();
+        let mut failed = None;
+        while done.unanswered.is_none() && done.ends.len() < p.attachments.len() {
+            let first = words.is_none() && !done.ends.iter().any(Result::is_ok);
+            let place = Place {
+                chat_id: &p.conversation_id,
+                thread: p.thread_id.as_deref(),
+                reply_to: p.in_reply_to.as_deref().filter(|_| first),
+            };
+            match self.send_file(place, &p.attachments[done.ends.len()]) {
+                Ok(id) => done.ends.push(Ok(id)),
+                Err(e) if e.code == code::TERMINAL => done.ends.push(Err(e.message)),
+                Err(e) if e.code == code::UNCONFIRMED => done.unanswered = Some(e.message),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+            lock(&self.files).insert(key, done.clone());
+        }
+        if done.unanswered.is_none() && failed.is_none() && done.ends.iter().all(Result::is_ok) {
+            let mut ids: Vec<String> = words
+                .into_iter()
+                .flat_map(|r| std::iter::once(r.external_message_id).chain(r.other_message_ids))
+                .chain(done.ends.into_iter().flatten())
+                .collect();
+            let first = ids.remove(0);
+            return Ok(self.record_receipts(key, &first, ids));
+        }
+        let code = match (&done.unanswered, &failed) {
+            (Some(_), _) => code::UNCONFIRMED,
+            (None, Some(e)) => e.code,
+            (None, None) => code::TERMINAL,
+        };
+        let next = match (&done.unanswered, &failed) {
+            (Some(why), _) => FileEnd::Unanswered(why.clone()),
+            (None, Some(e)) => FileEnd::Refused(e.message.clone()),
+            (None, None) => FileEnd::NotTried,
+        };
+        let files: Vec<(String, FileEnd)> = (p.attachments.iter().enumerate())
+            .map(|(i, a)| {
+                let end = match done.ends.get(i) {
+                    Some(Ok(_)) => FileEnd::Arrived,
+                    Some(Err(why)) => FileEnd::Refused(why.clone()),
+                    None if i == done.ends.len() => next.clone(),
+                    None => FileEnd::NotTried,
+                };
+                (label(a.name.as_deref(), i), end)
+            })
+            .collect();
+        let missing = files.iter().filter(|(_, e)| *e != FileEnd::Arrived).count();
+        self.telemetry.emit(
+            TelemetryEvent::new(
+                "sense_telegram",
+                "attachments_not_delivered",
+                Level::Warn,
+                now_ms(),
+            )
+            .attr("count", missing)
+            .attr("code", code),
+        );
+        let mut e = RpcError::new(code, report(words.is_some(), &files));
+        if words.is_some() || done.unanswered.is_some() || missing < files.len() {
+            e.data = Some(json!({"partial": true}));
+        }
+        Err(e)
+    }
+
+    /// One file as a message of its own: a picture as a photo, anything else as a document.
+    fn send_file(&self, place: Place<'_>, a: &AttachmentRef) -> Result<String, RpcError> {
+        let bytes = staged_bytes(a)
+            .ok_or_else(|| RpcError::new(code::TERMINAL, "the file couldn't be read"))?;
+        let mime = media::sniff_mime(&bytes).unwrap_or(&a.mime);
+        let name = match a.name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => name.to_string(),
+            _ => media::name_for_type("", mime),
+        };
+        let file = Upload {
+            name: &name,
+            mime,
+            bytes: &bytes,
+        };
+        let started = Instant::now();
+        // Telegram plays a GIF sent as a document and stills one sent as a photo.
+        let picture = mime.starts_with("image/") && mime != "image/gif";
+        if picture && bytes.len() <= MAX_PHOTO_BYTES {
+            match self
+                .api
+                .send_file(place, file, UploadAs::Photo, UPLOAD_TIMEOUT)
+            {
+                // Too long, too wide or a kind it won't draw: it still goes as a document.
+                Err(e) if e.code == code::TERMINAL => {}
+                sent => return sent,
+            }
+        }
+        let left = UPLOAD_TIMEOUT.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(RpcError::new(
+                code::RETRYABLE,
+                "there was no time left to send it as a document",
+            ));
+        }
+        self.api.send_file(place, file, UploadAs::Document, left)
+    }
+
+    /// Sends the text or card of `p`, its receipt kept under `key`.
+    fn send_words(&self, p: &OutboundParams, key: &str) -> Result<DeliveryReceipt, RpcError> {
         let (text, keyboard) = match &p.composed_ui {
             Some(ui) => self.draw(ui),
             None => (p.text.clone(), None),
@@ -208,7 +360,7 @@ impl TelegramHandler {
             )?);
         }
         let first = ids.remove(0);
-        Ok(self.record_receipts(&p.idempotency_key, &first, ids))
+        Ok(self.record_receipts(key, &first, ids))
     }
 
     fn stream_start(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
@@ -614,6 +766,14 @@ impl TelegramHandler {
     }
 }
 
+fn staged_bytes(a: &AttachmentRef) -> Option<Vec<u8>> {
+    let path = a.path.as_deref()?;
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
 fn render_ui_text(ui: &ComposedUi) -> String {
     let mut lines = vec![format!("**{}**", ui.title)];
     if !ui.body.trim().is_empty() {
@@ -644,13 +804,45 @@ mod tests {
 
     type Script = Arc<Mutex<VecDeque<(u16, Value)>>>;
 
-    /// A Bot API stand-in: `editMessageText` answers from a script (then succeeds), every
-    /// other method succeeds. Records each method called, with the text it carried.
+    /// A Bot API stand-in: `editMessageText` and uploads each answer from a script (then
+    /// succeed), every other method succeeds. Records each method called, with the text it carried.
     struct MockApi {
         url: String,
         calls: Arc<Mutex<Vec<(String, String)>>>,
         bodies: Arc<Mutex<Vec<(String, Value)>>>,
         edit_script: Script,
+        upload_script: Script,
+    }
+
+    /// Each byte as the character of the same number, so any bytes can be compared as text.
+    fn latin1(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| char::from(*b)).collect()
+    }
+
+    /// A multipart body's fields by name, a file as its name, type and bytes.
+    fn multipart(content_type: &str, body: &[u8]) -> Value {
+        let Some(boundary) = content_type.strip_prefix("multipart/form-data; boundary=") else {
+            return Value::Null;
+        };
+        let body = format!("\r\n{}", latin1(body));
+        let mut fields = serde_json::Map::new();
+        for part in body.split(&format!("\r\n--{boundary}")).skip(1) {
+            let Some((head, value)) = part.split_once("\r\n\r\n") else {
+                assert_eq!(part, "--\r\n", "the closing boundary");
+                continue;
+            };
+            let quoted: Vec<&str> = head.split('"').collect();
+            let value = match quoted.get(3) {
+                Some(file) => json!({
+                    "name": file,
+                    "type": head.split("Content-Type: ").nth(1),
+                    "bytes": value,
+                }),
+                None => json!(value),
+            };
+            fields.insert(quoted[1].into(), value);
+        }
+        Value::Object(fields)
     }
 
     impl MockApi {
@@ -660,22 +852,35 @@ mod tests {
             let calls = Arc::new(Mutex::new(Vec::new()));
             let bodies = Arc::new(Mutex::new(Vec::new()));
             let edit_script: Script = Arc::new(Mutex::new(VecDeque::new()));
+            let upload_script: Script = Arc::new(Mutex::new(VecDeque::new()));
             let (log, script) = (Arc::clone(&calls), Arc::clone(&edit_script));
+            let uploads = Arc::clone(&upload_script);
             let body_log = Arc::clone(&bodies);
             std::thread::spawn(move || {
+                let mut ids = 41..;
                 for mut req in server.incoming_requests() {
                     let method = req.url().rsplit('/').next().unwrap_or_default().to_string();
-                    let mut body = String::new();
-                    let _ = req.as_reader().read_to_string(&mut body);
-                    let sent: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let mut body = Vec::new();
+                    let _ = req.as_reader().read_to_end(&mut body);
+                    let content_type = (req.headers().iter())
+                        .find(|h| h.field.equiv("Content-Type"))
+                        .map(|h| h.value.to_string())
+                        .unwrap_or_default();
+                    let sent: Value = serde_json::from_slice(&body)
+                        .unwrap_or_else(|_| multipart(&content_type, &body));
                     let text = sent["text"].as_str().unwrap_or_default().to_string();
                     lock(&log).push((method.clone(), text));
                     lock(&body_log).push((method.clone(), sent));
-                    let scripted = (method == "editMessageText")
-                        .then(|| lock(&script).pop_front())
-                        .flatten();
+                    let scripted = match method.as_str() {
+                        "editMessageText" => lock(&script).pop_front(),
+                        "sendPhoto" | "sendDocument" => lock(&uploads).pop_front(),
+                        _ => None,
+                    };
                     let (status, reply) = scripted.unwrap_or_else(|| match method.as_str() {
-                        "sendMessage" => (200, json!({"ok": true, "result": {"message_id": 41}})),
+                        "sendMessage" | "sendPhoto" | "sendDocument" => (
+                            200,
+                            json!({"ok": true, "result": {"message_id": ids.next()}}),
+                        ),
                         _ => (200, json!({"ok": true, "result": true})),
                     });
                     let _ = req.respond(
@@ -689,6 +894,7 @@ mod tests {
                 calls,
                 bodies,
                 edit_script,
+                upload_script,
             }
         }
 
@@ -706,6 +912,19 @@ mod tests {
                 status,
                 json!({"ok": false, "error_code": status, "description": description}),
             ));
+        }
+
+        /// The next upload is refused.
+        fn fail_upload(&self, status: u16, description: &str) {
+            lock(&self.upload_script).push_back((
+                status,
+                json!({"ok": false, "error_code": status, "description": description}),
+            ));
+        }
+
+        /// Every method called, in order.
+        fn methods(&self) -> Vec<String> {
+            lock(&self.calls).iter().map(|(m, _)| m.clone()).collect()
         }
 
         fn count(&self, method: &str) -> usize {
@@ -980,6 +1199,190 @@ mod tests {
                 {"text": "Orca", "callback_data": "orca"},
                 {"text": "Ouro", "callback_data": "ouro"},
             ]])
+        );
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\xff pixels \r\n--";
+    const GIF: &[u8] = b"GIF89a frames";
+    const PDF: &[u8] = b"%PDF-1.7 \xfe\xff";
+
+    /// A message with `files` staged in `dir`, each under its own name.
+    fn with_files(
+        dir: &tempfile::TempDir,
+        key: &str,
+        text: &str,
+        files: &[(&str, &[u8])],
+    ) -> OutboundParams {
+        let mut p = params(OutboundKind::Message, key, "", text);
+        p.stream_id = None;
+        p.attachments = (files.iter().enumerate())
+            .map(|(i, (name, bytes))| {
+                let path = dir.path().join(format!("staged-{i}"));
+                std::fs::write(&path, bytes).unwrap();
+                AttachmentRef {
+                    handle: format!("h{i}"),
+                    mime: "application/octet-stream".into(),
+                    bytes: bytes.len() as u64,
+                    name: Some((*name).into()),
+                    path: Some(path.to_string_lossy().into_owned()),
+                }
+            })
+            .collect();
+        p
+    }
+
+    #[test]
+    fn the_words_go_first_then_a_picture_as_a_photo_and_the_rest_as_documents() {
+        assert!(crate::capabilities().media_upload, "or the host won't ask");
+        let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+        let (h, _) = handler(&api);
+        let mut p = with_files(
+            &dir,
+            "all",
+            "Here they are",
+            &[("cat.png", PNG), ("say \"hi\".gif", GIF), ("bill.pdf", PDF)],
+        );
+        p.thread_id = Some("9".into());
+        p.in_reply_to = Some("10".into());
+        let receipt = h.outbound(p.clone()).unwrap();
+        assert_eq!(receipt.external_message_id, "41");
+        assert_eq!(receipt.other_message_ids, ["42", "43", "44"]);
+        let file = |name: &str, mime: &str, bytes: &[u8]| json!({"name": name, "type": mime, "bytes": latin1(bytes)});
+        assert_eq!(
+            *lock(&api.bodies),
+            [
+                (
+                    "sendMessage".to_string(),
+                    json!({"chat_id": 500, "message_thread_id": 9, "text": "Here they are",
+                        "reply_parameters": {"message_id": 10}})
+                ),
+                (
+                    "sendPhoto".to_string(),
+                    json!({"chat_id": "500", "message_thread_id": "9",
+                        "photo": file("cat.png", "image/png", PNG)})
+                ),
+                (
+                    "sendDocument".to_string(),
+                    json!({"chat_id": "500", "message_thread_id": "9",
+                        "document": file("say 'hi'.gif", "image/gif", GIF)})
+                ),
+                (
+                    "sendDocument".to_string(),
+                    json!({"chat_id": "500", "message_thread_id": "9",
+                        "document": file("bill.pdf", "application/pdf", PDF)})
+                ),
+            ]
+        );
+        // The same send asked again is already done.
+        assert_eq!(h.outbound(p).unwrap(), receipt);
+        assert_eq!(api.methods().len(), 4);
+    }
+
+    #[test]
+    fn files_without_words_go_alone_and_only_the_first_quotes_the_message() {
+        let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+        let (h, _) = handler(&api);
+        let mut p = with_files(&dir, "bare", "", &[("a.pdf", PDF), ("b.pdf", PDF)]);
+        p.in_reply_to = Some("10".into());
+        let receipt = h.outbound(p).unwrap();
+        assert_eq!(receipt.external_message_id, "41");
+        assert_eq!(receipt.other_message_ids, ["42"]);
+        let quotes: Vec<Value> = (lock(&api.bodies).iter())
+            .map(|(_, b)| b["reply_parameters"].clone())
+            .collect();
+        assert_eq!(quotes, [json!("{\"message_id\":10}"), Value::Null]);
+    }
+
+    #[test]
+    fn a_picture_telegram_will_not_draw_goes_as_a_document() {
+        let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+        let (h, _) = handler(&api);
+        api.fail_upload(400, "Bad Request: PHOTO_INVALID_DIMENSIONS");
+        h.outbound(with_files(&dir, "long", "", &[("long.png", PNG)]))
+            .unwrap();
+        assert_eq!(api.methods(), ["sendPhoto", "sendDocument"]);
+        // One too big for a photo isn't tried as one.
+        let mut big = PNG.to_vec();
+        big.resize(MAX_PHOTO_BYTES + 1, 0);
+        h.outbound(with_files(&dir, "big", "", &[("big.png", &big)]))
+            .unwrap();
+        assert_eq!(api.methods(), ["sendPhoto", "sendDocument", "sendDocument"]);
+    }
+
+    #[test]
+    fn a_refused_file_takes_nothing_with_it_and_the_agent_hears_which() {
+        let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+        let (h, telemetry) = handler(&api);
+        let mut p = with_files(
+            &dir,
+            "some",
+            "Both",
+            &[("a.pdf", PDF), ("gone.pdf", PDF), ("c.pdf", PDF)],
+        );
+        api.fail_upload(400, "Bad Request: file is broken");
+        p.attachments[1].path = Some(dir.path().join("gone").to_string_lossy().into_owned());
+        let e = h.outbound(p.clone()).unwrap_err();
+        assert_eq!(e.code, code::TERMINAL);
+        assert_eq!(e.data, Some(json!({"partial": true})));
+        assert_eq!(
+            e.message,
+            "The text arrived. `a.pdf` didn't arrive: telegram sendDocument: Bad Request: file \
+             is broken. `gone.pdf` didn't arrive: the file couldn't be read. `c.pdf` arrived. \
+             Don't send again what arrived."
+        );
+        assert_eq!(named(&telemetry, "attachments_not_delivered").len(), 1);
+        // The same send asked again says the same and sends nothing.
+        assert_eq!(h.outbound(p).unwrap_err().message, e.message);
+        assert_eq!(
+            api.methods(),
+            ["sendMessage", "sendDocument", "sendDocument"]
+        );
+    }
+
+    #[test]
+    fn a_lost_answer_stops_there_and_is_never_sent_again() {
+        let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+        let (h, _) = handler(&api);
+        let p = with_files(&dir, "lost", "Two", &[("a.png", PNG), ("b.pdf", PDF)]);
+        api.fail_upload(502, "Bad Gateway");
+        for _ in 0..2 {
+            let e = h.outbound(p.clone()).unwrap_err();
+            assert_eq!(e.code, code::UNCONFIRMED);
+            assert_eq!(
+                e.message,
+                "The text arrived. `a.png` didn't get an answer, so it may have arrived: \
+                 telegram sendPhoto: Bad Gateway. `b.pdf` wasn't tried. Don't send again what \
+                 arrived."
+            );
+        }
+        assert_eq!(api.methods(), ["sendMessage", "sendPhoto"]);
+    }
+
+    #[test]
+    fn a_send_told_to_wait_goes_on_from_the_file_it_stopped_at() {
+        let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
+        let (h, _) = handler(&api);
+        let p = with_files(&dir, "slow", "Two", &[("a.pdf", PDF), ("b.pdf", PDF)]);
+        lock(&api.upload_script).push_back((200, json!({"ok": true, "result": {"message_id": 7}})));
+        api.fail_upload(429, "Too Many Requests: retry after 5");
+        let e = h.outbound(p.clone()).unwrap_err();
+        assert_eq!(e.code, code::RETRYABLE);
+        assert_eq!(
+            e.message,
+            "The text arrived. `a.pdf` arrived. `b.pdf` didn't arrive: telegram sendDocument: \
+             Too Many Requests: retry after 5. Don't send again what arrived."
+        );
+        let receipt = h.outbound(p).unwrap();
+        assert_eq!(receipt.external_message_id, "41");
+        assert_eq!(receipt.other_message_ids, ["7", "42"]);
+        assert_eq!(
+            api.methods(),
+            [
+                "sendMessage",
+                "sendDocument",
+                "sendDocument",
+                "sendDocument"
+            ]
         );
     }
 }
