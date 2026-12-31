@@ -191,19 +191,18 @@ impl JobManager {
         }
     }
 
-    /// Another machine's job runs until that machine says otherwise: its pid means nothing here.
-    /// One whose process or container can't be looked at runs until a look says otherwise.
-    fn alive(&self, inspect: impl Fn(u32) -> Look) -> impl Fn(&JobRecord) -> bool {
-        let elsewhere = self.store.elsewhere();
-        move |job| {
-            elsewhere(job.machine_id.as_deref())
-                || match (self.client(job, inspect(job.pid)), container_of(job)) {
-                    // A host runtime's death does not establish that its container ended.
-                    (None | Some(false), Some(container)) => {
-                        (self.container_running)(&container) != Some(false)
-                    }
-                    (client, _) => client != Some(false),
-                }
+    /// Whether a job of this machine still runs, or `None` when nothing here settles it.
+    fn runs(
+        &self,
+        job: &JobRecord,
+        look: Look,
+        ask: impl Fn(&ContainerHandle) -> Option<bool>,
+    ) -> Option<bool> {
+        match self.client(job, look) {
+            // A record that kept no start matches whoever has the pid, which proves nothing.
+            Some(true) => (cfg!(target_os = "macos") || job.start_time_ns != 0).then_some(true),
+            // A host runtime's death does not establish that its container ended.
+            client => container_of(job).map_or(client, |container| ask(&container)),
         }
     }
 
@@ -214,17 +213,30 @@ impl JobManager {
     }
 
     fn reconcile_with(&self, inspect: impl Fn(u32) -> Look) -> Result<Vec<String>, JobError> {
-        let alive = self.alive(inspect);
         let elsewhere = self.store.elsewhere();
+        // A runtime that couldn't say once is stuck or isn't up, and isn't waited for again.
+        let silent = std::cell::RefCell::new(HashSet::new());
+        let ask = |container: &ContainerHandle| {
+            if silent.borrow().contains(&container.runtime) {
+                return None;
+            }
+            let said = (self.container_running)(container);
+            if said.is_none() {
+                silent.borrow_mut().insert(container.runtime);
+            }
+            said
+        };
         let mut missing = HashMap::new();
         for job in self.store.list_jobs(Some(JobStatus::Running))? {
-            if !elsewhere(job.machine_id.as_deref())
-                && !waits_here(&job.job_id)
-                && !self.finalize(&job)?
-                && !alive(&job)
-                // It may have ended, and said how, while it was looked at.
-                && !self.finalize(&job)?
-            {
+            // Another machine's job runs until that machine says otherwise: its pid means nothing
+            // here.
+            if elsewhere(job.machine_id.as_deref()) || waits_here(&job.job_id) {
+                continue;
+            }
+            let runs = self.runs(&job, inspect(job.pid), ask);
+            // A command can write the exit file too, so what is seen running isn't judged by it.
+            // Read after the look: it may have ended, and said how, meanwhile.
+            if runs != Some(true) && !self.finalize(&job)? && runs == Some(false) {
                 missing.insert(job.job_id, job.generation);
             }
         }
@@ -385,22 +397,22 @@ impl JobManager {
     }
 
     fn status_with(&self, id: &str, inspect: impl Fn(u32) -> Look) -> Result<JobRecord, JobError> {
-        let mut job = self.recorded(id)?;
-        if self.store.elsewhere()(job.machine_id.as_deref()) {
+        let job = self.recorded(id)?;
+        if job.status != JobStatus::Running || self.store.elsewhere()(job.machine_id.as_deref()) {
             return Ok(job);
         }
-        let alive = self.alive(inspect);
-        if job.status == JobStatus::Running && self.finalize(&job)? {
-            return self.recorded(id);
+        let runs = self.runs(&job, inspect(job.pid), self.container_running);
+        if runs == Some(true) {
+            return Ok(job);
         }
-        if job.status == JobStatus::Running && !alive(&job) {
-            if !self.finalize(&job)? {
-                self.store
-                    .mark_orphans_dead(&|j| j.job_id != id || j.generation != job.generation)?;
+        if !self.finalize(&job)? {
+            if runs.is_none() {
+                return Ok(job);
             }
-            job = self.recorded(id)?;
+            self.store
+                .mark_orphans_dead(&|j| j.job_id != id || j.generation != job.generation)?;
         }
-        Ok(job)
+        self.recorded(id)
     }
 
     /// Whether the machine's restart ended the job: a signal did, before the machine last started.
@@ -729,6 +741,9 @@ mod tests {
                         .unwrap();
                     return Ok(None);
                 }
+                if pid == 3 {
+                    return Ok(None);
+                }
                 Ok(Some(ProcInfo {
                     start_token: if pid == 1 { 43 } else { 42 },
                     zombie: pid == 2,
@@ -736,10 +751,7 @@ mod tests {
                 }))
             })
             .unwrap();
-        assert_eq!(
-            checked.into_inner(),
-            (1..=50).filter(|pid| *pid != 3).collect::<Vec<_>>()
-        );
+        assert_eq!(checked.into_inner(), (1..=50).collect::<Vec<_>>());
         assert_eq!(dead, ["job-01", "job-02"]);
         let exited = store.get_job("job-03").unwrap().unwrap();
         assert_eq!(
@@ -748,6 +760,77 @@ mod tests {
         );
         assert_eq!(store.get_job("job-05").unwrap().unwrap().exit_code, Some(9));
         assert_eq!(store.running_job_count().unwrap(), 48);
+    }
+
+    /// A command knows where its exit file is, and may write a number there and carry on.
+    #[cfg(unix)]
+    #[test]
+    fn a_live_job_with_a_number_in_its_exit_file_still_runs_and_can_be_stopped() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exec sleep 60"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let info = inspect_process(child.id()).unwrap().unwrap();
+        let register = |id: &str, start_time_ns| {
+            store
+                .register_job(&NewJob {
+                    job_id: id.into(),
+                    pid: child.id(),
+                    pgid: Some(child.id()),
+                    start_time_ns,
+                    start_unix_us: info.start_unix_us.filter(|_| start_time_ns != 0),
+                    command: "synthetic".into(),
+                    sandbox_profile: "none:test".into(),
+                    log_path: "out.log".into(),
+                })
+                .unwrap();
+            std::fs::create_dir(dir.path().join(id)).unwrap();
+            std::fs::write(exit_file(dir.path(), id), "7").unwrap();
+        };
+        register("job-early", token(info.start_token));
+        // One whose start was never kept matches any process, so its exit file is believed.
+        register("job-unproven", 0);
+        assert!(jobs.reconcile().unwrap().is_empty());
+        let status = |id: &str| jobs.status(id).unwrap().status;
+        assert_eq!(status("job-early"), JobStatus::Running);
+        assert_eq!(status("job-unproven"), JobStatus::Exited);
+        let killed = jobs.kill("job-early").unwrap();
+        assert_eq!(killed.status, JobStatus::Killed);
+        assert!(!child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_container_runtime_that_does_not_answer_is_asked_once_at_start() {
+        thread_local!(static ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        for id in ["job-a", "job-b", "job-c"] {
+            store
+                .register_job(&NewJob {
+                    job_id: id.into(),
+                    pid: 2_000_000_000,
+                    pgid: None,
+                    start_time_ns: 42,
+                    start_unix_us: Some(42),
+                    command: "synthetic".into(),
+                    sandbox_profile: "container-docker:test".into(),
+                    log_path: "out.log".into(),
+                })
+                .unwrap();
+        }
+        let mut jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
+        jobs.container_running = |_| {
+            ASKED.set(ASKED.get() + 1);
+            None
+        };
+        assert!(jobs.reconcile_with(|_| Ok(None)).unwrap().is_empty());
+        assert_eq!(ASKED.get(), 1);
+        assert_eq!(store.running_job_count().unwrap(), 3);
     }
 
     /// A Mac out of process slots couldn't start `ps`, and every running job was called dead.

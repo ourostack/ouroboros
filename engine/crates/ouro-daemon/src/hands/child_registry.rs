@@ -116,9 +116,14 @@ fn owner_gone_with(
         Ok(Some(info)) if info.zombie => true,
         Ok(Some(info)) => {
             let saved = body["owner_start"].as_u64().unwrap_or(0);
-            // `started_at_ms` is a wall-clock observation, not start evidence: a clock jump
-            // can put a live owner's start after it. Turns' message times prove even less.
-            info.matches_start(saved, body["owner_start_us"].as_u64(), (1 << 53) - 1) == Some(false)
+            // An earlier version's owner on a Mac: one that started clearly after the child did
+            // can't have started it. When a turn's message arrived says nothing, so isn't asked.
+            info.matches_start(saved, body["owner_start_us"].as_u64(), (1 << 53) - 1)
+                .or_else(|| {
+                    let started_ms = body["started_at_ms"].as_u64()?;
+                    info.matches_written(started_ms.saturating_mul(1_000))
+                })
+                == Some(false)
         }
     }
 }
@@ -905,26 +910,31 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn process_identity_legacy_wall_clocks_cannot_prove_owner_reuse() {
+    fn process_identity_an_owner_that_started_clearly_after_its_child_is_another() {
         let process = ProcInfo {
             start_token: 42,
             start_unix_us: Some(1_798_500_000_000_000),
             zombie: false,
         };
-        for time in [
-            0u64,
-            1_798_499_999_999,
-            1_798_500_000_000,
-            1_798_600_000_000,
+        // Two minutes before, a millisecond before, then with and after it.
+        for (time, gone) in [
+            (1_798_499_880_000u64, true),
+            (1_798_499_999_999, false),
+            (1_798_500_000_000, false),
+            (1_798_600_000_000, false),
         ] {
             let mut body = running("sub-legacy", "another-boot", Some((2_000_000_000, 43)));
             body.as_object_mut().unwrap().remove("owner_start_us");
             body["started_at_ms"] = json!(time);
-            body["received_at_ms"] = json!(time);
-            assert!(!owner_gone_with(&body, true, |_| Ok(Some(process.clone()))));
-            assert!(!owner_gone_with(&body, false, |_| Ok(Some(
-                process.clone()
-            ))));
+            for legacy in [true, false] {
+                let look = |_| Ok(Some(process.clone()));
+                assert_eq!(owner_gone_with(&body, legacy, look), gone, "{time}");
+                // A turn has only the time its message arrived.
+                let mut turn = body.clone();
+                turn.as_object_mut().unwrap().remove("started_at_ms");
+                turn["received_at_ms"] = json!(time);
+                assert!(!owner_gone_with(&turn, legacy, look), "{time}");
+            }
         }
     }
 }

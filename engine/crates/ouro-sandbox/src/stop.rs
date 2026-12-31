@@ -1,6 +1,9 @@
 //! Stopping foreground commands when their owner ends, before another process resumes its turns.
 
-use crate::exec::{ContainerHandle, Launch, container_running, remove_container};
+use crate::exec::{
+    ContainerHandle, Launch, RUNTIME_WAIT, container_running_by, remove_container,
+    remove_container_by,
+};
 use crate::procinfo;
 use crate::spec::SandboxError;
 use serde_json::{Value, json};
@@ -9,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-#[cfg(unix)]
 use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows_spawn::{Child, Job};
@@ -70,6 +72,7 @@ fn note(pid: u32, container: Option<&ContainerHandle>) -> Option<PathBuf> {
         "pid": pid,
         "start": process.as_ref().map_or(0, |p| p.saved_token()),
         "start_us": process.and_then(|p| p.start_unix_us),
+        "machine_boot": procinfo::boot_session_id(),
         "container": container.map(|c| json!({"runtime": c.runtime, "name": c.name})),
     });
     // Moved into place whole: half a record couldn't say whose command it is.
@@ -182,15 +185,38 @@ impl LeftBehind {
     }
 }
 
+/// How long all leftover containers together may hold up the daemon's start.
+// 30s: agent slugger-mini 2026-12-31, ouroboros#4820, three stuck answers; what is left waits for
+// the next start; guess
+const LEFT_WAIT: Duration = Duration::from_secs(30);
+
 /// Kills each foreground command written down in `dir` whose owner `gone` says has ended, and
 /// removes its container. A process is killed only while it is the very one written down. A command
 /// stays written down for the next call until its process and its container are known to be gone.
-/// Windows ends foreground jobs when their owner dies; it never relies on a saved pid.
+/// Nothing outlives a restart of the machine, and Windows ends a foreground command with its owner,
+/// so a saved pid says nothing there.
 pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> LeftBehind {
-    stop_left_with(dir, gone, procinfo::inspect, stop_noted, |container| {
-        remove_container(container);
-        container_running(container) == Some(false)
-    })
+    let last = Instant::now() + LEFT_WAIT;
+    let by = || last.min(Instant::now() + RUNTIME_WAIT);
+    stop_left_with(
+        dir,
+        gone,
+        procinfo::boot_session_id().as_deref(),
+        procinfo::inspect,
+        stop_noted,
+        |container| {
+            if Instant::now() >= last {
+                return false;
+            }
+            remove_container_by(container, by());
+            container_running_by(container, by()) == Some(false)
+        },
+    )
+}
+
+fn unix_us(at: std::time::SystemTime) -> Option<u64> {
+    let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_micros()).ok()
 }
 
 #[cfg(unix)]
@@ -206,6 +232,7 @@ fn stop_noted(_pid: u32) -> bool {
 fn stop_left_with(
     dir: &Path,
     gone: impl Fn(&Value) -> bool,
+    machine_boot: Option<&str>,
     inspect: impl Fn(u32) -> std::io::Result<Option<procinfo::ProcInfo>>,
     kill: impl Fn(u32) -> bool,
     end_container: impl Fn(&ContainerHandle) -> bool,
@@ -230,21 +257,40 @@ fn stop_left_with(
             continue;
         }
         let read = std::fs::read_to_string(&path);
+        if matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            // Its command ended since the folder was listed.
+            continue;
+        }
+        let written = std::fs::metadata(&path)
+            .and_then(|file| file.modified())
+            .ok()
+            .and_then(unix_us);
+        let by_time = |process: &procinfo::ProcInfo| process.matches_written(written?);
         let Some(command) = read
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         else {
             // An earlier version could be killed halfway through writing it. Its name still says
-            // which process it was, and with that one gone there is nothing left to wait for.
+            // which process it was, and with that one gone, or its pid another's by now, there is
+            // nothing left to wait for.
             let pid = path.file_stem().and_then(|pid| pid.to_str()?.parse().ok());
-            let ended = pid.is_some_and(|pid| {
-                inspect(pid).is_ok_and(|found| found.is_none_or(|process| process.zombie))
-            });
+            let ended = cfg!(windows)
+                || pid.is_some_and(|pid| {
+                    inspect(pid).is_ok_and(|found| {
+                        found.is_none_or(|p| p.zombie || by_time(&p) == Some(false))
+                    })
+                });
             if !ended || std::fs::remove_file(&path).is_err() {
                 result.owners.push(Value::Null);
             }
             continue;
         };
+        let noted_boot = command["machine_boot"].as_str();
+        if noted_boot.zip(machine_boot).is_some_and(|(a, b)| a != b) {
+            // The machine has restarted since, which ended the command and its container.
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
         let owner = &command["owner"];
         if !gone(owner) {
             result.owners.push(owner.clone());
@@ -252,11 +298,16 @@ fn stop_left_with(
         }
         let pid = command["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
         let same = match pid.map(&inspect) {
-            Some(Ok(Some(process))) if !process.zombie => process.matches_start(
-                command["start"].as_u64().unwrap_or(0),
-                command["start_us"].as_u64(),
-                u64::MAX,
-            ),
+            _ if cfg!(windows) => Some(false),
+            Some(Ok(Some(process))) if !process.zombie => process
+                .matches_start(
+                    command["start"].as_u64().unwrap_or(0),
+                    command["start_us"].as_u64(),
+                    u64::MAX,
+                )
+                // An earlier version's record names no usable start on a Mac, but it was written
+                // as its command started.
+                .or_else(|| by_time(&process)),
             Some(Ok(_)) => Some(false),
             Some(Err(_)) | None => None,
         };
@@ -619,6 +670,7 @@ mod identity_tests {
     use super::*;
     use std::cell::RefCell;
 
+    #[cfg(unix)]
     #[test]
     fn process_identity_leftovers_keep_what_is_not_known_to_be_gone() {
         let dir = tempfile::tempdir().unwrap();
@@ -646,6 +698,7 @@ mod identity_tests {
             stop_left_with(
                 dir.path(),
                 |_| true,
+                None,
                 |_| Ok(found.clone()),
                 |_| {
                     calls.borrow_mut().push("kill");
@@ -663,6 +716,7 @@ mod identity_tests {
             stop_left_with(
                 dir.path(),
                 |_| true,
+                None,
                 |_| Err(std::io::ErrorKind::PermissionDenied.into()),
                 |_| panic!("unchecked pid"),
                 no_container,
@@ -674,6 +728,7 @@ mod identity_tests {
         let refused = stop_left_with(
             dir.path(),
             |_| true,
+            None,
             |_| Ok(Some(process.clone())),
             |_| false,
             no_container,
@@ -741,5 +796,148 @@ mod identity_tests {
         std::fs::write(path.with_extension("new"), "{").unwrap();
         assert!(!run(Some(process)).blocks(&json!({"boot": "any"})));
         assert!(calls.borrow().is_empty());
+    }
+
+    const LEFT: u32 = 2_000_000_000;
+
+    fn left(dir: &Path, more: Value) -> PathBuf {
+        let mut record = json!({
+            "owner": {"boot": "earlier-owner"}, "pid": LEFT, "start": 42, "container": null,
+        });
+        for (key, value) in more.as_object().unwrap() {
+            record[key] = value.clone();
+        }
+        let path = dir.join(format!("{LEFT}.json"));
+        std::fs::write(&path, record.to_string()).unwrap();
+        path
+    }
+
+    /// A process that started this many seconds from now.
+    #[cfg(unix)]
+    fn started_in(seconds: i64) -> procinfo::ProcInfo {
+        let now = unix_us(std::time::SystemTime::now()).unwrap();
+        procinfo::ProcInfo {
+            start_token: 43,
+            start_unix_us: now.checked_add_signed(seconds * 1_000_000),
+            zombie: false,
+        }
+    }
+
+    /// Before records kept the Mac's own start time, one said nothing that a change of time zone
+    /// leaves standing, except when it was written.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_identity_settles_an_earlier_versions_leftovers_by_when_they_were_written() {
+        let owner = json!({"boot": "earlier-owner"});
+        for (started, killed, waits) in [(-10, 1, false), (3_600, 0, false), (20, 0, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = left(dir.path(), json!({}));
+            let result = stop_left_with(
+                dir.path(),
+                |_| true,
+                None,
+                |_| Ok(Some(started_in(started))),
+                |_| true,
+                |_| panic!("it has no container"),
+            );
+            assert_eq!(result.stopped, killed, "{started}");
+            assert_eq!(result.blocks(&owner), waits, "{started}");
+            assert_eq!(path.exists(), waits, "{started}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_identity_half_a_record_waits_for_no_later_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{LEFT}.json"));
+        for (started, waits) in [(-10, true), (3_600, false)] {
+            std::fs::write(&path, "{\"owner\":").unwrap();
+            let result = stop_left_with(
+                dir.path(),
+                |_| true,
+                None,
+                |_| Ok(Some(started_in(started))),
+                |_| panic!("its process isn't known"),
+                |_| panic!("its container isn't known"),
+            );
+            for owner in ["one", "another"] {
+                assert_eq!(result.blocks(&json!({"boot": owner})), waits, "{started}");
+            }
+            assert_eq!(path.exists(), waits, "{started}");
+        }
+    }
+
+    #[test]
+    fn a_restart_of_the_machine_ends_every_leftover_and_nothing_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let more = json!({
+            "machine_boot": "before",
+            "container": {"runtime": "docker", "name": "synthetic-container"},
+        });
+        let path = left(dir.path(), more.clone());
+        let result = stop_left_with(
+            dir.path(),
+            |_| panic!("no owner outlives it"),
+            Some("after"),
+            |_| panic!("the pid says nothing"),
+            |_| panic!("nothing is killed"),
+            |_| panic!("its container was removed as it ended"),
+        );
+        assert!(!result.blocks(&json!({"boot": "earlier-owner"})));
+        assert!(!path.exists());
+        // The same start of the machine, or one that can't be named, settles nothing.
+        for boot in [Some("before"), None] {
+            left(dir.path(), more.clone());
+            let result = stop_left_with(
+                dir.path(),
+                |_| false,
+                boot,
+                |_| panic!("its owner still runs"),
+                |_| panic!("its owner still runs"),
+                |_| panic!("its owner still runs"),
+            );
+            assert!(result.blocks(&json!({"boot": "earlier-owner"})));
+            assert!(path.exists());
+        }
+    }
+
+    /// Windows ends a foreground command with its owner, so whoever has the pid now is another.
+    #[cfg(windows)]
+    #[test]
+    fn a_leftover_whose_pid_another_process_has_holds_nothing_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = |_| {
+            Ok(Some(procinfo::ProcInfo {
+                start_token: 0,
+                start_unix_us: None,
+                zombie: false,
+            }))
+        };
+        let container = json!({"runtime": "docker", "name": "synthetic-container"});
+        for (container, removed) in [
+            (Value::Null, true),
+            (container.clone(), true),
+            (container, false),
+        ] {
+            let path = left(dir.path(), json!({"start": 0, "container": container}));
+            let result = stop_left_with(
+                dir.path(),
+                |_| true,
+                None,
+                live,
+                |_| panic!("another's process"),
+                |_| removed,
+            );
+            assert_eq!(result.stopped, 0);
+            assert_eq!(result.blocks(&json!({"boot": "earlier-owner"})), !removed);
+            assert_eq!(path.exists(), !removed);
+        }
+        let half = dir.path().join("4.json");
+        std::fs::remove_file(dir.path().join(format!("{LEFT}.json"))).unwrap();
+        std::fs::write(&half, "{").unwrap();
+        let result = stop_left_with(dir.path(), |_| true, None, live, |_| false, |_| false);
+        assert!(!result.blocks(&json!({"boot": "any"})));
+        assert!(!half.exists());
     }
 }
