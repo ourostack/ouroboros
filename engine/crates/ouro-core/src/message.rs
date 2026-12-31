@@ -487,6 +487,7 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                     pending_trim: None,
                     wait: None,
                     turn: None,
+                    sent_before: Vec::new(),
                     proactive_outbound: m.proactive_outbound,
                     removed: None,
                 },
@@ -640,6 +641,10 @@ pub struct Message {
     /// opening of whichever turn came last. Never sent to a provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<String>,
+    /// What turns still going on sent, or tried to, in steps that left the history before this
+    /// message, each saying whose it is in `turn`. Never sent to a provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_before: Vec<Message>,
     /// Internal non-wire provenance flag marking assistant messages injected out-of-band by
     /// proactive outbound delivery recording (`outbound_record`). Never sent on provider wires,
     /// and never treated by approval recovery as a completed turn assistant reply.
@@ -663,6 +668,7 @@ impl Message {
             pending_trim: None,
             wait: None,
             turn: None,
+            sent_before: Vec::new(),
             proactive_outbound: false,
             removed: None,
         }
@@ -678,6 +684,7 @@ impl Message {
             pending_trim: None,
             wait: None,
             turn: None,
+            sent_before: Vec::new(),
             proactive_outbound: false,
             removed: None,
         }
@@ -693,6 +700,7 @@ impl Message {
             pending_trim: None,
             wait: None,
             turn: None,
+            sent_before: Vec::new(),
             proactive_outbound: false,
             removed: None,
         }
@@ -708,6 +716,7 @@ impl Message {
             pending_trim: None,
             wait: None,
             turn: None,
+            sent_before: Vec::new(),
             proactive_outbound: false,
             removed: None,
         }

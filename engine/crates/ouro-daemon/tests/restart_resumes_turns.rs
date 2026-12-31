@@ -3852,6 +3852,135 @@ fn an_approved_turn_keeps_its_name_when_a_full_chat_drops_its_start() {
     }
 }
 
+/// Whether a call named `call_<n>` is still in what is saved of Sam's chat.
+fn call_is_saved(root: &Path, call: &str) -> bool {
+    let store = ArcStore::open_bundle(root).unwrap();
+    let saved = store.session_history_blob("imessage:sam").unwrap().unwrap();
+    let history: Vec<Message> = serde_json::from_str(&saved).unwrap();
+    let mut calls = history.iter().flat_map(Message::tool_uses);
+    calls.any(|made| made.0 == call)
+}
+
+/// A send and what came of it, what the turn is told of it, and whether it is offered to answer
+/// with final text.
+fn sends_before_a_cut() -> [(Act, &'static str, bool); 3] {
+    [
+        (send("sam", "At six."), SENT, false),
+        (send("sam", LOST), NO_SEND, false),
+        (send("jo", "At six."), NO_SEND, true),
+    ]
+}
+
+/// The chat fills up while a turn waits out an outage, and the turn that answers meanwhile drops
+/// the step it sent in. The turn that goes on still counts that send, and none of the other's:
+/// at once, after one more saved step and an outage, and after a restart.
+#[test]
+fn a_turn_counts_a_send_that_a_full_chat_dropped() {
+    let long = "dinner ".repeat(9_000);
+    for restarts in [false, true] {
+        for (first, says, offers) in sends_before_a_cut() {
+            println!("restarts: {restarts}, {first:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let root = chat_bundle(dir.path());
+            befriend_jo(&root);
+            let model = Scene::new(vec![
+                first,
+                Act::Call("note", json!({"note": long.as_str()})),
+                Act::Down,
+                Act::TooLong,
+                quiet_after(vec![sends("sam", "Jo is.")]),
+                Act::Call("note", json!({})),
+                Act::Down,
+                Act::Say(REPLY),
+            ]);
+            let connect = |now: u64| {
+                let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+                let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+                connected_with(&root, hands, brain, now, None)
+            };
+            let (daemon, host, sense, outbox, clock) = connect(NOON);
+            say(&sense, "m1", "When is dinner?", NOON);
+            until("the first outage", &root, || model.asked().len() >= 3);
+            assert!(host.wait_idle(PATIENCE));
+            say(&sense, "m2", "Who is coming?", clock.now_ms());
+            until("the other answer", &root, || model.asked().len() >= 5);
+            assert!(host.wait_idle(PATIENCE));
+            assert!(!call_is_saved(&root, "call_0"), "its send was dropped");
+            replay(&host, &clock, &root, || model.asked().len() >= 7);
+            if restarts {
+                sense.shutdown();
+                host.shutdown();
+                drop((daemon, host, sense));
+                let (_daemon, host, sense, outbox, clock) = connect(clock.now_ms() + MIN);
+                replay(&host, &clock, &root, || model.asked().len() >= 8);
+                assert_eq!(outbox.under(REPLY).len(), usize::from(says == NO_SEND));
+                sense.shutdown();
+                host.shutdown();
+            } else {
+                replay(&host, &clock, &root, || model.asked().len() >= 8);
+                assert_eq!(outbox.under(REPLY).len(), usize::from(says == NO_SEND));
+                sense.shutdown();
+                host.shutdown();
+            }
+            doors_say(&model, 5, says, offers);
+        }
+    }
+}
+
+/// The same while the turn waits for an approval, in a thread too.
+#[test]
+fn an_approved_turn_counts_a_send_that_a_full_chat_dropped() {
+    let long = "dinner ".repeat(9_000);
+    for (asked_in, said_in, under) in PLACES {
+        for (first, says, offers) in sends_before_a_cut() {
+            println!("{asked_in:?}, {first:?}");
+            let first = match first {
+                Act::Call(name, mut input) if input["text"] == LOST => {
+                    input["in_reply_to"] = json!(asked_in);
+                    Act::Call(name, input)
+                }
+                other => other,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let root = chat_bundle(dir.path());
+            befriend_jo(&root);
+            let model = Scene::new(vec![
+                first,
+                Act::Call("note", json!({"note": long.as_str()})),
+                Act::Call("sign", json!({})),
+                Act::TooLong,
+                quiet_after(vec![sends("sam", "Jo is.")]),
+                Act::Down,
+                Act::Say(REPLY),
+            ]);
+            let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+            let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+            let (_daemon, host, sense, outbox, clock) =
+                connected_with(&root, hands, brain, NOON, None);
+            let hears = |id: &str, text: &str, place: Option<&str>, asked: usize| {
+                say_in(&sense, id, text, clock.now_ms(), place);
+                until(id, &root, || model.asked().len() >= asked);
+                assert!(host.wait_idle(PATIENCE));
+            };
+            hears("m1", "When is dinner?", asked_in, 3);
+            hears("m2", "Who is coming?", said_in, 5);
+            assert!(!call_is_saved(&root, "call_0"), "its send was dropped");
+            hears("m3", "approve", said_in, 6);
+            replay(&host, &clock, &root, || model.asked().len() >= 7);
+            doors_say(&model, 5, says, offers);
+            doors_name(&model, 5, under);
+            let answers = if says == SENT {
+                vec![]
+            } else {
+                vec![under.map(String::from)]
+            };
+            assert_eq!(outbox.under(REPLY), answers);
+            sense.shutdown();
+            host.shutdown();
+        }
+    }
+}
+
 /// The step it thinks harder for is still to do when the turn is picked up.
 #[test]
 fn a_dead_turn_goes_on_at_the_effort_it_chose_and_the_next_one_does_not() {

@@ -206,7 +206,8 @@ impl Waiting {
 fn thread_ids(history: &[Message], id: &str) -> Vec<String> {
     let own = format!("[message {id}, ");
     let mut ids = vec![id.to_string()];
-    for block in history.iter().flat_map(|m| &m.content) {
+    let messages = history.iter().flat_map(|m| m.sent_before.iter().chain([m]));
+    for block in messages.flat_map(|m| &m.content) {
         let ContentBlock::Text { text, .. } = block else {
             continue;
         };

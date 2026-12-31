@@ -6102,6 +6102,7 @@ fn drive(
             message.pending_trim = None;
             message.wait = None;
             message.turn = None;
+            message.sent_before.clear();
             if quiet_alias {
                 rename_tool_uses(message, "rest", QUIET_MODEL_TOOL);
             }

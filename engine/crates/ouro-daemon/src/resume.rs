@@ -13,7 +13,7 @@ use ouro_core::policy::ApprovalCheckpoint;
 use ouro_core::turn::GO_ON;
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_sense_host::relay;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The result of a call that was running when its turn was cut off, with no receipt to say how
 /// it ended.
@@ -172,13 +172,26 @@ pub(crate) fn interrupted_sends(
     Ok(pending)
 }
 
-/// What every attempt of the turns `keys` added to the saved history, the oldest first.
+/// What every attempt of the turns `keys` added to the saved history, the oldest first. Of the
+/// steps that left it, only what they sent is kept ([`drop_oldest`]).
 pub(crate) fn steps_of(history: &[Message], keys: &[impl AsRef<str>]) -> Vec<Message> {
     let own = |owner: &str| keys.iter().any(|key| key.as_ref() == owner);
-    (history.iter().zip(owners(history)))
+    let gone = history.iter().flat_map(|m| &m.sent_before);
+    let gone = gone.filter(|m| m.turn.as_deref().is_some_and(own));
+    let kept = (history.iter().zip(owners(history)))
         .filter(|(_, owner)| owner.is_some_and(own))
-        .map(|(message, _)| message.clone())
-        .collect()
+        .map(|(message, _)| message);
+    gone.chain(kept).cloned().collect()
+}
+
+/// The turns `history` holds steps of, or sends from steps that left it.
+pub(crate) fn turns(history: &[Message]) -> Vec<&str> {
+    let gone = history.iter().flat_map(|m| &m.sent_before);
+    let gone = gone.filter_map(|m| m.turn.as_deref());
+    let mut turns: Vec<_> = owners(history).into_iter().flatten().chain(gone).collect();
+    turns.sort_unstable();
+    turns.dedup();
+    turns
 }
 
 /// Where the steps of the turns `keys` end in `history`: 0 when it holds none and ends in another
@@ -216,15 +229,97 @@ pub(crate) fn owners(history: &[Message]) -> Vec<Option<&str>> {
 }
 
 /// Drops the `count` oldest messages. The steps left without the opening before them still say
-/// whose they are.
-pub(crate) fn drop_oldest(history: &mut Vec<Message>, count: usize) {
+/// whose they are, and the first message left keeps what the `unfinished` turns sent in what is
+/// dropped, so they don't send it again. Returns those sends when no message is left.
+pub(crate) fn drop_oldest(
+    history: &mut Vec<Message>,
+    count: usize,
+    unfinished: &[String],
+) -> Vec<Message> {
     let count = count.min(history.len());
+    if count == 0 {
+        return Vec::new();
+    }
+    let sent = sends_in(history, count, unfinished);
     let opened = (history.drain(..count).rev()).find_map(|m| turn_key(&m).map(str::to_owned));
     for step in history.iter_mut().take_while(|m| turn_key(m).is_none()) {
         if step.role == Role::Assistant && step.turn.is_none() {
             step.turn.clone_from(&opened);
         }
     }
+    let Some(first) = history.first_mut() else {
+        return sent;
+    };
+    first.sent_before.splice(0..0, sent);
+    Vec::new()
+}
+
+/// The `send_message` calls of the turns `keys` in the `count` oldest messages of `history`, with
+/// their results and the lines that say which threads they were in.
+fn sends_in(history: &[Message], count: usize, keys: &[String]) -> Vec<Message> {
+    let own = |owner: &str| keys.iter().any(|key| key == owner);
+    let by = |owner: &str, message: Message| Message {
+        turn: Some(owner.into()),
+        ..message
+    };
+    let mut sent = Vec::new();
+    let mut calls = HashSet::new();
+    let mut threads: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (message, owner) in history[..count].iter().zip(owners(history)) {
+        let gone = message.sent_before.iter();
+        sent.extend(gone.filter(|m| m.turn.as_deref().is_some_and(own)).cloned());
+        let owner = owner.filter(|owner| own(owner));
+        let mut content = Vec::new();
+        for block in &message.content {
+            let keep = match block {
+                // Providers can reuse an id on a later step, even for a different tool.
+                ContentBlock::ToolUse { id, name, input } => match owner {
+                    Some(owner) if name == "send_message" => {
+                        let to = input["in_reply_to"].as_str().map(str::trim);
+                        let to = to.map(|id| format!("[message {id}, "));
+                        threads.entry(owner).or_default().extend(to);
+                        calls.insert(id.as_str());
+                        true
+                    }
+                    _ => {
+                        calls.remove(id.as_str());
+                        false
+                    }
+                },
+                ContentBlock::ToolResult { tool_use_id, .. } => calls.remove(tool_use_id.as_str()),
+                _ => false,
+            };
+            if keep {
+                content.push(block.clone());
+            }
+        }
+        if let Some(owner) = owner.filter(|_| !content.is_empty()) {
+            let step = match message.role {
+                Role::User => Message::user(content),
+                Role::Assistant => Message::assistant(content),
+            };
+            sent.push(by(owner, step));
+        }
+    }
+    for (owner, answered) in threads {
+        let mut lines = Vec::new();
+        for message in history {
+            let opening = turn_key(message) == Some(owner);
+            for block in &message.content {
+                let ContentBlock::Text { text, .. } = block else {
+                    continue;
+                };
+                lines.extend(text.lines().filter(|line| {
+                    opening && line.contains("[message ")
+                        || answered.iter().any(|head| line.contains(head))
+                }));
+            }
+        }
+        if !lines.is_empty() {
+            sent.push(by(owner, Message::user_text(lines.join("\n"))));
+        }
+    }
+    sent
 }
 
 /// `history` with what the step `waiting` stopped had finished by then, which only the checkpoint
@@ -441,6 +536,74 @@ mod tests {
     /// What turn `k` delivered.
     fn delivered(history: &[Message]) -> Vec<Delivered> {
         deliveries(&steps_of(history, &["k"]))
+    }
+
+    /// A `send_message` to Sam under message `to`, and what came of it.
+    fn sent_to_sam(id: &str, to: Option<&str>, delivered: bool) -> [Message; 2] {
+        let input = json!({"sense": "imessage", "conversation_id": "sam", "text": "At six.",
+            "in_reply_to": to});
+        let receipt = json!({"delivered": true, "sense": "imessage", "conversation_id": "sam"});
+        let content = if delivered {
+            receipt.to_string()
+        } else {
+            "no answer".into()
+        };
+        let result = ContentBlock::ToolResult {
+            tool_use_id: id.into(),
+            content,
+            is_error: !delivered,
+            cache_control: None,
+            media: Vec::new(),
+        };
+        let sends = call(id, "send_message", input);
+        [sends, Message::user(vec![result])]
+    }
+
+    /// Two cuts, the second of which leaves nothing, keep what the turn still going on sent and
+    /// where, and nothing else.
+    #[test]
+    fn what_an_unfinished_turn_sent_outlives_the_steps_a_full_chat_drops() {
+        let asked = "[message m1, replying to message t1]\nWhen is dinner?";
+        let mut history = vec![opening(asked, "k")];
+        history.extend(sent_to_sam("a", None, true));
+        history.push(call("a", "note", json!({"note": "PRIVATE"})));
+        history.push(opening("Who is coming?", "other"));
+        history.extend(sent_to_sam("b", None, true));
+        history.push(opening("Go on.", "k"));
+        history.extend(sent_to_sam("c", Some("t1"), false));
+        let waiting = ouro_core::waiting::Waiting {
+            who: None,
+            wait: ouro_core::waiting::Wait::since(0),
+            sense: "imessage".into(),
+            conversation_id: "sam".into(),
+            thread: Some("m1".into()),
+            streams: false,
+            wrote: false,
+            tried: false,
+        };
+        let unfinished = ["k".to_string()];
+        let checks = |history: &[Message]| {
+            let own = steps_of(history, &["k"]);
+            assert_eq!(deliveries(&own).len(), 1);
+            assert!(
+                waiting.tried_in(&own, history),
+                "in the thread it opened in"
+            );
+        };
+        checks(&history);
+        assert!(drop_oldest(&mut history, 7, &unfinished).is_empty());
+        checks(&history);
+        assert_eq!(turns(&history), ["k"], "the other turn is over");
+        assert!(!serde_json::to_string(&history).unwrap().contains("PRIVATE"));
+        let left = drop_oldest(&mut history, 99, &unfinished);
+        assert!(history.is_empty());
+        let mut next = opening("Go on.", "k");
+        next.sent_before = left;
+        checks(&[next.clone()]);
+        // Once the turn is over, the next cut forgets them.
+        let mut history = vec![next, opening("Thanks", "later")];
+        drop_oldest(&mut history, 1, &[]);
+        assert!(history[0].sent_before.is_empty());
     }
 
     fn opening(text: &str, key: &str) -> Message {

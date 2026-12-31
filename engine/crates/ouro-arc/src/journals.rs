@@ -1023,6 +1023,17 @@ impl ArcStore {
         Ok(())
     }
 
+    /// The keys of the turns that haven't ended.
+    pub fn open_turns(&self) -> Result<Vec<String>> {
+        self.read_transaction(|tx| {
+            let mut query = tx.conn().prepare(
+                "SELECT inbound_key FROM turn_attempts WHERE status IN ('pending', 'running')",
+            )?;
+            let rows = query.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub fn turn_attempt(&self, inbound_key: &str) -> Result<Option<TurnAttempt>> {
         self.transaction(|tx| load_turn(tx, inbound_key))
     }

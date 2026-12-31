@@ -1,0 +1,1 @@
+When a long chat drops its oldest messages while one of an agent's answers waits for an outage to end or for your approval, the agent still knows what it already sent you for that question, so you no longer get the same answer twice.

@@ -105,7 +105,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
@@ -2171,6 +2171,8 @@ struct TrimmingExecutor<'a> {
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
     /// The sends come from the stored history: a request's messages don't hold their ids.
     viewer: (Trust, Option<&'a ReplyTo>, outbound_record::TakenSends),
+    /// The turns whose sends stay on record when their steps are dropped ([`Daemon::unfinished`]).
+    unfinished: Vec<String>,
     state: Mutex<TrimState>,
 }
 
@@ -2297,6 +2299,7 @@ impl<'a> TrimmingExecutor<'a> {
             guard,
             earlier_measure: None,
             viewer,
+            unfinished: Vec::new(),
             state: Mutex::new(TrimState::default()),
         }
     }
@@ -2334,7 +2337,7 @@ impl<'a> TrimmingExecutor<'a> {
     /// The loop's `history` without what its steps trimmed.
     fn trimmed(&self, state: &TrimState, history: &[Message]) -> Vec<Message> {
         let mut kept = history.to_vec();
-        resume::drop_oldest(&mut kept, state.dropped);
+        resume::drop_oldest(&mut kept, state.dropped, &self.unfinished);
         let outputs_before = state.outputs_before.saturating_sub(state.dropped);
         drop_tool_outputs(&mut kept, outputs_before, self.inner.bundle_root);
         kept
@@ -6584,13 +6587,11 @@ impl Daemon {
             next = answered(&asked);
             keys.push(asked);
         }
-        let mut others: Vec<&str> = resume::owners(history).into_iter().flatten().collect();
+        let others = resume::turns(history);
         let known = |key: &&str| keys.iter().any(|known| known == key);
         if !others.iter().any(known) {
             return Vec::new();
         }
-        others.sort_unstable();
-        others.dedup();
         let mut others: Vec<_> = (others.into_iter())
             .filter(|key| !keys.iter().any(|known| known == key))
             .filter_map(|key| Some((key, answered(key)?)))
@@ -6599,6 +6600,30 @@ impl Daemon {
             keys.push(others.swap_remove(at).0.into());
         }
         keys
+    }
+
+    /// The turns in `history` that can still go on, by themselves or with the answer to an approval,
+    /// beside `key`, the one that is running. When that can't be told, all of them.
+    fn unfinished(
+        &self,
+        arc: &ArcStore,
+        session: &str,
+        history: &[Message],
+        key: Option<&str>,
+    ) -> Vec<String> {
+        let mut known = resume::turns(history);
+        let waits = arc.list_session_approvals(session);
+        if let (Ok(waits), Ok(mut open)) = (waits, arc.open_turns())
+            && waits.is_empty()
+        {
+            open.extend(key.map(str::to_owned));
+            let keys = open
+                .iter()
+                .flat_map(|key| self.work_keys(history, key, None));
+            let keys: HashSet<String> = keys.collect();
+            known.retain(|turn| keys.contains(*turn));
+        }
+        known.into_iter().map(str::to_owned).collect()
     }
 
     /// What the work turn `key` goes on with delivered, in every attempt `history` keeps.
@@ -7583,11 +7608,13 @@ impl Daemon {
         // Before the trim, which may drop the message that carries it.
         let unseen = TrimNotice::unseen(&mut history, history_trust);
         let trim = trim_report(&history, &sent, &budget, measured, own, own);
+        let unfinished = self.unfinished(&shared.arc, &req.session, &history, Some(key));
         if trim.trimmed() {
             drop_tool_outputs(&mut history, trim.outputs_before, self.bundle().root());
-            resume::drop_oldest(&mut history, trim.messages_dropped);
+            let sent = resume::drop_oldest(&mut history, trim.messages_dropped, &unfinished);
             // The trim may have dropped the message that told of the late skills.
             opening_message = with_evidence(&history);
+            opening_message.sent_before = sent;
             log.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -7635,6 +7662,7 @@ impl Daemon {
         );
         // A retry adds a new opening, and the steps of its earlier attempts are still its own.
         looped.keep_from = mine;
+        looped.unfinished = unfinished;
         looped.earlier_measure = self.saved_measure(&req.session);
         let deps = self.deps(
             &looped,
@@ -8320,6 +8348,8 @@ impl Daemon {
             .as_deref()
             .and_then(|key| resume::span(&history, key))
             .map_or(opened, |(first, _, _)| first);
+        looped.unfinished =
+            self.unfinished(&shared.arc, &req.session, &history, original_key.as_deref());
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
