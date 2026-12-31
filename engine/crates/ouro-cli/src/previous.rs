@@ -32,19 +32,19 @@ pub(crate) struct Hold {
 
 impl Hold {
     /// What it means for the reader, and how to end it.
-    pub fn says(&self) -> String {
+    pub fn says(&self, tool: &str) -> String {
         format!(
-            "automatic updates wait until {}; `{TOOL_NAME} update` installs the newest release now",
+            "automatic updates wait until {}; `{tool} update` installs the newest release now",
             ouro_arc::format_iso8601_utc(self.until_ms)
         )
     }
 
     /// The same, with the reason first.
-    pub fn why(&self) -> String {
+    pub fn why(&self, tool: &str) -> String {
         format!(
             "{} was replaced by an earlier build by hand, so {}",
             self.from,
-            self.says()
+            self.says(tool)
         )
     }
 }
@@ -306,7 +306,7 @@ pub(crate) fn hold_says(held: &Result<Option<Hold>, String>) -> String {
     match held {
         _ if !cfg!(target_os = "macos") => String::new(),
         Ok(None) => String::new(),
-        Ok(Some(hold)) => format!(". {}", capitalized(&hold.says())),
+        Ok(Some(hold)) => format!(". {}", capitalized(&hold.says(TOOL_NAME))),
         Err(why) => format!(
             ". Automatic updates could not be held ({why}), so an agent with `autoUpdate` on installs the newest release again at the next lull. To stay on this build, set `autoUpdate` to false in its agent.json"
         ),
