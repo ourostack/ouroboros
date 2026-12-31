@@ -472,6 +472,14 @@ impl DaemonTurnRunner {
     }
 }
 
+/// Runs this turn's thread ahead of the machine's other work, unless another agent wrote: as for
+/// [`Host::someone_waits`], nobody waits for that.
+fn ahead_for_a_person(transport: &str) {
+    if transport != receipts::PEERS {
+        ouro_sandbox::run_ahead();
+    }
+}
+
 impl TurnRunner for DaemonTurnRunner {
     fn recover_silent(&self, host: &Host, sense: &str, reconnected: std::sync::mpsc::Receiver<()>) {
         if cfg!(target_os = "macos") {
@@ -541,7 +549,7 @@ impl TurnRunner for DaemonTurnRunner {
         key: &str,
         on_delta: &mut dyn FnMut(&str),
     ) -> TurnReply {
-        ouro_sandbox::someone_waits();
+        ahead_for_a_person(&req.sender.transport);
         self.answer(self.turn(req), key, req, on_delta)
     }
 
@@ -565,7 +573,9 @@ impl TurnRunner for DaemonTurnRunner {
         decision: &ApprovalDecision,
         cancel: &CancelToken,
     ) -> ResumeReply {
-        ouro_sandbox::someone_waits();
+        if let Some(sender) = &decision.sender {
+            ahead_for_a_person(&sender.transport);
+        }
         let answer = ouro_core::policy::ApprovalAnswer {
             checkpoint_id: decision.checkpoint_id.clone(),
             digest: decision.digest.clone(),
