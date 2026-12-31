@@ -306,7 +306,7 @@ If both the daemon and observer die before recording exit, a session can stay in
 
 On a Mac, `ouro-v2 doctor --json` warns when the agent's LaunchAgent isn't loaded and its user's desktop is missing or can't be checked. `ouro-v2 restart` checks the same `gui/<uid>` domain before it unloads anything.
 
-When a turn is cancelled or a command runs out of time on macOS or Linux, the command's process group gets a quarter of a second to clean up before it is killed. Workers that still hold the command's output open after it ends get the same. A command in a container is stopped at once. If the system refuses to stop the group, `shell` answers `sandbox_cleanup_failed`.
+When a turn is cancelled or a command runs out of time on macOS or Linux, the command's process group and its identifiable descendants get a quarter of a second to clean up before they are killed. Workers that still hold the command's output open after it ends get the same. A worker that joined another group is stopped individually, leaving unrelated commands alone. What they start in that time is stopped too. A worker that left the group and lost its parent before it was found may no longer be identifiable. If the system refuses to stop any of them or they can't be listed, `shell` answers `sandbox_cleanup_failed`. A command in a container is stopped at once.
 
 ### Start a Windows copy before anyone signs in
 

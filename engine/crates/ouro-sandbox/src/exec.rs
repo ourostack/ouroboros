@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod descendants;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerHandle {
     pub runtime: ContainerRuntime,
@@ -286,7 +289,17 @@ pub fn run(
     // The tool call is over: nothing it started may keep running.
     let interrupted = cancelled || timed_out;
     let output_open = || [&out, &err].into_iter().flatten().any(|r| !r.is_finished());
-    if let Err(e) = foreground.end(interrupted, output_open)
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let workers = (interrupted && !matches!(launch.backend, BackendKind::Container { .. }))
+        .then(|| descendants::Workers::stop(child.id()));
+    let stopped = foreground.end(interrupted, output_open, || {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(workers) = workers {
+            return workers.finish();
+        }
+        Ok(())
+    });
+    if let Err(e) = stopped
         && (interrupted || output_open())
     {
         // It still runs, so waiting for it or its output could take as long as it likes.
@@ -295,12 +308,26 @@ pub fn run(
         ended.store(true, Ordering::SeqCst);
         return Err(SandboxError::Cleanup(format!("process {pid}: {e}")));
     }
-    let status = child.wait().ok();
-    #[cfg(windows)]
-    foreground.finish()?;
     // `timeout` runs its command in another group, and ends it a moment after it is ended itself.
     // 2 s: slugger-mini-ouroboros-3590, 2026-12-29, an estimate, far more than that takes.
     let by = Instant::now() + Duration::from_secs(2);
+    #[cfg(unix)]
+    let status = loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() < by => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                let pid = child.id();
+                std::thread::spawn(move || child.wait());
+                ended.store(true, Ordering::SeqCst);
+                return Err(SandboxError::Cleanup(format!("process {pid} did not exit")));
+            }
+            status => break status.ok().flatten(),
+        }
+    };
+    #[cfg(not(unix))]
+    let status = child.wait().ok();
+    #[cfg(windows)]
+    foreground.finish()?;
     while interrupted && output_open() && Instant::now() < by {
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -550,6 +577,63 @@ mod tests {
         assert_eq!(out.exit_code, Some(3));
         assert_eq!(out.stdout.len(), 300_004);
         assert!(out.stdout.ends_with("last"));
+    }
+
+    /// Runs until its limit outside the sandbox, which would refuse `top`.
+    fn interrupted(script: &str) -> RunOutput {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        let launch = Launch {
+            command,
+            backend: BackendKind::Unsandboxed,
+            container: None,
+        };
+        let limits = Limits {
+            timeout_ms: 2_000,
+            ..Limits::default()
+        };
+        run(launch, false, &limits, &CancelToken::new(), None).unwrap()
+    }
+
+    /// A shell that is told to stop can run something else first, in a group of its own.
+    #[test]
+    fn what_a_command_starts_while_it_is_being_stopped_is_stopped_too() {
+        for script in [
+            // The shell's own cleanup.
+            r#"later='setpgrp(0, 0) or die $!; $|=1; print "$$ "; sleep 30'
+               trap '/usr/bin/perl -e "$later"' TERM
+               echo $$; /bin/sleep 20; /bin/sleep 20"#,
+            // The cleanup of a worker that had already left the group.
+            r#"/usr/bin/perl -e 'setpgrp(0, 0) or die $!; $|=1; print "$$ ";
+               $SIG{TERM} = sub { if (!fork) { print "$$ "; sleep 30; exit } wait };
+               sleep 20' ; :"#,
+        ] {
+            let out = interrupted(script);
+            assert!(out.timed_out, "{out:?}");
+            let pids: Vec<_> = out.stdout.split_whitespace().collect();
+            assert_eq!(pids.len(), 2, "its cleanup never started: {out:?}");
+            for pid in pids {
+                assert!(ends(pid), "{pid} survived: {out:?}");
+            }
+        }
+    }
+
+    /// `top` runs as root for everybody, and macOS tells others less about such a process.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_command_running_as_another_user_does_not_hide_the_others() {
+        let out = interrupted(
+            r#"/usr/bin/top -l 0 -s 5 >/dev/null 2>&1 & echo $!
+               /usr/bin/perl -e 'setpgrp(0, 0) or die $!; $|=1; print "$$\n"; sleep 30' &
+               /usr/bin/top -l 0 -s 5 >/dev/null 2>&1 & echo $!
+               wait"#,
+        );
+        assert!(out.timed_out, "{out:?}");
+        let pids: Vec<_> = out.stdout.split_whitespace().collect();
+        assert_eq!(pids.len(), 3, "{out:?}");
+        for pid in pids {
+            assert!(ends(pid), "{pid} survived: {out:?}");
+        }
     }
 
     #[test]
