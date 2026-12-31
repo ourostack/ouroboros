@@ -2117,7 +2117,10 @@ impl BackgroundScheduler {
                     Some(at_ms) => arc
                         .retry_scheduled_task(id, claim, at_ms)
                         .map_or_else(|e| Err(e.into()), |_| Ok(())),
-                    None if unanswered => (self.daemon).unanswered_told(arc, &key, id, claim),
+                    None if unanswered => {
+                        let stopped = outcome_str == "cancelled";
+                        (self.daemon).unanswered_told(arc, &key, id, claim, stopped)
+                    }
                     None => arc
                         .complete_scheduled_task(id, claim, &task_outcome)
                         .map_or_else(|e| Err(e.into()), |_| Ok(())),
