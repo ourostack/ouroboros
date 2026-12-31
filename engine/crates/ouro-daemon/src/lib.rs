@@ -4344,14 +4344,6 @@ impl Daemon {
             }
             None => None,
         };
-        let habit_process_waits = unread.ask("habit_process_waits", &store, Vec::new(), |arc| {
-            let habits = arc.list(KIND_HABITS)?.into_iter().map(|habit| habit.id);
-            Ok(habits
-                .filter(|id| {
-                    self.is_session_in_doubt(&self.canonical_session(&format!("habit:{id}")))
-                })
-                .collect())
-        })?;
         let habit_copy_waits = match self.copies() {
             Some(copies) => Some(unread.note("habit_copy_waits", copies.habit_waits())?),
             None => None,
@@ -4431,7 +4423,7 @@ impl Daemon {
             "habits_held_since_ms": self.habits_after_person.lock().unwrap_or_else(PoisonError::into_inner).clone(),
             "running_habits": self.running_habits(),
             "running_habits_elsewhere": self.copies().map(|c| c.running_habits()).unwrap_or_default(),
-            "habit_process_waits": habit_process_waits,
+            "habit_process_waits": self.habits_in_doubt(),
             "scheduler_tick_ms": self.scheduler_tick_ms.load(Ordering::Relaxed),
             "recent_turn_failures": recent_turn_failures,
         });
@@ -6559,6 +6551,20 @@ impl Daemon {
     /// [`Self::interrupted_turns`] left to a process that may still live.
     pub(crate) fn is_session_taken(&self, session: &str) -> bool {
         self.is_session_busy(session) || self.is_session_in_doubt(&self.canonical_session(session))
+    }
+
+    /// The habits whose last turn a process that may still live holds. Only memory is read, so a
+    /// status that ran out of time still has them.
+    fn habits_in_doubt(&self) -> BTreeSet<String> {
+        let mut held: BTreeSet<String> = BTreeSet::new();
+        #[cfg(windows)]
+        held.extend(self.foreground_exits.sessions());
+        let in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
+        let turns = in_doubt.iter().flat_map(BTreeMap::values);
+        held.extend(turns.filter_map(Value::as_str).map(str::to_string));
+        (held.iter())
+            .filter_map(|session| session.strip_prefix("habit:").map(str::to_string))
+            .collect()
     }
 
     fn is_session_in_doubt(&self, session: &str) -> bool {
