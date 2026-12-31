@@ -19,6 +19,8 @@ def line(text):
     return [{"same": c == "=", "passed_at": {"P": "5", "p": "1"}.get(c, ""), "mac_passed_at": {"P": "5", "p": "1"}.get(c, ""), "failed": {"f": 1, "F": 2, "B": 3}.get(c, 0), "failed_at": "3" if c in "fFB" else "", "failed_last": {"f": "3", "F": "4", "B": "6"}.get(c, ""), "failed_lately": c in "fFB", "going": c == "g", "out": c == "x"} for c in "p" + text]
 
 
+# Queues short enough to read. What it does with the real limit is in `Pieces`.
+@mock.patch.object(q, "LANDS", 5)
 class Choose(unittest.TestCase):
     def picks(self, text, place):
         with self.subTest(text):
@@ -308,8 +310,24 @@ class Pieces(unittest.TestCase):
 
     def test_builds_that_ask_together_dont_ask_twice(self):
         fifteen = self.queue(*["." * 8] * 15)
-        self.assertEqual(self.asked(fifteen), (q.IN_LINE, q.IN_LINE))
-        self.assertEqual(self.asked(fifteen, in_line=q.IN_LINE), (0, 0))
+        self.assertEqual(self.asked(fifteen), (q.PIECES, q.PIECES))  # one build, the last, stands for them all
+        with mock.patch.object(q, "LANDS", 5):
+            self.assertEqual(self.asked(fifteen), (q.IN_LINE, q.IN_LINE))
+            self.assertEqual(self.asked(fifteen, in_line=q.IN_LINE), (0, 0))
+
+    def test_eight_macs_land_a_full_queue_with_one_build(self):
+        builds = self.queue(*["." * q.PIECES] * 15)
+        for piece in builds[0]["pieces"]:
+            piece["mac_passed_at"] = "01"
+        q.whole(builds)
+        for _ in range(q.PIECES):
+            place, k = q.pick(builds)
+            self.assertEqual(place, 15)
+            builds[place]["pieces"][k]["going"] = True
+        for piece in builds[15]["pieces"]:
+            piece.update(going=False, mac_passed_at="02")
+        q.whole(builds)
+        self.assertEqual(q.landed(builds), 15)
         self.assertEqual(self.asked(self.queue(*["." * 8] * 5), here=[5] * 8), (0, 0))
 
     def test_one_builds_worth_of_macs_is_kept_and_replaced_in_time(self):
@@ -324,7 +342,7 @@ class Pieces(unittest.TestCase):
     def play(self, seed, flaky=.02, out=0.0):
         """Eight Macs on a made-up queue, each piece five minutes: (landed, blamed, broken, builds, minutes until that's known)."""
         dice = random.Random(seed)
-        n = dice.randint(1, 12)
+        n = dice.randint(1, 20)
         builds = self.queue(*["=" if dice.random() < .2 else "." * q.PIECES for _ in range(n)])
         for piece in builds[0]["pieces"]:
             piece["mac_passed_at"] = "01"

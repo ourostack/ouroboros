@@ -36,7 +36,7 @@ MAC, OTHERS, WHOLE = "rust-v2 on macOS, in pieces" + (" (trial)" if TRIAL else "
 # A required check that was skipped lets a pull request land too.
 PASS = ("SUCCESS", "SKIPPED")
 # At most this many pull requests land at once: `max_entries_to_merge` in the queue's settings.
-LANDS = 5
+LANDS = 15
 # ourostack/.github's merge keeper takes a pull request out of the queue by these words (tools/rearm-merges/own-tests.mjs).
 BLAME = "The Mac tests fail with this change"
 # How many pieces one build's tests are cut into. On 31 December 2026 they ran 32 minutes on one Mac, and the slowest single test took
@@ -57,8 +57,8 @@ TESTED = ("engine", ".github/workflows/rust-v2.yml", ".github/workflows/rust-v2-
 
 
 def landed(builds):
-    """The place up to which everything can land on the passes there are. The first is main. A pass takes along at most the four
-    ahead of it, so one further back lands nothing until the queue gets there."""
+    """The place up to which everything can land on the passes there are. The first is main. A pass takes along those
+    ahead of it, up to LANDS in all, so one further back lands nothing until the queue gets there."""
     good = 0
     while True:
         near = [i for i in range(good + 1, min(good + LANDS, len(builds) - 1) + 1) if builds[i]["passed_at"] and not builds[i]["out"]]
@@ -112,7 +112,7 @@ def choose(builds):
             # When the one ahead fails as well, it's the Macs or something they need. That's tried again after a while.
             tries = [] if blamed(builds) or builds[bad - 1]["failed_lately"] else [bad - 1]
         return next((i for i in tries if not builds[i]["going"]), None)
-    # The last build in reach that brings a change of its own. Where a Mac has one already, the next five after it.
+    # The last build in reach that brings a change of its own. Where a Mac has one already, the next ones after it.
     from_here = good
     while from_here < len(builds) - 1:
         reach = [i for i in stands_for if from_here < i <= from_here + LANDS]
