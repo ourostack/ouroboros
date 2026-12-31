@@ -15,7 +15,9 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "paths": {
-      "@ouro.bot/friends/a2a-client": ["./node_modules/@ouro.bot/friends/dist/a2a-client/index.d.ts"]
+      "@ouro.bot/friends/a2a-client": ["./node_modules/@ouro.bot/friends/dist/a2a-client/index.d.ts"],
+      "@ouro.bot/friends/observability": ["./node_modules/@ouro.bot/friends/dist/observability.d.ts"],
+      "@ouro.bot/friends/types": ["./node_modules/@ouro.bot/friends/dist/types.d.ts"]
     }
   },
   "files": ["src/ouro-ax/help.ts"],

@@ -19,7 +19,7 @@ describe("ordinary turns with the published Friends file store", () => {
   let providerCalls: number
 
   beforeEach(() => {
-    home = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-friend-turn-"))
+    home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ouro-friend-turn-")))
     vi.stubEnv("HOME", home)
     vi.stubEnv("USERPROFILE", home)
     resetIdentity()
