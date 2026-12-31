@@ -409,7 +409,10 @@ fn restart_onto(
     for (done, (agent, before)) in agents.iter().enumerate() {
         match restart_one(host, agent, before, commit, cut, watch) {
             Ok(true) => {
-                watch.well.insert((agent.name.clone(), commit.to_string()));
+                // With no line to check, nothing says it runs well.
+                if !before.is_empty() {
+                    watch.well.insert((agent.name.clone(), commit.to_string()));
+                }
                 checked.push(agent.name.clone());
             }
             Ok(false) => {}
@@ -1237,6 +1240,9 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
         }
     {
         let when = ouro_arc::format_iso8601_utc(failed.at_ms);
+        let hold = format!(
+            ". Automatic updates, urgent ones too, then wait 7 days or until `{TOOL_NAME} update`"
+        );
         let (says, fix) = if failed.rolled_back {
             (
                 format!(
@@ -1254,10 +1260,7 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
                     "the automatic update to {} failed at {when}, and {}, which was put back, doesn't run well either: {}. {} is the last build that did",
                     failed.tag, failed.on, failed.why, failed.from
                 ),
-                format!(
-                    "run {}. Automatic updates, urgent ones too, then wait 7 days or until `{TOOL_NAME} update`",
-                    recovery(failed)
-                ),
+                format!("run {}{hold}", recovery(failed)),
             )
         } else {
             (
@@ -1265,7 +1268,15 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
                     "the automatic update to {} failed at {when}, and {} could not be seen running again: {}",
                     failed.tag, failed.from, failed.why
                 ),
-                format!("run {}", recovery(failed)),
+                format!(
+                    "run {}{}",
+                    recovery(failed),
+                    if installed == Some(failed.from.as_str()) {
+                        ""
+                    } else {
+                        &hold
+                    }
+                ),
             )
         };
         let next = waiting(installed, state).map_or_else(String::new, |next| format!(". {next}"));
@@ -3496,6 +3507,10 @@ mod tests {
                     && fix.contains("ouro-v2 restart --agent slugger"),
                 "{fix}"
             );
+            // Only going back from it starts the hold.
+            assert!(fix.contains("wait 7 days"), "{fix}");
+            let there = line(true, Some(OLD), &state, None).fix.unwrap();
+            assert!(!there.contains("wait 7 days"), "{there}");
         }
     }
 
