@@ -56,8 +56,9 @@ const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with i
 /// Added when the skipped call could have said it is safe to finish first.
 const STEERED_FINISH: &str = "If it still stands, run it now; with `repeatable: true` a call that is safe to run twice is finished before new guidance is read";
 
-/// Prefix and text recorded when an approved tool call was interrupted mid-flight by a crash.
-const INTERRUPTED_TOOL_RESULT_PREFIX: &str = "interrupted:";
+/// How the result of a call starts that may or may not have finished.
+pub const INTERRUPTED_TOOL_RESULT_PREFIX: &str = "interrupted:";
+/// Recorded when an approved tool call was interrupted mid-flight by a crash.
 const INTERRUPTED_TOOL_RESULT: &str = "interrupted: the process crashed while this approved tool \
     call was executing; its outcome is unknown — verify state before retrying";
 
@@ -69,7 +70,9 @@ const EXPIRED_TOOL_RESULT_PREFIX: &str = "expired:";
 const EXPIRED_TOOL_RESULT: &str = "expired: approval timed out before this tool call was approved";
 
 /// Prefix recorded when a `PostToolUse` hook replaces model-visible output with a block notice.
-const HOOK_BLOCKED_TOOL_RESULT_PREFIX: &str = "blocked by hook:";
+pub const HOOK_BLOCKED_TOOL_RESULT_PREFIX: &str = "blocked by hook:";
+/// How the result of a call starts that never ran.
+pub const SKIPPED_TOOL_RESULT_PREFIX: &str = "skipped:";
 
 #[derive(Debug, Clone)]
 pub struct TurnConfig {

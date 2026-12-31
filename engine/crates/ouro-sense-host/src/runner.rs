@@ -130,7 +130,7 @@ pub const REFUSAL_REPLY: &str = "The AI model I run on refused to continue, so I
 const OLD_REFUSAL_REPLY: &str = "Your message was received, but the model refused the turn. The turn ended before completion. Don’t send it again.";
 
 /// Whether `text` is an agent's own notice of a refusal, which wants no answer.
-pub(crate) fn is_refusal_reply(text: &str) -> bool {
+pub fn is_refusal_reply(text: &str) -> bool {
     text == REFUSAL_REPLY || text == OLD_REFUSAL_REPLY
 }
 

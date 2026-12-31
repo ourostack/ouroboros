@@ -626,7 +626,7 @@ fn a_sent_message_says_what_is_known_since() {
     .unwrap();
     assert_eq!(
         line("M1"),
-        "; Sam has written since, maybe about something else; first, 1m ago: \"[model refused this turn]\""
+        "; Sam has written since, maybe about something else; first, 1m ago: \"[words left out: the model provider blocked the turn on this]\""
     );
     // A reaction or a reply to that very message is an answer, whatever they write after it.
     heard("heart", "chat-sam", react("M1"));
@@ -3386,7 +3386,7 @@ fn a_refused_message_and_its_idle_note_stay_out_of_peek_and_reminders() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|m| m["id"] == note["id"] && m["kind"] == "steer_delivered")
+            .any(|m| m["id"] == note["id"] && m["kind"] == "steer_blocked")
     );
     let recent = ouro_daemon::recent_exchange::recent_exchange_elsewhere(
         &d,
@@ -3446,17 +3446,29 @@ fn a_steer_read_before_a_refusal_is_not_delivered_twice() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|e| e["kind"] == "steer_delivered")
+            .any(|e| e["kind"] == "steer_blocked")
     );
     assert!(!peek.to_string().contains("READ_ONCE"));
-    let next = Recording(Mutex::default());
-    d.run_turn(&TurnRequest::new(session, "next"), &next)
-        .unwrap();
-    assert!(
-        !serde_json::to_string(&next.0.lock().unwrap()[0])
-            .unwrap()
-            .contains("READ_ONCE")
-    );
+    // The agent can still open it, by itself, from the id the next turn is told.
+    let id = peek["newest_first"][0]["id"].as_str().unwrap().to_string();
+    let opened = call(&d, "cli", "peek_session", json!({"message": id}));
+    assert_eq!(opened["text"], "READ_ONCE", "{opened}");
+    // A look at the records doesn't bring the words back by itself.
+    let sql = "SELECT receipt FROM side_effect_journal WHERE action = 'steer'";
+    let records = call(&d, "cli", "arc_query", json!({"sql": sql})).to_string();
+    assert!(records.contains("words left out"), "{records}");
+    assert!(!records.contains("READ_ONCE"), "{records}");
+    // A guest isn't told of notes from other chats.
+    for (trust, told) in [(Trust::Friend, false), (Trust::Family, true)] {
+        let next = Recording(Mutex::default());
+        let mut req = TurnRequest::new(session, "next");
+        req.trust = trust;
+        d.run_turn(&req, &next).unwrap();
+        let sent = serde_json::to_string(&next.0.lock().unwrap()[0].messages).unwrap();
+        assert!(sent.contains("blocked your turn"), "{sent}");
+        assert!(!sent.contains("READ_ONCE"), "{sent}");
+        assert_eq!(sent.contains(&id), told, "{trust:?}: {sent}");
+    }
 }
 
 #[test]
@@ -3729,8 +3741,11 @@ fn a_refusal_after_a_second_interruption_masks_the_notes_read_with_the_call() {
             .iter()
             .find(|item| item["id"] == id)
             .unwrap();
-        assert_eq!(entry["kind"], "steer_delivered");
-        assert_eq!(entry["text"], "[guidance for a refused turn]");
+        assert_eq!(entry["kind"], "steer_blocked");
+        assert_eq!(
+            entry["text"],
+            "[words left out: the model provider blocked the turn that held this]"
+        );
     }
     let store = d.arc_store().unwrap();
     assert_eq!(
