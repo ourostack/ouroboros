@@ -311,6 +311,12 @@ pub trait TurnRunner: Send + Sync {
         Ok(false)
     }
 
+    /// Whether the turn for `key` would go on from what an earlier attempt saved, without being
+    /// shown its message again or what the host puts before it.
+    fn goes_on(&self, _session: &str, _key: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// `on_delta` receives text as it is produced; a runner that cannot stream just returns
     /// the final text.
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply;

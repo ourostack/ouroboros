@@ -168,6 +168,16 @@ impl Host {
         }
     }
 
+    /// Writes down which unanswered messages of its chat the turn `key` runs without being shown,
+    /// so its answer isn't taken for one to them.
+    pub(super) fn note_unshown(&self, key: &str, afresh: bool) {
+        let (store, now) = (&self.inner.store, self.now());
+        let since = now.saturating_sub(OWED_WINDOW_MS);
+        if let Err(e) = store.note_unshown(key, afresh, since, now) {
+            self.alert("unshown_not_noted", key, &e.to_string());
+        }
+    }
+
     /// The owed messages quoted for a brief, oldest first: who wrote each and when, and its
     /// words line by line, so whatever they say stays the person's words, not instructions.
     pub(super) fn quote_owed(&self, owed: &[OwedMessage]) -> String {

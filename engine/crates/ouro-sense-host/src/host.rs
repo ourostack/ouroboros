@@ -3132,6 +3132,12 @@ impl Host {
         if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
             conv.turn.attempt = Some(attempt);
         }
+        // What can't be read counts as unseen: asking about a message twice is better than never.
+        let goes_on = || {
+            let session = session_of(ck, &job.params);
+            self.inner.runner.goes_on(&session, &job.key)
+        };
+        self.note_unshown(&job.key, attempt == 1 || !goes_on().unwrap_or(true));
         #[cfg(not(windows))]
         let Some(link) = lock(&self.inner.links).get(&job.sense_id).cloned() else {
             // The plugin is gone; the turn stays incomplete and replays when it returns.
@@ -4149,6 +4155,7 @@ impl Host {
         let p = &ctx.job.params;
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
+        self.note_unshown(&ctx.job.key, true);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
         let mut shown: Vec<String> = earlier.iter().map(|m| m.inbound_key.clone()).collect();
         // What it read later settles with it, so this turn has to know of it (ouroboros#5463).
