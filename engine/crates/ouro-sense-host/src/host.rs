@@ -3402,7 +3402,7 @@ impl Host {
             ],
         );
         // Nobody will speak on this call, so the line is not left open.
-        if call {
+        if self.offers(&job.sense_id, ActionName::VoiceEndCall) {
             let ended = self.end_call(&job.sense_id, &p.conversation_id, "", "unknown caller");
             if let Err(e) = ended {
                 self.alert("stranger_call_not_ended", &job.key, &e);
