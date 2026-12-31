@@ -1540,6 +1540,50 @@ mod tests {
         assert_eq!(cleared("connected", renewed), [key]);
     }
 
+    /// #5395: doctor ran while the daemon was still starting, and told a sign-in about to end as
+    /// cleared.
+    #[test]
+    fn a_tool_servers_red_lines_outlast_a_daemon_that_does_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("slugger.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
+        let told: BTreeMap<String, String> = ["sign_in_ends web", "mcp_signed_out:web"]
+            .into_iter()
+            .chain(["mcp_server_failed:web"])
+            .map(|problem| (format!("slugger mcp: {problem}"), String::from("red")))
+            .collect();
+        let doctor = |servers: Value| {
+            let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+            let config = json!({"name": "slugger", "outward": lane, "inner": lane, "desk": false,
+                "mcpServers": servers});
+            std::fs::write(root.join("agent.json"), config.to_string()).unwrap();
+            let daemon = ouro_daemon::Daemon::open(&root).unwrap();
+            let data = crate::doctor_report::report_with(
+                None,
+                &daemon,
+                "slugger",
+                true,
+                |_| vec![],
+                |_| vec![],
+                &|_, _| Err(crate::doctor_build::NoAnswer::NotNow("offline".into())),
+            );
+            crate::doctor_report::lines(&data)
+        };
+        let cleared = |lines: Vec<Line>| {
+            assert!(lines.iter().any(|l| l.area == "lanes"), "{lines:?}");
+            news(&[(member("slugger"), lines)], &told).1
+        };
+        let lines = doctor(json!({"web": {"command": "no-such-program"}}));
+        let line = lines.iter().find(|l| l.area == "mcp").unwrap();
+        assert!(line.unproven() && line.says.contains("`web`"), "{line:?}");
+        assert!(cleared(lines).is_empty());
+        // An agent without tool servers has nothing left to ask.
+        let lines = doctor(json!({}));
+        assert!(lines.iter().all(|l| l.area != "mcp"), "{lines:?}");
+        assert_eq!(cleared(lines).len(), told.len());
+    }
+
     #[test]
     fn the_agent_hears_what_doctor_repaired_though_nothing_is_red() {
         let runs = runs();
