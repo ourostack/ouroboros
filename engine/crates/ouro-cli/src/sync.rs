@@ -75,6 +75,9 @@ fn may_pass(why: &str) -> bool {
                 "non-fast-forward",
                 "(fetch first)",
                 "Not possible to fast-forward",
+                // A file was written just before git replaced it.
+                "would be overwritten by merge",
+                "not uptodate. Cannot merge.",
                 "no answer in ",
                 "Could not resolve host",
                 "Failed to connect",
@@ -3435,7 +3438,8 @@ exec git "$@"
                 return;
             };
             assert!(!w.sync());
-            assert!(w.line().1.contains("overwritten"), "{:?}", w.line());
+            let (ok, said, _) = w.line();
+            assert!(ok && said.contains("overwritten"), "{said}");
             assert!(w.sync(), "{:?}", w.line());
             assert_both_edits_synced(&w, 5);
         }
@@ -4042,6 +4046,7 @@ esac"#
             "git: error: cannot lock ref 'HEAD'",
             "git: fatal: Unable to create 'index.lock': File exists",
             "git: ! [rejected] main -> main (non-fast-forward)",
+            "git: error: Entry 'arc/a.json' not uptodate. Cannot merge.",
         ] {
             assert!(may_pass(why), "{why}");
         }
