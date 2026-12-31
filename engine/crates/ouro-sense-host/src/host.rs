@@ -1860,9 +1860,13 @@ impl Host {
 
     /// Whether [`Self::relay`] has handed over the message with this `key`.
     pub fn was_handed(&self, sense_id: &str, key: &str) -> ouro_arc::Result<bool> {
-        let transport = self.unprompted_transport(sense_id);
-        let key = relay::turn_key(sense_id, &transport, key);
+        let key = self.handed_key(sense_id, key);
         Ok(self.inner.store.turn_attempt(&key)?.is_some())
+    }
+
+    /// The journal key of the message with this `key` once [`Self::relay`] has handed it over.
+    pub fn handed_key(&self, sense_id: &str, key: &str) -> String {
+        relay::turn_key(sense_id, &self.unprompted_transport(sense_id), key)
     }
 
     /// The hand-off's worker still owns the send and will record either its receipt or

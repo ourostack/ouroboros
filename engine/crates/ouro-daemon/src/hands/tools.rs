@@ -129,7 +129,7 @@ pub struct DaemonTools {
     copies: CopiesSlot,
     /// By session and message, the copy it was told had already gone: its next call sends, unless
     /// another copy went since.
-    told_sent: Mutex<HashMap<(String, String), String>>,
+    told_sent: Mutex<HashMap<(String, String), Vec<String>>>,
     /// By phone call, the question of the voice's that an answer is for, or `None` when it has asked
     /// none since the last answer. A call from before a restart isn't here.
     phone_questions: Mutex<HashMap<String, Option<String>>>,
@@ -188,6 +188,33 @@ fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
 }
 
 const ALREADY_HANDED: &str = "already handed over by this same call; don't resend it";
+
+/// Refuses the send `key` when a warning came while the other copies were told of it, such as
+/// that the copy whose run this turn took over is back. The turn looks for one only before a
+/// call starts, and telling them can take as long as a fetch and a push. Unless this call was
+/// made before (`again`), and may have gone out then, they hear no more of it. As in the turn,
+/// an approved call isn't held.
+fn still_stands(
+    copies: &Copies,
+    ctx: &ToolContext,
+    key: &str,
+    again: bool,
+    cancel: &CancelToken,
+) -> Result<(), String> {
+    if ctx.approved || !cancel.holds_changes() {
+        return Ok(());
+    }
+    let what = if again {
+        "not tried again, and an earlier try may have gone out"
+    } else {
+        copies.after_send(key, true);
+        "not sent"
+    };
+    Err(format!(
+        "{what}: a warning came before this went out. Read it, and if this still stands, make the \
+         same call again."
+    ))
+}
 
 /// What `send_message` says of a message the turn running in that chat was given to say.
 fn handed_over(sense: &str, conversation_id: &str, note: &str) -> String {
@@ -1268,6 +1295,41 @@ impl DaemonTools {
         self
     }
 
+    /// Refuses, once, a message to a chat where another copy already sent these words, or may
+    /// have sent something, and again when there is another such send. Not when one of them was
+    /// this very call, by its key, and it is `left` where it can still be asked about: making it
+    /// again brings its receipt, whatever else went there.
+    #[allow(clippy::too_many_arguments)]
+    fn not_sent_by_a_copy(
+        &self,
+        copies: &Copies,
+        ctx: &ToolContext,
+        to: &Destination<'_>,
+        text: &str,
+        said: &str,
+        this: &str,
+        left: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let (session, guest) = (&ctx.session_id, ctx.trust.is_guest());
+        let (sense, chat) = (to.sense, to.conversation_id);
+        let Some((keys, note)) = copies.sent_elsewhere(session, guest, sense, chat, said) else {
+            return Ok(());
+        };
+        if keys.iter().any(|key| key == this) && left()? {
+            return Ok(());
+        }
+        let call = (
+            session.to_string(),
+            format!("copy\0{}\0{said}", sent_content(to, text)),
+        );
+        let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
+        if (told.get(&call)).is_some_and(|known| keys.iter().all(|key| known.contains(key))) {
+            return Ok(());
+        }
+        told.insert(call, keys);
+        Err(note)
+    }
+
     fn send_message(
         &self,
         input: &Value,
@@ -1312,6 +1374,14 @@ impl DaemonTools {
         );
         // One made for another machine (see `Daemon::call_for_another`) goes no further.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
+        // Another copy must know of a send to somebody outside the chat this turn answers before
+        // it goes, whichever way it goes; a plain answer in that chat waits for nothing.
+        let elsewhere = made_here && !in_chat(&ctx.session_id, sense, conversation_id);
+        let told = self.copies.get().filter(|_| elsewhere);
+        let files: Vec<Value> = (attachments.iter().map(OutboundMedia::attachment_ref))
+            .map(|file| json!(file))
+            .collect();
+        let said = sent_whole(text, &files);
         if let Some(copies) = self.copies.get().filter(|_| made_here) {
             // One a turn here was given to say is said here, though a restart starts the call over.
             let host = self.host();
@@ -1330,17 +1400,39 @@ impl DaemonTools {
                     .collect();
             }
             if copies.carries(here, &ctx.session_id, &idempotency_key, &input) {
-                return copies
-                    .send_through_another(
-                        For::SendMessage,
-                        &ctx.session_id,
-                        ctx.trust,
+                if let Some(copies) = told {
+                    let again = copies.announced(&idempotency_key);
+                    if !again {
+                        // A copy whose turn this one took over may have left this same call.
+                        let (session, key) = (&ctx.session_id, &idempotency_key);
+                        let left = || copies.was_left(session, key, &input, cancel);
+                        self.not_sent_by_a_copy(copies, ctx, &to, text, &said, key, left)?;
+                    }
+                    let from = &ctx.session_id;
+                    // It logs why it couldn't, and the send goes anyway.
+                    let _ = copies.before_send(
                         &idempotency_key,
-                        &input,
-                        &attachments,
-                        cancel,
-                    )
-                    .map_err(|e| e.why);
+                        sense,
+                        conversation_id,
+                        from,
+                        text,
+                        &said,
+                    );
+                    still_stands(copies, ctx, &idempotency_key, again, cancel)?;
+                }
+                let sent = copies.send_through_another(
+                    For::SendMessage,
+                    &ctx.session_id,
+                    ctx.trust,
+                    &idempotency_key,
+                    &input,
+                    &attachments,
+                    cancel,
+                );
+                if let Some(copies) = told {
+                    copies.after_send_elsewhere(&idempotency_key, &sent);
+                }
+                return sent.map_err(|e| e.why);
             }
         }
         let host = self.connected_host(sense)?;
@@ -1380,16 +1472,31 @@ impl DaemonTools {
         {
             let call = (ctx.session_id.clone(), sent_content(&to, text));
             let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
-            if told.remove(&call).as_ref() != Some(&message_id) {
+            // Cleared once the call passes every check below, so another refusal there doesn't
+            // bring this one back.
+            if told
+                .get(&call)
+                .is_none_or(|known| *known != [message_id.as_str()])
+            {
                 let note = format!(
                     "not sent yet: these exact words went to this chat {}s ago (message \
                      {message_id}), so they have them. To send them again anyway, make the same \
                      call again.",
                     ago_ms / 1000
                 );
-                told.insert(call, message_id);
+                told.insert(call, vec![message_id]);
                 return Err(note);
             }
+        }
+        let copies = told;
+        if let Some(copies) = copies.filter(|_| !tried) {
+            let key = &idempotency_key;
+            self.not_sent_by_a_copy(copies, ctx, &to, text, &said, key, || Ok(false))?;
+        }
+        {
+            let content = sent_content(&to, text);
+            let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
+            told.remove(&(ctx.session_id.clone(), content));
         }
         // One voice per chat: a message from any other session goes out through the turn running
         // there (see `Host::relay`). Files can't be handed over, so those are sent directly.
@@ -1401,13 +1508,36 @@ impl DaemonTools {
             {
                 return Err(why);
             }
+        }
+        let again = tried || copies.is_some_and(|copies| copies.announced(&idempotency_key));
+        let unannounced = copies.and_then(|copies| {
+            let from = &ctx.session_id;
+            (copies.before_send(&idempotency_key, sense, conversation_id, from, text, &said)).err()
+        });
+        if let Some(copies) = copies {
+            still_stands(copies, ctx, &idempotency_key, again, cancel)?;
+            // Only now, so a warning doesn't have the same send pointed out twice.
+            let pointed_out = format!("copy\0{}\0{said}", sent_content(&to, text));
+            let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
+            told.remove(&(ctx.session_id.clone(), pointed_out));
+        }
+        if attachments.is_empty() {
             let handed = Handed {
                 from: &ctx.session_id,
                 text: goes,
                 in_reply_to: to.in_reply_to,
                 key: &idempotency_key,
             };
-            let note = match host.relay(sense, conversation_id, &handed, ctx.trust)? {
+            let relayed = host.relay(sense, conversation_id, &handed, ctx.trust);
+            if let Some(copies) = copies {
+                match &relayed {
+                    Ok(Relayed::NoRunningTurn) => {}
+                    Ok(_) => copies
+                        .after_handing(&idempotency_key, host.handed_key(sense, &idempotency_key)),
+                    Err(_) => copies.after_send(&idempotency_key, true),
+                }
+            }
+            let note = match relayed? {
                 Relayed::NoRunningTurn => None,
                 Relayed::Handed => Some(
                     "the turn there says it, or it goes out as written; if left out, it comes back to you. Don't resend it",
@@ -1418,54 +1548,57 @@ impl DaemonTools {
                 return Ok(handed_over(sense, conversation_id, note));
             }
         }
-        let sent = self
-            .recorder()
-            .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
-                // An approval continuation may not have saved this step yet. Its
-                // cancellation fence still shares the answering turn's mailbox.
-                if sense == IMESSAGE_SENSE
-                    && made_here
-                    && ctx.subagent_depth == 0
-                    && let Some(turn) = host.mailbox_turn(cancel)
-                {
-                    host.store()
-                        .bind_imessage_turn(&turn, &idempotency_key)
-                        .map_err(|e| {
-                            format!("could not save the iMessage turn before sending: {e}")
-                        })?;
-                }
-                let (message_id, replayed) = host.send_proactive_with_receipt(
-                    sense,
-                    conversation_id,
-                    to.in_reply_to,
-                    goes,
-                    &attachments,
-                    &idempotency_key,
-                )?;
-                Ok(Sent {
-                    said: sent_text(
-                        text,
-                        if text_only(sense, &message_id) {
-                            &[]
-                        } else {
-                            &attachments
-                        },
-                    ),
-                    message_id,
-                    replayed,
-                })
-            })
-            .map_err(|error| {
-                // Only when it certainly didn't go out: "carry on another way" after a send that
-                // may have would send it twice.
-                let never_tried = !host.is_connected(sense)
-                    && matches!(host.store().get_side_effect(&idempotency_key), Ok(None));
-                if never_tried {
-                    harness_gap(error)
-                } else {
-                    error
-                }
-            })?;
+        let sent =
+            self.recorder()
+                .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
+                    // An approval continuation may not have saved this step yet. Its
+                    // cancellation fence still shares the answering turn's mailbox.
+                    if sense == IMESSAGE_SENSE
+                        && made_here
+                        && ctx.subagent_depth == 0
+                        && let Some(turn) = host.mailbox_turn(cancel)
+                    {
+                        host.store()
+                            .bind_imessage_turn(&turn, &idempotency_key)
+                            .map_err(|e| {
+                                format!("could not save the iMessage turn before sending: {e}")
+                            })?;
+                    }
+                    let (message_id, replayed) = host.send_proactive_with_receipt(
+                        sense,
+                        conversation_id,
+                        to.in_reply_to,
+                        goes,
+                        &attachments,
+                        &idempotency_key,
+                    )?;
+                    Ok(Sent {
+                        said: sent_text(
+                            text,
+                            if text_only(sense, &message_id) {
+                                &[]
+                            } else {
+                                &attachments
+                            },
+                        ),
+                        message_id,
+                        replayed,
+                    })
+                });
+        if let Some(copies) = copies {
+            copies.after_send(&idempotency_key, sent.is_err());
+        }
+        let sent = sent.map_err(|error| {
+            // Only when it certainly didn't go out: "carry on another way" after a send that
+            // may have would send it twice.
+            let never_tried = !host.is_connected(sense)
+                && matches!(host.store().get_side_effect(&idempotency_key), Ok(None));
+            if never_tried {
+                harness_gap(error)
+            } else {
+                error
+            }
+        })?;
         if !sent.replayed
             && sent.record == SessionRecord::SkippedCurrentSession
             && !text.trim().is_empty()
@@ -1488,6 +1621,12 @@ impl DaemonTools {
                 .iter()
                 .map(|m| json!({"name": m.name, "mime": m.mime, "bytes": m.bytes, "sha256": m.sha256}))
                 .collect();
+        }
+        if let Some(why) = unannounced {
+            receipt["other_copies"] = json!(format!(
+                "your other copies don't know of this send yet ({why}); it went anyway, and they \
+                 hear of it with the next note"
+            ));
         }
         Ok(receipt.to_string())
     }
@@ -2784,6 +2923,16 @@ pub(crate) struct Destination<'a> {
     pub(crate) in_reply_to: Option<&'a str>,
 }
 
+/// Whether `sense` conversation `conversation_id` is the chat the turn in `session`
+/// (`transport:conversation`, maybe with `#thread`) answers. Unsure counts as elsewhere.
+pub(crate) fn in_chat(session: &str, sense: &str, conversation_id: &str) -> bool {
+    let chat = session.split('#').next().unwrap_or(session);
+    chat.split_once(':')
+        .is_some_and(|(transport, conversation)| {
+            transport == sense && same_chat(conversation) == same_chat(conversation_id)
+        })
+}
+
 /// The key every retry of call `call_id` of `tool` shares (see [`DaemonTools::call_key`]).
 fn retry_key(tool: &str, session_id: &str, call_id: &str, content: &str) -> String {
     // The now board splits the key at its colons to find the session.
@@ -2805,6 +2954,15 @@ fn sent_content(to: &Destination<'_>, text: &str) -> String {
 /// A file of a message, as the same key digests it.
 fn sent_file(sha256: &str, name: &str) -> String {
     format!("\0{sha256}\0{name}")
+}
+
+/// What a message says with its `files`, as the journal keeps those: by what they hold, since
+/// another one may have the same name.
+pub(crate) fn sent_whole(text: &str, files: &[Value]) -> String {
+    files.iter().fold(sent_text(text, &[]), |said, file| {
+        let word = |name: &str| file[name].as_str().unwrap_or_default();
+        said + &sent_file(word("handle"), word("name"))
+    })
 }
 
 /// Whether this machine's iMessage sense can look in Find My.
@@ -3072,7 +3230,7 @@ pub(crate) fn says_the_same(payload: &Value, to: &Destination<'_>, input: &Value
         && (went == text || marked && written(went) == written(text))
 }
 
-fn text_only(sense: &str, id: &str) -> bool {
+pub(crate) fn text_only(sense: &str, id: &str) -> bool {
     sense.trim() == receipts::PEERS && id.starts_with(ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX)
 }
 

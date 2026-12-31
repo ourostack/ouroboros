@@ -294,8 +294,24 @@ fn apply_group(tx: &crate::store::Tx<'_>, group: &Group, out: &mut GroupResult) 
     for item in &group.recs {
         let t = Target::resolve(&item.kind)?;
         let key = count_key(&item.kind, t.is_generic());
+        if item.body["prunedPromise"] == true
+            && let Some(end) = crate::CarriedPromise::from_snapshot(&item.source, item.body.clone())
+            && end.retired
+        {
+            if tx.take_promise(&end)? {
+                *out.inserted.entry(key.clone()).or_default() += 1;
+            }
+            *out.counts.entry(key).or_default() += 1;
+            continue;
+        }
         let canonical = serde_json::to_string(&item.body)?;
         match tx.get_raw(&t, &item.id)? {
+            None if tx.retired_promise(&item.kind, &item.id)?.is_some() => {
+                out.conflicts.push((
+                    item.source.clone(),
+                    "this promise was closed and pruned; not restored".into(),
+                ));
+            }
             None => {
                 let sp = if t.is_generic() {
                     &item.arc_path
@@ -322,7 +338,14 @@ fn apply_group(tx: &crate::store::Tx<'_>, group: &Group, out: &mut GroupResult) 
                         item.source.clone(),
                         format!("id `{}` is already imported from another file", item.id),
                     ));
-                } else if same {
+                } else if same
+                    // Another copy's note can come before the file: the later change stays, and
+                    // every finished step.
+                    || crate::CarriedPromise::from_snapshot(&item.source, item.body.clone())
+                        .map(|promise| tx.take_promise(&promise))
+                        .transpose()?
+                        == Some(true)
+                {
                     *out.counts.entry(key).or_default() += 1;
                 } else {
                     out.conflicts.push((

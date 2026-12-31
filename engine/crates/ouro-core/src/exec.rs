@@ -900,7 +900,7 @@ impl CancelToken {
     }
 
     /// True while a [`Self::steer_warning`] is not yet delivered.
-    pub(crate) fn holds_changes(&self) -> bool {
+    pub fn holds_changes(&self) -> bool {
         let steering = self.steering();
         steering.queued.iter().any(|piece| piece.holds_changes)
     }

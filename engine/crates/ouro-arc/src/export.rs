@@ -213,6 +213,12 @@ fn collect(store: &ArcStore) -> Result<BTreeMap<String, Content>> {
             }
             lists.insert(kind, records);
         }
+        for ending in tx.endings()? {
+            files.insert(
+                format!("{}/{}.json", ending.lane.kind(), ending.id),
+                Content::Json(ending.body),
+            );
+        }
         for case in tx.line_keys("evolution_trace_lines", "case_id")? {
             let lines = tx.lines_list("evolution_trace_lines", "case_id", &case)?;
             files.insert(

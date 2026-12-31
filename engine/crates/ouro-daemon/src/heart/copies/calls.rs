@@ -295,9 +295,16 @@ fn wants_files(tool: For, input: &Value) -> bool {
     tool == For::ReadChat && input["files"].is_string()
 }
 
+const ABROAD: &str = " on another machine";
+
 /// `session` as another machine knows it, never taken for one of its own.
 pub(crate) fn abroad(session: &str) -> String {
-    format!("{session} on another machine")
+    format!("{session}{ABROAD}")
+}
+
+/// Whether a call in `session` was made here for another machine.
+pub(super) fn is_abroad(session: &str) -> bool {
+    session.ends_with(ABROAD)
 }
 
 /// The same whichever machine asks, even after a different one takes over the turn.
@@ -354,6 +361,12 @@ struct AnswerRead {
 impl Calls {
     pub(super) fn sending(&self, key: &str) -> bool {
         lock(&self.in_flight).contains(key)
+    }
+
+    pub(super) fn promises_changed(&self) {
+        if let Some(daemon) = self.makes.get().and_then(std::sync::Weak::upgrade) {
+            daemon.mark_snapshots_dirty();
+        }
     }
 
     /// Whether this copy makes other copies' calls.
@@ -1383,6 +1396,30 @@ impl Copies {
             let name = peers.get(machine).map_or(machine, |p| &p.note.name);
             (machine.to_string(), name.to_string())
         }))
+    }
+
+    /// Whether the call `key` of `session`, with this `input`, was left for another machine and
+    /// making it again brings its receipt: it is still there to ask about, or this machine is the
+    /// one that made it. Fails when the remote can't be asked for as long as a call waits.
+    pub(crate) fn was_left(
+        &self,
+        session: &str,
+        key: &str,
+        input: &Value,
+        cancel: &CancelToken,
+    ) -> Result<bool, String> {
+        if matches!(self.as_receiver(session, key, input), Ok(Some(_))) {
+            return Ok(true);
+        }
+        let limit = Duration::from_millis(WAIT) + GIT_LIMIT;
+        let _within = cancel.within(limit, Alive::WaitingFor("another machine"));
+        let left = self.left_before(&call_id(session, key), true, cancel);
+        left.map(|left| left.is_some()).map_err(|why| {
+            format!(
+                "not sent now: another of your copies may already have sent this, and the git \
+                 remote can't be reached to see ({why}). Look in the chat before you send it again."
+            )
+        })
     }
 
     /// Whether a call waited as long as one does. The clock may be set back meanwhile.

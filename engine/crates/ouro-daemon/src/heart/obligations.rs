@@ -13,7 +13,7 @@
 use crate::heart::hand_off;
 use ouro_arc::{
     ArcStore, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, day_from_ms,
-    format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_time_ms,
+    format_iso8601_utc, lifecycle_open, promise_changed_ms,
 };
 use ouro_mind::{DeskKind, DeskRecord};
 use serde_json::{Value, json};
@@ -253,27 +253,6 @@ pub struct Swept {
     pub cares_error: Option<String>,
 }
 
-/// When a closed promise last changed: the latest of its close and change times, so one closed
-/// by any path is kept a full [`PRUNE_CLOSED_AFTER_MS`].
-fn closed_ms(body: &Value) -> Option<u64> {
-    let at = |key: &str| match &body[key] {
-        Value::String(s) => parse_iso8601_utc_ms(s).ok(),
-        v => v.as_u64(),
-    };
-    [
-        "closedAt",
-        "fulfilledAt",
-        "cancelledAt",
-        "returnedAt",
-        "updatedAt",
-        "updatedAtMs",
-    ]
-    .into_iter()
-    .filter_map(at)
-    .chain(record_time_ms(body))
-    .max()
-}
-
 /// Closes the promises in `arc` whose [`Keeper`] has told them, with a diary line under
 /// `bundle_root` for each, and deletes the ones closed more than 30 days ago, as of `now_ms`.
 /// Intentions and commitments from older builds become promises first, and care records become
@@ -310,7 +289,7 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
                     let _ = arc.cas_update(kind, &record.id, record.generation, &body);
                     continue;
                 }
-                if closed_ms(&record.body)
+                if promise_changed_ms(&record.body)
                     .is_some_and(|t| now_ms >= t.saturating_add(PRUNE_CLOSED_AFTER_MS))
                     && arc
                         .delete_record(kind, &record.id, record.generation)

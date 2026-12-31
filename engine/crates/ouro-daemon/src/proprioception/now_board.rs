@@ -11,7 +11,7 @@
 //! chat was sent. The current session's own chat and sends are left off: its history holds them.
 
 use crate::hands::outbound_record::note_read;
-use crate::heart::copies::{Copies, same_chat};
+use crate::heart::copies::{Copies, same_chat, same_session};
 use crate::heart::monitors;
 use crate::heart::obligations::{
     ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, rows::Cards, title, unkept, waits::Answers,
@@ -67,17 +67,6 @@ fn place(on: &str, what: &str) -> String {
         return what.into();
     }
     format!("on {on}: {what}")
-}
-
-/// Whether an ask saved from session `key` was made in the chat `session`: its sub-agents count, and
-/// machines can write one iMessage chat two ways.
-fn asked_in(key: &str, session: &str) -> bool {
-    let chat = |s: &'_ str| {
-        let s = s.split("/sub-").next().unwrap_or(s).to_string();
-        let sense = s.split(':').next().unwrap_or_default().to_string();
-        (sense, same_chat(&s).to_string())
-    };
-    chat(key) == chat(session)
 }
 
 impl View<'_> {
@@ -168,6 +157,7 @@ impl View<'_> {
             untold: self.untold(&labels),
             due: self.promises(now_ms, false),
             waiting: self.waiting(&labels, now_ms),
+            promises_dated: self.copies.is_some_and(|copies| !copies.promises_current()),
             people: people_times(
                 arc,
                 bundle_root,
@@ -320,7 +310,7 @@ impl View<'_> {
                             .is_some_and(|at| at <= now_ms.saturating_add(DUE_SOON_MS)),
                         here: r.body["origin"]["key"]
                             .as_str()
-                            .is_some_and(|key| asked_in(key, self.session)),
+                            .is_some_and(|key| same_session(key, self.session)),
                         id: r.id.clone(),
                     };
                     (at, asked)
@@ -698,6 +688,7 @@ impl View<'_> {
         let open = OpenCards::read(self.bundle_root, |_, _, _| {}).0;
         board.cards_unknown = open.partial;
         board.remote_unknown = self.copies.is_some_and(|copies| !copies.observing());
+        board.promises_dated = self.copies.is_some_and(|copies| !copies.promises_current());
         let running = self
             .arc
             .running_inbound(now_ms.saturating_sub(RUNNING_WINDOW_MS));
@@ -1354,12 +1345,12 @@ impl<'a> Labels<'a> {
 mod tests {
     #[test]
     fn an_ask_belongs_to_its_chat_however_a_machine_or_a_sub_agent_wrote_it() {
-        use super::asked_in;
+        use super::same_session;
         let chat = "imessage:any;-;+15550100100";
-        assert!(asked_in("imessage:iMessage;-;+15550100100", chat));
-        assert!(asked_in("imessage:any;-;+15550100100/sub-1-a", chat));
-        assert!(!asked_in("imessage:any;-;+15550100200", chat));
-        assert!(!asked_in("mail:+15550100100", chat));
+        assert!(same_session("imessage:iMessage;-;+15550100100", chat));
+        assert!(same_session("imessage:any;-;+15550100100/sub-1-a", chat));
+        assert!(!same_session("imessage:any;-;+15550100200", chat));
+        assert!(!same_session("mail:+15550100100", chat));
     }
 
     use super::*;

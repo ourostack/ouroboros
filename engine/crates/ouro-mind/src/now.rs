@@ -458,6 +458,8 @@ pub struct NowBoard {
     pub cards_unknown: bool,
     pub work_unknown: bool,
     pub remote_unknown: bool,
+    /// Another copy may have made, changed or kept a promise that this one hasn't read.
+    pub promises_dated: bool,
     /// The standing watches that name no card, so may cover any in `work`.
     pub unnamed: Vec<String>,
     /// These explain a deliberate gap in coverage, even without an open card.
@@ -497,6 +499,7 @@ impl NowBoard {
                     && !self.family_requests_unknown
                     && !self.cards_unknown
                     && !self.work_unknown
+                    && !self.promises_dated
                     && self.problems == Problems::default()))
             && self.due.is_empty()
             && self.waiting.is_empty()
@@ -519,8 +522,8 @@ impl NowBoard {
         self.show_untold(&mut out);
         self.show_work(&mut out, None);
         self.show_due(&mut out, true);
-        if out.is_empty() {
-            return "No open promises.".into();
+        if out.is_empty() || out == [NONE_BUT_DATED] {
+            out.insert(0, "No open promises.".into());
         }
         out.join("\n")
     }
@@ -605,6 +608,19 @@ impl NowBoard {
     /// there, or keeps its words if it was asked in this chat. One that nobody has, that is due or
     /// that needs the agent is never shortened.
     fn show_asks(&self, out: &mut Vec<String>, left: Option<&mut Left>) {
+        let promises = (self.asked.iter().map(|a| Some(a.friend_id.as_str())))
+            .chain(self.untold.iter().map(|u| Some(u.friend_id.as_str())))
+            .chain(self.due.iter().map(|d| d.friend_id.as_deref()));
+        if self.promises_dated {
+            if promises
+                .into_iter()
+                .any(|friend| self.may_read_promise(friend))
+            {
+                out.push(PROMISES_DATED.into());
+            } else if self.all_family {
+                out.push(NONE_BUT_DATED.into());
+            }
+        }
         let mut show_steps = false;
         let asked = || {
             let all = self.asked.iter();
@@ -632,6 +648,8 @@ impl NowBoard {
                     left.steps += short;
                     line.push_str(&format!(", {short} covered"));
                 }
+            } else if a.done > 0 {
+                line.push_str("; every step is done, so tell them, then `close` it with `told`");
             }
             if let Some(due) = &a.due {
                 line.push_str(&format!("; due {due}"));
@@ -986,6 +1004,14 @@ impl Work {
         }
     }
 }
+
+/// Before the promises of a board with [`NowBoard::promises_dated`] set.
+const PROMISES_DATED: &str = "- these promises may be out of date: another copy of you may have \
+     changed or kept one that this one hasn't read about, so look before you act on or repeat one";
+
+/// In their place when there are none.
+const NONE_BUT_DATED: &str = "- another copy of you may have made a promise that this one hasn't \
+     read about, so look before you say you owe nothing";
 
 /// Before the cards and tasks that have nothing live on them. It names what it can't see, so that
 /// a lane working elsewhere isn't started twice.

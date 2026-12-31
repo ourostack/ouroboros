@@ -30,6 +30,7 @@ mod now;
 mod owed;
 mod pause;
 mod places;
+mod promises;
 mod query;
 mod receipts;
 mod retention;
@@ -87,6 +88,7 @@ pub use owed::{
 };
 pub use pause::{pause_beside_db, save_pause_beside_db};
 pub use places::{Place, Source};
+pub use promises::{CarriedPromise, promise_changed_ms};
 pub use query::{
     CompactReceipt, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, DbStats, MAX_QUERY_BYTES_CAP,
     MAX_QUERY_ROWS_CAP, QUERYABLE_TABLES, QueryOptions, ReadOnlyQueryResult, TABLES_IN_WORDS,
