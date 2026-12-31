@@ -749,6 +749,9 @@ fn update(host: &dyn Host) -> Done {
 
 /// The command that puts `from` back by hand, with each agent's restart.
 fn recovery(failed: &Failure) -> String {
+    if crate::schema_compatibility::refused(&failed.why) {
+        return crate::schema_compatibility::REPAIR.to_owned();
+    }
     let mut steps = vec![format!("`{TOOL_NAME} update --version {}`", failed.from)];
     steps.extend(
         failed
@@ -1200,7 +1203,7 @@ fn ask(run: launchd::Runner<'_>, agents_dir: &Path, agent: &Agent) -> Result<Don
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::{Cell, RefCell};
@@ -1515,6 +1518,108 @@ mod tests {
         }
         fn save(&self, state: &State) {
             *self.state.borrow_mut() = state.clone();
+        }
+    }
+
+    #[test]
+    pub(crate) fn recovery_compatibility_checks_real_installed_files_and_saved_data() {
+        use crate::schema_compatibility::fixture as data;
+
+        struct Disk {
+            world: World,
+            dir: tempfile::TempDir,
+            db: PathBuf,
+            migrate: bool,
+        }
+        impl Host for Disk {
+            fn now_ms(&self) -> u64 {
+                self.world.now_ms()
+            }
+            fn pause(&self, time: Duration) {
+                self.world.pause(time);
+            }
+            fn agents(&self) -> Vec<Agent> {
+                self.world.agents()
+            }
+            fn live(&self, agent: &Agent) -> Live {
+                self.world.live(agent)
+            }
+            fn newer(&self) -> Result<Option<String>, String> {
+                self.world.newer()
+            }
+            fn installed(&self) -> Option<(String, String)> {
+                self.world.installed()
+            }
+            fn on_hold(&self) -> Option<Hold> {
+                self.world.on_hold()
+            }
+            fn install(&self) -> Result<Option<String>, String> {
+                let tag = self.world.install()?;
+                if tag.is_some() {
+                    data::install(self.dir.path(), NEW, ouro_arc::SCHEMA_VERSION)?;
+                    if self.migrate {
+                        data::migrate_database(self.dir.path(), &self.db);
+                    }
+                }
+                Ok(tag)
+            }
+            fn put_back(&self) -> Result<(), String> {
+                previous::put_back(self.dir.path(), false)?;
+                self.world.put_back()
+            }
+            fn restart(&self, agent: &Agent) -> Result<(), String> {
+                self.world.restart(agent)
+            }
+            fn stopped(&self, agent: &Agent) -> bool {
+                self.world.stopped(agent)
+            }
+            fn restarting(&self, agent: &Agent) -> bool {
+                self.world.restarting(agent)
+            }
+            fn runs(&self, agent: &Agent, commit: &str) -> bool {
+                self.world.runs(agent, commit)
+            }
+            fn lines(&self, agent: &Agent) -> Option<Vec<(String, bool)>> {
+                self.world.lines(agent)
+            }
+            fn state(&self) -> State {
+                self.world.state()
+            }
+            fn save(&self, state: &State) {
+                self.world.save(state);
+            }
+        }
+        for migrate in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = data::prepare(dir.path(), false);
+            let (out, text) = previous::go_back(dir.path(), 1, None);
+            assert!(out.error.is_none(), "{text}");
+            let host = Disk {
+                world: World::new(false),
+                dir,
+                db,
+                migrate,
+            };
+            let done = run(&host);
+            let binary = data::main(host.dir.path());
+            let actual = Record::read(&binary).unwrap();
+            if migrate {
+                assert!(matches!(done, Done::Stuck { .. }), "{done:?}");
+                assert_eq!(actual.tag.as_deref(), Some(NEW));
+                data::assert_readable(&host.db, ouro_arc::SCHEMA_VERSION);
+                let failed = host.state().failed.unwrap();
+                assert!(!failed.rolled_back);
+                assert!(crate::schema_compatibility::refused(&failed.why));
+                assert!(!recovery(&failed).contains(&format!("--version {OLD}")));
+                let before = host.world.steps.borrow().clone();
+                assert_eq!(run(&host), Done::KnownBad(NEW.into()));
+                assert_eq!(*host.world.steps.borrow(), before);
+                data::assert_readable(&host.db, ouro_arc::SCHEMA_VERSION);
+            } else {
+                assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
+                assert_eq!(actual.tag.as_deref(), Some(OLD));
+                data::assert_readable(&host.db, ouro_arc::SCHEMA_VERSION - 1);
+            }
         }
     }
 
