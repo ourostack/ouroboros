@@ -773,7 +773,7 @@ export async function runCliSession(options: RunCliSessionOptions): Promise<RunC
       else process.stderr.write(`\x1b[31m${msg}\x1b[0m\n`)
     },
     warn: (msg: string) => {
-      if (tuiStore) tuiStore.setError(msg) // TUI shows warnings as errors (amber color handled in component)
+      if (tuiStore) tuiStore.setError(msg, true) // TUI shows warnings as errors (amber color handled in component)
       else process.stderr.write(`\x1b[33m${msg}\x1b[0m\n`)
     },
     text: (msg: string) => {

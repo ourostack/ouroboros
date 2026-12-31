@@ -105,19 +105,21 @@ describe("TuiStore edge cases", () => {
       expect(store.completedMessages.filter(m => m.role === "assistant").map(m => m.content)).toEqual(["Still looking."])
     })
 
-    it("keeps the error a turn ended with until the next message, and drops a retry notice", () => {
+    it("keeps the error a turn ended with in the chat when a queued message follows, and drops a retry notice", () => {
       const callbacks = createTuiCallbacks(store)
       callbacks.onModelStart()
       callbacks.onError(new Error("it broke"), "terminal")
       callbacks.flushMarkdown()
-      expect(store.live.errorMessage).toContain("it broke")
       store.addUserMessage("try again")
-      expect(store.live.errorMessage).toBeNull()
+      callbacks.onModelStart()
+      callbacks.flushMarkdown()
+      expect(store.completedMessages.map(m => [m.role, m.content])).toEqual([["error", "Error: it broke"], ["user", "try again"]])
 
       callbacks.onError(new Error("retrying in 2s"), "transient")
       expect(store.live.errorMessage).toBe("retrying in 2s")
       callbacks.flushMarkdown()
       expect(store.live.errorMessage).toBeNull()
+      expect(store.completedMessages).toHaveLength(2)
     })
 
     it("handles rapid tool start/end cycles without losing text", () => {
