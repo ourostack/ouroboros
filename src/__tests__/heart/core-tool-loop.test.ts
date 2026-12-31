@@ -2640,9 +2640,9 @@ describe("runAgent tool loop guard", () => {
     it("ends with the error once the progress report has been turned down three times", async () => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, "same"))
-      mockCreate.mockImplementation(() => settleCall("I queued the private pass and will return with it."))
+      mockCreate.mockImplementation(() => rawCall("settle", '{"answer":'))
       const callbacks = makeCallbacks()
-      const result = await run(vi.fn().mockResolvedValue("ok"), callbacks, "think privately and report back to me")
+      const result = await run(vi.fn().mockResolvedValue("ok"), callbacks)
       expect(result.outcome).toBe("errored")
       expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 3)
       expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(/iteration limit exhausted.*turned down 3 times/) }), "terminal")
@@ -2651,9 +2651,9 @@ describe("runAgent tool loop guard", () => {
     it("lets a turned-down progress report be put right, with the other tools still closed", async () => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, "same"))
-      for (let i = 0; i < 2; i++) mockCreate.mockReturnValueOnce(settleCall("I queued the private pass and will return with it."))
+      for (let i = 0; i < 2; i++) mockCreate.mockReturnValueOnce(rawCall("settle", '{"answer":'))
       mockCreate.mockReturnValueOnce(settleCall("I probed once and got no further."))
-      const result = await run(vi.fn().mockResolvedValue("ok"), makeCallbacks(), "think privately and report back to me")
+      const result = await run(vi.fn().mockResolvedValue("ok"), makeCallbacks())
       expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I probed once and got no further." } })
       for (const [request] of mockCreate.mock.calls.slice(-2)) {
         expect(request.tools.map((tool: any) => tool.function.name)).toEqual(["settle", "speak"])

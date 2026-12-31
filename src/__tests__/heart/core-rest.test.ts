@@ -1161,8 +1161,8 @@ describe("rest tool in runAgent", () => {
     const answer = "Sam's call is booked for Tuesday at 3, and the private pass from this morning is still queued."
     const { result } = await outOfSteps([
       toSelf(),
-      sameStep("closed_1", "probe", { value: "same" }),
-      sameStep("closed_2", "probe", { value: "same" }),
+      makeStream([makeChunk(undefined, [{ index: 0, id: "torn_1", function: { name: "settle", arguments: '{"answer":' } }])]),
+      makeStream([makeChunk(undefined, [{ index: 0, id: "torn_2", function: { name: "settle", arguments: '{"answer":' } }])]),
       makeStream(settleChunks(answer)),
       makeStream(settleChunks(answer)),
     ])
