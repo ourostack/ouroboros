@@ -120,13 +120,16 @@ pub(super) fn report_with(
         crate::doctor_fix::add_findings(&mut data, &[lost]);
         return data;
     }
-    let status = crate::live_status_for(daemon.bundle().root());
+    let crate::LiveStatus { status, silent } = crate::live_status_for(daemon.bundle().root());
     let restarting = crate::auto_update::restarting_now(home);
     let mut data = bundle_report(daemon, status.as_ref(), restarting.as_ref());
     if let Some((pid, _)) = database {
         data["database"] = json!({"pid": pid, "locked": true});
     }
-    imessage_health::extend_doctor(daemon, status.as_ref(), &mut data);
+    let unasked = silent
+        .as_ref()
+        .map(|_| json!({"senses": {"daemon_silent": true}}));
+    imessage_health::extend_doctor(daemon, status.as_ref().or(unasked.as_ref()), &mut data);
     crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
     if let Some(failed) = crate::restart_cli::last_failure(daemon.bundle().root()) {
         if failed.severity == ouro_mind::Severity::Error {
@@ -243,9 +246,10 @@ pub(super) fn report_with(
     }
     let mut copies =
         ouro_daemon::heart::copies::report(daemon.bundle().root(), daemon.clock().now_ms());
-    // Its last note outlives a daemon that died.
+    // Its last note outlives a daemon that died. One that is only slow is judged by its note's age.
     let here = copies.as_array_mut().into_iter().flatten();
-    for c in here.filter(|c| c["here"] == true && status.is_none()) {
+    let gone = status.is_none() && silent.is_none();
+    for c in here.filter(|c| c["here"] == true && gone) {
         c["alive"] = json!(false);
     }
     if !real && agent_cfg.name == crate::tryout::NAME {
@@ -332,6 +336,7 @@ pub(super) fn report_with(
     }
     data["build"] = crate::doctor_build::report(
         status.as_ref(),
+        silent.as_deref(),
         probe.then_some(github),
         restarting.as_ref(),
     );

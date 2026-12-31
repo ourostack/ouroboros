@@ -2437,17 +2437,52 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
     }))
 }
 
-/// The running daemon's `GET /v1/status`, or `None` when no daemon runs for this bundle. One that
-/// can't read its own database still says how it and its senses are.
-pub(crate) fn live_status_for(bundle_root: &Path) -> Option<Value> {
-    let (_, client) = live_client_for(bundle_root)?;
-    live_status(&client)
-        .or_else(|_| {
-            let mut health = client.health()?;
+/// What [`live_status_for`] learned of a bundle's daemon. Neither field is set when none runs.
+#[derive(Default)]
+pub(crate) struct LiveStatus {
+    /// Its `GET /v1/status`, or only how it and its senses are when it couldn't give that.
+    pub status: Option<Value>,
+    /// Why a daemon that runs didn't give its status, so what is missing from `status` proves
+    /// nothing.
+    pub silent: Option<String>,
+}
+
+/// The status of the daemon running for this bundle. One that can't read its own database, or is
+/// too slow to give all of it, still says how it and its senses are.
+pub(crate) fn live_status_for(bundle_root: &Path) -> LiveStatus {
+    let (desc, client) = match Reached::look(bundle_root, ControlClient::DEFAULT_READ_TIMEOUT) {
+        Reached::Live(desc, client) => (desc, client),
+        Reached::Silent(_, why) => {
+            return LiveStatus {
+                status: None,
+                silent: Some(why),
+            };
+        }
+        Reached::Gone => return LiveStatus::default(),
+    };
+    let why = match live_status(&client) {
+        Ok(status) => {
+            return LiveStatus {
+                status: Some(status),
+                silent: None,
+            };
+        }
+        Err(why) => why,
+    };
+    let status = client
+        .health()
+        .and_then(|mut health| {
             health["senses"] = client.senses()?;
-            Ok::<_, String>(health)
+            Ok(health)
         })
-        .ok()
+        .ok();
+    // A 503 is a daemon with too many callers. Any other error is its answer.
+    let answered = why.starts_with("HTTP ") && !why.starts_with("HTTP 503");
+    let silent = (!(answered && status.is_some()) && still_runs(&desc)).then(|| {
+        let pid = desc.pid;
+        format!("the daemon is running (pid {pid}) but didn't give its status: {why}")
+    });
+    LiveStatus { status, silent }
 }
 
 /// How often a turn whose stream broke is looked at again. Lane harness-small-fixes chose two
@@ -5596,7 +5631,8 @@ fn execute_for_bundle(
                             }
                         }
                         let restarting = auto_update::restarting_now(user_home_dir().as_deref());
-                        let build = doctor_build::report(Some(&data), None, restarting.as_ref());
+                        let build =
+                            doctor_build::report(Some(&data), None, None, restarting.as_ref());
                         lines.push(format!(
                             "  build: {}",
                             build["says"].as_str().unwrap_or_default()
