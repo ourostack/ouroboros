@@ -1215,12 +1215,15 @@ fn run_leg(
                 emit(inner, leg, "model_link_restored", Level::Info, None);
                 if leg.talks {
                     // What was meant for the last session means nothing to this one, which is
-                    // told all of it anew. The caller's words still count.
-                    while let Ok(frame) = from_sense.try_recv() {
-                        if frame["type"] == "input_audio_buffer.append" {
-                            let _ = ws.write(Message::text(frame.to_string()));
-                        }
+                    // told all of it anew. The caller's words still count, after that.
+                    let words: Vec<Value> = from_sense
+                        .try_iter()
+                        .filter(|frame| frame["type"] == "input_audio_buffer.append")
+                        .collect();
+                    for frame in events.catch_up(&leg.call_id).iter().chain(&words) {
+                        let _ = ws.write(Message::text(frame.to_string()));
                     }
+                    let _ = ws.flush();
                 }
                 events.on_link_restored(&leg.call_id);
             }

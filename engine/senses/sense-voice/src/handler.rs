@@ -78,6 +78,10 @@ pub trait ModelEvents: Send + Sync {
     fn on_link_restored(&self, call_id: &str);
     /// The model can't be reached again, so the call is being hung up.
     fn on_link_lost(&self, _call_id: &str) {}
+    /// What a new session of a call the model talks on has to know, before anything else.
+    fn catch_up(&self, _call_id: &str) -> Vec<Value> {
+        vec![]
+    }
     /// What the call's session holds beyond the usual, when the model talks on it by itself.
     fn talk_session(&self, _call_id: &str) -> Option<Value> {
         None
@@ -468,22 +472,43 @@ impl VoiceHandler {
             _ => Duration::ZERO,
         };
         let deadline = Instant::now() + wait;
+        if let Followed::Key(key) = call
+            && !lock(&self.talks).values().any(|talk| talk.is_for(key))
+        {
+            // It may be being dialed this moment.
+            self.dialer.wait_dialed();
+        }
         let mut talks = lock(&self.talks);
-        let gone = || RpcError::new(code::TERMINAL, "nothing is known of that call any more");
+        // Nobody holds a call that wasn't answered.
+        let gone = || {
+            let news = self.dialer.unanswered(|sid, asked_as| match call {
+                Followed::Call(id) => id == sid,
+                Followed::Key(key) => asked_as == Some(key),
+            });
+            let mut news = news.ok_or_else(|| {
+                RpcError::new(code::TERMINAL, "nothing is known of that call any more")
+            })?;
+            news["news"] = json!("unanswered");
+            Ok(news)
+        };
         let call_id = match call {
             Followed::Call(id) => id.clone(),
-            Followed::Key(key) => {
-                let asked = talks.iter().find(|(_, talk)| talk.is_for(key));
-                asked.ok_or_else(gone)?.0.clone()
-            }
+            Followed::Key(key) => match talks.iter().find(|(_, talk)| talk.is_for(key)) {
+                Some((id, _)) => id.clone(),
+                None => return gone(),
+            },
         };
         if let Some(answer) = answer {
-            let talk = talks.get_mut(&call_id).ok_or_else(gone)?;
+            let Some(talk) = talks.get_mut(&call_id) else {
+                return gone();
+            };
             talk.answer(&answer, Instant::now());
         }
         loop {
             let now = Instant::now();
-            let talk = talks.get(&call_id).ok_or_else(gone)?;
+            let Some(talk) = talks.get(&call_id) else {
+                return gone();
+            };
             let left = deadline.saturating_duration_since(now);
             let nothing = || left.is_zero().then(|| json!({"news": "none"}));
             if let Some(mut news) = talk.news(now).or_else(nothing) {
@@ -933,6 +958,13 @@ impl VoiceHandler {
         Some(call.link.state())
     }
 
+    /// Everything a new model session has to know of a call it talks on, to send before it hears
+    /// any of their words: it answers those by itself.
+    pub(crate) fn catch_up(&self, call_id: &str) -> Vec<Value> {
+        self.talk(call_id, |talk| talk.restored(Instant::now()))
+            .unwrap_or_default()
+    }
+
     /// Marks the replacement Realtime/SIP socket connected and replays the caller audio buffered
     /// during the drop to the model, in order, ahead of any newer audio. Returns how many
     /// buffered chunks reached the model.
@@ -941,7 +973,6 @@ impl VoiceHandler {
             return 0;
         };
         let _in_order = lock(&turn);
-        self.talk(call_id, |talk| talk.restored(Instant::now()));
         let buffered = lock(&self.calls)
             .get_mut(call_id)
             .map(|c| c.link.on_reconnected())

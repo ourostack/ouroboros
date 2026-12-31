@@ -53,6 +53,8 @@ const UNCLEAR: &str = "(couldn't be made out)";
 /// down. Chosen by the agent on
 /// issue 5606 on 2026-12-31; a guess: they usually are within a second.
 pub(crate) const WRITTEN: Duration = Duration::from_millis(1_500);
+/// For an opening that broke off.
+const SAY_AGAIN: &str = "They haven't heard all of your first words. Say them again.";
 /// Starts the id of a reply the model made by itself.
 const OWN: &str = "talk:";
 /// Names a response asked for here, in the error that refuses it.
@@ -307,10 +309,7 @@ impl Talk {
             if let Some(line) = opening.and_then(|at| self.lines.get_mut(at)) {
                 line.cut = true;
             }
-            self.note(
-                "They haven't heard all of your first words. Say them again.",
-                now,
-            );
+            self.note(SAY_AGAIN, now);
         } else if opening.is_some_and(|at| at + 1 < self.lines.len()) && self.talking.is_none() {
             // They answered while it still played.
             self.wanted = Some(now);
@@ -670,13 +669,22 @@ impl Talk {
         })
     }
 
-    /// The model's socket is new, and knows nothing of the call but [`Self::session`].
-    pub fn restored(&mut self, now: Instant) {
+    /// The model's socket is new, and knows nothing of the call but [`Self::session`]. Returns
+    /// what to tell it.
+    pub fn restored(&mut self, now: Instant) -> Vec<Value> {
         self.tell.clear();
         // Its session was asked for before the opening ended, if that happened meanwhile.
         self.tell.push_back(self.listening());
-        let known = self.lines.iter().filter(|line| line.show().is_some());
-        self.tell.extend(known.map(message));
+        for line in self.lines.iter().filter(|line| line.show().is_some()) {
+            self.tell.push_back(message(line));
+            if line.cut {
+                self.tell.push_back(system("They didn't hear all of that."));
+            }
+        }
+        let ours = self.lines.iter().rfind(|line| line.who == Who::Us);
+        if self.talks && ours.is_some_and(|line| line.item == "opening" && line.cut) {
+            self.note(SAY_AGAIN, now);
+        }
         let owed = self.running.take().is_some()
             || self.asked_for.take().is_some()
             || self.talking.take().is_some()
@@ -704,6 +712,7 @@ impl Talk {
                 question.text
             )));
         }
+        self.tell.drain(..).collect()
     }
 
     /// The next thing to do, once what came before it is done.
@@ -901,6 +910,11 @@ mod tests {
         talk.answer(&VoiceAnswer { to, once, text }, now)
     }
 
+    /// Everything a new session is told at `now`, as text.
+    fn anew(talk: &mut Talk, now: Instant) -> String {
+        format!("{:?}", talk.restored(now))
+    }
+
     /// Everything the model is told at `now`, as text.
     fn all_told(talk: &mut Talk, now: Instant) -> String {
         format!("{:?}", all(talk, now))
@@ -925,7 +939,7 @@ mod tests {
         assert!(all(&mut talk, now + 2 * SECOND).contains(&Act::HangUp));
         assert!(talk.is_leaving());
         // A new session doesn't take that back.
-        talk.restored(now + 2 * SECOND);
+        let _ = talk.restored(now + 2 * SECOND);
         assert!(talk.is_leaving());
         let _ = all(&mut talk, now + 2 * SECOND);
         calls(&mut talk, "hang_up", "{}", now + 2 * SECOND);
@@ -978,8 +992,7 @@ mod tests {
         assert!(says(&mut talk, AnswerTo::Nothing, None, "Be quick.", now));
         // Neither had gone out, or one had: the new session knows nothing of them either way.
         for _ in 0..2 {
-            talk.restored(now);
-            let told = all_told(&mut talk, now);
+            let told = anew(&mut talk, now);
             for part in ["What name?", "Rivers", "Be quick."] {
                 assert!(told.contains(part), "no {part:?} in {told}");
             }
@@ -988,14 +1001,12 @@ mod tests {
         // A question still open is known after a second drop too, and once nobody has answered it.
         calls(&mut talk, "ask", r#"{"question": "Which day?"}"#, now);
         for _ in 0..2 {
-            talk.restored(now);
-            let told = all_told(&mut talk, now);
+            let told = anew(&mut talk, now);
             assert!(told.contains("Which day?") && told.contains("checking"));
         }
         let later = now + 31 * SECOND;
         let _ = all(&mut talk, later);
-        talk.restored(later);
-        let told = all_told(&mut talk, later);
+        let told = anew(&mut talk, later);
         assert!(told.contains("go on without it"));
     }
 
@@ -1062,13 +1073,32 @@ mod tests {
             if opened {
                 talk.opened(true, now);
             }
-            talk.restored(now);
-            let Some(Act::Tell(first)) = talk.due(now) else {
-                panic!("told nothing");
-            };
+            let first = talk.restored(now).swap_remove(0);
             let ear = &first["session"]["audio"]["input"]["turn_detection"];
             assert_eq!(ear["create_response"], opened, "{first}");
         }
+    }
+
+    /// The socket can go down with the opening half said, or a reply they talked over.
+    #[test]
+    fn a_new_session_knows_what_they_did_not_hear() {
+        let now = Instant::now();
+        let mut talk = Talk::new("night-desk", "+15550142", "Hi!", None, None, now);
+        talk.opens();
+        talk.opened(false, now);
+        for _ in 0..2 {
+            let told = anew(&mut talk, now);
+            assert!(told.contains("didn't hear all") && told.contains("Say them again"));
+            assert!(!all(&mut talk, now).is_empty(), "it says them now");
+            talk.asked_for = None;
+        }
+        // Once something else has been said, there is nothing to say again.
+        replies(&mut talk, "r1", now);
+        let told = anew(&mut talk, now);
+        assert!(told.contains("didn't hear all") && !told.contains("Say them again"));
+
+        let (mut talk, now) = talking();
+        assert!(!anew(&mut talk, now).contains("didn't hear all"));
     }
 
     /// Hold music and noise begin, and never end.
