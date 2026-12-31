@@ -77,8 +77,8 @@ import type { HabitRunTrigger } from "../../arc/flight-recorder"
 import { consumeSchedulerFire, schedulerCrontabPath, verifySchedulerFireCommand } from "./scheduler-attestation"
 import { readOrCreateTelegramIdentityKey } from "../../senses/telegram-identity-key"
 import { checkBundleSyncHealth } from "../sync-health"
-import { abortInFlightSync, queueBundleSyncNotices, syncNow } from "../sync"
-import { PresenceTicker } from "./presence-daemon"
+import { abortInFlightSync, queueBundleSyncNotices } from "../sync"
+import { PresenceTicker, syncRoster } from "./presence-daemon"
 import { leavePresence, readLocalPresenceSettings } from "./presence"
 import { clearOwnStaleSyncLock } from "../sync-lock"
 import { getExternalEventRoot, prepareProductExternalEvents } from "../external-events/router"
@@ -367,19 +367,8 @@ const presenceTicker = new PresenceTicker({
   bundlesRoot: getAgentBundlesRoot(),
   machineId: daemonMachineId,
   version: getPackageVersion(),
-  sync: async (agent, agentRoot) => {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(path.join(agentRoot, "agent.json"), "utf-8")) as { sync?: { enabled?: unknown; remote?: unknown; branch?: unknown } }
-      if (parsed.sync?.enabled !== true) return
-      await syncNow(agentRoot, {
-        enabled: true,
-        remote: typeof parsed.sync.remote === "string" && parsed.sync.remote.trim() ? parsed.sync.remote : "origin",
-        ...(typeof parsed.sync.branch === "string" && parsed.sync.branch.trim() ? { branch: parsed.sync.branch } : {}),
-      }, agent, 0)
-    } catch {
-      // A busy lock or an unreachable remote only delays the roster; next minute retries.
-    }
-  },
+  // A busy lock or an unreachable remote only delays the roster; next minute retries.
+  sync: async (agent, agentRoot) => { await syncRoster(agent, agentRoot, 0) },
   startSchedulers: (agent) => { startAgentSchedulers?.(agent) },
   stopSchedulers: (agent) => {
     const started = agentSchedulers.get(agent)
@@ -918,19 +907,7 @@ void startDaemonAfterContainerCredentialBootstrap({
     if (!readLocalPresenceSettings().enabled) {
       for (const agent of managedAgents) {
         const agentRoot = path.join(getAgentBundlesRoot(), `${agent}.ouro`)
-        await leavePresence(agentRoot, daemonMachineId, async (root) => {
-          try {
-            const parsed = JSON.parse(fs.readFileSync(path.join(root, "agent.json"), "utf-8")) as { sync?: { enabled?: unknown; remote?: unknown; branch?: unknown } }
-            if (parsed.sync?.enabled !== true) return true
-            return (await syncNow(root, {
-              enabled: true,
-              remote: typeof parsed.sync.remote === "string" && parsed.sync.remote.trim() ? parsed.sync.remote : "origin",
-              ...(typeof parsed.sync.branch === "string" && parsed.sync.branch.trim() ? { branch: parsed.sync.branch } : {}),
-            }, agent, 30_000)).ok
-          } catch {
-            return false
-          }
-        }).catch(() => false)
+        await leavePresence(agentRoot, daemonMachineId, (root) => syncRoster(agent, root, 30_000)).catch(() => false)
       }
     }
     await daemon.start()

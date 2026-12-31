@@ -14,6 +14,8 @@ import * as os from "os"
 import * as path from "path"
 import { execFile } from "child_process"
 import { emitNervesEvent } from "../../nerves/runtime"
+import { syncNow } from "../sync"
+import { readJsonObject, runsOnOuroV2 } from "./v2-bundle"
 import {
   emitOwnershipChange,
   effectiveOwner,
@@ -99,6 +101,24 @@ export function arrivalText(stdout: string): string {
     // Plain text.
   }
   return stdout.trim()
+}
+
+/**
+ * Sync an agent's roster with its other machines; false when it didn't go out. An ouro-v2 agent's own daemon syncs its
+ * bundle, and v1's git code would run beside it, so that one is left alone. Asked each time: an agent can move to
+ * ouro-v2 while this daemon runs.
+ */
+export async function syncRoster(agent: string, agentRoot: string, lockWaitMs: number): Promise<boolean> {
+  const named = (value: unknown): string | undefined => typeof value === "string" && value.trim() ? value : undefined
+  try {
+    const sync = readJsonObject(path.join(agentRoot, "agent.json")).sync as { enabled?: unknown; remote?: unknown; branch?: unknown } | undefined
+    if (sync?.enabled !== true || runsOnOuroV2(agentRoot)) return true
+    const branch = named(sync.branch)
+    return (await syncNow(agentRoot, { enabled: true, remote: named(sync.remote) ?? "origin", ...(branch ? { branch } : {}) }, agent, lockWaitMs)).ok
+  } catch {
+    /* v8 ignore next -- syncNow reports its failures; this keeps a surprise from stopping the daemon @preserve */
+    return false
+  }
 }
 
 export class PresenceTicker {

@@ -5,7 +5,8 @@ import * as os from "os"
 import * as path from "path"
 
 import { parseOuroCommand, usage } from "../../../heart/daemon/cli-parse"
-import { runOuroCli } from "../../../heart/daemon/cli-exec"
+import { runOuroCli, syncBundleOnce } from "../../../heart/daemon/cli-exec"
+import { syncRoster } from "../../../heart/daemon/presence-daemon"
 import type { OuroCliDeps } from "../../../heart/daemon/cli-types"
 import { syncPausedPath } from "../../../heart/sync"
 import { tryAcquireSyncLockSync, type SyncLockHandle } from "../../../heart/sync-lock"
@@ -309,7 +310,6 @@ describe("an agent on ouro-v2", () => {
     write(made.agent, "bundle-meta.json", JSON.stringify({ engine: "rust-v2" }))
     return { ...made, before: remoteHead(made.remote) }
   }
-  const use = ["use", "--agent", AGENT, "--lane", "outward", "--provider", "anthropic", "--model", "claude-sonnet-4-6", "--force"]
 
   it.each([0, 1])("ouro sync leaves the sync to ouro-v2 and passes on exit code %i", async (code) => {
     const { bundlesRoot, agent, remote, before } = onV2()
@@ -324,24 +324,47 @@ describe("an agent on ouro-v2", () => {
   })
 
   const failed = (text: string) => ({ exitCode: 1, stdout: "", stderr: text })
+  const later = "; a running daemon tries again by itself"
   it.each([
-    [{ exitCode: 0, stdout: "{}", stderr: "" }, "ran post-change sync (remote: origin)"],
-    [failed(JSON.stringify({ error: { problem: "a.md changed on both sides" } })), "could not push bundle changes (a.md changed on both sides; a running daemon tries again by itself)"],
-    [failed(JSON.stringify({ error: { message: "sync: no." } })), "could not push bundle changes (sync: no.;"],
-    [failed("unknown command `sync`\n"), "could not push bundle changes (unknown command `sync`;"],
-    [failed(""), "ouro-v2 stopped with exit code 1 and said nothing"],
-    [{ exitCode: null, stdout: "", stderr: "" }, `it is still going; see how it went: ouro doctor --agent ${AGENT}`],
-    [null, `${AGENT} runs on ouro-v2, and that isn't installed here`],
-  ])("a change made with ouro is synced by ouro-v2: %j", async (answer, said) => {
+    [{ exitCode: 0, stdout: "{}", stderr: "" }, { ok: true }],
+    [failed(JSON.stringify({ error: { problem: "a.md changed on both sides" } })), { ok: false, error: `a.md changed on both sides${later}` }],
+    [failed(JSON.stringify({ error: { message: "sync: no." } })), { ok: false, error: `sync: no.${later}` }],
+    [failed("unknown command `sync`\n"), { ok: false, error: `unknown command \`sync\`${later}` }],
+    [failed(""), { ok: false, error: `ouro-v2 stopped with exit code 1 and said nothing${later}` }],
+    [{ exitCode: null, stdout: "", stderr: "" }, { ok: false, error: `it is still going; see how it went: ouro doctor --agent ${AGENT}` }],
+    [null, { ok: false, error: `${AGENT} runs on ouro-v2, and that isn't installed here` }],
+  ])("a change made with ouro is synced by ouro-v2: %j", async (answer, result) => {
     const { bundlesRoot, agent, remote, before } = onV2()
-    const captureV2Command = vi.fn(async (args: string[]) => args[0] === "sync" ? answer : { exitCode: 0, stdout: "{}", stderr: "" })
+    const captureV2Command = vi.fn(async () => answer)
     const { deps } = makeDeps(bundlesRoot, { captureV2Command })
 
-    const result = await runOuroCli(use, deps)
-
-    expect(result).toContain(`bundle sync: `)
-    expect(result).toContain(said)
+    expect(await syncBundleOnce(AGENT, { enabled: true, remote: "origin" }, deps)).toEqual(result)
     expect(captureV2Command).toHaveBeenCalledWith(["sync", "--json", "--bundle", agent], { leaveRunning: true })
     expect(remoteHead(remote)).toBe(before)
+  })
+
+  it("v1's daemon leaves its bundle alone", async () => {
+    const { agent, remote, before } = onV2()
+
+    expect(await syncRoster(AGENT, agent, 0)).toBe(true)
+
+    expect(remoteHead(remote)).toBe(before)
+    expect(git(agent, ["status", "--porcelain"])).toContain("bundle-meta.json")
+  })
+})
+
+describe("v1's daemon syncing a roster", () => {
+  it.each([
+    [{ enabled: true }, true, true],
+    [{ enabled: true, remote: "origin", branch: "main" }, true, true],
+    [{ enabled: false }, true, false],
+  ])("with sync %j answers %s and pushed: %s", async (sync, answer, pushed) => {
+    const { agent, remote } = setup({ agentJson: agentJson({ sync }) })
+    const before = remoteHead(remote)
+    write(agent, "friends/new.json", "{}\n")
+
+    expect(await syncRoster(AGENT, agent, 0)).toBe(answer)
+
+    expect(remoteHead(remote) !== before).toBe(pushed)
   })
 })
