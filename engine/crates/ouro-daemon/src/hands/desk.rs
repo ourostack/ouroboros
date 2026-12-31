@@ -39,7 +39,7 @@ const CARDS: &str = "Track work that outlives a turn as cards on your desk throu
     When someone asks for something that outlasts this turn, put it on a card yourself, in their own words, before you answer; a yes to something you suggested counts like an ask. \
     schedule_task and hand_off get the work done but don't keep the ask, so make the card first and name it in their prompt. \
     Give it a step for each thing they asked: something you can finish and tell them about by itself, so two things that could finish on different days are two steps. \
-    When it's asked again, go back to that card. \
+    When it's asked again, go back to that card. If you've made a second one, `task_create`'s answer shows the first and the `task_update` that folds yours into it. \
     Use the desk in the asker's name if you have access to it, otherwise the desk of whoever they're asking through.";
 /// Names the tree a copy holds.
 const STAMP: &str = ".ouro-desk.json";
