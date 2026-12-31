@@ -1309,22 +1309,42 @@ function privateReturnAckLeakError(answer: string | undefined, heldTokens: Reado
   return null
 }
 
+const PRIVATE_RETURN_CLAIM = /\b(queued|queue|will return|return when|when .*complete|when .*completes|private pass|private runtime completes|inner dialog completes|later)\b/
+
 function claimsPrivateReturnQueued(answer: string | undefined): boolean {
   if (!answer) return false
   const normalized = answer.toLowerCase()
-  return /\b(queued|queue|will return|return when|when .*complete|when .*completes|private pass|private runtime completes|inner dialog completes|later)\b/.test(normalized)
+  return PRIVATE_RETURN_CLAIM.test(normalized)
     && /\b(private|inner|return|queued|later)\b/.test(normalized)
 }
+
+/**
+ * Whether every part of the answer that speaks of private work denies it: "the private pass isn't queued" does, "it's queued, not lost"
+ * doesn't. In a part that names only the pass, as in "the private pass hasn't started", the denial may follow the name.
+ */
+function deniesPrivateReturn(answer: string): boolean {
+  const parts = answer.toLowerCase().split(/[.!?;:,\n\u2013\u2014]|\b(?:and|but|so)\b/).filter((part) => PRIVATE_RETURN_CLAIM.test(part))
+  return parts.length > 0 && parts.every((part) => {
+    const text = part.replaceAll("private pass", "private work")
+    const claim = PRIVATE_RETURN_CLAIM.exec(text)
+    return /\b(?:not|no|never|nothing|cannot|unable)\b|n['\u2019]t\b/.test(claim ? text.slice(0, claim.index) : text)
+  })
+}
+
+const PRIVATE_RETURN_NOT_QUEUED = "nothing was queued in this turn, and ponder is closed for the rest of it. Say plainly that no private work was started, and what you can tell them now."
 
 function privateReturnMissingPonderError(input: {
   latestUserRequest: string
   answer: string | undefined
   sawPonder: boolean
   guestTurn: boolean
+  /** Whether the next step can no longer call ponder. Asked only about a claim, because asking may extend the step budget. */
+  ponderClosed: () => boolean
 }): string | null {
   if (input.sawPonder) return null
   if (!looksLikePrivateReturnRequest(input.latestUserRequest)) return null
   if (!claimsPrivateReturnQueued(input.answer)) return null
+  if (input.ponderClosed()) return deniesPrivateReturn(input.answer!) ? null : PRIVATE_RETURN_NOT_QUEUED
   if (input.guestTurn) return "this turn can't queue private work, so nothing was queued. say what you can do for them now, or file await_condition if something has to happen first; then settle without saying it is queued."
   return "private-return acknowledgement claimed work was queued, but no ponder packet was created this turn. Call ponder(action=create, ...) first so the return has a packet, return obligation, and private-runtime wake; then settle with only a queued acknowledgement. If you cannot create the packet, ask a blocking clarification without saying it is queued."
 }
@@ -2255,6 +2275,7 @@ async function runCountedTurn(
   const isClosing = (assistant: OpenAI.ChatCompletionAssistantMessageParam): boolean =>
     closesTurn((assistant.tool_calls ?? []).map((call) => (call as OpenAI.ChatCompletionMessageFunctionToolCall).function))
   let lastReportsTurnedDown = 0
+  const ponderClosed = (): boolean => stepReportIteration !== null || budgetExhausted()
   /** Closes the tools for more work from the next step on. The one that reports stays, and those that tell someone something. */
   const startLastReport = (): void => {
     const tool = budgetNoteToolNames.has("settle") ? "settle" : budgetNoteToolNames.has("rest") ? "rest" : null
@@ -3002,6 +3023,7 @@ async function runCountedTurn(
             answer: stripThinkBlocksForViolationCheck(result.content),
             sawPonder,
             guestTurn,
+            ponderClosed,
           })
         : null;
 
@@ -3098,7 +3120,9 @@ async function runCountedTurn(
             });
             rejectAttempt(msg, [{
               role: "user",
-              content: `${privateReturnTextAckRetryError} Emit the ponder(action=create, ...) tool call now, or ask a blocking clarification without saying the private work is queued.`,
+              content: privateReturnTextAckRetryError === PRIVATE_RETURN_NOT_QUEUED
+                ? privateReturnTextAckRetryError
+                : `${privateReturnTextAckRetryError} Emit the ponder(action=create, ...) tool call now, or ask a blocking clarification without saying the private work is queued.`,
             }]);
             continue;
           }
@@ -3444,6 +3468,7 @@ async function runCountedTurn(
               answer: deliveredAnswer,
               sawPonder,
               guestTurn,
+              ponderClosed,
             })
             ?? getSettleRetryError(
               mustResolveBeforeHandoffActive,
@@ -3700,13 +3725,15 @@ async function runCountedTurn(
           if (refusals.has(entry.call)) continue
           const args = validatedCallArguments.get(entry.call)!
           const fingerprint = effectFingerprint(entry.call.name, entry.call.arguments, toolSelection)
-          // In the last report the failed effect's tool may be closed, so a message no longer waits for it.
-          if (stepReportIteration === null && forcingHistoricalEffect && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
+          // Past the step budget the failed effect's tool may be closed, so a message no longer waits for it.
+          if (messageStepsLeft === Infinity && forcingHistoricalEffect && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
             refusals.set(entry.call, { reason: "inadmissible", text: "this turn is retrying an unresolved historical effect, and these mutation arguments do not match it. Read current state or retry the exact failed effect." })
           } else if (entry.call.name === "send_message" && args.friendId === "self" && !isPrivateRuntimeChannel && looksLikePrivateReturnRequest(latestUserMessageText(messages))) {
-            refusals.set(entry.call, { reason: "inadmissible", text: "private-return requests must use ponder, not send_message(friendId=self)." + (stepReportIteration === null
-              ? " Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued."
-              : " ponder is closed for the rest of this turn, so say in the report that the private pass isn't queued.") })
+            refusals.set(entry.call, { reason: "inadmissible", text: "private-return requests must use ponder, not send_message(friendId=self). " + (messageStepsLeft === Infinity
+              ? "Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued."
+              : sawPonder
+                ? "ponder is closed for the rest of this turn, but what you already gave it in this turn stays queued, so you can say that."
+                : PRIVATE_RETURN_NOT_QUEUED) })
           } else if (entry.call.name !== "speak" && entry.call.name !== "ponder") {
             const loop = detectToolLoop(toolLoopState, entry.call.name, args)
             if (loop.stuck) {

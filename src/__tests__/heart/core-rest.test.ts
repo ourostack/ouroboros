@@ -1086,23 +1086,48 @@ describe("rest tool in runAgent", () => {
     expect(result.outcome).toBe("settled")
   })
 
-  it("in the last report, says a private pass isn't queued rather than asking for the closed ponder", async () => {
+  /** A turn asked for private work that looks at the same thing until only its last step is left, then answers as given. */
+  const outOfSteps = async (next: any[]) => {
     const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
-    const look = () => sameStep(`look_${mockCreate.mock.calls.length}`, "probe", { value: "same" })
-    for (let step = 1; step < MAX_PROVIDER_ITERATIONS; step += 1) mockCreate.mockImplementationOnce(look)
-    mockCreate.mockReturnValueOnce(makeStream(settleChunks("stale")))
-    mockCreate.mockReturnValueOnce(sameStep("self", "send_message", { friendId: "self", channel: "inner", content: "think about it" }))
-    mockCreate.mockReturnValueOnce(makeStream(settleChunks("I haven't started the private pass.")))
+    for (let step = 1; step < MAX_PROVIDER_ITERATIONS; step += 1) mockCreate.mockReturnValueOnce(sameStep(`look_${step}`, "probe", { value: "same" }))
+    for (const stream of next) mockCreate.mockReturnValueOnce(stream)
+    // Anything past the script fails at once instead of being tried again.
+    mockCreate.mockImplementation(() => { throw Object.assign(new Error("past the script"), { status: 400 }) })
     const execTool = vi.fn(async () => "ok")
-    const result = await runAgent([{ role: "user", content: "think about this privately and come back to me" }], makeCallbacks(), "telegram", undefined, {
+    const result = await runAgent([{ role: "user", content: "think about this privately and come back to me" }], makeCallbacks({ settleOutputMode: "retractable_buffer" }), "telegram", undefined, {
       tools: [named("probe", ["value"]), messageTool], execTool,
-      requiredToolCalls: { names: [], retryMessage: "unused", validateTerminalAnswer: (answer: string) => answer === "stale" ? "Use current evidence." : undefined },
     } as any)
+    return { result, execTool }
+  }
+  const toSelf = () => sameStep("self", "send_message", { friendId: "self", channel: "inner", content: "think about it" })
+  const plain = (text: string) => makeStream([makeChunk(text, undefined)])
+
+  it.each([
+    ["settle", "I haven't started the private pass."],
+    ["settle", "The private pass isn't queued."],
+    ["plain text", "I haven't started the private pass."],
+    ["plain text", "The private pass isn't queued."],
+    ["settle", "The private pass hasn't started, and nothing is queued."],
+  ])("out of steps, lets the person hear by %s that no private work is coming: %s", async (how, answer) => {
+    const { result, execTool } = await outOfSteps([toSelf(), how === "settle" ? makeStream(settleChunks(answer)) : plain(answer)])
 
     expect(ran(execTool, "send_message")).toBe(0)
-    expect(requestAt(-1)).toContain("ponder is closed for the rest of this turn")
-    expect(requestAt(-1)).not.toContain("Create a typed ponder packet")
+    expect(requestAt(-1)).toContain("ponder is closed")
+    expect(requestAt(-1)).not.toMatch(/Create a typed ponder packet|Call ponder/)
+    expect(mockCreate).toHaveBeenCalledTimes((await import("../../heart/core")).MAX_PROVIDER_ITERATIONS + 1)
     expect(result.outcome).toBe("settled")
+  })
+
+  it.each([
+    ["settle", "The private pass isn't lost, it's queued."],
+    ["plain text", "The private pass is queued, not lost."],
+    ["settle", "I'll tell you when the private work is checked and complete."],
+  ])("out of steps, still turns down by %s a claim that private work is queued, without asking for ponder", async (how, claim) => {
+    const { result } = await outOfSteps([toSelf(), how === "settle" ? makeStream(settleChunks(claim)) : plain(claim), makeStream(settleChunks("No private work was started."))])
+
+    expect(requestAt(-1)).toContain("Say plainly that no private work was started")
+    expect(requestAt(-1)).not.toMatch(/Call ponder|Emit the ponder/)
+    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "No private work was started." } })
   })
 
   const lapsedApprovals = ["expired", "drifted", "abandoned_before_attempt"] as const
