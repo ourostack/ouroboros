@@ -381,7 +381,7 @@ fn blocked(
         return Ok(());
     };
     if super::scheduler::reminder_target(&task).is_none() {
-        // The chat that was asked, and said yes.
+        // The chat that was asked, whatever it said.
         (task.target_sense, task.target_conversation_id) = chat_of(arc, &task).unzip();
     }
     let to = (task.target_sense.as_deref()).zip(task.target_conversation_id.as_deref());
@@ -390,6 +390,39 @@ fn blocked(
         return Ok(());
     }
     crate::left_out::tell_chat(daemon, arc, &task, key, who, true).map_err(soon)
+}
+
+/// The key of the turn that the provider blocked as it used the approval `checkpoint_id` or went on
+/// from it. Another turn of `session` may have come since, and have been blocked too.
+fn refused_turn(
+    daemon: &Daemon,
+    arc: &ArcStore,
+    checkpoint_id: &str,
+    session: &str,
+) -> Result<Option<String>, Again> {
+    let soon = |e: ouro_arc::ArcError| Again::Soon(e.to_string());
+    for round in 0..TRIES / 3 {
+        let key = round_key(checkpoint_id, round);
+        if arc.turn_refused(&key).map_err(soon)? {
+            return Ok(Some(key));
+        }
+    }
+    if arc.retired_refusal(checkpoint_id).map_err(soon)?.is_none() {
+        return Ok(None);
+    }
+    let history = daemon.load_history(session);
+    let history = history.map_err(|e| Again::Soon(e.to_string()))?;
+    for key in history.iter().rev().filter_map(crate::resume::turn_key) {
+        if arc.turn_refused(key).map_err(soon)? {
+            return Ok(Some(key.into()));
+        }
+    }
+    Ok(None)
+}
+
+/// The key of the turn that goes on with a job in `round`.
+fn round_key(checkpoint_id: &str, round: u64) -> String {
+    format!("{OWED}{checkpoint_id}:{round}")
 }
 
 /// Goes on with the job behind `checkpoint_id`, whose approval is used up, in a new turn of its
@@ -408,24 +441,15 @@ fn go_on(
         return settled(arc, checkpoint_id);
     }
     let job = job_of(arc, &ask.session);
-    // Only the turn that used the approval, or went on from it: with none used, another turn of the
-    // session may be the last.
-    if !never_ran(arc, checkpoint_id)?
-        && let Some(key) = (daemon.load_history(&ask.session).ok()).and_then(|history| {
-            crate::resume::turn_key(history.get(crate::resume::opened(&history))?)
-                .map(str::to_string)
-        })
-    {
+    // A daemon that stopped before it had told of the refusal, or couldn't.
+    if let Some(key) = refused_turn(daemon, arc, checkpoint_id, &ask.session)? {
         let mut old = TurnRequest::new(&ask.session, "");
-        old.inbound_key = Some(key.clone());
-        if let Some(report) = daemon
-            .turn_end(&old)
-            .map_err(|e| Again::Soon(e.to_string()))?
-            .filter(|r| r.status == "refused")
-        {
+        old.inbound_key = Some(key);
+        let report = daemon.turn_end(&old);
+        if let Some(report) = report.map_err(|e| Again::Soon(e.to_string()))? {
             blocked(daemon, arc, &ask.session, job.as_ref(), &report)?;
-            return settled(arc, checkpoint_id);
         }
+        return settled(arc, checkpoint_id);
     }
     let what = format!("request {} ({})", ask.number, ask.summary);
     let message = match host.ask_answer(checkpoint_id)? {
@@ -458,7 +482,7 @@ fn go_on(
     req.transport = Some("scheduler".into());
     // A key runs one turn however often it is tried, and is given up on after three failures.
     for round in 0..TRIES / 3 {
-        req.inbound_key = Some(format!("{OWED}{checkpoint_id}:{round}"));
+        req.inbound_key = Some(round_key(checkpoint_id, round));
         let ran = daemon
             .try_run_scheduled_turn_arc(&req, lanes.executor(req.lane))
             .map_err(|e| Again::Slower(daemon.redactor().redact(&e.to_string())))?

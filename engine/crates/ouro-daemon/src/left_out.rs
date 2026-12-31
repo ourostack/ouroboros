@@ -164,8 +164,13 @@ fn without(text: &str, blocked: &[String]) -> String {
 
 /// The last thing a blocked job wrote, for the chat that waits for it.
 pub(crate) fn wrote(store: &ArcStore, key: &str, turn: &[Message]) -> String {
+    unblocked(store, key, &last_words(turn))
+}
+
+/// `text` without what repeats the words of the blocked turn `key`.
+pub(crate) fn unblocked(store: &ArcStore, key: &str, text: &str) -> String {
     // Without the records nobody can tell what in it was blocked.
-    (store.words_of_blocked(key)).map_or_else(|_| String::new(), |b| without(&last_words(turn), &b))
+    (store.words_of_blocked(key)).map_or_else(|_| String::new(), |b| without(text, &b))
 }
 
 /// The category the provider gave for the blocked turn `key`, `refusal` when that isn't known.

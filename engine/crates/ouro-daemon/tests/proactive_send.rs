@@ -2708,6 +2708,50 @@ fn blocked_after(answer: &str) {
     assert_eq!(times.count(), 1, "{sent:?}");
 }
 
+/// Another turn of the job was blocked before it could go on from its question. That block isn't
+/// this question's, so the job still goes on, and nobody hears that it stopped.
+#[test]
+fn another_blocked_turn_does_not_end_a_job_that_is_still_to_go_on() {
+    for answered in [true, false] {
+        let (world, clock) = World::at_send_time();
+        // The turn that uses the yes fails, and so does the first that goes on from it.
+        let fails = Arc::new(AtomicUsize::new(if answered { 2 } else { 0 }));
+        let scheduler = jobs_made_in("imessage:ari", &["dinner"], &world, &clock, fails);
+        if answered {
+            world.ari_says("approve 101");
+            scheduler.tick();
+        }
+        let mut other = ouro_daemon::TurnRequest::new("scheduled:dinner", "Another run.");
+        other.inbound_key = Some("another-run".into());
+        other.transport = Some("scheduler".into());
+        other.trust = Trust::Family;
+        let ran = world
+            .daemon
+            .run_turn_arc(&other, Arc::new(Refuses))
+            .unwrap();
+        assert_eq!(ran.status, "refused");
+        for _ in 0..6 {
+            clock.advance(60 * 60 * 1000);
+            scheduler.tick();
+        }
+        let job = world.job_said("dinner");
+        assert!(job.contains("Done with the table."), "{answered}: {job}");
+        let sent = world.outbox.sent();
+        assert!(
+            sent.iter().all(|(_, text)| !text.contains("blocked")),
+            "{sent:?}"
+        );
+    }
+}
+
+struct Refuses;
+
+impl ModelExecutor for Refuses {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        Err(ModelError::Refused("cyber".into()))
+    }
+}
+
 /// The same for a job handed off from the chat, which was already told that it waits for a yes.
 #[test]
 fn a_handed_off_job_blocked_after_a_yes_tells_its_chat() {

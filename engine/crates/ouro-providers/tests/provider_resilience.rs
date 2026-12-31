@@ -1508,6 +1508,22 @@ fn a_refusal_keeps_the_category_the_provider_gave() {
     }
 }
 
+/// A category that came beside another maker's code and that nobody here knows isn't "gave none".
+#[test]
+fn a_category_nobody_knows_is_kept_apart_from_none_wherever_it_came() {
+    let body = |category: &str| {
+        json!({"error":{"code":"content_policy_violation","category":category}}).to_string()
+    };
+    for (given, kept) in [
+        ("PRIVATE new one", "unlisted_category"),
+        ("general_harms", "general_harms"),
+        (" ", "content_policy_violation"),
+    ] {
+        let got = map_http_error_at(400, &[], &body(given), 0);
+        assert_eq!(got, ModelError::Refused(kept.into()), "{given}");
+    }
+}
+
 /// The whole way over the wire: each block names the next model this sign-in lists, another maker's
 /// too, and only the model changes. OpenAI's refusal, which never has a category, goes on to xAI.
 /// When nobody is left, the usual model's block stands and everyone asked is named.

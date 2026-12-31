@@ -721,7 +721,7 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
             .map(|n| {
                 format!(
                     "{}\n\nIt has gone on since. {}",
-                    n.text,
+                    crate::left_out::unblocked(arc, went.key, &n.text),
                     how_it_ended(&ended)
                 )
             });
