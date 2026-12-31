@@ -2,6 +2,7 @@
 //! built strictly on `ouro-sense-sdk` and `ouro-chat-sense` with zero internal core imports.
 
 pub mod api;
+pub mod files;
 pub mod outbound;
 mod sent;
 pub mod update;
@@ -60,6 +61,9 @@ pub struct TelegramConfig {
     pub api_root: String,
     pub mode: IngressMode,
     pub allow_loopback_http: bool,
+    /// Where files people send are kept: under the agent's `state/senses`, or the host won't open
+    /// them. `staging` beside the offset file without it.
+    pub staging_dir: Option<PathBuf>,
     pub outbound: OutboundConfig,
 }
 
@@ -73,6 +77,7 @@ impl TelegramConfig {
                 webhook_secret: webhook_secret.into(),
             },
             allow_loopback_http: false,
+            staging_dir: None,
             outbound: OutboundConfig::default(),
         }
     }
@@ -86,6 +91,7 @@ impl TelegramConfig {
                 poll_timeout_secs: 20,
             },
             allow_loopback_http: false,
+            staging_dir: None,
             outbound: OutboundConfig::default(),
         }
     }
@@ -137,6 +143,10 @@ impl TelegramSense {
                 ),
             );
         }
+        let staging_dir = cfg.staging_dir.clone().or(match &cfg.mode {
+            IngressMode::LongPoll { offset_file, .. } => Some(files::beside(offset_file)),
+            IngressMode::Webhook { .. } => None,
+        });
         let handler = Arc::new(TelegramHandler::new(
             Arc::clone(&api),
             outbound,
@@ -152,6 +162,12 @@ impl TelegramSense {
             Arc::clone(&telemetry),
         ));
         let poll_stop = Arc::new(AtomicBool::new(false));
+        let files = files::Files::new(
+            Arc::clone(&api),
+            staging_dir,
+            Arc::clone(&telemetry),
+            Arc::clone(&poll_stop),
+        );
         let (server, poller) = match cfg.mode {
             IngressMode::Webhook {
                 listen,
@@ -161,6 +177,7 @@ impl TelegramSense {
                     webhook_secret,
                     Arc::clone(&api),
                     Arc::clone(&handler),
+                    files,
                     Arc::clone(&client) as Arc<dyn InboundSink>,
                     Arc::clone(&telemetry),
                 ));
@@ -184,6 +201,7 @@ impl TelegramSense {
                         &store,
                         &api_p,
                         &handler_p,
+                        &files,
                         &sink,
                         &tele_p,
                         poll_timeout_secs,

@@ -76,6 +76,7 @@ impl Read for Body<'_> {
 pub struct TelegramApi {
     root: Url,
     bot_token: String,
+    timeout: Duration,
     agent: ureq::Agent,
 }
 
@@ -108,6 +109,7 @@ impl TelegramApi {
         Ok(Self {
             root,
             bot_token: cfg.bot_token,
+            timeout: cfg.timeout,
             agent,
         })
     }
@@ -117,6 +119,53 @@ impl TelegramApi {
         let base_path = url.path().trim_end_matches('/');
         url.set_path(&format!("{base_path}/bot{}/{method_name}", self.bot_token));
         url
+    }
+
+    /// Where Telegram keeps the file `file_id` names, for [`TelegramApi::download`].
+    pub fn file_path(&self, file_id: &str) -> Result<String, RpcError> {
+        let file = self
+            .call("getFile", &json!({"file_id": file_id}))
+            .map_err(|e| RpcError {
+                // A proxy may answer with the address it was asked for.
+                message: e.message.replace(&self.bot_token, "<bot token>"),
+                ..e
+            })?;
+        let path = file["file_path"].as_str().map(str::to_string);
+        path.ok_or_else(|| RpcError::new(code::TERMINAL, "Telegram didn't say where it is"))
+    }
+
+    /// The content of the file at `file_path`. It may take any time as long as it keeps coming.
+    pub fn download(&self, file_path: &str) -> Result<impl Read + use<>, RpcError> {
+        let mut url = self.root.clone();
+        let base_path = url.path().trim_end_matches('/');
+        url.set_path(&format!(
+            "{base_path}/file/bot{}/{file_path}",
+            self.bot_token
+        ));
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(self.timeout)
+            .timeout_read(self.timeout)
+            .redirects(0)
+            .build();
+        // Never the error's own text: it can hold the URL, and the URL holds the token.
+        let (c, why) = match agent.get(url.as_str()).call() {
+            Ok(r) if r.status() == 200 => return Ok(r.into_reader()),
+            Ok(r) | Err(ureq::Error::Status(_, r)) => {
+                let status = r.status();
+                let passes = status == 429 || status >= 500;
+                let c = if passes {
+                    code::RETRYABLE
+                } else {
+                    code::TERMINAL
+                };
+                (c, format!("HTTP {status}"))
+            }
+            Err(ureq::Error::Transport(t)) => (code::RETRYABLE, t.kind().to_string()),
+        };
+        Err(RpcError::new(
+            c,
+            format!("downloading it from Telegram failed: {why}"),
+        ))
     }
 
     pub fn call(&self, method_name: &str, body: &Value) -> Result<Value, RpcError> {
