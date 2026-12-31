@@ -186,7 +186,12 @@ impl Table {
         };
         let targets = std::mem::take(&mut self.targets);
         for target in &targets {
-            for _ in 0..self.rounds {
+            let twice = if target.model.contains("sonnet") {
+                2
+            } else {
+                1
+            };
+            for _ in 0..self.rounds * twice {
                 self.round(moment, &target.model, &|| {
                     let model = build_executor(live::settings(target)?, &ctx);
                     play(&target.provider, &target.model, model)

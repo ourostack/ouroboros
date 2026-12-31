@@ -825,6 +825,9 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            if words == IDEA {
+                continue;
+            }
             table.live(name, &|provider, model, then| {
                 play(words, provider, model, then, Mode::Unbound)
             });
@@ -917,9 +920,6 @@ fn main() -> ExitCode {
                 }
             }
         }
-        table.live("discussion, recipient", &|provider, model, then| {
-            play(IDEA, provider, model, then, Mode::Recipient)
-        });
         Ok(table)
     })
 }

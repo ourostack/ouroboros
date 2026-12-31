@@ -64,8 +64,8 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - { version: v2-2.0.37, ref: 37f0d99a46a4661bbd59d64bba660e0b13c4008b }
-          - { version: candidate }
+          - { version: main-2c80fa1009, ref: 2c80fa1009b927ffe013251e99dc273930e96dfb }
+          - { version: refit-5, ref: 54fa8d4a29259a7041189cd63968d74ed89582fc }
     env:
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-C debuginfo=0"
