@@ -3727,6 +3727,7 @@ impl Daemon {
         session: &str,
         trust: Trust,
         call: &ouro_core::ToolCall,
+        action_key: Option<String>,
     ) -> Result<ouro_core::ToolOutcome> {
         let granted = match self.clears_unattended(trust, call)? {
             Ok(granted) => granted,
@@ -3739,7 +3740,7 @@ impl Daemon {
             trust,
             approved: false,
             subagent_depth: 0,
-            action_key: None,
+            action_key,
         };
         let handle = CancelToken::new().for_call(granted);
         Ok(tools.execute_cancellable(call, &ctx, &handle))
@@ -10013,7 +10014,7 @@ mod approval_durability_tests {
                     input: json!({"session": session, "guidance": "LIVE_BEFORE_APPROVAL"}),
                 };
                 let result = helper
-                    .run_tool_unattended("helper", Trust::Family, &steer)
+                    .run_tool_unattended("helper", Trust::Family, &steer, None)
                     .unwrap();
                 assert!(!result.is_error, "{}", result.content);
                 let receipt: Value = serde_json::from_str(&result.content).unwrap();
@@ -10090,6 +10091,7 @@ mod approval_durability_tests {
                     name: "peek_session".into(),
                     input: json!({"session":session}),
                 },
+                None,
             )
             .unwrap();
         assert!(
@@ -11822,7 +11824,7 @@ mod skill_usage_tests {
                 input: json!({}),
             };
             let out = daemon
-                .run_tool_unattended("s1", Trust::Family, &call)
+                .run_tool_unattended("s1", Trust::Family, &call, None)
                 .unwrap();
             let answer: Value = serde_json::from_str(&out.content).unwrap();
             let why = answer
@@ -11834,7 +11836,7 @@ mod skill_usage_tests {
                 "{answer}"
             );
             let told = daemon
-                .run_tool_unattended("s1", Trust::Friend, &call)
+                .run_tool_unattended("s1", Trust::Friend, &call, None)
                 .unwrap();
             assert!(!told.is_error, "{}", told.content);
             assert!(!told.content.contains("No Such"), "{}", told.content);

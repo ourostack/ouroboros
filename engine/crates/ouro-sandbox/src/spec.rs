@@ -224,6 +224,9 @@ pub struct CommandSpec {
     pub container_name: Option<String>,
     #[cfg(windows)]
     pub(crate) windows_shell_source: Option<String>,
+    /// [`Sandbox::spawn_detached`](crate::Sandbox::spawn_detached) gives it a pipe to read, which
+    /// closes if this process ends, and not an empty input.
+    pub held: bool,
 }
 
 impl CommandSpec {
@@ -238,6 +241,7 @@ impl CommandSpec {
             container_name: None,
             #[cfg(windows)]
             windows_shell_source: None,
+            held: false,
         }
     }
 
