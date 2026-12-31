@@ -236,7 +236,7 @@ pub fn add_related(
         Ok(others) => {
             reply["related_alarms"] = Value::Array(others);
             reply["related_alarms_note"] = json!(
-                "These other alarms of yours, set earlier for the same card or GitHub item as the new one, are still set. Counts are turns started in the last 24 hours and how many ended in rest. If the new alarm does all that one of them does, cancel that one now: pass its id to cancel_scheduled_task. Keep any that does something else or reports to another chat. list_scheduled_tasks with an id shows a cut prompt whole."
+                "These other alarms of yours, set earlier for the same card or GitHub item as the new one, are still set. Counts are turns started in the last 24 hours and how many ended with no reply. If the new alarm does all that one of them does, cancel that one now: pass its id to cancel_scheduled_task. Keep any that does something else or reports to another chat. list_scheduled_tasks with an id shows a cut prompt whole."
             );
         }
         Err(_) => {

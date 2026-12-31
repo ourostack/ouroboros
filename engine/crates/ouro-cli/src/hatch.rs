@@ -944,7 +944,7 @@ fn write_bundle(answers: &Answers, root: &Path, account: &str) -> std::io::Resul
         (
             "habits/heartbeat.md".into(),
             format!(
-                "---\ntitle: Heartbeat check-in\ncadence: 30m\nstatus: active\ncreated: {now}\nlastRun: {now}\n---\n\nLook over my open tasks on my Desk and what I've promised people. Move one thing along if I can. If nothing needs me, rest.\n"
+                "---\ntitle: Heartbeat check-in\ncadence: 30m\nstatus: active\ncreated: {now}\nlastRun: {now}\n---\n\nLook over my open tasks on my Desk and what I've promised people. Move one thing along if I can. If nothing needs me, choose no reply.\n"
             ),
         ),
     ];
