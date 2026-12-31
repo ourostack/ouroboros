@@ -1,0 +1,27 @@
+name: probe-m
+on:
+  push:
+    branches: ["probe/m-**"]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-latest
+    env: { RUSTFLAGS: "-C debuginfo=0" }
+    steps:
+      - { uses: actions/checkout@v6, with: { ref: e668eb55527c35bf7935a908ac536594a1ed2831 } }
+      - run: rustup show active-toolchain || rustup toolchain install
+        working-directory: engine
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-macos-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-macos-latest-
+      - name: tests
+        working-directory: engine
+        shell: bash
+        run: |
+          code=0; cargo test -p ouro-cli --lib auto_update::tests -- --include-ignored --nocapture --test-threads=1 2>&1 || code=$?; echo "@@end $code"; exit $code
