@@ -144,7 +144,7 @@ impl TelegramSense {
             Arc::clone(&shutdown),
         ));
         let mut client_cfg = ClientConfig::new(SENSE_ID, sense_token, capabilities());
-        client_cfg.files_beside = true;
+        client_cfg.chats_beside = true;
         let client = Arc::new(SenseClient::start(
             client_cfg,
             host,

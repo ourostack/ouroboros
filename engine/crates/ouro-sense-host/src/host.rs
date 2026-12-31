@@ -6962,6 +6962,15 @@ impl Host {
                         ("error", json!(e.to_string())),
                     ],
                 );
+                let unsure = match &e {
+                    LinkError::Timeout | LinkError::Disconnected => true,
+                    LinkError::Rejected(r) => r.code == code::UNCONFIRMED && e.partial().is_none(),
+                };
+                if unsure {
+                    return Err(format!(
+                        "Delivery unconfirmed: {e}. The message may already be in the chat, or still arrive. Don't send it again before you have checked."
+                    ));
+                }
                 Err(format!("sense `{sense_id}` failed to deliver: {e}"))
             }
         }

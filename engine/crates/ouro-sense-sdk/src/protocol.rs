@@ -335,6 +335,10 @@ pub struct HealthReport {
     pub commit: String,
 }
 
+/// Set beside [`HostMeta`] on what starts a send: a send whose turn in its chat's line comes later
+/// than this many ms after it arrived is refused, not started.
+pub const START_WITHIN: &str = "start_within_ms";
+
 /// Replay protection carried by every host-to-plugin frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostMeta {

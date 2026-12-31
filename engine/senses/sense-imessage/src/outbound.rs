@@ -184,7 +184,7 @@ pub struct IMessageHandler {
     shutdown: Arc<ShutdownSignal>,
     paused: AtomicBool,
     delivery_dir: Option<PathBuf>,
-    deliveries: Mutex<Option<Book>>,
+    deliveries: Mutex<Option<Arc<Book>>>,
     receipts: Mutex<BoundedMap<Result<DeliveryReceipt, RpcError>>>,
     streams: Mutex<HashMap<String, Arc<Mutex<Stream>>>>,
     typing: Mutex<TypingBook>,
@@ -223,7 +223,7 @@ impl IMessageHandler {
     /// send's disk waits (#3691). A failure is logged here, and the first send tries again.
     pub(crate) fn open_delivery_book(&self) {
         match Book::open(self.delivery_dir.as_deref()) {
-            Ok(book) => *lock(&self.deliveries) = Some(book),
+            Ok(book) => *lock(&self.deliveries) = Some(Arc::new(book)),
             Err(why) => self.emit(
                 "delivery_log_not_open",
                 Level::Warn,
@@ -235,11 +235,13 @@ impl IMessageHandler {
         }
     }
 
-    fn delivery_book<'a>(&self, book: &'a mut Option<Book>) -> Result<&'a Book, RpcError> {
-        match book {
-            Some(open) => Ok(open),
-            None => Ok(book.insert(Book::open(self.delivery_dir.as_deref()).map_err(storage)?)),
+    fn delivery_book(&self) -> Result<Arc<Book>, RpcError> {
+        let mut book = lock(&self.deliveries);
+        if let Some(open) = &*book {
+            return Ok(Arc::clone(open));
         }
+        let opened = Book::open(self.delivery_dir.as_deref()).map_err(storage)?;
+        Ok(Arc::clone(book.insert(Arc::new(opened))))
     }
 
     /// Where this sense listens for BlueBubbles' events, secret included; set once at start.
@@ -482,8 +484,7 @@ impl IMessageHandler {
         mode: SendMode,
     ) -> Result<DeliveryReceipt, RpcError> {
         let started = Instant::now();
-        let mut books = lock(&self.deliveries);
-        let book = self.delivery_book(&mut books)?;
+        let book = self.delivery_book()?;
         let mut delivery = book.lookup(&self.api, p, mode != SendMode::New)?;
         if let Some(receipt) = delivery.receipt {
             return Ok(receipt);
@@ -731,8 +732,7 @@ impl IMessageHandler {
         let files = if parts.is_empty() {
             Vec::new()
         } else {
-            let mut books = lock(&self.deliveries);
-            let book = self.delivery_book(&mut books)?;
+            let book = self.delivery_book()?;
             let mut delivery = book.lookup(&self.api, p, false)?;
             delivery.reply_to = s.reply_to.clone();
             self.post_parts(p, &mut delivery, &parts, started, SendMode::New)
