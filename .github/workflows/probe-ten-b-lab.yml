@@ -1,0 +1,132 @@
+name: probe-ten-b-lab
+# A measurement: what makes the engine's tests slow on Windows and Linux. Never merged.
+on:
+  push:
+    branches: ["probe/ten-b-lab"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: base, git: false, disk: false, threads: 8 }
+          - { name: git, git: true, disk: false, threads: 8 }
+          - { name: disk, git: false, disk: true, threads: 8 }
+          - { name: both, git: true, disk: true, threads: 8 }
+          - { name: both16, git: true, disk: true, threads: 16 }
+          - { name: both32, git: true, disk: true, threads: 32 }
+    name: windows ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 50
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v6
+      - shell: pwsh
+        run: |
+          "cpus $env:NUMBER_OF_PROCESSORS temp $env:TEMP runner_temp $env:RUNNER_TEMP work $pwd"
+          Get-Volume | Format-Table DriveLetter,FileSystemType,SizeRemaining,Size | Out-String
+          Get-MpComputerStatus -ErrorAction SilentlyContinue | Format-List RealTimeProtectionEnabled,AntivirusEnabled,AMRunningMode | Out-String
+          (Get-Command git -All).Source
+          Get-ChildItem "C:\Program Files\Git\mingw64\bin\git.exe","C:\Program Files\Git\cmd\git.exe" | Format-Table FullName,Length | Out-String
+          foreach ($g in "C:\Program Files\Git\cmd\git.exe","C:\Program Files\Git\mingw64\bin\git.exe") { $t = Measure-Command { 1..100 | % { & $g rev-parse HEAD | Out-Null } }; "100 x $g $($t.TotalSeconds)s" }
+      - if: matrix.git
+        shell: pwsh
+        run: Add-Content $env:GITHUB_PATH "C:\Program Files\Git\mingw64\bin"
+      - if: matrix.disk
+        shell: pwsh
+        run: |
+          $f = "$env:RUNNER_TEMP\tests.vhdx"
+          @("create vdisk file=`"$f`" maximum=30000 type=expandable","select vdisk file=`"$f`"","attach vdisk") | diskpart
+          $d = Get-Disk | Where-Object Location -eq $f
+          if (-not $d) { $d = Get-Disk | Where-Object FriendlyName -match 'Virtual' | Select-Object -Last 1 }
+          $d | Format-List Number,FriendlyName,Path,Location | Out-String
+          Initialize-Disk -Number $d.Number -PartitionStyle GPT
+          New-Partition -DiskNumber $d.Number -UseMaximumSize -DriveLetter T | Format-Volume -FileSystem NTFS -Confirm:$false | Out-String
+          $id = (Get-CimInstance Win32_DiskDrive | Where-Object Index -eq $d.Number).PNPDeviceID; "pnp $id"
+          $k = "HKLM:\SYSTEM\CurrentControlSet\Enum\$id\Device Parameters\Disk"
+          New-Item -Force $k | Out-Null
+          Set-ItemProperty $k UserWriteCacheSetting 1 -Type DWord; Set-ItemProperty $k CacheIsPowerProtected 1 -Type DWord
+          @("select vdisk file=`"$f`"","detach vdisk","attach vdisk") | diskpart
+          Start-Sleep 3
+          Get-Volume | Format-Table DriveLetter,FileSystemType,SizeRemaining,Size | Out-String
+          New-Item -ItemType Directory T:\t | Out-Null
+          Add-Content $env:GITHUB_ENV "TEMP=T:\t"; Add-Content $env:GITHUB_ENV "TMP=T:\t"
+      - shell: bash
+        run: |
+          python - <<'P'
+          import os,time,tempfile
+          d=tempfile.mkdtemp(); f=open(os.path.join(d,'x'),'wb'); s=time.time()
+          for i in range(300): f.write(b'x'*4096); f.flush(); os.fsync(f.fileno())
+          print('fsync ms',(time.time()-s)/300*1000,d)
+          s=time.time()
+          for i in range(2000): open(os.path.join(d,str(i)),'w').write('x')
+          print('create ms',(time.time()-s)/2000*1000)
+          P
+      - shell: bash
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          curl -LsSf https://get.nexte.st/latest/windows-tar | tar zxf - -C ~/.cargo/bin
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-windows-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}-daemon
+          restore-keys: rust-v2-windows-latest-
+      - shell: bash
+        working-directory: engine
+        run: |
+          s=$SECONDS; cargo nextest run -p ouro-daemon --locked --no-run 2>&1 | tail -3; echo "TIME build $((SECONDS-s))s"
+          s=$SECONDS; echo '// x' >> crates/ouro-daemon/src/lib.rs; echo 'pub fn ten_probe() -> u32 { 1 }' >> crates/ouro-core/src/lib.rs; cargo nextest run -p ouro-daemon --locked --no-run 2>&1 | tail -3; echo "TIME build-core-edit $((SECONDS-s))s"
+      - shell: bash
+        working-directory: engine
+        run: |
+          s=$SECONDS; cargo nextest run -p ouro-daemon --locked --test-threads ${{ matrix.threads }} --partition slice:1/3 --no-fail-fast --status-level fail --final-status-level fail 2>&1 | tail -80 || true; echo "TIME tests $((SECONDS-s))s"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: "win-${{ matrix.name }}", path: engine/target/nextest/default/junit.xml, retention-days: 7 }
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: base, shm: false, threads: 16 }
+          - { name: shm, shm: true, threads: 16 }
+          - { name: shm32, shm: true, threads: 32 }
+    name: linux ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    defaults:
+      run: { working-directory: engine, shell: bash }
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          rustup show active-toolchain || rustup toolchain install
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+          tools/ci-install-ffmpeg.sh
+          nproc; free -g; df -h / /dev/shm
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - run: |
+          if ${{ matrix.shm == true }}; then mkdir -p /dev/shm/t; export TMPDIR=/dev/shm/t; fi
+          s=$SECONDS; cargo nextest run -p ouro-daemon --locked --no-run 2>&1 | tail -3; echo "TIME build $((SECONDS-s))s"
+          s=$SECONDS; echo 'pub fn ten_probe() -> u32 { 1 }' >> crates/ouro-core/src/lib.rs; cargo nextest run -p ouro-daemon --locked --no-run 2>&1 | tail -3; echo "TIME build-core-edit $((SECONDS-s))s"
+          vmstat 5 > vm.txt & 
+          s=$SECONDS; cargo nextest run -p ouro-daemon --locked --test-threads ${{ matrix.threads }} --partition slice:1/3 --no-fail-fast --status-level fail --final-status-level fail 2>&1 | tail -60 || true; echo "TIME tests $((SECONDS-s))s"
+          cat vm.txt | head -60
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: "lin-${{ matrix.name }}", path: engine/target/nextest/default/junit.xml, retention-days: 7 }
