@@ -207,9 +207,9 @@ impl FailoverStream {
             let mut req = continuation_request(&self.original_request, &self.emitted_text);
             req.model.clone_from(&entry.model);
             let asked = Some(self.state.clock.now_ms());
-            match entry
-                .executor
-                .complete(&req, &self.cancel)
+            match self
+                .cancel
+                .call_model(entry.executor.as_ref(), &req, Some(&entry.provider))
                 .and_then(prime_stream)
             {
                 Ok(stream) => {
@@ -287,6 +287,7 @@ impl ModelExecutor for FailoverChain {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
+        cancel.skip_model_call();
         if request.lane != self.state.lane {
             return Err(ModelError::Invalid(format!(
                 "request lane `{}` does not match failover chain lane `{}`",
@@ -298,7 +299,10 @@ impl ModelExecutor for FailoverChain {
             let mut req = request.clone();
             req.model = entry.model.clone();
             let asked = Some(self.state.clock.now_ms());
-            match entry.executor.complete(&req, cancel).and_then(prime_stream) {
+            match cancel
+                .call_model(entry.executor.as_ref(), &req, Some(&entry.provider))
+                .and_then(prime_stream)
+            {
                 Ok(stream) => {
                     return Ok(Box::new(FailoverStream {
                         state: Arc::clone(&self.state),

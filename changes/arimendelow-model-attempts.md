@@ -1,0 +1,1 @@
+Engine callers can attach a `ModelCallLog` to a turn to see which model each provider tried, which one answered and how many tokens it reported. A retry has its own call ID. Signing in and listing models do not count as calls.
