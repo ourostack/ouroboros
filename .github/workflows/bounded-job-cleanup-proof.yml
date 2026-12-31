@@ -26,6 +26,19 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
+      - name: Build a disposable GNU timeout on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bounded-job-cleanup-proof"
+          cd "$RUNNER_TEMP/bounded-job-cleanup-proof"
+          curl --fail --location --max-time 120 https://ftp.gnu.org/gnu/coreutils/coreutils-9.7.tar.xz -o coreutils-9.7.tar.xz
+          tar -xf coreutils-9.7.tar.xz
+          cd coreutils-9.7
+          ./configure --disable-nls --without-gmp --disable-acl --disable-xattr --disable-libcap
+          make -j2 src/timeout
+          mkdir -p "$GITHUB_WORKSPACE/engine/target"
+          cp src/timeout "$GITHUB_WORKSPACE/engine/target/fixture-timeout"
       - name: Reproduce background, shutdown and left-behind workers
         working-directory: engine
         run: cargo test --locked -p ouro-sandbox escaped_workers -- --nocapture --test-threads=1
