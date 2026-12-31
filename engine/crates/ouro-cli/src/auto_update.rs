@@ -281,6 +281,24 @@ fn turns(status: &Value) -> Option<usize> {
     status["active_turns"].as_array().map(Vec::len)
 }
 
+/// Whether `agent` is on its way back from a restart, unless it couldn't be asked.
+fn comes_back(host: &dyn Host, agent: &Agent, live: &Live) -> Option<bool> {
+    match live {
+        Live::Down => Some(!host.stopped(agent)),
+        Live::Up(_) => Some(host.restarting(agent)),
+        Live::Unsure(_) => None,
+    }
+}
+
+/// Drops from `back` each agent whose restart has ended, so that its next one is waited for too.
+/// Every look needs it, since not every look gets as far as [`at_lull`].
+fn forget_those_back(host: &dyn Host, agents: &[Agent], back: &mut BTreeMap<String, u32>) {
+    back.retain(|name, _| {
+        let agent = agents.iter().find(|a| a.name == *name);
+        agent.is_some_and(|a| comes_back(host, a, &host.live(a)) != Some(false))
+    });
+}
+
 /// The agents that run and those still not back after [`BACK_LOOKS`], when all can update now; or
 /// everything that holds them. Once the wait is `overdue`, only an agent that doesn't answer or is
 /// on its way back holds it. `back` counts the looks in a row that found each agent on its way
@@ -297,24 +315,20 @@ fn at_lull(
     for agent in agents {
         let name = &agent.name;
         let live = host.live(agent);
-        let coming_back = match live {
-            Live::Down => !host.stopped(agent),
-            Live::Up(_) => host.restarting(agent),
-            Live::Unsure(_) => false,
-        };
-        if coming_back {
+        let coming_back = comes_back(host, agent, &live);
+        if coming_back == Some(true) {
             let looks = back.entry(name.clone()).or_default();
             *looks += 1;
             if *looks <= BACK_LOOKS {
                 holds.push(format!("{name} is restarting or not answering yet"));
                 continue;
             }
-        } else if !matches!(live, Live::Unsure(_)) {
+        } else if coming_back == Some(false) {
             back.remove(name);
         }
         let status = match live {
             Live::Down => {
-                if coming_back {
+                if coming_back == Some(true) {
                     late.push(agent.clone());
                 }
                 continue;
@@ -667,6 +681,7 @@ impl Watch {
     /// place nothing changes, so a failure leaves the wait as it was.
     fn look(&mut self, host: &dyn Host) -> Option<Box<Move>> {
         let agents = host.agents();
+        forget_those_back(host, &agents, &mut self.back);
         if holds(host, &agents).is_some() {
             return None;
         }
@@ -752,6 +767,7 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
         if agents.is_empty() {
             return Done::Failed("no agent's LaunchAgent starts this install".into());
         }
+        forget_those_back(host, &agents, &mut back);
         let done = 'look: {
             if let Some(done) = holds(host, &agents) {
                 if matches!(done, Done::Held(_)) {
@@ -841,11 +857,13 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
                     break 'look Done::Waiting(format!("{tag} waits for a lull: {why}"));
                 }
             };
-            let watch = Watch::new(state.failed.clone(), back.clone());
+            let mut watch = Watch::new(state.failed.clone(), std::mem::take(&mut back));
             let done = match begin(host, &tag, priority_commit, &agents, ready, cut) {
-                Ok(next) => move_onto(host, state, next, watch),
+                Ok(next) => move_onto(host, state, next, &mut watch),
                 Err(done) => done,
             };
+            // An agent that came back while it watched is waited for again.
+            back = watch.back;
             if matches!(
                 done,
                 Done::Installed { .. } | Done::RolledBack { .. } | Done::Stuck { .. }
@@ -891,22 +909,22 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
 /// Restarts the agents that are running or late onto the build `next` installed and checks them,
 /// and puts the old build back when one fails. An urgent release that appears while it waits for a
 /// turn is installed over that build, and every agent is moved onto that one instead.
-fn move_onto(host: &dyn Host, mut state: State, mut next: Move, mut watch: Watch) -> Done {
+fn move_onto(host: &dyn Host, mut state: State, mut next: Move, watch: &mut Watch) -> Done {
     loop {
-        match finish(host, state, &next, &mut watch) {
+        match finish(host, state, &next, watch) {
             Ok(done) => return done,
             Err(over) => {
                 let last = std::mem::replace(&mut next, *over);
                 // What was green before the first install, for an agent not seen running well since:
-                // the build that waited may be at fault for what is red now.
+                // the build that waited may be at fault for what is red now. With nothing from then,
+                // what is green now is all there is to go by.
                 for (agent, before) in &mut next.running {
                     let seen = (agent.name.clone(), next.from.1.clone());
                     if watch.well.contains(&seen) {
                         continue;
                     }
-                    if let Some((_, first)) =
-                        last.running.iter().find(|(a, _)| a.name == agent.name)
-                    {
+                    let first = last.running.iter().find(|(a, _)| a.name == agent.name);
+                    if let Some((_, first)) = first.filter(|(_, first)| !first.is_empty()) {
                         before.clone_from(first);
                         before.remove("work");
                     }
@@ -1781,8 +1799,12 @@ mod tests {
         no_download_of: Option<&'static str>,
         /// The minute of the last install.
         installed_at: Cell<u64>,
-        /// Whether the twin never starts, whatever is installed.
+        /// Whether an install leaves the twin down until `twin_at`.
         twin_stays_down: bool,
+        /// The minutes between which the twin restarts a second time.
+        twin_again: Option<(u64, u64)>,
+        /// The first minute doctor can be read for the first agent.
+        doctor_from: u64,
         /// What doctor could read at the first pause from this minute on.
         peek_at: u64,
         peeked: RefCell<Option<State>>,
@@ -1854,6 +1876,8 @@ mod tests {
                 no_download_of: None,
                 installed_at: Cell::new(0),
                 twin_stays_down: false,
+                twin_again: None,
+                doctor_from: 0,
                 peek_at: u64::MAX,
                 peeked: RefCell::default(),
                 may_cut: false,
@@ -1951,7 +1975,10 @@ mod tests {
                         "health": {"commit": commit(stays || then == Some("sense"))}}]}}));
             }
             let twin_at = self.twin_at.get().filter(|_| agent.name == "twin");
-            if twin_at.is_some_and(|at| self.now.get() < at) {
+            let again = self
+                .twin_again
+                .is_some_and(|(from, to)| (from..to).contains(&self.minute()));
+            if twin_at.is_some_and(|at| self.now.get() < at || again) {
                 return Live::Down;
             }
             if self.stopped.get() && self.down != Some("by hand")
@@ -2099,6 +2126,9 @@ mod tests {
                 } else {
                     after.clone()
                 });
+            }
+            if agent.name == "slugger" && self.minute() < self.doctor_from {
+                return None;
             }
             let new = *self.installed.borrow() != OLD;
             let unwell = self.unwell_neighbour && agent.name == "neighbour";
@@ -2448,6 +2478,78 @@ mod tests {
             let at = world.installed_at.get();
             assert!((17..19).contains(&at), "{at}");
         }
+        // One that came back at minute 14 is waited for when it restarts again at 40.
+        let mut world = World::new(true);
+        world.busy_neighbour = true;
+        world.may_cut = true;
+        world.twin_at.set(Some(world.began + 14 * MIN));
+        world.twin_stays_down = true;
+        world.twin_again = Some((40, 45));
+        world.looks = vec![(0, Ok(Some(NEW))), (41, Ok(Some(NEWER)))];
+        world.urgent = Some(NEWER);
+        let done = run(&world);
+        let Done::Installed { tag, checked, .. } = &done else {
+            panic!("{done:?}")
+        };
+        assert_eq!((tag.as_str(), checked.len()), (NEWER, 3));
+        let at = world.installed_at.get();
+        assert!((45..47).contains(&at), "{at}");
+    }
+
+    #[test]
+    fn an_agent_that_came_back_before_a_release_was_put_back_is_waited_for_again() {
+        let world = || {
+            let mut world = World::new(true);
+            world.busy_neighbour = true;
+            world.may_cut = true;
+            world.twin_at.set(Some(world.began + 14 * MIN));
+            world.twin_stays_down = true;
+            world.looks = vec![(0, Ok(Some(NEW)))];
+            world
+        };
+        let first = world();
+        run(&first);
+        let put_back = (first.state().tried.unwrap().next_ms - HOUR - first.began) / MIN;
+        // It restarts again just after that, as an urgent release comes out.
+        let mut world = world();
+        world.twin_again = Some((put_back + 1, put_back + 6));
+        world.looks.push((put_back + 1, Ok(Some(NEWER))));
+        world.urgent = Some(NEWER);
+        let done = run(&world);
+        assert!(
+            matches!(&done, Done::Installed { tag, .. } if tag == NEWER),
+            "{done:?}"
+        );
+        let waited = world.installed_at.get() - put_back;
+        assert!((6..8).contains(&waited), "{waited}");
+    }
+
+    #[test]
+    fn a_second_restart_is_waited_for_after_failed_downloads_too() {
+        let mut world = World::new(true);
+        world.no_download = true;
+        // The tries fall at minutes 12, 13, 15, 19, 27 and 43.
+        world.twin_at.set(Some(world.began + 30 * MIN));
+        world.twin_again = Some((40, 48));
+        run(&world);
+        let tries = world.downloads.borrow();
+        assert!(tries.contains(&27) && tries.contains(&48), "{tries:?}");
+        assert!(!tries.iter().any(|at| (40..48).contains(at)), "{tries:?}");
+    }
+
+    #[test]
+    fn an_agent_doctor_could_not_read_before_is_judged_by_what_it_says_before_the_urgent_one() {
+        let mut world = World::new(true);
+        world.busy_neighbour = true;
+        world.may_cut = true;
+        world.doctor_from = 30;
+        world.mail = |_, on| on != NEWER;
+        world.looks = vec![(0, Ok(Some(NEW))), (40, Ok(Some(NEWER)))];
+        world.urgent = Some(NEWER);
+        let done = run(&world);
+        assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
+        let why = world.state().failed.unwrap().why;
+        assert!(why.contains("doctor's mail line(s) for slugger"), "{why}");
     }
 
     #[test]

@@ -1,0 +1,2 @@
+- An automatic update now waits up to 12 minutes for an agent that came back from one restart and has begun another, and then checks it like the rest. Before, an urgent release could go in while that agent was down, and nobody was told if the release broke something on it. An agent that never came back still doesn't hold the release a second time in the same hourly run.
+- When `ouro-v2 doctor` couldn't be read for an agent before the first of two updates, the agent is now judged by what doctor said just before the urgent one, so what that one breaks is noticed and put back.
