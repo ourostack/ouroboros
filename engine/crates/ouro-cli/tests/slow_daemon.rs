@@ -511,3 +511,400 @@ fn doctor_still_names_the_update_when_the_daemon_answered_that_its_status_failed
     assert_eq!(build["installed_verified"], false, "{build}");
     assert!(build["fix"].as_str().unwrap().contains("update"), "{build}");
 }
+
+/// Records this process as the agent's daemon, listening at `addr`.
+fn record_own_daemon(root: &Path, addr: &str) {
+    let desc = json!({"pid": std::process::id(), "addr": addr, "token": "t",
+        "agent": "slow-daemon-test", "started_at_ms": 1});
+    std::fs::write(root.join("state/daemon.json"), desc.to_string()).unwrap();
+}
+
+#[test]
+fn failed_status_is_counted_after_the_answer() {
+    for (status_code, body, problem, json_mode) in [
+        (500, r#"{"error":"broken"}"#, "HTTP 500", true),
+        (500, r#"{"error":"broken"}"#, "HTTP 500", false),
+        (
+            200,
+            r#"{"ready":"invalid"}"#,
+            "invalid daemon status reply",
+            true,
+        ),
+        (
+            200,
+            r#"{"ready":"invalid"}"#,
+            "invalid daemon status reply",
+            false,
+        ),
+    ] {
+        let dir = tempfile::Builder::new()
+            .prefix("status usage ")
+            .tempdir()
+            .unwrap();
+        let root = bundle_in(dir.path());
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        record_own_daemon(&root, &server.server_addr().to_string());
+        let (sent, received) = std::sync::mpsc::channel();
+        let daemon = std::thread::spawn(move || {
+            while let Some(mut request) = server.recv_timeout(Duration::from_secs(3)).unwrap() {
+                match request.url() {
+                    "/v1/health" => {
+                        request
+                            .respond(tiny_http::Response::from_string(r#"{"ok":true}"#))
+                            .unwrap();
+                    }
+
+                    "/v1/status" => {
+                        request
+                            .respond(
+                                tiny_http::Response::from_string(body)
+                                    .with_status_code(status_code),
+                            )
+                            .unwrap();
+                    }
+                    "/v1/usage" => {
+                        let mut body = String::new();
+                        request.as_reader().read_to_string(&mut body).unwrap();
+                        sent.send(serde_json::from_str::<Value>(&body).unwrap())
+                            .unwrap();
+                        request
+                            .respond(tiny_http::Response::from_string("{}"))
+                            .unwrap();
+                        assert!(
+                            server
+                                .recv_timeout(Duration::from_millis(300))
+                                .unwrap()
+                                .is_none(),
+                            "counted twice"
+                        );
+                        break;
+                    }
+                    other => panic!("unexpected request: {other}"),
+                }
+            }
+        });
+        let mut args = vec![
+            "status".to_string(),
+            "--bundle".to_string(),
+            root.to_str().unwrap().to_string(),
+        ];
+        if json_mode {
+            args.push("--json".to_string());
+        }
+        let out = run_printing(&args, &mut Cursor::new(Vec::new()), None, |out| {
+            assert_eq!(out.exit, ouro_cli::EXIT_ERROR);
+            assert!(received.try_recv().is_err(), "counted before printing");
+        });
+        if json_mode {
+            let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+            assert!(out.stderr.is_empty());
+            assert_eq!(answer["error"]["code"], "arc_store_error");
+            assert!(
+                answer["error"]["problem"]
+                    .as_str()
+                    .unwrap()
+                    .contains(problem),
+                "{answer}"
+            );
+        } else {
+            assert!(out.stdout.is_empty());
+            assert!(out.stderr.contains(problem), "{out:?}");
+            assert!(
+                out.stderr.contains(&format!(
+                    "retry `ouro-v2 status --bundle {}` or run `ouro-v2 doctor --bundle {}`",
+                    ouro_core::ouro_cli::shell_word(root.to_str().unwrap()),
+                    ouro_core::ouro_cli::shell_word(root.to_str().unwrap())
+                )),
+                "{out:?}"
+            );
+        }
+        let usage = received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("failed status was not counted");
+        assert_eq!(usage["surface"], "status");
+        assert_eq!(usage["kind"], "cli");
+        assert_eq!(usage["ok"], false);
+        daemon.join().unwrap();
+        assert!(received.try_recv().is_err(), "counted more than once");
+    }
+}
+
+#[test]
+fn failed_local_status_is_counted_when_daemon_is_slow() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle_in(dir.path());
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+    db.execute_batch("BEGIN EXCLUSIVE; CREATE TABLE boot(x);")
+        .unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    record_own_daemon(&root, &server.server_addr().to_string());
+    let (sent, received) = std::sync::mpsc::channel();
+    let daemon = std::thread::spawn(move || {
+        while let Some(mut request) = server.recv_timeout(Duration::from_secs(10)).unwrap() {
+            match request.url() {
+                "/v1/health" => request
+                    .respond(tiny_http::Response::from_string(r#"{"ok":true}"#))
+                    .unwrap(),
+                "/v1/status" => {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(3));
+                        drop(request);
+                    });
+                }
+                "/v1/usage" => {
+                    let mut body = String::new();
+                    request.as_reader().read_to_string(&mut body).unwrap();
+                    sent.send(serde_json::from_str::<Value>(&body).unwrap())
+                        .unwrap();
+                    request
+                        .respond(tiny_http::Response::from_string("{}"))
+                        .unwrap();
+                    assert!(
+                        server
+                            .recv_timeout(Duration::from_millis(300))
+                            .unwrap()
+                            .is_none(),
+                        "counted twice"
+                    );
+                    break;
+                }
+                other => panic!("unexpected request: {other}"),
+            }
+        }
+    });
+    let args = ["status", "--bundle", root.to_str().unwrap(), "--json"].map(String::from);
+    let out = run_printing(&args, &mut Cursor::new(Vec::new()), None, |out| {
+        assert_ne!(out.exit, 0);
+        assert!(received.try_recv().is_err(), "counted before printing");
+    });
+    let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(answer["error"]["code"], "arc_store_error");
+    assert!(
+        answer["error"]["problem"]
+            .as_str()
+            .unwrap()
+            .contains("locked"),
+        "{answer}"
+    );
+    let usage = received
+        .recv_timeout(Duration::from_secs(1))
+        .expect("failed status was not counted");
+    assert_eq!(usage["surface"], "status");
+    assert_eq!(usage["ok"], false);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn failed_status_does_not_wait_for_a_slow_usage_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle_in(dir.path());
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    record_own_daemon(&root, &server.server_addr().to_string());
+    let daemon = std::thread::spawn(move || {
+        while let Some(request) = server.recv_timeout(Duration::from_secs(3)).unwrap() {
+            match request.url() {
+                "/v1/health" => request
+                    .respond(tiny_http::Response::from_string(r#"{"ok":true}"#))
+                    .unwrap(),
+                "/v1/status" => request
+                    .respond(tiny_http::Response::from_string("{}").with_status_code(500))
+                    .unwrap(),
+                "/v1/usage" => {
+                    std::thread::sleep(Duration::from_secs(2));
+                    drop(request);
+                    break;
+                }
+                other => panic!("unexpected request: {other}"),
+            }
+        }
+    });
+    let args = ["status", "--bundle", root.to_str().unwrap(), "--json"].map(String::from);
+    let mut printed_at = None;
+    let out = run_printing(&args, &mut Cursor::new(Vec::new()), None, |_| {
+        printed_at = Some(Instant::now());
+    });
+    assert_ne!(out.exit, 0);
+    // Allow scheduling slack over #4790's 100 ms while still rejecting the two-second wait.
+    assert!(printed_at.unwrap().elapsed() < Duration::from_secs(1));
+    daemon.join().unwrap();
+}
+
+#[test]
+fn status_does_not_contact_an_exited_daemons_reused_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle_in(dir.path());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let desc = json!({"pid": 0, "addr": listener.local_addr().unwrap().to_string(),
+        "token": "t", "agent": "slow-daemon-test", "started_at_ms": 1});
+    std::fs::write(root.join("state/daemon.json"), desc.to_string()).unwrap();
+    let args = ["status", "--bundle", root.to_str().unwrap(), "--json"].map(String::from);
+    let out = run(&args, &mut Cursor::new(Vec::new()));
+    assert_eq!(out.exit, 0, "{out:?}");
+    let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(answer["data"]["daemon_running"], false);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+#[ignore = "child process for status exit test"]
+fn status_daemon_process() {
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+#[test]
+fn failed_status_does_not_count_after_daemon_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle_in(dir.path());
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "slow_daemon::status_daemon_process"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let desc = json!({"pid": child.id(), "addr": server.server_addr().to_string(),
+        "token": "t", "agent": "slow-daemon-test", "started_at_ms": 1});
+    std::fs::write(root.join("state/daemon.json"), desc.to_string()).unwrap();
+    let (exited, wait_for_exit) = std::sync::mpsc::channel();
+    let daemon = std::thread::spawn(move || {
+        while let Some(request) = server.recv_timeout(Duration::from_secs(5)).unwrap() {
+            match request.url() {
+                "/v1/health" => request
+                    .respond(tiny_http::Response::from_string(r#"{"ok":true}"#))
+                    .unwrap(),
+                "/v1/status" => {
+                    request
+                        .respond(tiny_http::Response::from_string("{}").with_status_code(500))
+                        .unwrap();
+                    wait_for_exit.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(
+                        server
+                            .recv_timeout(Duration::from_millis(500))
+                            .unwrap()
+                            .is_none(),
+                        "the exited daemon was asked to count"
+                    );
+                    break;
+                }
+                other => panic!("unexpected request after exit: {other}"),
+            }
+        }
+    });
+    let args = ["status", "--bundle", root.to_str().unwrap(), "--json"].map(String::from);
+    let out = run_printing(&args, &mut Cursor::new(Vec::new()), None, |_| {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        exited.send(()).unwrap();
+    });
+    assert_eq!(out.exit, ouro_cli::EXIT_ERROR);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn slow_daemon_counts_a_successful_local_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle_in(dir.path());
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    record_own_daemon(&root, &server.server_addr().to_string());
+    let (sent, received) = std::sync::mpsc::channel();
+    let daemon = std::thread::spawn(move || {
+        while let Some(mut request) = server.recv_timeout(Duration::from_secs(5)).unwrap() {
+            match request.url() {
+                "/v1/health" => request
+                    .respond(tiny_http::Response::from_string(r#"{"ok":true}"#))
+                    .unwrap(),
+                "/v1/status" => {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(3));
+                        drop(request);
+                    });
+                }
+                "/v1/usage" => {
+                    let mut body = String::new();
+                    request.as_reader().read_to_string(&mut body).unwrap();
+                    sent.send(serde_json::from_str::<Value>(&body).unwrap())
+                        .unwrap();
+                    request
+                        .respond(tiny_http::Response::from_string("{}"))
+                        .unwrap();
+                    assert!(
+                        server
+                            .recv_timeout(Duration::from_millis(300))
+                            .unwrap()
+                            .is_none()
+                    );
+                    break;
+                }
+                other => panic!("unexpected request: {other}"),
+            }
+        }
+    });
+    let args = ["status", "--bundle", root.to_str().unwrap(), "--json"].map(String::from);
+    let out = run_printing(&args, &mut Cursor::new(Vec::new()), None, |_| {
+        assert!(received.try_recv().is_err(), "counted before printing");
+    });
+    assert_eq!(out.exit, 0);
+    let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(answer["data"]["status"], "not_answering");
+    let usage = received.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(usage["surface"], "status");
+    assert_eq!(usage["ok"], true);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn failed_status_appears_in_real_daemon_ax_usage() {
+    use ouro_daemon::{ControlConfig, ControlServer, Daemon, SyntheticModel};
+    use std::process::Command;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle_in(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let _server = ControlServer::start(
+        Arc::clone(&daemon),
+        Arc::new(SyntheticModel),
+        None,
+        ControlConfig::default(),
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+    // A damaged status table must not prevent the daemon from recording usage.
+    db.execute_batch("ALTER TABLE episodes RENAME TO saved_episodes;")
+        .unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["status", "--json", "--bundle"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(ouro_cli::EXIT_ERROR));
+    let answer: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(answer["error"]["code"], "arc_store_error", "{answer}");
+    assert!(
+        answer["error"]["problem"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 500"),
+        "{answer}"
+    );
+    db.execute_batch("ALTER TABLE saved_episodes RENAME TO episodes;")
+        .unwrap();
+    let usage = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["ax", "usage", "--json", "--bundle"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(usage.status.success(), "{usage:?}");
+    let report: Value = serde_json::from_slice(&usage.stdout).unwrap();
+    let status = report["data"]["surfaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|surface| surface["kind"] == "cli" && surface["name"] == "status")
+        .unwrap();
+    assert_eq!(status["calls"], 1, "{report}");
+    assert_eq!(status["errors"], 1, "{report}");
+}
