@@ -1256,13 +1256,18 @@ struct Masked {
 
 impl Masked {
     fn new(redactor: &SecretRedactor, text: &str, by_line: bool) -> Option<Self> {
-        let mut masked = redactor.masked(text, true);
-        if !by_line {
-            // A pattern can match over a line's end and miss what it would find on the next one.
-            let over = redactor.masked(masked.as_deref().unwrap_or(text), false);
-            masked = over.or(masked);
-        }
-        let masked = masked?;
+        let lines = redactor.masked(text, true);
+        // A pattern can match over a line's end and miss what it would find on the next one, so
+        // what either reading hides is hidden.
+        let over = redactor.masked(text, false).filter(|_| !by_line);
+        let masked = match (lines, over) {
+            (Some(lines), Some(over)) => text
+                .chars()
+                .zip(lines.chars().zip(over.chars()))
+                .map(|(raw, (line, over))| if over == raw { line } else { over })
+                .collect(),
+            (lines, over) => lines.or(over)?,
+        };
         Some(Self {
             raw_line: collapse_ws(text),
             line: collapse_ws(&masked).chars().collect(),
