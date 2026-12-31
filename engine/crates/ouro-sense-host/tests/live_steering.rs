@@ -1345,6 +1345,43 @@ fn an_approval_answer_never_steers_and_a_resumed_turn_can_be_steered_and_talked_
     client.shutdown();
 }
 
+/// The turn that follows a resumed one that failed got ready at once, however long that one worked.
+#[test]
+fn what_a_failed_resume_took_is_not_counted_as_getting_the_next_turn_ready() {
+    let taken = Arc::new(Mutex::new(Vec::new()));
+    let seen = taken.clone();
+    let runner = Scripted::with_resume(
+        move |req, _| {
+            seen.lock().unwrap().push(req.cancel.taken_at().is_some());
+            if req.text != "deploy it" {
+                return TurnReply::Text("It didn't work.".into());
+            }
+            TurnReply::NeedsApproval(ApprovalPrompt {
+                checkpoint_id: "cp1".into(),
+                digest: "dig1".into(),
+                summary: "Run `deploy`".into(),
+                min_trust: Trust::Friend,
+                expires_at_ms: u64::MAX,
+            })
+        },
+        |_, _| TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: "it broke".into(),
+        },
+    );
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("ask", "deploy it")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("decision", "1")).unwrap();
+    wait_for("the turn after it", || {
+        rec.texts().iter().any(|text| text == "It didn't work.")
+    });
+    assert_eq!(*taken.lock().unwrap(), [true, false]);
+    client.shutdown();
+}
+
 #[test]
 fn an_unconfirmed_approval_refusal_returns_only_unanswered_follow_ups() {
     for (wrote, barged) in [(false, false), (false, true), (true, false), (true, true)] {

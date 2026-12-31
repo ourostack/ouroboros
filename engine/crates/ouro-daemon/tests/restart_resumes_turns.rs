@@ -836,6 +836,9 @@ struct Listener;
 /// The first friends that counts what is owed by what it was told.
 const TAKES_LATE: &str = "@ouro.bot/friends@0.1.0-alpha.62";
 
+/// How long it takes to hear something when a test makes it `slow`.
+const SLOW_TO_HEAR: Duration = Duration::from_millis(300);
+
 impl ServerBackend for Listener {
     fn server_info(&self) -> (String, String) {
         // As every alpha does, unless the test has another server stand in front of it.
@@ -887,6 +890,9 @@ impl ServerBackend for Listener {
             }
             let text = format!("owed by you: {owed:?}");
             return ToolCallResult::text(json!({ "text": text }).to_string());
+        }
+        if Path::new("slow").exists() {
+            std::thread::sleep(SLOW_TO_HEAR);
         }
         let before = std::fs::read_to_string("heard.jsonl").unwrap_or_default();
         let mut heard = std::fs::OpenOptions::new()
@@ -998,6 +1004,34 @@ fn friends_hears_each_message_a_running_turn_reads_as_it_reads_it() {
     assert!(host.wait_idle(PATIENCE));
     expected.push(("agent".into(), "sent-1".into(), REPLY.into()));
     assert_eq!(heard(), expected);
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// A turn held up by its friends server says so, rather than blaming what else its host does.
+#[test]
+fn waiting_for_friends_before_a_turn_is_measured_as_that() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let _heard = listened(&root);
+    std::fs::write(root.join("slow"), "").unwrap();
+    let quiet = Script::new(vec![], Ok("NO_REPLY"));
+    let (daemon, host, sense, _outbox, _) = connected(&root, Arc::new(Stuck(None)), quiet, NOON);
+    say(&sense, "m1", "note it", NOON);
+    until("no turn", &root, || {
+        let told = daemon.telemetry();
+        told.iter().any(|event| event.name == "turn_preparation")
+    });
+    let told = daemon.telemetry();
+    let ready = told.iter().find(|event| event.name == "turn_preparation");
+    let attrs = &ready.unwrap().attrs;
+    let part = |name: &str| attrs["phases_ms"][name].as_u64().unwrap();
+    assert!(part("friends") >= 300, "{attrs:?}");
+    assert!(
+        part("host") + part("friends") <= attrs["elapsed_ms"].as_u64().unwrap(),
+        "counted twice: {attrs:?}"
+    );
+    assert!(host.wait_idle(PATIENCE));
     sense.shutdown();
     host.shutdown();
 }
@@ -2074,6 +2108,8 @@ fn a_cut_off_turn_answers_with_what_it_saved() {
     wait_for_approval(&store, "asks");
     assert_eq!(run("asks", false).status, "awaiting_approval");
     assert!(model.1.lock().unwrap().is_empty(), "the model isn't asked");
+    let told = daemon.telemetry();
+    assert!(told.iter().all(|event| event.name != "turn_preparation"));
 
     // The turn that answers for one that failed starts from its own message.
     save(&store, "failed", &[asked("k"), call("note", json!({}))]);
@@ -2301,6 +2337,40 @@ fn a_task_is_settled_by_what_its_turn_did_before_the_restart() {
     assert_eq!(status("sent"), "completed", "{ticked:?}");
     assert_ne!(status("asks"), "active", "it isn't run again: {ticked:?}");
     assert!(model.1.lock().unwrap().is_empty(), "no turn runs again");
+}
+
+#[test]
+fn scheduled_looks_at_an_in_doubt_session_do_not_record_preparation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (daemon, model, store) = quiet(&root);
+    let old = lives_until_told_to_end();
+    cut_off_in(old.id(), &store, "scheduled:rem-1", REMINDER, 1, false);
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    let count = || {
+        store
+            .query_readonly(
+                "SELECT count(*) AS n FROM daemon_events WHERE kind = 'turn_preparation'",
+                ouro_arc::QueryOptions::default(),
+            )
+            .unwrap()
+            .rows[0]["n"]
+            .as_u64()
+            .unwrap()
+    };
+    let before = count();
+    let request = TurnRequest::new("scheduled:rem-1", "note it");
+    for _ in 0..4 {
+        assert!(
+            daemon
+                .try_run_scheduled_turn_arc(&request, model.clone())
+                .unwrap()
+                .is_none()
+        );
+    }
+    let after = count();
+    end(old);
+    assert_eq!(after, before);
 }
 
 #[test]
