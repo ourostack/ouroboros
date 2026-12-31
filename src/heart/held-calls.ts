@@ -20,8 +20,11 @@ const HELD_UNTIL_SPOKEN = `${NEVER_RAN} held:`
 /** How the answer to a call that a newer message came before starts, as in FLOW_TOOL_REFUSALS.newerMessageFirst. */
 const NEWER_MESSAGE_FIRST = `${NEVER_RAN} they sent you a newer message`
 
-/** Not work a hold keeps back, but an agent that says it filed a report a newer message stopped is as wrong as one that says a change is made. */
-const REPORT = "report_failure"
+/** Not work a hold keeps back, but each saves something: an agent that says it filed a report or queued a follow-up that a newer message stopped is wrong too. */
+const SAVES_OUTSIDE_WORK = new Set(["report_failure", "ponder"])
+
+/** Its risk profile says it changes nothing, so that it stays allowed during a correction hold, but with a reason it closes the report. */
+const closesReport = (name: string, args: Record<string, string>): boolean => name === "failure_reports" && Boolean(args.close_reason)
 
 /** How much of a call's arguments the agent is shown. The held batch above it in history has them in full, so this only has to say which call it is. */
 const SHOWN_ARGUMENTS = 300
@@ -74,13 +77,15 @@ export function heldCallsNotRun(messages: readonly OpenAI.ChatCompletionMessageP
     }
     if (message.role !== "tool" || typeof message.content !== "string") continue
     const call = calls.get(message.tool_call_id)
-    if (!call || !(isHeldWork(call.name) || call.name === REPORT)) continue
+    if (!call) continue
+    const outsideWork = SAVES_OUTSIDE_WORK.has(call.name)
+    if (!isHeldWork(call.name) && !outsideWork) continue
     const args = parsedArguments(call.arguments)
     const { expectedVersion: _version, ...compared } = args
     const key = digestJson({ name: call.name, args: compared })
     const shown = `${call.name} ${call.arguments.length > SHOWN_ARGUMENTS ? `${call.arguments.slice(0, SHOWN_ARGUMENTS)}…` : call.arguments}`
-    const overtaken = message.content.startsWith(NEWER_MESSAGE_FIRST) && (call.name === REPORT || bringsChange(call.name, args))
-    if (overtaken || (call.name !== REPORT && message.content.startsWith(HELD_UNTIL_SPOKEN))) {
+    const overtaken = message.content.startsWith(NEWER_MESSAGE_FIRST) && (outsideWork || closesReport(call.name, args) || bringsChange(call.name, args))
+    if (overtaken || (!outsideWork && message.content.startsWith(HELD_UNTIL_SPOKEN))) {
       owed = [...owed.filter((entry) => entry.key !== key), { name: call.name, key, shown, answer: message, ranSince: [], overtaken }]
       continue
     }
