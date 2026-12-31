@@ -519,6 +519,7 @@ pub(crate) enum OpenPhase {
     InboundActivityIndex,
     InboundReceivedIndex,
     InboundPeerBoardIndex,
+    SideEffectAtIndex,
     DaemonEvents,
     Commit(u32),
 }
@@ -1148,6 +1149,7 @@ mod tests {
                  CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
                  CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
                  CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload, received_at_ms);
+                 CREATE TABLE side_effect_journal (attempted_at_ms, resolved_at_ms);
                  PRAGMA user_version = 6;
                  BEGIN IMMEDIATE;",
             )
@@ -1366,6 +1368,7 @@ mod tests {
         assert!(writer.contains("InboundActivityIndex="), "{writer}");
         assert!(writer.contains("InboundReceivedIndex="), "{writer}");
         assert!(writer.contains("InboundPeerBoardIndex="), "{writer}");
+        assert!(writer.contains("SideEffectAtIndex="), "{writer}");
         assert!(writer.contains("DaemonEvents="), "{writer}");
         assert!(
             writer.contains(&format!("Commit({})=", schema::SCHEMA_VERSION)),

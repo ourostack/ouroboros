@@ -261,6 +261,12 @@ CREATE INDEX IF NOT EXISTS inbound_peer_board ON inbound_journal
  json_type(payload, '$.params.transport_meta.relay'), seq, received_at_ms, transport)
 WHERE json_extract(payload, '$.params.transport_meta.peer') = 1;";
 
+/// Finds what was sent and why turns rested since a time without opening the older ones
+/// ([`crate::ArcStore::timeline`]). It came without a new schema version too.
+const SIDE_EFFECT_AT: &str = "\
+CREATE INDEX IF NOT EXISTS side_effect_at ON side_effect_journal
+(max(coalesce(resolved_at_ms, attempted_at_ms), attempted_at_ms));";
+
 // 512 rows: Copilot 2026-12-27, room for hundreds of recent turn boundaries and warnings; guess.
 // INSERT OR REPLACE reuses the oldest slot in one statement, even across writers and restarts.
 const DAEMON_EVENTS: &str = "
@@ -281,9 +287,9 @@ fn has_unversioned(conn: &Connection) -> Result<bool> {
         "SELECT count(*) FROM pragma_table_info('jobs') j, pragma_table_info('turn_attempts') t \
          WHERE j.name = 'machine_id' AND t.name = 'machine_id' \
          AND EXISTS (SELECT 1 FROM pragma_table_info('daemon_events') WHERE name = 'preparation') \
-         AND 5 = (SELECT count(*) FROM sqlite_master \
+         AND 6 = (SELECT count(*) FROM sqlite_master \
                   WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_activity', 'inbound_received', \
-                                                 'inbound_peer_board', 'daemon_event_slot'))",
+                                                 'inbound_peer_board', 'side_effect_at', 'daemon_event_slot'))",
         [],
         |r| r.get(0),
     )?;
@@ -427,6 +433,8 @@ fn migrate_locked(
     tx.execute_batch(INBOUND_RECEIVED)?;
     step(OpenPhase::InboundPeerBoardIndex);
     tx.execute_batch(INBOUND_PEER_BOARD)?;
+    step(OpenPhase::SideEffectAtIndex);
+    tx.execute_batch(SIDE_EFFECT_AT)?;
     step(OpenPhase::DaemonEvents);
     tx.execute_batch(DAEMON_EVENTS)?;
     ensure_column(
