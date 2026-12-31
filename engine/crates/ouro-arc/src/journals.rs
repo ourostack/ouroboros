@@ -1350,7 +1350,7 @@ impl ArcStore {
 
     /// Notes that a turn's running attempt waits for something outside it, so that restarts
     /// meanwhile aren't attempts that failed. It counts as `stepped`, and leaves which version the
-    /// turn ran on as it was: the agent hasn't acted on this one yet.
+    /// turn ran on as it was: a wait is nothing the agent did on this one.
     pub fn note_turn_waits(&self, inbound_key: &str) -> Result<()> {
         self.transaction(|tx| {
             tx.conn().execute(

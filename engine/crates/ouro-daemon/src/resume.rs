@@ -450,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_is_told_until_it_finishes_a_step_on_the_new_version() {
+    fn a_turn_is_told_until_what_it_was_told_is_saved() {
         let (_dir, store) = store();
         let event = ouro_arc::InboundEvent {
             transport: "cli",
@@ -471,7 +471,7 @@ mod tests {
                 panic!("the turn goes on from its steps")
             };
             if let Some(version) = step_on {
-                store.note_turn_step("k", version).unwrap();
+                store.note_turn_runs("k", version).unwrap();
             }
             store.fail_turn("k", "cut", 9).unwrap();
             ask.contains("You moved from ouro-v2 v2-0.0.1 to ")
@@ -479,7 +479,7 @@ mod tests {
         assert!(!told(Some("v2-0.0.1")), "nobody had said what it was on");
         assert!(told(None), "this one dies before it has done anything");
         assert!(told(Some(crate::ENGINE_VERSION)));
-        assert!(!told(None), "it has worked on this version since");
+        assert!(!told(None), "it has read it, and may have acted on it");
     }
     use ouro_arc::SideEffectAttempt;
     use ouro_core::policy::ApprovalStore;
