@@ -22,8 +22,9 @@ pub(super) struct Part {
     now: bool,
     #[serde(default)]
     next_ms: Option<u64>,
-    #[serde(default)]
-    pub(super) created_at_ms: Option<u64>,
+    /// When it was made, if it is a watch: a machine declared lost keeps none of its older ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) watch_ms: Option<u64>,
 }
 
 /// The parts that the live ones of `tasks` have on the machine with this id and name. A task made
@@ -60,7 +61,7 @@ pub(super) fn here(
                 next_ms: task
                     .next_run_ms
                     .filter(|at| task.status == "active" && *at > now),
-                created_at_ms: task.created_at_ms,
+                watch_ms: watch.as_ref().map(|_| task.created_at_ms.unwrap_or(now)),
             }
         }));
     }
@@ -69,52 +70,81 @@ pub(super) fn here(
 }
 
 impl Copies {
-    /// Saves which parts each other machine last said it has, and when it was last heard.
+    /// Saves which parts each other machine last said it has, and when it was last heard. One that
+    /// has none is saved too, so its newer word stands against what another copy last heard.
     pub(super) fn keep_parts(&self) -> ouro_arc::Result<()> {
         let now = self.clock.now_ms();
         let cancelled = self.cancelled_unheard();
-        let said: BTreeMap<String, Option<Value>> = lock(&self.state)
+        let said: Vec<_> = lock(&self.state)
             .peers
             .values()
-            .map(|p| {
-                let parts: Vec<_> = p
-                    .note
-                    .parts
-                    .iter()
-                    .filter(|part| !cancelled.contains(&part.task))
-                    .map(
-                        |part| json!({"step": part.step, "now": part.now, "next_ms": part.next_ms}),
-                    )
-                    .collect();
-                let body = json!({"name": p.note.name, "heard_ms": p.moved_ms, "parts": parts});
-                (p.note.machine.clone(), (!parts.is_empty()).then_some(body))
+            .filter_map(|p| {
+                let note = &p.note;
+                let parts = note.parts.clone()?;
+                Some((
+                    note.machine.clone(),
+                    note.name.clone(),
+                    note.at_ms,
+                    p.moved_ms,
+                    parts,
+                ))
             })
             .collect();
-        let mut kept = BTreeMap::new();
-        for row in self.store.list(KIND)? {
-            // One not heard since this copy started may only be out of reach.
-            let body = said.get(&row.id).map_or(Some(&row.body), Option::as_ref);
-            let heard = body.and_then(|b| b["heard_ms"].as_u64());
-            if heard.is_none_or(|at| now.saturating_sub(at) >= FORGOTTEN) {
-                self.store.delete_record(KIND, &row.id, row.generation)?;
-            } else {
-                kept.insert(row.id, (row.generation, row.body));
-            }
-        }
-        for (machine, body) in said {
-            let Some(body) = body else { continue };
-            let heard = body["heard_ms"].as_u64().unwrap_or_default();
-            match kept.get(&machine) {
-                Some((_, known)) if *known == body => {}
-                Some((generation, _)) => {
-                    self.store.cas_update(KIND, &machine, *generation, &body)?;
+        let mut kept: BTreeMap<_, _> = self
+            .store
+            .list(KIND)?
+            .into_iter()
+            .map(|row| (row.id, (row.generation, row.body)))
+            .collect();
+        for (machine, name, said_ms, moved_ms, parts) in said {
+            let known = kept.remove(&machine);
+            // After a restart a note's own time stands in for when it came, and its machine's
+            // clock may be wrong.
+            let heard_ms = known
+                .as_ref()
+                .filter(|(_, body)| body["said_ms"] == said_ms)
+                .and_then(|(_, body)| body["heard_ms"].as_u64())
+                .unwrap_or(moved_ms);
+            if now.saturating_sub(heard_ms) >= FORGOTTEN {
+                if let Some((generation, _)) = known {
+                    self.store.delete_record(KIND, &machine, generation)?;
                 }
-                None if now.saturating_sub(heard) >= FORGOTTEN => {}
+                continue;
+            }
+            let mut has = Vec::new();
+            for part in parts {
+                if !cancelled.contains(&part.task) && !self.ended_here(&part.task)? {
+                    has.push(json!({"step": part.step, "now": part.now, "next_ms": part.next_ms}));
+                }
+            }
+            let body =
+                json!({"name": name, "said_ms": said_ms, "heard_ms": heard_ms, "parts": has});
+            match known {
+                Some((_, known)) if known == body => {}
+                Some((generation, _)) => {
+                    self.store.cas_update(KIND, &machine, generation, &body)?;
+                }
                 None => {
                     self.store.put_record(KIND, &machine, &body)?;
                 }
             }
         }
+        // One not heard since this copy started may only be out of reach.
+        for (machine, (generation, body)) in kept {
+            let heard = body["heard_ms"].as_u64().unwrap_or_default();
+            if now.saturating_sub(heard) >= FORGOTTEN {
+                self.store.delete_record(KIND, &machine, generation)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Whether this copy knows the task to be over, as when it finished it for a machine that has
+    /// gone quiet.
+    fn ended_here(&self, task: &str) -> ouro_arc::Result<bool> {
+        let known = self.store.get_scheduled_task(task)?;
+        Ok(known.is_some_and(|t| {
+            !t.body.enabled || !matches!(t.body.status.as_str(), "active" | "running" | "watching")
+        }))
     }
 }

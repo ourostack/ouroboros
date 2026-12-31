@@ -179,9 +179,9 @@ struct Note {
     /// What those are for.
     #[serde(default)]
     watching: Vec<Watched>,
-    /// Which parts of a promise it has.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    parts: Vec<parts::Part>,
+    /// Which parts of a promise it has. A build that doesn't say leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parts: Option<Vec<parts::Part>>,
     /// Latest explicit declaration for each machine, including ones that have returned.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     losses: BTreeMap<String, u64>,
@@ -1056,7 +1056,7 @@ impl Copies {
         let paused = store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?;
         let watching = monitors::watched(store, &self.place.bundle, &tasks, paused);
         let who = (&*self.place.machine, &*self.place.name);
-        let parts = parts::here(store, &tasks, who, paused, now);
+        let parts = Some(parts::here(store, &tasks, who, paused, now));
         // A watch or a handed-off job is told of only by its own machine.
         tasks.retain(|t| !paused_here(t) && !crate::heart::hand_off::stays(store, &t.id));
         // Until the task is settled, how its run ended is not the last word on it.
