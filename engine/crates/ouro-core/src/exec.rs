@@ -365,7 +365,8 @@ struct TurnSignals {
 /// When a token cancels itself, unless [`CancelToken::keep`] comes first.
 #[derive(Debug)]
 struct RunsOut {
-    at: Instant,
+    /// `None` leaves it to [`CancelToken::let_go`].
+    at: Option<Instant>,
     state: AtomicU8,
 }
 
@@ -381,7 +382,7 @@ impl RunsOut {
     }
 
     fn ran_out(&self) -> bool {
-        let to = if Instant::now() < self.at {
+        let to = if self.at.is_none_or(|at| Instant::now() < at) {
             self.state.load(Ordering::SeqCst)
         } else {
             self.settle(RAN_OUT)
@@ -600,6 +601,23 @@ impl CancelToken {
     /// A [`child`](Self::child) that cancels itself at `at`, unless [`keep`](Self::keep) comes
     /// first.
     pub fn child_until(&self, at: Instant) -> Self {
+        self.child_that_runs_out(Some(at))
+    }
+
+    /// A [`child`](Self::child) that cancels itself at [`let_go`](Self::let_go), unless
+    /// [`keep`](Self::keep) comes first.
+    pub fn child_to_let_go(&self) -> Self {
+        self.child_that_runs_out(None)
+    }
+
+    /// Ends this token's own time now, unless what it was for has begun.
+    pub fn let_go(&self) {
+        if let Some(time) = &self.0.runs_out {
+            time.settle(RAN_OUT);
+        }
+    }
+
+    fn child_that_runs_out(&self, at: Option<Instant>) -> Self {
         let mut child = self.child();
         if let Some(signals) = Arc::get_mut(&mut child.0) {
             let state = AtomicU8::new(TIMED);

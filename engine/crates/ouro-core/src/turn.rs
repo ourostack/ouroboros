@@ -30,7 +30,7 @@ use crate::waiting::{NOT_SENT, Wait, Waiting};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 /// Default for [`TurnConfig::max_parallel_reads`].
@@ -1619,13 +1619,14 @@ pub fn resume_turn_durable_with_liveness(
                     let assistant_message_id = history
                         .last()
                         .and_then(|m| m.id.as_deref())
-                        .or(checkpoint.assistant_message_id.as_deref());
+                        .or(checkpoint.assistant_message_id.as_deref())
+                        .map(str::to_string);
                     let batch = CallBatch {
                         calls: &calls,
                         start: checkpoint.call_index,
                         results: checkpoint.completed.clone(),
                         forced: Some((checkpoint.tool_call.clone(), answer.approved)),
-                        assistant_message: history.last(),
+                        assistant_message: history.last().cloned(),
                         assistant_message_id,
                         assistant_message_index,
                         predecessor_id: Some(checkpoint.id.as_str()),
@@ -1635,7 +1636,7 @@ pub fn resume_turn_durable_with_liveness(
                         // Approved from elsewhere, its reply goes there and not to the chat.
                         wrote: cfg.waiting.as_ref().is_none_or(|w| w.wrote),
                     };
-                    let step = process_calls(&fenced_deps, cfg, batch, &mut breaker);
+                    let step = process_calls(&fenced_deps, cfg, batch, &mut breaker, None);
                     if fence.is_lost() {
                         return Err(fence.lost_error());
                     }
@@ -5971,18 +5972,7 @@ fn drive(
         // The reply this step goes on with, when the output token limit cut it.
         let so_far = mid_reply(history).0;
         let continuing = so_far.is_some();
-        let mut req_messages = history.clone();
-        for message in &mut req_messages {
-            message.read_notes.clear();
-            message.group_all_family = None;
-            message.pending_trim = None;
-            message.wait = None;
-        }
-        // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
-        // may be signed for another route, which refuses the request.
-        for m in &mut req_messages[..dctx.turn_start] {
-            m.content.retain(|b| !b.is_thinking());
-        }
+        let mut req_messages = request_messages(history, dctx.turn_start);
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
         let mut tools = offered_tools(deps.tools, cfg.trust);
         sort_tool_descriptors(&mut tools);
@@ -6432,7 +6422,6 @@ fn drive(
         }
         dctx.observer.step_end(said);
         let assistant_message_index = history.len() - 1;
-        let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
         // Handed back once, so an agent that writes a note beside every `rest` still ends its turn.
         let words = so_far.unwrap_or_default() + &text;
         let shown = on_screen
@@ -6449,8 +6438,8 @@ fn drive(
             start: 0,
             results: Vec::new(),
             forced: None,
-            assistant_message: history.last(),
-            assistant_message_id,
+            assistant_message: history.last().cloned(),
+            assistant_message_id: history.last().and_then(|m| m.id.clone()),
             assistant_message_index: Some(assistant_message_index),
             predecessor_id: dctx.predecessor_id,
             predecessor_disposition: dctx.predecessor_disposition,
@@ -6458,7 +6447,25 @@ fn drive(
             unsent,
             wrote,
         };
-        match process_calls(deps, cfg, batch, &mut breaker).step {
+        let mut meanwhile = match (&cfg.waiting, &mut wait) {
+            // The older model's words need its label, so they stay with its own steps.
+            (Some(waiting), Some(wait)) if word_due.is_some() && fallback.is_none() => {
+                Some(Meanwhile {
+                    waiting,
+                    wait,
+                    first_word: &mut first_word,
+                    request: &request,
+                    history,
+                    dctx,
+                    usage,
+                    live,
+                    wrote: &mut wrote,
+                    emitted: &mut emitted_prior_step,
+                })
+            }
+            _ => None,
+        };
+        match process_calls(deps, cfg, batch, &mut breaker, meanwhile.as_mut()).step {
             Step::Rested(results) => {
                 history.push(Message::user(results));
                 commit_step(
@@ -6532,6 +6539,23 @@ fn drive(
             Step::OwnershipLost(err) => return Err(err),
         }
     }
+}
+
+/// `history` as a model is sent it.
+fn request_messages(history: &[Message], turn_start: usize) -> Vec<Message> {
+    let mut messages = history.to_vec();
+    for message in &mut messages {
+        message.read_notes.clear();
+        message.group_all_family = None;
+        message.pending_trim = None;
+        message.wait = None;
+    }
+    // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
+    // may be signed for another route, which refuses the request.
+    for m in &mut messages[..turn_start] {
+        m.content.retain(|b| !b.is_thinking());
+    }
+    messages
 }
 
 /// How many times a turn asks for a word before it leaves one message without it. Chosen by the
@@ -6657,6 +6681,189 @@ fn send_text(message: &mut Message, input: serde_json::Value, id: String) {
     let send = ContentBlock::tool_use(id, "send_message", input);
     blocks.insert(first.unwrap_or(blocks.len()), send);
 }
+
+/// What the turn says to the person who waits while a tool call holds it up. The model has nothing
+/// else to do then, so this is the turn's next words, not a second voice: they are saved before the
+/// running call in the message that made it, as if the model had written them there.
+struct Meanwhile<'a, 'd, 'b, 'c> {
+    waiting: &'a Waiting,
+    wait: &'a mut Wait,
+    first_word: &'a mut FirstWord,
+    /// The request that the running calls answered.
+    request: &'a ModelRequest,
+    history: &'a mut Vec<Message>,
+    dctx: &'a mut DriveContext<'d, 'b, 'c>,
+    usage: &'a mut Usage,
+    live: bool,
+    wrote: &'a mut bool,
+    /// Whether the turn has shown text already, which the next is set apart from.
+    emitted: &'a mut bool,
+}
+
+impl Meanwhile<'_, '_, '_, '_> {
+    /// When a word is due while `group` runs, if one is still owed after `ran`.
+    fn due(
+        &self,
+        ran: &[ToolCall],
+        results: &[ContentBlock],
+        group: &[Prepared],
+    ) -> Option<Instant> {
+        let speaks = |m: &Prepared| m.call.name == "rest" || self.waiting.reaches_them(&m.call);
+        let owed = !self.wait.replied
+            && self.first_word.tries < WORD_TRIES
+            && !spoke_to(self.waiting, ran, results)
+            && !group.iter().any(speaks);
+        self.first_word.due.filter(|_| owed)
+    }
+
+    /// Asks the model for the word and gives it to them. One that is sent joins `calls` at `at`,
+    /// before the running call, and its result joins `results`; says whether it did. Whatever goes
+    /// wrong with the request leaves the turn as it was.
+    #[allow(clippy::too_many_arguments)]
+    fn say(
+        &mut self,
+        deps: &TurnDeps,
+        cfg: &TurnConfig,
+        asking: &CancelToken,
+        message: &mut Message,
+        calls: &mut Vec<ToolCall>,
+        at: usize,
+        results: &mut Vec<ContentBlock>,
+    ) -> Result<bool, TurnError> {
+        deps.telemetry.emit(
+            event(deps, cfg, "first_word_due", Level::Info).attr("tool", calls[at].name.as_str()),
+        );
+        let Some(text) = self.ask(deps, asking, calls, results) else {
+            return Ok(false);
+        };
+        let before = |id: &str, content: &[ContentBlock]| {
+            let running = |b: &ContentBlock| matches!(b, ContentBlock::ToolUse { id: call, .. } if call == id);
+            content.iter().position(running).unwrap_or(content.len())
+        };
+        if self.live {
+            let place = before(&calls[0].id, &message.content);
+            message.content.insert(place, ContentBlock::text(&text));
+            self.save(message)?;
+            self.wait.wrote(deps.clock.now_ms());
+            if let Some(cb) = self.dctx.observer.on_delta.as_deref_mut() {
+                if std::mem::replace(self.emitted, true) {
+                    cb("\n\n");
+                }
+                cb(&text);
+            }
+            self.dctx.observer.step_end(true);
+            return Ok(false);
+        }
+        let call = ToolCall {
+            id: format!("word_{}", random_hex(deps.rng, 8)),
+            name: "send_message".into(),
+            input: self.waiting.word(&text, Some(&*self.wait)),
+        };
+        let prepared = match preflight(deps, cfg, &deps.tools.descriptors(), &call) {
+            Gate::Ready(prepared) if prepared.action.is_ok() => prepared,
+            _ => return Ok(false),
+        };
+        let place = before(&calls[at].id, &message.content);
+        let send = ContentBlock::tool_use(&call.id, &call.name, call.input.clone());
+        message.content.insert(place, send);
+        calls.insert(at, call.clone());
+        self.save(message)?;
+        let group = [prepared];
+        let sent = execute_group(deps, cfg, &group, None)?.pop().flatten();
+        let Some(sent) = sent else {
+            results.push(skip(&call, "cancelled"));
+            return Ok(true);
+        };
+        if !sent.is_error {
+            self.wait.wrote(deps.clock.now_ms());
+            *self.wrote = true;
+        }
+        let [prepared] = &group;
+        settle(deps, cfg, &prepared.call, sent, &prepared.context, results);
+        Ok(true)
+    }
+
+    /// The word, as the model writes it. `None` when it has none, or when the running call ended
+    /// before it began one: what the model says next is then likely the answer.
+    fn ask(
+        &mut self,
+        deps: &TurnDeps,
+        asking: &CancelToken,
+        calls: &[ToolCall],
+        results: &[ContentBlock],
+    ) -> Option<String> {
+        let mut so_far = results.to_vec();
+        for call in calls {
+            let has_result = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if *tool_use_id == call.id);
+            if !results.iter().any(has_result) {
+                so_far.push(ContentBlock::tool_result(&call.id, NO_RESULT_YET, false));
+            }
+        }
+        let ask = self.waiting.ask(deps.clock.now_ms(), self.wait);
+        so_far.push(ContentBlock::text(ask));
+        let mut messages = request_messages(self.history, self.dctx.turn_start);
+        messages.push(Message::user(so_far));
+        apply_conversation_cache_checkpoint(&mut messages, 1);
+        let request = ModelRequest {
+            messages,
+            effort: Some(Effort::Low),
+            ends_turn: EndsTurn::default(),
+            ..self.request.clone()
+        };
+        let begun = asking.clone();
+        let response = deps.model.complete(&request, asking).and_then(|stream| {
+            collect_response(Box::new(stream.map(move |event| {
+                let begins = matches!(
+                    event,
+                    Ok(crate::exec::ModelEvent::TextDelta(_)
+                        | crate::exec::ModelEvent::Block(ContentBlock::ToolUse { .. }))
+                );
+                if begins && !begun.keep() {
+                    return Err(ModelError::Cancelled);
+                }
+                event
+            })))
+        });
+        if response.is_err() && asking.ran_out() {
+            return None;
+        }
+        self.first_word.tries += 1;
+        let mut response = response.ok()?;
+        self.usage.add(&response.usage);
+        crate::message::keep_only_said(&mut response.blocks, false);
+        if response.stop == StopReason::MaxTokens {
+            return None;
+        }
+        let text = response.text();
+        let asked = message_tool_calls(&response.into_message()).unwrap_or_default();
+        if crate::is_silent_reply(&text) && !text.trim().is_empty()
+            || asked.iter().any(|call| call.name == "rest")
+        {
+            self.first_word.tries = WORD_TRIES;
+            return None;
+        }
+        let sends = (asked.iter()).filter(|call| self.waiting.reaches_them(call));
+        let sent = sends.filter_map(|call| call.input["text"].as_str());
+        let mut words = std::iter::once(text.as_str()).chain(sent).map(str::trim);
+        words.find(|text| !text.is_empty()).map(str::to_string)
+    }
+
+    /// Saves the turn with `message` as the one whose calls are running.
+    fn save(&mut self, message: &Message) -> Result<(), TurnError> {
+        if let Some(last) = self.history.last_mut() {
+            *last = message.clone();
+        }
+        commit_step(
+            self.history,
+            self.dctx.observer,
+            self.dctx.commit_history,
+            None,
+        )
+    }
+}
+
+/// Stands in for a running call's result in the one request that asks for a word meanwhile.
+const NO_RESULT_YET: &str = "[No result yet: this call is still running, or runs next. You'll have its result as soon as it ends.]";
 
 /// Hands the rest of a turn whose model was blocked to `to`, once: a second refusal stands. A turn
 /// that goes on after an approval or a restart starts on its own model again.
@@ -7075,6 +7282,45 @@ fn execute_group(
         .collect())
 }
 
+/// Runs a group as [`execute_group`] does, on a thread of its own, and calls `word` on this one if
+/// the group is still running at `due`. The token `word` gets is let go when the group ends. Says
+/// how long the group took, too.
+fn execute_beside(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    group: &[Prepared],
+    due: Instant,
+    word: impl FnOnce(&CancelToken),
+) -> Result<(Vec<Option<ToolOutcome>>, Duration), TurnError> {
+    let run = || {
+        let started = Instant::now();
+        execute_group(deps, cfg, group, None).map(|outcomes| (outcomes, started.elapsed()))
+    };
+    let asking = deps.cancel.child_to_let_go();
+    let (done, ended) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let theirs = asking.clone();
+        let running = std::thread::Builder::new()
+            .name("ouro-tool".into())
+            .spawn_scoped(scope, move || {
+                let ran = run();
+                theirs.let_go();
+                drop(done);
+                ran
+            });
+        let Ok(running) = running else {
+            return run();
+        };
+        let left = due.saturating_duration_since(Instant::now());
+        if ended.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout)
+            && !deps.cancel.is_cancelled()
+        {
+            word(&asking);
+        }
+        (running.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
 /// Redacts a finished call's output, runs the post-tool hook, records telemetry and appends
 /// the result, with any context the call's hooks added after it.
 fn settle(
@@ -7152,8 +7398,8 @@ struct CallBatch<'a> {
     start: usize,
     results: Vec<ContentBlock>,
     forced: Option<(ToolCall, bool)>,
-    assistant_message: Option<&'a Message>,
-    assistant_message_id: Option<&'a str>,
+    assistant_message: Option<Message>,
+    assistant_message_id: Option<String>,
     assistant_message_index: Option<usize>,
     predecessor_id: Option<&'a str>,
     predecessor_disposition: Option<ApprovalDisposition>,
@@ -7184,13 +7430,14 @@ fn process_calls(
     cfg: &TurnConfig,
     batch: CallBatch<'_>,
     breaker: &mut LoopBreaker,
+    mut meanwhile: Option<&mut Meanwhile<'_, '_, '_, '_>>,
 ) -> CallStep {
     let CallBatch {
         calls,
         start,
         mut results,
         mut forced,
-        assistant_message,
+        mut assistant_message,
         assistant_message_id,
         assistant_message_index,
         predecessor_id,
@@ -7199,6 +7446,7 @@ fn process_calls(
         unsent,
         wrote,
     } = batch;
+    let mut calls = calls.to_vec();
     let descriptors = deps.tools.descriptors();
     // Unknown tools group with reads: policy refuses them before anything runs.
     let is_read = |name: &str| {
@@ -7229,7 +7477,7 @@ fn process_calls(
                     ApprovalDisposition::Denied
                 });
             }
-            skipped(calls, i, &mut results, "cancelled");
+            skipped(&calls, i, &mut results, "cancelled");
             return CallStep {
                 step: Step::Cancelled(results),
                 forced_disposition,
@@ -7237,7 +7485,7 @@ fn process_calls(
         }
         // A send beside it may be the answer, and then only another send reaches the chat.
         let lost_words = |results: &[ContentBlock]| {
-            let sent = |w: &Waiting| spoke_to(w, calls, results);
+            let sent = |w: &Waiting| spoke_to(w, &calls, results);
             let wrote = wrote || cfg.waiting.as_ref().is_some_and(sent);
             unsent.then_some(if wrote { NOTE_NOT_SENT } else { WORDS_NOT_SENT })
         };
@@ -7249,7 +7497,7 @@ fn process_calls(
             let why = lost_words(&results).map_or(NOT_RESTED.into(), |words| {
                 format!("{NOT_RESTED}. And {words}")
             });
-            skipped(calls, i, &mut results, &why);
+            skipped(&calls, i, &mut results, &why);
             break;
         }
         // Hanging up a phone call says what `hang_up` holds and nothing else. A blank one is no
@@ -7263,7 +7511,7 @@ fn process_calls(
             && cut_off_call(&calls[i].input).is_none()
             && let Some(why) = lost_words(&results)
         {
-            skipped(calls, i, &mut results, why);
+            skipped(&calls, i, &mut results, why);
             break;
         }
         let mut group: Vec<Prepared> = Vec::new();
@@ -7312,7 +7560,7 @@ fn process_calls(
                 } else {
                     STEERED_SKIP.into()
                 };
-                skipped(calls, i, &mut results, &why);
+                skipped(&calls, i, &mut results, &why);
                 return CallStep {
                     step: Step::Steered(results),
                     forced_disposition,
@@ -7333,8 +7581,24 @@ fn process_calls(
             };
         }
         let started = Instant::now();
-        let outcomes = match execute_group(deps, cfg, &group, ownership_fence) {
-            Ok(outcomes) => outcomes,
+        let owed = (meanwhile.as_deref_mut())
+            .and_then(|m| Some((m.due(&calls[..i], &results, &group)?, m)));
+        let ran = match (owed, &mut assistant_message) {
+            (Some((due, m)), Some(message)) => {
+                let mut said = Ok(false);
+                let ran = execute_beside(deps, cfg, &group, due, |asking| {
+                    said = m.say(deps, cfg, asking, message, &mut calls, i, &mut results);
+                });
+                said.and_then(|sent| {
+                    i += usize::from(sent);
+                    ran
+                })
+            }
+            _ => execute_group(deps, cfg, &group, ownership_fence)
+                .map(|outcomes| (outcomes, started.elapsed())),
+        };
+        let (outcomes, took) = match ran {
+            Ok(ran) => ran,
             Err(err) => {
                 return CallStep {
                     step: Step::OwnershipLost(err),
@@ -7342,7 +7606,6 @@ fn process_calls(
                 };
             }
         };
-        let took = started.elapsed();
         let mut broken: Option<BreakReason> = None;
         let mut cancelled = false;
         for (idx, (member, outcome)) in group.iter().zip(outcomes).enumerate() {
@@ -7366,7 +7629,7 @@ fn process_calls(
             settle(deps, cfg, &member.call, out, &member.context, &mut results);
             // Redacting the receipt in a post hook doesn't undo a successful rest or tapback.
             if is_rest(&member.call) && !raw_executor_failed {
-                skipped(calls, i + 1, &mut results, "the turn already rested");
+                skipped(&calls, i + 1, &mut results, "the turn already rested");
                 return CallStep {
                     step: Step::Rested(results),
                     forced_disposition,
@@ -7386,7 +7649,7 @@ fn process_calls(
         }
         i += group.len();
         if let Some(reason) = broken {
-            skipped(calls, i, &mut results, "tool loop broken");
+            skipped(&calls, i, &mut results, "tool loop broken");
             return CallStep {
                 step: Step::Broken(reason, results),
                 forced_disposition,
@@ -7401,7 +7664,7 @@ fn process_calls(
                     forced_disposition,
                 };
             }
-            skipped(calls, i, &mut results, "cancelled");
+            skipped(&calls, i, &mut results, "cancelled");
             return CallStep {
                 step: Step::Cancelled(results),
                 forced_disposition,
@@ -7440,11 +7703,10 @@ fn process_calls(
             Trust::Friend
         };
         cp.min_approver_trust = cp.min_approver_trust.max(cfg.trust).max(tool_needs);
-        cp.assistant_message = assistant_message.cloned();
+        cp.assistant_message = assistant_message.clone();
         cp.read_notes = deps.cancel.steer_notes().read;
-        cp.assistant_message_id = assistant_message_id
-            .map(str::to_string)
-            .or_else(|| assistant_message.and_then(|m| m.id.clone()));
+        cp.assistant_message_id =
+            (assistant_message_id.clone()).or_else(|| assistant_message.as_ref()?.id.clone());
         cp.assistant_message_index = assistant_message_index;
         cp.predecessor_id = predecessor_id.map(str::to_string);
         cp.predecessor_disposition = forced_disposition.or(predecessor_disposition);
@@ -7463,7 +7725,7 @@ fn process_calls(
             settle(deps, cfg, &call, out, &[], &mut results);
             i += 1;
             if let Some(reason) = note_repeat(breaker, &call, Duration::ZERO, &mut results) {
-                skipped(calls, i, &mut results, "tool loop broken");
+                skipped(&calls, i, &mut results, "tool loop broken");
                 return CallStep {
                     step: Step::Broken(reason, results),
                     forced_disposition,

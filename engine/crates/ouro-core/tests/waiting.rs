@@ -12,6 +12,7 @@ use ouro_core::turn::*;
 use ouro_core::waiting::{NOT_SENT, Wait, Waiting};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -544,6 +545,14 @@ struct Thinker {
     steps: Mutex<VecDeque<Answer>>,
     /// Each answered request: whether it asked for a word, and its effort.
     answered: Mutex<Vec<(bool, Option<Effort>)>>,
+    words_so_far: Arc<Words>,
+}
+
+/// How many words the model has been asked for, and how many it has begun.
+#[derive(Default)]
+struct Words {
+    asked: AtomicUsize,
+    begun: AtomicUsize,
 }
 
 const ASKED: &str = "you haven't written to them since they wrote";
@@ -553,6 +562,9 @@ impl ModelExecutor for Thinker {
         let asked = req.messages.last().unwrap().text().contains(ASKED);
         let answers = if asked { &self.words } else { &self.steps };
         let next = || answers.lock().unwrap().pop_front().unwrap();
+        if asked {
+            self.words_so_far.asked.fetch_add(1, Ordering::SeqCst);
+        }
         let mut answer = next();
         if matches!(answer, Silence) {
             while turn.is_timed() && !turn.is_cancelled() {
@@ -572,29 +584,37 @@ impl ModelExecutor for Thinker {
             Silence => panic!("two silences in a row"),
         };
         self.answered.lock().unwrap().push((asked, req.effort));
-        let turn = turn.clone();
+        let (turn, words) = (turn.clone(), Arc::clone(&self.words_so_far));
         Ok(Box::new(events.into_iter().enumerate().map(
             move |(i, event)| {
                 // The turn has its first event by now, so nothing may cut the rest off.
                 assert!(i == 0 || !turn.is_timed(), "cut off once it had begun");
+                if asked && i == 1 {
+                    words.begun.fetch_add(1, Ordering::SeqCst);
+                }
                 Ok(event)
             },
         )))
     }
 }
 
-/// `send_message`, `shell`, `set_effort` and `rest`; keeps each call but the last's.
+/// `send_message`, `shell`, `set_effort`, `pay`, which needs approval, and `rest`; keeps each call
+/// but the last's. A [`slow`] `shell` runs until the model has been asked for a word or begun one.
 #[derive(Default)]
-struct Kept(Mutex<Vec<(String, Value)>>);
+struct Kept(Mutex<Vec<(String, Value)>>, Arc<Words>);
 
 impl ToolExecutor for Kept {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let tool = |name: &str| {
             ToolDescriptor::new(name, "does it", json!({})).with_effect(Effect::Write, false)
         };
-        ["send_message", "set_effort", "shell", "rest"]
+        let mut tools: Vec<_> = ["send_message", "set_effort", "shell", "rest"]
             .map(tool)
-            .into()
+            .into();
+        tools.push(
+            ToolDescriptor::new("pay", "pays", json!({})).with_effect(Effect::Consequential, true),
+        );
+        tools
     }
 
     fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
@@ -603,6 +623,16 @@ impl ToolExecutor for Kept {
         }
         let kept = (call.name.clone(), call.input.clone());
         self.0.lock().unwrap().push(kept);
+        let until = match call.input["until"].as_str() {
+            Some("asked") => Some(&self.1.asked),
+            Some("begun") => Some(&self.1.begun),
+            _ => None,
+        };
+        let started = Instant::now();
+        while until.is_some_and(|words| words.load(Ordering::SeqCst) == 0) {
+            assert!(started.elapsed() < LATER, "no word while the call ran");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         if call.name == "set_effort" {
             return ToolOutcome::ok(ouro_core::effort::effort_set(Effort::Max, true));
         }
@@ -625,8 +655,9 @@ fn speak(waiting: Waiting, within: Duration, words: Vec<Answer>, steps: Vec<Answ
         words: Mutex::new(words.into()),
         steps: Mutex::new(steps.into()),
         answered: Mutex::default(),
+        words_so_far: Arc::default(),
     };
-    let tools = Kept::default();
+    let tools = Kept(Mutex::default(), Arc::clone(&model.words_so_far));
     let (hooks, policy, approvals, sink) = (
         Hooks::empty(),
         PolicyEngine::default(),
@@ -661,7 +692,15 @@ fn speak(waiting: Waiting, within: Duration, words: Vec<Answer>, steps: Vec<Answ
     } else {
         run_turn(&deps, &cfg, &mut history, go)
     };
-    out.unwrap();
+    if let TurnOutcome::AwaitingApproval(cp) = out.unwrap() {
+        let yes = ApprovalAnswer {
+            checkpoint_id: cp.id.clone(),
+            digest: cp.digest.clone(),
+            approved: true,
+            actor_trust: Trust::Own,
+        };
+        resume_turn(&deps, &cfg, &mut history, &yes).unwrap();
+    }
     assert!(
         model.words.lock().unwrap().is_empty(),
         "a word wasn't asked for"
@@ -929,4 +968,82 @@ fn a_cut_off_word_for_a_message_from_elsewhere_keeps_its_start() {
         ran.shown,
         format!("Checking.{STEP_END}\n\nYour train is at 4.")
     );
+}
+
+/// A `shell` call that runs until the model has been `asked` for a word, or has `begun` one.
+fn slow(until: &str) -> (&'static str, &'static str, Value) {
+    ("s1", "shell", json!({"until": until}))
+}
+
+/// Long enough that a busy machine answers the request before it, which is let go otherwise.
+const DURING: Duration = Duration::from_millis(300);
+
+fn called(message: &Message) -> Vec<&str> {
+    message
+        .tool_uses()
+        .iter()
+        .map(|(_, name, _)| *name)
+        .collect()
+}
+
+#[test]
+fn a_slow_call_goes_on_while_they_get_a_word() {
+    let ran = speak(
+        ari(false),
+        DURING,
+        vec![Says(says("Searching the timetable."))],
+        vec![Says(calls("", &[slow("begun")])), Says(rest())],
+    );
+    assert_eq!(names(&ran), ["shell", "send_message"]);
+    assert_eq!(ran.calls[1].1["text"], "Searching the timetable.");
+    assert_eq!(ran.answered, [STEP, WORD, STEP]);
+    // Later requests read the word where the model would have written it, before the call.
+    assert_eq!(called(&ran.history[1]), ["send_message", "shell"]);
+    let results = ran.history[2].content.iter();
+    let results = results.filter(|b| matches!(b, ContentBlock::ToolResult { .. }));
+    assert_eq!(results.count(), 2);
+    assert!(lines(&ran.history)[0].contains("you last wrote to them"));
+}
+
+#[test]
+fn where_text_shows_as_it_is_written_the_word_in_a_slow_call_is_plain_text() {
+    let ran = speak(
+        ari(true),
+        DURING,
+        vec![Says(says("Searching the timetable."))],
+        vec![Says(calls("", &[slow("begun")])), Says(says("At 4."))],
+    );
+    assert_eq!(names(&ran), ["shell"]);
+    assert_eq!(
+        ran.shown,
+        format!("Searching the timetable.{STEP_END}\n\nAt 4.")
+    );
+    assert_eq!(ran.history[1].text(), "Searching the timetable.");
+    assert_eq!(called(&ran.history[1]), ["shell"]);
+}
+
+#[test]
+fn a_call_that_ends_before_the_word_has_begun_leaves_it_unsaid() {
+    let ran = speak(
+        ari(false),
+        DURING,
+        vec![Silence],
+        vec![Says(calls("", &[slow("asked")])), Says(rest())],
+    );
+    assert_eq!(names(&ran), ["shell"]);
+    assert_eq!(ran.answered, [STEP, STEP]);
+}
+
+/// The approval counts the calls of its message, which the word has joined.
+#[test]
+fn an_approval_after_a_slow_call_runs_what_was_approved_and_no_word_twice() {
+    let pay = ("p1", "pay", json!({"amount": 5}));
+    let ran = speak(
+        ari(false),
+        DURING,
+        vec![Says(says("Buying your ticket."))],
+        vec![Says(calls("", &[slow("begun"), pay])), Says(rest())],
+    );
+    assert_eq!(names(&ran), ["shell", "send_message", "pay"]);
+    assert_eq!(called(&ran.history[1]), ["send_message", "shell", "pay"]);
 }

@@ -1,0 +1,1 @@
+When your agent answers you with something slow, such as a long search or a build, it now sends you a short line about your question while that still runs, if you've heard nothing for a few seconds. Until now it couldn't say anything until the slow part ended.
