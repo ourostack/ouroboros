@@ -330,9 +330,16 @@ pub struct HealthReport {
     /// The addresses people reach its account at. Empty from a sense that can't tell.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<String>,
+    /// How many live conversations a restart would end for good, such as phone calls.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub live: usize,
     /// The git commit the sense binary was built from; empty from a sense built before this.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub commit: String,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Replay protection carried by every host-to-plugin frame.

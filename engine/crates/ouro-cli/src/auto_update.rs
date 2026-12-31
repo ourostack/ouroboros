@@ -4,8 +4,8 @@
 //! launchd starts it again whenever it ends, so a new build looks with its own program. It installs
 //! through the same [`updater::run_update`] as `ouro-v2 update`, and ordinary releases only at a
 //! lull: no turn running in any agent this install starts and no person messaging them for
-//! [`QUIET_MS`]. After waiting [`FALLBACK_MS`] for a lull it installs at its next check, busy or
-//! not. A verified priority fix takes that path at the next check, without the daily wait.
+//! [`QUIET_MS`]. After waiting [`FALLBACK_MS`] for a lull it installs at its next check, whatever
+//! runs, except that a live phone call ends first. A verified priority fix takes that path at once.
 //! The new daemon goes on with the turns the restart cuts off. An agent on its way back from
 //! a restart holds it either way, for up to [`BACK_LOOKS`]. Then it restarts each agent the old
 //! build ran, checks the new build answers and that every doctor line that was green still is, and
@@ -35,9 +35,10 @@ use std::time::Duration;
 // 15 min: coordinating session for #2979 12-22, the issue's unnamed N, long enough for a
 // conversation to have paused and short enough for a lull most hours; guess, not measured.
 pub(crate) const QUIET_MS: u64 = 15 * 60 * 1000;
-// 24 h: Ari 12-22 in #2979 ("If none comes within 24h"), so a busy agent still updates daily;
-// documented in the issue.
-pub(crate) const FALLBACK_MS: u64 = 24 * 60 * 60 * 1000;
+// 3 min: Slugger 12-31, for Ari's "TEN MINUTES" from a finished fix to running. A restart loses no turn, so waiting only saves
+// one from being cut off, and the longest of 13 real answers measured on 12-31 took 187 s. It was 24 h, which an agent wrote in
+// #2979; Ari had said "at next lull", and an agent that works all day has none.
+pub(crate) const FALLBACK_MS: u64 = 3 * 60 * 1000;
 // 1 min: coordinating session for #2979 12-22, fine next to the 15-minute window; guess, not
 // measured.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
@@ -57,7 +58,7 @@ const PUT_BACK_GAP_MS: u64 = 60 * 60 * 1000;
 // twice that when each is asked twice; derived from the issue.
 const ASK_AGAIN_MS: u64 = 2 * 60 * 1000;
 // 10 looks: butler-sanctuary for #5583 12-31, a release missing for ten minutes has been withdrawn,
-// and a shorter gap is one wrong answer, which must not start its 24 hours again; guess, not
+// and a shorter gap is one wrong answer, which must not start its wait again; guess, not
 // measured.
 const GONE_AFTER: u32 = 10;
 // 3 looks: butler-sanctuary for #5583 12-31, failing in a row before it counts as an outage that
@@ -248,7 +249,7 @@ pub(crate) trait Host {
     /// The newest release, when it is newer than what is installed.
     fn newer(&self) -> Result<Option<String>, String>;
     /// `tag`'s commit, when a change it adds after the commit `base` is a priority fix. Unknown
-    /// metadata keeps the ordinary lull and daily fallback, and says why.
+    /// metadata keeps the ordinary wait, and says why.
     fn priority(&self, _base: &str, _tag: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
@@ -281,9 +282,18 @@ fn turns(status: &Value) -> Option<usize> {
     status["active_turns"].as_array().map(Vec::len)
 }
 
+/// How many live conversations a restart would end for good. The sense's last heartbeat says.
+fn calls(status: &Value) -> u64 {
+    let senses = status["senses"]["senses"].as_array().into_iter().flatten();
+    senses
+        .filter(|s| s["connected"] == true)
+        .filter_map(|s| s["health"]["live"].as_u64())
+        .sum()
+}
+
 /// The agents that run and those still not back after [`BACK_LOOKS`], when all can update now; or
-/// everything that holds them. Once the wait is `overdue`, only an agent that doesn't answer or is
-/// on its way back holds it. `back` counts the looks in a row that found each agent on its way
+/// everything that holds them. Once the wait is `overdue`, only an agent that is on a live call,
+/// doesn't answer or is on its way back holds it. `back` counts the looks in a row that found each agent on its way
 /// back.
 fn at_lull(
     host: &dyn Host,
@@ -326,6 +336,11 @@ fn at_lull(
             }
         };
         running.push(agent.clone());
+        // A turn goes on after the restart; a phone call would be cut off for good.
+        match calls(&status) {
+            0 => {}
+            n => holds.push(format!("{name} is on {n} live call(s)")),
+        }
         match turns(&status) {
             Some(n) if n == 0 || overdue => {}
             Some(n) => holds.push(format!("{name} is running {n} turn(s)")),
@@ -393,7 +408,7 @@ fn lost<'a>(before: &'a BTreeSet<String>, after: Option<&[(String, bool)]>) -> V
 struct Halt {
     restarted: usize,
     why: String,
-    /// The agent kept running a turn, so it was left alone: nothing says the build is bad.
+    /// The agent could not be restarted, so it was left alone: nothing says the build is bad.
     busy: bool,
     /// While it waited for a turn to end, an urgent release was installed over the one it waited
     /// with.
@@ -418,7 +433,7 @@ struct Move {
     proven: Option<(String, String)>,
 }
 
-/// Restarts each of `agents` onto `commit`, once none runs a turn unless it may `cut` turns off,
+/// Restarts each of `agents` onto `commit`, once none is on a call or runs a turn, unless it may `cut` turns off,
 /// and waits until it runs that build with every area of `before` still green. Answers the names of
 /// those it saw do so, which leaves out any that someone stopped. While it waits for a turn,
 /// `watch` looks for an urgent release.
@@ -478,30 +493,34 @@ fn restart_one(
     };
     let mut why = String::new();
     'restart: for again in [false, true] {
-        let mut idle = cut;
+        let mut idle = false;
+        let began = host.now_ms();
         for _ in 0..LOOKS {
+            let over = cut || host.now_ms().saturating_sub(began) >= FALLBACK_MS;
+            idle = match host.live(agent) {
+                Live::Down => true,
+                // A call can have started since the install.
+                Live::Up(status) => calls(&status) == 0 && (over || turns(&status) == Some(0)),
+                Live::Unsure(_) => cut,
+            };
             if idle {
                 break;
             }
-            idle = match host.live(agent) {
-                Live::Down => true,
-                Live::Up(status) => turns(&status) == Some(0),
-                Live::Unsure(_) => false,
-            };
-            if !idle {
-                if let Some(next) = watch.look(host) {
-                    return Err(Halt {
-                        over: Some(next),
-                        ..halt(0, "an urgent release was installed".into())
-                    });
-                }
-                host.pause(LOOK_EVERY);
+            if let Some(next) = watch.look(host) {
+                return Err(Halt {
+                    over: Some(next),
+                    ..halt(0, "an urgent release was installed".into())
+                });
             }
+            host.pause(LOOK_EVERY);
         }
         if !idle {
             return Err(Halt {
                 busy: true,
-                ..halt(0, format!("{} kept running a turn for an hour", agent.name))
+                ..halt(
+                    0,
+                    format!("{} could not be restarted for an hour", agent.name),
+                )
             });
         }
         if stopped() {
@@ -821,7 +840,10 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
             if let Some(tried) = state.tried.clone().filter(|t| {
                 // A clock set back since doesn't make the wait longer than it can be.
                 let left = t.next_ms.saturating_sub(now);
-                t.tag == tag && left > 0 && left <= PUT_BACK_GAP_MS && !(t.put_back && cut)
+                t.tag == tag
+                    && left > 0
+                    && left <= PUT_BACK_GAP_MS
+                    && !(t.put_back && priority_commit.is_some())
             }) {
                 state.waits(host, &tried.why);
                 break 'look if tried.put_back {
@@ -1788,12 +1810,21 @@ mod tests {
         peeked: RefCell<Option<State>>,
         /// Whether a restart may cut a running turn off.
         may_cut: bool,
+        /// When the first agent's phone call ends.
+        call_until: Cell<u64>,
+        /// Whether the first agent starts a turn that doesn't end once the new build is installed.
+        turn_after_install: bool,
+        /// How long the first agent is on a call that starts with the install.
+        call_after_install: u64,
         /// Whether a second agent starts a turn once the new build is installed, and the first
         /// one when the old build is back.
         busy_neighbour: bool,
+        /// Whether that second agent is on a call instead, until the new build is gone.
+        on_call: bool,
         /// What happens once the old build is back, instead of that second agent being idle: it is
-        /// "silent" until restarted, or "on the new build" with a turn that doesn't end, or its
-        /// "sense" is on that build; or the "first" agent has a turn that doesn't end; or the
+        /// "silent" until restarted, or "on the new build" and as busy as before, or its
+        /// "sense" is on that build; or the "first" agent has a turn, or "the first a call", that
+        /// doesn't end; or the
         /// "twin" doesn't start on the old build.
         then: Option<&'static str>,
         /// What macOS has killed at each look at the new build, until launchd starts it again:
@@ -1857,7 +1888,11 @@ mod tests {
                 peek_at: u64::MAX,
                 peeked: RefCell::default(),
                 may_cut: false,
+                call_until: Cell::new(0),
+                turn_after_install: false,
+                call_after_install: 0,
                 busy_neighbour: false,
+                on_call: false,
                 then: None,
                 killed: RefCell::default(),
                 down: None,
@@ -1942,13 +1977,15 @@ mod tests {
                     return Live::Unsure("timed out".into());
                 }
                 let stays = then == Some("on the new build");
-                let turns = usize::from(*self.installed.borrow() != OLD || stays);
+                let busy = *self.installed.borrow() != OLD || stays;
+                let turns = usize::from(busy && !self.on_call);
+                let live = usize::from(self.on_call && (*self.installed.borrow() == NEW || stays));
                 let commit = |new| format!("commit-of-{}", if new { NEW } else { OLD });
                 return Live::Up(json!({"active_turns": vec![json!({}); turns],
                     "last_inbound_ms": null, "engine": {"commit": commit(stays)},
                     "installed_engine": {"commit": self.installed().unwrap().1},
                     "senses": {"senses": [{"id": "teams", "connected": true,
-                        "health": {"commit": commit(stays || then == Some("sense"))}}]}}));
+                        "health": {"commit": commit(stays || then == Some("sense")), "live": live}}]}}));
             }
             let twin_at = self.twin_at.get().filter(|_| agent.name == "twin");
             if twin_at.is_some_and(|at| self.now.get() < at) {
@@ -1959,7 +1996,9 @@ mod tests {
             {
                 return Live::Down;
             }
-            let mut status = json!({"active_turns": vec![json!({}); self.turns.borrow()[0]]});
+            let mut status = json!({"active_turns": vec![json!({}); self.turns.borrow()[0]],
+                "senses": {"senses": [{"connected": true,
+                    "health": {"live": usize::from(self.now.get() < self.call_until.get())}}]}});
             status["last_inbound_ms"] = json!(self.last_inbound.get());
             status["engine"] = json!({"commit": self.on(agent)});
             Live::Up(status)
@@ -2015,6 +2054,13 @@ mod tests {
                 return Ok(None);
             }
             self.step(&format!("install {release}"));
+            if self.call_after_install > 0 {
+                self.call_until
+                    .set(self.now.get() + self.call_after_install);
+            }
+            if self.turn_after_install {
+                *self.turns.borrow_mut() = vec![1];
+            }
             self.previous.set(self.installed.replace(release));
             self.installed_at.set(self.minute());
             if !self.twin_stays_down {
@@ -2030,6 +2076,9 @@ mod tests {
             let was = std::mem::replace(&mut *self.installed.borrow_mut(), self.previous.get());
             if self.busy_neighbour && was == NEW {
                 let ends = self.then != Some("first");
+                if self.then == Some("the first a call") {
+                    self.call_until.set(u64::MAX);
+                }
                 *self.turns.borrow_mut() = if ends { vec![1, 1, 0] } else { vec![1] };
             }
             Ok(())
@@ -2207,17 +2256,16 @@ mod tests {
 
     #[test]
     fn a_newer_release_replaces_the_one_that_waits_and_only_an_urgent_one_hurries() {
-        for (urgent, minute) in [(Some(NEWER), 20), (None, 40)] {
+        for (urgent, minute) in [(Some(NEWER), 1), (None, 3)] {
             let mut world = World::new(true);
-            world.looks = vec![(0, Ok(Some(NEW))), (20, Ok(Some(NEWER)))];
+            world.looks = vec![(0, Ok(Some(NEW))), (1, Ok(Some(NEWER)))];
             world.urgent = urgent;
-            world.may_cut = urgent.is_some();
-            // A turn that ends after 40 minutes.
-            *world.turns.borrow_mut() = [vec![1; 40], vec![0]].concat();
+            world.may_cut = true;
+            *world.turns.borrow_mut() = vec![1];
             assert_eq!(run(&world), onto(NEWER), "{urgent:?}");
             assert_eq!(world.minute(), minute, "{urgent:?}");
             // GitHub counts this question, so it is asked once for each release.
-            let asked = [(0, NEW.to_string()), (20, NEWER.to_string())];
+            let asked = [(0, NEW.to_string()), (1, NEWER.to_string())];
             assert_eq!(*world.asked.borrow(), asked);
         }
     }
@@ -2225,6 +2273,7 @@ mod tests {
     #[test]
     fn a_failed_priority_check_is_repeated_every_two_minutes() {
         let mut world = never_idle(true, 0);
+        world.call_until.set(u64::MAX);
         world.priority = Err("HTTP 403".into());
         assert!(matches!(run(&world), Done::Waiting(_)));
         let asked: Vec<u64> = world.asked.borrow().iter().map(|(at, _)| *at).collect();
@@ -2272,6 +2321,7 @@ mod tests {
     fn a_release_put_back_for_a_busy_agent_waits_an_hour_even_in_a_new_run() {
         let mut world = World::new(true);
         world.busy_neighbour = true;
+        world.on_call = true;
         assert!(matches!(run(&world), Done::Waiting(_)));
         let installs = |world: &World| {
             let steps = world.steps.borrow();
@@ -2288,10 +2338,13 @@ mod tests {
         // One that has become urgent doesn't wait for that.
         let mut world = World::new(true);
         world.busy_neighbour = true;
+        world.on_call = true;
         run(&world);
         let next = world.state().tried.unwrap().next_ms;
         world.now.set(next - HOUR + MIN);
         world.may_cut = true;
+        // Now only a turn holds it, which an urgent one may cut off.
+        world.on_call = false;
         world.urgent = Some(NEW);
         run(&world);
         assert_eq!(installs(&world), 2);
@@ -2306,7 +2359,7 @@ mod tests {
             world.may_cut = true;
             world.good = true;
             world.bad = (!good).then_some(NEWER);
-            world.looks = vec![(0, Ok(Some(NEW))), (5, Ok(Some(NEWER)))];
+            world.looks = vec![(0, Ok(Some(NEW))), (1, Ok(Some(NEWER)))];
             world.urgent = Some(NEWER);
             let done = run(&world);
             assert_eq!(
@@ -2318,7 +2371,7 @@ mod tests {
                 ]
             );
             if good {
-                assert!(world.minute() < 7, "{}", world.minute());
+                assert!(world.minute() < 3, "{}", world.minute());
                 let Done::Installed { tag, checked, .. } = done else {
                     panic!("{done:?}")
                 };
@@ -2339,7 +2392,7 @@ mod tests {
         world.busy_neighbour = true;
         world.may_cut = true;
         world.unwell_neighbour = true;
-        world.looks = vec![(0, Ok(Some(NEW))), (5, Ok(Some(NEWER)))];
+        world.looks = vec![(0, Ok(Some(NEW))), (1, Ok(Some(NEWER)))];
         world.urgent = Some(NEWER);
         let done = run(&world);
         assert!(matches!(done, Done::Stuck { .. }), "{done:?}");
@@ -2366,12 +2419,12 @@ mod tests {
             world.busy_neighbour = true;
             world.may_cut = true;
             world.mail = mail;
-            world.looks = vec![(0, Ok(Some(NEW))), (40, Ok(Some(NEWER)))];
+            world.looks = vec![(0, Ok(Some(NEW))), (2, Ok(Some(NEWER)))];
             world.urgent = Some(NEWER);
             run(&world)
         };
         // Its sign-in ran out while the job waited for the other agent.
-        let done = outcome(|minute, _| minute < 30);
+        let done = outcome(|minute, _| minute < 1);
         assert!(
             matches!(&done, Done::Installed { tag, .. } if tag == NEWER),
             "{done:?}"
@@ -2389,7 +2442,7 @@ mod tests {
         world.unwell_neighbour = true;
         world.bad = Some(NEWER);
         world.then = Some("on the new build");
-        world.looks = vec![(0, Ok(Some(NEW))), (5, Ok(Some(NEWER)))];
+        world.looks = vec![(0, Ok(Some(NEW))), (1, Ok(Some(NEWER)))];
         world.urgent = Some(NEWER);
         let done = run(&world);
         assert!(matches!(done, Done::Stuck { .. }), "{done:?}");
@@ -2399,6 +2452,7 @@ mod tests {
     fn doctor_names_the_release_that_waits_behind_a_busy_agent_and_why() {
         let mut world = World::new(true);
         world.busy_neighbour = true;
+        world.on_call = true;
         world.priority = Err("gh is signed out".into());
         world.looks = vec![(0, Ok(Some(NEW))), (5, Ok(Some(NEWER)))];
         world.peek_at = 30;
@@ -2413,6 +2467,7 @@ mod tests {
     fn a_failed_download_keeps_its_place_after_the_older_release_is_put_back() {
         let mut world = World::new(true);
         world.busy_neighbour = true;
+        world.on_call = true;
         world.may_cut = true;
         world.no_download_of = Some(NEWER);
         world.looks = vec![(0, Ok(Some(NEW))), (5, Ok(Some(NEWER)))];
@@ -2430,6 +2485,7 @@ mod tests {
         for down in [true, false] {
             let mut world = World::new(true);
             world.busy_neighbour = true;
+            world.on_call = true;
             world.may_cut = true;
             if down {
                 world.twin_at.set(Some(u64::MAX));
@@ -2438,7 +2494,7 @@ mod tests {
                 // Up, with a restart that never ends.
                 world.job_done_at.set(u64::MAX);
             }
-            world.looks = vec![(0, Ok(Some(NEW))), (17, Ok(Some(NEWER)))];
+            world.looks = vec![(0, Ok(Some(NEW))), (14, Ok(Some(NEWER)))];
             world.urgent = Some(NEWER);
             let done = run(&world);
             assert!(
@@ -2446,7 +2502,7 @@ mod tests {
                 "{done:?}"
             );
             let at = world.installed_at.get();
-            assert!((17..19).contains(&at), "{at}");
+            assert!((14..16).contains(&at), "{at}");
         }
     }
 
@@ -2471,10 +2527,11 @@ mod tests {
     fn an_urgent_release_also_ends_the_wait_to_put_one_back() {
         let mut world = World::new(true);
         world.busy_neighbour = true;
+        world.on_call = true;
         world.may_cut = true;
         world.then = Some("first");
-        // The neighbour's hour is over by then, and the first agent's has begun.
-        world.looks = vec![(0, Ok(Some(NEW))), (70, Ok(Some(NEWER)))];
+        // The neighbour's hour is over by then, and the first agent's three minutes have begun.
+        world.looks = vec![(0, Ok(Some(NEW))), (61, Ok(Some(NEWER)))];
         world.urgent = Some(NEWER);
         let done = run(&world);
         assert!(
@@ -2494,7 +2551,7 @@ mod tests {
         let now = world.now.get();
         world.save(&State {
             candidate: Some(NEW.into()),
-            seen_ms: now - 24 * HOUR + 5 * MIN,
+            seen_ms: now + 5 * MIN - FALLBACK_MS,
             ..State::default()
         });
         world.last_inbound.set(Some(now));
@@ -2618,13 +2675,13 @@ mod tests {
     }
 
     #[test]
-    fn a_release_waits_out_the_quiet_window_then_installs() {
+    fn a_release_waits_for_quiet_for_three_minutes_then_installs() {
         let world = World::new(true);
         let now = world.now.get();
         world.last_inbound.set(Some(now - 5 * MIN));
-        // It looks for an hour; ten minutes in, the quiet window has passed.
+        // The quiet window would take ten more minutes.
         assert_eq!(run(&world), onto(NEW));
-        assert_eq!(world.now.get(), now + 10 * MIN);
+        assert_eq!(world.now.get(), now + FALLBACK_MS);
         assert_eq!(
             *world.steps.borrow(),
             ["install v2-alpha.48", "restart onto v2-alpha.48"]
@@ -2681,7 +2738,7 @@ mod tests {
     /// What a daemon says of the traffic in its own journal, with a message every two minutes.
     #[test]
     fn agents_and_coding_sessions_never_hold_a_release_and_a_person_does() {
-        for (person_ago, waits) in [(None, 0), (Some(20), 0), (Some(5), 10)] {
+        for (person_ago, waits) in [(None, 0), (Some(20), 0), (Some(5), FALLBACK_MS / MIN)] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("slugger.ouro");
             std::fs::create_dir_all(&root).unwrap();
@@ -2839,27 +2896,59 @@ mod tests {
     }
 
     #[test]
-    fn nothing_installs_while_messages_keep_coming_or_a_turn_runs() {
-        let world = World::new(true);
-        world
-            .last_inbound
-            .set(Some(world.now.get() + 2 * FALLBACK_MS));
+    fn nothing_cuts_a_phone_call_off_and_the_release_goes_in_once_it_ends() {
+        for urgent in [None, Some(NEW)] {
+            let mut world = never_idle(true, 2 * FALLBACK_MS);
+            world.urgent = urgent;
+            world.call_until.set(world.now.get() + 40 * MIN);
+            assert_eq!(run(&world), onto(NEW), "{urgent:?}");
+            assert_eq!(world.minute(), 40, "{urgent:?}");
+        }
+        let world = never_idle(true, 2 * FALLBACK_MS);
+        world.call_until.set(u64::MAX);
         let Done::Waiting(why) = run(&world) else {
-            panic!("a busy agent holds the update")
+            panic!("a call holds the update")
         };
-        assert!(why.contains("a person messaged slugger"), "{why}");
+        assert!(why.contains("slugger is on 1 live call(s)"), "{why}");
         assert!(world.steps.borrow().is_empty());
-        assert_eq!(world.state().candidate.as_deref(), Some(NEW));
+    }
 
-        let world = World::new(true);
-        *world.turns.borrow_mut() = vec![1];
-        world.last_inbound.set(Some(world.now.get() + 57 * MIN));
-        let Done::Waiting(why) = run(&world) else {
-            panic!("a running turn holds the update")
-        };
-        let both = "slugger is running 1 turn(s); a person messaged slugger 2 min ago";
-        assert!(why.ends_with(both), "{why}");
-        assert!(world.steps.borrow().is_empty());
+    #[test]
+    fn a_call_that_starts_with_the_install_ends_before_any_restart() {
+        for urgent in [None, Some(NEW)] {
+            let mut world = World::new(true);
+            world.urgent = urgent;
+            world.call_after_install = 20 * MIN;
+            assert_eq!(run(&world), onto(NEW), "{urgent:?}");
+            assert_eq!(world.minute(), 20, "{urgent:?}");
+        }
+    }
+
+    #[test]
+    fn a_turn_that_starts_once_the_release_is_in_holds_the_restart_for_three_minutes() {
+        let mut world = World::new(true);
+        world.may_cut = true;
+        *world.turns.borrow_mut() = vec![0];
+        world.turn_after_install = true;
+        assert_eq!(run(&world), onto(NEW));
+        assert_eq!(world.minute(), FALLBACK_MS / MIN);
+    }
+
+    #[test]
+    fn messages_and_turns_hold_a_release_until_the_wait_is_over() {
+        for turns in [0, 1] {
+            let mut world = World::new(true);
+            world.may_cut = true;
+            world.peek_at = 1;
+            *world.turns.borrow_mut() = vec![turns];
+            // Someone writes the whole time.
+            world.last_inbound.set(Some(world.now.get() + HOUR));
+            assert_eq!(run(&world), onto(NEW));
+            assert_eq!(world.minute(), FALLBACK_MS / MIN);
+            let held = world.peeked.borrow().clone().unwrap().held.unwrap();
+            assert!(held.contains("a person messaged slugger"), "{held}");
+            assert_eq!(held.contains("running 1 turn(s)"), turns == 1, "{held}");
+        }
     }
 
     #[test]
@@ -2894,31 +2983,20 @@ mod tests {
 
     #[test]
     fn a_newer_release_keeps_the_original_wait_across_runs() {
-        let mut world = World::new(true);
+        let mut world = never_idle(true, FALLBACK_MS - MIN);
         let start = world.now.get();
-        *world.turns.borrow_mut() = vec![1];
-        assert!(matches!(run(&world), Done::Waiting(_)));
-
-        world.now.set(start + 23 * HOUR);
         world.release = Some(NEWER);
-        assert!(matches!(run(&world), Done::Waiting(_)));
-        assert_eq!(world.state().candidate.as_deref(), Some(NEWER));
-
-        let check = start + 25 * HOUR;
-        world.now.set(check);
-        world.last_inbound.set(Some(check));
-        *world.turns.borrow_mut() = vec![0];
         assert_eq!(run(&world), onto(NEWER));
-        assert_eq!(world.now.get(), check, "the first safe check was enough");
+        assert_eq!(world.now.get(), start + MIN);
     }
 
     #[test]
-    fn a_replacement_can_install_at_exactly_one_day() {
+    fn a_replacement_installs_as_soon_as_the_wait_is_over() {
         let mut world = World::new(true);
         let now = world.now.get();
         world.save(&State {
             candidate: Some(NEW.into()),
-            seen_ms: now - 24 * HOUR + MIN,
+            seen_ms: now + MIN - FALLBACK_MS,
             ..State::default()
         });
         world.release = Some(NEWER);
@@ -2933,7 +3011,7 @@ mod tests {
         let now = world.now.get();
         world.save(&State {
             candidate: Some(NEW.into()),
-            seen_ms: now - 24 * HOUR,
+            seen_ms: now - FALLBACK_MS,
             ..State::default()
         });
         world.release = None;
@@ -2943,14 +3021,15 @@ mod tests {
         world.release = Some(NEWER);
         world.last_inbound.set(Some(now));
         assert_eq!(run(&world), onto(NEWER));
-        assert_eq!(world.now.get(), now + 15 * MIN);
+        assert_eq!(world.now.get(), now + FALLBACK_MS);
     }
 
     /// An agent with a turn running at every check, and a release it first saw `ago` ms ago.
     fn never_idle(good: bool, ago: u64) -> World {
         let mut world = World::new(good);
         *world.turns.borrow_mut() = vec![1];
-        world.may_cut = ago >= FALLBACK_MS - HOUR;
+        // The job looks for an hour, which is longer than the wait.
+        world.may_cut = true;
         world.last_inbound.set(Some(world.now.get()));
         world.save(&State {
             candidate: Some(NEW.into()),
@@ -2961,11 +3040,15 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_that_is_never_idle_gets_the_release_once_the_day_is_over() {
+    fn an_agent_that_is_never_idle_gets_the_release_once_the_wait_is_over() {
         let world = never_idle(true, FALLBACK_MS - 2 * MIN);
         let now = world.now.get();
         assert_eq!(run(&world), onto(NEW));
-        assert_eq!(world.now.get(), now + 2 * MIN, "not before the day is over");
+        assert_eq!(
+            world.now.get(),
+            now + 2 * MIN,
+            "not before the wait is over"
+        );
         assert_eq!(
             *world.steps.borrow(),
             ["install v2-alpha.48", "restart onto v2-alpha.48"]
@@ -2989,25 +3072,16 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_and_unverified_priority_still_wait_then_use_the_daily_fallback() {
-        for priority in [Ok(false), Err("metadata unavailable".into())] {
+    fn an_ordinary_release_and_one_whose_priority_cannot_be_read_wait_first() {
+        for priority in [Ok(false), Err("metadata unavailable".to_string())] {
             let mut world = never_idle(true, 0);
+            world.peek_at = 1;
             world.priority = priority.clone();
-            let done = run(&world);
-            assert!(matches!(done, Done::Waiting(_)), "{done:?}");
-            assert!(world.steps.borrow().is_empty());
-            if priority.is_err() {
-                assert!(
-                    world
-                        .state()
-                        .held
-                        .unwrap()
-                        .contains("priority not verified: metadata unavailable")
-                );
-            }
-            world.now.set(world.state().seen_ms + FALLBACK_MS);
-            world.may_cut = true;
             assert_eq!(run(&world), onto(NEW));
+            assert_eq!(world.minute(), FALLBACK_MS / MIN);
+            let held = world.peeked.borrow().clone().unwrap().held.unwrap();
+            let unread = "priority not verified: metadata unavailable";
+            assert_eq!(held.contains(unread), priority.is_err(), "{held}");
         }
     }
 
@@ -3015,29 +3089,29 @@ mod tests {
     fn a_priority_release_that_was_put_back_does_not_hurry_the_releases_after_it() {
         let mut world = never_idle(false, 0);
         world.priority = Ok(true);
-        world.may_cut = true;
         assert!(matches!(run(&world), Done::RolledBack { .. }));
-        world.steps.borrow_mut().clear();
-
+        let kept = world.state();
         world.release = Some(NEWER);
         world.good = true;
+        let waited = |world: &World, state: &State| {
+            *world.installed.borrow_mut() = OLD;
+            world.save(state);
+            let from = world.now.get();
+            assert_eq!(run(world), onto(NEWER));
+            world.now.get() - from
+        };
         world.fixed_in = Some(NEW);
-        let done = run(&world);
-        assert!(matches!(done, Done::Waiting(_)), "{done:?}");
-        assert!(world.steps.borrow().is_empty());
+        assert_eq!(waited(&world, &kept), FALLBACK_MS);
 
         // A build before this one didn't keep the failed release's commit.
-        let kept = world.state();
         let mut old = serde_json::to_value(&kept).unwrap();
         old["failed"].as_object_mut().unwrap().remove("commit");
-        world.save(&serde_json::from_value(old).unwrap());
-        let done = run(&world);
-        assert!(matches!(done, Done::Waiting(_)), "{done:?}");
+        let old = serde_json::from_value(old).unwrap();
+        assert_eq!(waited(&world, &old), FALLBACK_MS);
 
         // One with a priority fix of its own still hurries.
-        world.save(&kept);
         world.fixed_in = None;
-        assert_eq!(run(&world), onto(NEWER));
+        assert_eq!(waited(&world, &kept), 0);
     }
 
     #[test]
@@ -3056,7 +3130,7 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_under_way_holds_the_release_after_the_day_too() {
+    fn a_restart_under_way_holds_the_release_after_the_wait_too() {
         let world = never_idle(true, FALLBACK_MS);
         let back = world.now.get() + 5 * MIN;
         world.back_at.set(back);
@@ -3085,11 +3159,10 @@ mod tests {
     #[test]
     fn a_release_installed_by_hand_ends_its_wait() {
         let mut world = never_idle(true, 3 * FALLBACK_MS);
-        world.may_cut = false;
         world.installed = RefCell::new(NEW);
         world.release = Some(NEWER);
-        assert!(matches!(run(&world), Done::Waiting(_)));
-        assert!(world.now.get() - world.state().seen_ms <= HOUR);
+        assert_eq!(run(&world), onto(NEWER));
+        assert_eq!(world.minute(), FALLBACK_MS / MIN);
     }
 
     /// The first agent runs the new build when the second turns out busy, and has a turn of its
@@ -3098,10 +3171,11 @@ mod tests {
     fn a_release_put_back_for_a_busy_agent_cuts_no_turn_of_another() {
         let mut world = World::new(true);
         world.busy_neighbour = true;
+        world.on_call = true;
         let Done::Waiting(why) = run(&world) else {
             panic!("a busy agent puts the release back")
         };
-        assert!(why.contains("neighbour kept running a turn"), "{why}");
+        assert!(why.contains("neighbour could not be restarted"), "{why}");
         assert_eq!(
             *world.steps.borrow(),
             [
@@ -3119,13 +3193,14 @@ mod tests {
             ("silent", "neighbour didn't say which build it runs", 4),
             ("on the new build", "hour, so it was left on v2-alpha.48", 4),
             (
-                "first",
-                "slugger kept running a turn for an hour, so it was",
+                "the first a call",
+                "slugger could not be restarted for an hour, so it was",
                 3,
             ),
         ] {
             let mut world = World::new(true);
             world.busy_neighbour = true;
+            world.on_call = true;
             world.then = Some(then);
             let done = run(&world);
             let Done::Waiting(why) = &done else {
@@ -3139,10 +3214,11 @@ mod tests {
 
     #[test]
     fn a_release_that_revived_an_agent_is_not_failed_because_another_was_busy() {
-        for (good, may_cut) in [(true, false), (false, true)] {
+        for good in [true, false] {
             let mut world = World::new(good);
             world.busy_neighbour = true;
-            world.may_cut = may_cut;
+            world.on_call = true;
+            world.may_cut = true;
             world.twin_at.set(Some(u64::MAX));
             world.then = Some("twin");
             let done = run(&world);
@@ -3181,7 +3257,7 @@ mod tests {
         let mut world = World::new(false);
         run(&world);
         world.release = Some(NEWER);
-        *world.turns.borrow_mut() = vec![1];
+        world.call_until.set(u64::MAX);
         assert!(matches!(run(&world), Done::Waiting(_)));
         if cfg!(target_os = "macos") {
             let red = line(true, Some(OLD), &world.state(), None);
@@ -3195,6 +3271,7 @@ mod tests {
     #[test]
     fn doctor_names_the_release_that_waits_and_what_held_it() {
         let world = never_idle(true, HOUR);
+        world.call_until.set(u64::MAX);
         assert!(matches!(run(&world), Done::Waiting(_)));
         let state = world.state();
         assert_eq!(state.looked_ms, world.now.get());
@@ -3206,7 +3283,7 @@ mod tests {
         for part in [
             format!("{NEW} has waited to install since {}", at(state.seen_ms)),
             format!("At the last check, {}", at(state.looked_ms)),
-            "slugger is running 1 turn(s)".into(),
+            "slugger is on 1 live call(s)".into(),
             format!("From {}", at(state.seen_ms + FALLBACK_MS)),
         ] {
             assert!(says.contains(&part), "{part}: {says}");
@@ -3219,7 +3296,7 @@ mod tests {
         assert!(matches!(run(&world), Done::Held(_)));
         let says = line(true, Some(OLD), &world.state(), None).says;
         assert!(says.contains("`autoUpdate` is off for slugger"), "{says}");
-        assert!(!says.contains("turn(s)"), "{says}");
+        assert!(!says.contains("live call(s)"), "{says}");
     }
 
     /// What a build from before `held` left on disk.
@@ -3339,7 +3416,7 @@ mod tests {
             }
             fn install(&self, tag: &str, commit: Option<&str>) -> Result<Option<String>, String> {
                 let done = self.0.install(tag, commit);
-                *self.0.turns.borrow_mut() = vec![1];
+                self.0.call_until.set(u64::MAX);
                 done
             }
             fn put_back(&self) -> Result<(), String> {
@@ -3369,9 +3446,9 @@ mod tests {
         }
         let busy = Busy(World::new(true));
         let Done::Waiting(why) = run(&busy) else {
-            panic!("a busy agent is never restarted")
+            panic!("an agent on a call is never restarted")
         };
-        assert!(why.contains("kept running a turn"), "{why}");
+        assert!(why.contains("could not be restarted"), "{why}");
         assert_eq!(
             *busy.0.steps.borrow(),
             ["install v2-alpha.48", "put back"],
@@ -3515,7 +3592,7 @@ mod tests {
         world.good = true;
         world.last_inbound.set(Some(now));
         assert_eq!(run(&world), onto(NEWER));
-        assert_eq!(world.now.get(), now + 15 * MIN);
+        assert_eq!(world.now.get(), now + FALLBACK_MS);
     }
 
     #[test]
