@@ -1,0 +1,53 @@
+name: probe-crowded-chat
+on:
+  push:
+    branches: ["probe/crowded-chat-329"]
+permissions:
+  contents: read
+jobs:
+  released:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tag: v2-2.0.329, case: crowded, want: 0 }
+          - { tag: v2-2.0.329, case: crowded-restart, want: 0 }
+          - { tag: v2-2.0.329, case: doctor, want: 0 }
+          - { tag: v2-2.0.329, case: long-turn, want: 0 }
+          # Shows the check can fail: this release lacks the fix, so both chats must be refused.
+          - { tag: v2-2.0.318, case: crowded, want: 3 }
+    name: ${{ matrix.case }} on ${{ matrix.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Download the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ matrix.tag }}
+          WANT: ${{ matrix.want }}
+        run: |
+          mkdir dl bin
+          gh release download "$TAG" -p '*x86_64-unknown-linux-gnu.tar.gz' -D dl
+          sha256sum dl/*
+          tar -xzf dl/*.tar.gz -C bin
+          bins=$(dirname "$(find "$PWD/bin" -type f -name ouro-v2 | head -1)")
+          echo "BINS=$bins" >> "$GITHUB_ENV"
+          "$bins/ouro-v2" --version
+          git fetch -q origin tag "$TAG"
+          echo "$TAG is commit $(git rev-parse "$TAG^{commit}")"
+          fix=39338d6b61
+          if git merge-base --is-ancestor "$fix" "$TAG"; then has=yes; else has=no; fi
+          echo "contains $fix: $has"
+          [ "$has" = "$([ "$WANT" = 0 ] && echo yes || echo no)" ]
+      - name: Run the case
+        env:
+          CASE: ${{ matrix.case }}
+          WANT: ${{ matrix.want }}
+        run: |
+          code=0
+          python3 probe/crowded.py "$BINS" "$RUNNER_TEMP/w" "$CASE" || code=$?
+          echo "VERDICT exit $code, wanted $WANT"
+          [ "$code" = "$WANT" ]
