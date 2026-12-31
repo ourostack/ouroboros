@@ -181,6 +181,33 @@ describe("a turn whose tool server starts late", () => {
     expect(saved).toEqual(["Milk"])
   })
 
+  it.each([
+    ["alone", []],
+    ["beside another tool", [["find_tools", { query: "card" }]]],
+  ])("waits for the server when a change that failed earlier is still open and the new one is called %s", async (_how, beside) => {
+    const view = await viewWithoutDesk(5_000)
+    mockCreate
+      .mockImplementationOnce(() => step([TOOL, { title: "Milk" }], ...beside as Array<[string, Record<string, unknown>]>))
+      .mockImplementationOnce(() => step([TOOL, { title: "Milk" }]))
+      .mockImplementation(() => settle("saved it"))
+    const messages = [
+      ...request(),
+      { role: "assistant", content: null, tool_calls: [{ id: "earlier", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "/mock/milk.txt", content: "Milk" }) } }] },
+      { role: "tool", tool_call_id: "earlier", content: "error: disk full" },
+      { role: "assistant", content: "It failed." },
+      ...request(),
+    ]
+    const result = await whilePassing(run(messages, view))
+
+    expect(offered(0)).toEqual(["write_file"])
+    expect(sent(1)).toContain("isn't up yet")
+    const refused = messages.filter((message) => message.role === "tool" && message.tool_call_id.includes("-1-")).map((message) => message.content)
+    expect(refused).toHaveLength(1 + beside.length)
+    for (const answer of refused) expect(answer).toContain("has not succeeded since: write_file")
+    expect(saved).toEqual(["Milk"])
+    expect(result.outcome).toBe("settled")
+  })
+
   it("says so when the server never comes up, and answers its tools' calls with why", async () => {
     const view = await viewWithoutDesk(TOO_LONG)
     for (let call = 0; call < 6; call++) mockCreate.mockImplementationOnce(() => step([TOOL, { title: "Milk" }], ["find_tools", { query: "card" }]))
