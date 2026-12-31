@@ -287,15 +287,7 @@ fn load_manifest(store: &ArcStore) -> BTreeMap<String, String> {
 }
 
 fn save_manifest(store: &ArcStore, entries: &BTreeMap<String, String>) -> Result<()> {
-    let body = serde_json::to_string(entries)?;
-    store.transaction(|tx| {
-        tx.conn().execute(
-            "INSERT INTO migration_receipts (name, body) VALUES (?1, ?2) \
-             ON CONFLICT(name) DO UPDATE SET body = excluded.body",
-            rusqlite::params![SNAPSHOT_MANIFEST_KEY, body],
-        )?;
-        Ok(())
-    })
+    store.put_migration_receipt(SNAPSHOT_MANIFEST_KEY, &serde_json::to_value(entries)?)
 }
 
 fn prune_empty_parents(arc_root: &Path, start: Option<&Path>) {
