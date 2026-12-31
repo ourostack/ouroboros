@@ -1641,7 +1641,7 @@ impl ToolExecutor for ScheduleTools {
             .needing(Trust::Family),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), run it after people stop messaging you (`after_activity`), pause or resume it, permanently cancel it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. A status change also reaches every connected copy and names any copy that could not confirm it. A cancelled habit cannot be resumed; create a new one. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`. Needs Family trust.",
+                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), run it after people stop messaging you (`after_activity`), pause or resume it, permanently cancel it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. A status change also reaches every connected copy and names any that could not confirm it. A cancelled habit cannot be resumed; create a new one. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`. Needs Family trust.",
                 json!({
                     "type": "object",
                     "required": ["id"],
