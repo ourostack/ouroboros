@@ -19,15 +19,24 @@ jobs:
       - name: With the fix
         working-directory: engine
         run: cargo test -p ouro-cli --lib doctor_
-      - name: Without it, the end-to-end case fails
+      - name: Each case fails without its fix
         working-directory: engine
+        shell: bash
         run: |
           python3 - <<'P'
+          import subprocess
           p='crates/ouro-cli/src/doctor_report.rs'
           s=open(p).read()
-          a='fn unlisted_servers(status: Option<&Value>, configured: &Value) -> Option<Value> {\n'
-          assert s.count(a)==1
-          open(p,'w').write(s.replace(a, a+'    if status.is_none() {\n        return None;\n    }\n'))
+          cases=[
+            ('data["mcp"] = unlisted;','let _ = unlisted;','a_tool_servers_red_lines_outlast_a_daemon_that_does_not_answer'),
+            ('.chain(unread)','.chain(unread.take(0))','a_tool_servers_red_lines_outlast_a_daemon_that_does_not_answer'),
+            ('s["restarts"].clone()','Value::Null','sign_ins_are_good_news_only_when_the_servers_asked_stayed_connected'),
+          ]
+          for a,b,t in cases:
+              assert s.count(a)==1,a
+              open(p,'w').write(s.replace(a,b))
+              r=subprocess.run(['cargo','test','-p','ouro-cli','--lib',t],capture_output=True,text=True)
+              print(r.stdout[-1500:],r.stderr[-800:],flush=True)
+              assert r.returncode and t+' ... FAILED' in r.stdout,('passed or did not build without',a)
+              print('OK: fails without',a,flush=True)
           P
-          if cargo test -p ouro-cli --lib a_tool_servers_red_lines_outlast 2>&1 | tee out.txt; then echo "passed without the fix"; exit 1; fi
-          grep -q "a_tool_servers_red_lines_outlast_a_daemon_that_does_not_answer ... FAILED" out.txt
