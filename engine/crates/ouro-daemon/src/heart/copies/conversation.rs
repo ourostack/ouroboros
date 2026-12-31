@@ -544,7 +544,6 @@ impl Copies {
         let key = req.inbound_key.as_deref()?;
         let transport = req.transport.as_deref()?;
         if req.clean_context
-            || req.beside.is_some()
             || req.trust == Trust::Stranger
             || (req.reply_to.is_none()
                 && req.group.is_none()
