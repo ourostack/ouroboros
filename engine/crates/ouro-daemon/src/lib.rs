@@ -2108,6 +2108,8 @@ struct TurnGuard {
     start: usize,
     /// Openings of this turn's earlier attempts, identified before the request drops their ids.
     attempts: Vec<usize>,
+    /// Whose each message before `start` is, identified then too.
+    owners: Vec<Option<String>>,
     /// Whether that message opens with the turn's own evidence, the one block left as it is.
     evidence_first: bool,
 }
@@ -2469,6 +2471,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             &guarded,
             self.guard.start,
             sends,
+            &self.guard.owners,
             &self.guard.attempts,
         );
         // A hidden name leaves nothing out, so such a request still measures the history.
@@ -7625,6 +7628,7 @@ impl Daemon {
                 } else {
                     Vec::new()
                 },
+                owners: recent_exchange::owners_of(&history),
                 evidence_first: true,
             },
             (
@@ -8205,26 +8209,37 @@ impl Daemon {
                     .iter()
                     .rposition(|m| m.role == Role::Assistant && m.id.as_deref() == Some(id))
             });
-        let opened = resume::opened(origin.map_or(&history[..], |i| &history[..=i]));
-        let asked = history.get(opened).and_then(resume::turn_key);
+        let owners = resume::owners(&history);
+        let owner = origin.and_then(|at| owners[at]).map(str::to_owned);
+        // Another turn may have opened since the work the call belongs to.
+        let opened = match (origin, owner.as_deref()) {
+            (Some(at), Some(key)) => (history[..=at].iter())
+                .rposition(|m| resume::turn_key(m) == Some(key))
+                .unwrap_or(history.len()),
+            _ => resume::opened(origin.map_or(&history[..], |at| &history[..=at])),
+        };
+        let original_key = owner.clone().or_else(|| {
+            let key = history.get(opened).and_then(resume::turn_key);
+            key.map(str::to_owned)
+        });
+        let first = original_key
+            .as_deref()
+            .and_then(|key| owners.iter().position(|owner| *owner == Some(key)))
+            .unwrap_or(opened);
+        let asked = original_key.as_deref();
         let habit_origin = match self.resumed_habit_origin(&shared.arc, &req.session, asked) {
             Ok(origin) => origin,
             Err(err) => return early_err(err.into()),
         };
-        let original_key = history
-            .get(opened)
-            .and_then(resume::turn_key)
-            .map(str::to_owned);
-        let owner = origin
-            .and_then(|at| *resume::owners(&history[..=at]).last()?)
-            .map(str::to_owned);
         // The approver's chat and the session's latest board can have different
         // readers. Only the saved opening can establish a group's original audience.
         let opening = history.get(opened);
         let audience = opening.and_then(|m| m.group_all_family);
-        let group = audience.is_some()
-            || req.group.is_some()
-            || opening.is_some_and(recent_exchange::opened_in_group);
+        let in_group =
+            |m: &Message| m.group_all_family.is_some() || recent_exchange::opened_in_group(m);
+        // A trim can drop the opening, and then any other one says whether this chat is a group.
+        let group =
+            req.group.is_some() || opening.map_or_else(|| history.iter().any(in_group), in_group);
         let view = proprioception::now_board::View {
             whole: if group {
                 req.trust == Trust::Family && audience == Some(true)
@@ -8307,6 +8322,7 @@ impl Daemon {
                 } else {
                     Vec::new()
                 },
+                owners: recent_exchange::owners_of(&history),
                 evidence_first: false,
             },
             (
@@ -8316,10 +8332,7 @@ impl Daemon {
             ),
         );
         looped.earlier_measure = self.saved_measure(&req.session);
-        looped.keep_from = original_key
-            .as_deref()
-            .and_then(|key| resume::span(&history, key))
-            .map_or(opened, |(first, _, _)| first);
+        looped.keep_from = first;
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
@@ -8383,7 +8396,6 @@ impl Daemon {
             .sense_host()
             .and_then(|host| host.mailbox_turn(&cancel).map(|key| (host, key)));
         let by = answering.as_ref().map(|(_, key)| key.as_str());
-        // Another turn may have opened since the work the call belongs to, and dropped its steps.
         let asked_by = owner
             .or_else(|| (answering.as_ref()).and_then(|(host, key)| host.answered_for(key)))
             .or_else(|| original_key.clone());

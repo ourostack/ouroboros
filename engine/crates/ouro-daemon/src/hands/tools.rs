@@ -2703,13 +2703,11 @@ fn bind_imessage_call(
         return Ok(());
     };
     let history: Vec<Message> = serde_json::from_str(&saved)?;
-    let Some(last) = history.iter().rev().find(|m| !m.proactive_outbound) else {
+    let Some(at) = history.iter().rposition(|m| !m.proactive_outbound) else {
         return Ok(());
     };
-    let (Some(turn), Some(step)) = (
-        history.iter().rev().find_map(crate::resume::turn_key),
-        last.id.as_deref(),
-    ) else {
+    let last = &history[at];
+    let (Some(turn), Some(step)) = (crate::resume::owners(&history)[at], last.id.as_deref()) else {
         return Ok(());
     };
     let calls = last.tool_uses();
@@ -3714,5 +3712,31 @@ mod web_search_wiring_tests {
                 .redact("gho_test_copilot_token")
                 .contains("gho_test")
         );
+    }
+
+    #[test]
+    fn a_send_after_an_approval_is_bound_to_the_turn_that_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let input = json!({"sense": "imessage", "conversation_id": "sam", "text": "At six."});
+        let call = ContentBlock::tool_use("call_2", "send_message", input.clone());
+        let mut step = Message::assistant(vec![call]).with_id("step_2");
+        step.turn = Some("asker".into());
+        let history = [
+            Message::user_text("When is dinner?").with_id("turn:asker"),
+            Message::user_text("Who is coming?").with_id("turn:other"),
+            Message::assistant_text("Jo is."),
+            step,
+        ];
+        let saved = serde_json::to_string(&history).unwrap();
+        let put = store.put_session_history_blob_cas("desk", &saved, 0);
+        put.unwrap().unwrap();
+        bind_imessage_call(&store, "desk", "call_2", &input, "sent").unwrap();
+        let bound = |turn| {
+            let call = send_binding("desk", turn, "step_2", "call_2", &input);
+            store.bound_send(&call).unwrap()
+        };
+        assert_eq!(bound("asker").as_deref(), Some("sent"));
+        assert_eq!(bound("other"), None);
     }
 }

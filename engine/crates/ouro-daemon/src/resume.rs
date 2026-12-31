@@ -9,11 +9,11 @@
 use crate::{TurnRequest, hands::tools};
 use ouro_arc::ArcStore;
 use ouro_core::message::cut_off_call;
+pub(crate) use ouro_core::message::{owners, turn_key};
 use ouro_core::policy::ApprovalCheckpoint;
 use ouro_core::turn::GO_ON;
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_sense_host::relay;
-use std::collections::HashMap;
 
 /// The result of a call that was running when its turn was cut off, with no receipt to say how
 /// it ended.
@@ -37,6 +37,7 @@ pub(crate) fn needs_projection(store: &ArcStore, ids: &[String]) -> ouro_arc::Re
 
 pub(crate) fn needs_journal(message: &Message) -> bool {
     turn_key(message).is_some()
+        || message.turn.is_some()
         || message
             .id
             .as_deref()
@@ -44,29 +45,27 @@ pub(crate) fn needs_journal(message: &Message) -> bool {
 }
 
 /// Checkpoints can predate the refusal. Project the journal's decision on every read,
-/// rather than relying on a second, fallible history write. A later attempt may follow
-/// unrelated turns in the same session, so each opening starts a new span.
+/// rather than relying on a second, fallible history write.
 pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_arc::Result<()> {
-    let keys: Vec<_> = history.iter().filter_map(turn_key).collect();
+    let owners = owners(history);
+    let mut keys: Vec<_> = owners.iter().copied().flatten().collect();
+    keys.sort_unstable();
+    keys.dedup();
     let refused = store.refused_keys(&keys)?;
-    let mut hidden = false;
-    for message in history {
-        if let Some(key) = turn_key(message) {
-            hidden = refused.contains(key);
-        }
-        let suppress = match message.id.as_deref() {
+    let mut hidden = Vec::new();
+    for (at, (message, owner)) in history.iter().zip(owners).enumerate() {
+        let hide = match message.id.as_deref() {
             Some(id) if id.starts_with(NOTE_MARK) => store.refused_steer_read(id)?.is_some(),
-            _ => hidden && !message.proactive_outbound,
+            _ => !message.proactive_outbound && owner.is_some_and(|key| refused.contains(key)),
         };
-        if suppress {
-            message.removed = Some(REFUSED.into());
+        if hide {
+            hidden.push(at);
         }
     }
+    for at in hidden {
+        history[at].removed = Some(REFUSED.into());
+    }
     Ok(())
-}
-
-pub(crate) fn turn_key(message: &Message) -> Option<&str> {
-    message.id.as_deref()?.strip_prefix(MARK)
 }
 
 /// The pending file can be gone by the next attempt. Recover only the IDs
@@ -81,14 +80,8 @@ pub(crate) fn restore_read_notes(history: &[Message], key: &str, cancel: &ouro_c
 
 /// How long turn `key`'s person had waited at its last saved step to say.
 pub(crate) fn waited(history: &[Message], key: &str) -> Option<ouro_core::waiting::Wait> {
-    let (mut own, mut wait) = (false, None);
-    for message in history {
-        if let Some(turn) = turn_key(message) {
-            own = turn == key;
-        }
-        wait = message.wait.filter(|_| own).or(wait);
-    }
-    wait
+    let mut own = (history.iter().zip(owners(history)).rev()).filter(|m| m.1 == Some(key));
+    own.find_map(|(message, _)| message.wait)
 }
 
 pub(crate) fn restore_imessage_calls(
@@ -97,12 +90,8 @@ pub(crate) fn restore_imessage_calls(
     cfg: &ouro_core::turn::TurnConfig,
 ) {
     let Some(cause) = &cfg.cause else { return };
-    let mut own = false;
-    for message in history {
-        if let Some(turn) = turn_key(message) {
-            own = turn == key;
-        }
-        if own && !message.proactive_outbound {
+    for (message, owner) in history.iter().zip(owners(history)) {
+        if owner == Some(key) && !message.proactive_outbound {
             for (_, name, input) in message.tool_uses() {
                 if name == "send_message"
                     && input["sense"]
@@ -124,17 +113,23 @@ pub(crate) fn mark(message: Message, key: &str) -> Message {
     }
 }
 
-/// Where turn `key`'s messages start in `history`, where its latest attempt starts, and where
-/// they end.
-pub(crate) fn span(history: &[Message], key: &str) -> Option<(usize, usize, usize)> {
-    let marked = |m: &Message| Some(turn_key(m)? == key);
-    let start = history.iter().position(|m| marked(m) == Some(true))?;
-    let latest = history.iter().rposition(|m| marked(m) == Some(true))?;
-    let later = history
-        .iter()
-        .skip(latest)
-        .position(|m| marked(m) == Some(false));
-    Some((start, latest, later.map_or(history.len(), |n| latest + n)))
+/// Where turn `key`'s messages are in `history`, from its first opening on, and where its latest
+/// attempt opened. What other sessions sent this chat meanwhile is left out.
+fn own(history: &[Message], key: &str) -> Option<(Vec<usize>, usize)> {
+    let opens = |m: &Message| turn_key(m) == Some(key);
+    let first = history.iter().position(opens)?;
+    let latest = history.iter().rposition(opens)?;
+    let owners = owners(history).into_iter().enumerate().skip(first);
+    let own = owners.filter(|(at, owner)| *owner == Some(key) && !history[*at].proactive_outbound);
+    Some((own.map(|(at, _)| at).collect(), latest))
+}
+
+/// What turn `key` added to `history` from its first opening on, or only its `latest` attempt.
+/// `None` when `history` doesn't hold how it opened.
+pub(crate) fn work_of(history: &[Message], key: &str, latest: bool) -> Option<Vec<Message>> {
+    let (own, opened) = own(history, key)?;
+    let kept = own.into_iter().filter(|at| !latest || *at >= opened);
+    Some(kept.map(|at| history[at].clone()).collect())
 }
 
 /// Only the interrupted step's own send can keep this turn waiting. A previous
@@ -147,13 +142,13 @@ pub(crate) fn interrupted_sends(
     let Some(key) = req.inbound_key.as_deref().filter(|_| !req.clean_context) else {
         return Ok(Vec::new());
     };
-    let Some((_, latest, end)) = span(history, key) else {
+    let Some((own, latest)) = own(history, key) else {
         return Ok(Vec::new());
     };
-    let Some(last) = history[latest + 1..end]
-        .iter()
-        .rev()
-        .find(|m| !m.proactive_outbound)
+    let Some(last) = own
+        .last()
+        .filter(|at| **at > latest)
+        .map(|at| &history[*at])
     else {
         return Ok(Vec::new());
     };
@@ -188,31 +183,6 @@ pub(crate) fn end_of(history: &[Message], keys: &[String]) -> Option<usize> {
     let owners = owners(history);
     let end = owners.iter().rposition(own).map(|at| at + 1);
     end.or_else(|| owners.last().copied().flatten().map(|_| 0))
-}
-
-/// The turn each message in `history` is the work of. A step that went on after an approval says so
-/// itself, and a result goes with its call; the rest go with the opening before them.
-pub(crate) fn owners(history: &[Message]) -> Vec<Option<&str>> {
-    let (mut opened, mut last) = (None, None);
-    let mut calls = HashMap::new();
-    let mut owners = Vec::with_capacity(history.len());
-    for message in history {
-        let results = message.content.iter().filter_map(|block| match block {
-            ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
-            _ => None,
-        });
-        if let Some(key) = turn_key(message) {
-            opened = Some(key);
-            last = opened;
-        } else if message.role == Role::Assistant {
-            last = message.turn.as_deref().or(opened);
-        } else if let Some(owner) = results.filter_map(|id| calls.get(id).copied()).next() {
-            last = owner;
-        }
-        calls.extend(message.tool_uses().iter().map(|call| (call.0, last)));
-        owners.push(last);
-    }
-    owners
 }
 
 /// Drops the `count` oldest messages. The steps left without the opening before them still say
@@ -327,18 +297,21 @@ fn left_with(store: &ArcStore, key: &str) -> ouro_arc::Result<Vec<String>> {
     Ok(left)
 }
 
-/// Whether other turns ran in this conversation since one left off, given what follows its steps.
-/// It is then told again which message it is about.
-fn others_ran(since: &[Message]) -> bool {
-    since.iter().any(|m| m.role == Role::User)
+/// Whether other turns ran in this conversation since turn `key`'s attempt at `latest` opened. It
+/// is then told again which message it is about.
+fn others_ran(history: &[Message], key: &str, latest: usize) -> bool {
+    let since = history.iter().zip(owners(history)).skip(latest);
+    let mut others = since.filter(|(m, owner)| !m.proactive_outbound && *owner != Some(key));
+    others.next().is_some()
 }
 
 /// Whether turn `key` goes on from saved steps without being shown its message again ([`find`]).
 pub(crate) fn goes_on(history: &[Message], key: &str) -> bool {
-    span(history, key).is_some_and(|(start, _, end)| {
-        !others_ran(&history[end..])
-            || ouro_core::turn::finished_reply(&history[start + 1..end]).is_some()
-    })
+    let Some((_, latest)) = own(history, key) else {
+        return false;
+    };
+    let steps = || work_of(history, key, false).unwrap_or_default();
+    !others_ran(history, key, latest) || ouro_core::turn::finished_reply(&steps()[1..]).is_some()
 }
 
 /// Finds what an earlier attempt of turn `key` left in `history`, answering in place the calls
@@ -350,12 +323,14 @@ pub(crate) fn find(
     history: &mut Vec<Message>,
 ) -> ouro_arc::Result<Found> {
     // A clean turn answers for a turn that failed on its own steps, so it leaves them out.
-    let found = span(history, key).filter(|_| !req.clean_context);
-    let Some((start, latest, mut end)) = found else {
+    let found = own(history, key).filter(|_| !req.clean_context);
+    let Some((own, latest)) = found else {
         return Ok(Found::Nothing);
     };
+    let start = own[0];
+    let others_ran = others_ran(history, key, latest);
     let mut added = None;
-    let last = history[..end].iter().rposition(|m| !m.proactive_outbound);
+    let last = own.last().copied();
     if let Some(at) = last.filter(|at| *at > latest && history[*at].has_tool_use()) {
         let calls = history[at].tool_uses();
         let waiting = store.list_approvals(None)?.into_iter().find(|cp| {
@@ -396,18 +371,16 @@ pub(crate) fn find(
         }
         history.insert(at + 1, Message::user(results));
         added = Some(at + 1);
-        end += 1;
     }
-    if let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end]) {
+    let steps = own.into_iter().chain(added).map(|at| history[at].clone());
+    let steps: Vec<_> = steps.collect();
+    if let Some(reply) = ouro_core::turn::finished_reply(&steps[1..]) {
         return Ok(Found::Reply(reply));
     }
     let mut ask = String::from(GO_ON);
     // The host left the turn what it was handed before it last wrote, and settles the rest itself.
     // Ask what it did: a turn can write in ways its history doesn't show going out.
-    let texts = history[start..end]
-        .iter()
-        .rev()
-        .flat_map(|m| m.content.iter().rev());
+    let texts = steps.iter().rev().flat_map(|m| m.content.iter().rev());
     let mut handed = texts.filter_map(|b| match b {
         ContentBlock::Text { text, .. } if relay::holds_handed(text) => Some(text),
         _ => None,
@@ -419,11 +392,11 @@ pub(crate) fn find(
     {
         ask = format!("{ask}\n\n{}", relay::SEEN_TO);
     }
-    let changed = changed_files(&history[start + 1..end]);
+    let changed = changed_files(&steps[1..]);
     if !changed.is_empty() {
         ask = format!("{ask}\n\n{CHANGED}\n{}", changed.join("\n"));
     }
-    if others_ran(&history[end..]) {
+    if others_ran {
         ask = format!("{ask}\n\nThe message you were answering:\n{}", req.message);
     }
     Ok(Found::Steps { start, ask, added })
@@ -707,6 +680,121 @@ mod tests {
             found(&store, &mut history),
             Found::Reply(text) if text == "Booked."
         ));
+    }
+
+    /// `message`, saved for turn `key` after its approval.
+    fn late(message: Message, key: &str) -> Message {
+        Message {
+            turn: Some(key.into()),
+            ..message
+        }
+    }
+
+    fn done(id: &str) -> Message {
+        Message::user(vec![ContentBlock::tool_result(id, "done", false)])
+    }
+
+    /// Turn `asker` waits for a yes while `other` runs, and answers after it.
+    fn crossed(asker: &str, other: &str) -> Vec<Message> {
+        vec![
+            opening("When is dinner?", asker),
+            call("call_0", "sign", json!({})),
+            opening("Who is coming?", other),
+            call("call_1", "note", json!({})),
+            done("call_1"),
+            done("call_0"),
+            late(Message::assistant_text("At six."), asker),
+        ]
+    }
+
+    #[test]
+    fn a_turn_never_answers_with_what_an_approved_one_said_after_it_opened() {
+        let (_dir, store) = store();
+        let mut history = crossed("asker", "k");
+        assert!(!goes_on(&history, "k"), "it is shown its message again");
+        let left = found(&store, &mut history);
+        assert!(matches!(
+            left,
+            Found::Steps { start: 2, added: None, ask } if ask.contains("The message you were answering:")
+        ));
+        assert_eq!(history.len(), 7);
+    }
+
+    #[test]
+    fn an_approved_turn_goes_on_from_its_last_step_whatever_opened_before_it() {
+        let (_dir, store) = store();
+        let mut history = crossed("k", "other");
+        assert!(goes_on(&history, "k"));
+        assert!(matches!(
+            found(&store, &mut history),
+            Found::Reply(text) if text == "At six."
+        ));
+        assert_eq!(history.len(), 7, "no call is answered again");
+
+        history[6] = late(call("call_2", "note", json!({})), "k");
+        assert!(matches!(
+            found(&store, &mut history),
+            Found::Steps {
+                start: 0,
+                added: Some(7),
+                ..
+            }
+        ));
+        assert_eq!(
+            history[7].content,
+            [ContentBlock::tool_result("call_2", OUTCOME_UNKNOWN, true)]
+        );
+    }
+
+    #[test]
+    fn how_long_each_person_waited_is_read_from_their_own_turn() {
+        let wait = |since_ms| ouro_core::waiting::Wait {
+            since_ms,
+            last_word_ms: None,
+            replied: false,
+            joined: false,
+        };
+        let mut history = crossed("asker", "other");
+        history[4].wait = Some(wait(20));
+        history[5].wait = Some(wait(10));
+        assert_eq!(waited(&history, "asker"), Some(wait(10)));
+        assert_eq!(waited(&history, "other"), Some(wait(20)));
+    }
+
+    #[test]
+    fn a_refusal_hides_only_the_steps_of_the_turn_it_refused() {
+        for (refused, left) in [
+            ("asker", vec!["Who is coming?", "", ""]),
+            ("other", vec!["When is dinner?", "", "", "At six."]),
+        ] {
+            let (_dir, store) = store();
+            let event = ouro_arc::InboundEvent {
+                transport: "mcp",
+                idempotency_key: refused,
+                payload: &json!({"session": "desk"}),
+            };
+            store.record_inbound(&event, 1).unwrap();
+            store.begin_turn(refused, 3, 2).unwrap();
+            let notes = Default::default();
+            store
+                .refuse_turn(refused, "no", None, &[], &notes, 3)
+                .unwrap();
+            let mut history = crossed("asker", "other");
+            hide_refused(&store, &mut history).unwrap();
+            let shown = history.iter().filter(|m| m.removed.is_none());
+            assert_eq!(shown.map(Message::text).collect::<Vec<_>>(), left);
+        }
+    }
+
+    /// Some providers number their calls from the start in each turn.
+    #[test]
+    fn a_result_goes_with_the_waiting_call_when_a_later_turn_used_its_id_again() {
+        let mut history = crossed("asker", "other");
+        history[3] = call("call_0", "note", json!({}));
+        history[4] = done("call_0");
+        history.truncate(6);
+        let (asker, other) = (Some("asker"), Some("other"));
+        assert_eq!(owners(&history), [asker, asker, other, other, other, asker]);
     }
 
     #[test]

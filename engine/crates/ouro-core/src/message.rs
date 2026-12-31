@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Anthropic-style cache breakpoint; adapters map it to each provider's native mechanism.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -980,6 +980,59 @@ impl ToolDescriptor {
         self.defer_loading = true;
         self
     }
+}
+
+/// The key of the turn that `message` opened.
+pub fn turn_key(message: &Message) -> Option<&str> {
+    message
+        .id
+        .as_deref()?
+        .strip_prefix(crate::effort::TURN_MARK)
+}
+
+/// For each message in `history` that holds results, where the step that made their calls is.
+pub fn steps_answered(history: &[Message]) -> Vec<Option<usize>> {
+    let mut calls: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut answered = Vec::with_capacity(history.len());
+    for (at, message) in history.iter().enumerate() {
+        let mut step = None;
+        for block in &message.content {
+            match block {
+                ContentBlock::ToolUse { id, .. } => calls.entry(id).or_default().push(at),
+                ContentBlock::ToolResult { tool_use_id, .. } => {
+                    // A provider can use an id again while the call that had it waits for a yes.
+                    let made = calls.get_mut(tool_use_id.as_str());
+                    let made = made.and_then(|made| match made.len() {
+                        0 | 1 => made.last().copied(),
+                        _ => made.pop(),
+                    });
+                    step = step.or(made);
+                }
+                _ => {}
+            }
+        }
+        answered.push(step);
+    }
+    answered
+}
+
+/// The turn each message in `history` is the work of. A step that went on after an approval says so
+/// itself, and a result goes with its call; the rest go with the opening before them.
+pub fn owners(history: &[Message]) -> Vec<Option<&str>> {
+    let mut opened = None;
+    let mut owners: Vec<Option<&str>> = Vec::with_capacity(history.len());
+    for (message, step) in history.iter().zip(steps_answered(history)) {
+        let owner = if let Some(key) = turn_key(message) {
+            opened = Some(key);
+            opened
+        } else if message.role == Role::Assistant {
+            message.turn.as_deref().or(opened)
+        } else {
+            step.map_or_else(|| owners.last().copied().flatten(), |at| owners[at])
+        };
+        owners.push(owner);
+    }
+    owners
 }
 
 #[cfg(test)]

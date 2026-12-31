@@ -10,6 +10,7 @@
 use crate::outbound_record::{TakenSends, hide_sessions};
 use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
+use ouro_core::message::steps_answered;
 use ouro_core::turn::{CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT};
 use ouro_core::{ContentBlock, Message, Role, Trust};
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
@@ -17,6 +18,7 @@ use ouro_sense_host::host::{HANDED_BACK, split_headings};
 use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::runner::{ReplyTo, is_silent_reply};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// How many of the latest messages the person (or people) sent are shown.
@@ -116,8 +118,8 @@ fn exchange(
 pub(crate) fn calls_of(daemon: &Daemon, session: &str, key: &str) -> Option<Vec<String>> {
     let arc = daemon.arc_store().ok()?;
     let history = chat_history(&arc, daemon.bundle().root(), session).ok()?;
-    let (start, _, end) = crate::resume::span(&history, key)?;
-    let calls = history[start..end].iter().flat_map(Message::tool_uses);
+    let work = crate::resume::work_of(&history, key, false)?;
+    let calls = work.iter().flat_map(Message::tool_uses);
     Some(
         calls
             .map(|(_, tool, input)| shown(daemon, tool, input))
@@ -212,11 +214,21 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
     let mut turn_at: Option<u64> = None;
     let mut mid_reply = false;
     let sends = TakenSends::of(messages);
+    let owners = crate::resume::owners(messages);
+    let answered = steps_answered(messages);
+    // When each turn's opening was said: one can go on after another has opened.
+    let mut asked_at: HashMap<&str, Option<u64>> = HashMap::new();
+    let mut opened = None;
     for (index, m) in messages.iter().enumerate() {
         if m.removed.is_some() {
             continue;
         }
         let context = turn_context_of(m);
+        if let Some(key) = crate::resume::turn_key(m) {
+            asked_at.insert(key, context.and_then(|block| evidence_of(block).0));
+            opened = Some(key);
+        }
+        let late = owners[index].filter(|owner| opened != Some(*owner));
         // Another session's message to this chat, told to the turn that was running.
         let taken = m
             .content
@@ -237,14 +249,15 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
                 text: text.into(),
             });
         let skip = usize::from(context.is_some());
+        let said_at = |turn_at| match late {
+            Some(owner) => asked_at.get(owner).copied().flatten(),
+            None => turn_at,
+        };
         if let Some(room) = reply
-            && index > 0
             && m.role == Role::User
-            && m.content
-                .iter()
-                .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+            && let Some(step) = answered[index]
         {
-            for _ in crate::deliveries(&messages[index - 1..=index])
+            for _ in crate::deliveries(&[messages[step].clone(), m.clone()])
                 .iter()
                 .filter(|sent| sent.is_to(&room.sense, &room.conversation_id))
             {
@@ -252,7 +265,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
                     from_agent: true,
                     has_send_header: false,
                     who: "you".into(),
-                    at_ms: turn_at,
+                    at_ms: said_at(turn_at),
                     message_id: None,
                     inbound_key: None,
                     text: String::new(),
@@ -320,7 +333,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
                     // A proactive send never inherits the preceding turn's time.
                     ("you (sent on your own)".to_string(), None)
                 } else {
-                    ("you".to_string(), turn_at)
+                    ("you".to_string(), said_at(turn_at))
                 };
                 out.push(Said {
                     from_agent: true,
@@ -371,31 +384,44 @@ pub(crate) fn heard_by<'h>(
     start: usize,
     sends: &TakenSends,
 ) -> Cow<'h, [Message]> {
-    let mut heard = left_in(viewer, room, history, start, sends, &[]);
+    let owners = owners_of(history);
+    let mut heard = left_in(viewer, room, history, start, sends, &owners, &[]);
     if viewer.is_guest() {
         hide_sessions(&mut heard, room);
     }
     heard
 }
 
+/// The turn each message in `history` is the work of, for [`left_in`].
+pub(crate) fn owners_of(history: &[Message]) -> Vec<Option<String>> {
+    let owners = crate::resume::owners(history).into_iter();
+    owners.map(|owner| owner.map(str::to_owned)).collect()
+}
+
 /// What of `history` a turn of trust `viewer` may hear, borrowed when that is all of it. Each
 /// turn's own steps stay with it, and a guest's turn gets what was said in the chat by those above
 /// it. A turn whose trust isn't on record counts as above it. From `start` on, the messages are
 /// the running turn's. Each message keeps its place; one with nothing left is marked removed, in
-/// this copy only. On a retry, `attempts` identifies the earlier openings of this same turn:
-/// keep its steps, but not the private context of an earlier or intervening Family turn.
+/// this copy only. `owners` says whose each message is ([`owners_of`]): steps saved after another
+/// turn opened are heard at their own turn's trust. On a retry, `attempts` identifies the earlier
+/// openings of this same turn: keep its steps, but not the private context of an earlier or
+/// intervening Family turn.
 pub(crate) fn left_in<'h>(
     viewer: Trust,
     room: Option<&ReplyTo>,
     history: &'h [Message],
     start: usize,
     sends: &TakenSends,
+    owners: &[Option<String>],
     attempts: &[usize],
 ) -> Cow<'h, [Message]> {
     if !viewer.is_guest() {
         return Cow::Borrowed(history);
     }
     let start = start.min(history.len());
+    let owner = |at: usize| owners.get(at).and_then(Option::as_deref);
+    let trust_at = |at: usize| turn_context_of(&history[at]).and_then(trust_of);
+    let sent = sent_by_step(history, room);
     let mut heard = Cow::Borrowed(history);
     let mut from = 0;
     while from < start {
@@ -403,21 +429,53 @@ pub(crate) fn left_in<'h>(
         let note = |m: &Message| m.id.as_deref().and_then(crate::outbound_record::note_trust);
         let opens = |m: &Message| turn_context_of(m).is_some() || note(m).is_some();
         let left = note(&history[from]);
+        let other = |i: usize| !history[i].proactive_outbound && owner(i) != owner(from);
         let end = (from + 1..start)
-            .find(|&i| left.is_some() || opens(&history[i]))
+            .find(|&i| left.is_some() || opens(&history[i]) || other(i))
             .unwrap_or(start);
-        let of = left.unwrap_or_else(|| turn_context_of(&history[from]).and_then(trust_of));
+        // Where the turn these messages belong to opened, in every attempt.
+        let opened: Vec<usize> = if owner(from).is_none() || opens(&history[from]) {
+            vec![from]
+        } else {
+            let opens = |i: &usize| turn_context_of(&history[*i]).is_some();
+            let own = (0..from).filter(|&i| owner(i) == owner(from));
+            own.filter(opens).collect()
+        };
+        let of = left.unwrap_or_else(|| {
+            let trusts: Option<Vec<_>> = opened.iter().map(|&at| trust_at(at)).collect();
+            trusts?.into_iter().max()
+        });
         if of.is_none_or(|trust| trust > viewer) {
+            let latest = opened.last().copied().unwrap_or(from);
+            // Nobody hears how a habit's run ends.
+            let habit = turn_context_of(&history[latest])
+                .is_some_and(|block| block.lines().any(|line| line == "sense: habit"));
+            let wrote = (latest..end).any(|i| owner(i) == owner(from) && !sent[i].is_empty());
             keep_said(
                 &mut heard.to_mut()[from..end],
-                room,
+                &sent[from..end],
+                habit || wrote,
                 sends,
-                attempts.contains(&from),
+                opened.iter().any(|at| attempts.contains(at)),
             );
         }
         from = end;
     }
     heard
+}
+
+/// What each step in `history` sent to `room`. Its results can come after another turn's steps.
+fn sent_by_step(history: &[Message], room: Option<&ReplyTo>) -> Vec<Vec<String>> {
+    let mut sent = vec![Vec::new(); history.len()];
+    let Some(room) = room else { return sent };
+    let sends = |m: &Message| m.tool_uses().iter().any(|call| call.1 == "send_message");
+    for (results, step) in history.iter().zip(steps_answered(history)) {
+        if let Some(step) = step.filter(|&step| sends(&history[step])) {
+            let step_and_results = [history[step].clone(), results.clone()];
+            sent[step].extend(crate::sent_to(&step_and_results, room));
+        }
+    }
+    sent
 }
 
 /// Only the opening header, through the trust line. Later evidence can mention
@@ -459,18 +517,15 @@ pub(crate) fn trust_of(block: &str) -> Option<Trust> {
 }
 
 /// A retry keeps its own routing and steps, but not private updates appended to them.
-/// Of other turns, leave only what was said in the chat ([`ouro_core::waiting`]).
-fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, retry: bool) {
-    let sent: Vec<Vec<String>> = (0..turn.len())
-        .map(|i| match room {
-            Some(room) => crate::sent_to(&turn[i..turn.len().min(i + 2)], room),
-            None => Vec::new(),
-        })
-        .collect();
-    let wrote = sent.iter().any(|texts| !texts.is_empty());
-    // Nobody hears how a habit's run ends.
-    let unheard = (turn.first().and_then(turn_context_of))
-        .is_some_and(|block| block.lines().any(|line| line == "sense: habit"));
+/// Of other turns, leave only what was said in the chat ([`ouro_core::waiting`]): what each step
+/// `sent`, and the turn's own words unless they went `unheard`.
+fn keep_said(
+    turn: &mut [Message],
+    sent: &[Vec<String>],
+    unheard: bool,
+    sends: &TakenSends,
+    retry: bool,
+) {
     // A text handed back unsent reached no one, whichever turn sent before it.
     let handed_back = |m: &Message| {
         m.content.iter().any(|b| {
@@ -495,8 +550,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, r
         });
         let mut content = std::mem::take(&mut m.content);
         if m.role == Role::Assistant {
-            let unsent = wrote
-                || unheard
+            let unsent = unheard
                 || back
                 || content
                     .iter()
@@ -504,7 +558,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, r
             content.retain(|b| {
                 matches!(b, ContentBlock::Text { text, .. } if !unsent && !is_silent_reply(text))
             });
-            content.extend(sent.into_iter().map(ContentBlock::text));
+            content.extend(sent.iter().map(ContentBlock::text));
         } else {
             content.drain(..usize::from(evidence.is_some()));
             content.retain_mut(|b| match b {
@@ -1142,6 +1196,67 @@ mod tests {
             );
             assert!(!sent.contains("ELSEWHERE"), "{sent}");
         }
+    }
+
+    /// The steps of the turn `asked` that follow its first call are saved after `between`, as when
+    /// it waited for a yes.
+    fn crossed(asked: Vec<Message>, between: Vec<Message>) -> Vec<Message> {
+        let mut asked = asked.into_iter();
+        let mut history: Vec<_> = asked.by_ref().take(2).collect();
+        history[0].id = Some("turn:asker".into());
+        history.extend(between);
+        history[2].id = Some("turn:other".into());
+        history.extend(asked);
+        history.last_mut().unwrap().turn = Some("asker".into());
+        history
+    }
+
+    #[test]
+    fn what_a_turn_did_after_its_approval_is_heard_at_that_turns_trust() {
+        let short = |trust: &str| {
+            let mut turn = turn(trust, "Pears?", None);
+            turn.drain(1..3);
+            turn
+        };
+        let family = turn("Family (saved)", "Apples?", None);
+        let (_, sent) = heard(Trust::Friend, &crossed(family, short("Friend (saved)")));
+        for said in ["Apples?", "Pears?", "and pears?", "LAST WORDS"] {
+            assert!(sent.contains(said), "{said}: {sent}");
+        }
+        for unsaid in ["FOUND", "NEWS", "NOTE", "WAITED"] {
+            assert!(!sent.contains(unsaid), "{unsaid}: {sent}");
+        }
+        // What went out with `send_message` before the yes means its last words reached no one.
+        let family = turn("Family (saved)", "Apples?", Some("Two baskets."));
+        let (_, sent) = heard(Trust::Friend, &crossed(family, short("Friend (saved)")));
+        assert_eq!(sent.matches("LAST WORDS").count(), 1, "{sent}");
+        assert!(sent.contains("Two baskets."), "{sent}");
+
+        let friend = turn("Friend (saved)", "Apples?", None);
+        let (_, sent) = heard(Trust::Friend, &crossed(friend, short("Family (saved)")));
+        assert!(sent.contains("FOUND"), "its own turn's steps: {sent}");
+    }
+
+    #[test]
+    fn a_reply_after_an_approval_carries_the_time_of_what_it_answers() {
+        let hour = 60 * 60_000;
+        let asked = vec![
+            inbound("Sam", t0(), "When is dinner?"),
+            Message::assistant(vec![ContentBlock::tool_use("call_0", "sign", json!({}))]),
+            Message::user(vec![ContentBlock::tool_result("call_0", "done", false)]),
+            Message::assistant_text("At six."),
+        ];
+        let between = vec![
+            inbound("Sam", t0() + hour, "Who is coming?"),
+            Message::assistant_text("Jo is."),
+        ];
+        let text = render_recent_exchange("teams:c", &crossed(asked, between), t0() + 2 * hour);
+        let at = |words: &str| {
+            let line = text.lines().find(|line| line.ends_with(words)).unwrap();
+            line.split_once(')').unwrap().0.to_string()
+        };
+        assert_eq!(at("At six."), at("When is dinner?"), "{text}");
+        assert_eq!(at("Jo is."), at("Who is coming?"), "{text}");
     }
 
     #[test]

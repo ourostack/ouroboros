@@ -398,13 +398,8 @@ impl Rest {
             )
         };
         if let Some(id) = prior {
-            for attempt in history
-                .chunk_by(|_, next| resume::turn_key(next).is_none())
-                .filter(|part| resume::turn_key(&part[0]) == Some(id))
-            {
-                for (input, content, error) in send_results(attempt) {
-                    rest.note_send(input, content, error, None);
-                }
+            for (input, content, error) in send_results(&resume::steps_of(history, &[id])) {
+                rest.note_send(input, content, error, None);
             }
         }
         rest

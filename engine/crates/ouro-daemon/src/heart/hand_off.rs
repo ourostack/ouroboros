@@ -628,9 +628,7 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         .session_history_generation(&session)
         .map_err(|e| e.to_string())?;
     let history = saved_history(arc, &session);
-    let turn = crate::resume::span(&history, went.key)
-        .map(|(_, start, end)| &history[start..end])
-        .unwrap_or_default();
+    let turn = crate::resume::work_of(&history, went.key, true).unwrap_or_default();
     update(arc, id, |job, _| {
         job.seen = seen;
         if went.again {
@@ -658,7 +656,7 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         for said in job.said.iter_mut().filter(|s| s.n <= known) {
             said.tried = true;
         }
-        job.ended = Some(ending(turn, went.text, stopped));
+        job.ended = Some(ending(&turn, went.text, stopped));
         Ok(())
     })
 }

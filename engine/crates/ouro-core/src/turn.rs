@@ -916,6 +916,7 @@ pub fn run_turn_observed(
     let mut no_commit: Option<OnHistoryCommit<'_>> = None;
     let mut dctx = DriveContext {
         turn_start,
+        opening: Some(turn_start),
         prior_tool_effect: false,
         ends_in_approved_step: false,
         observer: &mut observer,
@@ -3372,12 +3373,13 @@ fn run_fenced_executed_turn(
             rng: deps.rng,
             cancel: fence.cancel,
         };
+        let asked = originating_assistant_index(history, checkpoint);
         let mut dctx = DriveContext {
             turn_start: current_turn_start(history),
+            opening: opening_of(history, asked),
             prior_tool_effect: true,
             ends_in_approved_step: answers_now
-                || originating_assistant_index(history, checkpoint)
-                    .is_some_and(|asked| asked + 2 == history.len()),
+                || asked.is_some_and(|asked| asked + 2 == history.len()),
             observer,
             commit_history,
             predecessor_id: Some(checkpoint.id.as_str()),
@@ -5286,6 +5288,14 @@ fn current_turn_start(history: &[Message]) -> usize {
         .unwrap_or(0)
 }
 
+/// Where the turn whose step is at `asked` opened, `None` when a trim dropped that.
+fn opening_of(history: &[Message], asked: Option<usize>) -> Option<usize> {
+    match asked.and_then(|asked| crate::message::owners(history)[asked]) {
+        Some(owner) => (history.iter()).rposition(|m| crate::message::turn_key(m) == Some(owner)),
+        None => Some(current_turn_start(history)),
+    }
+}
+
 fn assistant_matches_checkpoint(msg: &Message, cp: &ApprovalCheckpoint) -> bool {
     let Ok(calls) = message_tool_calls(msg) else {
         return false;
@@ -5968,7 +5978,7 @@ fn deliver_steering(
             return Ok(());
         }
         push_user_blocks(history, news.into_iter().map(ContentBlock::text).collect());
-        if let Some(opening) = history.get_mut(dctx.turn_start) {
+        if let Some(opening) = dctx.opening.and_then(|at| history.get_mut(at)) {
             prior_ids = Some(std::mem::replace(
                 &mut opening.read_notes,
                 deps.cancel.step_note_ids(count),
@@ -5986,8 +5996,8 @@ fn deliver_steering(
     })();
     if let Err(error) = result {
         deps.cancel.finish_guidance(count, read_before, false);
-        if let Some(ids) = prior_ids {
-            history[dctx.turn_start].read_notes = ids;
+        if let Some((at, ids)) = dctx.opening.zip(prior_ids) {
+            history[at].read_notes = ids;
         }
         history.truncate(before);
         if let Some(last) = history.last_mut() {
@@ -6007,6 +6017,8 @@ fn deliver_steering(
 struct DriveContext<'a, 'b, 'c> {
     /// Where this turn began in the history: requests leave out the thinking before it.
     turn_start: usize,
+    /// The message that records the notes this turn has read. Another turn can have opened since.
+    opening: Option<usize>,
     prior_tool_effect: bool,
     /// Whether the history ends in the results of the step an approval resumed. Otherwise its last
     /// batch may be another turn's.

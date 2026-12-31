@@ -2818,6 +2818,7 @@ impl HabitRunner for LiveHabitRunner {
             crate::TurnGuard {
                 start: own,
                 attempts: Vec::new(),
+                owners: crate::recent_exchange::owners_of(&history),
                 evidence_first: true,
             },
             (
