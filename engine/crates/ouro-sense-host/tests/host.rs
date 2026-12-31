@@ -3228,6 +3228,20 @@ impl TurnRunner for NeverReady {
 
 #[test]
 fn busy_chat_reopens_a_hundred_waiting_messages_and_answers_each_once() {
+    reopened_waiting_messages(echo_runner());
+}
+
+#[test]
+fn reopened_waiting_messages_can_take_longer_than_one_turn_to_answer() {
+    // Each call fits T, but the hundred serial calls must take longer than T (#6053).
+    let per_turn = T / 100 + Duration::from_millis(1);
+    reopened_waiting_messages(FnRunner::new(move |req, _| {
+        std::thread::sleep(per_turn);
+        TurnReply::Text(format!("echo: {}", req.text))
+    }));
+}
+
+fn reopened_waiting_messages(runner: Arc<dyn TurnRunner>) {
     let rig = rig_with(Arc::new(NeverReady), |cfg| cfg.max_queued_turns = 0);
     let (client, _) = connected(&rig, text_caps());
     let messages: Vec<_> = (0..100).map(|i| format!("waiting-{i}")).collect();
@@ -3247,9 +3261,25 @@ fn busy_chat_reopens_a_hundred_waiting_messages_and_answers_each_once() {
             .unwrap();
         assert_eq!((turn.status, turn.attempts), (TurnStatus::Pending, 0));
     }
-    let rig = reopen(rig, echo_runner());
+    let rig = reopen(rig, runner);
     let (client, rec) = connected(&rig, text_caps());
-    assert!(rig.host.wait_idle(T));
+    // T bounds one turn's send, not all hundred serial turns on a busy disk.
+    for text in &messages {
+        let key = format!("chat:chat-dm:{text}");
+        wait_for(&format!("the answer to {text}"), || {
+            turn_status(&rig, &key) == Some(TurnStatus::Completed)
+        });
+        let turn = rig.store.turn_attempt(&key).unwrap().unwrap();
+        assert_eq!(turn.attempts, 1, "{text} must run exactly once");
+    }
+    assert!(
+        rig.host.wait_idle(T),
+        "idle counts {:?}, replies {}, running {:?}, alerts {:?}",
+        rig.host.idle_counts(),
+        rec.texts().len(),
+        rig.host.running_sessions(),
+        rig.host.take_alerts(),
+    );
     assert_eq!(
         rec.texts(),
         messages
