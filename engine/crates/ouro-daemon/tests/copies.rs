@@ -5854,7 +5854,7 @@ fn a_failed_message_wake_does_not_wait_for_another_copys_task() {
     for _ in 0..8 {
         a.copies.beat();
         b.copies.beat();
-        let leave = a.copies.tasks_to_leave().unwrap();
+        let leave = a.copies.tasks_to_leave(&[]).unwrap();
         assert!(!leave.contains(&"unanswered-1".to_string()), "{leave:?}");
         w.clock.advance(15 * SECOND);
     }
