@@ -3435,6 +3435,7 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
  GIT_INDEX_FILE="$PWD/.git/next-index" git add held.md
  tree=$(GIT_INDEX_FILE="$PWD/.git/next-index" git write-tree)
  held=$(git -c user.name=h -c user.email=h@x commit-tree "$tree" -p HEAD -m held)
+ echo "$held" > state/held
  mkdir -p .git/info; mkfifo .git/info/grafts
  (exec 3> .git/info/grafts
   mv .git/info/grafts state/pipe
@@ -3452,10 +3453,15 @@ esac"#
             let w = World::new();
             w.diverge();
             let synced = w.sync();
+            // A merge that never opened the pipe leaves the commit's shell waiting: let it end.
+            w.sh(
+                "cd twin.ouro && if test -p .git/info/grafts; then sleep 1 <> .git/info/grafts; fi",
+            );
             // Without both in the index, the commit didn't land where this test means it to.
             let left = "cd twin.ouro && GIT_INDEX_FILE=state/index git show :held.md :b.md";
             assert_eq!(w.sh(left), "held\nremote");
             assert!(synced, "{:?}", w.line());
+            w.sh("git -C remote.git merge-base --is-ancestor \"$(cat twin.ouro/state/held)\" main");
             assert_eq!(w.sh("git -C remote.git show main:held.md"), "held");
             assert_eq!(w.sh("git -C remote.git show main:diary.md"), "local");
             assert_eq!(w.sh("git -C remote.git show main:b.md"), "remote");
@@ -3474,6 +3480,9 @@ esac"#
         fn files_written_after_such_a_merge_are_kept_and_sync_in_the_next_pass() {
             let edits = "echo edit >> z.md; echo note > note.md";
             if let Some(w) = commits_inside_the_merge(edits) {
+                assert_eq!(w.sh("cd twin.ouro && cat z.md note.md"), "base\nedit\nnote");
+                assert_eq!(w.sh("git -C remote.git show main:z.md"), "base");
+                assert_eq!(w.sh("git -C remote.git ls-tree main note.md"), "");
                 assert!(w.sync(), "{:?}", w.line());
                 assert_eq!(w.sh("git -C remote.git show main:z.md"), "base\nedit");
                 assert_eq!(w.sh("git -C remote.git show main:note.md"), "note");
