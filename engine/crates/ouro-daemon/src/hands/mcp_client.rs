@@ -553,6 +553,22 @@ impl ToolContract {
         }
     }
 
+    /// Says in `listed` which calls [`Self::below_family`] keeps to Family.
+    fn say_needs(&self, listed: ToolDescriptor) -> ToolDescriptor {
+        let names = match &self.needs_family {
+            Value::Null | Value::Bool(false) => return listed,
+            Value::Array(names) => names.iter().map(Value::as_str).collect::<Option<Vec<_>>>(),
+            _ => None,
+        };
+        let Some(names) = names else {
+            return listed.needing(Trust::Family);
+        };
+        names.iter().fold(listed, |listed, name| {
+            let name = name.replace('~', "~0").replace('/', "~1");
+            listed.needing_with(format!("/{name}"), Trust::Family)
+        })
+    }
+
     /// Why a turn with `trust` may not make this `call` with `args`, when the server keeps it to
     /// Family.
     fn below_family(&self, call: &str, args: &Value, trust: Trust) -> Option<String> {
@@ -3076,7 +3092,8 @@ impl ToolExecutor for McpClientTools {
                 .with_effect(effect, confirm)
                 .refusing_guests();
                 listed.in_chat = tool.only_records();
-                out.push(listed);
+                let contract = ToolContract::of(tool, slot.entry.require_approval);
+                out.push(contract.say_needs(listed));
             }
         }
         out.reverse();
@@ -3114,7 +3131,13 @@ impl McpClientTools {
         limit: Option<Duration>,
     ) -> ToolOutcome {
         if let Err(why) = ctx.needs_own(&call.name) {
-            return ToolOutcome::error(why);
+            // Own trust would not be enough for a call its server keeps to Family.
+            let guard = self.lock_inner();
+            let kept = guard.routes.get(&call.name).and_then(|route| {
+                let contract = &route.contract;
+                contract.below_family(&call.name, &call.input, ctx.trust)
+            });
+            return ToolOutcome::error(kept.unwrap_or(why));
         }
         self.ensure_connected();
         let found = {

@@ -2403,7 +2403,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "sense_status",
-                "Look here before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up. The daemon's live state as JSON: who can start a turn and what each trust may do (`who_can_reach_you`), which companies and copies a chat reaches (`where_it_goes`), senses with who they let in and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, model lanes, friction backlog and `state/ouro.db` size. `not_known` lists what it can't tell: say so. Secrets are redacted; a guest's turn gets no paths or machine names.",
+                "Look here before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up. The daemon's live state as JSON: who can start a turn and what each trust may do (`who_can_reach_you`), which companies and copies a chat reaches (`where_it_goes`), senses with who they let in and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, model lanes, friction backlog and `state/ouro.db` size. `not_known` lists what it can't tell: say so. Secrets are redacted; below Own trust, so are paths and machine names.",
                 json!({
                     "type": "object",
                     "properties": {}
@@ -2476,6 +2476,8 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing(Trust::Friend)
+            .needing_with("/attachments/0", Trust::Family)
             .in_chat(),
             ToolDescriptor::new(
                 "voice_call",
@@ -2491,7 +2493,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .needing(Trust::Family),
             family_request::descriptor(),
             ToolDescriptor::new(
                 "steer_session",
@@ -2509,6 +2512,7 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing(Trust::Family)
             .in_chat(),
             ToolDescriptor::new(
                 "set_time_zone",
@@ -2524,6 +2528,7 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing_for("anyone but the person in this 1:1 chat", Trust::Family)
             .in_chat(),
             ToolDescriptor::new(
                 "whereabouts",
@@ -2550,6 +2555,7 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing(Trust::Family)
             .in_chat(),
             ToolDescriptor::new(
                 "peek_session",

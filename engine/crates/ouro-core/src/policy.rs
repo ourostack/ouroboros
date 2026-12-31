@@ -394,6 +394,7 @@ pub struct ApprovalCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_ms: Option<u64>,
     pub expires_at_ms: u64,
+    /// The least trust a yes needs ([`Self::answer_needs`]).
     pub min_approver_trust: Trust,
     /// The trust of the turn that asked: once the call is answered, the turn goes on with no more.
     #[serde(default = "guest")]
@@ -448,7 +449,22 @@ fn guest() -> Trust {
     Trust::Friend
 }
 
+/// The least trust an answer needs. A yes lends the call the trust it runs with, so it needs
+/// `min_approver_trust`; a no only takes the call back, which whoever asked for it may do.
+pub fn answer_needs(approved: bool, min_approver_trust: Trust, asker_trust: Trust) -> Trust {
+    if approved {
+        min_approver_trust
+    } else {
+        asker_trust.max(Trust::Friend).min(min_approver_trust)
+    }
+}
+
 impl ApprovalCheckpoint {
+    /// The least trust a yes (`approved`) or a no to this call needs.
+    pub fn answer_needs(&self, approved: bool) -> Trust {
+        answer_needs(approved, self.min_approver_trust, self.asker_trust)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         rng: &dyn Rng,
@@ -988,13 +1004,7 @@ pub fn validate_answer_against_checkpoint(
     {
         return Err(ApprovalError::DigestMismatch);
     }
-    let needed = if answer.approved {
-        checkpoint.min_approver_trust
-    } else {
-        // Whoever could have asked for the call can take it back.
-        (checkpoint.min_approver_trust).min(checkpoint.asker_trust.max(Trust::Friend))
-    };
-    if answer.actor_trust < needed {
+    if answer.actor_trust < checkpoint.answer_needs(answer.approved) {
         return Err(ApprovalError::InsufficientTrust(answer.actor_trust));
     }
     Ok(())
@@ -1120,9 +1130,20 @@ impl PolicyEngine {
             return PolicyDecision::Deny(format!("unknown tool `{}`", call.name));
         };
         if desc.effect != Effect::Read && trust < Trust::Friend {
+            let (needed, with) = desc.needed_trust(&call.input);
+            let needed = needed.unwrap_or(Trust::Friend).max(Trust::Friend);
+            let with = with.map(|name| format!(" with `{name}`"));
+            let more: String = desc
+                .needs_for
+                .iter()
+                .filter(|(_, trust)| *trust > needed)
+                .map(|(what, trust)| format!(", and {} for {what}", trust.at_least()))
+                .collect();
             return PolicyDecision::Deny(format!(
-                "`{}` changes things and needs friend trust; effective trust is {:?}",
-                desc.name, trust
+                "`{}`{} needs {}{more}; this turn has {trust:?} trust",
+                desc.name,
+                with.unwrap_or_default(),
+                needed.at_least(),
             ));
         }
         if desc.effect == Effect::Consequential && desc.confirm {

@@ -2760,8 +2760,13 @@ fn jobs_made_in(
 impl World {
     /// Ari writes `text`, and the turn that answers it ends. Returns what the model was shown.
     fn ari_says(&self, text: &str) -> String {
+        self.says(FAMILY_PHONE, text)
+    }
+
+    /// [`Self::ari_says`], from whoever has `phone`.
+    fn says(&self, phone: &str, text: &str) -> String {
         let before = self.outbox.sent().len();
-        assert!(self.deliver_from(FAMILY_PHONE, "ari", text));
+        assert!(self.deliver_from(phone, "ari", text));
         self.outbox.wait_for(before + 1);
         assert!(self.daemon.sense_host().unwrap().wait_idle(WAIT));
         let requests = self.model.requests.lock().unwrap();
@@ -2866,6 +2871,32 @@ fn a_bare_yes_in_the_talk_approves_nothing() {
         scheduler.tick();
         assert_eq!(world.waiting(), 1, "{word} to {thread}");
     }
+}
+
+#[test]
+fn who_asked_can_deny_a_numbered_request_they_may_not_approve() {
+    let (world, _, _scheduler) = waiting_jobs(&["dinner"]);
+    let friend = world.root.join("friends/friend-guest.json");
+    let seat = std::fs::read_to_string(&friend).unwrap();
+    std::fs::write(&friend, seat.replace("acquaintance", "friend")).unwrap();
+    // As if a friend had asked for a call that needs Family.
+    let asked = rusqlite::Connection::open(ouro_arc::bundle_db_path(&world.root))
+        .unwrap()
+        .execute(
+            "UPDATE side_effect_payloads \
+             SET payload = json_set(payload, '$.asker_trust', 'friend') \
+             WHERE idempotency_key LIKE 'decisions:ask:%'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(asked, 1);
+    let shown = world.says(GUEST_PHONE, "approve 101");
+    assert!(
+        shown.contains("only someone with Family trust can"),
+        "{shown}"
+    );
+    let shown = world.says(GUEST_PHONE, "deny 101");
+    assert!(shown.contains("[This denied request 101"), "{shown}");
 }
 
 #[test]

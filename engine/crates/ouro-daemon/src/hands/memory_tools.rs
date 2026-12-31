@@ -1380,6 +1380,7 @@ impl ToolExecutor for MemoryTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing(Trust::Own)
             .in_chat(),
         ]
     }
