@@ -1,0 +1,37 @@
+name: probe 5729
+on:
+  push:
+    branches: [probe/5729-left-lock]
+permissions:
+  contents: read
+jobs:
+  t:
+    strategy:
+      fail-fast: false
+      matrix:
+        without: [nothing, removal, fallback]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - if: matrix.without == 'removal'
+        run: |
+          sed -i 's/if first.is_ok() || self.stop/if true || first.is_ok() || self.stop/' crates/ouro-daemon/src/heart/copies.rs
+          git diff --exit-code && exit 1 || true
+      - if: matrix.without == 'fallback'
+        run: |
+          sed -i 's/^            self.tried_ms$/            self.read_ms/' crates/ouro-daemon/src/heart/copies.rs
+          git diff --exit-code && exit 1 || true
+      - run: git --version && cargo test --locked -p ouro-daemon --test copies left_lock
