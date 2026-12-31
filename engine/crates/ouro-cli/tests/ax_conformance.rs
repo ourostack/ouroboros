@@ -255,6 +255,91 @@ fn compact_preview_does_not_prune_or_turn_a_restored_history_into_local_work() {
 }
 
 #[test]
+fn usage_counts_the_tool_selected_from_a_real_search() {
+    use ouro_core::{ContentBlock, ModelEvent, StopReason};
+    use ouro_daemon::{Daemon, TurnRequest};
+    use ouro_mind::testing::ScriptedModel;
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let mut settings: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("agent.json")).unwrap()).unwrap();
+    settings["desk"] = json!(false);
+    write(&root, "agent.json", &settings.to_string());
+    let model = ScriptedModel::new(Box::new(|req, step| {
+        let call = match step {
+            0 => ContentBlock::tool_use("find", "find_tools", json!({"names":["list_skills"]})),
+            1 => {
+                let ContentBlock::ToolResult {
+                    content,
+                    is_error: false,
+                    ..
+                } = &req.messages.last().unwrap().content[0]
+                else {
+                    panic!("expected a successful tool search");
+                };
+                let found: Value = serde_json::from_str(content).unwrap();
+                let name = found["matches"][0]["name"].as_str().unwrap();
+                assert_eq!(name, "list_skills");
+                writeln!(std::io::stdout().lock(), "Synthetic find_tools: {content}").unwrap();
+                ContentBlock::tool_use("list", name, json!({}))
+            }
+            _ => {
+                return Ok(vec![
+                    ModelEvent::TextDelta("Listed skills.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]);
+            }
+        };
+        Ok(vec![
+            ModelEvent::Block(call),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ])
+    }));
+    let daemon = Daemon::open(&root).unwrap().with_machine("synthetic");
+    let report = daemon
+        .run_turn(
+            &TurnRequest::new("sample", "Which skills can you load?"),
+            &model,
+        )
+        .unwrap();
+    assert_eq!(report.status, "completed");
+    drop(daemon);
+
+    let bundle = root.to_str().unwrap();
+    let usage = call(&["ax", "usage", "--bundle", bundle, "--json"]);
+    let result = assert_valid_ax_outcome(&usage);
+    let data = &result["data"];
+    assert_eq!(data["searches"], 1);
+    assert_eq!(data["uses_after_search"], 1);
+    let selected = data["surfaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == "tool" && s["name"] == "list_skills")
+        .unwrap();
+    assert_eq!(selected["after_search"], 1);
+    let text = call(&["ax", "usage", "--bundle", bundle]);
+    assert_eq!(text.exit, EXIT_DONE);
+    assert!(
+        text.stdout
+            .contains("searches: 1, tools used after search: 1")
+    );
+    writeln!(
+        std::io::stdout().lock(),
+        "Synthetic ouro-v2: {}",
+        text.stdout.trim()
+    )
+    .unwrap();
+    writeln!(
+        std::io::stdout().lock(),
+        "Synthetic ax usage row: {selected}"
+    )
+    .unwrap();
+}
+
+#[test]
 fn every_standard_command_emits_valid_single_line_ax_outcome() {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(dir.path());
@@ -411,6 +496,13 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
     assert_eq!(v["data"]["step_times"][0]["longest_ms"], 3_700_000);
     assert!(v["data"]["step_times_since"].is_string() && v["data"]["step_times_note"].is_string());
     let surfaces = v["data"]["surfaces"].as_array().unwrap();
+    assert_eq!(v["data"]["searches"], 0);
+    assert_eq!(v["data"]["uses_after_search"], 0);
+    assert!(
+        surfaces
+            .iter()
+            .any(|s| s["name"] == "find_tools" && s["after_search"] == 0)
+    );
     let shell = surfaces.iter().find(|s| s["name"] == "shell").unwrap();
     assert_eq!(
         (shell["calls"].clone(), shell["errors"].clone()),

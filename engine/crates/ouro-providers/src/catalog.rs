@@ -181,12 +181,13 @@ pub fn output_limit(req: &ModelRequest, discovered: Option<u32>) -> u32 {
 }
 
 /// How long a request's prompt is, with an image counted as the tokens it stands for and not as
-/// its bytes.
+/// its bytes, and without the tools a turn has only the names of.
 fn prompt_bytes(req: &ModelRequest) -> usize {
     let system: usize = req.system.iter().map(|s| s.text.len()).sum();
     let tools: usize = req
         .tools
         .iter()
+        .filter(|t| !t.defer_loading)
         .map(|t| t.name.len() + t.description.len() + t.input_schema.to_string().len())
         .sum();
     // It counts four bytes to a token.

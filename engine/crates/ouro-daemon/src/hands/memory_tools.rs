@@ -1,10 +1,9 @@
-//! Personal memory tools backed by `ouro-arc`: `recall_memory` finds what I remember with
-//! provenance, and `track_promise` opens and closes the promises that lead each friend's
-//! continuity context.
+//! Personal memory tools backed by `ouro-arc`: `look_up` finds what I remember with
+//! provenance, and `track_promise` opens and closes the promises on the now board.
 //!
 //! Friends are resolved exactly ([`FriendRoster::resolve_reference`]): an id, a handle, or a
 //! name only one friend has. Lifecycle state (open or closed) always comes from
-//! [`ArcStore::recall_memory`], the same reader the friend context uses.
+//! [`ArcStore::look_up`].
 
 use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
@@ -348,13 +347,13 @@ impl MemoryTools {
         Value::Object(obj)
     }
 
-    fn recall_memory(
+    fn look_up(
         &self,
         input: &Value,
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> Result<String, String> {
-        ctx.needs_own("recall_memory")?;
+        ctx.needs_own("look_up")?;
         let query = optional_str(input, "query")?;
         let also = parse_also(input)?;
         let kinds = parse_kinds(input)?;
@@ -414,7 +413,7 @@ impl MemoryTools {
                 (found.hits, None, found.more)
             }
             (None, None) => {
-                let listed = self.store.recall_memory(None, &options, &keep);
+                let listed = self.store.look_up(None, &options, &keep);
                 (listed.map_err(|e| e.to_string())?, None, false)
             }
         };
@@ -1044,7 +1043,7 @@ impl MemoryTools {
         )?)?;
         self.promise_record(&id)?.ok_or_else(|| {
             format!(
-                "no promise has id `{id}`; recall_memory with status `open` lists open promises \
+                "no promise has id `{id}`; look_up with status `open` lists open promises \
                  and their ids"
             )
         })
@@ -1109,7 +1108,7 @@ impl MemoryTools {
         let now_ms = self.clock.now_ms();
         let current = self
             .store
-            .recall_memory(
+            .look_up(
                 None,
                 &MemorySearchOptions {
                     kinds: vec![kind.to_string()],
@@ -1455,7 +1454,7 @@ impl ToolExecutor for MemoryTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         vec![
             ToolDescriptor::new(
-                "recall_memory",
+                "look_up",
                 "Search what I remember: continuity records, diary, friend notes and profiles. This is history: for how something stands now, check its live source, such as App Store Connect, `gh` or CI. With many hits, I read the closest and put what matters first, in up to a minute. Hits are cited like `[obligation:<id> status=pending]`; `newer_entry: <date>` marks one that may be out of date. `found_as` marks a `warning`, which could keep somebody from harm, so read it whatever you were asked, and a `close` hit, which may be about something else. Read-only, redacts secrets, and needs Own or Family trust.",
                 json!({
                     "type": "object",
@@ -1499,7 +1498,8 @@ impl ToolExecutor for MemoryTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .refusing_guests(),
             ToolDescriptor::new(
                 "track_promise",
                 "Track a promise: `open` with `friend`, `promise` and `due`. For an ask outlasting this turn, give their exact `words` and its `steps`; run any `card_updates` through Desk. Check the result, then finish each `step` by original number; the last closes it. `kept_by`, or `link` later, names a card or task. Delivery closes it only with no steps left. After a card is done, tell them, then `close`. `list` shows all open ones in full. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
@@ -1525,6 +1525,7 @@ impl ToolExecutor for MemoryTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .refusing_guests()
             .in_chat(),
         ]
     }
@@ -1540,7 +1541,7 @@ impl ToolExecutor for MemoryTools {
         cancel: &CancelToken,
     ) -> ToolOutcome {
         let result = match call.name.as_str() {
-            "recall_memory" => self.recall_memory(&call.input, ctx, cancel),
+            "look_up" => self.look_up(&call.input, ctx, cancel),
             "track_promise" => self.track_promise(&call.input, ctx),
             other => Err(format!("unknown tool `{other}`")),
         };

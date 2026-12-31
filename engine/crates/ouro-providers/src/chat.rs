@@ -260,7 +260,8 @@ fn send<D: Decoder + 'static>(
         let (body, decoder) = ask(request)?;
         let post = HttpRequest::post_json(url, h.clone(), &body);
         let resp = send_to_model(transport, post, cancel)?;
-        Ok(DecodedStream::boxed(resp.body, decoder, cancel.clone()))
+        let stream = DecodedStream::boxed(resp.body, decoder, cancel.clone());
+        Ok(crate::discovery::restore(request, stream))
     })
 }
 
@@ -390,7 +391,7 @@ fn convert_message(m: &Message, out: &mut Vec<Value>) -> Result<(), ModelError> 
 }
 
 pub fn build_body(req: &ModelRequest, options: &ChatOptions) -> Result<Value, ModelError> {
-    let req = &req.sendable();
+    let req = &crate::discovery::portable(req);
     let mut messages = Vec::new();
     let system: Vec<&str> = req.system.iter().map(|s| s.text.as_str()).collect();
     if !system.is_empty() {
@@ -407,7 +408,6 @@ pub fn build_body(req: &ModelRequest, options: &ChatOptions) -> Result<Value, Mo
         "stream_options": { "include_usage": true },
     });
     body[options.max_tokens_field.name()] = json!(effective_max_tokens);
-    // No tool cap and no deferral: providers without deferred resolution get every tool eagerly.
     if !req.tools.is_empty() {
         body["tools"] = Value::Array(
             req.tools

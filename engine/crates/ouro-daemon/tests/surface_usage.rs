@@ -474,6 +474,39 @@ fn a_warning_from_inside_a_transaction_waits_for_the_next_event_and_never_hangs(
     );
 }
 
+#[test]
+fn only_a_successful_use_marked_by_the_turn_counts_after_search() {
+    let (_dir, store) = store();
+    let sink = LedgerSink::default();
+    sink.attach(UsageLedger::new(Arc::clone(&store)));
+    let call = |session: &str, tool: &str| {
+        TelemetryEvent::new("engine", "tool_call", Level::Debug, T0)
+            .attr("session_id", session)
+            .attr("tool", tool)
+            .attr("is_error", false)
+    };
+    sink.emit(call("a", "find_tools"));
+    sink.emit(call("b", "queue"));
+    sink.emit(call("a", "other"));
+    sink.emit(call("a", "queue").attr("after_search", true));
+    sink.emit(call("a", "queue"));
+    sink.emit(call("a", "find_tools"));
+    sink.emit(
+        call("a", "search")
+            .attr("after_search", true)
+            .attr("is_error", true),
+    );
+    let report = usage_report(&store, T0, 1, &[]).unwrap();
+    let counted = |name: &str| report.iter().find(|u| u.name == name).unwrap();
+    assert_eq!(counted("find_tools").calls, 2);
+    assert_eq!(
+        (counted("queue").calls, counted("queue").after_search),
+        (3, 1)
+    );
+    assert_eq!(counted("other").after_search, 0);
+    assert_eq!(counted("search").after_search, 0);
+}
+
 fn synthetic_bundle(dir: &std::path::Path) -> std::path::PathBuf {
     let root = dir.join("synthetic.ouro");
     std::fs::create_dir_all(root.join("psyche")).unwrap();

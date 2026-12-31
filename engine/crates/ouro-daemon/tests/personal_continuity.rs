@@ -393,7 +393,7 @@ fn a_quoted_promise_keeps_the_speaking_chat_across_a_snapshot() {
     assert_eq!(source.at_ms, Some(NOW - 1));
     assert!(!opened.to_string().contains("source:room"));
     assert_eq!(
-        h.ok("recall_memory", json!({"query":"example-org"}))["hit_count"],
+        h.ok("look_up", json!({"query":"example-org"}))["hit_count"],
         0
     );
     ouro_arc::export_snapshots(&h.store, &h.root).unwrap();
@@ -1364,13 +1364,10 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
         json!({"content": "Ask Jordan about the old project", "status": "dismissed", "relatedFriendId": "friend-jordan"}),
     );
 
-    let open = h.ok(
-        "recall_memory",
-        json!({"friend": "Jordan", "status": "open"}),
-    );
+    let open = h.ok("look_up", json!({"friend": "Jordan", "status": "open"}));
     assert_eq!(hit_cites(&open), vec![still_open.clone()]);
     let closed = h.ok(
-        "recall_memory",
+        "look_up",
         json!({"friend": "Jordan", "status": "closed", "kinds": ["obligations"]}),
     );
     assert_eq!(closed["hit_count"], 3, "{closed}");
@@ -1383,7 +1380,7 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
         "{closed}"
     );
     let none = h.ok(
-        "recall_memory",
+        "look_up",
         json!({"friend": "Jordan", "status": "open", "query": "flight confirmation"}),
     );
     assert_eq!(none["hit_count"], 0, "{none}");
@@ -1427,7 +1424,7 @@ fn shared_first_names_never_leak_another_friends_context() {
 
     // Tools refuse the ambiguous name and say which ids to pass.
     for (tool, input) in [
-        ("recall_memory", json!({"friend": "Sam"})),
+        ("look_up", json!({"friend": "Sam"})),
         (
             "track_promise",
             json!({"action": "open", "friend": "sam", "promise": "Call back"}),
@@ -1438,9 +1435,7 @@ fn shared_first_names_never_leak_another_friends_context() {
         assert!(err.contains("`sam-lee` (Sam Lee)"), "{tool}: {err}");
         assert!(err.contains("`sam-park` (Sam Park)"), "{tool}: {err}");
     }
-    let unknown = h
-        .call("recall_memory", json!({"friend": "Robin"}))
-        .unwrap_err();
+    let unknown = h.call("look_up", json!({"friend": "Robin"})).unwrap_err();
     assert!(unknown.contains("no friend matches `Robin`"), "{unknown}");
     assert!(
         unknown.contains("`friend-jordan` (Jordan Rivera)"),
@@ -1448,7 +1443,7 @@ fn shared_first_names_never_leak_another_friends_context() {
     );
 
     // Recall by the full name finds only that Sam's records.
-    let recalled = h.ok("recall_memory", json!({"friend": "Sam Park"}));
+    let recalled = h.ok("look_up", json!({"friend": "Sam Park"}));
     let cites = hit_cites(&recalled);
     assert!(
         cites.contains(&"[obligation:park-deck status=pending]".to_string()),
@@ -1523,11 +1518,8 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
         assert!(!ctx.contains(cite.as_str()));
     }
 
-    // recall_memory: by words, by friend and date window, newest first.
-    let by_words = h.ok(
-        "recall_memory",
-        json!({"query": "kayak", "friend": "Jordan"}),
-    );
+    // look_up: by words, by friend and date window, newest first.
+    let by_words = h.ok("look_up", json!({"query": "kayak", "friend": "Jordan"}));
     assert_eq!(hit_cites(&by_words), vec![kayak.clone()]);
     assert_eq!(by_words["order"], "newest first");
     assert_eq!(by_words["hits"][0]["when"], "2026-11-02");
@@ -1541,14 +1533,14 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
     );
     assert!(by_words["searched"].as_str().unwrap().contains("`also`"));
     let other_words = h.ok(
-        "recall_memory",
+        "look_up",
         json!({"query": "paddling", "also": ["canoe", "kayak"], "friend": "Jordan"}),
     );
     assert_eq!(hit_cites(&other_words), vec![kayak.clone()]);
     assert_eq!(other_words["hits"][0]["found_as"], "close");
     assert_eq!(other_words["searched"], Value::Null);
     let this_month = h.ok(
-        "recall_memory",
+        "look_up",
         json!({"friend": "Jordan", "kinds": ["episodes", ""], "since": "2026-11-20"}),
     );
     assert_eq!(this_month["order"], "newest first");
@@ -1557,13 +1549,13 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
         vec![cutover.clone(), thanksgiving.clone()]
     );
     let first_days = h.ok(
-        "recall_memory",
+        "look_up",
         json!({"friend": "Jordan", "kinds": ["episodes"], "since": "2026-11-01", "until": "2026-11-02"}),
     );
     assert_eq!(hit_cites(&first_days), vec![kayak]);
     let backwards = h
         .call(
-            "recall_memory",
+            "look_up",
             json!({"since": "2026-12-02", "until": "2026-12-01"}),
         )
         .unwrap_err();
@@ -1801,7 +1793,7 @@ fn a_model_reads_past_the_first_hits_and_puts_what_matters_first() {
     let dir = tempfile::tempdir().unwrap();
     let (h, model) = reading(dir.path(), Some("before ten"));
     let search = json!({"query": "Cedric interview", "also": ["late"], "limit": 5});
-    let found = h.ok("recall_memory", search);
+    let found = h.ok("look_up", search);
     let hits = found["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 5, "{found}");
     assert!(
@@ -1836,7 +1828,7 @@ fn a_search_whose_model_is_away_says_it_is_the_lesser_one() {
     let dir = tempfile::tempdir().unwrap();
     let (h, _) = reading(dir.path(), None);
     let search = json!({"query": "Cedric interview", "also": ["late"], "limit": 5});
-    let found = h.ok("recall_memory", search);
+    let found = h.ok("look_up", search);
     let why = found["searched"].as_str().unwrap();
     assert!(
         why.contains("matching words alone") && why.contains("no network"),
@@ -1854,7 +1846,7 @@ fn a_model_that_names_nothing_leaves_the_order_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
     let (h, _) = reading(dir.path(), Some("no line says this"));
     let search = json!({"query": "Cedric interview", "also": ["late"], "limit": 5});
-    let found = h.ok("recall_memory", search);
+    let found = h.ok("look_up", search);
     let why = found["searched"].as_str().unwrap();
     // The number it made up is not a line, and never becomes one.
     assert!(why.contains("named none of them"), "{why}");
@@ -1871,7 +1863,7 @@ fn a_model_that_says_none_matters_is_quoted_with_the_order_it_leaves() {
         "- Cedric is allergic to latex",
     );
     let search = json!({"query": "Cedric interview", "also": ["late"], "limit": 5});
-    let found = h.ok("recall_memory", search);
+    let found = h.ok("look_up", search);
     let why = found["searched"].as_str().unwrap();
     assert!(why.contains("none that matters"), "{why}");
     let order = found["order"].as_str().unwrap();
@@ -1898,7 +1890,7 @@ fn a_search_while_the_model_rests_owns_up_only_when_something_was_left_out() {
     }
     let search = |limit| {
         let input = json!({"query": "dog", "also": ["pet"], "limit": limit});
-        h.ok("recall_memory", input)
+        h.ok("look_up", input)
     };
     let skipped = || {
         let events = sink.events();
@@ -1933,7 +1925,7 @@ fn a_search_while_the_model_rests_owns_up_only_when_something_was_left_out() {
 fn no_model_is_asked_when_every_memory_found_fits() {
     let dir = tempfile::tempdir().unwrap();
     let (h, model) = reading(dir.path(), None);
-    let found = h.ok("recall_memory", json!({"query": "before ten", "limit": 30}));
+    let found = h.ok("look_up", json!({"query": "before ten", "limit": 30}));
     assert!(found["hit_count"].as_u64().unwrap() > 0, "{found}");
     // Nor does the reply say one chose.
     assert!(
@@ -1950,7 +1942,7 @@ fn a_stopped_turn_ends_the_search_without_waiting_for_the_model() {
     let stopped = CancelToken::new();
     stopped.cancel();
     let search = json!({"query": "Cedric interview", "also": ["late"], "limit": 5});
-    let found = h.call_until("recall_memory", search, &stopped).unwrap();
+    let found = h.call_until("look_up", search, &stopped).unwrap();
     assert!(
         found["searched"]
             .as_str()
@@ -1971,7 +1963,7 @@ fn a_model_reads_only_what_the_filters_let_through() {
         "- Cedric hides an interview cake before ten",
     );
     let found = h.ok(
-        "recall_memory",
+        "look_up",
         json!({"query": "Cedric interview", "also": ["late"], "limit": 5, "since": "2026-11-01"}),
     );
     assert!(found["order"].as_str().unwrap().contains("reading"));
@@ -1987,7 +1979,7 @@ fn a_guests_search_never_reaches_the_model() {
     let outcome = h.tools.execute(
         &ToolCall {
             id: "call-1".into(),
-            name: "recall_memory".into(),
+            name: "look_up".into(),
             input: json!({"query": "Cedric interview", "also": ["late"], "limit": 5}),
         },
         &ToolContext {
@@ -2008,7 +2000,7 @@ fn a_search_with_one_place_says_nothing_was_read() {
     let dir = tempfile::tempdir().unwrap();
     let (h, model) = reading(dir.path(), Some("before ten"));
     let search = json!({"query": "Cedric interview", "also": ["late"], "limit": 1});
-    let found = h.ok("recall_memory", search);
+    let found = h.ok("look_up", search);
     assert_eq!(found["hit_count"], 1);
     let why = found["searched"].as_str().unwrap();
     assert!(why.contains("matching words alone"), "{why}");
@@ -2028,7 +2020,7 @@ fn a_daemons_own_turn_has_its_inner_model_read() {
     daemon.set_lane_executors(lanes.with_inner(Arc::clone(&model) as _));
     let mut turn = TurnRequest::new(
         "cli:owner",
-        r#"/tool recall_memory {"query":"Cedric interview","also":["late"],"limit":5}"#,
+        r#"/tool look_up {"query":"Cedric interview","also":["late"],"limit":5}"#,
     );
     turn.trust = Trust::Own;
     let report = daemon.run_turn(&turn, &SyntheticModel).unwrap();

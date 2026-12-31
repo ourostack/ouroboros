@@ -1033,6 +1033,7 @@ mod tests {
                 content: vec![ContentBlock::ToolResult {
                     tool_use_id: "t1".into(),
                     content: "secret tool output".into(),
+                    tool_search: false,
                     is_error: false,
                     cache_control: None,
                     media: Vec::new(),

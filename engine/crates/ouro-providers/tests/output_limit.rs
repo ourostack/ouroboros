@@ -197,6 +197,17 @@ fn the_system_text_and_the_tools_take_room_too() {
         events(&*r.provider, &full);
         let asked = r.asked()[0];
         assert!((39_900..=40_000).contains(&asked), "{}: {asked}", r.name);
+
+        // A tool the turn has only the name of takes none.
+        let mut search = ToolDescriptor::new("find_tools", "d", json!({"type": "object"}));
+        search.is_tool_search = true;
+        let hidden = json!({"type": "object", "description": filler});
+        full.tools
+            .extend([search, ToolDescriptor::new("h", "d", hidden).deferred()]);
+        r.answers();
+        events(&*r.provider, &full);
+        let asked = r.asked()[1];
+        assert!((39_500..=40_000).contains(&asked), "{}: {asked}", r.name);
     }
 }
 
