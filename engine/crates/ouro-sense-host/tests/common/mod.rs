@@ -426,12 +426,7 @@ impl FnRunner {
 }
 
 impl TurnRunner for FnRunner {
-    fn already_sent(
-        &self,
-        _: &str,
-        key: &str,
-        _: &ReplyTo,
-    ) -> Result<bool, String> {
+    fn already_sent(&self, _: &str, key: &str, _: &ReplyTo) -> Result<bool, String> {
         let which = self.wrote_as.lock().unwrap();
         let this = which.as_ref().is_none_or(|which| which == key);
         Ok(this && self.wrote.load(std::sync::atomic::Ordering::SeqCst))
