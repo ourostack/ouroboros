@@ -1,6 +1,6 @@
 //! Secret redaction applied to logs, telemetry, hook input, errors, and outbound notices.
 
-use regex::{Captures, Regex};
+use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -913,7 +913,7 @@ mod link_key_tests {
         let door = format!("https://share.example/{id}");
         let door = (door.clone(), door.replace(id, LINK_KEY));
         for (text, shown) in hides.chain(keeps.map(|k| (k.clone(), k))).chain([door]) {
-            // `#room=KEY` with a key of its own signs is one run: only the key's name goes with it.
+            // `key=KEY` is one run, so the key's name goes with it.
             let shown = match hide_link_keys(&text) {
                 plain if plain.contains(LINK_KEY) && shown.contains("key=") => plain,
                 plain => {
@@ -931,7 +931,10 @@ mod link_key_tests {
                     let hidden = hide_link_keys(&write(&text));
                     assert_eq!(hidden, write(&shown), "{chars}");
                     assert_eq!(hide_link_keys(&hidden), hidden);
-                    assert_eq!(SecretRedactor::new().redact(&write(&text)), write(&text));
+                    // `key=` names a secret, so that one is hidden everywhere.
+                    if !text.contains("key=") {
+                        assert_eq!(SecretRedactor::new().redact(&write(&text)), write(&text));
+                    }
                 }
             }
             for slash in [r"\/", r"\\/", r"\\\\/"] {
