@@ -550,7 +550,18 @@ fn bundle_report(
     };
     let has = status.filter(waits).and_then(|s| s["plugins"].as_array());
     let has = has.into_iter().flatten().filter_map(Value::as_str);
-    daemon.doctor_beside(status, &has.collect::<Vec<_>>())
+    let mut data = daemon.doctor_beside(status, &has.collect::<Vec<_>>());
+    if status.is_none() {
+        let mut unread = vec!["mcp", "waiting", "turns"];
+        if daemon.bundle().agent.desk {
+            unread.push("desk");
+        }
+        if cfg!(target_os = "macos") {
+            unread.push("macos");
+        }
+        data["unread_areas"] = json!(unread);
+    }
+    data
 }
 
 const DATABASE_LOCK_LOST: &str = "database_lock_lost";
@@ -2678,7 +2689,13 @@ fn desk_line(desk: &Value) -> Option<Line> {
         format!("{why}; the daemon fetches it when a turn next needs it")
     });
     let Some(servers) = desk["servers"].as_array() else {
-        return Some(Line::green("desk", has));
+        return Some(Line {
+            unread: true,
+            ..Line::green(
+                "desk",
+                format!("{has}; tool servers not checked: daemon status could not be read"),
+            )
+        });
     };
     let name = |s: &Value| text(&s["name"]);
     let desks: Vec<&Value> = servers
@@ -3771,6 +3788,22 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     for line in out.iter_mut().filter(|l| !l.ok) {
         line.settles = crate::passing_reds::settles(line, data);
     }
+    for area in data["unread_areas"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if !out.iter().any(|l| l.area == area && l.unread) {
+            out.push(Line {
+                unread: true,
+                ..Line::green(
+                    area,
+                    "not checked: daemon status could not be read; run `ouro-v2 doctor` again once the daemon answers",
+                )
+            });
+        }
+    }
     out
 }
 
@@ -3839,6 +3872,47 @@ mod tests {
         ] {
             let found = lines(&json!({"sandbox": quiet}));
             assert!(found.iter().all(|l| l.area != "shell"), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn missing_daemon_status_leaves_runtime_areas_unproven_not_green() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ada.ouro");
+        std::fs::create_dir(&root).unwrap();
+        for desk in [true, false] {
+            std::fs::write(
+                root.join("agent.json"),
+                json!({"name": "ada", "desk": desk}).to_string(),
+            )
+            .unwrap();
+            let daemon = Daemon::open(&root).unwrap();
+            let report = bundle_report(&daemon, None, None);
+            let found = lines(&report);
+            let mut areas = vec!["mcp", "waiting", "turns"];
+            if desk {
+                areas.push("desk");
+            }
+            if cfg!(target_os = "macos") {
+                areas.push("macos");
+            }
+            for area in areas {
+                let line = found.iter().find(|l| l.area == area).unwrap();
+                assert!(line.unread && line.unproven(), "{line:?}");
+                assert_eq!(line.to_json()["unread"], true);
+                let rendered = row(line, 0);
+                assert!(rendered.contains("unproven"), "{rendered}");
+                assert!(rendered.contains("not checked"), "{rendered}");
+                assert!(
+                    rendered.contains("daemon status could not be read"),
+                    "{rendered}"
+                );
+            }
+            if !desk {
+                assert!(!found.iter().any(|l| l.area == "desk" && l.unread));
+            }
+            let read = bundle_report(&daemon, Some(&json!({})), None);
+            assert!(!lines(&read).iter().any(|l| l.unread));
         }
     }
 
@@ -5266,9 +5340,15 @@ for line in sys.stdin:
         );
         let desk = |servers: Value| json!({"version": "3.2.953", "skills": 51, "servers": servers});
         let has = "Desk 3.2.953, 51 skills";
+        assert!(desk_line(&desk(Value::Null)).unwrap().unproven());
+        assert!(!desk_line(&json!({"off": true})).unwrap().unproven());
         assert_eq!(
             line(desk(Value::Null)),
-            Some((true, has.into(), String::new()))
+            Some((
+                true,
+                format!("{has}; tool servers not checked: daemon status could not be read"),
+                String::new()
+            ))
         );
         let served = json!([{"name": "desk", "connected": true}, {"name": "desk-ari", "connected": false}, {"name": "gh"}]);
         let says = format!("{has}, served as desk, desk-ari");
@@ -5292,7 +5372,14 @@ for line in sys.stdin:
         let missing =
             |servers: Value| line(json!({"error": "not here yet", "servers": servers})).unwrap();
         let coming = "not here yet; the daemon fetches it when a turn next needs it";
-        assert_eq!(missing(Value::Null), (true, coming.into(), String::new()));
+        assert_eq!(
+            missing(Value::Null),
+            (
+                true,
+                format!("{coming}; tool servers not checked: daemon status could not be read"),
+                String::new()
+            )
+        );
         let stopped = json!([{"name": "desk", "connected": false}]);
         let (ok, says, _) = missing(stopped);
         assert!(ok && says.starts_with(coming), "{says}");

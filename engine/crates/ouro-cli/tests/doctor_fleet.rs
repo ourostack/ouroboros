@@ -53,7 +53,7 @@ fn all_checks_each_agent_where_it_lives() {
     // `here` runs on this one machine alone, so its copies line is its one red line.
     assert_eq!(lines[0], "fleet: 2 of 2 agents red");
     assert!(
-        lines.contains(&"  here  lanes   green  outward synthetic/m1, inner synthetic/m1"),
+        lines.contains(&"  here  lanes    green  outward synthetic/m1, inner synthetic/m1"),
         "{text}"
     );
     let here_red: Vec<&&str> = lines
@@ -62,11 +62,11 @@ fn all_checks_each_agent_where_it_lives() {
         .collect();
     assert_eq!(here_red.len(), 1, "{text}");
     assert!(
-        here_red[0].starts_with("  here  copies  red    `sync` is off"),
+        here_red[0].starts_with("  here  copies   red    `sync` is off"),
         "{text}"
     );
     assert!(
-        lines.contains(&"  old   senses  red    old runs v1 on box, so its senses aren't checked. Fix (agent-runnable): check the migration plan before moving old to v2"),
+        lines.contains(&"  old   senses   red    old runs v1 on box, so its senses aren't checked. Fix (agent-runnable): check the migration plan before moving old to v2"),
         "{text}"
     );
 
@@ -83,7 +83,7 @@ fn all_checks_each_agent_where_it_lives() {
     let (code, text) = doctor(h, &["--agent", "here"]);
     assert_eq!(code, 3, "{text}");
     assert!(text.starts_with("here: 1 red\n"), "{text}");
-    assert!(text.contains("\n  copies  red    `sync` is off"), "{text}");
+    assert!(text.contains("\n  copies   red    `sync` is off"), "{text}");
 
     // --all --fix runs each agent's own `doctor --fix`: here, this binary on the bundle, which
     // makes its safe repairs and reports the same lines.
@@ -91,7 +91,7 @@ fn all_checks_each_agent_where_it_lives() {
     assert_eq!(code, 3, "{text}");
     assert!(
         text.lines()
-            .any(|l| l == "  here  lanes   green  outward synthetic/m1, inner synthetic/m1"),
+            .any(|l| l == "  here  lanes    green  outward synthetic/m1, inner synthetic/m1"),
         "{text}"
     );
     assert!(root.join("state/media").is_dir(), "the local fix ran");

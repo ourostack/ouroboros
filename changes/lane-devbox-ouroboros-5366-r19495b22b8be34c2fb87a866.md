@@ -1,0 +1,1 @@
+Doctor no longer clears tool-server and other runtime problems when it cannot read the daemon's status. Those areas are shown as not checked, and an unchanged problem is not announced as new when the daemon answers again. Desk likewise stays unproven without a server list; explicitly disabled Desk remains checked.

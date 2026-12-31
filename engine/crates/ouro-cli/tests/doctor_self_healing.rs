@@ -110,22 +110,33 @@ fn doctor_prints_one_line_per_sense_and_says_who_fixes_a_red_one() {
     assert_eq!(lines[0], "teamsy: 2 red", "{}", text.stdout);
     assert_eq!(
         lines[1],
-        "  teams   red    the daemon isn't running, so nothing is answering here. Fix (agent-runnable): run `ouro-v2 restart --agent teamsy`, which also starts it, then check again",
+        "  teams    red    the daemon isn't running, so nothing is answering here. Fix (agent-runnable): run `ouro-v2 restart --agent teamsy`, which also starts it, then check again",
         "{}",
         text.stdout
     );
     assert_eq!(
         lines[2],
-        "  lanes   green  outward synthetic/m1, inner synthetic/m1"
+        "  lanes    green  outward synthetic/m1, inner synthetic/m1"
     );
     // On one machine, the copies line is the other red one.
     assert!(
-        lines[3].starts_with("  copies  red    `sync` is off in agent.json"),
+        lines[3].starts_with("  copies   red    `sync` is off in agent.json"),
         "{}",
         text.stdout
     );
-    assert_eq!(lines[4], "  work    green  nothing stuck");
-    assert!(lines[5].starts_with("  bundle  green"), "{}", text.stdout);
+    assert_eq!(lines[4], "  work     green  nothing stuck");
+    assert!(lines[5].starts_with("  bundle   green"), "{}", text.stdout);
+    for area in ["mcp", "waiting", "turns"] {
+        assert!(
+            lines.iter().any(|line| {
+                line.split_whitespace()
+                    .take(3)
+                    .eq([area, "unproven", "not"])
+            }),
+            "{}",
+            text.stdout
+        );
+    }
 
     let v = json_of(&call(&["doctor", "--bundle", b, "--json"]));
     assert_eq!(v["data"]["ok"], false);

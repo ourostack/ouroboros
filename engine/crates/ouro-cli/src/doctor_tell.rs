@@ -2193,6 +2193,55 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_server_is_told_once_across_an_unread_daemon_status() {
+        let runs = runs();
+        let read = |runtime: Value| {
+            let mut data = runtime;
+            data["lanes"] = json!({});
+            vec![(member("slugger"), crate::doctor_report::lines(&data))]
+        };
+        let red = read(json!({"mcp": {"servers": [
+            {"name": "web", "status": "failed", "error": "could not start"}
+        ]}}));
+        assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
+        let before = std::fs::read(said(runs.home.path())).unwrap();
+        let down = read(json!({"unread_areas": ["mcp", "waiting", "turns", "macos", "desk"]}));
+        let unavailable = runs.run(None, &down, &down);
+        assert_eq!(unavailable["cleared"], 0);
+        assert_eq!(unavailable["sent"], false);
+        assert_eq!(std::fs::read(said(runs.home.path())).unwrap(), before);
+        let back = runs.run(None, &red, &red);
+        assert_eq!(back["new_red"], 0);
+        assert_eq!(back["cleared"], 0);
+        assert_eq!(runs.sent.borrow().len(), 1);
+
+        let green = read(json!({"mcp": {"servers": [
+            {"name": "web", "status": "connected"}
+        ]}}));
+        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(runs.run(None, &green, &green)["sent"], false);
+        assert_eq!(runs.sent.borrow().len(), 2);
+    }
+
+    #[test]
+    fn unread_runtime_areas_keep_their_faults_without_hiding_other_recoveries() {
+        let areas = ["mcp", "waiting", "turns", "macos", "desk"];
+        let told = areas
+            .into_iter()
+            .chain(["lanes"])
+            .map(|area| {
+                let red = line(area, false, "broken");
+                (key("slugger", &red), red.says)
+            })
+            .collect();
+        let data = json!({"lanes": {}, "unread_areas": areas});
+        let down = vec![(member("slugger"), crate::doctor_report::lines(&data))];
+        let (fresh, cleared) = news(&down, &told);
+        assert!(fresh.is_empty());
+        assert_eq!(cleared, ["slugger lanes: broken"]);
+    }
+
+    #[test]
     fn nothing_new_sends_nothing_and_a_failed_send_records_nothing() {
         let home = tempfile::tempdir().unwrap();
         let members = vec![member("slugger")];
