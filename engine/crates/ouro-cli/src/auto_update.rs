@@ -1709,13 +1709,21 @@ impl<L: Fn(&str)> crate::ouro_update::Job for OuroJob<L> {
         did
     }
 
-    fn newer(&self) -> Result<(String, Option<updater::OuroRelease>), String> {
+    fn newer(&self) -> Result<(String, Vec<updater::OuroRelease>), String> {
         let installed = crate::ouro_update::installed(&self.home);
         updater::newer_ouro(&installed.ok_or("no `ouro` version is selected here")?)
     }
 
     fn urgent(&self, base: &str, commit: &str) -> Result<bool, String> {
         self.mac.priority(base, commit).map(|fix| fix.is_some())
+    }
+
+    fn retry(&self) -> crate::ouro_update::Retry {
+        crate::ouro_update::retry(&self.home)
+    }
+
+    fn keep_retry(&self, retry: &crate::ouro_update::Retry) {
+        crate::ouro_update::keep_retry(&self.home, retry);
     }
 }
 

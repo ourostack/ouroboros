@@ -1780,9 +1780,9 @@ fn ouro_tags(installed: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// The commit the `installed` `ouro` was built from, and the newest release after it, from git's
-/// answer about `tags` ([`ouro_tags`]).
-fn newer_ouro_in(answer: &[u8], tags: &[String]) -> Result<(String, Option<OuroRelease>), String> {
+/// The commit the installed `ouro` was built from, and the releases after it, oldest first, from
+/// git's answer about `tags` ([`ouro_tags`]).
+fn newer_ouro_in(answer: &[u8], tags: &[String]) -> Result<(String, Vec<OuroRelease>), String> {
     let list = whole_list(answer)?;
     let commits: BTreeMap<&str, &str> = list
         .lines()
@@ -1793,17 +1793,17 @@ fn newer_ouro_in(answer: &[u8], tags: &[String]) -> Result<(String, Option<OuroR
         .collect();
     let installed = tags.first().and_then(|tag| commits.get(tag.as_str()));
     let installed = installed.ok_or("the installed `ouro` has no release tag")?;
-    let newest = tags.iter().skip(1).rev().find_map(|tag| {
+    let newer = tags.iter().skip(1).filter_map(|tag| {
         Some(OuroRelease {
             commit: (*commits.get(tag.as_str())?).to_owned(),
             version: tag.strip_prefix("refs/tags/v")?.to_owned(),
         })
     });
-    Ok(((*installed).to_owned(), newest))
+    Ok(((*installed).to_owned(), newer.collect()))
 }
 
 /// [`newer_ouro_in`] by the list every `git fetch` reads, so neither npm nor GitHub's API is asked.
-pub(crate) fn newer_ouro(installed: &str) -> Result<(String, Option<OuroRelease>), String> {
+pub(crate) fn newer_ouro(installed: &str) -> Result<(String, Vec<OuroRelease>), String> {
     let tags = ouro_tags(installed)?;
     let request = list_refs(tags.iter().map(String::as_str));
     let transport = HttpsReleaseTransport::new(crate::cli_version());
@@ -2727,13 +2727,13 @@ mod tests {
                 .unwrap();
             String::from_utf8(out.stdout).unwrap().trim().to_owned()
         };
-        let newest = OuroRelease {
-            version: "0.1.0-alpha.12".into(),
-            commit: commit("v0.1.0-alpha.12"),
-        };
+        let newer = [10, 12].map(|n| OuroRelease {
+            version: format!("0.1.0-alpha.{n}"),
+            commit: commit(&format!("v0.1.0-alpha.{n}")),
+        });
         assert_eq!(
             newer_ouro_in(&ouro, &tags),
-            Ok((commit("v0.1.0-alpha.9"), Some(newest)))
+            Ok((commit("v0.1.0-alpha.9"), newer.to_vec()))
         );
         let untagged = ouro_tags("0.1.0-alpha.11").unwrap();
         assert!(newer_ouro_in(&ouro, &untagged).is_err());

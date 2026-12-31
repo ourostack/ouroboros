@@ -49,6 +49,17 @@ pub(crate) struct Kept {
     /// agent its install starts; doctor and `ouro` read the one in another folder here.
     #[serde(default)]
     pub held: Option<String>,
+    #[serde(default)]
+    retry: Retry,
+}
+
+/// How long repeated passes wait, kept so that the next hourly job goes on from it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Retry {
+    /// The wait after the last pass; 0 when it left nothing to try again.
+    gap_ms: u64,
+    /// The urgent release that passes are for, until it is installed.
+    wanted: Option<String>,
 }
 
 /// Who keeps this Mac's `ouro` up to date.
@@ -211,10 +222,13 @@ pub(crate) trait Job {
     fn begin(&self) -> bool;
     /// Runs a pass when it is ouro-v2's to run. `again` when this job has run one already.
     fn pass(&self, again: bool) -> Option<Kept>;
-    /// The commit of the installed `ouro`, and the newest release after it.
-    fn newer(&self) -> Result<(String, Option<OuroRelease>), String>;
+    /// The commit of the installed `ouro`, and the releases after it, oldest first.
+    fn newer(&self) -> Result<(String, Vec<OuroRelease>), String>;
     /// Whether a change after the commit `base`, up to `commit`, is a priority fix.
     fn urgent(&self, base: &str, commit: &str) -> Result<bool, String>;
+    /// What the last job kept with [`Job::keep_retry`].
+    fn retry(&self) -> Retry;
+    fn keep_retry(&self, retry: &Retry);
 }
 
 /// Whether a release is urgent, asked once for each pair of commits, and again every
@@ -238,66 +252,106 @@ impl Asked {
     }
 }
 
+/// A release's number, the last one in its version.
+fn number(version: &str) -> Option<u64> {
+    version
+        .rsplit(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The number of the release a pass refused, which its result names first.
+fn refused_release(says: &str) -> Option<u64> {
+    let (kind, why) = says.split_once(": ")?;
+    if !matches!(kind, "rejected" | "rolled-back") {
+        return None;
+    }
+    let why = why.strip_prefix("latest ").unwrap_or(why);
+    number(why.split_whitespace().next()?)
+}
+
 /// Runs a pass, then looks every minute for a reason to run another before launchd starts the job
 /// again: an urgent release, or a pass that failed. An ordinary release waits for the next job.
 pub(crate) fn watch(job: &dyn Job) {
     let first_gap = u64::try_from(LOOK_EVERY.as_millis()).unwrap_or(LONGEST_GAP_MS);
     let mut asked = Asked::default();
-    // The newest release when a pass refused one. Only a priority fix after it is a reason to hurry.
-    let mut refused: Option<OuroRelease> = None;
-    // The urgent release the last pass was for.
-    let mut wanted: Option<String> = None;
-    let (mut gap, mut again) = (first_gap, false);
+    // The number of the release a pass refused. Only a priority fix after it is a reason to hurry.
+    let mut refused: Option<u64> = None;
+    let mut retry = job.retry();
+    let mut again = false;
     loop {
         if !job.begin() {
             return;
         }
-        // Read first, so that a release which comes out during the pass is still looked at.
-        let newest = job.newer().ok().and_then(|(_, newest)| newest);
         let Some(did) = job.pass(again).filter(|did| did.held.is_none()) else {
             return;
         };
         again = true;
-        let refuses = match did.says.split(':').next() {
-            Some("pinned") => true,
-            // The sources can still list only an older release than the urgent one.
-            Some("rejected" | "rolled-back") => {
-                wanted.as_ref().is_none_or(|v| did.says.contains(v))
-            }
-            Some("updated") => {
-                refused = None;
-                false
-            }
-            _ => false,
-        };
+        let kind = did.says.split(':').next().unwrap_or_default();
+        let ahead = job.newer().ok().map(|(_, ahead)| ahead);
+        let refuses = matches!(kind, "pinned" | "rejected" | "rolled-back");
         if refuses {
-            refused = newest.or(refused);
+            // A pin names no release: it holds all that are out.
+            let newest = || number(&ahead.as_ref()?.last()?.version);
+            refused = refused_release(&did.says).or_else(newest).max(refused);
         }
-        let failed = !refuses && (!did.ok || did.says.starts_with("deferred:"));
-        let next_ms = job.now_ms() + gap;
-        gap = (gap * 2).min(LONGEST_GAP_MS);
+        if let Some(ahead) = &ahead {
+            retry.wanted = retry
+                .wanted
+                .filter(|v| ahead.iter().any(|r| r.version == *v));
+        }
+        let failed = !refuses && (!did.ok || kind == "deferred");
+        retry.gap_ms = if failed || retry.wanted.is_some() {
+            (retry.gap_ms * 2).clamp(first_gap, LONGEST_GAP_MS)
+        } else {
+            0
+        };
+        job.keep_retry(&retry);
+        let next_ms = job.now_ms() + retry.gap_ms;
         loop {
             job.pause(LOOK_EVERY);
             let due = job.now_ms() >= next_ms;
             if failed && due {
                 break;
             }
-            let Ok((installed, Some(newest))) = job.newer() else {
+            let Ok((installed, ahead)) = job.newer() else {
                 continue;
             };
-            let base = refused.as_ref().map_or(installed, |r| r.commit.clone());
-            if base == newest.commit || !asked.urgent(job, base, &newest.commit) {
+            let (over, open): (Vec<_>, Vec<_>) = ahead
+                .into_iter()
+                .partition(|r| number(&r.version) <= refused);
+            let Some(newest) = open.into_iter().next_back() else {
+                continue;
+            };
+            let base = over.last().map_or(installed, |r| r.commit.clone());
+            if !asked.urgent(job, base, &newest.commit) {
                 continue;
             }
-            if wanted.as_ref() != Some(&newest.version) {
-                wanted = Some(newest.version);
-                gap = first_gap;
+            if retry.wanted.as_ref() != Some(&newest.version) {
+                retry = Retry {
+                    gap_ms: 0,
+                    wanted: Some(newest.version),
+                };
                 break;
             }
             if due {
                 break;
             }
         }
+    }
+}
+
+/// What the last job kept about its repeats.
+pub(crate) fn retry(home: &Path) -> Retry {
+    kept(home).map(|last| last.retry).unwrap_or_default()
+}
+
+/// Keeps `retry` with the last pass's result.
+pub(crate) fn keep_retry(home: &Path, retry: &Retry) {
+    if let Some(last) = kept(home) {
+        let retry = retry.clone();
+        keep(home, &Kept { retry, ..last });
     }
 }
 
@@ -722,6 +776,7 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         installed: Cell<u64>,
         passes: RefCell<Vec<u64>>,
         asked: Cell<u32>,
+        retry: RefCell<Retry>,
     }
 
     impl Hour<'_> {
@@ -756,14 +811,15 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
                 ..Kept::default()
             })
         }
-        fn newer(&self) -> Result<(String, Option<OuroRelease>), String> {
+        fn newer(&self) -> Result<(String, Vec<OuroRelease>), String> {
             // The hour is over: something urgent ends the wait, so that `begin` can say so.
             if self.minute() >= 60 {
-                return Ok(("0".into(), Some(release(self.minute() + 1_000))));
+                return Ok(("0".into(), vec![release(self.minute() + 1_000)]));
             }
             let newest = (self.newest)(self.minute())?;
-            let newer = (newest > self.installed.get()).then(|| release(newest));
-            Ok((self.installed.get().to_string(), newer))
+            let installed = self.installed.get();
+            let newer = (installed + 1..=newest).map(release).collect();
+            Ok((installed.to_string(), newer))
         }
         fn urgent(&self, base: &str, commit: &str) -> Result<bool, String> {
             if self.minute() >= 60 {
@@ -775,6 +831,12 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
                 .fixes
                 .iter()
                 .any(|fix| (base + 1..=commit).contains(fix)))
+        }
+        fn retry(&self) -> Retry {
+            self.retry.borrow().clone()
+        }
+        fn keep_retry(&self, retry: &Retry) {
+            self.retry.replace(retry.clone());
         }
     }
 
@@ -791,6 +853,17 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         ends: &dyn Fn(u64) -> &'static str,
         fixes: &[u64],
     ) -> (Vec<u64>, u32) {
+        let (passes, asked, _) = hour_after(Retry::default(), newest, ends, fixes);
+        (passes, asked)
+    }
+
+    /// [`hour`] after a job that kept `retry`, with what this one keeps.
+    fn hour_after(
+        retry: Retry,
+        newest: &dyn Fn(u64) -> Result<u64, String>,
+        ends: &dyn Fn(u64) -> &'static str,
+        fixes: &[u64],
+    ) -> (Vec<u64>, u32, Retry) {
         let job = Hour {
             now: Cell::new(0),
             newest,
@@ -799,9 +872,11 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
             installed: Cell::new(1),
             passes: RefCell::default(),
             asked: Cell::new(0),
+            retry: RefCell::new(retry),
         };
         watch(&job);
-        (job.passes.into_inner(), job.asked.get())
+        let (passes, retry) = (job.passes.into_inner(), job.retry.into_inner());
+        (passes, job.asked.get(), retry)
     }
 
     #[test]
@@ -877,6 +952,53 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         };
         assert_eq!(hour(&newest, &behind, &[2]).0[..4], [0, 10, 11, 13]);
         assert_eq!(hour(&|_| Ok(2), &|_| "pinned: to v1", &[2]).0, [0]);
+    }
+
+    #[test]
+    fn a_refusal_counts_for_the_ouro_release_it_names() {
+        // An urgent one is out before the job's first pass, whose sources still list an older one.
+        let older = |minute| match minute {
+            0 => "rejected: latest v2 failed its checks on this machine earlier",
+            _ => "updated: v3",
+        };
+        assert_eq!(hour(&|_| Ok(3), &older, &[3]).0, [0, 1]);
+        // The urgent one's pass finds a newer one, whose tag comes later.
+        let newest = |minute| Ok(if minute < 10 { 2 } else { 3 });
+        let newer = |_| "rejected: v3 failed its pre-activation check: no detail";
+        assert_eq!(hour(&newest, &newer, &[2]).0, [0]);
+    }
+
+    #[test]
+    fn the_next_job_goes_on_from_the_gap_the_last_one_reached() {
+        let broken = |_| "install-failed: the disk is full";
+        for fixes in [&[][..], &[2]] {
+            let (_, _, kept) = hour_after(Retry::default(), &|_| Ok(2), &broken, fixes);
+            let (passes, _, kept) = hour_after(kept, &|_| Ok(2), &broken, fixes);
+            assert_eq!(passes, [0, 30], "{fixes:?}");
+            // A newer fix starts again from a minute.
+            let newest = |minute| Ok(if minute < 5 { 2 } else { 3 });
+            let (passes, ..) = hour_after(kept, &newest, &broken, &[fixes, &[3]].concat());
+            assert_eq!(passes, [0, 5, 6, 8, 12, 20, 36], "{fixes:?}");
+        }
+        let failing = Retry {
+            gap_ms: LONGEST_GAP_MS,
+            wanted: Some("v2".into()),
+        };
+        let (_, _, kept) = hour_after(failing, &|_| Ok(2), &|_| "updated: v2", &[2]);
+        assert_eq!(kept, Retry::default());
+    }
+
+    #[test]
+    fn the_gap_is_kept_beside_what_the_pass_did() {
+        let home = Home::new("echo 'self-update: current: a'", &[v2(json!({}))]);
+        home.run().unwrap();
+        let gap = Retry {
+            gap_ms: 120_000,
+            wanted: Some("v2".into()),
+        };
+        keep_retry(home.path(), &gap);
+        assert_eq!(retry(home.path()), gap);
+        assert_eq!(kept(home.path()).unwrap().says, "current: a");
     }
 
     #[test]
