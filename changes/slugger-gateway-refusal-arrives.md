@@ -1,0 +1,1 @@
+The model gateway (`ouro gateway serve`) lets a caller it refuses read why. A request that was too large, or had the wrong key, could end in a dropped connection without the answer, because the gateway closed it while the caller was still sending. It now sends the answer, ends its side, and takes in and drops what the caller still sends for up to 10 seconds.

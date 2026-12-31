@@ -12,6 +12,11 @@ export const GATEWAY_DEFAULT_PORT = 8787
 export const GATEWAY_DEFAULT_UPSTREAM = "https://api.anthropic.com"
 export const GATEWAY_DEFAULT_COOLDOWN_MS = 60 * 60 * 1000
 export const GATEWAY_MAX_REQUEST_BYTES = 32 * 1024 * 1024
+/**
+ * How long a refused caller has to finish sending and read why.
+ * 10 s: Claude 12-31, #5636, the same as `finish_refusal` for the engine's servers (#5372); guess, not measured.
+ */
+export const GATEWAY_REFUSED_FOR_MS = 10_000
 
 const CREDIT_LOW_PHRASE = "credit balance is too low"
 const CREDIT_CHECK_STATUSES = new Set([400, 402, 403])
@@ -37,6 +42,8 @@ export interface CreditGatewayOptions {
   upstream?: string
   cooldownMs?: number
   maxRequestBytes?: number
+  /** How long a refused caller may keep sending before it is cut off. */
+  refusedForMs?: number
   now?: () => number
   /** One line per request and per skipped key. Defaults to stderr so `docker logs` shows it. */
   log?: (line: string) => void
@@ -97,15 +104,17 @@ function readRequestBody(req: http.IncomingMessage, maxBytes: number): Promise<B
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     let size = 0
-    req.on("data", (chunk: Buffer) => {
+    const keep = (chunk: Buffer): void => {
       size += chunk.length
       if (size > maxBytes) {
-        reject(new RequestTooLargeError())
+        req.off("data", keep)
         req.pause()
+        reject(new RequestTooLargeError())
         return
       }
       chunks.push(chunk)
-    })
+    }
+    req.on("data", keep)
     req.on("end", () => resolve(Buffer.concat(chunks)))
     req.on("error", reject)
   })
@@ -181,6 +190,31 @@ function writeJsonError(res: http.ServerResponse, status: number, type: string, 
   writeBuffered(res, { status, headers: { "content-type": "application/json" }, body })
 }
 
+/**
+ * Answers a request whose body has not all been read, and ends the connection. Closing it with something
+ * unread would reset it, and the caller could lose the answer (#5636). So this ends our side, then reads
+ * and drops the rest of the body, for up to `patienceMs`. It never calls `res.end()`, because after
+ * `connection: close` Node would then close the socket at once. The exception is a request sent behind one
+ * still being answered: Node holds its answer back, and the connection isn't this request's to end yet.
+ */
+function refuse(req: http.IncomingMessage, res: http.ServerResponse, patienceMs: number, status: number, type: string, message: string): void {
+  const socket = req.socket
+  const body = Buffer.from(anthropicError(type, message))
+  res.writeHead(status, { "content-type": "application/json", "content-length": String(body.length), connection: "close" })
+  if (!res.socket) {
+    res.end(body)
+    req.resume()
+    return
+  }
+  // Node drops the body of an answer to `HEAD`, and would keep the headers waiting for it.
+  res.flushHeaders()
+  res.write(body, () => socket.end())
+  const cutOff = setTimeout(() => socket.destroy(), patienceMs)
+  socket.once("close", () => clearTimeout(cutOff))
+  req.once("end", () => socket.destroySoon())
+  req.resume()
+}
+
 /** Maps `ouro gateway serve` flags to gateway options. */
 export function creditGatewayOptionsFromCli(command: GatewayServeCommand): CreditGatewayOptions {
   return {
@@ -212,6 +246,7 @@ export async function startCreditGateway(options: CreditGatewayOptions): Promise
   const upstreamBase = new URL(options.upstream ?? GATEWAY_DEFAULT_UPSTREAM)
   const cooldownMs = options.cooldownMs ?? GATEWAY_DEFAULT_COOLDOWN_MS
   const maxRequestBytes = options.maxRequestBytes ?? GATEWAY_MAX_REQUEST_BYTES
+  const refusedForMs = options.refusedForMs ?? GATEWAY_REFUSED_FOR_MS
   const now = options.now ?? Date.now
   const log = options.log ?? defaultLog
   const masterDigest = digest(keys.masterKey)
@@ -265,6 +300,8 @@ export async function startCreditGateway(options: CreditGatewayOptions): Promise
   }
 
   async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    // A request sent behind a refused one can't be answered, so it must not spend a key.
+    if (req.socket.writableEnded) return
     const startedAt = now()
     /* v8 ignore start -- Node always supplies url and method for accepted HTTP requests @preserve */
     const requestUrl = req.url ?? "/"
@@ -286,14 +323,14 @@ export async function startCreditGateway(options: CreditGatewayOptions): Promise
     }
 
     if (!matchesMasterKey(presentedKey(req), masterDigest)) {
-      writeJsonError(res, 401, "authentication_error", "invalid x-api-key")
+      refuse(req, res, refusedForMs, 401, "authentication_error", "invalid x-api-key")
       logRequest("-", method, pathname, 401, startedAt)
       return
     }
 
     const target = upstreamUrl(upstreamBase, requestUrl)
     if (target.origin !== upstreamBase.origin) {
-      writeJsonError(res, 400, "invalid_request_error", "invalid request path")
+      refuse(req, res, refusedForMs, 400, "invalid_request_error", "invalid request path")
       logRequest("-", method, pathname, 400, startedAt)
       return
     }
@@ -308,8 +345,7 @@ export async function startCreditGateway(options: CreditGatewayOptions): Promise
         return
       }
       /* v8 ignore stop */
-      res.setHeader("connection", "close")
-      writeJsonError(res, 413, "request_too_large", `request body exceeds ${maxRequestBytes} bytes`)
+      refuse(req, res, refusedForMs, 413, "request_too_large", `request body exceeds ${maxRequestBytes} bytes`)
       logRequest("-", method, pathname, 413, startedAt)
       return
     }
