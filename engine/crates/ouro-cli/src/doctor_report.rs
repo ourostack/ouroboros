@@ -292,8 +292,9 @@ pub(super) fn report_with(
             data["ok"] = json!(false);
         }
     }
-    if let Some(unlisted) = unlisted_servers(status.as_ref(), &daemon.mcp_tools().status_snapshot())
-    {
+    let named = ouro_daemon::hands::mcp_client::named_servers(daemon.bundle().root());
+    let configured = daemon.mcp_tools().status_snapshot();
+    if let Some(unlisted) = unlisted_servers(status.as_ref(), &configured, &named) {
         data["mcp"] = unlisted;
     } else if let Some(servers) = status.as_ref().map(|s| &s["mcp_servers"]["servers"]) {
         let asked = probe.then(|| {
@@ -2303,33 +2304,41 @@ fn package_line(server: &Value) -> Option<Line> {
     Some(line)
 }
 
-/// The names of the tool servers this agent has, from `configured`, when `status` doesn't list how
-/// they are: no daemon answered, as while one starts, or it couldn't read its own status. What
-/// they were red for has not cleared.
-fn unlisted_servers(status: Option<&Value>, configured: &Value) -> Option<Value> {
+/// The names of the tool servers this agent has, when `status` doesn't list how they are: no
+/// daemon answered, as while one starts, or it couldn't read its own status. What they were red
+/// for has not cleared. `configured` leaves out an entry it can't read, which `named` still has.
+fn unlisted_servers(status: Option<&Value>, configured: &Value, named: &[String]) -> Option<Value> {
     if status.is_some_and(|s| s["mcp_servers"]["servers"].is_array()) {
         return None;
     }
-    let servers = configured["servers"].as_array()?.iter();
-    let names: Vec<&Value> = servers
+    let servers = configured["servers"].as_array()?;
+    let unread = named
+        .iter()
+        .filter(|name| servers.iter().all(|s| s["name"] != name.as_str()))
+        .map(|name| json!({"name": name}));
+    let names: Vec<Value> = servers
+        .iter()
+        .cloned()
+        .chain(unread)
         .filter(|s| s.get("package").is_some() || !is_desk_server(s))
-        .map(|s| &s["name"])
+        .map(|s| s["name"].clone())
         .collect();
     (!names.is_empty()).then(|| json!({"unlisted": names}))
 }
 
 /// The tool servers as the daemon lists them now, and what they say of their sign-ins. The daemon
 /// may have restarted since this doctor began, and a server that isn't connected may not be asked,
-/// so this also says whether the connected ones changed meanwhile: then no answer is no good news.
+/// so this also says whether the connected ones changed or restarted meanwhile: then no answer is
+/// no good news.
 fn ask_sign_ins(
     list: impl Fn() -> Option<Value>,
     ask: impl FnOnce() -> Option<Value>,
 ) -> Option<(Value, Value, bool)> {
-    let connected = |servers: &Value| -> Option<Vec<String>> {
+    let connected = |servers: &Value| -> Option<Vec<(String, Value)>> {
         let up = servers.as_array()?.iter();
         Some(
             up.filter(|s| s["status"] == "connected")
-                .map(|s| text(&s["name"]))
+                .map(|s| (text(&s["name"]), s["restarts"].clone()))
                 .collect(),
         )
     };
@@ -3969,6 +3978,10 @@ for line in sys.stdin:
         }
         let said = json!({"web": {"authenticated": true}});
         assert!(!asked(up.clone(), up.clone(), said)[0].unread);
+        // It stopped and was back before the second list, so nobody asked it.
+        let mut back = up.clone();
+        back[0]["restarts"] = json!(1);
+        assert!(asked(up.clone(), back, json!({}))[0].unread);
         // Asking can start a server that had stopped. What another one said is still told.
         let said = json!({"web": {"authenticated": false}});
         let lines = asked(list("connected", "down"), up, said);
@@ -3981,13 +3994,13 @@ for line in sys.stdin:
         let has = json!({"servers": [{"name": "web"}, {"name": "desk"}]});
         // What `/health` says when the daemon can't read its database.
         let health = json!({"status": "ok", "senses": []});
-        let lines = mcp_lines(&unlisted_servers(Some(&health), &has).unwrap());
+        let lines = mcp_lines(&unlisted_servers(Some(&health), &has, &[]).unwrap());
         assert!(lines.len() == 1 && lines[0].unproven(), "{lines:?}");
         assert!(lines[0].says.starts_with("couldn't check `web`:"));
         let desk = json!({"servers": [{"name": "desk"}]});
-        assert_eq!(unlisted_servers(None, &desk), None);
+        assert_eq!(unlisted_servers(None, &desk, &["desk".into()]), None);
         let listed = json!({"mcp_servers": {"servers": []}});
-        assert_eq!(unlisted_servers(Some(&listed), &has), None);
+        assert_eq!(unlisted_servers(Some(&listed), &has, &[]), None);
     }
 
     #[test]
