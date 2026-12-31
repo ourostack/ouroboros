@@ -16,8 +16,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-# What an agent runs. Tests, tools and docs change nothing for it.
-ENGINE = re.compile(r"engine/((crates|senses)/(?!.*\btests?(/|\.rs$))|Cargo\.|rust-toolchain)")
+# What goes into the program an agent runs: its source, its dependencies, and what the build reads.
+# The sim and eval crates, tests and examples are in no release.
+ENGINE = re.compile(
+    r"engine/(crates/(?!ouro-(sim|eval)/)|senses/|Cargo\.|rust-toolchain|\.cargo/|build-commit\.rs$)"
+    r"(?!.*(\b|_)(tests?|examples|benches)(/|\.rs$))"
+)
 RELEASE = re.compile(r"v2-(\d+)\.(\d+)\.(\d+)")
 
 
