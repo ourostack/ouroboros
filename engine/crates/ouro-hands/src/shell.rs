@@ -58,6 +58,16 @@ fn size(bytes: usize) -> String {
 /// What a sandboxed turn is told when its command fails. A refusal reads differently in every program
 /// (or not at all), so this states the limits instead of guessing from the output.
 fn if_blocked(guest: bool, editors: bool) -> Value {
+    let mut told = limits(guest, editors);
+    // In an editor `psyche` could be a folder of the project's own.
+    if !guest && !editors {
+        told["psyche"] = json!("yours to change, from a Family turn, such as your heartbeat");
+    }
+    told
+}
+
+/// What the sandbox lets such a turn do, by system.
+fn limits(guest: bool, editors: bool) -> Value {
     if cfg!(windows) {
         return json!({
             "by": "the Windows shell sandbox",
@@ -86,9 +96,6 @@ fn if_blocked(guest: bool, editors: bool) -> Value {
         told["fix"] = json!(format!(
             "change the project's files with the file tools;{build} leave a commit to the owner, who can also start the session with `ouro-v2 acp-serve --trust family`"
         ));
-    }
-    if !guest {
-        told["psyche"] = json!("yours to change, from a Family turn, such as your heartbeat");
     }
     if guest && cfg!(target_os = "macos") {
         // Not every macOS ships all of them.
@@ -539,6 +546,19 @@ impl ToolExecutor for ShellTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocked_command_names_the_psyche_only_where_it_means_the_agents_own() {
+        for (guest, editors, named) in [
+            (false, false, true),
+            (false, true, false),
+            (true, false, false),
+            (true, true, false),
+        ] {
+            let told = if_blocked(guest, editors);
+            assert_eq!(told.get("psyche").is_some(), named, "{told}");
+        }
+    }
 
     #[test]
     fn saved_output_is_measured() {
