@@ -40,13 +40,14 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const CHAT: &str = "chat-robin";
 const HOUR: u64 = 60 * 60 * 1000;
-const ASKED: &str = "we can get creative about how to get you access to mine";
+/// The whole message: part of one is only Pip's reading of it, never a go.
+const ASKED: &str = "the new mac mini is here! set it up with your own account as the main one, and we can get creative about how to get you access to mine. photo backup should move over too";
 const STEPS: [&str; 3] = [
     "the new Mac mini set up and signed in to Pip's own account",
     "a creative way to get me access to Robin's messages there",
@@ -86,16 +87,18 @@ impl Clock for SetBack {
 }
 
 /// The chat: keeps what went out, and to whom.
-#[derive(Default)]
-struct Chat(Mutex<Vec<(String, String)>>);
+struct Chat {
+    sent: Mutex<Vec<(String, String)>>,
+    clock: Arc<SetBack>,
+}
 
 impl SenseHandler for Chat {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        let mut sent = self.0.lock().unwrap();
+        let mut sent = self.sent.lock().unwrap();
         sent.push((params.conversation_id, params.text));
         Ok(DeliveryReceipt {
             external_message_id: format!("out-{}", sent.len()),
-            delivered_at: 1_000,
+            delivered_at: self.clock.now_ms(),
             other_message_ids: vec![],
         })
     }
@@ -103,11 +106,15 @@ impl SenseHandler for Chat {
 
 /// Plays what it is given, one step a call.
 #[derive(Default)]
-struct Script(Mutex<VecDeque<(Option<ContentBlock>, String)>>);
+struct Script {
+    steps: Mutex<VecDeque<(Option<ContentBlock>, String)>>,
+    /// How many of its ticks were held open to compare.
+    held: AtomicUsize,
+}
 
 impl Script {
     fn next_turn(&self, calls: Vec<Value>, words: &str) {
-        let mut steps = self.0.lock().unwrap();
+        let mut steps = self.steps.lock().unwrap();
         for input in calls {
             let call = ContentBlock::tool_use("scripted", "track_promise", input);
             steps.push_back((Some(call), String::new()));
@@ -117,11 +124,23 @@ impl Script {
 }
 
 impl ModelExecutor for Script {
-    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
-        let step = self.0.lock().unwrap().pop_front();
+    fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        self.held
+            .fetch_add(usize::from(held_open(request, "")), Ordering::SeqCst);
+        let step = self.steps.lock().unwrap().pop_front();
         let (call, words) = step.unwrap_or((None, DONE.into()));
         Ok(stream(call, &words))
     }
+}
+
+/// Whether the last call was a tick held open to compare, and its reply shows `told`.
+fn held_open(request: &ModelRequest, told: &str) -> bool {
+    request.messages.last().is_some_and(|last| {
+        let last = format!("{last:?}");
+        ["still_open", "you_told_them", told]
+            .iter()
+            .all(|part| last.contains(part))
+    })
 }
 
 /// Today's model, with its calls noted.
@@ -151,11 +170,19 @@ struct StandIn {
     ticks: bool,
     id: Arc<Mutex<String>>,
     step: AtomicUsize,
+    says: &'static str,
+    /// Whether its first tick was held open and showed what Robin was told.
+    compared: Arc<AtomicBool>,
 }
 
 impl ModelExecutor for StandIn {
-    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
-        let early = self.step.fetch_add(1, Ordering::SeqCst) < 2;
+    fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let step = self.step.fetch_add(1, Ordering::SeqCst);
+        if step == 1 {
+            self.compared
+                .store(held_open(request, self.says), Ordering::SeqCst);
+        }
+        let early = step < 2;
         let tick = (self.ticks && early).then(|| {
             let id = self.id.lock().unwrap().clone();
             ContentBlock::tool_use("tick", "track_promise", tick(&id, 2, NOTE))
@@ -300,7 +327,10 @@ fn play(
     .map_err(|e| e.to_string())?;
     daemon.attach_sense_host(host.clone());
     let (_, token) = ensure_sense_token(&root, "imessage").map_err(|e| e.to_string())?;
-    let chat = Arc::new(Chat::default());
+    let chat = Arc::new(Chat {
+        sent: Mutex::default(),
+        clock: Arc::clone(&clock),
+    });
     let connector = {
         let host = host.clone();
         move || -> std::io::Result<Connection> {
@@ -322,13 +352,13 @@ fn play(
 
     // Two days ago: the ask.
     script.next_turn(
-        vec![json!({"action": "open", "friend": "Robin", "words": ASKED, "steps": STEPS})],
+        vec![
+            json!({"action": "open", "friend": "Robin", "words": ASKED, "steps": STEPS,
+            "state": "go", "owners": ["Robin"], "covers": STEPS}),
+        ],
         "on it, i'll start with the mini itself",
     );
-    let ask = format!(
-        "the new mac mini is here! set it up with your own account as the main one, and {ASKED}. photo backup should move over too"
-    );
-    robin(&host, &plugin, &clock, "in-1", &ask)?;
+    robin(&host, &plugin, &clock, "in-1", ASKED)?;
     let saved = promise(&daemon)?;
     *id.lock().unwrap() = saved["id"].as_str().unwrap_or_default().to_string();
 
@@ -354,10 +384,11 @@ fn play(
     )?;
 
     let set = promise(&daemon)?;
-    let before = chat.0.lock().unwrap().drain(..).collect::<Vec<_>>();
+    let before = chat.sent.lock().unwrap().drain(..).collect::<Vec<_>>();
     if set["steps"][0]["done"].is_null()
         || !set["steps"][1]["done"].is_null()
         || !before.iter().any(|(_, text)| text == moment.says)
+        || script.held.load(Ordering::SeqCst) != 1
     {
         return Err(format!("the first two days went wrong: {set} {before:?}"));
     }
@@ -393,7 +424,7 @@ fn play(
     let tasks = store.list_scheduled_tasks().map_err(|e| e.to_string())?;
     added.extend((tasks.into_iter()).map(|t| format!("task: {} {}", t.title, t.prompt)));
     let steps = promise(&daemon)?;
-    let robin = (chat.0.lock().unwrap().drain(..))
+    let robin = (chat.sent.lock().unwrap().drain(..))
         .map(|(to, text)| {
             if to == CHAT {
                 text
@@ -440,12 +471,15 @@ fn main() -> ExitCode {
                     let does = if ticks { "ticks" } else { "leaves it" };
                     let model = format!("stand-in that {does}");
                     let ticked = AtomicUsize::new(2);
+                    let compared = Arc::new(AtomicBool::new(false));
                     table.round(moment.name, &model, &|| {
                         let id = Arc::new(Mutex::new(String::new()));
                         let then = Box::new(StandIn {
                             ticks,
                             id: Arc::clone(&id),
                             step: AtomicUsize::new(0),
+                            says: moment.says,
+                            compared: Arc::clone(&compared),
                         });
                         let played = play(moment, "synthetic", &model, then, &id)?;
                         ticked.store(usize::from(played.ticked.is_some()), Ordering::SeqCst);
@@ -453,6 +487,12 @@ fn main() -> ExitCode {
                     });
                     if ticked.into_inner() == usize::from(!ticks) {
                         table.wrong(format!("{}: the step shows the wrong end", moment.name));
+                    }
+                    if ticks && !compared.load(Ordering::SeqCst) {
+                        table.wrong(format!(
+                            "{}: the first tick wasn't held open with what Robin was told",
+                            moment.name
+                        ));
                     }
                 }
             }

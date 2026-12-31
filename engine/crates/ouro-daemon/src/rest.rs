@@ -425,7 +425,7 @@ impl Rest {
                     self.words_failed.store(true, Ordering::SeqCst);
                 }
                 Err(format!(
-                    "{e}. To hear them, rest without hanging up. To try your last words again, give hang_up alone. To hang up without them, pass hang_up_silently: true."
+                    "{e}. To hear them, choose no reply without hanging up. To try your last words again, give hang_up alone. To hang up without them, pass hang_up_silently: true."
                 ))
             }
         }
@@ -458,16 +458,16 @@ impl ToolExecutor for Rest {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let mut args = json!({"type":"object","additionalProperties":false,
         "properties":{
-            "reason":{"type":"string","description":"Why stay quiet, in a few words your other sessions see. For example: already answered, or they're off to bed."},
+            "reason":{"type":"string","description":"Why no final reply text is needed, in a few words your other sessions see. Already answered means they actually received it, not that you drafted or intend it. Lack of work approval does not answer a question. This field is private."},
             "react":{"type":"string","description":"Optional tapback, such as heart, thumbs_up or laugh. No text fallback."},
             "react_to":{"type":"string","description":"The message the tapback goes on, by its id. Left out, it is the turn's `message_id`, not one that arrived later."}
         }});
         let mut about = String::from(
-            "End the turn without a message. For when you are listening, someone else was asked, or the conversation is over. Calls beside it run first; if one fails or needs approval, or a message comes, the turn goes on so you can read it. Before you rest in a live conversation, ask whether it is alive, not only whether you owe an answer: with a friend, something you're curious about or want to tell them is reason enough to speak. If a heartbeat finds nothing surprising, rest rather than inventing work. An owed answer stays visible. Optionally react to a message on a supported chat (Friend trust).",
+            "For leaving no final text reply, for example when the answer has already reached them, you are listening, someone else was asked, or the conversation is over. This returns NO_REPLY, not an answer or completion report. A go is needed to build, not to answer a question. Your reason is private, not a reply, and drafting or intending an answer is not sending it. Calls beside it run first; if one fails or needs approval, or a message comes, the turn goes on so you can read it. Before you choose this in a live conversation, ask whether it is alive, not only whether you owe an answer: with a friend, something you're curious about or want to tell them is reason enough to speak. If a heartbeat finds nothing surprising, choose this rather than inventing work. Optionally react to a message on a supported chat (Friend trust).",
         );
         if self.call.is_some() {
             about.push_str(
-                " On this phone call, rest keeps the line open and listens, unless you hang up.",
+                " On this phone call, this choice keeps the line open and listens, unless you hang up.",
             );
             args["properties"]["hang_up"] = json!({"type":"string","description":"Ends this phone call. Give your last words, such as your goodbye: they hear all of it, then the line drops. A goodbye sent as a reply leaves the line open. Left out or blank, you stay on the line."});
             args["properties"]["hang_up_silently"] = json!({"type":"boolean","description":"true hangs up without another word, once they've heard what you're already saying; if they talk over that, the line stays open. For when your last words can't be spoken, or you've already said goodbye. Given with hang_up, your last words are tried first. Text you write beside this isn't said: put it in hang_up."});

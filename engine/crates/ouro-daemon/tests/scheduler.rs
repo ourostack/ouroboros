@@ -1264,17 +1264,22 @@ fn manual_heartbeat(low_disk: bool) {
     let mut inner = requests.iter().filter(|request| request.lane == "inner");
     let request = inner.next().expect("the manual heartbeat ran");
     assert!(inner.next().is_none(), "expected one heartbeat step");
-    assert!(request.tools.iter().any(|t| t.name == "rest"));
+    assert!(
+        request
+            .tools
+            .iter()
+            .any(|t| t.name == ouro_core::turn::QUIET_MODEL_TOOL)
+    );
     let context = request.messages.iter().find_map(turn_context_of).unwrap();
     if low_disk {
         assert!(
             context.contains("body: stretched") && context.contains("disk 8% free"),
             "{context}"
         );
-        assert!(!context.contains("call rest"), "{context}");
+        assert!(!context.contains("choose no reply"), "{context}");
     } else {
         assert!(
-            context.contains("body: steady") && context.contains("call rest"),
+            context.contains("body: steady") && context.contains("choose no reply"),
             "{context}"
         );
     }
@@ -1755,7 +1760,12 @@ fn a_scheduled_task_into_a_chat_sees_the_recent_exchange_there() {
         ),
         "{reminder}"
     );
-    assert!(reminder.contains("rest, saying so"), "{reminder}");
+    assert!(
+        reminder.contains(
+            "If that already covers this reminder, don't send it again: choose no reply, saying so."
+        ),
+        "{reminder}"
+    );
 }
 
 /// A person messages the agent on a sense.

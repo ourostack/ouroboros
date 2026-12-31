@@ -960,6 +960,23 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
         "WARNING",
     ];
     for desc in &descs {
+        if desc.name == "track_promise" {
+            for rule in [
+                "whole `words`, why, steps and owners",
+                "a `go` for exactly those steps",
+                "thinking aloud is `talking`",
+                "Delivery closes only with no steps left",
+                "Tell the requester where they asked",
+                "`ask` checks past answers",
+                "`decide` updates the same ask",
+                "`list` shows every open one",
+            ] {
+                assert!(
+                    desc.description.contains(rule),
+                    "missing scope rule: {rule}"
+                );
+            }
+        }
         // Facts the model needs, short enough to carry on every turn.
         assert!(
             !desc.description.is_empty() && desc.description.len() <= MAX_DESCRIPTION_CHARS,

@@ -130,7 +130,7 @@ fn open_messages(case: &Case, reply: &str, wrote: bool, saved: &[String]) -> Str
         )
     };
     format!(
-        "[{went} Before the turn ends, here is what it answers once more:\n{}\nSaved this turn: {saved}.\nIf a question there has no answer yet, {how}. If there is something for you to do or see to that is neither finished nor saved, save it with track_promise in their words. Thinking aloud, jokes, news and what they're doing themselves need nothing. If nothing is missing, call rest.]",
+        "[{went} Before the turn ends, here is what it answers once more:\n{}\nSaved this turn: {saved}.\nIf a question there has no answer yet, {how}. If there is something for you to do or see to that is neither finished nor saved, save it with track_promise in their words. Thinking aloud, jokes, news and what they're doing themselves need nothing. If nothing is missing, choose no reply.]",
         theirs.join("\n")
     )
 }
@@ -243,15 +243,19 @@ fn calls(r: &ModelResponse) -> Vec<(String, String)> {
         .collect()
 }
 
+fn quiet_name(name: &str) -> bool {
+    matches!(name, "rest" | "leave_without_reply")
+}
+
 fn rests(r: &ModelResponse) -> bool {
-    calls(r).iter().any(|(_, name)| name == "rest")
+    calls(r).iter().any(|(_, name)| quiet_name(name))
 }
 
 /// The step without its `rest`, when it makes other calls too.
 fn before_rest(r: &ModelResponse) -> Option<Vec<ContentBlock>> {
-    let others = calls(r).iter().any(|(_, name)| name != "rest");
+    let others = calls(r).iter().any(|(_, name)| !quiet_name(name));
     let keep =
-        |b: &&ContentBlock| !matches!(b, ContentBlock::ToolUse { name, .. } if name == "rest");
+        |b: &&ContentBlock| !matches!(b, ContentBlock::ToolUse { name, .. } if quiet_name(name));
     (rests(r) && others).then(|| r.blocks.iter().filter(keep).cloned().collect())
 }
 

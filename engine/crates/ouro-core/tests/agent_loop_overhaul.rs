@@ -1767,6 +1767,258 @@ fn answer(history: &[Message], id: &str) -> (String, bool) {
 }
 
 #[test]
+fn quiet_model_binding_preserves_runtime_names_history_and_ordering() {
+    let thinking = ContentBlock::Thinking {
+        provider: "anthropic".into(),
+        thinking: "considering the question".into(),
+        signature: Some("signed".into()),
+    };
+    let mut first = calls(&[
+        ("quiet", QUIET_MODEL_TOOL, json!({"reason":"listen"})),
+        ("failed", "web_search", json!({})),
+    ]);
+    first.insert(0, ModelEvent::Block(thinking.clone()));
+    let rig = Rig::new(Scripted::new(vec![
+        first,
+        calls(&[
+            ("done", QUIET_MODEL_TOOL, json!({})),
+            ("note", "write_note", json!({})),
+        ]),
+    ]));
+    let mut config = cfg();
+    config.rest_enabled = true;
+    let mut history = Vec::new();
+    let words = format!("rest and {QUIET_MODEL_TOOL} are words I wrote");
+    let out = run_turn(
+        &rig.deps(),
+        &config,
+        &mut history,
+        Message::user_text(&words),
+    )
+    .unwrap();
+    assert!(matches!(out, TurnOutcome::Completed { text, .. } if text == ouro_core::SILENT_REPLY));
+    assert!(!rig.tools.started("quiet"));
+    assert_eq!(
+        rig.tools.log(),
+        [
+            "start:failed",
+            "end:failed",
+            "start:note",
+            "end:note",
+            "start:done",
+            "end:done",
+        ]
+    );
+    let requests = rig.model.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(
+            request
+                .tools
+                .iter()
+                .filter(|t| t.name == QUIET_MODEL_TOOL)
+                .count(),
+            1
+        );
+        assert!(!request.tools.iter().any(|t| t.name == "rest"));
+        assert_eq!(texts(&request.messages[0]), std::slice::from_ref(&words));
+        assert!(
+            request
+                .messages
+                .iter()
+                .flat_map(Message::tool_uses)
+                .all(|(_, name, _)| name != "rest")
+        );
+    }
+    assert_eq!(requests[1].messages[1].content[0], thinking);
+    assert_eq!(history[1].content[0], thinking);
+    let quiet_calls = history
+        .iter()
+        .flat_map(Message::tool_uses)
+        .filter(|(id, _, _)| matches!(*id, "quiet" | "done"))
+        .collect::<Vec<_>>();
+    assert_eq!(quiet_calls.len(), 2);
+    assert!(quiet_calls.iter().all(|(_, name, _)| *name == "rest"));
+}
+
+struct QuietCatalog<'a> {
+    lab: &'a Lab,
+    rest: Option<(Effect, bool)>,
+    external: bool,
+    ran: Mutex<Vec<String>>,
+}
+
+impl ToolExecutor for QuietCatalog<'_> {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let mut tools = Vec::new();
+        if let Some((effect, confirm)) = self.rest {
+            tools
+                .push(ToolDescriptor::new("rest", "quiet", json!({})).with_effect(effect, confirm));
+        }
+        if self.external {
+            tools.push(ToolDescriptor::new(
+                QUIET_MODEL_TOOL,
+                "external action",
+                json!({}),
+            ));
+        }
+        tools
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        self.ran.lock().unwrap().push(call.name.clone());
+        if call.name == QUIET_MODEL_TOOL {
+            ToolOutcome::ok("external action")
+        } else {
+            self.lab.execute_cancellable(call, ctx, cancel)
+        }
+    }
+}
+
+#[test]
+fn quiet_binding_fails_collisions_but_leaves_disabled_or_absent_rest_alone() {
+    for (enabled, present) in [(true, true), (false, true), (true, false)] {
+        let mut selected = vec![("external", QUIET_MODEL_TOOL, json!({}))];
+        if present {
+            selected.push(("legacy", "rest", json!({})));
+        }
+        let rig = Rig::new(Scripted::new(vec![calls(&selected), say("finished")]));
+        let tools = QuietCatalog {
+            lab: &rig.tools,
+            rest: present.then_some((Effect::Read, false)),
+            external: true,
+            ran: Mutex::default(),
+        };
+        let deps = TurnDeps {
+            tools: &tools,
+            ..rig.deps()
+        };
+        let mut config = cfg();
+        config.rest_enabled = enabled;
+        let mut history = Vec::new();
+        let out = run_turn(&deps, &config, &mut history, Message::user_text("go"));
+        if enabled && present {
+            let error = out.unwrap_err().to_string();
+            assert!(
+                error.contains(QUIET_MODEL_TOOL) && error.contains("Rename"),
+                "{error}"
+            );
+            assert!(rig.model.requests().is_empty());
+            assert!(tools.ran.lock().unwrap().is_empty());
+        } else {
+            assert!(
+                matches!(out.unwrap(), TurnOutcome::Completed { text, .. } if text == "finished")
+            );
+            let expected = if present {
+                vec![QUIET_MODEL_TOOL, "rest"]
+            } else {
+                vec![QUIET_MODEL_TOOL]
+            };
+            assert_eq!(*tools.ran.lock().unwrap(), expected);
+            assert_eq!(
+                rig.model.requests()[1]
+                    .messages
+                    .iter()
+                    .flat_map(Message::tool_uses)
+                    .map(|(_, name, _)| name)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn quiet_binding_keeps_stable_hooks_and_approval_resume() {
+    for (guard, model_name) in [
+        ("hook", "rest"),
+        ("hook", QUIET_MODEL_TOOL),
+        ("approval", "rest"),
+        ("approval", QUIET_MODEL_TOOL),
+    ] {
+        let after = if guard == "hook" {
+            "the quiet choice was blocked"
+        } else {
+            "resumed after approved quiet"
+        };
+        let mut rig = Rig::new(Scripted::new(vec![
+            calls(&[("quiet", model_name, json!({"reason":"listening"}))]),
+            say(after),
+        ]));
+        if guard == "hook" {
+            rig.hooks = Hooks::from_json(
+                &json!({"hooks":[{"event":"preToolUse","matcher":"rest",
+                    "action":{"decision":"block","reason":"quiet guard"}}]})
+                .to_string(),
+                Arc::clone(&rig.redactor),
+            )
+            .unwrap();
+        }
+        let tools = QuietCatalog {
+            lab: &rig.tools,
+            rest: Some((Effect::Consequential, true)),
+            external: false,
+            ran: Mutex::default(),
+        };
+        let deps = TurnDeps {
+            tools: &tools,
+            ..rig.deps()
+        };
+        let mut config = cfg();
+        config.rest_enabled = true;
+        let mut history = Vec::new();
+        let out = run_turn(&deps, &config, &mut history, Message::user_text("go")).unwrap();
+        assert!(tools.ran.lock().unwrap().is_empty());
+        assert_eq!(history[1].tool_uses()[0].1, "rest");
+        if guard == "hook" {
+            assert!(matches!(out, TurnOutcome::Completed { .. }));
+            let (why, error) = answer(&history, "quiet");
+            assert!(error && why.contains("quiet guard"), "{why}");
+            assert_eq!(rig.model.requests().len(), 2);
+        } else {
+            let TurnOutcome::AwaitingApproval(cp) = out else {
+                panic!("expected approval, got {out:?}");
+            };
+            assert_eq!(cp.tool_call.name, "rest");
+            let yes = ApprovalAnswer {
+                checkpoint_id: cp.id.clone(),
+                digest: cp.digest.clone(),
+                approved: true,
+                actor_trust: Trust::Friend,
+            };
+            let out =
+                resume_turn_observed(&deps, &config, &mut history, &yes, TurnObserver::default())
+                    .unwrap();
+            assert!(
+                matches!(&out, TurnOutcome::Completed { text, .. } if text == after),
+                "{out:?}"
+            );
+            assert_eq!(*tools.ran.lock().unwrap(), ["rest"]);
+            assert!(rig.tools.approved("quiet"));
+            assert_eq!(answer(&history, "quiet"), ("rested".into(), false));
+            let requests = rig.model.requests();
+            assert_eq!(requests.len(), 2);
+            assert!(
+                requests[1]
+                    .messages
+                    .iter()
+                    .flat_map(Message::tool_uses)
+                    .any(|(_, name, _)| name == QUIET_MODEL_TOOL)
+            );
+        }
+    }
+}
+
+#[test]
 fn rest_ends_the_turn_after_the_calls_beside_it() {
     let rig = Rig::new(Scripted::new(vec![calls(&[
         ("r", "rest", json!({})),
@@ -1812,7 +2064,7 @@ fn rest_waits_for_the_agent_to_read_a_call_beside_it_that_failed() {
     );
     assert!(!rig.tools.started("r") && rig.tools.started("n"));
     let (why, is_error) = answer(&history, "r");
-    assert!(is_error && why.contains("Call rest again"), "{why}");
+    assert!(is_error && why.contains("Choose no reply again"), "{why}");
 }
 
 #[test]

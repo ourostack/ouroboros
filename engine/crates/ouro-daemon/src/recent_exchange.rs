@@ -733,7 +733,7 @@ fn alive(said: &[Said], now: u64) -> Option<String> {
         n => format!("; you stayed quiet after the {n} before this one"),
     };
     Some(format!(
-        "this conversation is alive: {theirs} from {who} and {yours} from you in the last hour{quiet}. Owing nothing doesn't finish it: if you're curious about something, disagree, or have something to tell them, say it. Rest when they're leaving or it has run its course."
+        "this conversation is alive: {theirs} from {who} and {yours} from you in the last hour{quiet}. Owing nothing doesn't finish it: if you're curious about something, disagree, or have something to tell them, say it. Choose no reply when they're leaving or it has run its course."
     ))
 }
 
