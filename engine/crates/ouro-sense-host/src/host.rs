@@ -28,8 +28,8 @@ use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
 use crate::relay::{self, Handed, Relayed};
 use crate::runner::{
-    ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, ReplyTo, ResumeReply, TurnReply,
-    TurnRequest, TurnRunner, Unplaced, is_already_claimed_approval_reply,
+    ApprovalDecision, ApprovalPrompt, FrictionNote, Hears, Omission, ReplyTo, ResumeReply,
+    TurnReply, TurnRequest, TurnRunner, Unplaced, is_already_claimed_approval_reply,
 };
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
