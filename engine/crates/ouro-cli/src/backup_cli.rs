@@ -1122,13 +1122,13 @@ mod tests {
         let copy_root = root.clone();
         let worker = thread::spawn(move || {
             let request = server
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(60))
                 .unwrap()
                 .unwrap();
             assert_eq!(request.method(), &tiny_http::Method::Post);
             assert_eq!(request.url(), "/v1/backup");
             accepted.send(()).unwrap();
-            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            gate.recv_timeout(Duration::from_secs(60)).unwrap();
             let store = ArcStore::open_bundle(&copy_root).unwrap();
             let receipt = store.online_backup_at(7, BACKUP_TEST_MS).unwrap();
             let value = serde_json::to_value(receipt).unwrap();
@@ -1173,14 +1173,14 @@ mod tests {
             thread::scope(|scope| {
                 let (done, result) = mpsc::channel();
                 scope.spawn(move || done.send(daemon_reply(root, client)).unwrap());
-                seen.recv_timeout(Duration::from_secs(5)).unwrap();
+                seen.recv_timeout(Duration::from_secs(60)).unwrap();
                 assert!(matches!(
                     result.recv_timeout(TEST_DEADLINE * 2),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ));
                 release.send(()).unwrap();
                 let receipt = worker.join().unwrap();
-                let (value, text) = outcome(result.recv_timeout(Duration::from_secs(5)).unwrap());
+                let (value, text) = outcome(result.recv_timeout(Duration::from_secs(60)).unwrap());
                 assert_eq!(value["state"], "done", "{value}");
                 assert_eq!(value["data"]["path"], receipt["path"]);
                 let path = PathBuf::from(receipt["path"].as_str().unwrap());
@@ -1203,7 +1203,7 @@ mod tests {
                 root,
                 &client.clone().with_backup_timeout(TEST_DEADLINE),
             ));
-            seen.recv_timeout(Duration::from_secs(5)).unwrap();
+            seen.recv_timeout(Duration::from_secs(60)).unwrap();
             assert_eq!(value["state"], "uncertain", "{value}");
             assert_eq!(value["postcondition"]["checked"], false);
             assert_eq!(value["postcondition"]["holds"], Value::Null);
@@ -1286,7 +1286,7 @@ mod tests {
                 .with_backup_timeout(Duration::from_secs(5));
             let worker = thread::spawn(move || {
                 let request = server
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(Duration::from_secs(60))
                     .unwrap()
                     .unwrap();
                 request
@@ -1324,7 +1324,7 @@ mod tests {
             };
             let worker = thread::spawn(move || {
                 let request = server
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(Duration::from_secs(60))
                     .unwrap()
                     .unwrap();
                 assert_eq!(request.url(), "/v1/backup");

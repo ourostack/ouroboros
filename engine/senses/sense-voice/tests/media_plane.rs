@@ -1483,7 +1483,7 @@ fn speech_model_readback(wait_for_stop_before_receipt: bool, retry_before_stop: 
         resume.send(()).unwrap();
     }
     assert!(recv_response(&host, 9, WAIT).is_ok());
-    assert!(caller.hear_within(3 * WAIT, |h| heard_mark(h, "cut:resp:trickle")));
+    assert!(caller.hear_within(WAIT, |h| heard_mark(h, "cut:resp:trickle")));
     assert_eq!(asked(), stopped_at + 1);
     assert_eq!(
         cloud.speech.lock().unwrap()[stopped_at]["input"],
@@ -1522,7 +1522,7 @@ fn speech_model_readback(wait_for_stop_before_receipt: bool, retry_before_stop: 
     let before = asked();
     let (unstick, stuck) = mpsc::channel();
     say(13, "stuck", "Hold on.", vec![Said::LateOutage(stuck)]);
-    assert!(caller.hear_within(2 * WAIT, |h| heard_mark(h, "resp:stuck")));
+    assert!(caller.hear_within(WAIT, |h| heard_mark(h, "resp:stuck")));
     assert_eq!(since(before), ["Hold on.", "Hold on."]);
     unstick.send(()).unwrap();
     caller.acknowledge_mark(&host);

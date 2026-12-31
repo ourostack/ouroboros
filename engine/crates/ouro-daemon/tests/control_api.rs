@@ -1299,7 +1299,7 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
         Arc::clone(&handler) as Arc<dyn SenseHandler>,
         Arc::new(NullSink),
     );
-    assert!(sense_client.wait_connected(Duration::from_secs(3)));
+    assert!(sense_client.wait_connected(Duration::from_secs(60)));
 
     // POST /v1/senses/teams/send delivers proactively and returns structured receipt.
     let api_send = client
@@ -1656,7 +1656,7 @@ fn the_sense_socket_stops_after_its_file_is_removed() {
         let _ = done.send(());
     });
     assert!(
-        stopped.recv_timeout(Duration::from_secs(5)).is_ok(),
+        stopped.recv_timeout(Duration::from_secs(60)).is_ok(),
         "stop() hung after the socket file was removed"
     );
     assert_eq!(

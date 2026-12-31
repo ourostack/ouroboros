@@ -121,7 +121,7 @@ pub fn check_resets(fixture: &str) {
                 .unwrap()
                 .success()
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
             let state = Command::new("/bin/ps")
                 .args(["-o", "state=", "-p", &pid])

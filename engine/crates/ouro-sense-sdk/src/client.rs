@@ -1003,7 +1003,8 @@ mod heartbeat_tests {
 
     #[test]
     fn a_wake_that_is_not_a_stop_does_not_bring_the_beat_forward() {
-        let (stop, beat) = waiting(Duration::from_secs(60));
+        // Far longer than `WAIT`, so only the stop can end it in time.
+        let (stop, beat) = waiting(Duration::from_secs(3600));
         // Wake the heartbeat again and again without stopping it, as a spurious wakeup would.
         let until = Instant::now() + Duration::from_millis(200);
         while Instant::now() < until {

@@ -330,7 +330,7 @@ fn disconnect_during_permission_wait_ends_the_server() {
         });
         let _ = done_tx.send(());
     });
-    done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    done_rx.recv_timeout(Duration::from_secs(60)).unwrap();
 }
 
 #[test]

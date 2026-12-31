@@ -251,7 +251,7 @@ fn a_dropped_connection_fails_what_waits_while_a_handler_is_busy() {
     let (host, connector) = MockHost::new("secret", Limits::default(), false);
     let (client, go, _handler) = start_busy(&host, &connector);
     std::thread::scope(|s| {
-        // The default request timeout is far longer than `T`.
+        // A request that timed out instead would answer `Timeout`.
         let (tell, told) = mpsc::channel();
         let sender = &client;
         s.spawn(move || tell.send(sender.send_inbound(&inbound("k1"))));
