@@ -214,12 +214,16 @@ impl ModelExecutor for Offered {
 #[test]
 fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them() {
     let w = world();
-    let offered = Offered::default();
-    w.daemon
-        .run_turn(&TurnRequest::new("cli", "hello"), &offered)
-        .unwrap();
-    let tools = offered.0.into_inner().unwrap();
+    let [friends, tools] = [Trust::Friend, Trust::Own].map(|trust| {
+        let offered = Offered::default();
+        let mut turn = TurnRequest::new("cli", "hello");
+        turn.trust = trust;
+        w.clock.advance(10);
+        w.daemon.run_turn(&turn, &offered).unwrap();
+        offered.0.into_inner().unwrap()
+    });
     for name in ["look_up", "track_promise", "arc_query", "desk_search"] {
+        assert!(friends.iter().all(|tool| tool.name != name), "{name}");
         let description = &tools
             .iter()
             .find(|tool| tool.name == name)
@@ -286,9 +290,10 @@ fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them
 fn a_guest_turn_answers_from_its_own_chat() {
     let w = world();
     let offered = Offered::default();
-    w.daemon
-        .run_turn(&TurnRequest::new(SAM, "hello"), &offered)
-        .unwrap();
+    // Asked of every tool there is, even one a guest isn't shown and has to name for itself.
+    let mut turn = TurnRequest::new(SAM, "hello");
+    turn.trust = Trust::Family;
+    w.daemon.run_turn(&turn, &offered).unwrap();
     let mut tools = offered.0.into_inner().unwrap();
     // These ask the internet, not the agent.
     tools.retain(|tool| !tool.name.starts_with("web_"));
