@@ -42,8 +42,8 @@ pub(crate) const FALLBACK_MS: u64 = 3 * 60 * 1000;
 // 1 min: coordinating session for #2979 12-22, fine next to the 15-minute window; guess, not
 // measured.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
-// 3 looks: Slugger 12-31, a daemon that misses three in a row is stuck and not just slow; guess, not
-// measured.
+// 3 looks: Slugger 12-31, a daemon that misses three in a row is stuck and not just slow, and a voice
+// sense is normally back within 30 s; guess, not measured.
 const SILENT_LOOKS: u32 = 3;
 // 60 looks: coordinating session for #2979 12-22, one hour, after which launchd starts the job
 // again, which also updates v1's `ouro` hourly; derived from that hour.
@@ -286,7 +286,8 @@ fn turns(status: &Value) -> Option<usize> {
 }
 
 /// How many live conversations a restart would end for good, by the senses' last heartbeats. `None`
-/// while the voice sense is between connections: a call goes on without the daemon.
+/// when the voice sense is on but not connected, or hasn't reported yet: a call goes on without the
+/// daemon.
 fn calls(status: &Value) -> Option<u64> {
     let mut live = 0;
     for sense in status["senses"]["senses"].as_array().into_iter().flatten() {
@@ -299,15 +300,40 @@ fn calls(status: &Value) -> Option<u64> {
     Some(live)
 }
 
+/// What a run remembers of the agents from one look to the next.
+#[derive(Clone, Default)]
+struct Seen {
+    /// How many looks in a row found each agent on its way back.
+    back: BTreeMap<String, u32>,
+    /// The agents on a phone call when their voice sense last said.
+    on_call: BTreeSet<String>,
+}
+
+impl Seen {
+    /// Notes what `status` says of calls, and answers whether `agent` is on one as far as anybody
+    /// knows. Only the voice sense saying so ends a call.
+    fn on_call(&mut self, agent: &str, status: &Value) -> bool {
+        match calls(status) {
+            Some(0) => {
+                self.on_call.remove(agent);
+            }
+            Some(_) => {
+                self.on_call.insert(agent.to_string());
+            }
+            None => {}
+        }
+        self.on_call.contains(agent)
+    }
+}
+
 /// The agents that run and those still not back after [`BACK_LOOKS`], when all can update now; or
 /// everything that holds them. Once the wait is `overdue`, only an agent that is on a live call,
-/// doesn't answer or is on its way back holds it. `back` counts the looks in a row that found each
-/// agent on its way back.
+/// doesn't answer or is on its way back holds it.
 fn at_lull(
     host: &dyn Host,
     agents: &[Agent],
     overdue: bool,
-    back: &mut BTreeMap<String, u32>,
+    seen: &mut Seen,
 ) -> Result<(Vec<Agent>, Vec<Agent>), String> {
     let now = host.now_ms();
     let mut holds = Vec::new();
@@ -321,14 +347,14 @@ fn at_lull(
             Live::Unsure(_) => false,
         };
         if coming_back {
-            let looks = back.entry(name.clone()).or_default();
+            let looks = seen.back.entry(name.clone()).or_default();
             *looks += 1;
             if *looks <= BACK_LOOKS {
                 holds.push(format!("{name} is restarting or not answering yet"));
                 continue;
             }
         } else if !matches!(live, Live::Unsure(_)) {
-            back.remove(name);
+            seen.back.remove(name);
         }
         let status = match live {
             Live::Down => {
@@ -345,9 +371,13 @@ fn at_lull(
         };
         running.push(agent.clone());
         // A turn goes on after the restart; a phone call would be cut off for good.
-        // A voice sense that isn't there may never come, so it holds only the restart, for a while.
-        if let Some(n) = calls(&status).filter(|n| *n > 0) {
-            holds.push(format!("{name} is on {n} live call(s)"));
+        // A voice sense that isn't there may never come, so with no call seen it holds only the
+        // restart, for a while.
+        if seen.on_call(name, &status) {
+            holds.push(match calls(&status) {
+                Some(n) => format!("{name} is on {n} live call(s)"),
+                None => format!("{name} was on a live call when its voice sense was last heard"),
+            });
         }
         match turns(&status) {
             Some(n) if n == 0 || overdue => {}
@@ -476,9 +506,10 @@ fn restart_one(
                 if status["engine"]["commit"].as_str().is_some_and(|on| on != commit))
     };
     let mut why = String::new();
+    let mut cut_turns = false;
     'restart: for again in [false, true] {
         let mut idle = false;
-        let (mut silent, mut on_call, mut cuts_turns) = (0, false, false);
+        let (mut silent, mut busy) = (0, false);
         let began = host.now_ms();
         for _ in 0..LOOKS {
             let over = cut || host.now_ms().saturating_sub(began) >= FALLBACK_MS;
@@ -486,20 +517,17 @@ fn restart_one(
                 Live::Down => true,
                 // A call can have started since the install.
                 Live::Up(status) => {
-                    let known = calls(&status);
-                    if let Some(n) = known {
-                        silent = 0;
-                        on_call = n > 0;
-                    } else {
-                        silent += 1;
-                    }
-                    cuts_turns = turns(&status) != Some(0);
-                    let no_call = !on_call && (known.is_some() || silent >= SILENT_LOOKS);
-                    no_call && (over || !cuts_turns)
+                    let on_call = watch.seen.on_call(&agent.name, &status);
+                    let known = calls(&status).is_some();
+                    silent = if known { 0 } else { silent + 1 };
+                    busy = turns(&status) != Some(0);
+                    let no_call = !on_call && (known || silent >= SILENT_LOOKS);
+                    no_call && (over || !busy)
                 }
                 // A busy Mac misses a look now and then, and a call may be on meanwhile.
                 Live::Unsure(_) => {
                     silent += 1;
+                    let on_call = watch.seen.on_call.contains(&agent.name);
                     cut && !on_call && silent >= SILENT_LOOKS
                 }
             };
@@ -519,7 +547,7 @@ fn restart_one(
                 busy: true,
                 ..halt(
                     0,
-                    if on_call {
+                    if watch.seen.on_call.contains(&agent.name) {
                         format!("{} was on a phone call for an hour", agent.name)
                     } else {
                         format!("{} could not be restarted for an hour", agent.name)
@@ -530,7 +558,11 @@ fn restart_one(
         if stopped() {
             return Ok(false);
         }
-        if let Err(e) = host.restart(agent) {
+        cut_turns |= busy;
+        let restarted = host.restart(agent);
+        // Whatever call there was is over.
+        watch.seen.on_call.remove(&agent.name);
+        if let Err(e) = restarted {
             if stopped() {
                 return Ok(false);
             }
@@ -553,7 +585,7 @@ fn restart_one(
             let lost: Vec<&String> = match &now {
                 Some(now) => before
                     .iter()
-                    .filter(|a| !now.contains(*a) && !(cuts_turns && *a == "work"))
+                    .filter(|a| !now.contains(*a) && !(cut_turns && *a == "work"))
                     .collect(),
                 None => before.iter().collect(),
             };
@@ -673,7 +705,7 @@ impl Priority {
 struct Watch {
     priority: Priority,
     failed: Option<Failure>,
-    back: BTreeMap<String, u32>,
+    seen: Seen,
     /// What it couldn't install, and when it may try again.
     tries: State,
     /// Each agent seen running well on a build, with that build's commit.
@@ -681,12 +713,12 @@ struct Watch {
 }
 
 impl Watch {
-    /// `back` counts the looks at the agents the job has waited out already.
-    fn new(failed: Option<Failure>, back: BTreeMap<String, u32>) -> Self {
+    /// `seen` is what the job knows of the agents already.
+    fn new(failed: Option<Failure>, seen: Seen) -> Self {
         Self {
             priority: Priority::new(),
             failed,
-            back,
+            seen,
             tries: State::default(),
             well: BTreeSet::new(),
         }
@@ -743,7 +775,7 @@ impl Watch {
         if let Some(tried) = tried.filter(|t| host.now_ms() < t.next_ms) {
             return Err(tried.why.clone());
         }
-        let ready = at_lull(host, agents, true, &mut self.back)?;
+        let ready = at_lull(host, agents, true, &mut self.seen)?;
         match begin(host, tag, Some(commit), agents, ready, true) {
             Ok(next) => {
                 self.tries = State::default();
@@ -772,7 +804,7 @@ fn holds(host: &dyn Host, agents: &[Agent]) -> Option<Done> {
 fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
     let mut state = host.state();
     let mut priority = Priority::new();
-    let mut back = BTreeMap::new();
+    let mut seen = Seen::default();
     // How many looks in a row found no newer release, and how many failed.
     let (mut missing, mut offline) = (0, 0);
     let mut look = 1;
@@ -862,7 +894,7 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
                     Done::Failed(tried.why)
                 };
             }
-            let ready = match at_lull(host, &agents, cut, &mut back) {
+            let ready = match at_lull(host, &agents, cut, &mut seen) {
                 Ok(ready) => ready,
                 Err(why) => {
                     let why = match priority {
@@ -873,7 +905,7 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
                     break 'look Done::Waiting(format!("{tag} waits for a lull: {why}"));
                 }
             };
-            let watch = Watch::new(state.failed.clone(), back.clone());
+            let watch = Watch::new(state.failed.clone(), seen.clone());
             let done = match begin(host, &tag, priority_commit, &agents, ready, cut) {
                 Ok(next) => move_onto(host, state, next, watch),
                 Err(done) => done,
@@ -1823,8 +1855,10 @@ mod tests {
         turn_after_install: bool,
         /// The minutes at which the first agent doesn't answer once the new build is installed.
         no_answer: std::ops::Range<u64>,
-        /// The minutes at which its voice sense is between connections then.
+        /// The minutes at which its voice sense is between connections.
         no_voice: std::ops::Range<u64>,
+        /// Whether doctor's `work` line is red once the new build is installed.
+        work_turns_red: bool,
         /// How long the first agent is on a call that starts with the install.
         call_after_install: u64,
         /// Whether a second agent starts a turn once the new build is installed, and the first
@@ -1901,6 +1935,7 @@ mod tests {
                 turn_after_install: false,
                 no_answer: 0..0,
                 no_voice: 0..0,
+                work_turns_red: false,
                 call_after_install: 0,
                 busy_neighbour: false,
                 on_call: false,
@@ -2009,8 +2044,7 @@ mod tests {
             if *self.installed.borrow() != OLD && self.no_answer.contains(&self.minute()) {
                 return Live::Unsure("timed out".into());
             }
-            let connected =
-                *self.installed.borrow() == OLD || !self.no_voice.contains(&self.minute());
+            let connected = !self.no_voice.contains(&self.minute());
             let mut status = json!({"active_turns": vec![json!({}); self.turns.borrow()[0]],
                 "senses": {"senses": [{"id": "voice", "enabled": true, "connected": connected,
                     "health": {"live": usize::from(self.now.get() < self.call_until.get())}}]}});
@@ -2167,6 +2201,7 @@ mod tests {
             }
             let mut lines = vec![
                 ("lanes".into(), !bad),
+                ("work".into(), !(new && self.work_turns_red)),
                 ("teams".into(), !senses_down),
                 ("copies".into(), false),
                 (
@@ -2893,6 +2928,41 @@ mod tests {
             world.no_voice = away.clone();
             assert_eq!(run(&world), onto(NEW), "{away:?}");
             assert_eq!(world.minute(), at, "{away:?}");
+        }
+    }
+
+    #[test]
+    fn a_call_seen_earlier_still_counts_while_the_voice_sense_is_away() {
+        // Seen while the release waited, and away when the wait was over.
+        for urgent in [None, Some(NEW)] {
+            let mut world = World::new(true);
+            world.urgent = urgent;
+            world.may_cut = true;
+            world.call_until.set(world.now.get() + 20 * MIN);
+            world.no_voice = 2..12;
+            assert_eq!(run(&world), onto(NEW), "{urgent:?}");
+            assert_eq!(world.installed_at.get(), 20, "{urgent:?}");
+        }
+
+        // Seen while a restart waited, and away when an urgent release came out.
+        let mut world = World::new(true);
+        world.looks = vec![(0, Ok(Some(NEW))), (6, Ok(Some(NEWER)))];
+        world.urgent = Some(NEWER);
+        world.call_after_install = 20 * MIN;
+        world.no_voice = 5..12;
+        assert_eq!(run(&world), onto(NEW));
+        assert_eq!(world.minute(), 20);
+    }
+
+    #[test]
+    fn a_red_work_line_counts_unless_the_restart_cut_a_turn_off() {
+        for turn in [true, false] {
+            let mut world = World::new(true);
+            world.may_cut = true;
+            world.work_turns_red = true;
+            world.turn_after_install = turn;
+            let done = run(&world);
+            assert_eq!(done == onto(NEW), turn, "{done:?}");
         }
     }
 
