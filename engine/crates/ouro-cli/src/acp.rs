@@ -641,7 +641,7 @@ mod tests {
     use ouro_daemon::{DaemonError, SyntheticModel};
     use std::io::{BufRead, BufReader};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     /// How long the test's editor waits for its next line before calling the driver stuck. It
@@ -695,8 +695,9 @@ mod tests {
     /// Replies "Hel", "lo ", "there." in pieces. Told to `wait`, it writes "Working on it" and
     /// then waits until the turn is cancelled, for longer than the editor would. Told to `fail`,
     /// it rejects the request. Told to `look`, it says so and calls `read_balance`, then finds
-    /// the provider down.
-    struct Pieces;
+    /// the provider down. It notes when a cancel stopped its wait.
+    #[derive(Default)]
+    struct Pieces(Arc<AtomicBool>);
 
     impl ModelExecutor for Pieces {
         fn complete(
@@ -751,6 +752,7 @@ mod tests {
                 return Ok(Box::new(pieces.into_iter().chain(end)));
             }
             let cancel = cancel.clone();
+            let stopped = Arc::clone(&self.0);
             let wait = std::iter::once_with(move || {
                 let deadline = Instant::now() + STUCK * 2;
                 while !cancel.is_cancelled() {
@@ -759,6 +761,7 @@ mod tests {
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
+                stopped.store(true, Ordering::SeqCst);
                 Err(ModelError::Cancelled)
             });
             Ok(Box::new(std::iter::once(text("Working on it")).chain(wait)))
@@ -969,7 +972,7 @@ mod tests {
     #[test]
     fn text_streams_in_pieces_and_is_not_repeated_at_the_end() {
         let dir = tempfile::tempdir().unwrap();
-        with_editor(&driver_in(dir.path(), Pieces), |editor| {
+        with_editor(&driver_in(dir.path(), Pieces::default()), |editor| {
             let id = editor.prompt("hi");
             let (done, updates) = editor.until(id);
             assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
@@ -980,7 +983,9 @@ mod tests {
     #[test]
     fn cancel_stops_the_running_turn_and_answers_cancelled() {
         let dir = tempfile::tempdir().unwrap();
-        with_editor(&driver_in(dir.path(), Pieces), |editor| {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let model = Pieces(Arc::clone(&stopped));
+        with_editor(&driver_in(dir.path(), model), |editor| {
             let id = editor.prompt("wait for a long job");
             let first = editor.recv();
             assert_eq!(
@@ -990,9 +995,9 @@ mod tests {
             let session = editor.session.clone();
             editor.send(json!({"jsonrpc": "2.0", "method": "session/cancel",
                 "params": {"sessionId": session}}));
-            // A model that isn't stopped outlasts the editor's wait, or says no cancel came.
             let (done, after) = editor.until(id);
             assert_eq!(done["result"]["stopReason"], "cancelled", "{done}");
+            assert!(stopped.load(Ordering::SeqCst), "the model was stopped");
             assert!(
                 texts(&after).is_empty(),
                 "nothing is sent after the cancel: {after:?}"
@@ -1168,7 +1173,7 @@ mod tests {
     #[test]
     fn a_turn_that_cannot_run_says_why() {
         let dir = tempfile::tempdir().unwrap();
-        let driver = driver_in(dir.path(), Pieces);
+        let driver = driver_in(dir.path(), Pieces::default());
         with_editor(&driver, |editor| {
             let id = editor.prompt("fail please");
             let (done, updates) = editor.until(id);
@@ -1183,7 +1188,11 @@ mod tests {
     #[test]
     fn a_turn_that_fails_partway_keeps_its_prompt() {
         let dir = tempfile::tempdir().unwrap();
-        let driver = wired_in(dir.path(), Pieces, &Arc::new(AtomicUsize::new(0)));
+        let driver = wired_in(
+            dir.path(),
+            Pieces::default(),
+            &Arc::new(AtomicUsize::new(0)),
+        );
         with_editor(&driver, |editor| {
             let id = editor.prompt("look up my balance");
             let (done, updates) = editor.until(id);
