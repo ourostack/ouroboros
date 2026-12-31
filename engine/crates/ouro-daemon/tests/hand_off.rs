@@ -1519,7 +1519,7 @@ fn a_job_nobody_answers_in_time_is_told_of_as_stopped() {
     w.settle();
     let sent = w.sent();
     assert_eq!(sent.len(), 2, "{sent:#?}");
-    for part in ["It stopped early: nobody approved", "in time"] {
+    for part in ["It stopped early: the time for a yes ran out", "could run"] {
         assert!(sent[1].contains(part), "{part}: {}", sent[1]);
     }
 }
@@ -1638,7 +1638,7 @@ fn one_that_fails_after_a_yes_is_not_said_to_have_had_none() {
     w.clock.advance(20 * MINUTE);
     w.settle();
     let sent = w.sent();
-    let none_came = "nobody approved what it asked for in time";
+    let none_came = "the time for a yes ran out";
     assert!(sent.last().unwrap().contains(none_came), "{sent:#?}");
     w.say(&id, "Ask again");
     w.settle();

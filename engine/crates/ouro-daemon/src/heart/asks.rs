@@ -525,10 +525,16 @@ fn go_on(
                  again if it ran or may have."
             )
         }
-        Some(answer) if answer.approved && dropped(arc, checkpoint_id)? => format!(
-            "[A person approved {what}, but it didn't run: this session had moved on by then.]\nGo \
-             on with the job from there. If it still needs that, ask for it again."
-        ),
+        Some(answer) if dropped(arc, checkpoint_id)? => match answer.approved {
+            true => format!(
+                "[A person approved {what}, but it didn't run: this session had moved on by \
+                 then.]\nGo on with the job from there. If it still needs that, ask for it again."
+            ),
+            false => format!(
+                "[A person denied {what}, so it didn't run.]\nFinish the job without it. Don't ask \
+                 for it again."
+            ),
+        },
         answer => {
             let why = match (answer, attempted(arc, checkpoint_id)) {
                 (Some(_), _) => "The answer came too late to use",
