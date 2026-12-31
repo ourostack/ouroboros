@@ -24,7 +24,7 @@ const RETRY_AWAY_MS: u64 = 1_000;
 const RETRY_BUSY_MS: u64 = 5_000;
 /// How long files that can't be fetched for now are asked for again before the message goes
 /// without them. Set by the agent that wrote this on 2026-12-31: a machine that has just started
-/// has its network by then, and the person hears back within about a minute. A guess.
+/// has its network by then. A guess.
 const FETCH_FOR_MS: u64 = 60_000;
 /// How often a message may hit a bug here before it is left for the next start.
 const MOST_PANICS: u32 = 3;
@@ -363,13 +363,15 @@ impl Worker {
 
     /// Fetches the message's files, or tries once to hand it to the host. It goes back to wait
     /// unless the host has it or never will.
-    fn step(&self, message: Message) {
+    fn step(&self, mut message: Message) {
         let is_here = |p: &InboundParams| {
             let mut paths = p.attachments.iter().filter_map(|a| a.path.as_deref());
             paths.all(|path| Path::new(path).is_file())
         };
         let ready = message.ready.as_ref();
         let Some(params) = ready.filter(|p| message.activity.is_empty() || is_here(p)) else {
+            // Never fetched, or a copy is gone.
+            message.ready = None;
             return self.fetch(message);
         };
         let limit_ms = match self.send(params) {

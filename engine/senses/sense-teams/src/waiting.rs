@@ -56,7 +56,7 @@ pub(crate) struct Message {
     #[serde(skip)]
     pub since_ms: Option<u64>,
     /// The files fetched so far, by their place in the message.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fetched: BTreeMap<usize, AttachmentRef>,
     /// How often trying it hit a bug here.
     #[serde(skip)]
@@ -85,7 +85,10 @@ struct State {
 enum Next {
     Try(Box<Message>),
     Wait(u64),
-    /// Nothing waits that another worker doesn't already have or won't come to.
+    /// What waits can't go before something changes.
+    Blocked,
+    /// Another worker has each message there is. Only then may a worker end, so there are always
+    /// as many as there are messages, up to the most there may be.
     Done,
 }
 
@@ -110,7 +113,6 @@ impl State {
             if ready && !lines.insert(w.message.line.clone()) || w.taken {
                 continue;
             }
-            // When there is no room, a worker busy now comes to it once it is done.
             let of_one = fetches_of.get(&w.message.line).copied().unwrap_or(0);
             let room = match ready {
                 true => sends < SENDS,
@@ -128,7 +130,11 @@ impl State {
                 return Next::Try(Box::new(w.message.clone()));
             }
         }
-        soonest.map_or(Next::Done, Next::Wait)
+        match soonest {
+            Some(ms) => Next::Wait(ms),
+            None if self.messages.iter().all(|w| w.taken) => Next::Done,
+            None => Next::Blocked,
+        }
     }
 
     /// Whether it has waited long enough to say so, the first time it has.
@@ -175,7 +181,8 @@ impl WaitingRoom {
             Ok(files) => {
                 for path in files.flatten().map(|f| f.path()) {
                     if path.extension().is_none_or(|e| e != "json") {
-                        // Half of a write a stopped process never finished: Teams got no 200.
+                        // Half of a write a stopped process never finished. What it was to replace, if
+                        // anything, is still whole.
                         let _ = std::fs::remove_file(&path);
                         continue;
                     }
@@ -315,6 +322,10 @@ impl WaitingRoom {
                     state.workers -= 1;
                     return None;
                 }
+                Next::Blocked => {
+                    let waited = self.changed.wait(state);
+                    state = waited.unwrap_or_else(PoisonError::into_inner);
+                }
                 Next::Wait(ms) => {
                     let waited = self.changed.wait_timeout(state, Duration::from_millis(ms));
                     state = waited.unwrap_or_else(PoisonError::into_inner).0;
@@ -386,7 +397,7 @@ mod tests {
                     assert!(ms <= 5_000, "still soon after the host is back");
                     now += ms;
                 }
-                Next::Done => panic!("given up after {tries} tries"),
+                end => panic!("{end:?} after {tries} tries"),
             }
         }
         assert!(tries > 10_000, "{tries}");
@@ -402,7 +413,7 @@ mod tests {
         }
         assert_eq!(tried(&mut state, 0).as_deref(), Some("a1"));
         assert_eq!(tried(&mut state, 0).as_deref(), Some("b1"));
-        assert_eq!(state.next(0), Next::Done, "a2 goes after a1");
+        assert_eq!(state.next(0), Next::Blocked, "a2 goes after a1");
         let a1 = state.messages[0].message.clone();
         state.put_back(&a1, 0, 5_000);
         assert_eq!(state.next(0), Next::Wait(FIRST_WAIT_MS));
@@ -439,6 +450,7 @@ mod tests {
         }
         let more = std::iter::from_fn(|| tried(&mut state, 0)).count();
         assert_eq!(more, FETCHES - 6);
+        assert_eq!(state.next(0), Next::Blocked, "a worker stays for the rest");
         // One that is done makes room for the next.
         state.messages.retain(|w| w.message.key != "one0");
         assert_eq!(tried(&mut state, 0).as_deref(), Some("one4"));

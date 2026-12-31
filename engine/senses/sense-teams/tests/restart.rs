@@ -372,6 +372,34 @@ fn a_file_that_cannot_be_fetched_for_now_is_asked_for_again() {
     assert_eq!(taken[0].transport_meta.get("attachment_errors"), None);
 }
 
+#[test]
+fn a_file_fetched_once_is_not_fetched_again_for_the_sake_of_another() {
+    let staging = tempfile::tempdir().unwrap();
+    let fake = Fake::start();
+    fake.serve_file("/plan.txt", b"synthetic plan");
+    fake.serve_file("/other.txt", b"another");
+    fake.fail_next_get(200);
+    fake.fail_next_get(503);
+    let sink = Arc::new(Sink::default());
+    let hook = webhook(staging.path(), &sink);
+    let mut act = with_file(&fake, "f1", "read these");
+    let mut other = act["attachments"][0].clone();
+    other["name"] = json!("other.txt");
+    other["content"]["downloadUrl"] = json!(format!("{}/other.txt", fake.url));
+    act["attachments"].as_array_mut().unwrap().push(other);
+    assert_eq!(post(&hook, &act), 200);
+    let taken = sink.exactly(1);
+    let names: Vec<_> = taken[0]
+        .attachments
+        .iter()
+        .map(|a| a.name.as_deref())
+        .collect();
+    assert_eq!(names, [Some("plan.txt"), Some("other.txt")]);
+    let asked = fake.requests.lock().unwrap();
+    let paths: Vec<_> = asked.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["/plan.txt", "/other.txt", "/other.txt"]);
+}
+
 /// Half an emoji in a field nobody reads is no reason to lose the message.
 #[test]
 fn a_message_with_odd_json_still_arrives() {

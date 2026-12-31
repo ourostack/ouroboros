@@ -73,7 +73,7 @@ impl<'a> ChildCalls<'a> {
                     ..
                 } => {
                     // Some providers use an id again at each step, also for a call that only reads.
-                    let mut calls = self.calls.iter_mut().rev();
+                    let mut calls = self.calls.iter_mut();
                     let open = |c: &&mut Call| c.outcome.is_none() && c.id == *tool_use_id;
                     if let Some(call) = calls.find(open) {
                         call.outcome = Some(match is_error {
