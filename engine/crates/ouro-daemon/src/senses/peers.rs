@@ -1015,7 +1015,7 @@ pub fn unread_scope(area: &str, id: Option<&str>, ok: bool) -> String {
 }
 
 /// Whether `part`, a problem or a scope, lies in `scope`.
-fn within(part: &str, scope: &str) -> bool {
+pub fn covers(scope: &str, part: &str) -> bool {
     part.strip_prefix(scope)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
 }
@@ -1028,7 +1028,7 @@ fn last_read(
 ) -> Option<u64> {
     unread
         .iter()
-        .filter(|(scope, _)| within(what, scope))
+        .filter(|(scope, _)| covers(scope, what))
         .map(|(_, at)| *at)
         .min()
         .unwrap_or(read_ms)
@@ -1049,7 +1049,7 @@ fn still_unread(
         .collect();
     let narrower: Vec<_> = before
         .iter()
-        .filter(|(part, _)| now.keys().any(|scope| within(part, scope)))
+        .filter(|(part, _)| now.keys().any(|scope| covers(scope, part)))
         .collect();
     for (part, at) in narrower {
         now.entry(part.clone()).or_insert(*at);
@@ -1382,6 +1382,12 @@ pub fn turned_red(seen: &mut Doctor, lines: &[Value], owners: &Value, now_ms: u6
         .collect()
 }
 
+/// When `key` was last read, if one of the `unread` entries covers it.
+fn last_read(unread: &BTreeMap<String, Option<u64>>, key: &str) -> Option<Option<u64>> {
+    let found = unread.iter().find(|(entry, _)| covers(entry, key));
+    found.map(|(_, at)| *at)
+}
+
 fn red_notices(
     seen: &mut Doctor,
     lines: &[Value],
@@ -1554,8 +1560,7 @@ fn red_notices(
     let named = lines.iter().filter_map(|l| l["unasked"].as_array());
     for area in named.flatten().filter_map(Value::as_str) {
         scopes.push(area.to_string());
-        let prefix = format!("{area}:");
-        kept(&|k| k.starts_with(&prefix));
+        kept(&|k| covers(area, k));
     }
     for line in lines.iter().filter(|l| l["unread"] == true) {
         let (area, id) = (
@@ -3034,6 +3039,17 @@ mod tests {
         );
         turned_red(&mut seen, &[], 0);
         assert_eq!(turned_red(&mut seen, &red, 0).len(), 1, "it had cleared");
+
+        // Only the problem it names, when it names one.
+        let red = ["refused", "ends"]
+            .map(|problem| json!({"area": "copilot", "ok": false, "says": "", "problem": problem}));
+        let down = [
+            json!({"area": "daemon", "ok": true, "says": "", "unread": true,
+            "unasked": ["copilot: refused"]}),
+        ];
+        assert_eq!(turned_red(&mut seen, &red, 0).len(), 2);
+        turned_red(&mut seen, &down, 0);
+        assert_eq!(turned_red(&mut seen, &red, 0).len(), 1, "only `ends` had");
     }
 
     #[test]
