@@ -32,6 +32,38 @@ pub enum LinkError {
 }
 
 impl LinkError {
+    pub(crate) fn delivery_unconfirmed(&self) -> bool {
+        match self {
+            Self::BeforeWrite => false,
+            Self::Timeout | Self::Disconnected => true,
+            Self::Rejected(r) => {
+                let data = r.data.as_ref();
+                if r.code == code::UNCONFIRMED
+                    || data.is_some_and(|d| d["may_have_arrived"] == true || d["partial"] == true)
+                {
+                    return true;
+                }
+                ![
+                    code::PARSE_ERROR,
+                    code::INVALID_REQUEST,
+                    code::METHOD_NOT_FOUND,
+                    code::INVALID_PARAMS,
+                    code::UNAUTHENTICATED,
+                    code::FORBIDDEN,
+                    code::REPLAY,
+                    code::UNSUPPORTED,
+                    code::TERMINAL,
+                ]
+                .contains(&r.code)
+                    && !data.is_some_and(|d| {
+                        d["verdict"] == "refused"
+                            || d["may_have_arrived"] == false
+                            || d["nothing_sent"] == true
+                    })
+            }
+        }
+    }
+
     pub(crate) fn imessage_refused(&self) -> bool {
         // `not_sent` on older senses describes just the last post, not the batch.
         matches!(self, Self::Rejected(r) if r.code != code::UNCONFIRMED
@@ -362,7 +394,7 @@ impl SenseLink {
                 {
                     return Err(LinkError::Rejected(RpcError::new(
                         code::UNCONFIRMED,
-                        "the iMessage sense is busy",
+                        format!("the {} sense is busy", self.sense_id),
                     )));
                 }
                 pending.insert(id, PendingRequest { tx, on_ok });
@@ -425,6 +457,42 @@ impl SenseLink {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_timeout_is_uncertain_but_an_explicit_refusal_is_not() {
+        assert!(LinkError::Timeout.delivery_unconfirmed());
+        assert!(LinkError::Disconnected.delivery_unconfirmed());
+        assert!(!LinkError::BeforeWrite.delivery_unconfirmed());
+        for (code, data, uncertain) in [
+            (code::UNCONFIRMED, None, true),
+            (code::INTERNAL_ERROR, None, true),
+            (code::RETRYABLE, None, true),
+            (
+                code::RETRYABLE,
+                Some(json!({"may_have_arrived":true})),
+                true,
+            ),
+            (
+                code::RETRYABLE,
+                Some(json!({"may_have_arrived":false})),
+                false,
+            ),
+            (code::RETRYABLE, Some(json!({"verdict":"refused"})), false),
+            (code::TERMINAL, None, false),
+            (code::UNSUPPORTED, None, false),
+            (code::FORBIDDEN, None, false),
+            (code::INVALID_PARAMS, None, false),
+            (
+                code::RETRYABLE,
+                Some(json!({"nothing_sent":true, "partial":true})),
+                true,
+            ),
+        ] {
+            let mut error = RpcError::new(code, "synthetic outcome");
+            error.data = data;
+            assert_eq!(LinkError::Rejected(error).delivery_unconfirmed(), uncertain);
+        }
+    }
 
     #[test]
     fn a_receipt_check_rechecks_admission_at_dispatch_after_a_concurrent_upload()
