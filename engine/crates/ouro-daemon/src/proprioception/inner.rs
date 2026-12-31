@@ -224,7 +224,7 @@ fn read_body(
     let running = active.iter().filter(|t| t.session_id != session).count()
         + arc.list_jobs(Some(JobStatus::Running))?.len();
     let day_ago = now.saturating_sub(24 * HOUR_MS);
-    let (abandoned, unknown) = arc.failing_counts(day_ago)?;
+    let (abandoned, unknown) = arc.failures_since(day_ago)?;
     let chats = arc.owed_inbound(now.saturating_sub(OWED_WINDOW_MS))?;
     let streaks = fix::streaks(arc, root, &chats)?;
     let heartbeat = session == "habit:heartbeat";
@@ -302,7 +302,7 @@ fn sign_ins_ending(root: &Path, now: u64) -> Vec<(String, u64, &'static str)> {
 struct Reading {
     running: usize,
     abandoned: u64,
-    unknown: u64,
+    unknown: Vec<ouro_arc::UnconfirmedSend>,
     chats: Vec<OwedChat>,
     streaks: Vec<fix::Streak>,
     /// When each promise is due, its kind and id, and why nothing is set to keep it.
@@ -516,6 +516,24 @@ impl Reading {
         last.open = open;
         if last.at.is_none_or(|at| now > at) {
             last.at = Some(now);
+            let count = unknown.len() as u64;
+            if let Some((raised, usual)) = last.unknown.rise(count) {
+                let summary = format!("{count} unconfirmed sends in 24h");
+                let mut warning = format!(
+                    "{summary} (usual {usual}) — check each chat with peek_session before sending again:"
+                );
+                for send in unknown {
+                    let recipient = send
+                        .recipient
+                        .as_deref()
+                        .unwrap_or("recipient not recorded");
+                    let recipient =
+                        neutralize_turn_context_tags(recipient).replace(['\n', '\r'], " ");
+                    let reason = label(send.reason.as_deref().unwrap_or("no delivery receipt"));
+                    warning.push_str(&format!("\n  - {recipient}: {reason}"));
+                }
+                changes.add("failing", raised, summary, warning);
+            }
             for (level, n, kind, what, action) in [
                 (
                     &mut last.abandoned,
@@ -523,13 +541,6 @@ impl Reading {
                     "failing",
                     "abandoned turns in 24h",
                     "inspect turn_attempts with arc_query",
-                ),
-                (
-                    &mut last.unknown,
-                    unknown,
-                    "failing",
-                    "unconfirmed sends in 24h",
-                    "check side_effect_journal with arc_query before retrying",
                 ),
                 (
                     &mut last.running,
@@ -629,6 +640,80 @@ mod tests {
         let arc = ArcStore::open(&root.join("body.db")).unwrap();
         assert_eq!(arc.counter("inner.noticed.disk").unwrap(), 3);
         assert_eq!(arc.counter("inner.noticed.token").unwrap(), 2);
+    }
+
+    #[test]
+    fn an_unconfirmed_send_warning_pairs_each_chat_with_its_reason_and_omits_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open(&dir.path().join("body.db")).unwrap();
+        let read = |now| body_at(&arc, dir.path(), now);
+        let long_chat = "garden".repeat(20);
+        for (key, transport, chat, thread, why) in [
+            (
+                "a",
+                "imessage",
+                "orchard",
+                "ignored",
+                "sense did not answer in time",
+            ),
+            (
+                "b",
+                "telegram",
+                &long_chat,
+                "topic1",
+                "reply lost\non disconnect",
+            ),
+            ("c", "imessage", "kitchen", "ignored", "helper offline"),
+            ("d", "telegram", &long_chat, "topic2", "no response"),
+        ] {
+            let payload = json!({
+                "transport":transport, "conversation_id":chat, "thread_id":thread, "text":"private message"
+            });
+            arc.begin_side_effect_with_payload(&blind(key), &payload, None, 1)
+                .unwrap();
+            if key == "c" {
+                assert!(arc.record_failed_send(key, Some(1), why, 2).unwrap());
+            } else {
+                arc.unconfirmed_send(key, why, false, 2).unwrap();
+            }
+        }
+        for action in ["voice_call", "sense.reaction"] {
+            arc.begin_side_effect(
+                &ouro_arc::SideEffectAttempt {
+                    action,
+                    ..blind(action)
+                },
+                1,
+            )
+            .unwrap();
+            arc.quarantine_side_effect(action, 2).unwrap();
+        }
+        assert!(!read(3).contains("unconfirmed sends"));
+        let body = read(4);
+        assert!(body.contains("3 unconfirmed sends in 24h"), "{body}");
+        for (chat, why) in [
+            (
+                String::from("imessage:orchard"),
+                "sense did not answer in time",
+            ),
+            (
+                format!("telegram:{long_chat}#topic1"),
+                "reply lost on disconnect",
+            ),
+            (format!("telegram:{long_chat}#topic2"), "no response"),
+        ] {
+            assert!(
+                body.lines()
+                    .any(|line| line.contains(&format!("{chat}: {why}"))),
+                "{body}"
+            );
+        }
+        assert!(
+            !body.contains("kitchen") && !body.contains("private message"),
+            "{body}"
+        );
+        assert!(!read(5).contains("unconfirmed sends"));
+        eprintln!("{body}");
     }
 
     /// A store whose send under each of `keys` became unknown at 1, then read by the agent's body

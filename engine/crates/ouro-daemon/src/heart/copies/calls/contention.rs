@@ -91,6 +91,7 @@ impl Remote {
                     left_ms,
                     said,
                 },
+                None,
             )
             .unwrap();
     }
@@ -149,6 +150,7 @@ fn answer_reads_are_isolated_and_replace_changed_or_deleted_refs() {
                 left_ms: call.left_ms,
                 said: Ok("other machine".into()),
             },
+            None,
         )
         .unwrap();
     assert_eq!(remote.copy.answer_to(&call), None);
@@ -201,12 +203,7 @@ fn failed_answer_reads_do_not_return_stale_success_and_can_recover() {
         &remote.copy.place.bundle,
         &["config", "remote.origin.receivepack", "false"],
     );
-    assert!(
-        remote
-            .copy
-            .leave("refs/ouro/calls/there/failed", &call)
-            .is_err()
-    );
+    assert!(remote.copy.leave_call(&call).is_err());
 }
 
 #[test]
@@ -217,10 +214,7 @@ fn concurrent_writers_preserve_every_call_and_answer_once() {
             let remote = &remote;
             scope.spawn(move || {
                 let call = remote.call(n);
-                remote
-                    .copy
-                    .leave(&format!("{CALLS}{}/{}", call.to, call.id), &call)
-                    .unwrap();
+                remote.copy.leave_call(&call).unwrap();
                 remote.answer(&call, &call.id);
             });
         }
@@ -378,10 +372,7 @@ fn eight_waiting_calls_share_a_three_second_read_and_do_not_hold_up_writes() {
         remote.fetching();
         let began = Instant::now();
         let new = remote.call(8);
-        remote
-            .copy
-            .leave(&format!("{CALLS}{}/{}", new.to, new.id), &new)
-            .unwrap();
+        remote.copy.leave_call(&new).unwrap();
         remote.answer(&new, "new reply");
         let writes = began.elapsed();
         (
@@ -423,10 +414,7 @@ fn slow_pushes_do_not_serialize_writers_or_hold_up_a_read() {
     let call = alone.call(0);
     alone.slow_pushes();
     let began = Instant::now();
-    alone
-        .copy
-        .leave(&format!("{CALLS}{}/{}", call.to, call.id), &call)
-        .unwrap();
+    alone.copy.leave_call(&call).unwrap();
     let single = began.elapsed();
 
     let remote = Remote::new();
@@ -442,10 +430,7 @@ fn slow_pushes_do_not_serialize_writers_or_hold_up_a_read() {
                     let call = remote.call(n);
                     barrier.wait();
                     let began = Instant::now();
-                    remote
-                        .copy
-                        .leave(&format!("{CALLS}{}/{}", call.to, call.id), &call)
-                        .unwrap();
+                    remote.copy.leave_call(&call).unwrap();
                     began.elapsed()
                 })
             })
