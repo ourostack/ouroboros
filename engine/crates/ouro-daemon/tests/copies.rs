@@ -5292,6 +5292,63 @@ fn a_handed_reminder_withdrawn_before_dispatch_reports_loss_even_after_a_crash()
 }
 
 #[test]
+fn a_refusal_before_handoff_on_another_copy_releases_the_words_only_when_nothing_went() {
+    struct RefuseOnce(AtomicBool);
+    impl SenseHandler for RefuseOnce {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            if self.0.swap(false, SeqCst) {
+                let mut error = RpcError::new(code::RETRYABLE, "helper offline");
+                error.data = Some(json!({"nothing_sent":true}));
+                return Err(error);
+            }
+            Ok(DeliveryReceipt {
+                external_message_id: "accepted".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+    }
+    let w = World::new();
+    let (mut first, mut second) = (w.start("mini"), w.start("studio"));
+    w.takes_teams_for_imessage(&mut first);
+    w.takes_teams_for_imessage(&mut second);
+    first.sense = w.connect_as(
+        "imessage",
+        &first,
+        Capabilities::default(),
+        Arc::new(RefuseOnce(true.into())),
+    );
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    let send = |key: &'static str| {
+        let copies = second.copies.clone();
+        until_sent(
+            &w,
+            &up,
+            std::thread::spawn(move || {
+                copies.send_through_another(
+                    For::SendMessage,
+                    "cli:here",
+                    Trust::Family,
+                    key,
+                    &json!({"sense":"imessage","conversation_id":"room","text":"ready"}),
+                    &[],
+                    &CancelToken::new(),
+                )
+            }),
+        )
+    };
+    let failed = send("first").unwrap_err();
+    assert!(
+        failed.never_sent && failed.why.contains("helper offline"),
+        "{failed:?}"
+    );
+    assert!(!failed.why.contains("may have gone out"), "{failed:?}");
+    let receipt: Value = serde_json::from_str(&send("second").unwrap()).unwrap();
+    assert_eq!(receipt["delivered"], true);
+}
+
+#[test]
 fn a_message_goes_out_once_through_the_copy_that_has_the_sense() {
     let (w, first, second, teams) = teams_on_the_first();
     let on = second.copies.senses_elsewhere();
@@ -5440,10 +5497,11 @@ fn refusing(w: &World, what: &str) -> PathBuf {
 
 #[test]
 fn a_message_that_cannot_be_handed_over_is_tried_until_it_is_too_old_and_then_is_unsent() {
-    for comes_back in [true, false] {
+    // Rejecting just the route must also keep the message out of the other copy's inbox.
+    for (refused, comes_back) in [("calls", true), ("calls", false), ("unconfirmed", false)] {
         let (w, first, second, teams) = teams_on_the_first();
         let up = [&first, &second];
-        let hook = refusing(&w, "calls");
+        let hook = refusing(&w, refused);
         let send = sending(&second, "ready", "call-1");
         std::thread::sleep(Duration::from_secs(3));
         w.pass(MINUTE, &up);
@@ -5459,6 +5517,58 @@ fn a_message_that_cannot_be_handed_over_is_tried_until_it_is_too_old_and_then_is
         }
         assert_eq!(sent_by(&teams), usize::from(comes_back));
     }
+}
+
+#[test]
+fn a_saved_receipt_without_its_row_blocks_both_refusal_and_handoff() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let store = &second.store;
+    let now = w.clock.now_ms();
+    let key = "call-1";
+    store
+        .begin_side_effect(
+            &ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: ouro_sense_sdk::method::OUTBOUND,
+                digest: "synthetic",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            now,
+        )
+        .unwrap();
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_receipt BEFORE UPDATE ON side_effect_journal
+         WHEN NEW.status = 'receipt' BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;",
+    )
+    .unwrap();
+    assert!(
+        store
+            .record_receipt(key, &json!({"external_message_id":"sent"}), now)
+            .is_err()
+    );
+    db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+    db.execute(
+        "DELETE FROM side_effect_journal WHERE idempotency_key = ?1",
+        [key],
+    )
+    .unwrap();
+    assert!(store.has_saved_receipt(key).unwrap());
+
+    for paused in [true, false] {
+        store.set_flag("paused", paused, now).unwrap();
+        let error = until_sent(&w, &[&first, &second], sending(&second, "ready", key)).unwrap_err();
+        assert!(!error.never_sent, "{error:?}");
+        assert_eq!(sent_by(&teams), 0);
+    }
+    assert!(
+        store
+            .flight_events(&ouro_arc::day_from_ms(now))
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "side_effect.failed" || e["idempotency_key"] != key)
+    );
 }
 
 #[test]
@@ -5554,6 +5664,14 @@ fn a_message_handed_to_a_running_turn_elsewhere_is_never_said_to_be_unsent() {
     let again = sending_to(&second, "a:chat", "ready", "call-2");
     let said = until_sent(&w, &up, again).unwrap_err();
     assert!(!said.never_sent && said.why.contains("paused"), "{said:?}");
+    assert!(
+        first
+            .store
+            .flight_events(&ouro_arc::day_from_ms(w.clock.now_ms()))
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "side_effect.failed")
+    );
     hangs.store(false, SeqCst);
 }
 
@@ -5715,6 +5833,15 @@ fn a_message_that_waits_for_another_copy_is_taken_back_when_its_sender_is_paused
 /// the sense has moved on.
 #[test]
 fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
+    takeover_after_lost_answer(true);
+}
+
+#[test]
+fn a_withdrawn_call_with_a_lost_answer_is_not_a_fresh_send_on_takeover() {
+    takeover_after_lost_answer(false);
+}
+
+fn takeover_after_lost_answer(crashed_before_withdrawal: bool) {
     let (w, first, second, teams) = teams_on_the_first();
     let hook = refusing(&w, "answers");
     let send = sending(&second, "ready", "call-1");
@@ -5727,14 +5854,17 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
     until_sent(&w, &[&second], send).unwrap_err();
     drop(second);
     std::fs::remove_file(&hook).unwrap();
-    // It never got to take its call back.
-    let (commit, at) = left.split_once(' ').unwrap();
-    let put_back = Command::new("git")
-        .arg("--git-dir")
-        .arg(w.dir.path().join("remote.git"))
-        .args(["update-ref", at, commit])
-        .status();
-    assert!(put_back.unwrap().success());
+    if crashed_before_withdrawal {
+        let (commit, at) = left.split_once(' ').unwrap();
+        let put_back = Command::new("git")
+            .arg("--git-dir")
+            .arg(w.dir.path().join("remote.git"))
+            .args(["update-ref", at, commit])
+            .status();
+        assert!(put_back.unwrap().success());
+    } else {
+        assert_eq!(calls_left(&w), "");
+    }
     teams.sense.shutdown();
     until_teams_is_gone(&first);
     for machine in ["air", "pro"] {
@@ -5745,6 +5875,25 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
     let up = [&first, &third, &fourth];
     w.pass(MINUTE, &up);
     assert_eq!(third.copies.senses_elsewhere()["teams"], ["pro"]);
+    let now = w.clock.now_ms();
+    third.store.set_flag("paused", true, now).unwrap();
+    let paused = sending(&third, "ready", "call-1")
+        .join()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        !paused.never_sent && paused.why.contains("paused"),
+        "{paused:?}"
+    );
+    assert!(
+        third
+            .store
+            .flight_events(&ouro_arc::day_from_ms(now))
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "side_effect.failed")
+    );
+    third.store.set_flag("paused", false, now).unwrap();
     // While it can't see what was left, it neither sends this nor says that nobody did.
     let (remote, away) = (
         w.dir.path().join("remote.git"),
@@ -5770,6 +5919,14 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
         (&json!(true), &json!("mini"))
     );
     assert_eq!(sent_by(&there), 0);
+    assert_eq!(teams.sent.lock().unwrap().as_slice(), ["ready"]);
+    let routes = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.dir.path().join("remote.git"))
+        .args(["for-each-ref", "refs/ouro/unconfirmed"])
+        .output()
+        .unwrap();
+    assert!(routes.status.success() && routes.stdout.is_empty());
 }
 
 /// The text goes out, and word of it can't get back before that machine goes quiet.
@@ -5847,7 +6004,7 @@ fn a_message_no_copy_can_send_is_said_to_be_unsent_and_why() {
     w.pass(6 * MINUTE, &[&second]);
     let said = sending(&second, "ready", "c").join().unwrap().unwrap_err();
     assert!(
-        said.never_sent && said.why.contains("can't be told"),
+        !said.never_sent && said.why.contains("can't be told"),
         "{said:?}"
     );
     assert_eq!(sent_by(&teams), 0);
@@ -6003,6 +6160,34 @@ fn tool_in(chat: &str, daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Resul
         return Err(text.into());
     }
     Ok(serde_json::from_str(text).unwrap_or_else(|_| text.into()))
+}
+
+#[cfg(unix)]
+#[test]
+fn send_message_records_one_failure_before_handoff_when_paused_or_offline_everywhere() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(MINUTE, &[&first, &second]);
+    let now = w.clock.now_ms();
+    let store = &second.store;
+    store.set_flag("paused:imessage", true, now).unwrap();
+    for (sense, why) in [("imessage", "paused"), ("teams", "isn't connected")] {
+        let input = json!({"sense":sense, "conversation_id":"room", "text":"ready"});
+        let error = tool_on(&second, "send_message", input).unwrap_err();
+        assert!(error.contains(why), "{error}");
+        let events = store.flight_events(&ouro_arc::day_from_ms(now)).unwrap();
+        let mut failed = events.iter().filter(|e| {
+            e["event"] == "side_effect.failed"
+                && e["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains(why))
+        });
+        let key = failed.next().expect("missing refusal")["idempotency_key"]
+            .as_str()
+            .unwrap();
+        assert!(failed.next().is_none());
+        assert!(store.get_side_effect(key).unwrap().is_none());
+    }
 }
 
 #[cfg(unix)]

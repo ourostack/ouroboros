@@ -445,6 +445,14 @@ fn set_side_effect(
     receipt: Option<&Value>,
     now_ms: u64,
 ) -> Result<()> {
+    // Replace an older warning only when the new attempt actually becomes unknown.
+    // A pause can still withdraw a booked send and leave its earlier verdict in force.
+    if status == SideEffectStatus::Unknown {
+        tx.conn().execute(
+            "DELETE FROM runtime_blobs WHERE key = 'send-check:' || ?1",
+            [key],
+        )?;
+    }
     tx.conn().execute(
         "UPDATE side_effect_journal SET status = ?1, receipt = COALESCE(?2, receipt), \
          resolved_at_ms = ?3, generation = generation + 1 WHERE idempotency_key = ?4",
@@ -481,6 +489,15 @@ fn note_send_check(tx: &Tx<'_>, key: &str, detail: &str, partial: bool) -> Resul
 // A cleared effect normally permits another attempt. A target's terminal refusal does not.
 fn terminal_refusal(tx: &Tx<'_>, key: &str) -> Result<bool> {
     flag_in(tx, &format!("refused:{key}"))
+}
+
+fn set_refused(tx: &Tx<'_>, key: &str, now_ms: u64) -> Result<()> {
+    set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
+    tx.conn().execute(
+        "INSERT OR REPLACE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
+        params![format!("refused:{key}"), to_i64(now_ms, "now_ms")?],
+    )?;
+    Ok(())
 }
 
 fn flag_in(tx: &Tx<'_>, name: &str) -> Result<bool> {
@@ -1835,11 +1852,8 @@ impl ArcStore {
             {
                 return Ok(false);
             }
-            if let Some((detail, partial)) = detail {
-                note_send_check(tx, key, detail, partial)?;
-            }
             match rec.status {
-                SideEffectStatus::Unknown => Ok(true),
+                SideEffectStatus::Unknown => {}
                 SideEffectStatus::Attempted => {
                     set_side_effect(tx, key, SideEffectStatus::Unknown, None, now_ms)?;
                     flight(
@@ -1848,14 +1862,80 @@ impl ArcStore {
                         "side_effect.unknown",
                         &require_side_effect(tx, key)?,
                     )?;
-                    Ok(true)
                 }
-                _ => Err(not_allowed(
-                    key,
-                    &rec,
-                    "only `attempted` records can be quarantined",
-                )),
+                _ => {
+                    return Err(not_allowed(
+                        key,
+                        &rec,
+                        "only `attempted` records can be quarantined",
+                    ));
+                }
             }
+            if let Some((detail, partial)) = detail {
+                note_send_check(tx, key, detail, partial)?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// A refusal before dispatch proves nothing about an earlier or concurrent send.
+    /// Before an attempt, log the failure without claiming the key: a waiting relay still needs it.
+    pub fn record_failed_send(
+        &self,
+        key: &str,
+        attempt: Option<u32>,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let _guard = self.receipt_mutation(key)?;
+        self.transaction(|tx| {
+            let row = load_side_effect(tx, key)?;
+            match (&row, attempt) {
+                (None, None) => {}
+                (Some(rec), Some(1))
+                    if rec.action == "sense.outbound"
+                        && rec.status == SideEffectStatus::Attempted
+                        && rec.attempts == 1 =>
+                {
+                    set_refused(tx, key, now_ms)?;
+                }
+                _ => return Ok(false),
+            }
+            tx.append_flight_event(
+                &day_from_ms(now_ms),
+                &json!({
+                    "event": "side_effect.failed",
+                    "idempotency_key": key,
+                    "action": "sense.outbound",
+                    "digest": row.as_ref().map(|r| &r.digest),
+                    "attempts": attempt.unwrap_or_default(),
+                    "reason": reason,
+                    "at_ms": now_ms,
+                }),
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// For the copy answering a fresh send request. A cleared attempt alone could be
+    /// an old unknown that aged out. Check its refusal in the same snapshot.
+    pub fn send_never_left(&self, key: &str) -> Result<bool> {
+        let guard = self
+            .receipt_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.has_saved_receipt_in(&guard, key)? {
+            return Ok(false);
+        }
+        self.read_transaction(|tx| {
+            let Some(row) = load_side_effect(tx, key)? else {
+                return Ok(true);
+            };
+            Ok(row.action == "sense.outbound"
+                && row.status == SideEffectStatus::Cleared
+                && row.attempts == 1
+                && row.receipt.is_none()
+                && terminal_refusal(tx, key)?)
         })
     }
 
@@ -1889,7 +1969,7 @@ impl ArcStore {
                 }
                 note_send_check(tx, key, "iMessage refused the send.", false)?;
             }
-            set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
+            set_refused(tx, key, now_ms)?;
             let mark = |name: String| -> Result<()> {
                 tx.conn().execute(
                     "INSERT OR REPLACE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
@@ -1897,7 +1977,6 @@ impl ArcStore {
                 )?;
                 Ok(())
             };
-            mark(format!("refused:{key}"))?;
             if let Some(inbound) = turn_key
                 && let Some(turn) = load_turn(tx, inbound)?
             {
@@ -1926,11 +2005,7 @@ impl ArcStore {
                     "only an unconfirmed send can be refused late",
                 ));
             }
-            set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
-            tx.conn().execute(
-                "INSERT OR REPLACE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
-                params![format!("refused:{key}"), to_i64(now_ms, "now_ms")?],
-            )?;
+            set_refused(tx, key, now_ms)?;
             flight(tx, now_ms, "side_effect.cleared", &rec)
         })
     }
@@ -2106,6 +2181,7 @@ impl ArcStore {
                 } else if rec.can_reconcile {
                     RecoveryDecision::NeedsReconcile
                 } else {
+                    set_side_effect(tx, &key, SideEffectStatus::Unknown, None, now_ms)?;
                     // Any sense can be the first to reconnect. This row won't be
                     // offered to iMessage again once it leaves `attempted`.
                     if rec.action == "sense.outbound"
@@ -2121,7 +2197,6 @@ impl ArcStore {
                     {
                         note_send_check(tx, &key, INTERRUPTED_IMESSAGE, false)?;
                     }
-                    set_side_effect(tx, &key, SideEffectStatus::Unknown, None, now_ms)?;
                     flight(
                         tx,
                         now_ms,
