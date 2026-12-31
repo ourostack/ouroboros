@@ -1136,6 +1136,7 @@ fn a_missed_events_gap_is_told_once_across_a_day_and_the_next_gap_is_news() {
             &|_| false,
             &read,
             &|| Err("local status unavailable in this test".into()),
+            std::path::Path::new("no-fleet-here.json"),
         )
         .unwrap();
         line

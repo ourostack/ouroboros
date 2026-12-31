@@ -215,6 +215,101 @@ fn a_fleet_owner_is_visible_without_hiding_the_finding_or_changing_its_fix() {
     assert_eq!(line["actor"], "agent-runnable");
 }
 
+#[test]
+fn a_red_line_is_put_in_hand_by_its_area_and_stays_red() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let fleet = h.join(".ouro-cli/fleet.json");
+    let listed = json!({"agents":[{"agent":"old","ssh":"box","engine":"v1"}]}).to_string();
+    write(&fleet, &listed);
+    let put = |area: &str, until: &str| {
+        doctor(
+            h,
+            &[
+                "--agent",
+                "old",
+                "--in-hand",
+                area,
+                "--owner",
+                "ops/move-old",
+                "--until",
+                until,
+            ],
+        )
+    };
+    // Nothing is written for a line that isn't red, a day gone by, or an ask cut short.
+    let (code, text) = put("mail", "2099-01-01T00:00Z");
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("senses: old runs v1 on box"), "{text}");
+    assert_eq!(put("senses", "2020-01-01T00:00Z").0, 2);
+    let (code, text) = put("senses", "2099-01-01T00:00+0\u{20ac}");
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("isn't a time still to come"), "{text}");
+    let (code, text) = doctor(h, &["--agent", "old", "--in-hand", "senses"]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("needs `--owner`"), "{text}");
+    // A peer that didn't answer has no line to put in hand, whatever is asked for.
+    let (code, text) = doctor(
+        h,
+        &[
+            "--agent",
+            "pip",
+            "--on",
+            "nowhere.invalid",
+            "--in-hand",
+            "doctor",
+            "--owner",
+            "ops/pip",
+            "--until",
+            "2099-01-01T00:00Z",
+        ],
+    );
+    assert_eq!(code, 2, "{text}");
+    assert!(
+        text.contains("nothing was written: couldn't reach pip"),
+        "{text}"
+    );
+    assert_eq!(std::fs::read_to_string(&fleet).unwrap(), listed);
+
+    let (code, text) = put("senses", "2099-01-01T00:00Z");
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("in hand with ops/move-old until 2099-01-01"),
+        "{text}"
+    );
+    assert!(
+        text.contains("no reminders of it on this machine before then"),
+        "{text}"
+    );
+    let (code, text) = doctor(h, &["--agent", "old"]);
+    assert_eq!(code, 3, "{text}");
+    assert!(text.contains("senses  red"), "{text}");
+    assert!(
+        text.contains("Owner: ops/move-old (fleet: open until 2099-01-01"),
+        "{text}"
+    );
+}
+
+/// A peer with the name of an agent here is listed beside it, and the name still means the one here.
+#[test]
+fn an_agent_with_a_copy_here_is_read_here_when_its_name_is_listed_elsewhere_too() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let list = |agents: Value| {
+        let fleet = h.join(".ouro-cli/fleet.json");
+        write(&fleet, &json!({ "agents": agents }).to_string());
+        doctor(h, &["--agent", "pip"]).1
+    };
+    let away = json!({"agent": "pip", "ssh": "nowhere.invalid"});
+    let text = list(json!([away]));
+    assert!(
+        text.contains("couldn't reach pip on nowhere.invalid"),
+        "{text}"
+    );
+    let text = list(json!([away, {"agent": "pip"}]));
+    assert!(!text.contains("nowhere.invalid"), "{text}");
+}
+
 /// The scheduled run: `--tell` names who hears the red lines, and with no daemon to hear them
 /// nothing is recorded as told, so the next run tries again.
 #[test]

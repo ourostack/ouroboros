@@ -26,6 +26,7 @@ use ouro_daemon::heart::copies::{
     health, report, report_at, say_stopped_from, turn_of,
 };
 use ouro_daemon::sense_bridge::{DaemonTurnRunner, host_config_from_daemon};
+use ouro_daemon::senses::doctor_owners::{Red, fleet_path, take};
 use ouro_daemon::senses::peers;
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
@@ -838,14 +839,18 @@ fn total(copies: &[&Copy], what: &str) -> usize {
 }
 
 fn check_peer(copy: &Copy, areas: &[&str]) {
+    check_peer_in(copy, areas, Path::new("no-fleet-here.json"));
+}
+
+fn check_peer_in(copy: &Copy, areas: &[&str], fleet: &Path) {
     let lines = areas
         .iter()
         .map(|area| json!({"area":area, "ok":false, "says":"down for 3 h", "problem":"offline"}))
         .collect();
-    check_peer_lines(copy, lines);
+    check_peer_lines(copy, lines, fleet);
 }
 
-fn check_peer_lines(copy: &Copy, lines: Vec<Value>) {
+fn check_peer_lines(copy: &Copy, lines: Vec<Value>, fleet: &Path) {
     let dir = copy.daemon.bundle().root().join("state/senses/a2a");
     std::fs::create_dir_all(&dir).unwrap();
     let peer = json!({"name":"A Friendly Alias", "did":"did:example:other", "url":"http://box"});
@@ -859,6 +864,7 @@ fn check_peer_lines(copy: &Copy, lines: Vec<Value>) {
         &|_| false,
         &|_, _| Ok(lines.clone()),
         &|| Err("local status unavailable in this test".into()),
+        fleet,
     )
     .unwrap();
 }
@@ -960,18 +966,22 @@ fn a_fleet_gap_completion_is_shared_without_losing_new_gaps_or_other_reminders()
     let gap = |problem: &str, says: &str| json!({"area":"events","ok":false,"problem":problem,"says":says});
     let mail = json!({"area":"mail","ok":false,"problem":"offline","says":"mail is down"});
     let first = vec![gap(&problem, "first gap"), mail.clone()];
-    check_peer_lines(&b, first.clone());
+    check_peer_lines(&b, first.clone(), Path::new("no-fleet-here.json"));
     w.pass(3 * MINUTE, &[&a, &b]);
     assert_eq!(b.asked("first gap"), 0);
     assert_eq!(b.asked("mail is down"), 1);
     w.clock.advance(peers::SAY_AGAIN.as_millis() as u64);
-    check_peer_lines(&b, first);
+    check_peer_lines(&b, first, Path::new("no-fleet-here.json"));
     w.pass(3 * MINUTE, &[&a, &b]);
     assert_eq!(b.asked("first gap"), 0);
     assert_eq!(b.asked("mail is down"), 2);
     w.clock.advance(peers::READ_EVERY.as_millis() as u64);
     let next = format!("missed relayed events at {}-2", w.clock.now_ms());
-    check_peer_lines(&b, vec![gap(&next, "second gap"), mail]);
+    check_peer_lines(
+        &b,
+        vec![gap(&next, "second gap"), mail],
+        Path::new("no-fleet-here.json"),
+    );
     let task = b
         .store
         .list_scheduled_tasks()
@@ -1158,6 +1168,7 @@ fn peer_warning_can_be_skipped_before_the_watch_finishes_reading_all_peers() {
             })])
         },
         &|| Err("local status unavailable in this test".into()),
+        Path::new("no-fleet-here.json"),
     )
     .unwrap();
     assert_eq!(a.asked("mail: down for 3 h"), 0);
@@ -1209,6 +1220,41 @@ fn peer_warnings_share_one_reminder_per_line_and_a_green_read_ends_the_streak() 
     check_peer(&a, &["mail"]);
     w.pass(3 * MINUTE, &[&a, &b]);
     assert_eq!(total(&[&a, &b], "mail: down"), 2);
+}
+
+/// The turn that says so isn't dropped for what the agent heard before the line was in hand.
+#[test]
+fn a_peers_line_in_hand_for_an_hour_reaches_the_agent_again_when_the_hour_is_over() {
+    let w = World::new();
+    let a = w.start("mini");
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = fleet_path(dir.path());
+    let read = || {
+        check_peer_in(&a, &["mail"], &fleet);
+        w.pass(3 * MINUTE, &[&a]);
+        w.clock.advance(30 * MINUTE);
+        a.asked("- mail: ")
+    };
+    assert_eq!(read(), 1);
+    let line = Red {
+        area: "mail",
+        problem: Some("offline"),
+        says: "",
+    };
+    let until = w.clock.now_ms() + 60 * MINUTE;
+    take(&fleet, "other", Some("box"), line, "ops/mail", until).unwrap();
+    assert_eq!([read(), read(), read(), read()], [1, 1, 2, 2]);
+
+    // A second hold ends, and the turn that would say so is cancelled: the next read says it.
+    let until = w.clock.now_ms() + 30 * MINUTE;
+    take(&fleet, "other", Some("box"), line, "ops/mail", until).unwrap();
+    assert_eq!(read(), 2);
+    check_peer_in(&a, &["mail"], &fleet);
+    let tasks = a.store.list_scheduled_tasks().unwrap();
+    let waiting = tasks.iter().find(|task| task.enabled).unwrap();
+    a.store.cancel_scheduled_task(&waiting.id).unwrap();
+    w.clock.advance(30 * MINUTE);
+    assert_eq!([read(), read()], [3, 3]);
 }
 
 #[test]
