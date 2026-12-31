@@ -1147,13 +1147,16 @@ impl BackgroundScheduler {
         self.sweep_state();
         let now_ms = self.daemon.clock().now_ms();
         self.start_auto_update(now_ms);
+        let mut report = TickReport::default();
+        let arc = self.ready(now_ms, &mut report);
+        if let Some(arc) = &arc {
+            // Stale claims must not make a job look quiet before this process reclaims it.
+            self.reconcile_interrupted_tasks(arc, now_ms, &mut report);
+        }
         let monitors = crate::heart::monitors::scan(&self.daemon, now_ms);
-        let mut report = TickReport {
-            monitors_fired: monitors.fired,
-            errors: monitors.errors,
-            ..TickReport::default()
-        };
-        if let Some(arc) = self.ready(now_ms, &mut report) {
+        report.monitors_fired = monitors.fired;
+        report.errors.extend(monitors.errors);
+        if let Some(arc) = arc {
             self.run_tasks(&arc, now_ms, start, &mut report);
         } else {
             self.waits(TASKS, None);
@@ -1429,25 +1432,7 @@ impl BackgroundScheduler {
         start: Option<StartRun>,
         report: &mut TickReport,
     ) {
-        // Reconcile any tasks left in `"running"` by a prior crashed process once per instance.
-        if !self.reconciled.swap(true, Ordering::SeqCst) {
-            match arc.reconcile_interrupted_scheduled_tasks() {
-                Ok(ids) if !ids.is_empty() => {
-                    self.emit(
-                        TelemetryEvent::new(
-                            "scheduler",
-                            "reconciled_interrupted_tasks",
-                            Level::Warn,
-                            now_ms,
-                        )
-                        .attr("count", ids.len() as u64),
-                    );
-                }
-                Ok(_) => {}
-                Err(e) => report.errors.push(e.to_string()),
-            }
-            self.undo_quiet_hours(arc, now_ms, report);
-        }
+        self.reconcile_interrupted_tasks(arc, now_ms, report);
 
         let tasks = match arc.list_scheduled_tasks() {
             Ok(tasks) => tasks,
@@ -1573,6 +1558,29 @@ impl BackgroundScheduler {
                 return;
             }
             runs += 1;
+        }
+    }
+
+    /// Reconciles tasks left running by a prior process once per scheduler instance.
+    fn reconcile_interrupted_tasks(&self, arc: &ArcStore, now_ms: u64, report: &mut TickReport) {
+        // Reconcile any tasks left in `"running"` by a prior crashed process once per instance.
+        if !self.reconciled.swap(true, Ordering::SeqCst) {
+            match arc.reconcile_interrupted_scheduled_tasks() {
+                Ok(ids) if !ids.is_empty() => {
+                    self.emit(
+                        TelemetryEvent::new(
+                            "scheduler",
+                            "reconciled_interrupted_tasks",
+                            Level::Warn,
+                            now_ms,
+                        )
+                        .attr("count", ids.len() as u64),
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => report.errors.push(e.to_string()),
+            }
+            self.undo_quiet_hours(arc, now_ms, report);
         }
     }
 
@@ -2446,6 +2454,16 @@ impl BackgroundScheduler {
     /// [`SchedulerHandle`] that stops and joins the thread cleanly on [`SchedulerHandle::stop`]
     /// or [`Drop`].
     pub fn spawn(self) -> SchedulerHandle {
+        if !self.daemon.is_paused()
+            && bundle_db_path(self.daemon.bundle().root()).exists()
+            && let Ok(arc) = self.daemon.arc_store()
+        {
+            self.reconcile_interrupted_tasks(
+                &arc,
+                self.daemon.clock().now_ms(),
+                &mut TickReport::default(),
+            );
+        }
         let stop_pair = Arc::new((Mutex::new(false), Condvar::new()));
         let bg_pair = Arc::clone(&stop_pair);
         crate::senses::events::spawn_relay(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
@@ -2984,6 +3002,84 @@ impl HabitRunner for LiveHabitRunner {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_restarted_job_gets_a_fresh_quiet_period_before_monitoring() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("agent.json"),
+            r#"{"name":"synthetic","outward":{"provider":"synthetic","model":"synthetic-1"},"inner":{"provider":"synthetic","model":"synthetic-1"}}"#,
+        )
+        .unwrap();
+        let start_ms = 1_800_000;
+        let clock = Arc::new(ouro_core::ManualClock::new(start_ms));
+        let daemon = Arc::new(Daemon::open(root).unwrap().with_clock(clock.clone()));
+        let arc = daemon.arc_store().unwrap();
+        let mut task = arc.wake_task(
+            "job".into(),
+            "Job".into(),
+            "Work".into(),
+            "family",
+            start_ms,
+        );
+        task.status = "running".into();
+        task.claim_token = Some("before-restart".into());
+        task.claimed_at_ms = Some(start_ms);
+        arc.create_scheduled_task(&task).unwrap();
+        arc.put_record(
+            ouro_arc::KIND_HAND_OFFS,
+            "job",
+            &json!({"asker":"chat","job":"Work","done_when":"Done"}),
+        )
+        .unwrap();
+
+        clock.advance(60 * 60_000);
+        let restarted_at = clock.now_ms();
+        let startup = BackgroundScheduler::new(
+            daemon.clone(),
+            Arc::new(SyntheticModel),
+            SchedulerConfig {
+                run_on_start: false,
+                ..SchedulerConfig::default()
+            },
+        )
+        .spawn();
+        let recovered = arc.get_scheduled_task("job").unwrap().unwrap().body;
+        assert_eq!(recovered.status, "active");
+        assert_eq!(recovered.claimed_at_ms, None);
+        startup.stop();
+
+        let current = arc.get_scheduled_task("job").unwrap().unwrap();
+        let mut stale = current.body;
+        stale.status = "running".into();
+        stale.claim_token = Some("before-restart".into());
+        stale.claimed_at_ms = Some(start_ms);
+        arc.cas_update(
+            KIND_SCHEDULED_TASKS,
+            "job",
+            current.generation,
+            &serde_json::to_value(&stale).unwrap(),
+        )
+        .unwrap();
+        let scheduler = BackgroundScheduler::new(
+            daemon.clone(),
+            Arc::new(SyntheticModel),
+            SchedulerConfig::default(),
+        );
+        let start = |_: &ArcStore, _: &ClaimedScheduledTask, _: u64| Ok(());
+        let first = scheduler.tick_tasks(Some(&start));
+
+        assert!(first.monitors_fired.is_empty(), "{first:?}");
+        let claimed = arc.get_scheduled_task("job").unwrap().unwrap().body;
+        assert_eq!(claimed.status, "running");
+        assert_eq!(claimed.claimed_at_ms, Some(restarted_at));
+
+        clock.advance(15 * 60_000);
+        let quiet = crate::heart::monitors::scan(&daemon, clock.now_ms());
+        assert_eq!(quiet.fired, ["wake-job-1"]);
+        assert!(quiet.errors.is_empty(), "{:?}", quiet.errors);
+    }
 
     #[test]
     fn a_habit_held_by_its_previous_process_leaves_the_pass_slot_for_other_due_work() {
