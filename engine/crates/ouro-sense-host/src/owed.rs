@@ -379,12 +379,17 @@ impl Host {
         // One that came after its own message wasn't put to it.
         let own = (owed.iter()).position(|m| m.inbound_key == ouro_arc::answers(turn));
         owed.truncate(own.map_or(0, |own| own + 1));
-        let replied = |m: &OwedMessage| m.last_error.as_deref() == Some(REPLY_UNCONFIRMED);
-        // One that became owed since the turn was told what is owed wasn't put to it either.
+        // One that became owed since the turn was told what is owed wasn't put to it either. If no
+        // reply to it went out, settling a later one would settle it too, so nothing after it settles.
         let store = &self.inner.store;
-        let shown = |m: &OwedMessage| !store.unshown(turn, &m.inbound_key).unwrap_or(true);
+        let unseen = |m: &OwedMessage| store.unshown(turn, &m.inbound_key).unwrap_or(true);
+        let sent = |m: &OwedMessage| m.last_error.as_deref() == Some(REPLY_UNCONFIRMED);
+        let stop = owed.iter().position(|m| unseen(m) && !sent(m));
+        owed.truncate(stop.unwrap_or(owed.len()));
+        owed.retain(|m| !unseen(m));
+        let replied = |m: &OwedMessage| m.last_error.as_deref() == Some(REPLY_UNCONFIRMED);
         // Settling a message also settles the ones before it.
-        for m in owed.iter().take_while(|m| replied(m)).filter(|m| shown(m)) {
+        for m in owed.iter().take_while(|m| replied(m)) {
             let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
         }
     }

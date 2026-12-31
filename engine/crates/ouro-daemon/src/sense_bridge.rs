@@ -507,6 +507,14 @@ impl TurnRunner for DaemonTurnRunner {
         self.daemon.leave_turn_behind(session);
     }
 
+    fn goes_on(&self, session: &str, key: &str) -> Result<bool, String> {
+        let history = self.daemon.load_history(session);
+        Ok(crate::resume::goes_on(
+            &history.map_err(|e| e.to_string())?,
+            key,
+        ))
+    }
+
     fn already_sent(&self, session: &str, key: &str, to: &ReplyTo) -> Result<bool, String> {
         let history = self
             .daemon
@@ -515,14 +523,6 @@ impl TurnRunner for DaemonTurnRunner {
         Ok(crate::resume::delivered(&history, key)
             .iter()
             .any(|d| d.is_to(&to.sense, &to.conversation_id)))
-    }
-
-    fn goes_on(&self, session: &str, key: &str) -> Result<bool, String> {
-        let history = self.daemon.load_history(session);
-        Ok(crate::resume::goes_on(
-            &history.map_err(|e| e.to_string())?,
-            key,
-        ))
     }
 
     fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
