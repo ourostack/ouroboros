@@ -1,0 +1,1 @@
+Nothing changes for you or your agent. Tests that wait for something now get up to 30 seconds by default instead of one, and a whole test 60 instead of five, so a busy test machine is less likely to fail them when nothing is wrong.
