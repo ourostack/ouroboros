@@ -76,6 +76,7 @@ fn ari(streams: bool) -> Waiting {
         thread: None,
         streams,
         wrote: false,
+        tried: false,
     }
 }
 
@@ -236,6 +237,70 @@ fn rest_knows_reported_sends_before_the_first_choice_and_after_tools() {
             .all(|door| door.starts_with("No send_message has reported success"))
     );
     assert!(doors[3].starts_with("send_message reported success"));
+    // A failed send may have arrived all the same, so final text is offered only before any try.
+    let offers: Vec<bool> = doors.iter().map(|door| door.contains(FINAL_TEXT)).collect();
+    assert_eq!(offers, [true, true, false, false], "{doors:?}");
+}
+
+const FINAL_TEXT: &str = "write the answer as your final text, which is sent there";
+
+/// What the quiet tool said in each request.
+fn quiet_doors(requests: &[ModelRequest]) -> Vec<&str> {
+    let doors = requests.iter().flat_map(|req| &req.tools);
+    doors
+        .filter(|tool| tool.name == QUIET_MODEL_TOOL)
+        .map(|tool| tool.description.as_str())
+        .collect()
+}
+
+/// Final text goes to the main chat, so a message in a thread, the turn's first or one that joined
+/// it, is never said to be answered by it.
+#[test]
+fn rest_sends_a_threaded_message_to_its_thread() {
+    let opened_there = Waiting {
+        thread: Some("m-7".into()),
+        ..ari(false)
+    };
+    for (waiting, heard) in [(opened_there, &[][..]), (ari(false), &[10_000][..])] {
+        let (_, _, requests) = run_recording(
+            Some(waiting),
+            false,
+            vec![
+                (20_000, calls("", &[shell("s1")])),
+                (30_000, calls("", &[("quiet", "rest", json!({}))])),
+            ],
+            heard,
+            true,
+        );
+        let doors = quiet_doors(&requests);
+        assert_eq!(doors.len(), 2);
+        for door in doors {
+            assert!(door.contains("To answer in the main chat, write"), "{door}");
+            assert!(
+                door.contains(
+                    "headed `replying to` gets its answer in its thread, with send_message and in_reply_to"
+                ),
+                "{door}"
+            );
+        }
+    }
+}
+
+/// A send an earlier attempt tried may have arrived, though nothing confirmed it.
+#[test]
+fn rest_does_not_offer_final_text_after_an_earlier_attempts_unconfirmed_send() {
+    let waiting = Waiting {
+        tried: true,
+        ..ari(false)
+    };
+    let quiet = vec![(0, calls("", &[("quiet", "rest", json!({}))]))];
+    let (_, _, requests) = run_recording(Some(waiting), false, quiet, &[], true);
+    let doors = quiet_doors(&requests);
+    assert!(
+        doors[0].starts_with("No send_message has reported success"),
+        "{doors:?}"
+    );
+    assert!(!doors[0].contains("final text"), "{doors:?}");
 }
 
 #[test]

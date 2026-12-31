@@ -5,7 +5,7 @@
 
 use ouro_arc::{ArcStore, InboundEvent, ScheduledTask, TurnStatus};
 use ouro_core::exec::Alive;
-use ouro_core::policy::ApprovalStore;
+use ouro_core::policy::{ApprovalStage, ApprovalStore};
 use ouro_core::telemetry::MemorySink;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, Effort, ManualClock, Message, ModelError, ModelEvent,
@@ -2967,29 +2967,48 @@ const STALL: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_secs(15);
 
 /// What a [`Scene`] answers a request with.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Act {
     Call(&'static str, Value),
+    /// Makes these calls in one step.
+    Calls(Vec<(&'static str, Value)>),
     Say(&'static str),
     /// Sends this much of a reply, then nothing more.
     Halfway(&'static str),
     /// The provider is down.
     Down,
+    /// The provider refuses the request as too long.
+    TooLong,
     /// Says nothing for [`QUIET`], then answers.
     Think(&'static str),
 }
 
 /// Answers its requests in turn, and any more with the last.
-struct Scene(Vec<Act>, Mutex<Vec<String>>, Mutex<Vec<Option<Effort>>>);
+struct Scene(
+    Vec<Act>,
+    Mutex<Vec<String>>,
+    Mutex<Vec<Option<Effort>>>,
+    Mutex<Vec<String>>,
+);
 
 impl Scene {
     fn new(acts: Vec<Act>) -> Arc<Self> {
-        Arc::new(Self(acts, Mutex::default(), Mutex::default()))
+        Arc::new(Self(
+            acts,
+            Mutex::default(),
+            Mutex::default(),
+            Mutex::default(),
+        ))
     }
 
     /// How hard each request asked to think.
     fn efforts(&self) -> Vec<Option<Effort>> {
         self.2.lock().unwrap().clone()
+    }
+
+    /// What the tool for ending without a reply said in each request.
+    fn quiet_doors(&self) -> Vec<String> {
+        self.3.lock().unwrap().clone()
     }
 
     fn asked(&self) -> Vec<String> {
@@ -3003,6 +3022,9 @@ impl ModelExecutor for Scene {
             let mut asked = self.1.lock().unwrap();
             asked.push(serde_json::to_string(&req.messages).unwrap());
             self.2.lock().unwrap().push(req.effort);
+            let quiet = (req.tools.iter()).find(|t| t.name == ouro_core::turn::QUIET_MODEL_TOOL);
+            let says = quiet.map(|t| t.description.clone()).unwrap_or_default();
+            self.3.lock().unwrap().push(says);
             asked.len() - 1
         };
         let act = self.0.get(nth).or(self.0.last()).unwrap().clone();
@@ -3017,8 +3039,16 @@ impl ModelExecutor for Scene {
                 ModelEvent::Block(ContentBlock::tool_use(format!("call_{nth}"), name, input)),
                 ModelEvent::Stop(StopReason::ToolUse),
             ],
+            Act::Calls(calls) => (calls.into_iter().enumerate())
+                .map(|(i, (name, input))| {
+                    let id = format!("call_{nth}_{i}");
+                    ModelEvent::Block(ContentBlock::tool_use(id, name, input))
+                })
+                .chain([ModelEvent::Stop(StopReason::ToolUse)])
+                .collect(),
             Act::Say(words) => said(words),
             Act::Down => return Err(ModelError::Unavailable("the model is down".into())),
+            Act::TooLong => return Err(ModelError::ContextOverflow("too long".into())),
             Act::Think(words) => {
                 std::thread::sleep(QUIET);
                 said(words)
@@ -3265,6 +3295,371 @@ fn a_turn_that_dies_after_an_approval_goes_on_without_asking_again() {
     );
     sense.shutdown();
     host.shutdown();
+}
+
+/// Calls `send_message` with `text` for the chat `to`.
+fn send(to: &str, text: &str) -> Act {
+    let (name, input) = sends(to, text);
+    Act::Call(name, input)
+}
+
+const NO_SEND: &str = "No send_message has reported success";
+const SENT: &str = "send_message reported success for this chat";
+
+/// Checks what the tool for ending without a reply said in each request of `model` from `first`
+/// on: that it opens with `says`, and whether it `offers` to take the answer as final text.
+fn doors_say(model: &Scene, first: usize, says: &str, offers: bool) {
+    for (nth, door) in model.quiet_doors().iter().enumerate().skip(first) {
+        assert!(door.starts_with(says), "request {nth}: {door}");
+        let offered = door.contains("write the answer as your final text");
+        assert_eq!(offered, offers, "request {nth}: {door}");
+    }
+}
+
+/// An answer sent before a restart may have arrived, so nothing asks for it again as final text
+/// after the restart, after an approval that follows it, or after a restart that follows that.
+#[test]
+fn restarts_and_approvals_keep_what_a_turn_sent_before_them() {
+    for (first, says, offers) in [
+        (send("sam", LOST), NO_SEND, false),
+        (send("sam", "At six."), SENT, false),
+        (send("jo", "At six."), NO_SEND, true),
+        (Act::Call("note", json!({})), NO_SEND, true),
+    ] {
+        for restarts_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = chat_bundle(dir.path());
+            befriend_jo(&root);
+            let mut acts = vec![first.clone()];
+            acts.extend(restarts_first.then_some(Act::Halfway("It is")));
+            acts.push(Act::Call("sign", json!({})));
+            let asks = acts.len();
+            acts.extend([Act::Halfway("It is"), Act::Say(REPLY)]);
+            let model = Scene::new(acts);
+            let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+            let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+            let (_daemon, host, sense, _outbox, _) =
+                connected_with(&root, hands, brain, NOON, Some(STALL));
+            say(&sense, "m1", "When is dinner?", NOON);
+            until("the call to sign", &root, || model.asked().len() == asks);
+            assert!(host.wait_idle(PATIENCE));
+            say(&sense, "m2", "approve", NOON);
+            until("the last request", &root, || {
+                model.asked().len() >= asks + 2
+            });
+            assert!(host.wait_idle(PATIENCE));
+            doors_say(&model, 1, says, offers);
+            sense.shutdown();
+            host.shutdown();
+        }
+    }
+}
+
+/// What the approved turn says in the step whose save fails.
+const UNSAVED: &str = "These words are never saved.";
+
+/// Fails each save of a history that holds [`UNSAVED`], as a full disk would.
+fn fail_the_unsaved(root: &Path) {
+    fail_saves_of(root, UNSAVED);
+}
+
+fn fail_saves_of(root: &Path, unsaved: &str) {
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(root)).unwrap();
+    let trigger = format!(
+        "CREATE TRIGGER unsaved BEFORE UPDATE ON runtime_blobs \
+         WHEN NEW.key LIKE 'session_history:%' AND instr(NEW.body, '{unsaved}') > 0 \
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+    );
+    db.execute_batch(&trigger).unwrap();
+}
+
+/// A turn that ends without a reply, and may send in the same step.
+fn quiet_after(calls: Vec<(&'static str, Value)>) -> Act {
+    let quiet = (
+        ouro_core::turn::QUIET_MODEL_TOOL,
+        json!({"reason": "already answered"}),
+    );
+    Act::Calls(calls.into_iter().chain([quiet]).collect())
+}
+
+/// An approved turn whose save failed goes on after another message was answered. What the other
+/// turn sent is not its own, so its answer still goes out, unless it wrote here itself.
+#[test]
+fn an_approved_turn_that_goes_on_after_another_answers_for_its_own_sends_only() {
+    let sign = || ("sign", json!({}));
+    let asks = || Act::Calls(vec![sign()]);
+    for (own, says, offers, replies) in [
+        (vec![asks()], NO_SEND, true, 1),
+        (vec![send("sam", "At six."), asks()], SENT, false, 0),
+        (
+            vec![Act::Calls(vec![sends("sam", "At six."), sign()])],
+            SENT,
+            false,
+            0,
+        ),
+        (
+            vec![Act::Calls(vec![sends("sam", LOST), sign()])],
+            NO_SEND,
+            false,
+            1,
+        ),
+    ] {
+        for other in [
+            vec![send("sam", "Jo is."), quiet_after(vec![])],
+            vec![quiet_after(vec![sends("sam", "Jo is.")])],
+            vec![send("sam", LOST), quiet_after(vec![])],
+            vec![Act::Say("Jo is.")],
+            // Its text comes after its own send, so it is handed back once and then held back.
+            vec![
+                send("sam", "Jo is."),
+                Act::Say("At four."),
+                Act::Say("As I said."),
+            ],
+        ] {
+            println!("own: {own:?}, other: {other:?}");
+            let others_send = usize::from(!format!("{other:?}").contains(LOST));
+            let dir = tempfile::tempdir().unwrap();
+            let root = chat_bundle(dir.path());
+            let (asked, others) = (own.len(), other.len());
+            let mut acts = own.clone();
+            acts.push(Act::Say(UNSAVED));
+            acts.extend(other);
+            acts.push(Act::Say(REPLY));
+            let model = Scene::new(acts);
+            let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+            let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+            let (_daemon, host, sense, outbox, clock) =
+                connected_with(&root, hands, brain, NOON, None);
+            fail_the_unsaved(&root);
+            let retry = asked + 1 + others;
+            for (id, text, asked) in [
+                ("m1", "When is dinner?", asked),
+                ("m2", "approve", asked + 1),
+                ("m3", "Who is coming?", retry),
+            ] {
+                say(&sense, id, text, clock.now_ms());
+                until(id, &root, || model.asked().len() >= asked);
+                assert!(host.wait_idle(PATIENCE));
+            }
+            assert_eq!(
+                model.asked().len(),
+                retry,
+                "the approved turn waits to go on"
+            );
+            replay(&host, &clock, &root, || model.asked().len() > retry);
+            let doors = model.quiet_doors();
+            for nth in [asked, retry] {
+                assert!(
+                    doors[nth].starts_with(says),
+                    "request {nth}: {}",
+                    doors[nth]
+                );
+                let offered = doors[nth].contains("write the answer as your final text");
+                assert_eq!(offered, offers, "request {nth}: {}", doors[nth]);
+            }
+            let went = outbox.0.lock().unwrap().clone();
+            let answers = went.iter().filter(|text| *text == REPLY).count();
+            assert_eq!(answers, replies, "{went:?}");
+            let jo = went.iter().filter(|text| *text == "Jo is.").count();
+            assert_eq!(jo, others_send, "{went:?}");
+            let held = |text: &String| text == "At four." || text == "As I said.";
+            assert!(!went.iter().any(held), "{went:?}");
+            let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+            assert_eq!(notes.lines().count(), 1, "what they approved ran once");
+            sense.shutdown();
+            host.shutdown();
+        }
+    }
+}
+
+/// Saving what became of the call failed, and another message was answered since. The turn still
+/// goes on from the call's result, also when a full chat has dropped the step that asked, and still
+/// has it when the model is down at the first try.
+#[test]
+fn an_approved_call_whose_result_was_not_saved_still_gets_its_answer() {
+    let long = "dinner ".repeat(9_000);
+    let (ran, denied) = ("noted by call_0", "denied by the approver");
+    for (note, answer, result, other) in [
+        ("", "approve", ran, vec![Act::Say("Jo is.")]),
+        (
+            "",
+            "approve",
+            ran,
+            vec![quiet_after(vec![sends("sam", "Jo is.")])],
+        ),
+        (
+            long.as_str(),
+            "approve",
+            ran,
+            vec![Act::TooLong, Act::Say("Jo is.")],
+        ),
+        ("", "deny", denied, vec![Act::Say("Jo is.")]),
+    ] {
+        println!("{answer}, long: {}, other: {other:?}", !note.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let root = chat_bundle(dir.path());
+        let retry = 1 + other.len();
+        let mut acts = vec![Act::Call("sign", json!({"note": note}))];
+        acts.extend(other);
+        acts.extend([Act::Down, Act::Say(REPLY)]);
+        let model = Scene::new(acts);
+        let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+        let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let (_daemon, host, sense, outbox, clock) = connected_with(&root, hands, brain, NOON, None);
+        fail_saves_of(&root, result);
+        say(&sense, "m1", "When is dinner?", clock.now_ms());
+        until("the call to sign", &root, || model.asked().len() == 1);
+        assert!(host.wait_idle(PATIENCE));
+        say(&sense, "m2", answer, clock.now_ms());
+        let store = ArcStore::open_bundle(&root).unwrap();
+        until("the call's result", &root, || {
+            let waiting = store.list_approvals(None).unwrap();
+            (waiting.iter()).any(|cp| matches!(cp.stage, ApprovalStage::Executed { .. }))
+        });
+        assert!(host.wait_idle(PATIENCE));
+        say(&sense, "m3", "Who is coming?", clock.now_ms());
+        until("the other answer", &root, || model.asked().len() >= retry);
+        assert!(host.wait_idle(PATIENCE));
+        assert_eq!(model.asked().len(), retry, "the first turn waits");
+        let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+        db.execute_batch("DROP TRIGGER unsaved;").unwrap();
+        replay(&host, &clock, &root, || model.asked().len() > retry + 1);
+        let asked = model.asked();
+        assert_eq!(asked.len(), retry + 2);
+        for request in &asked[retry..] {
+            assert!(request.contains(result), "{request}");
+            assert!(
+                !request.contains("may or may not have finished"),
+                "{request}"
+            );
+        }
+        let went = outbox.0.lock().unwrap().clone();
+        for text in [REPLY, "Jo is."] {
+            let times = went.iter().filter(|sent| *sent == text).count();
+            assert_eq!(times, 1, "{text}: {went:?}");
+        }
+        let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap_or_default();
+        let runs = usize::from(answer == "approve");
+        assert_eq!(notes.lines().count(), runs, "an approved call runs once");
+        sense.shutdown();
+        host.shutdown();
+    }
+}
+
+/// The approved turn's later steps are saved after the other turn's. They stay its own through a
+/// second approval and a restart.
+#[test]
+fn steps_saved_after_another_turn_stay_with_the_turn_that_made_them() {
+    let sign = |again: bool| Act::Call("sign", json!({"again": again}));
+    for (own, says, offers, notes) in [
+        (send("sam", "At six."), SENT, false, 2),
+        (send("sam", LOST), NO_SEND, false, 2),
+        (Act::Call("note", json!({})), NO_SEND, true, 3),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = chat_bundle(dir.path());
+        let model = Scene::new(vec![
+            sign(false),
+            Act::Say(UNSAVED),
+            quiet_after(vec![sends("sam", "Jo is.")]),
+            own,
+            sign(true),
+            Act::Halfway("It is"),
+            Act::Say(REPLY),
+        ]);
+        let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+        let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let (_daemon, host, sense, _outbox, clock) =
+            connected_with(&root, hands, brain, NOON, Some(STALL));
+        fail_the_unsaved(&root);
+        let hears = |id: &str, text: &str, asked: usize| {
+            say(&sense, id, text, clock.now_ms());
+            until(id, &root, || model.asked().len() >= asked);
+            assert!(host.wait_idle(PATIENCE));
+        };
+        hears("m1", "When is dinner?", 1);
+        hears("m2", "approve", 2);
+        hears("m3", "Who is coming?", 3);
+        replay(&host, &clock, &root, || model.asked().len() >= 5);
+        hears("m4", "approve", 7);
+        let doors = model.quiet_doors();
+        assert!(doors[3].starts_with(NO_SEND), "{}", doors[3]);
+        doors_say(&model, 4, says, offers);
+        let noted = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+        assert_eq!(noted.lines().count(), notes, "each approved call ran once");
+
+        let store = ArcStore::open_bundle(&root).unwrap();
+        let saved = store.session_history_blob("imessage:sam").unwrap().unwrap();
+        let history: Vec<Message> = serde_json::from_str(&saved).unwrap();
+        for call in ["call_3", "call_4"] {
+            let step = (history.iter())
+                .find(|m| m.tool_uses().iter().any(|made| made.0 == call))
+                .unwrap();
+            assert_eq!(step.turn.as_deref(), Some(CHAT), "{call}: {saved}");
+        }
+        sense.shutdown();
+        host.shutdown();
+    }
+}
+
+/// A full chat can drop what the approved turn was asked, and the step that asked, before the turn
+/// goes on. The other turn's send is still not its own, and its own next steps still are.
+#[test]
+fn an_approved_turn_keeps_its_name_when_a_full_chat_drops_its_start() {
+    let long = "dinner ".repeat(9_000);
+    for (question, note) in [(long.as_str(), ""), ("When is dinner?", long.as_str())] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = chat_bundle(dir.path());
+        let model = Scene::new(vec![
+            Act::Call("sign", json!({"note": note})),
+            Act::Say(UNSAVED),
+            Act::TooLong,
+            quiet_after(vec![sends("sam", "Jo is.")]),
+            send("sam", "At six."),
+            Act::Call("sign", json!({"again": true})),
+            Act::Say(REPLY),
+        ]);
+        let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+        let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let (_daemon, host, sense, _outbox, clock) =
+            connected_with(&root, hands, brain, NOON, None);
+        fail_the_unsaved(&root);
+        let hears = |id: &str, text: &str, asked: usize| {
+            say(&sense, id, text, clock.now_ms());
+            until(id, &root, || model.asked().len() >= asked);
+            assert!(host.wait_idle(PATIENCE));
+        };
+        hears("m1", question, 1);
+        hears("m2", "approve", 2);
+        hears("m3", "Who is coming?", 4);
+        let store = ArcStore::open_bundle(&root).unwrap();
+        let saved = || store.session_history_blob("imessage:sam").unwrap().unwrap();
+        let opening = format!("turn:{CHAT}\"");
+        assert!(!saved().contains(&opening), "its opening was dropped");
+        assert_eq!(
+            saved().contains("call_0"),
+            note.is_empty(),
+            "its first step"
+        );
+        replay(&host, &clock, &root, || model.asked().len() >= 6);
+        hears("m4", "approve", 7);
+        let door = &model.quiet_doors()[4];
+        assert!(door.starts_with(NO_SEND), "{door}");
+        assert!(
+            door.contains("write the answer as your final text"),
+            "{door}"
+        );
+        doors_say(&model, 5, SENT, false);
+        let history: Vec<Message> = serde_json::from_str(&saved()).unwrap();
+        for call in ["call_0", "call_4", "call_5"] {
+            let step = (history.iter())
+                .find(|m| m.tool_uses().iter().any(|made| made.0 == call))
+                .unwrap();
+            assert_eq!(step.turn.as_deref(), Some(CHAT), "{call}");
+        }
+        sense.shutdown();
+        host.shutdown();
+    }
 }
 
 /// The step it thinks harder for is still to do when the turn is picked up.

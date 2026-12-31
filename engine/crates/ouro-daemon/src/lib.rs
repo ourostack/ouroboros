@@ -64,7 +64,8 @@ use ouro_core::subagent::NarrowedTools;
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
     ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps,
-    TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
+    TurnError, TurnObserver, TurnOutcome, restore_unsaved_results, resume_turn_durable,
+    run_turn_observed,
 };
 use ouro_core::{
     Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent,
@@ -234,6 +235,7 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         thread: to.in_reply_to.clone(),
         streams: chat.is_some_and(|(_, streams, _)| *streams),
         wrote: false,
+        tried: false,
     })
 }
 
@@ -590,10 +592,13 @@ impl Delivered {
     }
 }
 
-/// Has a turn that goes on know it already wrote to the chat it answers, if `sent` says so.
-fn wrote_already(cfg: &mut TurnConfig, sent: &[Delivered]) {
+/// Has a turn that goes on know whether its `earlier` steps wrote, or tried to write, to the chat
+/// it answers.
+fn wrote_already(cfg: &mut TurnConfig, earlier: &[Message]) {
     if let Some(w) = &mut cfg.waiting {
-        w.wrote = (sent.iter()).any(|d| d.is_to(&w.sense, &w.conversation_id));
+        let mut sent = deliveries(earlier).into_iter();
+        w.wrote = sent.any(|d| d.is_to(&w.sense, &w.conversation_id));
+        w.tried = w.tried_in(earlier);
     }
 }
 
@@ -2292,9 +2297,7 @@ impl<'a> TrimmingExecutor<'a> {
     fn saved<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
         let state = self.state();
         match self.guard.apply(history) {
-            Cow::Borrowed(h) if state.outputs_before <= state.dropped => {
-                Cow::Borrowed(h.get(state.dropped..).unwrap_or_default())
-            }
+            Cow::Borrowed(h) if state.outputs_before == 0 && state.dropped == 0 => Cow::Borrowed(h),
             h => Cow::Owned(self.trimmed(&state, &h)),
         }
     }
@@ -2318,7 +2321,8 @@ impl<'a> TrimmingExecutor<'a> {
 
     /// The loop's `history` without what its steps trimmed.
     fn trimmed(&self, state: &TrimState, history: &[Message]) -> Vec<Message> {
-        let mut kept = history.get(state.dropped..).unwrap_or_default().to_vec();
+        let mut kept = history.to_vec();
+        resume::drop_oldest(&mut kept, state.dropped);
         let outputs_before = state.outputs_before.saturating_sub(state.dropped);
         drop_tool_outputs(&mut kept, outputs_before, self.inner.bundle_root);
         kept
@@ -5729,7 +5733,7 @@ impl Daemon {
     /// What turn `key` on `session` delivered, read from the saved history.
     pub(crate) fn saved_turn_deliveries(&self, session: &str, key: &str) -> Vec<Delivered> {
         self.load_history(session)
-            .map_or_else(|_| Vec::new(), |history| resume::delivered(&history, key))
+            .map_or_else(|_| Vec::new(), |history| self.delivered(&history, key))
     }
 
     /// The hooks a turn runs: `<bundle>/hooks.json`, then each plugin's hooks file. A broken
@@ -6547,6 +6551,46 @@ impl Daemon {
         .for_trust(cfg.trust)
     }
 
+    /// The saved steps of the work turn `key` goes on with, in every attempt [`Self::work_keys`]
+    /// knows of.
+    fn earlier_steps(&self, history: &[Message], key: &str, asked: Option<&str>) -> Vec<Message> {
+        resume::steps_of(history, &self.work_keys(history, key, asked))
+    }
+
+    /// The turns whose steps are the work turn `key` goes on with: itself, and each turn that asked
+    /// for an approval it answers or that answered one of theirs. `asked` is the turn it answers
+    /// for when the host doesn't know. Empty when `history` holds none of their steps.
+    fn work_keys(&self, history: &[Message], key: &str, asked: Option<&str>) -> Vec<String> {
+        let host = self.sense_host();
+        let answered = |key: &str| host.as_ref().and_then(|host| host.answered_for(key));
+        let mut keys = vec![key.to_string()];
+        let mut next = answered(key).or_else(|| asked.map(str::to_owned));
+        while let Some(asked) = next.filter(|asked| !keys.contains(asked)) {
+            next = answered(&asked);
+            keys.push(asked);
+        }
+        let mut others: Vec<&str> = resume::owners(history).into_iter().flatten().collect();
+        let known = |key: &&str| keys.iter().any(|known| known == key);
+        if !others.iter().any(known) {
+            return Vec::new();
+        }
+        others.sort_unstable();
+        others.dedup();
+        let mut others: Vec<_> = (others.into_iter())
+            .filter(|key| !keys.iter().any(|known| known == key))
+            .filter_map(|key| Some((key, answered(key)?)))
+            .collect();
+        while let Some(at) = others.iter().position(|(_, asked)| keys.contains(asked)) {
+            keys.push(others.swap_remove(at).0.into());
+        }
+        keys
+    }
+
+    /// What the work turn `key` goes on with delivered, in every attempt `history` keeps.
+    pub(crate) fn delivered(&self, history: &[Message], key: &str) -> Vec<Delivered> {
+        deliveries(&self.earlier_steps(history, key, None))
+    }
+
     /// The work a turn goes on with when it answers an approval: the turn that `asked`, or else the
     /// one `key` answers for, with every other turn that answered for it.
     fn goes_on(
@@ -6854,7 +6898,7 @@ impl Daemon {
                 return Ok(self.render(&key, TurnOutcome::AwaitingApproval(cp), 0));
             }
             let mut ended = report(&key, status, text);
-            ended.delivered = resume::delivered(&history, &key);
+            ended.delivered = self.delivered(&history, &key);
             Ok(ended)
         };
         let attempt = match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
@@ -6955,7 +6999,7 @@ impl Daemon {
     fn refused_report(&self, session: &str, key: &str) -> Result<TurnReport> {
         let mut result = report(key, "refused", REFUSAL_REPLY);
         let reader = self.arc_store()?.joined_turn(key)?;
-        result.delivered = resume::delivered(
+        result.delivered = self.delivered(
             &self.load_history(session)?,
             reader.as_deref().unwrap_or(key),
         );
@@ -6997,7 +7041,7 @@ impl Daemon {
             self.mark_snapshots_dirty();
         }
         let mut result = report(key, "refused", REFUSAL_REPLY);
-        result.delivered = resume::delivered(history, key);
+        result.delivered = self.delivered(history, key);
         result.undelivered_guidance = missed;
         Ok(result)
     }
@@ -7068,7 +7112,7 @@ impl Daemon {
             Found::Reply(text) => report(key, "completed", &text),
             _ => report(key, "abandoned", "the turn ended without a saved reply"),
         };
-        ended.delivered = resume::delivered(&history, &by);
+        ended.delivered = self.delivered(&history, &by);
         Ok(Some(ended))
     }
 
@@ -7244,26 +7288,30 @@ impl Daemon {
             Found::Reply(text) => {
                 self.save_history_cas(&req.session, &history, loaded.generation)?;
                 let mut done = report(key, "completed", &text);
-                done.delivered = resume::delivered(&history, key);
+                done.delivered = self.delivered(&history, key);
                 return Ok(done);
             }
             Found::Approval(checkpoint) => {
                 let steps = resume::with_cut_step(&history, &checkpoint);
                 let mut waits = self.render(key, TurnOutcome::AwaitingApproval(checkpoint), 0);
-                waits.delivered = resume::delivered(&steps, key);
+                waits.delivered = self.delivered(&steps, key);
                 return Ok(waits);
             }
         };
         let private_notice = req.transport.as_deref() == Some("scheduler")
             && req.session.starts_with("scheduled:refusal-");
+        let earlier = self.earlier_steps(&history, key, None);
+        // A clean turn answers for a turn that failed, so its own report leaves that one's sends out.
+        let before = if req.clean_context {
+            Vec::new()
+        } else {
+            deliveries(&earlier)
+        };
         // Another turn may have sent something in this chat between two attempts of this one.
-        let sent_in = |turn: &[Message]| resume::delivered(turn, key);
+        let sent_with = |new: &[Message]| [before.clone(), deliveries(new)].concat();
         // Friends hears what an earlier attempt wrote before it is asked who is owed an answer.
         let wrote = Cell::new(0);
-        if let Some((start, _)) = &cut_off
-            && let Some(told) =
-                self.tell_wrote(req, key, &sent_in(&history[*start..]), &wrote, true)
-        {
+        if let Some(told) = self.tell_wrote(req, key, &before, &wrote, true) {
             let _ = told.recv();
         }
         let mut evidence = if private_notice {
@@ -7420,9 +7468,10 @@ impl Daemon {
                 ])),
             )
         };
+        // A clean turn doesn't see its earlier steps, but what they sent went out all the same.
+        wrote_already(&mut cfg, &earlier);
         if cut_off.is_some() {
             resume::restore_imessage_calls(&history, key, &cfg);
-            wrote_already(&mut cfg, &resume::delivered(&history, key));
             if let (Some(w), Some(wait)) = (&mut cfg.waiting, resume::waited(&history, key)) {
                 w.wait = wait;
             }
@@ -7519,7 +7568,7 @@ impl Daemon {
         let trim = trim_report(&history, &sent, &budget, measured, own, own);
         if trim.trimmed() {
             drop_tool_outputs(&mut history, trim.outputs_before, self.bundle().root());
-            history.drain(..trim.messages_dropped);
+            resume::drop_oldest(&mut history, trim.messages_dropped);
             // The trim may have dropped the message that told of the late skills.
             opening_message = with_evidence(&history);
             log.emit(
@@ -7630,8 +7679,7 @@ impl Daemon {
                 if let Some(host) = self.sense_host() {
                     host.turn_saved(key);
                 }
-                let turn = history.get(mine..).unwrap_or_default();
-                self.tell_wrote(req, key, &sent_in(turn), &wrote, false);
+                self.tell_wrote(req, key, &sent_with(since), &wrote, false);
                 self.view(req, &shared.arc, &req.session)
                     .for_board(req)
                     .saved(self.clock.now_ms());
@@ -7713,8 +7761,8 @@ impl Daemon {
         }
         self.drain_outbound_records(&req.session);
         // The loop's own history keeps every message of the turn, trimmed or not.
-        let own = own - trim.messages_dropped;
-        let delivered = delivered_by(history.get(own..).unwrap_or_default(), &outcome, sent_in);
+        let new = history.get(turn_start..).unwrap_or_default();
+        let delivered = delivered_by(new, &outcome, sent_with);
         let mut report = self.render(key, outcome, trim.messages_dropped);
         looped.annotate(&mut report);
         report.delivered = delivered;
@@ -8119,6 +8167,8 @@ impl Daemon {
             Ok(checkpoint) => checkpoint,
             Err(error) => return early_err(TurnError::Approval(error).into()),
         };
+        let results_restored =
+            (checkpoint.as_ref()).is_some_and(|cp| restore_unsaved_results(&mut history, cp));
         // Whoever approved the call, the turn is still the asker's and sees what they may.
         let asker = checkpoint.as_ref().map(|cp| cp.asker_trust);
         let req = &TurnRequest {
@@ -8147,6 +8197,9 @@ impl Daemon {
         let original_key = history
             .get(opened)
             .and_then(resume::turn_key)
+            .map(str::to_owned);
+        let owner = origin
+            .and_then(|at| *resume::owners(&history[..=at]).last()?)
             .map(str::to_owned);
         // The approver's chat and the session's latest board can have different
         // readers. Only the saved opening can establish a group's original audience.
@@ -8207,7 +8260,6 @@ impl Daemon {
         if let Some(w) = &mut cfg.waiting {
             w.thread = None;
         }
-        wrote_already(&mut cfg, &deliveries(&history[opened..]));
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
             model,
@@ -8313,10 +8365,26 @@ impl Daemon {
         // checkpoint ownership AND expected-generation CAS: never retire a checkpoint if
         // persisting fails, and never let a stalled writer overwrite history after another
         // process took over ownership or advanced history generation.
+        let answering = self
+            .sense_host()
+            .and_then(|host| host.mailbox_turn(&cancel).map(|key| (host, key)));
+        let by = answering.as_ref().map(|(_, key)| key.as_str());
+        // Another turn may have opened since the work the call belongs to, and dropped its steps.
+        let asked_by = owner
+            .or_else(|| (answering.as_ref()).and_then(|(host, key)| host.answered_for(key)))
+            .or_else(|| original_key.clone());
+        let asked_by = asked_by.as_deref();
+        let resumed_at = history.len();
         let mut commit_history = |history: &[Message], fence: Option<&HistoryOwnershipFence>| {
             let mut saved = looped.saved(history).into_owned();
             if let Some(key) = &original_key {
                 looped.keep_untold(history, &mut saved, key);
+            }
+            let new = resumed_at.saturating_sub(looped.dropped());
+            for step in saved.iter_mut().skip(new) {
+                if step.role == Role::Assistant {
+                    step.turn = asked_by.or(by).map(str::to_owned);
+                }
             }
             match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
                 Ok(new_gen) => {
@@ -8373,22 +8441,33 @@ impl Daemon {
             news.extend(handed_off.news(history));
             Ok(news)
         };
-        let answering = self
-            .sense_host()
-            .and_then(|host| host.mailbox_turn(&cancel).map(|key| (host, key)));
+        let earlier = match asked_by {
+            Some(asked) => self.earlier_steps(&history, by.unwrap_or(asked), asked_by),
+            None => history[opened..].to_vec(),
+        };
+        wrote_already(&mut cfg, &earlier);
+        cfg.results_restored = results_restored;
+        cfg.own_end = asked_by.and_then(|asked| {
+            let keys = self.work_keys(&history, by.unwrap_or(asked), asked_by);
+            resume::end_of(&history, &keys)
+        });
+        // The turn's own messages: a later turn may have opened, and sent, since it asked.
+        let mine = |history: &[Message]| {
+            let new = history.get(resumed_at..).unwrap_or_default();
+            [earlier.as_slice(), new].concat()
+        };
         let wrote = Cell::new(0);
         if let Some((_, key)) = &answering {
             let steps = match &checkpoint {
-                Some(cp) => resume::with_cut_step(&history[opened..], cp),
-                None => history[opened..].to_vec(),
+                Some(cp) => resume::with_cut_step(&earlier, cp),
+                None => earlier.clone(),
             };
             self.tell_wrote(req, key, &deliveries(&steps), &wrote, true);
         }
         let mut saved_step = |history: &[Message]| {
             if let Some((host, key)) = &answering {
                 host.turn_saved(key);
-                let turn = history.get(opened..).unwrap_or_default();
-                self.tell_wrote(req, key, &deliveries(turn), &wrote, false);
+                self.tell_wrote(req, key, &deliveries(&mine(history)), &wrote, false);
             }
         };
         let observer = TurnObserver {
@@ -8433,10 +8512,12 @@ impl Daemon {
                     // The host closes the original and the approval reply in one transaction.
                     let mut result = report(key, "refused", REFUSAL_REPLY);
                     result.refusal_code = ModelError::refusal_category(reason).map(str::to_owned);
-                    result.delivered = resume::delivered(&history, key);
                     Ok(result)
                 };
-                Some(result)
+                Some(result.map(|refused| TurnReport {
+                    delivered: deliveries(&mine(&history)),
+                    ..refused
+                }))
             }
             _ => None,
         };
@@ -8477,11 +8558,7 @@ impl Daemon {
         self.save_measure(&req.session, looped.measure());
         self.drain_outbound_records(&req.session);
         self.after_turn();
-        let delivered = delivered_by(
-            history.get(opened..).unwrap_or_default(),
-            &outcome,
-            deliveries,
-        );
+        let delivered = delivered_by(&mine(&history), &outcome, deliveries);
         let mut report = self.render("resume", outcome, 0);
         looped.annotate(&mut report);
         report.delivered = delivered;
@@ -10456,6 +10533,26 @@ mod waiting_tests {
             waiting(&unnamed, 0).unwrap().who.as_deref(),
             Some("The person")
         );
+    }
+
+    /// The words of a send that failed may have arrived, so a turn that goes on knows it was tried.
+    #[test]
+    fn a_turn_that_goes_on_knows_an_unconfirmed_send_was_tried_here() {
+        let told = |chat: &str, answer: &str, failed: bool| {
+            let input = json!({"sense": "imessage", "conversation_id": chat, "text": "At six"});
+            let earlier = [
+                Message::assistant(vec![ContentBlock::tool_use("id", "send_message", input)]),
+                Message::user(vec![ContentBlock::tool_result("id", answer, failed)]),
+            ];
+            let mut cfg = TurnConfig::new("b", "imessage:chat-1", "outward", "m");
+            cfg.waiting = waiting(&dm("imessage"), 0);
+            wrote_already(&mut cfg, &earlier);
+            let w = cfg.waiting.unwrap();
+            (w.wrote, w.tried)
+        };
+        let unconfirmed = "iMessage delivery unconfirmed. Do not resend.";
+        assert_eq!(told("chat-1", unconfirmed, true), (false, true));
+        assert_eq!(told("chat-2", unconfirmed, true), (false, false));
     }
 
     #[test]

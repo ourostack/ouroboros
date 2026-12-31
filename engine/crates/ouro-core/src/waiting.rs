@@ -9,6 +9,7 @@
 //! ([`NOT_SENT`]), so an answer written there is sent rather than lost.
 
 use crate::exec::ToolCall;
+use crate::message::Message;
 use serde::{Deserialize, Serialize};
 
 /// What the model is told when it ends with text in a chat it already wrote to with
@@ -36,6 +37,9 @@ pub struct Waiting {
     pub streams: bool,
     /// Whether an earlier attempt of the turn already wrote there with `send_message`.
     pub wrote: bool,
+    /// Whether an earlier attempt of the turn called `send_message` there, whatever came of it: one
+    /// that failed may still have arrived.
+    pub tried: bool,
 }
 
 /// How long the person has waited, and when the agent last wrote to them. Kept with the turn's
@@ -102,6 +106,18 @@ impl Waiting {
             })
     }
 
+    /// Whether a call in `steps` is a message to them, whatever came of it.
+    pub fn tried_in(&self, steps: &[Message]) -> bool {
+        let calls = steps.iter().flat_map(|m| m.tool_uses());
+        calls
+            .map(|(id, name, input)| ToolCall {
+                id: id.into(),
+                name: name.into(),
+                input: input.clone(),
+            })
+            .any(|call| self.reaches_them(&call))
+    }
+
     /// The line the model sees, e.g. `Ari has waited 47 s for your reply; you last wrote to
     /// them 30 s ago.` Once the turn `wrote` with `send_message`, it says that is its voice. When
     /// the one message of theirs the turn read is in a thread, it says the answer goes there.
@@ -162,6 +178,7 @@ mod tests {
             thread: None,
             streams: true,
             wrote: false,
+            tried: false,
         }
     }
 
