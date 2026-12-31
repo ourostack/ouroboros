@@ -41,6 +41,9 @@ pub enum PreparationPhase {
     /// What the sense host does first: waiting for a model, checking the sender and reading
     /// attachments. On Windows it also waits for a foreground command to leave the session.
     Host,
+    /// Telling the `friends` server what the turn opens with, and waiting for the MCP servers to
+    /// start when they aren't running.
+    Friends,
     Refresh,
     Ready,
     State,
@@ -63,8 +66,9 @@ pub enum PreparationPhase {
 }
 
 impl PreparationPhase {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Host,
+        Self::Friends,
         Self::Refresh,
         Self::Ready,
         Self::State,
@@ -87,6 +91,7 @@ impl PreparationPhase {
     pub fn name(self) -> &'static str {
         match self {
             Self::Host => "host",
+            Self::Friends => "friends",
             Self::Refresh => "refresh",
             Self::Ready => "ready",
             Self::State => "state",

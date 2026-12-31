@@ -836,6 +836,9 @@ struct Listener;
 /// The first friends that counts what is owed by what it was told.
 const TAKES_LATE: &str = "@ouro.bot/friends@0.1.0-alpha.62";
 
+/// How long it takes to hear something when a test makes it `slow`.
+const SLOW: Duration = Duration::from_millis(300);
+
 impl ServerBackend for Listener {
     fn server_info(&self) -> (String, String) {
         // As every alpha does, unless the test has another server stand in front of it.
@@ -887,6 +890,9 @@ impl ServerBackend for Listener {
             }
             let text = format!("owed by you: {owed:?}");
             return ToolCallResult::text(json!({ "text": text }).to_string());
+        }
+        if Path::new("slow").exists() {
+            std::thread::sleep(SLOW);
         }
         let before = std::fs::read_to_string("heard.jsonl").unwrap_or_default();
         let mut heard = std::fs::OpenOptions::new()
@@ -998,6 +1004,34 @@ fn friends_hears_each_message_a_running_turn_reads_as_it_reads_it() {
     assert!(host.wait_idle(PATIENCE));
     expected.push(("agent".into(), "sent-1".into(), REPLY.into()));
     assert_eq!(heard(), expected);
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// A turn held up by its friends server says so, rather than blaming what else its host does.
+#[test]
+fn waiting_for_friends_before_a_turn_is_measured_as_that() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let _heard = listened(&root);
+    std::fs::write(root.join("slow"), "").unwrap();
+    let quiet = Script::new(vec![], Ok("NO_REPLY"));
+    let (daemon, host, sense, _outbox, _) = connected(&root, Arc::new(Stuck(None)), quiet, NOON);
+    say(&sense, "m1", "note it", NOON);
+    until("no turn", &root, || {
+        let told = daemon.telemetry();
+        told.iter().any(|event| event.name == "turn_preparation")
+    });
+    let told = daemon.telemetry();
+    let ready = told.iter().find(|event| event.name == "turn_preparation");
+    let attrs = &ready.unwrap().attrs;
+    let part = |name: &str| attrs["phases_ms"][name].as_u64().unwrap();
+    assert!(part("friends") >= 300, "{attrs:?}");
+    assert!(
+        part("host") + part("friends") <= attrs["elapsed_ms"].as_u64().unwrap(),
+        "counted twice: {attrs:?}"
+    );
+    assert!(host.wait_idle(PATIENCE));
     sense.shutdown();
     host.shutdown();
 }

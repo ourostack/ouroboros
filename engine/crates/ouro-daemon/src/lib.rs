@@ -6661,7 +6661,7 @@ impl Daemon {
         cancel: CancelToken,
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
-        let mut preparation = Preparation::taken_at(self, cancel.taken_at());
+        let mut preparation = Preparation::hosted(self, &cancel);
         self.refresh_bundle();
         preparation.next(Phase::Ready);
         self.check_ready()?;

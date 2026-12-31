@@ -325,6 +325,8 @@ impl std::fmt::Debug for ApprovalStop {
 struct TurnSignals {
     /// When its host took the turn up, where one said so.
     taken_at: std::sync::OnceLock<Instant>,
+    /// How long of the time since then went on telling the `friends` server.
+    told_friends: std::sync::OnceLock<Duration>,
     cancelled: AtomicBool,
     abandoned: AtomicBool,
     approval_stop: Option<ApprovalStop>,
@@ -509,6 +511,15 @@ impl CancelToken {
 
     pub fn taken_at(&self) -> Option<Instant> {
         self.0.root().taken_at.get().copied()
+    }
+
+    /// Says how long its host waited for the `friends` server before the engine had the turn.
+    pub fn set_told_friends(&self, took: Duration) {
+        let _ = self.0.root().told_friends.set(took);
+    }
+
+    pub fn told_friends(&self) -> Option<Duration> {
+        self.0.root().told_friends.get().copied()
     }
 
     pub fn cancel(&self) {

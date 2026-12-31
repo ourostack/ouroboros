@@ -1,6 +1,7 @@
 //! Content-free measurements of the work before an engine turn starts.
 
 use crate::Daemon;
+use ouro_core::CancelToken;
 pub(crate) use ouro_core::telemetry::PreparationPhase as Phase;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use std::collections::BTreeMap;
@@ -24,16 +25,23 @@ fn millis(time: Duration) -> u64 {
 
 impl<'a> Preparation<'a> {
     pub(crate) fn new(daemon: &'a Daemon) -> Self {
-        Self::taken_at(daemon, None)
+        Self::taken_up(daemon, None, Duration::ZERO)
     }
 
-    /// [`Self::new`] for a turn its host took up at `taken`, before the engine had it.
-    pub(crate) fn taken_at(daemon: &'a Daemon, taken: Option<Instant>) -> Self {
+    /// [`Self::new`] for a turn its host may have taken up before the engine had it.
+    pub(crate) fn hosted(daemon: &'a Daemon, cancel: &CancelToken) -> Self {
+        let told_friends = cancel.told_friends().unwrap_or_default();
+        Self::taken_up(daemon, cancel.taken_at(), told_friends)
+    }
+
+    fn taken_up(daemon: &'a Daemon, taken: Option<Instant>, told_friends: Duration) -> Self {
         let now = Instant::now();
         let began = taken.unwrap_or(now);
         let mut elapsed = BTreeMap::new();
         if taken.is_some() {
-            elapsed.insert(Phase::Host.name(), millis(now.duration_since(began)));
+            let host = now.duration_since(began).saturating_sub(told_friends);
+            elapsed.insert(Phase::Host.name(), millis(host));
+            elapsed.insert(Phase::Friends.name(), millis(told_friends));
         }
         Self {
             daemon,
