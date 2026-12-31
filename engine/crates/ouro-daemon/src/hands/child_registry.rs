@@ -215,6 +215,7 @@ impl ChildRegistry {
 
     /// Holds a new child of `session` as running, then saves its record, before its thread
     /// starts. `record` says what the child is; this adds whose it is and where it stands.
+    #[cfg(test)]
     pub(crate) fn start(&self, id: &str, session: &str, cancel: CancelToken, mut record: Value) {
         if let Some(fields) = record.as_object_mut() {
             fields.insert("parent_session".into(), json!(session));
@@ -241,22 +242,141 @@ impl ChildRegistry {
         self.save(id, &record);
     }
 
+    /// Saves the opening contract before publishing a new child to its caller.
+    pub(crate) fn start_checked(
+        &self,
+        id: &str,
+        session: &str,
+        cancel: CancelToken,
+        mut record: Value,
+    ) -> Result<(), String> {
+        record["parent_session"] = json!(session);
+        record["state"] = json!("running");
+        if let Some(fields) = record.as_object_mut() {
+            fields.extend(owner().as_object().cloned().unwrap_or_default());
+        }
+        let mut children = self.lock();
+        self.store
+            .put_record(SUBAGENT_ARC_KIND, id, &record)
+            .map_err(|e| e.to_string())?;
+        children.insert(
+            id.into(),
+            Child {
+                session: session.into(),
+                cancel,
+                idle: None,
+                record,
+                result: None,
+                saved: false,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn recoverable(&self, session: Option<&str>) -> Result<Vec<Record>, String> {
+        Ok(self
+            .store
+            .list(SUBAGENT_ARC_KIND)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|r| r.body["state"] == "running" && r.body.get("checkpoint").is_some())
+            .filter(|r| session.is_none_or(|s| r.body["parent_session"] == s))
+            .filter(|r| owner_gone(&r.body, true))
+            .collect())
+    }
+
+    pub(crate) fn in_doubt(&self) -> Result<bool, String> {
+        let children = self.lock();
+        Ok(self
+            .store
+            .list(SUBAGENT_ARC_KIND)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|r| {
+                r.body["state"] == "running"
+                    && r.body.get("checkpoint").is_some()
+                    && !children.contains_key(&r.id)
+            }))
+    }
+
+    /// Only one process can take a stopped owner's child. Hold it before releasing this lock.
+    pub(crate) fn claim(&self, record: &Record, cancel: CancelToken) -> Result<bool, String> {
+        let session = record.body["parent_session"]
+            .as_str()
+            .ok_or("the child has no parent conversation")?;
+        let mut children = self.lock();
+        if children.contains_key(&record.id) {
+            return Ok(false);
+        }
+        let mut body = record.body.clone();
+        if let Some(fields) = body.as_object_mut() {
+            fields.extend(owner().as_object().cloned().unwrap_or_default());
+        }
+        match self
+            .store
+            .cas_update(SUBAGENT_ARC_KIND, &record.id, record.generation, &body)
+        {
+            Err(ouro_arc::ArcError::Conflict { .. }) => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+            Ok(_) => {}
+        }
+        children.insert(
+            record.id.clone(),
+            Child {
+                session: session.into(),
+                cancel,
+                idle: None,
+                record: body,
+                result: None,
+                saved: false,
+            },
+        );
+        Ok(true)
+    }
+
+    /// A failed checkpoint stops the turn before its next tool can run.
+    pub(crate) fn checkpoint(&self, id: &str, checkpoint: &Value) -> Result<(), String> {
+        let mut children = self.lock();
+        let child = children.get_mut(id).ok_or("the child is no longer held")?;
+        if child.result.is_some() {
+            return Err("the child has already ended".into());
+        }
+        let mut body = child.record.clone();
+        body["checkpoint"] = checkpoint.clone();
+        self.store
+            .transaction(|tx| {
+                let saved = tx.get_record(SUBAGENT_ARC_KIND, id)?.ok_or_else(|| {
+                    ouro_arc::ArcError::Invalid {
+                        what: "child checkpoint",
+                        detail: "the child's record is missing".into(),
+                    }
+                })?;
+                if saved.body["boot"] != body["boot"] || saved.body["state"] != "running" {
+                    return Err(ouro_arc::ArcError::Invalid {
+                        what: "child checkpoint",
+                        detail: "the child's record has another owner or has ended".into(),
+                    });
+                }
+                tx.cas_update(SUBAGENT_ARC_KIND, id, saved.generation, &body)
+            })
+            .map_err(|e| e.to_string())?;
+        child.record = body;
+        Ok(())
+    }
+
     /// Records a child's result: saves it, then wakes everyone waiting. The first result is
     /// final; a later one is ignored.
     pub(crate) fn finish(&self, id: &str, result: SubagentResult, finished_at_ms: u64) {
-        let record = match self.lock().get(id) {
-            Some(child) if child.result.is_none() => {
-                finished(&child.record, &result, finished_at_ms)
-            }
-            _ => return,
+        let mut children = self.lock();
+        let Some(child) = children.get_mut(id).filter(|child| child.result.is_none()) else {
+            return;
         };
+        let record = finished(&child.record, &result, finished_at_ms);
         let saved = self.save(id, &record);
-        if let Some(child) = self.lock().get_mut(id)
-            && child.result.is_none()
-        {
-            child.result = Some(result);
-            child.saved = saved;
-        }
+        child.record = record;
+        child.result = Some(result);
+        child.saved = saved;
+        drop(children);
         self.reported.notify_all();
     }
 
@@ -378,6 +498,7 @@ impl ChildRegistry {
         records
             .iter()
             .filter(|record| record.body["state"].as_str() == Some("running"))
+            .filter(|record| record.body.get("checkpoint").is_none())
             .filter(|record| owner_gone(&record.body, true))
             .filter(|record| self.interrupt_unheld(record))
             .map(|record| record.id.clone())
@@ -406,7 +527,7 @@ impl ChildRegistry {
         } else {
             record.body["boot"].as_str() == Some(boot_id())
         };
-        if gone && self.interrupt_unheld(&record) {
+        if gone && record.body.get("checkpoint").is_none() && self.interrupt_unheld(&record) {
             // No process holds it any more: it ended without its result reaching the store.
             return SubagentState::Finished(ended(SubagentStatus::Interrupted, INTERRUPTED));
         }
@@ -481,6 +602,85 @@ mod tests {
 
     fn store(dir: &std::path::Path) -> ArcStore {
         ArcStore::open_bundle(dir).unwrap()
+    }
+
+    #[test]
+    fn two_recoverers_claim_one_child_and_keep_its_latest_step_with_the_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store
+            .put_record(
+                SUBAGENT_ARC_KIND,
+                "sub-recover",
+                &json!({
+                    "parent_session": "s", "state": "running", "checkpoint": {"history":[]},
+                    "boot": "stopped-test-owner", "owner_pid": std::process::id(),
+                }),
+            )
+            .unwrap();
+        let record = store
+            .get_record(SUBAGENT_ARC_KIND, "sub-recover")
+            .unwrap()
+            .unwrap();
+        let first = ChildRegistry::for_store(&store);
+        let second = Arc::new(ChildRegistry {
+            store: ArcStore::open_bundle(dir.path()).unwrap(),
+            children: Mutex::default(),
+            reported: Condvar::new(),
+        });
+        assert!(first.in_doubt().unwrap());
+        assert!(first.reconcile().is_empty());
+        assert_eq!(first.state("sub-recover", "s"), SubagentState::Running);
+        let barrier = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                first.claim(&record, CancelToken::new()).unwrap()
+            });
+            let b = scope.spawn(|| {
+                barrier.wait();
+                second.claim(&record, CancelToken::new()).unwrap()
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a, b, "exactly one recoverer owns the child");
+        let winner = if a { &first } else { &second };
+        assert!(!winner.in_doubt().unwrap());
+        let checkpoint = json!({"history": ["the effect finished"]});
+        winner.checkpoint("sub-recover", &checkpoint).unwrap();
+        winner.finish(
+            "sub-recover",
+            ended(SubagentStatus::Completed, "finished once"),
+            5,
+        );
+        assert!(winner.checkpoint("sub-recover", &json!({})).is_err());
+        let saved = store
+            .get_record(SUBAGENT_ARC_KIND, "sub-recover")
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.body["checkpoint"], checkpoint);
+        assert_eq!(saved.body["result"]["summary"], "finished once");
+        assert_eq!(
+            winner.state("sub-recover", "someone-else"),
+            SubagentState::Unknown
+        );
+    }
+
+    #[test]
+    fn a_failed_opening_checkpoint_never_replaces_the_child_already_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ChildRegistry::for_store(&store(dir.path()));
+        registry
+            .start_checked("sub-one", "s", CancelToken::new(), json!({"checkpoint":{}}))
+            .unwrap();
+        assert!(
+            registry
+                .start_checked("sub-one", "other", CancelToken::new(), json!({}))
+                .is_err()
+        );
+        assert_eq!(registry.state("sub-one", "s"), SubagentState::Running);
+        assert_eq!(registry.state("sub-one", "other"), SubagentState::Unknown);
+        assert!(registry.checkpoint("sub-missing", &json!({})).is_err());
     }
 
     fn put(store: &ArcStore, id: &str, body: Value) {

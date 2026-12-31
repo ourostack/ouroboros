@@ -481,6 +481,7 @@ impl ControlServer {
             daemon.attach_sense_host(host.clone());
         }
         daemon.set_lane_executors(lanes.clone());
+        daemon.resume_subagents()?;
         let interrupted = daemon.interrupted_turns()?;
         let started_at_ms = daemon.clock().now_ms();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1938,7 +1939,8 @@ const RECHECK_TURNS: Duration = Duration::from_secs(60);
 fn recheck_turns(state: &Weak<ServerState>, pause: Duration) {
     let still = || {
         let state = state.upgrade()?;
-        let watch = !state.stop.load(Ordering::SeqCst) && state.daemon.has_turns_in_doubt();
+        let watch = !state.stop.load(Ordering::SeqCst)
+            && (state.daemon.has_turns_in_doubt() || state.daemon.has_subagents_in_doubt());
         watch.then_some(state)
     };
     while still().is_some() {
@@ -1946,6 +1948,17 @@ fn recheck_turns(state: &Weak<ServerState>, pause: Duration) {
         let Some(state) = still() else { return };
         // A look that fails leaves them in doubt, so the next one finds them.
         resume_turns(&state, state.daemon.interrupted_turns().unwrap_or_default());
+        if let Err(error) = state.daemon.resume_subagents() {
+            state.daemon.telemetry_sink().emit(
+                TelemetryEvent::new(
+                    "subagents",
+                    "subagent_recovery_error",
+                    Level::Error,
+                    state.daemon.clock().now_ms(),
+                )
+                .attr("error", error.to_string()),
+            );
+        }
     }
 }
 
