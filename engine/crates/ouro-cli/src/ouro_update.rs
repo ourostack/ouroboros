@@ -794,11 +794,13 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
             lines.each_ref().map(|line| line.ok),
             [true, true, false, false]
         );
-        assert!(lines[2]
-            .fix
-            .as_ref()
-            .unwrap()
-            .contains("`ouro update` tries now"));
+        assert!(
+            lines[2]
+                .fix
+                .as_ref()
+                .unwrap()
+                .contains("`ouro update` tries now")
+        );
         home.install("echo 'self-update: updated: a -> b'");
         assert!(pass().ok);
         home.install(slow);
