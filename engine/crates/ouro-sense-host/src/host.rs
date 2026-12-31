@@ -90,7 +90,7 @@ pub use side::{BRIEF, HANDED_BACK};
 mod watch;
 
 use decisions::{
-    ApprovalIdentity, ApprovalOrigin, Approved, Decided, Decisions, ResumedDisposition,
+    ApprovalIdentity, ApprovalOrigin, Approved, Decided, Decisions, Place, ResumedDisposition,
     ResumedRecord, Resuming, approval_digest_in_params, payload_carries_approval_digest,
     stored_payload_matches_approval,
 };
@@ -409,6 +409,8 @@ struct Turn {
     notes: ouro_core::SteerNotes,
     /// The message it opened with, without the rest of its quick burst (see [`Host::gather`]).
     opening: Job,
+    /// Where what it answers was asked, when that was another message: it goes on after an approval.
+    asked_in: Option<Place>,
     /// Who hears each message it reads (see [`Host::said`]).
     tell: Option<Sender<Told>>,
     /// A normal omission is grouped only after this job has finished judging it.
@@ -487,6 +489,7 @@ impl Turn {
             talked_over: false,
             notes: Default::default(),
             opening: job.clone(),
+            asked_in: None,
             tell: None,
             left_out: None,
         }
@@ -526,6 +529,9 @@ impl Turn {
     /// The message that where the turn's own `reply_to` leads is under: none in the main chat,
     /// where a burst not all written in one place is answered (see [`Host::address`]).
     fn answers(&self) -> Option<String> {
+        if let Some(asked_in) = &self.asked_in {
+            return asked_in.thread.clone();
+        }
         let to = reply_target(&self.opening.params);
         let burst = Some(self.key.clone());
         let mut rest = self.absorbed.iter().filter(|job| job.burst == burst);
@@ -3200,15 +3206,20 @@ impl Host {
             }
             return self.hold_stranger(job, ck, unchecked.map(|e| e.message));
         }
+        let session_id = session_of(ck, p);
         let mut ctx = Ctx {
             origin: ApprovalOrigin {
                 key: job.key.clone(),
+                place: Some(Place {
+                    thread: reply_target(p).filter(|_| p.transport_meta[APART_META] != true),
+                    under: (self.reply_to(job, &session_id)).and_then(|to| to.in_reply_to),
+                }),
                 friend_id: sender.friend_id.clone(),
                 trust: sender.effective,
             },
             link: &link,
             job,
-            session_id: session_of(ck, p),
+            session_id,
             sender,
             attempt,
             afresh,
@@ -3598,7 +3609,7 @@ impl Host {
             cancel: cancel.clone(),
             media,
             group: self.group_of(job),
-            reply_to: self.reply_to(job, session_id),
+            reply_to: self.turn_reply_to(ctx, session_id),
             clean_context: ctx.recovering,
             inbound_key: Some(job.key.clone()),
         };
@@ -3683,7 +3694,39 @@ impl Host {
         self.address(&job.sense_id, &job.params, session_id)
     }
 
-    /// The same for the message `p` that came in through `sense`.
+    /// The same for the turn as a whole. One that goes on after an approval still answers what it
+    /// was asked, so it goes where that was asked, wherever the yes was written.
+    fn turn_reply_to(&self, ctx: &Ctx<'_>, session_id: &str) -> Option<ReplyTo> {
+        let to = self.reply_to(ctx.job, session_id)?;
+        Some(ReplyTo {
+            in_reply_to: match &ctx.origin.place {
+                Some(place) => place.under.clone(),
+                None => to.in_reply_to,
+            },
+            ..to
+        })
+    }
+
+    /// From here on the turn answers what the approval was asked for, where that was asked.
+    fn answer_asked(&self, ctx: &mut Ctx<'_>, ck: &str, approved: &Approved) {
+        let Some(origin) = &approved.origin else {
+            return;
+        };
+        ctx.origin.clone_from(origin);
+        self.on_conv(ck, |conv| {
+            if conv.turn.key == ctx.job.key {
+                conv.turn.asked_in.clone_from(&origin.place);
+            }
+        });
+    }
+
+    /// The message the turn's own words go under, where `send_message` would put them, so a topic
+    /// stays in its thread (ouroboros#5570). None in the main chat.
+    fn answer_under(&self, ctx: &Ctx<'_>) -> Option<String> {
+        self.turn_reply_to(ctx, &ctx.session_id)?.in_reply_to
+    }
+
+    /// The same as [`Self::reply_to`] for the message `p` that came in through `sense`.
     fn address(&self, sense: &str, p: &InboundParams, session_id: &str) -> Option<ReplyTo> {
         let sent_to = conv_key(&self.unprompted_transport(sense), &p.conversation_id);
         let message_id = [NEWEST_META, "message_id"]
@@ -4556,7 +4599,7 @@ impl Host {
             conversation_id: owner_conversation,
             // Where an ordinary answer to the message would go.
             thread_id: p.thread_id.clone().filter(|_| own_chat),
-            in_reply_to: None,
+            in_reply_to: own_chat.then(|| self.answer_under(ctx)).flatten(),
             kind: OutboundKind::Message,
             stream_id: None,
             text,
@@ -4801,6 +4844,7 @@ impl Host {
                 let (key, _) = pending.out_key.strip_prefix("out:")?.rsplit_once(':')?;
                 Some(ApprovalOrigin {
                     key: key.into(),
+                    place: None,
                     friend_id: None,
                     trust: Trust::Stranger,
                 })
@@ -4828,9 +4872,7 @@ impl Host {
     /// approval spent: a replay of the turn goes on from the session's history instead (see
     /// [`Self::replay_approval`]).
     fn resume_approved(&self, ctx: &mut Ctx<'_>, ck: &str, approved: &Approved) -> bool {
-        if let Some(origin) = &approved.origin {
-            ctx.origin.clone_from(origin);
-        }
+        self.answer_asked(ctx, ck, approved);
         // Record in-flight resume state BEFORE invoking `runner.resume`, along with whether
         // the checkpoint lives in our `ArcStore`. If the process crashes after the runner
         // consumes the checkpoint and before `decisions().resumed()` runs below, recovery
@@ -4902,7 +4944,7 @@ impl Host {
             actor_trust: approved.actor_trust,
             sender: Some(ctx.sender.clone()),
             group: self.group_of(ctx.job),
-            reply_to: self.reply_to(ctx.job, &approved.session_id),
+            reply_to: self.turn_reply_to(ctx, &approved.session_id),
         };
         let (session, token) = (approved.session_id.clone(), cancel.clone());
         let ran = self.watched(
@@ -5145,9 +5187,7 @@ impl Host {
                 return false;
             }
         }
-        if let Some(origin) = &approved.origin {
-            ctx.origin.clone_from(origin);
-        }
+        self.answer_asked(ctx, ck, &approved);
         // A crash between recording the decision and letting go of the card left the card open.
         let left_open = {
             let mut approvals = lock(&self.inner.approvals);
@@ -5596,7 +5636,7 @@ impl Host {
         }
         // An edit is journaled again with the first wording's time, so the later row wins.
         // A send is in the thread when it answers a message that is. Its `thread_id` says nothing:
-        // a turn's final answer copies it, but goes to the main chat. Two sends can share a
+        // a turn's final answer copies it, even one that went to the main chat. Two sends can share a
         // millisecond, so the later row wins there too.
         let sql = format!(
             "WITH RECURSIVE heard(id, at, seq, payload) AS MATERIALIZED ( \
@@ -5700,6 +5740,12 @@ impl Host {
         ui: Option<ComposedUi>,
     ) -> OutboundParams {
         let p = &ctx.job.params;
+        // An approval card's journal row is bound to its key, so one whose place is refused could
+        // not be sent again elsewhere ([`Self::give_up`]): it stays in the main chat.
+        let in_reply_to = match ui {
+            None => self.answer_under(ctx),
+            Some(_) => None,
+        };
         let composed = ui.filter(|_| ctx.link.capabilities.composed_ui);
         OutboundParams {
             meta: SenseLink::blank_meta(),
@@ -5707,7 +5753,7 @@ impl Host {
             transport: p.transport.clone(),
             conversation_id: p.conversation_id.clone(),
             thread_id: p.thread_id.clone(),
-            in_reply_to: None,
+            in_reply_to,
             kind,
             stream_id,
             text: text.into(),
@@ -6317,12 +6363,25 @@ impl Host {
         let _ = self.inner.store.quarantine_side_effect(key, self.now());
         let says_something = !params.text.trim().is_empty() || params.composed_ui.is_some();
         let may_be_whole = refusal.code == code::UNCONFIRMED;
-        if params.kind == OutboundKind::StreamFinal && says_something && !may_be_whole {
+        // The host chose where its own words go, so when nothing went there (the message is gone,
+        // or can't be looked up) they go to the main chat. The agent hears of its own sends.
+        // A second copy isn't followed by a third: recovery looks for one, and the message stays
+        // owed.
+        let misplaced = params.in_reply_to.is_some()
+            && !key.ends_with(":whole")
+            && (key.starts_with("out:") || key.starts_with("notice:"))
+            && refusal
+                .data
+                .as_ref()
+                .is_some_and(|d| d["nothing_sent"] == true);
+        let unfinished = params.kind == OutboundKind::StreamFinal;
+        if (unfinished || misplaced) && says_something && !may_be_whole {
             self.emit("outbound_sent_whole", Level::Warn, &[("key", json!(key))]);
             let whole = OutboundParams {
                 idempotency_key: format!("{key}:whole"),
                 kind: OutboundKind::Message,
                 stream_id: None,
+                in_reply_to: params.in_reply_to.clone().filter(|_| !misplaced),
                 ..params.clone()
             };
             return self.deliver_params(link, &whole, None, false);
