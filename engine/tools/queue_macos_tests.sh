@@ -1,13 +1,17 @@
 #!/bin/bash
 # What a Mac runs on one build of the merge queue: see queue_macos.py. One Mac runs this for many builds, one after another.
 set -euo pipefail
-# The tests at the end leave a login keychain of their own, so every build starts with a new, empty one that stays open.
+# The tests at the end leave a login keychain of their own, so every build starts with a new, empty one, which is open once it's
+# made. The old one is locked and moved, as those tests do it (ouro-vault/tests/keychain.rs): with its file only deleted, macOS
+# went on asking for the old password (31 December 2026, #5604).
 if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
-  login="$HOME/Library/Keychains/login.keychain-db"
-  rm -f "$HOME/Library/Keychains/"login*.keychain-db
+  login="$(security login-keychain | tr -d '" ')"
+  if [ -e "$login" ]; then
+    security lock-keychain "$login"
+    mv "$login" "$(mktemp -d)/"
+  fi
   security create-keychain -p synthetic "$login"
   security set-keychain-settings "$login"
-  security unlock-keychain -p synthetic "$login"
   security list-keychains -d user -s "$login"
   security default-keychain -d user -s "$login"
 fi
