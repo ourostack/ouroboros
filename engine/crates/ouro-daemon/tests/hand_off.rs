@@ -779,6 +779,40 @@ fn a_job_starts_from_the_plan_it_is_part_of() {
 }
 
 #[test]
+fn a_job_says_which_card_it_is_for_or_that_there_is_none() {
+    let w = world(model(|_, _| Ok(say("Tram A is 2 euros cheaper."))));
+    let card = w.root.join("desk/trips/lisbon");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+    let mut job = comparison();
+    job["part_of"] = json!("trips/lisbon, getting about");
+    let (text, _) = w.hand_off_as(Trust::Family, &job);
+    assert!(
+        text.contains("the card it is for: `trips/lisbon`."),
+        "{text}"
+    );
+    w.settle();
+    for prompt in &w.model.prompts()[..2] {
+        assert!(prompt.contains("Part of: trips/lisbon"), "{prompt}");
+    }
+
+    let mut no_card = |trust, part_of: Value| {
+        job["part_of"] = part_of;
+        let (text, is_error) = w.hand_off_as(trust, &job);
+        assert!(!is_error, "{text}");
+        text.contains("on no card yet")
+    };
+    assert!(no_card(Trust::Family, Value::Null));
+    assert!(no_card(
+        Trust::Family,
+        json!("I looked at trips/porto; nothing covers it")
+    ));
+    assert!(!no_card(Trust::Friend, Value::Null));
+    std::fs::write(card.join("task.md"), "---\nstatus: cancelled\n---\n").unwrap();
+    assert!(no_card(Trust::Family, json!("trips/lisbon")));
+}
+
+#[test]
 fn a_strand_that_asks_wakes_it_too() {
     let w = world(model(|prompt, request| {
         Ok(if prompt.contains("word 1)\n2024, please") {
