@@ -554,13 +554,13 @@ mod tests {
             lock(&here.state)
                 .peers
                 .insert("first".into(), Peer::new(note.clone(), now, None));
-            assert!(here.tasks_to_leave().unwrap().is_empty());
+            assert!(here.tasks_to_leave(&[]).unwrap().is_empty());
             let claim = here
                 .store
                 .claim_due_scheduled_task(clock.now_ms(), "held", false, &[])
                 .unwrap()
                 .unwrap();
-            assert!(here.tasks_to_leave().unwrap().is_empty());
+            assert!(here.tasks_to_leave(&[]).unwrap().is_empty());
             here.ended("scheduled:unrelated:0");
             let mut returned = note.clone();
             returned.at_ms = now + 1;
@@ -573,7 +573,7 @@ mod tests {
             lock(&here.state)
                 .peers
                 .insert("first".into(), Peer::new(returned, now + 1, None));
-            assert!(here.tasks_to_leave().unwrap().is_empty());
+            assert!(here.tasks_to_leave(&[]).unwrap().is_empty());
             let mut req = TurnRequest::new("scheduled:example", "Check results");
             req.inbound_key = Some(key.clone());
             let guard = here.taking_over(&mut req).unwrap();

@@ -204,6 +204,11 @@ fn a_peer_refusal_receipt_cannot_start_a_reply_loop() {
     for (id, text) in [
         ("a1", "hello"),
         ("a2", ouro_sense_host::runner::REFUSAL_REPLY),
+        // A peer on an older build.
+        (
+            "a3",
+            "Your message was received, but the model refused the turn. The turn ended before completion. Don’t send it again.",
+        ),
     ] {
         let mut msg = inbound("a2a", peer, peer, id, text);
         msg.transport_meta = json!({"peer":true});

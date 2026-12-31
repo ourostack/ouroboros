@@ -1,0 +1,1 @@
+When two friend files have the same number, address or agent key, whoever writes or calls from it now gets the lower access of the two, and none if either file is revoked. Before, the file that came first by name decided, so somebody you had revoked could still get replies, answered calls or a shared board. `doctor` names both files, so your agent can sort them out.

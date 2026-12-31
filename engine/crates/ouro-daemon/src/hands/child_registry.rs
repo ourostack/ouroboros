@@ -545,6 +545,26 @@ mod tests {
     }
 
     #[test]
+    fn a_child_has_its_whole_limit_from_the_first_look_whoever_looks() {
+        const MINUTE: u64 = 60_000;
+        // The first look comes before or after the first minute, and once or twice each minute.
+        for (first, looks) in [(0, 1), (0, 2), (1, 1), (1, 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let registry = ChildRegistry::for_store(&store(dir.path()));
+            let child = CancelToken::new();
+            registry.start("sub-1", "s", child.clone(), json!({"id": "sub-1"}));
+            for minute in first..first + 15 {
+                for _ in 0..looks {
+                    assert!(registry.stop_idle(15, minute * MINUTE).is_empty());
+                }
+            }
+            assert!(!child.is_cancelled(), "first look at minute {first}");
+            assert_eq!(registry.stop_idle(15, (first + 15) * MINUTE), ["sub-1"]);
+            assert!(child.is_cancelled());
+        }
+    }
+
+    #[test]
     fn a_child_this_process_started_and_lost_reads_interrupted() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());

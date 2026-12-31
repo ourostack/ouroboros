@@ -2289,8 +2289,7 @@ fn a_habit_carries_the_original_request_to_another_copy_but_not_to_guests() {
     ask.friend_id = Some("fixture-requester".into());
     ask.sender_name = Some("Robin".into());
     ask.claimed_name = Some("not-the-requester".into());
-    ask.beside = Some(true);
-    ask.inbound_key = Some(format!("side:{}", event.idempotency_key));
+    ask.inbound_key = Some(event.idempotency_key.to_string());
     ask.reply_to = Some(ouro_sense_host::runner::ReplyTo {
         sense: "mail".into(),
         conversation_id: "fixture-harbour".into(),
@@ -2479,4 +2478,179 @@ fn a_habit_reads_its_history_at_its_present_trust() {
         }
         assert_eq!(sent.contains("body: "), whole, "{trust}: {sent}");
     }
+}
+
+/// A person's turn that is getting ready until told otherwise, then runs until it is let go.
+struct GettingReady {
+    began: std::sync::mpsc::SyncSender<CancelToken>,
+    done: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ouro_sense_host::runner::TurnRunner for GettingReady {
+    fn run(
+        &self,
+        req: &ouro_sense_host::runner::TurnRequest,
+        _: &mut dyn FnMut(&str),
+    ) -> ouro_sense_host::runner::TurnReply {
+        self.began.send(req.cancel.clone()).unwrap();
+        let _ = (self.done.lock().unwrap()).recv_timeout(Duration::from_secs(60));
+        ouro_sense_host::runner::TurnReply::Silent
+    }
+
+    fn resume(
+        &self,
+        _: &str,
+        _: &ouro_sense_host::runner::ApprovalDecision,
+        _: &CancelToken,
+    ) -> ouro_sense_host::runner::TurnReply {
+        panic!("no approval in this chat")
+    }
+}
+
+/// Takes nothing: these turns say nothing to anyone.
+struct Deaf;
+
+impl SenseHandler for Deaf {
+    fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Err(RpcError::new(
+            ouro_sense_sdk::code::INTERNAL_ERROR,
+            "not here",
+        ))
+    }
+}
+
+/// Starting beside a person's turn slows it down. What is late, or writes to someone, goes anyway.
+#[test]
+fn background_turns_let_a_persons_turn_get_ready_first() {
+    use ouro_sense_host::config::{SenseBinding, TransportBinding};
+    use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "first", json!({}));
+    let habit = "---\ntitle: Look\ncadence: 1h\nstatus: active\nlastRun: 2026-12-10T11:00:00Z\n---\nLook around.\n";
+    write_file(&root, "habits/look.md", habit);
+    let habit = "---\ntitle: New\ncadence: 1h\nstatus: active\n---\nLook around.\n";
+    write_file(&root, "habits/new.md", habit);
+    let now = parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let store = daemon.arc_store().unwrap();
+    store
+        .create_scheduled_task(&due_task("soon", now, true))
+        .unwrap();
+    store
+        .create_scheduled_task(&due_task("late", now - 5 * 60_000, true))
+        .unwrap();
+    let mut told = due_task("told", now, true);
+    told.target_sense = Some("chat".into());
+    told.target_conversation_id = Some("sam".into());
+    store.create_scheduled_task(&told).unwrap();
+
+    let (began, turns) = std::sync::mpsc::sync_channel(1);
+    let (let_go, done) = std::sync::mpsc::channel();
+    let mut config = ouro_daemon::host_config_from_daemon(&daemon, vec![]);
+    config.settle_ms = 0;
+    config.senses = vec![SenseBinding::new(
+        "chat",
+        "tok",
+        vec![TransportBinding {
+            transport: "chat".into(),
+            trust_ceiling: Trust::Friend,
+        }],
+        true,
+    )];
+    let host = Host::new(ouro_sense_host::host::HostParts {
+        config,
+        store: store.clone(),
+        friends: Arc::new(StaticFriends(vec![FriendRecord {
+            id: "sam".into(),
+            name: "Sam".into(),
+            kind: Some("human".into()),
+            admission_state: None,
+            trust_level: Trust::Friend,
+            external_ids: vec![ExternalId {
+                provider: "chat".into(),
+                external_id: "sam-1".into(),
+                tenant_id: None,
+            }],
+        }])),
+        runner: Arc::new(GettingReady {
+            began,
+            done: Mutex::new(done),
+        }),
+        clock,
+        telemetry: Arc::new(ouro_core::telemetry::MemorySink::default()),
+    });
+    daemon.attach_sense_host(host.clone());
+    let serving = host.clone();
+    let connector = move || -> std::io::Result<Connection> {
+        let (sense, end) = duplex();
+        let serving = serving.clone();
+        std::thread::spawn(move || serving.serve_connection(end));
+        Ok(sense)
+    };
+    let sense = SenseClient::start(
+        ClientConfig::new("chat", "tok", Capabilities::default()),
+        Arc::new(connector),
+        Arc::new(Deaf),
+        Arc::new(NullSink),
+    );
+    assert!(sense.wait_connected(Duration::from_secs(30)));
+    let message = json!({"idempotency_key": "k1", "transport": "chat", "conversation_id": "sam",
+        "sender_external_id": "sam-1", "sent_at": now, "transport_meta": {},
+        "content_blocks": [{"kind": "text", "text": "are you there?"}], "attachments": []});
+    let message = serde_json::from_value(message).unwrap();
+    assert!(sense.send_inbound(&message).unwrap().accepted);
+    let turn = turns.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    let status = |id: &str| store.get_scheduled_task(id).unwrap().unwrap().body.status;
+    let beside = scheduler.tick();
+    assert_eq!(beside.tasks_ran, ["late", "told"], "{beside:?}");
+    assert_eq!(beside.habits_ran, ["new"], "{beside:?}");
+    assert_eq!(status("soon"), "active");
+
+    // It has asked its model, so nothing more is held back though it still runs. The task that
+    // waited starts then, long before the next tick.
+    drop(scheduler);
+    // Late, so it runs at the first look, which is also the one that holds back `soon`.
+    store
+        .create_scheduled_task(&due_task("mark", now - 5 * 60_000, true))
+        .unwrap();
+    let finishes = |id: &str| {
+        let asked = Instant::now();
+        while status(id) != "completed" {
+            assert!(asked.elapsed() < Duration::from_secs(60), "{id} never ran");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let running = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
+        SchedulerConfig {
+            tick_interval: Duration::from_secs(3600),
+            run_on_start: true,
+            ..SchedulerConfig::default()
+        },
+    )
+    .spawn();
+    finishes("mark");
+    assert_eq!(status("soon"), "active", "the turn still gets ready");
+    turn.set_ready(true);
+    finishes("soon");
+    drop(running);
+    // Either scheduler may have been the one to run the habit.
+    BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    )
+    .tick();
+    assert_eq!(store.list_habit_receipts(Some("look")).unwrap().len(), 1);
+    let_go.send(()).unwrap();
+    assert!(host.wait_idle(Duration::from_secs(30)));
+    sense.shutdown();
 }

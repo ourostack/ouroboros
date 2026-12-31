@@ -2897,9 +2897,14 @@ fn parse_client_resp(
                 format!("HTTP {status}: {problem}")
             }
         })?;
-    let text = String::from_utf8_lossy(&bytes);
-    let value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
-    Ok((status, value))
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok((status, value)),
+        // A cut-off or empty reply says nothing about what the daemon did, so it's no success.
+        Err(e) if (200..300).contains(&status) => {
+            Err(format!("could not read the daemon's reply: {e}"))
+        }
+        Err(_) => Ok((status, Value::Null)),
+    }
 }
 
 fn expect_200(
@@ -3860,6 +3865,8 @@ mod tests {
         (model, clock, daemon, server, client)
     }
 
+    /// Passes `minutes`, looking at the turns after each. The server looks every few seconds too, so
+    /// a test that counts idle minutes first fixes where the count starts.
     fn pass_minutes(clock: &ManualClock, server: &ControlServer, minutes: u64) {
         for _ in 0..minutes {
             clock.advance(60_000);
@@ -3915,9 +3922,10 @@ mod tests {
         let (model, clock, daemon, server, client) = stalled(dir.path());
 
         // With its client waiting it is left alone. The first look finds its two steps, so the
-        // count starts there.
+        // count starts there: before any minute has passed, whether this look or the server's own.
         step("sweeping with the client still connected");
-        pass_minutes(&clock, &server, 15);
+        turns::sweep(&server.state);
+        pass_minutes(&clock, &server, 14);
         step("checking the connected turn's status");
         let status = server.client().status().unwrap();
         assert_eq!(status["detached_turns"], json!([]));
@@ -3933,7 +3941,7 @@ mod tests {
         assert_eq!(seen["state"], "running");
         assert_eq!(seen["model_steps"], 2);
         assert_eq!(seen["last_tool"], "arc_query");
-        assert_eq!(seen["running_ms"], 15 * 60_000);
+        assert_eq!(seen["running_ms"], 14 * 60_000);
         assert_eq!(seen["since_progress_ms"], 14 * 60_000);
         assert_eq!(seen["transport"], "cli");
         assert!(seen["stopping_ms"].is_null());
@@ -3941,7 +3949,9 @@ mod tests {
         // In the stall control, withhold the sweep that would let the same wait finish.
         if !turn_watchdog::stall_at("waiting for the detached turn without advancing the clock") {
             step("sweeping to stop the detached turn");
-            pass_minutes(&clock, &server, 1);
+            // One look adds at most a minute, so it has run for 16 but stood still for 15.
+            clock.advance(2 * 60_000);
+            turns::sweep(&server.state);
             step("waiting for the turn to stop");
         }
         until("the turn stopped", || {
@@ -4106,7 +4116,9 @@ mod tests {
         let children = ChildRegistry::for_store(&daemon.arc_store().unwrap());
         let child = CancelToken::new();
         children.start("sub-1", "desk", child.clone(), json!({"id": "sub-1"}));
-        pass_minutes(&clock, &server, 15);
+        // Its count starts at the first look, and the server's own may come before the next minute.
+        turns::sweep(&server.state);
+        pass_minutes(&clock, &server, 14);
         assert!(!child.is_cancelled());
         pass_minutes(&clock, &server, 1);
         assert!(child.is_cancelled());

@@ -466,6 +466,20 @@ fn an_approved_job_still_owes_a_result_without_repeating_the_approved_effect() {
 }
 
 #[test]
+fn a_job_is_told_to_report_what_a_tool_of_its_own_let_it_down_on() {
+    let w = world(model(|prompt, _| {
+        assert!(
+            prompt.contains("report it with report_friction"),
+            "{prompt}"
+        );
+        Ok(say("Tram A is 2 euros cheaper."))
+    }));
+    w.hand_off(&comparison());
+    w.settle();
+    assert!(w.sent()[0].contains("It finished"), "{:#?}", w.sent());
+}
+
+#[test]
 fn a_less_trusted_turn_neither_reads_nor_cancels_the_wake() {
     let w = world(model(|_, _| Ok(say("Tram A."))));
     let id = w.hand_off(&comparison()).remove(0);
@@ -1350,6 +1364,7 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
                 "fetch_url",
                 "job_status",
                 "job_kill",
+                "set_effort",
             ] {
                 assert!(tools.iter().any(|t| t == name), "{sense}: {name}");
             }
@@ -1359,20 +1374,6 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
                 .collect();
             assert!(held.is_empty(), "{sense}: {held:?}");
         }
-    }
-    // A turn beside a busy one leaves the work to that one.
-    for takes in [true, false] {
-        w.clock.advance(1_000);
-        let mut req = text_from_nora("imessage", Trust::Family, "are you there?");
-        req.session = format!("imessage:conv-nora#side-{takes}");
-        req.beside = Some(takes);
-        let model = ScriptedModel::new(|_, _| Ok(say("Yes.")));
-        let asked = Arc::clone(&model) as Arc<dyn ModelExecutor>;
-        w.daemon.run_turn_arc(&req, asked).unwrap();
-        let requests = model.requests();
-        assert_eq!(requests.len(), 1);
-        let prompt = newest_prompt(&requests[0]);
-        assert!(!prompt.contains("start it with hand_off"), "{prompt}");
     }
     // Nobody's next message waits there, or the turn couldn't hand anything off.
     for (sense, trust) in [

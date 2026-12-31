@@ -2027,3 +2027,60 @@ fn an_owed_message_is_tried_again_after_somebody_talks_over_its_answer() {
     assert_eq!(asked.load(Ordering::SeqCst), 4);
     client.shutdown();
 }
+
+/// Only a turn that hasn't asked its model yet, and not for longer than the caller cares for. Once
+/// its model is done, sending the answer keeps nobody waiting for it to begin.
+#[test]
+fn someone_waits_while_their_turn_gets_ready() {
+    struct Slow(Arc<Gate>);
+    impl SenseHandler for Slow {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.0.pass();
+            Ok(DeliveryReceipt {
+                external_message_id: "m1".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+    }
+    let gate = Arc::new(Gate::default());
+    let held = Arc::clone(&gate);
+    let runner = Scripted::new(move |req, _| {
+        held.pass();
+        req.cancel.set_ready(true);
+        held.pass();
+        TurnReply::Text("yes".into())
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
+    let host = rig.host.clone();
+    let client = SenseClient::start(
+        ClientConfig::new("chat", "tok-chat", text_caps()),
+        Arc::new(move || -> std::io::Result<transport::Connection> {
+            let (sense, end) = transport::duplex();
+            let host = host.clone();
+            std::thread::spawn(move || host.serve_connection(end));
+            Ok(sense)
+        }),
+        Arc::new(Slow(Arc::clone(&gate))),
+        Arc::new(NullSink),
+    );
+    assert!(client.wait_connected(T));
+    assert!(!rig.host.someone_waits(60_000), "nobody wrote");
+    let said = inbound("chat-dm", "c1", "alice-ext", "k1", "are you there?");
+    client.send_inbound(&said).unwrap();
+    gate.wait_reached(1);
+    assert!(rig.host.someone_waits(60_000));
+    clock.advance(60_000);
+    assert!(!rig.host.someone_waits(60_000), "it has had its minute");
+    assert!(rig.host.someone_waits(60_001));
+    gate.release();
+    gate.wait_reached(2);
+    assert!(!rig.host.someone_waits(600_000), "it has asked its model");
+    gate.release();
+    gate.wait_reached(3);
+    assert!(!rig.host.someone_waits(600_000), "its answer is on the way");
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}

@@ -716,3 +716,85 @@ fn a_friend_file_nobody_can_read_is_reported_and_stops_no_turn() {
         "{says}"
     );
 }
+
+/// Both files read well, so nothing else says that a message from that number has two senders.
+#[test]
+fn doctor_names_friend_files_that_claim_one_sender() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let friend = |name: &str, ids: &str| {
+        let trust = if name == "noa" { "stranger" } else { "friend" };
+        format!(r#"{{"id":"{name}","name":"{name}","trustLevel":"{trust}","externalIds":[{ids}]}}"#)
+    };
+    let phone = |provider: &str, number: &str| {
+        format!(r#"{{"provider":"{provider}","externalId":"{number}"}}"#)
+    };
+    let in_tenant = |t: &str| {
+        format!(
+            r#"{{"provider":"aad","externalId":"0f8fad5b-d9cb-469f-a165-70867728950e","tenantId":"{t}"}}"#
+        )
+    };
+    for (file, ids) in [
+        ("max", phone("imessage-handle", "+1 (555) 010-0004")),
+        ("noa", phone("imessage", "+15550100004")),
+        ("kim", phone("telegram", "15550100004")),
+        ("lee", in_tenant("tenant-a")),
+        ("sam", in_tenant("tenant-b")),
+        // The same access, so it changes nobody's: people share phones.
+        ("pat", phone("phone", "+15550100005")),
+        ("rob", phone("imessage", "+15550100005")),
+    ] {
+        write(&root, &format!("friends/{file}.json"), &friend(file, &ids));
+    }
+    let doctor = Daemon::open(&root).unwrap().doctor();
+    let found = doctor["diagnostics"].as_array().unwrap();
+    let named: Vec<_> = (found.iter())
+        .filter(|x| x["code"] == "friends_share_a_sender")
+        .collect();
+    assert_eq!(named.len(), 2, "{found:?}");
+    // The lower access already applies, and an error would have an update put back.
+    let severity = [&named[0]["severity"], &named[1]["severity"]];
+    assert_eq!(severity, ["warning", "warning"], "{found:?}");
+    let calls = named[1]["message"].as_str().unwrap();
+    assert!(calls.contains("the same voice id"), "{calls}");
+    let says = named[0]["message"].as_str().unwrap();
+    assert!(
+        says.contains("friends/max.json") && says.contains("friends/noa.json"),
+        "{says}"
+    );
+    assert!(!says.contains("0004"), "{says}");
+}
+
+/// friends' `upsert_group` puts a group chat's own id on everyone in it, as if it were theirs.
+#[test]
+fn doctor_says_nothing_of_friends_who_are_in_one_group_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let groups = [
+        ("imessage-handle", "group:any;+;g1"),
+        ("imessage-handle", "imessage:any;+;chat123456789"),
+        ("imessage-handle", "book club"),
+        ("aad", "group:team-chat"),
+        ("aad", "19:abc123@thread.v2"),
+        ("aad", "teams:19:meeting_abc@thread.v2"),
+        ("telegram-user", "-1001234567890"),
+        ("email-address", "group:book-club@example.com"),
+        ("a2a-agent", "group:any;+;g1"),
+        ("local", "group:family"),
+    ];
+    for (name, trust) in [
+        ("ana", "family"),
+        ("ben", "acquaintance"),
+        ("cy", "stranger"),
+    ] {
+        let ids: Vec<serde_json::Value> = (groups.iter())
+            .map(|(provider, id)| json!({"provider": provider, "externalId": id}))
+            .collect();
+        let file = json!({"id": name, "name": name, "trustLevel": trust, "externalIds": ids});
+        write(&root, &format!("friends/{name}.json"), &file.to_string());
+    }
+    let doctor = Daemon::open(&root).unwrap().doctor();
+    let found = doctor["diagnostics"].as_array().unwrap();
+    let shared = found.iter().any(|x| x["code"] == "friends_share_a_sender");
+    assert!(!shared, "{found:?}");
+}

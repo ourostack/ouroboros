@@ -530,8 +530,6 @@ impl Host {
                 || lock(&self.inner.held).iter().any(waits)
                 // Its last try is still being put away: `start` would drop it.
                 || lock(&self.inner.active_keys).contains(&key)
-                // A side turn is still on it, and what it says may be the answer.
-                || lock(&self.inner.active_keys).contains(&super::side::session(&ck))
             {
                 look(next_try_ms(newest.received_at_ms, now));
                 continue;

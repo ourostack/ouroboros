@@ -1,0 +1,1 @@
+When two copies of an agent read different addresses for its Teams bot, `ouro-v2 doctor` now says so on the `teams bot` line. It used to show the line green on both, each naming itself as the one that takes Teams.

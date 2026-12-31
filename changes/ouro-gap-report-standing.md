@@ -1,0 +1,1 @@
+- When one of your agent's own tools fails, or gives it only part of what you asked for, the agent is now told to report that privately as well as answer you, instead of only saying it couldn't see.
