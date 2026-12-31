@@ -1853,6 +1853,76 @@ fn two_copies_start_one_follow_up_without_starving_its_resolver_or_other_work() 
 }
 
 #[test]
+fn two_copies_start_one_follow_up_without_using_the_resolvers_only_thread_slot() {
+    for peer_gone in [false, true] {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        w.pass(3 * MINUTE, &[&a, &b]);
+        if peer_gone {
+            drop(b);
+            w.clock.advance(61 * MINUTE);
+            a.copies.beat();
+            // A copy returning from sleep waits for another exchange before acting alone.
+            w.clock.advance(2 * MINUTE);
+            a.copies.beat();
+        }
+        assert_eq!(a.copies.alone(), peer_gone);
+        a.store.put_record(ouro_arc::KIND_OBLIGATIONS, "proof", &json!({
+            "status":"asked", "words":"Bring the proofs.", "steps":[{"step":"bring","done":null}]
+        })).unwrap();
+        let mut turn = TurnRequest::new("proof-helper", "Promise-Step: proof#1");
+        turn.trust = Trust::Own;
+        a.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        let carry = a
+            .store
+            .list_scheduled_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|task| task.id.starts_with("promise-carry-") && task.enabled)
+            .unwrap();
+        let resolver = a.store.wake_task(
+            "review-proof".into(),
+            "Review".into(),
+            "Review the proofs.\nPromise-Step: proof#1".into(),
+            "own",
+            w.clock.now_ms(),
+        );
+        a.store.create_scheduled_task(&resolver).unwrap();
+        // One asynchronous admission pass: a worker returning early cannot free this slot.
+        let running = BackgroundScheduler::new(
+            a.daemon.clone(),
+            a.model.clone(),
+            SchedulerConfig {
+                max_runs_per_tick: 1,
+                run_on_start: true,
+                tick_interval: Duration::from_secs(3600),
+            },
+        )
+        .spawn();
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while a.asked("Review the proofs.") == 0 {
+            assert!(
+                std::time::Instant::now() < until,
+                "resolver starved; peer gone: {peer_gone}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        running.stop();
+        assert_eq!(a.asked("Review the proofs."), 1);
+        assert_eq!(
+            a.asked("The helper for this previously begun part ended"),
+            0
+        );
+        assert!(
+            a.store
+                .list_habit_receipts(Some(&carry.id))
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn two_copies_start_one_follow_up_only_after_a_remote_expiry_resolver_is_lost() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
