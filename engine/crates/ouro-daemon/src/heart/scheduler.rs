@@ -1523,7 +1523,9 @@ impl BackgroundScheduler {
             let run_key = crate::heart::copies::task_run(&claimed.task.id, occurrence_ms);
             seen_task_ids.push(claimed.task.id.clone());
             // The previous daemon can still own the sender while the new one starts.
-            if self.daemon.is_session_taken(&run_session) {
+            if self.daemon.is_session_taken(&run_session)
+                || crate::heart::asks::waits_for_answer(&self.daemon, arc, &run_session)
+            {
                 self.leave_busy(arc, &claimed, now_ms, report);
                 continue;
             }
