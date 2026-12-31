@@ -162,6 +162,19 @@ async function startOne(agent: V2Agent, deps: OuroCliDeps, progress: StartProgre
   return `${agent.name}: couldn't start.\n${indent(why)}`
 }
 
+const RUNNING = "is running"
+
+/** What an agent with no live `daemon.json` is doing, or null when it has stopped. A leftover owner file proves nothing, so ouro-v2 is asked. */
+async function stillHeld(agent: V2Agent, deps: OuroCliDeps): Promise<string | null> {
+  if (!hasStartupOwnerFile(agent.bundleRoot)) return null
+  const answer = await v2Runner(deps)(["status", "--json", "--bundle", agent.bundleRoot])
+  const data = answer?.exitCode === 0 ? jsonData(answer.stdout) : null
+  if (!data) return "couldn't be checked, so whether it runs is unknown"
+  if (data.status === "starting" || data.status === "stopping") return `is ${data.status}`
+  if (data.daemon_running !== true) return null
+  return data.status === "not_answering" ? "is running but not answering" : RUNNING
+}
+
 interface AgentStatus {
   text: string
   json: Record<string, unknown>
@@ -174,7 +187,7 @@ async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promi
   const absent = running ? null : notExpected(agent)
   const skipped = absent ? { text: absent, json: { agent: agent.name, running: false, enabled: agent.enabled, here: agent.here }, expected: false } : null
   // On a first start, only ouro-v2 can verify that the process named beside the lock still owns it.
-  if (skipped && !agent.verifyStartup && (!agent.enabled || !hasStartupOwnerFile(agent.bundleRoot))) return skipped
+  if (skipped && !agent.verifyStartup && ((!agent.enabled && !agent.here) || !hasStartupOwnerFile(agent.bundleRoot))) return skipped
   const failed = (why: string, known: boolean): AgentStatus | null => {
     if (agent.verifyStartup) return null
     deps.setExitCode?.(1)
@@ -192,14 +205,14 @@ async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promi
       if (!data) return failed(`ouro-v2's answer made no sense. See it: ouro-v2 status --json --bundle ${shellArg(agent.bundleRoot)}`, true)
       const starting = data.status === "starting"
       if (agent.verifyStartup && !starting && data.daemon_running !== true) return null
-      const live = !starting && (skipped || agent.verifyStartup ? data.daemon_running === true : running)
+      const live = !starting && (running || data.daemon_running === true)
       if (skipped && !starting && !live) return skipped
       return { text: "", json: { ...data, agent: agent.name, running: live, enabled: agent.enabled, here: agent.here || starting || live }, expected: true }
     }
     // For a stopped agent, its first line and how to start it are said here in ouro's own words.
     const [headline, ...rest] = answer.stdout.trimEnd().split("\n")
     const details = rest.filter((line) => !line.startsWith("  start it: "))
-    const reported = running || headline?.endsWith(": daemon is starting") || ((skipped || agent.verifyStartup) && headline?.includes(" (daemon "))
+    const reported = running || /: daemon is (starting|stopping|not_answering)$/.test(headline!) || headline!.includes(" (daemon ")
     if (agent.verifyStartup && !reported) return null
     if (skipped && !reported) return skipped
     const first = reported ? headline! : `${agent.name}: stopped. Start it: ${startIt(agent)}`
@@ -250,7 +263,7 @@ export async function v2MachineStatus(json: boolean, deps: OuroCliDeps, withUpda
   }
   if (json) {
     const expected = statuses.filter((status) => status.expected)
-    const ok = expected.length > 0 && expected.every((status) => status.json.running === true)
+    const ok = expected.length > 0 && expected.every((status) => status.json.running === true && status.json.status !== "stopping")
     return JSON.stringify({ ok, v2Agents: statuses.map((status) => status.json) }, null, 2)
   }
   const lines = statuses.map((status) => status.text)
@@ -300,8 +313,11 @@ export function v2RepairScope(named: string | undefined, deps: OuroCliDeps): { r
 }
 
 /** ouro-v2 says nothing of an agent being stopped; null for one that runs or is turned off. */
-export function v2StoppedLine(agent: V2Agent): string | null {
-  return agent.enabled && !findLiveV2Daemon(agent.bundleRoot) ? `${agent.name} is stopped. Start it: ${startIt(agent)}` : null
+export async function v2StoppedLine(agent: V2Agent, deps: OuroCliDeps): Promise<string | null> {
+  if (!agent.enabled || findLiveV2Daemon(agent.bundleRoot)) return null
+  const held = await stillHeld(agent, deps)
+  if (held === RUNNING) return null
+  return held ? `${agent.name} ${held}.` : `${agent.name} is stopped. Start it: ${startIt(agent)}`
 }
 
 /** Has ouro-v2 make its safe repairs, try each model and sense, and print the command for everything left. */
@@ -317,8 +333,10 @@ async function doctorCategory(agent: V2Agent, deps: OuroCliDeps): Promise<Doctor
     const lines = doctorLines(answer.stdout, agent.name)
     if (lines) {
       // ouro-v2 checks a stopped agent's settings and says nothing of it being stopped.
-      const stopped: DoctorCheck[] = findLiveV2Daemon(agent.bundleRoot) ? [] : [{ label: "stopped", status: "warn", detail: `Start it: ${startIt(agent)}` }]
-      return { name: agent.name, checks: [...stopped, ...lines] }
+      const held = findLiveV2Daemon(agent.bundleRoot) ? RUNNING : await stillHeld(agent, deps)
+      const daemon: DoctorCheck[] = held === RUNNING ? []
+        : [held ? { label: held, status: "warn" } : { label: "stopped", status: "warn", detail: `Start it: ${startIt(agent)}` }]
+      return { name: agent.name, checks: [...daemon, ...lines] }
     }
     why = failure("doctor", agent, answer)
   } catch (error) {
@@ -366,7 +384,9 @@ export async function stopV2Agents(
   // Its daemon may be gone only for a moment: launchd starts one that keeps crashing again and again.
   else if (here.length === 1 && !v1Alive) chosen = { agents: here, v1: false }
   else if (live.length + Number(v1Alive) === 0) {
-    return { text: `Nothing is running here. To keep one that keeps crashing from starting again, name it: ouro stop --agent <${here.map(({ name }) => name).join("|")}>`, stopV1: false }
+    const held = (await Promise.all(here.map(async (agent) => ({ agent, why: await stillHeld(agent, deps) })))).filter(({ why }) => why)
+    const now = held.length > 0 ? held.map(({ agent, why }) => `${agent.name} ${why}.`).join(" ") : "Nothing is running here."
+    return { text: `${now} To keep one that keeps crashing from starting again, name it: ouro stop --agent <${here.map(({ name }) => name).join("|")}>`, stopV1: false }
   }
   else if (live.length + Number(v1Alive) === 1) chosen = { agents: live, v1: v1Alive }
   else chosen = await askWhich(live, v1Alive, v1Agents, deps)

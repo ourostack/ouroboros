@@ -342,6 +342,80 @@ describe("ouro status", () => {
     expect(JSON.parse(report)).toMatchObject({ ok: false, v2Agents: [{ status: "starting", running: false }] })
   })
 
+  describe("while a daemon that was told to stop finishes", () => {
+    const held = (status: string) => ok(JSON.stringify({ data: { status, ready: false, daemon_running: true } }))
+    const gone = ok(JSON.stringify({ data: { status: "ready", ready: true, daemon_running: false } }))
+    function finishing(name: string): string {
+      const root = v2Agent(name, "stopped")
+      fs.writeFileSync(path.join(root, "state", "daemon.starting.owner"), "[1,1,\"stopping\"]")
+      return root
+    }
+
+    it.each([[], ["--agent", "ada"]])("agrees with ouro-v2 that it isn't stopped yet: status %s %s", async (...named) => {
+      const root = finishing("ada")
+      for (const status of ["stopping", "not_answering"]) {
+        const text = cli({ "status ada": ok(`agent ada: daemon is ${status}\n`) })
+        const said = await runOuroCli(["status", ...named], text.deps)
+        expect(said).toContain(`agent ada: daemon is ${status}`)
+        expect(said).not.toMatch(/stopped|Start it/)
+      }
+      for (const record of [false, true]) {
+        if (record) fs.writeFileSync(path.join(root, "state", "daemon.json"), JSON.stringify({ pid: process.pid }))
+        const answer = JSON.parse(await runOuroCli(["status", ...named, "--json"], cli({ "status ada": held("stopping") }).deps))
+        const agent = named.length > 0 ? answer : answer.v2Agents[0]
+        expect(agent).toMatchObject({ agent: "ada", status: "stopping", running: true, daemon_running: true })
+        if (named.length === 0) expect(answer.ok).toBe(false)
+      }
+    })
+
+    it("still says stopped when only the owner file is left", async () => {
+      finishing("ada")
+      expect(await runOuroCli(["status"], cli({ "status ada": ok("agent ada: ready\n") }).deps)).toContain("ada: stopped. Start it: ouro up --agent ada")
+      const answer = await runOuroCli(["status", "--agent", "ada", "--json"], cli({ "status ada": gone }).deps)
+      expect(JSON.parse(answer)).toMatchObject({ running: false, daemon_running: false })
+    })
+
+    it("agrees with itself when a daemon comes up, or a turned-off agent's finishes, while it looks", async () => {
+      const root = finishing("ada")
+      const up = "agent ada: ready (daemon up at 127.0.0.1:9000)"
+      expect(await runOuroCli(["status"], cli({ "status ada": ok(`${up}\n`) }).deps)).toContain(up)
+      fs.writeFileSync(path.join(root, "agent.json"), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(root, "agent.json"), "utf8")), enabled: false }))
+      const answer = await runOuroCli(["status", "--agent", "ada", "--json"], cli({ "status ada": held("stopping") }).deps)
+      expect(JSON.parse(answer)).toMatchObject({ enabled: false, running: true, status: "stopping" })
+      expect(await runOuroCli(["status"], cli({ "status ada": ok("agent ada: ready\n") }).deps)).toContain("ada: disabled")
+    })
+
+    const unknown = "couldn't be checked, so whether it runs is unknown"
+    it.each([
+      ["starting", ok(JSON.stringify({ data: { status: "starting", ready: false, daemon_running: false } })), "is starting"],
+      ["stopping", held("stopping"), "is stopping"],
+      ["not answering", held("not_answering"), "is running but not answering"],
+      ["unreachable", null, unknown],
+      ["silent", TIMED_OUT, unknown],
+      ["up by now", held("ready"), "is running"],
+      ["gone", gone, null],
+    ])("doctor, repair and a bare stop say so too: %s", async (_name, status, says) => {
+      finishing("ada")
+      v2Agent("bea", "stopped")
+      const answers = { "status ada": status, "doctor ada": ok(JSON.stringify({ data: { lines: [] } })) }
+      const doctor = await runOuroCli(["doctor", "--agent", "ada"], cli(answers).deps)
+      const repair = await runOuroCli(["repair", "--agent", "ada"], { ...cli(answers).deps, runV2Command: vi.fn(async () => 0) })
+      const stop = await runOuroCli(["stop"], cli(answers).deps)
+      expect(stop).toContain("ouro stop --agent <ada|bea>")
+      if (says === null) {
+        expect(doctor).toContain("Start it: ouro up --agent ada")
+        expect(repair).toBe("ada is stopped. Start it: ouro up --agent ada")
+        expect(stop).toContain("Nothing is running here.")
+        return
+      }
+      expect(doctor).not.toContain("Start it")
+      if (says !== "is running") expect(doctor).toContain(says)
+      expect(repair).toBe(says === "is running" ? "" : `ada ${says}.`)
+      expect(stop).toContain(`ada ${says}.`)
+      expect(stop).not.toContain("Nothing is running")
+    })
+  })
+
   it("shows each agent first by whether it runs, and says how to start a stopped one", async () => {
     v2Agent("ada", "live")
     v2Agent("bea", "stopped")
@@ -362,7 +436,8 @@ describe("ouro status", () => {
     v2Agent("ada", "live")
     v2Agent("cy", "cloned")
     const card = ok(JSON.stringify({ data: { ready: true, daemon_running: true } }))
-    const read = async () => JSON.parse(await runOuroCli(["status", "--json"], cli({ "status ada": card, "status bea": card }).deps)) as unknown
+    const off = ok(JSON.stringify({ data: { ready: true, daemon_running: false } }))
+    const read = async () => JSON.parse(await runOuroCli(["status", "--json"], cli({ "status ada": card, "status bea": off }).deps)) as unknown
     expect(await read()).toEqual({
       ok: true,
       v2Agents: [
