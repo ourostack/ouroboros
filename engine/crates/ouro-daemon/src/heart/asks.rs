@@ -220,6 +220,25 @@ pub(super) fn waits_for(arc: &ArcStore, id: &str, now: u64) -> ouro_arc::Result<
     Ok(waits.max(owed()?))
 }
 
+/// The open approval of job `id` that nobody can be asked for, because no chat made the job.
+pub(super) fn unasked(
+    arc: &ArcStore,
+    id: &str,
+    now: u64,
+) -> ouro_arc::Result<Option<ApprovalCheckpoint>> {
+    let mut open = arc.list_session_approvals(&format!("{JOB}{id}"))?;
+    open.retain(|cp| cp.stage.is_pending() && cp.expires_at_ms > now);
+    Ok(open.into_iter().find(|cp| question_chat(arc, cp).is_none()))
+}
+
+/// Whether job `id`, which waits for nothing any more, was left without an answer. `asked` is the
+/// approval its asker was told of.
+pub(super) fn ran_out(arc: &ArcStore, id: &str, asked: Option<&str>) -> ouro_arc::Result<bool> {
+    let left = arc.list_session_approvals(&format!("{JOB}{id}"))?;
+    let how = asked.map_or(Ok(None), |cp| arc.approval_disposition(cp))?;
+    Ok(left.iter().any(|cp| cp.stage.is_pending()) || how == Some(ApprovalDisposition::Expired))
+}
+
 /// How far the question of `cp` has come.
 fn waits_at(arc: &ArcStore, cp: &ApprovalCheckpoint, now: u64) -> WaitsFor {
     let approved = match &cp.stage {
@@ -565,9 +584,14 @@ fn go_on(
         return settled(arc, checkpoint_id);
     }
     let what = format!("request {} ({})", ask.number, ask.summary);
+    let job = ask.session.strip_prefix(JOB).unwrap_or_default();
     let answer = host.ask_answer(checkpoint_id)?;
     let message = match answer {
         Some(answer) if !never_ran(arc, checkpoint_id)? => {
+            // The daemon stopped after the turn ended and before that was kept.
+            if hand_off::finished(arc, job) {
+                return settled(arc, checkpoint_id);
+            }
             let did = match answer.approved {
                 true => "approved",
                 false => "denied",
@@ -584,9 +608,13 @@ fn go_on(
                 (None, true) => "Nobody answered in time",
                 (None, false) => "Nobody could be asked in time",
             };
+            let tell = match hand_off::of(arc, job) {
+                Some(_) => "End with",
+                None => "Tell the chat you work for",
+            };
             format!(
                 "[{why}, so {what} didn't run.]\nFinish the job without it. Don't ask for it again \
-                 now. Tell the chat you work for what is left undone."
+                 now. {tell} what is left undone."
             )
         }
     };
@@ -613,14 +641,27 @@ fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) ->
     emit(daemon, "ask_given_up", checkpoint_id, "every try failed");
     if let Some(ask) = host.asked(checkpoint_id)? {
         let approved = host.ask_answer(checkpoint_id)?.is_some_and(|a| a.approved);
-        let ran = match approved && !never_ran(arc, checkpoint_id)? {
+        let may_have_run = approved && !never_ran(arc, checkpoint_id)?;
+        let job = ask.session.strip_prefix(JOB).unwrap_or_default();
+        let ran = match may_have_run {
+            true => ", though what they approved may already have run",
+            false => "",
+        };
+        let what = format!("request {} ({})", ask.number, ask.summary);
+        // The chat that handed it off gives the news of it, with what is done and what is left.
+        if hand_off::gave_up(
+            arc,
+            job,
+            &format!("every try to go on after {what} failed{ran}"),
+        )? {
+            return settled(arc, checkpoint_id);
+        }
+        let ran = match may_have_run {
             true => " What you approved may already have run.",
             false => "",
         };
         let text = format!(
-            "The job that asked request {} ({}) stopped before it was done: every try to go on \
-             failed.{ran}",
-            ask.number, ask.summary
+            "The job that asked {what} stopped before it was done: every try to go on failed.{ran}"
         );
         let key = format!("ask_stopped:{checkpoint_id}");
         let told = daemon

@@ -2768,8 +2768,13 @@ const CHAT: &str = "imessage:ari";
 
 impl HandedOff {
     fn new(job: &str) -> Self {
+        Self::failing(job, Arc::default())
+    }
+
+    /// One whose model fails that many times after its call.
+    fn failing(job: &str, fails: Arc<AtomicUsize>) -> Self {
         let (world, clock) = World::at_send_time();
-        let scheduler = jobs_made_in(CHAT, &[], &world, &clock, Arc::default());
+        let scheduler = jobs_made_in(CHAT, &[], &world, &clock, fails);
         let id = String::new();
         let mut this = Self {
             world,
@@ -3095,7 +3100,51 @@ fn a_turn_beside_an_open_question_does_not_end_the_job() {
     assert_eq!(ran.unwrap().status, "completed");
     job.look(4);
     assert_eq!(job.world.waiting(), 1);
+    assert_eq!(job.told_of("is over"), 0);
+    job.world.ari_says("approve 101");
+    job.look(4);
+    assert_eq!(job.world.waiting(), 0);
+    assert_eq!(job.told_of("It finished"), 1, "{}", job.job_said());
     assert_eq!(job.told_of("is over"), 1);
+}
+
+/// His chat gets the question itself, so it is woken only for how the job ends.
+#[test]
+fn a_job_asked_about_in_its_chat_is_told_of_once_when_it_ends() {
+    for answer in [Some("approve 101"), Some("deny 101"), None] {
+        let job = HandedOff::asked();
+        job.look(3);
+        assert_eq!(job.told_of("A job you handed off"), 0, "{answer:?}");
+        match answer {
+            Some(answer) => {
+                job.world.ari_says(answer);
+            }
+            None => job.clock.advance(16 * 60 * 1000),
+        }
+        job.look(6);
+        assert_eq!(job.told_of("It finished"), 1, "{answer:?}");
+        assert_eq!(job.told_of("A job you handed off"), 1, "{answer:?}");
+        assert_eq!(job.questions(), 1, "{answer:?}");
+    }
+}
+
+#[test]
+fn a_handed_off_job_that_never_goes_on_is_told_of_once() {
+    let job = HandedOff::failing("Book the table.", Arc::new(AtomicUsize::new(usize::MAX)));
+    job.look(3);
+    assert_eq!(job.questions(), 1);
+    job.world.ari_says("approve 101");
+    for _ in 0..14 {
+        job.look(1);
+        job.clock.advance(60 * 60 * 1000);
+    }
+    job.look(2);
+    assert_eq!(job.told_of("every try to go on after request 101"), 1);
+    assert_eq!(job.told_of("may already have run"), 1);
+    assert_eq!(job.told_of("is over"), 1);
+    let sent = job.world.outbox.sent();
+    let direct = |t: &str| t.starts_with("The job that asked");
+    assert!(!sent.iter().any(|(_, t)| direct(t)), "{sent:#?}");
 }
 
 /// Whoever tells a job something hears all it waits for before it reads that.

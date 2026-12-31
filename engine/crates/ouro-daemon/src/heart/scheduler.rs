@@ -1826,17 +1826,16 @@ impl BackgroundScheduler {
                 if let Some(job) = &job {
                     let stopped = match (failed, waiting_on, outcome_str.as_str()) {
                         (Some(why), ..) => Some(why),
-                        (_, Some(tool), _) => Some(format!(
-                            "it waits for approval to run `{tool}`; once that is decided, tell it to go on"
-                        )),
-                        (_, _, "completed") => None,
+                        (_, Some(_), _) | (_, _, "completed") => None,
                         (_, _, other) => Some(format!("its turn ended `{other}`")),
                     };
+                    let waits = stopped.is_none() && waiting_on.is_some();
                     let went = Went {
                         key: &key,
                         now_ms: finished_ms,
                         text: wrote.as_deref(),
                         stopped,
+                        waits,
                         again: again.is_some(),
                     };
                     report
