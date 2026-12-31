@@ -198,14 +198,15 @@ public struct OuroLanes: Codable, Equatable, Sendable {
 
 public struct OuroRuntimeState: Codable, Equatable, Sendable {
     public let dbPresent: Bool
-    public let records: [String: Int]
+    /// Nil when Ouro couldn't read its records.
+    public let records: [String: Int]?
 
     enum CodingKeys: String, CodingKey {
         case dbPresent = "db_present"
         case records
     }
 
-    public init(dbPresent: Bool = false, records: [String: Int] = [:]) {
+    public init(dbPresent: Bool = false, records: [String: Int]? = [:]) {
         self.dbPresent = dbPresent
         self.records = records
     }
@@ -213,11 +214,11 @@ public struct OuroRuntimeState: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         dbPresent = try container.decodeIfPresent(Bool.self, forKey: .dbPresent) ?? false
-        records = try container.decodeIfPresent([String: Int].self, forKey: .records) ?? [:]
+        records = try container.decodeIfPresent([String: Int].self, forKey: .records)
     }
 
-    public func recordCount(_ kind: String) -> Int {
-        records[kind] ?? 0
+    public func recordCount(_ kind: String) -> Int? {
+        records.map { $0[kind] ?? 0 }
     }
 }
 
