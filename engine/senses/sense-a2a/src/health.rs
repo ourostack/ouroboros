@@ -24,10 +24,11 @@ pub const UNHEALTHY_CONSECUTIVE_FAILURES: u32 = 2;
 /// freshness check, or one the daemon couldn't take. Junk, bad signatures and rate limits can come
 /// from anyone, so they are counted for `/health` but don't put the sense in `error`.
 // Backpressure is counted, but only the live host and credit window know when it clears.
-const PEER_FAILURES: [&str; 3] = [
+const PEER_FAILURES: [&str; 4] = [
     "binding_or_freshness_rejected",
     crate::server::FROM_THE_FUTURE,
     "host_unavailable",
+    crate::server::HOST_UNCONFIRMED,
 ];
 
 /// Tries of the relay in a row that must fail before it isn't answering. Lane
@@ -405,6 +406,7 @@ mod tests {
         );
         for reason in [
             "host_unavailable",
+            crate::server::HOST_UNCONFIRMED,
             "binding_or_freshness_rejected",
             crate::server::FROM_THE_FUTURE,
         ] {
@@ -462,7 +464,7 @@ mod tests {
             Some(RelayError {
                 status: None,
                 why: "timed out".into(),
-                may_have_arrived: true,
+                arrival: crate::sense::Arrival::Possible,
             })
         };
         let status = || health.report(true).protocol_health();

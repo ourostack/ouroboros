@@ -890,6 +890,10 @@ impl Host {
                 }
             }
             let mut payload = newest.payload.clone();
+            if let Some(fields) = payload.as_object_mut() {
+                fields.remove("peer_sends");
+                fields.remove("peer_files");
+            }
             payload["key"] = json!(key);
             payload["came_from"] = json!(newest.machine);
             // It has made no starts yet, so none are let off and none ran on any version.

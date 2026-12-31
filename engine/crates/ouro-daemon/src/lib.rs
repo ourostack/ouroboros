@@ -10314,7 +10314,7 @@ impl Daemon {
             looped.only_in_requests(opened, quotes);
         }
         let rng = OsRng;
-        let (cancel, mut listing) = self.open_mailbox(req, None, mailbox);
+        let (cancel, mut listing) = self.open_mailbox(req, original_key.as_deref(), mailbox);
         let note_ran = |history: &[Message]| {
             let (before, new) = history.split_at(turn_start.min(history.len()));
             let earlier = original_key.iter().flat_map(|key| resume::own(before, key));

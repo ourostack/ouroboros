@@ -102,6 +102,10 @@ pub use vouches::Vouched;
 #[path = "watch.rs"]
 mod watch;
 
+#[path = "busy_peer.rs"]
+mod busy_peer;
+pub use busy_peer::{PeerDelivery, PeerSender};
+
 use decisions::{
     ApprovalIdentity, ApprovalOrigin, Approved, Decided, Decisions, Place, ResumedDisposition,
     ResumedRecord, Resuming, approval_digest_in_params, payload_carries_approval_digest,
@@ -1388,6 +1392,8 @@ struct Inner {
     /// The keys of sends still being asked for ([`Sending`]). Behind a long upload in its chat one
     /// can wait for longer than the sweep gives a send.
     sending: Mutex<Vec<String>>,
+    /// Sends that failed, where the journal could not be told. See [`Host::send_failed`].
+    failed_sends: Mutex<HashSet<String>>,
     /// When the shared wait runs out, start with the skipped send next time.
     next_check: Mutex<HashMap<String, String>>,
     approvals: Mutex<HashMap<String, PendingApproval>>,
@@ -1865,6 +1871,7 @@ impl Host {
                 returning: Mutex::default(),
                 idle: (Mutex::new(HashSet::new()), Condvar::new()),
                 sending: Mutex::default(),
+                failed_sends: Mutex::default(),
                 next_check: Mutex::default(),
                 approvals: Mutex::new(HashMap::new()),
                 actions: Mutex::new(HashMap::new()),
@@ -1879,6 +1886,7 @@ impl Host {
         };
         host.retry_saved_receipts();
         host.restore_decisions();
+        host.restore_peer_sends();
         host
     }
 
@@ -2298,7 +2306,7 @@ impl Host {
         }
     }
 
-    fn claim_imessage(&self, key: &str) -> Option<SendClaim> {
+    fn claim_send(&self, key: &str) -> Option<SendClaim> {
         if !lock(&self.inner.idle.0).insert(key.to_string()) {
             return None;
         }
@@ -5191,6 +5199,7 @@ impl Host {
             recovery_failed: false,
             refusal_settled: false,
             copy_waiting: false,
+            peer_has_it: None,
             wrote: false,
             rested: false,
             echoed: false,
@@ -5931,7 +5940,7 @@ impl Host {
         }
         ctx.stalled = died.is_some();
         let reply = ran.unwrap_or_else(stood_still);
-        self.close_mailbox(ck, &reply, &cancel, None);
+        ctx.peer_has_it = Some(self.close_mailbox(ck, &reply, &cancel, None, ctx.recovering));
         let barged_in = cancel.is_cancelled();
         if let Some(still) = died {
             self.leave_behind(&job.key, ctx.attempt, session_id, &cancel, still);
@@ -6224,6 +6233,15 @@ impl Host {
                 return marked.is_ok();
             }
         }
+        // A failed turn still runs again, whatever it sent on the way.
+        if ctx.peer_has_it == Some(true)
+            && matches!(
+                reply,
+                TurnReply::Text(_) | TurnReply::Silent | TurnReply::Rested
+            )
+        {
+            return true;
+        }
         match reply {
             TurnReply::Deferred => {
                 if let Err(error) = self
@@ -6313,7 +6331,12 @@ impl Host {
                     })
                     .transpose();
                 let text = ctx.job.refusal_line(now, reason.asked());
-                let says_line = !(already_sent || split || overheard || tell.is_some() || receipt)
+                let says_line = !(already_sent
+                    || ctx.peer_has_it == Some(true)
+                    || split
+                    || overheard
+                    || tell.is_some()
+                    || receipt)
                     && (ctx.job.sense_id != "a2a" || ctx.job.params.transport_meta["peer"] == true);
                 let kind = match stream_id {
                     Some(_) => OutboundKind::StreamFinal,
@@ -7771,7 +7794,8 @@ impl Host {
                     self.decision_store_failed("refusal_stop_deferred", &e);
                     ApprovalStop::Superseded
                 });
-            self.close_mailbox(ck, &TurnReply::RefusalUnconfirmed, &cancel, Some(stop));
+            let unconfirmed = TurnReply::RefusalUnconfirmed;
+            self.close_mailbox(ck, &unconfirmed, &cancel, Some(stop), ctx.recovering);
             // Only the guarded stop transaction owns the written prefix. The generic
             // settler would also complete a member that another worker has started.
             let handled = lock(&self.inner.convs)
@@ -7785,7 +7809,8 @@ impl Host {
             self.finish_reply(ctx, ck, TurnReply::RefusalUnconfirmed, None);
             return stop == ApprovalStop::Recorded && self.complete_stopped_answer(ctx);
         }
-        self.close_mailbox(ck, &resumed.reply, &cancel, None);
+        ctx.peer_has_it =
+            Some(self.close_mailbox(ck, &resumed.reply, &cancel, None, ctx.recovering));
         let cancel = match died {
             None => cancel,
             Some(still) => {
@@ -7957,6 +7982,11 @@ impl Host {
                 }
             }
         };
+        // Its mailbox may never have opened in this attempt, and then nothing has decided this.
+        if ctx.peer_has_it.is_none() {
+            let sent = !ctx.recovering && self.peer_owns_reply(&ctx.job.key).unwrap_or(false);
+            ctx.peer_has_it = Some(sent);
+        }
         Some(self.finish_reply(
             ctx,
             ck,
@@ -8274,13 +8304,17 @@ impl Host {
 
     /// Closes the conversation's mailbox once the turn's model loop has returned `reply`. A failed
     /// turn has no answer to share, so what it took in joins nothing and runs again on its own.
+    /// Returns whether what the turn sent its peer stands in for its answer. Never for a recovery
+    /// turn (`recovering`): it knows what was sent before the turn failed, and adds to it.
     fn close_mailbox(
         &self,
         ck: &str,
         reply: &TurnReply,
         cancel: &CancelToken,
         stop: Option<ApprovalStop>,
-    ) {
+        recovering: bool,
+    ) -> bool {
+        let mut has_it = false;
         let heard = !cancel.is_cancelled();
         let answers = heard && matches!(reply, TurnReply::Text(_));
         let asks = matches!(reply, TurnReply::NeedsApproval(_));
@@ -8290,7 +8324,28 @@ impl Host {
             let written = conv.turn.written_through;
             let unseen = conv.close();
             let own = Some(conv.turn.key.clone());
-            let read = conv.turn.absorbed.iter().filter(|job| job.burst != own);
+            // What it sent its peer, in this attempt or an earlier one, stands in for its answer.
+            // A message no send of its covered gets its own.
+            let mut apart = HashSet::new();
+            if conv.turn.sense_id == "a2a" && !recovering {
+                let decided = self.peer_owns_reply(&conv.turn.key).and_then(|sent| {
+                    let read = conv.turn.absorbed.iter();
+                    for job in read.filter(|job| sent && !job.is_handed()) {
+                        if !self.peer_answers(&job.key, &conv.turn.key)? {
+                            apart.insert(job.key.clone());
+                        }
+                    }
+                    Ok(sent)
+                });
+                // Unread, its answer goes and answers what it took in, as for any other sense:
+                // better said twice than held back.
+                has_it = decided.unwrap_or_else(|_| {
+                    apart.clear();
+                    false
+                });
+            }
+            let read = conv.turn.absorbed.iter();
+            let read = read.filter(|job| job.burst != own || apart.contains(&job.key));
             let read: Vec<_> = read.map(|job| job.key.clone()).collect();
             // A handed message is settled next, on what the turn wrote after reading it. Nothing
             // answers what a turn took in if nobody approves, so each runs next, as a message
@@ -8305,6 +8360,7 @@ impl Host {
             let burst = Some(conv.turn.key.clone());
             conv.give_back(|at, job| match unconfirmed {
                 _ if job.is_handed() => false,
+                _ if apart.contains(&job.key) => false,
                 // The refusal is of what somebody else said, so the news is still to be told.
                 _ if refused && job.is_news() => at < written,
                 // A replay can have gathered the winner's messages before this
@@ -8327,7 +8383,7 @@ impl Host {
             // remove a replacement attempt's joins or answer its saved inputs.
             if stop.is_some() {
                 self.report_unseen(&unseen);
-                return;
+                return has_it;
             }
             let failed = unconfirmed || matches!(reply, TurnReply::Failed { .. });
             // `turn_saved` joined them while the turn ran. What a failed turn wrote after reading
@@ -8342,6 +8398,7 @@ impl Host {
             }
             self.report_unseen(&unseen);
         }
+        has_it
     }
 
     fn emit_steered(&self, transport: &str, count: usize) {
@@ -9091,8 +9148,7 @@ impl Host {
                 LinkError::Rejected(e) => Some(e),
                 LinkError::BeforeWrite | LinkError::Disconnected | LinkError::Timeout => None,
             };
-            let retryable =
-                refused.is_some_and(|e| matches!(e.code, code::RETRYABLE | code::BACKPRESSURE));
+            let retryable = refused.is_some_and(RpcError::is_retryable);
             earlier_unknown &= refused.is_none_or(RpcError::is_too_late);
             if let Some(e) = refused.filter(|_| error.partial().is_some()) {
                 stopped_partway = Some(e.clone());
@@ -9298,11 +9354,29 @@ impl Host {
             let _ = self.inner.store.mark_unsent(key, self.now());
             return Err(LinkError::Disconnected);
         }
+        if link.sense_id == "a2a" {
+            // Only a count, to pace retries by. The reply goes either way.
+            let _ = self.peer_dispatch(false);
+        }
+        let recovery = retry.filter(|_| link.sense_id == "imessage");
+        self.request_journaled(link, key, params, approval, recovery)
+            .map(|_| ())
+    }
+
+    /// `only`: the one attempt whose receipt counts, when an earlier one's must not.
+    fn request_journaled(
+        &self,
+        link: &SenseLink,
+        key: &str,
+        params: &OutboundParams,
+        approval: Option<ApprovalIdentity>,
+        only: Option<u32>,
+    ) -> Result<Value, LinkError> {
         let host = self.clone();
         let out_key = key.to_string();
         let payload_digest = approval_digest_in_params(params);
         let own_words = approval.is_none() && params.composed_ui.is_none();
-        let recovery = retry.filter(|_| link.sense_id == "imessage");
+        let recovery = only.filter(|_| link.sense_id == "imessage");
         let method = if recovery.is_some() {
             method::RECOVER_OUTBOUND
         } else {
@@ -9310,7 +9384,7 @@ impl Host {
         };
         let patience = receipt_timeout(&params.transport, &params.attachments);
         link.request_with_on_ok(method, params, patience, move |v| {
-            if let Some(attempt) = recovery {
+            if let Some(attempt) = only {
                 if let Err(error) = host.inner.store.record_attempt_receipt(&out_key, attempt, v, host.now()) {
                     host.alert("outbound_receipt_not_saved", &out_key, &error.to_string());
                     host.inner.replays.request_sweep();
@@ -9347,9 +9421,9 @@ impl Host {
             }
             other => other,
         })
-        .map(|receipt| {
+        .inspect(|receipt| {
             if own_words {
-                self.answer_arrived(&link.sense_id, params, &receipt);
+                self.answer_arrived(&link.sense_id, params, receipt);
             }
         })
     }
@@ -9417,6 +9491,10 @@ impl Host {
         let says_something = !params.text.trim().is_empty() || params.composed_ui.is_some();
         let partial = refusal.data.as_ref().is_some_and(|d| d["partial"] == true);
         let would_repeat = partial || refusal.code == code::UNCONFIRMED;
+        if refusal.is_whole_peer_busy() {
+            // Doctor reads it: the peer turned this away, so our own sense needs no fixing.
+            let _ = (self.inner.store).set_flag(&format!("peer-busy:{key}"), true, self.now());
+        }
         // The host chose where its own words go, so when nothing went there (the message is gone,
         // or can't be looked up) they go to the main chat. The agent hears of its own sends.
         // A second copy isn't followed by a third: recovery looks for one, and the message stays
@@ -9727,6 +9805,26 @@ impl Host {
         attachments: &[OutboundMedia],
         idempotency_key: &str,
     ) -> Result<(String, bool), String> {
+        let (link, params) = self.prepare_proactive(
+            sense_id,
+            conversation_id,
+            in_reply_to,
+            text,
+            attachments,
+            idempotency_key,
+        )?;
+        busy_peer::sent_now(self.send_unprompted(&link, &params, false, None)?)
+    }
+
+    fn prepare_proactive(
+        &self,
+        sense_id: &str,
+        conversation_id: &str,
+        in_reply_to: Option<&str>,
+        text: &str,
+        attachments: &[OutboundMedia],
+        idempotency_key: &str,
+    ) -> Result<(Arc<SenseLink>, OutboundParams), String> {
         if sense_id.trim().is_empty() {
             return Err("sense_id must not be empty".into());
         }
@@ -9783,7 +9881,7 @@ impl Host {
                 .map(OutboundMedia::attachment_ref)
                 .collect(),
         };
-        self.send_unprompted(&link, &params)
+        Ok((link, params))
     }
 
     /// The message id of the same text delivered to the same chat, answering the same message
@@ -9972,6 +10070,9 @@ impl Host {
         self.check_unprompted(sense_id).inspect_err(|_| {
             if let Err(e) = self.inner.store.withdraw_side_effect(key, self.now()) {
                 self.alert("held_send_not_withdrawn", key, &e.to_string());
+                if sense_id == "a2a" {
+                    self.send_failed(key);
+                }
             }
         })
     }
@@ -10032,7 +10133,9 @@ impl Host {
         &self,
         link: &SenseLink,
         params: &OutboundParams,
-    ) -> Result<(String, bool), String> {
+        peer: bool,
+        sender: Option<PeerSender<'_>>,
+    ) -> Result<PeerDelivery, String> {
         let sense_id = link.sense_id.as_str();
         let idempotency_key = params.idempotency_key.as_str();
         let conversation_id = params.conversation_id.as_str();
@@ -10046,8 +10149,13 @@ impl Host {
         // A reconnect must not start crash recovery while this caller can still settle the send.
         let _claim = if imessage {
             Some(
-                self.claim_imessage(idempotency_key)
+                self.claim_send(idempotency_key)
                     .ok_or_else(|| format!("iMessage send still in progress. {CHECK_IMESSAGE}"))?,
+            )
+        } else if sense_id == "a2a" {
+            Some(
+                self.claim_send(idempotency_key)
+                    .ok_or("this peer send is in progress; do not resend")?,
             )
         } else {
             None
@@ -10088,8 +10196,10 @@ impl Host {
                     idempotency_key,
                     action: method::OUTBOUND,
                     digest: &digest,
-                    supports_idempotency,
-                    can_reconcile: false,
+                    // A proactive peer send is never replayable just because the sense
+                    // deduplicates. Only the peer's refusal can authorize another attempt.
+                    supports_idempotency: supports_idempotency && !peer,
+                    can_reconcile: peer,
                 },
                 &payload,
                 None,
@@ -10104,7 +10214,23 @@ impl Host {
         let attempt = match outcome {
             SideEffectWithPayloadOutcome::Existing { record, .. } => {
                 if let Some(receipt) = record.receipt {
-                    return Ok((receipt_message_id(&receipt, idempotency_key), true));
+                    return Ok(PeerDelivery::Delivered {
+                        message_id: receipt_message_id(&receipt, idempotency_key),
+                        replayed: true,
+                    });
+                }
+                if peer
+                    && record.is_peer_send()
+                    && record.status == SideEffectStatus::Attempted
+                    && let Some(wait) = store.peer_wait(&digest).map_err(|e| e.to_string())?
+                    && wait.attempt == record.attempts
+                    && wait.key == idempotency_key
+                    && wait.machine == store.machine()
+                    && wait.until_ms > self.now()
+                {
+                    return Ok(PeerDelivery::Retrying {
+                        until_ms: wait.until_ms,
+                    });
                 }
                 if record.status == SideEffectStatus::Cleared && sense_id == "voice" {
                     return Err(RpcError::call_ended().message);
@@ -10121,7 +10247,10 @@ impl Host {
                             Ok(v) => {
                                 self.record_returned_receipt_for(&record, &v)
                                     .map_err(|e| e.to_string())?;
-                                return Ok((receipt_message_id(&v, idempotency_key), true));
+                                return Ok(PeerDelivery::Delivered {
+                                    message_id: receipt_message_id(&v, idempotency_key),
+                                    replayed: true,
+                                });
                             }
                             Err(e) if e.imessage_refused() => {
                                 store
@@ -10158,6 +10287,29 @@ impl Host {
             }
             SideEffectWithPayloadOutcome::Started { attempt, .. } => attempt,
         };
+        let turn = sender.as_ref().and_then(|s| s.turn);
+        if let Some(turn) = turn {
+            let covered = self
+                .on_turn(turn, |reader| {
+                    if reader.sense_id != "a2a" || reader.conversation_id != params.conversation_id
+                    {
+                        return Vec::new();
+                    }
+                    let read = reader.read().filter(|job| !job.is_handed());
+                    read.map(|job| job.key.clone()).collect()
+                })
+                .unwrap_or_default();
+            // The binding only stops a second answer. Without it the message still goes.
+            if let Err(e) = store.bind_peer_send(turn, idempotency_key, &covered) {
+                self.alert("peer_send_unbound", idempotency_key, &e.to_string());
+            }
+        }
+        self.inner.runner.sending(sense_id);
+        if sense_id == "a2a" {
+            // Only a count, to pace retries by. The message goes either way.
+            let _ = self.peer_dispatch(false);
+        }
+        // After the last write before it goes: a pause may have come during any of them.
         self.recheck_unprompted(sense_id, idempotency_key)
             .map_err(|why| self.refused_before_attempt(idempotency_key, &why))?;
         self.emit(
@@ -10170,7 +10322,6 @@ impl Host {
                 ("attachments", json!(params.attachments.len())),
             ],
         );
-        self.inner.runner.sending(sense_id);
         self.catch_up_pause(link);
         let patience = receipt_timeout(&params.transport, &params.attachments);
         let send = |link: &SenseLink| {
@@ -10231,7 +10382,24 @@ impl Host {
                 );
                 let ck = conv_key(&params.transport, conversation_id);
                 self.on_conv(&ck, |conv| conv.already_went(params));
-                Ok((msg_id, false))
+                Ok(PeerDelivery::Delivered {
+                    message_id: msg_id,
+                    replayed: false,
+                })
+            }
+            Err(LinkError::Rejected(e)) if peer && e.is_whole_peer_busy() => {
+                let until = self
+                    .now()
+                    .saturating_add(self.inner.config.outbound_resend_window_ms);
+                self.defer_peer(
+                    params,
+                    digest,
+                    attempt,
+                    until,
+                    sender.as_ref().map(|s| s.session.to_owned()),
+                    false,
+                )
+                .inspect_err(|_| self.send_failed(idempotency_key))
             }
             Err(e) => {
                 if self.settle_ended_call(link, idempotency_key, None, &e, false) {
@@ -10303,6 +10471,7 @@ impl Host {
                         }
                         Ok(false) => return Err("Another attempt may have sent this message. Check the chat before sending again.".into()),
                         Err(error) => {
+                            self.send_failed(idempotency_key);
                             self.alert("outbound_refusal_not_saved", idempotency_key, &error.to_string());
                             return Err(format!("Could not save the refusal: {error}. Check the chat before sending again."));
                         }
@@ -10370,6 +10539,7 @@ impl Host {
                         idempotency_key,
                         &error.to_string(),
                     );
+                    self.send_failed(idempotency_key);
                     return Err(format!("{message} Could not save the outcome: {error}"));
                 }
                 Err(message)
@@ -10456,7 +10626,7 @@ impl Host {
                 continue;
             }
             let key = &send.key;
-            let Some(_claim) = self.claim_imessage(key) else {
+            let Some(_claim) = self.claim_send(key) else {
                 continue;
             };
             let (Some(record), Some(stored)) = store.get_side_effect_and_payload(key)? else {
@@ -10692,7 +10862,7 @@ impl Host {
     /// A plan is not a claim. The preceding request may have used the rest of this
     /// send's window, or another pass may have claimed or settled it in the meantime.
     fn recover_imessage(&self, link: &SenseLink, key: &str, attempt: u32, digest: &str) -> bool {
-        let Some(_claim) = self.claim_imessage(key) else {
+        let Some(_claim) = self.claim_send(key) else {
             return false;
         };
         let store = &self.inner.store;
@@ -10817,6 +10987,7 @@ impl Host {
     pub fn sweep_stuck_outbound(&self) -> usize {
         let requests = self.inner.replays.sweep_requests();
         let receipt_waiting = self.retry_saved_receipts();
+        self.retire_interrupted_peer_waits();
         let store = &self.inner.store;
         let now = self.now();
         let longest_wait = self.inner.config.outbound_retry_ms.iter().max().copied();
@@ -10834,6 +11005,17 @@ impl Host {
                     waiting = true;
                     continue;
                 }
+            }
+            if rec.is_peer_send() {
+                match self.poll_peer(rec) {
+                    Ok(true) => handled += 1,
+                    Ok(false) => waiting = true,
+                    Err(why) => {
+                        self.alert("peer_retry_failed", key, &why);
+                        waiting = true;
+                    }
+                }
+                continue;
             }
             let Ok((_, Some(stored))) = store.get_side_effect_and_payload(key) else {
                 continue;
@@ -10978,6 +11160,10 @@ impl Host {
                     );
                     continue;
                 };
+                if journal.as_ref().is_some_and(SideEffectRecord::is_peer_send) {
+                    // A reconnect is not a refusal. The dedicated sweep owns these sends.
+                    continue;
+                }
                 let Ok(params) = serde_json::from_value::<OutboundParams>(stored.payload.clone())
                 else {
                     self.alert(
@@ -11360,7 +11546,24 @@ impl Host {
                 || !self.answered(turn) && starts_over(turn)
         });
         let turn = joined.unwrap_or_else(|| job.key.clone());
-        if self.answered(&job.key) || self.answered(&turn) {
+        let mut answered = self.answered(&job.key) || self.answered(&turn);
+        let mut apart = false;
+        // A peer send settles the messages it covered. The turn that made it goes on from its
+        // saved steps: a note such as "on it" is not the end of the job.
+        if job.sense_id == "a2a" && turn != job.key && !answered {
+            // Files answer it only beside such a send: else the reader's own words are to come.
+            // An earlier write by the reader does not cover later steering, which runs by itself.
+            // What can't be read answers nothing, so it goes on with the turn that read it.
+            let decided = self.peer_owns_reply(&job.key).and_then(|owned| {
+                if owned || !self.peer_owns_reply(&turn)? {
+                    return Ok((owned, false));
+                }
+                let answers = self.peer_answers(&job.key, &turn)?;
+                Ok((answers, !answers))
+            });
+            (answered, apart) = decided.unwrap_or_default();
+        }
+        if answered {
             let completed = self.inner.store.complete_turn(&job.key).is_ok();
             if matches!(self.inner.store.unshown(&job.key, &job.key), Ok(true)) {
                 let at = self.now().saturating_add(owed::LOOK_AGAIN_MS);
@@ -11373,7 +11576,7 @@ impl Host {
             );
             return false;
         }
-        job.burst = Some(turn);
+        job.burst = (!apart).then_some(turn);
         self.enqueue(job);
         true
     }
@@ -11909,6 +12112,10 @@ struct Ctx<'a> {
     origin: ApprovalOrigin,
     refusal_settled: bool,
     copy_waiting: bool,
+    /// What [`Host::close_mailbox`] decided: whether a send of its own stands in for the turn's
+    /// answer. Not read again when it ends: the messages it took in were settled on this. `None`
+    /// until then.
+    peer_has_it: Option<bool>,
     link: &'a Arc<SenseLink>,
     job: &'a Job,
     session_id: String,

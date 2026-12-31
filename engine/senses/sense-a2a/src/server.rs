@@ -22,7 +22,9 @@ use crate::seen::SeenLedger;
 use crate::sense::A2AHandler;
 use crate::{MAX_A2A_REQUEST_BYTES, TRANSPORT, attachments};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_sense_sdk::{ClientError, ContentBlock, Decision, InboundParams, SenseClient, now_ms};
+use ouro_sense_sdk::{
+    ClientError, ContentBlock, Decision, InboundParams, SenseClient, code, now_ms,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
@@ -60,8 +62,8 @@ pub struct RateLimitConfig {
 impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
-            max_requests: 60,
-            window_ms: 60_000,
+            max_requests: ouro_sense_sdk::A2A_REQUESTS,
+            window_ms: ouro_sense_sdk::A2A_WINDOW_MS,
         }
     }
 }
@@ -187,7 +189,12 @@ impl Intake {
                 Ok((inbound.idempotency_key, inbound.attachments.len()))
             }
             Err(ClientError::Backpressure) => Err((429, "host_backpressure")),
-            Err(_) => Err((503, "host_unavailable")),
+            Err(ClientError::Rejected(e)) if e.code != code::INTERNAL_ERROR => {
+                Err((503, "host_unavailable"))
+            }
+            Err(ClientError::NotConnected) => Err((503, "host_unavailable")),
+            // The daemon may have it, so this isn't a refusal. Sent again, it is heard once.
+            Err(_) => Err((503, HOST_UNCONFIRMED)),
         }
     }
 }
@@ -406,6 +413,8 @@ pub(crate) const KEY_CHANGE_UNSAVED: &str = "key_change_unsaved";
 
 /// What a peer that already has a message answers when it arrives again.
 pub(crate) const REPLAYED: &str = "replayed_envelope";
+/// The daemon was asked to take a message and gave no clear answer.
+pub(crate) const HOST_UNCONFIRMED: &str = "host_unconfirmed";
 const UNSEAL_FAILED: &str = "unseal_failed";
 const UNKNOWN_SENDER: &str = "unknown_sender";
 
@@ -556,7 +565,7 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
                     "this agent doesn't know you: your key is in neither its peers file nor its friend records, so nothing will answer this message",
                 ),
                 "host_backpressure" => (-32012, "host backpressure"),
-                "host_unavailable" => (-32010, "host unavailable"),
+                "host_unavailable" | HOST_UNCONFIRMED => (-32010, "host unavailable"),
                 attachments::STAGING_FAILED => {
                     (-32010, "couldn't save the attached files; try again later")
                 }
@@ -568,6 +577,11 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
                 other => (-32001, other),
             };
             let mut error = json!({"code": code, "message": said});
+            // Our older builds, and proxies, give the same answer without this, and then the
+            // sender can't rule out that the message was taken.
+            if code == code::RETRYABLE {
+                error["data"] = json!({"may_have_arrived": reason == HOST_UNCONFIRMED});
+            }
             // Perhaps sealed to a key this agent has changed: the handoffs lead its sender on.
             if reason == UNSEAL_FAILED
                 && let Some(handoffs) = ctx.intake.handler.own_handoffs()

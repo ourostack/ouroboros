@@ -38,7 +38,7 @@ use crate::{
 use ouro_arc::{ArcStore, Moment, OutboundHistoryCommit};
 use ouro_core::{CancelToken, Clock, ContentBlock, Message, OsRng, Role, Trust, deed, random_hex};
 use ouro_mind::prompt::neutralize_turn_context_tags;
-use ouro_sense_host::host::Host;
+use ouro_sense_host::host::{Host, PeerDelivery};
 use ouro_sense_host::media::OutboundMedia;
 use ouro_sense_host::relay;
 use ouro_sense_host::runner::ReplyTo;
@@ -127,6 +127,11 @@ pub struct Sent {
     pub message_id: String,
     pub replayed: bool,
     pub said: String,
+}
+
+pub(crate) enum Delivery {
+    Sent(ProactiveSend),
+    Retrying(Value),
 }
 
 /// One delivered send waiting to be appended to its conversation's history.
@@ -223,6 +228,14 @@ pub(crate) fn live_guidance(via: &str, from: Option<&str>, sent_at_ms: u64, text
     neutralize_turn_context_tags(&guidance).into_owned()
 }
 
+pub(crate) fn peer_text(text: &str) -> String {
+    text.split(ouro_sense_host::host::RAN_MARK)
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
 /// What a send said, files named ahead of the text: `[sent attachment: <name>]`, one line each.
 pub fn sent_text(text: &str, attachments: &[OutboundMedia]) -> String {
     attachments
@@ -281,6 +294,38 @@ impl OutboundRecorder {
         self.store = None;
         self.store_error = Some(error.into());
         self
+    }
+
+    /// A queued message has neither a receipt nor a place in the destination's history yet.
+    pub(crate) fn record_peer(
+        &self,
+        host: &Host,
+        delivery: PeerDelivery,
+        text: &str,
+        key: &str,
+        current_session: Option<&str>,
+    ) -> Result<Delivery, String> {
+        match delivery {
+            PeerDelivery::Retrying { until_ms } => {
+                let until = ouro_arc::format_iso8601_utc(until_ms);
+                Ok(Delivery::Retrying(json!({
+                    "delivered": false, "queued": true, "retry_until": until,
+                    "detail": format!("They're busy. I'll retry until {until} and tell you if it fails. Don't resend. In this chat, it replaces your final text."),
+                })))
+            }
+            PeerDelivery::Delivered {
+                message_id,
+                replayed,
+            } => self
+                .send_through(host, key, current_session, |_| {
+                    Ok(Sent {
+                        message_id,
+                        replayed,
+                        said: peer_text(text),
+                    })
+                })
+                .map(Delivery::Sent),
+        }
     }
 
     /// Delivers `text` through `host`, then records it in the conversation it went to. Only the
