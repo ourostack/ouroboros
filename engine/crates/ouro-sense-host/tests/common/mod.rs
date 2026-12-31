@@ -289,7 +289,7 @@ pub fn reopen_on(clock: Arc<dyn Clock>, rig: Rig, runner: Arc<dyn TurnRunner>) -
     rig_in(dir, runner, |_| {}, friends(), clock)
 }
 
-fn rig_in(
+pub fn rig_in(
     dir: tempfile::TempDir,
     runner: Arc<dyn TurnRunner>,
     tweak: impl FnOnce(&mut HostConfig),
