@@ -338,6 +338,12 @@ fn matching_messages(
         .zip(from)
         .map(|(((m, excerpt), with), from)| {
             let received = m.kind == MomentKind::Received;
+            // One person's chat says who wrote even when the message has no id for them.
+            let from = with
+                .as_ref()
+                .filter(|with| !with.group)
+                .map(|with| with.name.clone())
+                .or(from);
             json!({
                 "id": m.key,
                 "session": m.session,
@@ -453,11 +459,12 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     };
     let summary = format!("{found}{within} {matches} `{shown_query}`");
     let mut lines = Vec::new();
+    // Recall already falls back to any one word matching, so fewer words find no more memories.
+    let fewer = kind.is_none() && messages.is_empty() && shown_query.contains(' ');
     if hits.is_empty() && messages.is_empty() {
-        // Recall already falls back to any one word matching, so fewer words find no more memories.
         let widen = if kind.is_some() {
             "try other words, or drop --kind"
-        } else if shown_query.contains(' ') {
+        } else if fewer {
             "try other words, or fewer, since a message is found only when it has them all"
         } else {
             "try other words"
@@ -481,6 +488,12 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
                 "add a word to narrow them".to_string()
             };
             lines.push(format!("  … and more messages; {see}"));
+        }
+        if fewer {
+            lines.push(
+                "No message has all of these words; fewer may find one. Who sent it isn't searched."
+                    .to_string(),
+            );
         }
         lines.push(format!("Searched {WORDS_ONLY}."));
     }
@@ -890,8 +903,13 @@ fn list_promises(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
                     "  … and more; `--limit {OBLIGATIONS_MAX_LIMIT}` shows up to {OBLIGATIONS_MAX_LIMIT}"
                 ));
             } else {
+                let narrow = if friend.is_none() {
+                    "; --friend narrows it"
+                } else {
+                    ""
+                };
                 lines.push(format!(
-                    "  … and more; showing {n}, the most one list shows; --friend or --status narrows it"
+                    "  … and more; showing {n}, the most one list shows{narrow}"
                 ));
             }
         }

@@ -1482,7 +1482,8 @@ fn query_words(query: &str) -> Vec<String> {
 
 /// The part of a message around the words of `query`, or `None` unless it has every one of them.
 /// A word is found where one starts, so `hen` finds `hens` and not `then`; in a script that
-/// joins words together, anywhere.
+/// joins words together, anywhere. Redact the text first: with no space near the match, the
+/// excerpt starts in the middle of a word.
 pub fn message_excerpt(text: &str, query: &str) -> Option<String> {
     // One character for each, so a place in the folded text is the same place in the text.
     let fold = |text: &str| -> String {
@@ -1501,8 +1502,14 @@ pub fn message_excerpt(text: &str, query: &str) -> Option<String> {
             longest = Some((word.len(), at));
         }
     }
-    let (_, at) = longest?;
-    Some(around(text, folded[..at].chars().count()))
+    let (len, at) = longest?;
+    let before = folded[..at].chars().count();
+    let excerpt = around(text, before);
+    if fold(&excerpt).contains(&folded[at..at + len]) {
+        return Some(excerpt);
+    }
+    let near: String = text.chars().skip(before.saturating_sub(80)).collect();
+    Some(clean_snippet(&format!("...{near}"), "", ""))
 }
 
 /// Whether a text, or the title it is under, has a word.
@@ -2294,6 +2301,9 @@ mod tests {
             found("记得关鸡舍的门", "鸡舍").as_deref(),
             Some("记得关鸡舍的门")
         );
+        let text = format!("早安 {}鸡舍的门要关好", "浇花".repeat(400));
+        let excerpt = found(&text, "鸡舍").unwrap();
+        assert!(excerpt.starts_with("...浇花") && excerpt.ends_with("鸡舍的门要关好"));
         // A letter that grows when lowercased doesn't move the excerpt off the match.
         let text = format!("{}the hens are out", "İ ".repeat(900));
         assert!(found(&text, "hens").unwrap().ends_with("the hens are out"));

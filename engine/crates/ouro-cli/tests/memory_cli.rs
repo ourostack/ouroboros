@@ -501,6 +501,7 @@ fn memory_search_finds_words_anywhere_in_a_message_and_says_how_to_read_it_whole
         &json!({
             "id": "sam",
             "name": "Sam",
+            "trustLevel": "friend",
             "externalIds": [{"provider": "a2a", "externalId": "sam-phone", "linkedAt": "2026-01-01T00:00:00Z"}],
         })
         .to_string(),
@@ -634,6 +635,17 @@ fn memory_search_finds_words_anywhere_in_a_message_and_says_how_to_read_it_whole
     );
     let text = call(&["memory", "search", "ens", "--bundle", b]).stdout;
     assert_eq!(text, "nothing matches `ens`; try other words\n");
+
+    // A coding tool's message has no sender's id, but its session says whose it is.
+    let payload = json!({"session": "mcp:sam:tool", "message": "Is the canoe dry?"});
+    let event = InboundEvent {
+        idempotency_key: "cli:canoe",
+        transport: "cli",
+        payload: &payload,
+    };
+    store.record_inbound(&event, JUN_2026 * 1000).unwrap();
+    let (_, v) = call_json(&["memory", "search", "canoe", "--bundle", b]);
+    assert_eq!(v["data"]["messages"][0]["from"], "Sam", "{v}");
 
     // A memory and a message answer together; --kind keeps to that memory.
     drop(store);

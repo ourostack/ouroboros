@@ -987,7 +987,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "memory search",
         aliases: &[],
-        summary: "Search what the agent remembers and the messages it sent and received: memories as its recall_memory tool ranks them, then each message that has every word, with who sent it and the command that prints it whole; secrets redacted",
+        summary: "Search what the agent remembers, and the messages people sent it and it sent on a channel: memories as its recall_memory tool ranks them, then each message that has every word, with who sent it, if known, and the command that prints it whole; secrets redacted. Its answers in a terminal or coding tool aren't searched: `sessions` shows them",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
