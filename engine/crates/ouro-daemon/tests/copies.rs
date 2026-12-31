@@ -4242,6 +4242,221 @@ mod reconnect {
     }
 }
 
+/// Lets the person of `machine`'s Teams chat use tools and control phrases.
+fn trusts_the_asker(w: &World, machine: &str) {
+    let asker = w.root(machine).join("friends/asker.json");
+    let known = std::fs::read_to_string(&asker).unwrap();
+    assert!(known.contains("acquaintance"));
+    std::fs::write(asker, known.replace("acquaintance", "family")).unwrap();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Says {
+    AtTheEnd,
+    AsItWrites,
+    WithSendMessage,
+}
+
+/// What became of the questions zero and one, which the first machine owes, when the other machine
+/// answers `answered` of them while the first one's turn on both is under way.
+struct Owing {
+    /// What the first machine sent of that turn, and all it sent.
+    of_that_turn: usize,
+    in_all: usize,
+    there: usize,
+    /// The newest message of each request it made afterwards.
+    asked_then: Vec<String>,
+}
+
+fn answered_while_owing(says: Says, answered: Option<&str>, can_look: bool) -> Owing {
+    let w = World::new();
+    let first = w.start("mini");
+    trusts_the_asker(&w, "mini");
+    w.pass(MINUTE, &[&first]);
+    w.copy_database();
+    gives_up_on(&w, &first, &also_in_teams(&w, "zero"));
+    gives_up_on(&w, &first, &w.in_teams());
+    let hangs = w.hang_next_in_chat();
+    let teams = match says {
+        Says::AsItWrites => w.live_teams_on(&first),
+        _ => w.teams_on(&first),
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "it never tried again");
+        w.pass_for_chats_while_busy(30 * SECOND, &[&first]);
+    }
+    assert!(shown_beside(&first, "question zero", "question one"));
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    if let Some(id) = answered {
+        let message = match id {
+            "one" => w.in_teams(),
+            id => also_in_teams(&w, id),
+        };
+        assert!(there.sense.send_inbound(&message).unwrap().accepted);
+    }
+    w.pass_for_chats_while_busy(3 * MINUTE, &[&second]);
+    assert_eq!(sent_by(&there), usize::from(answered.is_some()));
+    if says == Says::WithSendMessage {
+        let to = json!({"sense": "teams", "conversation_id": "a:chat", "text": "By hand"});
+        *w.tool.lock().unwrap() = Some(("send_message", to));
+    }
+    let (remote, away) = (
+        w.dir.path().join("remote.git"),
+        w.dir.path().join("away.git"),
+    );
+    if !can_look {
+        move_dir(&remote, &away);
+    }
+    let before = first.model.asked.lock().unwrap().len();
+    assert_eq!(sent_by(&teams), 0);
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(60)));
+    let of_that_turn = sent_by(&teams);
+    if !can_look {
+        move_dir(&away, &remote);
+    }
+    w.pass_for_chats(10 * MINUTE, &[&first, &second]);
+    assert!(first.store.owed_inbound(0).unwrap().is_empty());
+    let asked = first.model.asked.lock().unwrap();
+    let asked_then = asked[before..]
+        .iter()
+        .map(|call| format!("{:?}", call.last));
+    Owing {
+        of_that_turn,
+        in_all: sent_by(&teams),
+        there: sent_by(&there),
+        asked_then: asked_then.collect(),
+    }
+}
+
+#[test]
+fn a_turn_on_owed_questions_stops_when_the_other_machine_answers_one() {
+    for says in [Says::AtTheEnd, Says::AsItWrites, Says::WithSendMessage] {
+        let now = answered_while_owing(says, Some("one"), true);
+        assert_eq!((now.of_that_turn, now.there), (0, 1), "{says:?}");
+        assert!(
+            now.in_all > 0,
+            "{says:?}: only this machine had the earlier one"
+        );
+        let again = now
+            .asked_then
+            .iter()
+            .filter(|m| m.contains("harness: owed"));
+        let again: Vec<_> = again.collect();
+        assert!(!again.is_empty(), "{says:?}: {:?}", now.asked_then);
+        for shown in again {
+            assert!(shown.contains("question zero"), "{says:?}: {shown}");
+            assert!(!shown.contains("question one"), "{says:?}: {shown}");
+        }
+    }
+}
+
+#[test]
+fn a_turn_on_owed_questions_still_answers_its_own_when_the_other_machine_answered_an_earlier_one() {
+    let now = answered_while_owing(Says::AtTheEnd, Some("zero"), true);
+    assert_eq!((now.of_that_turn, now.in_all, now.there), (0, 1, 1));
+}
+
+#[test]
+fn a_turn_on_owed_questions_answers_them_when_no_other_machine_is_known_to_have() {
+    for says in [Says::AtTheEnd, Says::WithSendMessage] {
+        let now = answered_while_owing(says, None, true);
+        assert!(now.of_that_turn > 0, "{says:?}");
+        assert_eq!((now.in_all, now.there), (now.of_that_turn, 0), "{says:?}");
+    }
+    let now = answered_while_owing(Says::AtTheEnd, Some("one"), false);
+    assert_eq!((now.of_that_turn, now.in_all), (1, 1));
+}
+
+/// The first machine loses its Teams while it answers a question. Its turn then sends "By hand" to
+/// `chat` with `send_message`, which only the other machine can post. What that one posted, when it
+/// had answered the question itself or not.
+fn posted_through_the_other(chat: &str, answered: bool) -> Vec<String> {
+    let (w, first, teams, hangs) = copied_with(|w, first| {
+        trusts_the_asker(w, "mini");
+        w.teams_on(first)
+    });
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    let up = [&first, &second];
+    if answered {
+        assert!(there.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+        w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    }
+    // The first hears that the other one has Teams.
+    w.pass_for_chats_while_busy(MINUTE, &up);
+    assert_eq!(sent_by(&there), usize::from(answered));
+    let to = json!({"sense": "teams", "conversation_id": chat, "text": "By hand"});
+    *w.tool.lock().unwrap() = Some(("send_message", to));
+    hangs.store(false, SeqCst);
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    while w.tool.lock().unwrap().is_some() || !first.host.wait_idle(Duration::from_millis(100)) {
+        assert!(std::time::Instant::now() < until, "it still waits");
+        w.pass(15 * SECOND, &up);
+        second.copies.make_calls();
+    }
+    let sent = there.sent.lock().unwrap().clone();
+    sent
+}
+
+#[test]
+fn an_answer_the_other_machine_would_post_is_not_sent_once_that_one_answered() {
+    let by_hand = |sent: &[String]| sent.iter().filter(|text| text.contains("By hand")).count();
+    let sent = posted_through_the_other("a:chat", true);
+    assert_eq!((sent.len(), by_hand(&sent)), (1, 0), "{sent:?}");
+    let sent = posted_through_the_other("a:other", true);
+    assert_eq!((sent.len(), by_hand(&sent)), (2, 1), "{sent:?}");
+    let sent = posted_through_the_other("a:chat", false);
+    assert_eq!(by_hand(&sent), 1, "{sent:?}");
+}
+
+#[test]
+fn a_control_phrase_on_the_other_machine_answers_no_question_before_it() {
+    for (phrase, cut_off) in [("/resume", false), ("resume checking in", true)] {
+        let (w, first) = if cut_off {
+            let (w, first, _hangs) = copied_while_answering();
+            (w, first)
+        } else {
+            let w = World::new();
+            let first = w.start("mini");
+            w.pass(MINUTE, &[&first]);
+            w.copy_database();
+            gives_up_on(&w, &first, &w.in_teams());
+            (w, first)
+        };
+        drop(first);
+        trusts_the_asker(&w, "studio");
+        let second = w.start("studio");
+        let there = w.teams_on(&second);
+        let question = gives_up_on(&w, &second, &w.in_teams());
+        let control = InboundParams {
+            content_blocks: vec![ouro_sense_sdk::ContentBlock::Text {
+                text: phrase.into(),
+            }],
+            ..also_in_teams(&w, "control")
+        };
+        assert!(there.sense.send_inbound(&control).unwrap().accepted);
+        assert!(second.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!(sent_by(&there), 1, "{phrase}: only that it resumed");
+        let owed = second.store.owed_anywhere(0).unwrap();
+        let mut owed = owed.iter().flat_map(|chat| &chat.messages);
+        assert!(owed.any(|m| m.inbound_key == question), "{phrase}");
+        second.copies.beat();
+
+        let first = w.start("mini");
+        let back = w.teams_on(&first);
+        w.pass_for_chats(8 * MINUTE, &[&first, &second]);
+        assert_eq!(sent_by(&back) + sent_by(&there), 2, "{phrase}");
+        for copy in [&first, &second] {
+            assert!(copy.store.owed_inbound(0).unwrap().is_empty(), "{phrase}");
+        }
+    }
+}
+
 fn sent_by(teams: &Chatting) -> usize {
     teams.sent.lock().unwrap().len()
 }

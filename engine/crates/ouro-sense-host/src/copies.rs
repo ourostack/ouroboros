@@ -77,6 +77,16 @@ pub trait Copies: Send + Sync {
     fn answered_of(self: Arc<Self>, _keys: &[String], _sense: &str) -> Vec<String> {
         Vec::new()
     }
+    /// The same while a turn here answers those messages, before it shows the person anything. The
+    /// notes aren't read first when it would only show `more` of a message they already see.
+    fn answered_of_shown(
+        self: Arc<Self>,
+        _keys: &[String],
+        _sense: &str,
+        _more: bool,
+    ) -> Vec<String> {
+        Vec::new()
+    }
     /// Whether another copy that is up, with `sense` connected, is on any of the messages `keys`,
     /// by the notes last read.
     fn answering(&self, _keys: &[String], _sense: &str) -> bool {
@@ -229,6 +239,11 @@ impl Host {
             && !owed::is_owed_replay(&job.key)
     }
 
+    /// Whether `job` answers what is owed in a chat of such a sense.
+    fn is_owed_of_one_copy(job: &Job) -> bool {
+        !HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str()) && owed::is_owed_replay(&job.key)
+    }
+
     /// Whether `job` was cut off here and answered by another copy since. Asked before it runs
     /// again, and settles it.
     pub(super) fn answered_while_away(&self, job: &Job) -> bool {
@@ -267,11 +282,15 @@ impl Host {
     /// the turn shows the person: it can have happened while this machine slept, was offline or
     /// worked on it. `more` is that the person already sees the start of it. A message no other
     /// copy answered keeps the answer. Once it is so, the turn is stopped.
+    ///
+    /// A turn on owed messages is stopped as soon as one of them is answered: its one reply would
+    /// answer that one again. The others stay owed, and the next such turn is shown those alone.
     pub(super) fn answered_meanwhile(&self, job: &Job, more: bool) -> bool {
         let Some(copies) = self.inner.copies.get() else {
             return false;
         };
-        if !Self::comes_to_one_copy(job) {
+        let on_owed = Self::is_owed_of_one_copy(job);
+        if !on_owed && !Self::comes_to_one_copy(job) {
             return false;
         }
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
@@ -279,7 +298,20 @@ impl Host {
             return true;
         }
         let keys = self.keys_of(job);
-        if !Arc::clone(copies).answered(&keys, &job.sense_id, job.is_cut_off(), more) {
+        let answered = |keys: &[String], cut_off| {
+            Arc::clone(copies).answered(keys, &job.sense_id, cut_off, more)
+        };
+        let mut settled = Vec::new();
+        if on_owed {
+            let shown = self.shown_owed(job);
+            settled = Arc::clone(copies).answered_of_shown(&shown, &job.sense_id, more);
+            // What it read on the way is in its reply too, and may be only here.
+            let read = &keys[1..];
+            if settled.is_empty() || !read.is_empty() && !answered(read, false) {
+                return false;
+            }
+            settled.extend_from_slice(read);
+        } else if !answered(&keys, job.is_cut_off()) {
             return false;
         }
         {
@@ -295,8 +327,37 @@ impl Host {
                 mailbox.token.cancel();
             }
         }
+        if on_owed {
+            // Unsaved, they are asked about again before the next turn on what is owed.
+            self.settle_elsewhere(&settled);
+        }
         self.say_answered(&job.key);
         true
+    }
+
+    /// Ends the turn of `job`, which [`Self::answered_meanwhile`] stopped. Whether it is finished:
+    /// a turn on owed messages isn't while its own is still owed, and is tried again.
+    pub(super) fn settle_stopped(&self, job: &Job) -> bool {
+        if owed::is_owed_replay(&job.key) && !self.settled_elsewhere(ouro_arc::answers(&job.key)) {
+            return false;
+        }
+        self.settle_elsewhere(&self.keys_of(job))
+    }
+
+    /// Keeps which owed messages the running turn of `job` is shown.
+    pub(super) fn note_shown(&self, job: &Job, owed: &[OwedMessage]) {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        let mut convs = lock(&self.inner.convs);
+        if let Some(conv) = convs.get_mut(&ck).filter(|conv| conv.turn.key == job.key) {
+            conv.turn.owed = owed.iter().map(|m| m.inbound_key.clone()).collect();
+        }
+    }
+
+    fn shown_owed(&self, job: &Job) -> Vec<String> {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        let convs = lock(&self.inner.convs);
+        let conv = convs.get(&ck).filter(|conv| conv.turn.key == job.key);
+        conv.map_or_else(Vec::new, |conv| conv.turn.owed.clone())
     }
 
     /// Whether another copy answered all of `jobs`: asked before the side turn that is on them
@@ -325,9 +386,14 @@ impl Host {
     /// its answer only once it is whole, so the person never sees the start of one that is then
     /// dropped.
     pub(super) fn answered_in_parallel(&self, job: &Job) -> bool {
-        Self::comes_to_one_copy(job)
-            && (self.inner.copies.get())
-                .is_some_and(|copies| copies.answering(&self.keys_of(job), &job.sense_id))
+        let keys = if Self::is_owed_of_one_copy(job) {
+            self.shown_owed(job)
+        } else if Self::comes_to_one_copy(job) {
+            self.keys_of(job)
+        } else {
+            return false;
+        };
+        (self.inner.copies.get()).is_some_and(|copies| copies.answering(&keys, &job.sense_id))
     }
 
     /// Whether [`Host::answered_meanwhile`] found the running turn `key` answered.

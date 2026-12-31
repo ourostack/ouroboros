@@ -535,6 +535,30 @@ fn a_failure_older_than_the_window_is_not_owed() {
 }
 
 #[test]
+fn a_pause_and_a_resume_answer_no_question_before_them() {
+    let (runner, _) = poisoned_build();
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Still there?"));
+    for (id, phrase) in [("c1", "/pause"), ("c2", "/resume")] {
+        d.clock.advance(60_000);
+        send(&d, &client, &in_group(id, "juno-ext", phrase));
+        assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "{phrase}");
+    }
+    assert_eq!(sent_to(&rec, GROUP).len(), 2, "what each of them did");
+    let dir = stop(d, client);
+
+    let (runner, _) = fixed_build();
+    let d = start(Some(dir), "v2", runner, T15 + HOUR);
+    let (client, rec) = connected(&d);
+    wait_for("the question is answered", || {
+        sent_to(&rec, GROUP).len() == 1
+    });
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
 fn a_pause_holds_the_owed_turn_until_resume() {
     let (runner, _) = poisoned_build();
     let d = start(None, "v1", runner, T15);
@@ -1321,7 +1345,7 @@ fn an_answer_from_another_machine_between_tries_leaves_the_older_message_owed() 
     let (runner, seen) = model(move |req| {
         if req.text.contains("And Friday?") {
             store
-                .settle_elsewhere(&[newer.clone()], T15 + HOUR)
+                .settle_elsewhere(std::slice::from_ref(&newer), T15 + HOUR)
                 .unwrap();
             return unreachable_model();
         }

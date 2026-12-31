@@ -1616,6 +1616,14 @@ impl Copies {
         }
     }
 
+    /// Which of the messages `keys` of `sense`, owed here, another copy itself answered, by the
+    /// notes last read.
+    fn given_of(&self, keys: &[String], sense: &str) -> Vec<String> {
+        let state = lock(&self.state);
+        let given = (keys.iter()).filter(|key| state.any_gave(key, sense, &self.place.machine));
+        given.cloned().collect()
+    }
+
     /// Reads the other copies' notes now, for as long as [`LOOK_LIMIT`] allows. Not left to the
     /// beat, which may be waiting for the vault.
     fn look_now(self: &Arc<Self>) {
@@ -2233,15 +2241,19 @@ impl OtherCopies for Copies {
     }
 
     fn answered_of(self: Arc<Self>, keys: &[String], sense: &str) -> Vec<String> {
-        let answered = || -> Vec<String> {
-            let state = lock(&self.state);
-            let keys = (keys.iter()).filter(|key| state.any_gave(key, sense, &self.place.machine));
-            keys.cloned().collect()
-        };
-        if answered().len() < keys.len() {
+        if self.given_of(keys, sense).len() < keys.len() {
             self.look_now();
         }
-        answered()
+        self.given_of(keys, sense)
+    }
+
+    fn answered_of_shown(self: Arc<Self>, keys: &[String], sense: &str, more: bool) -> Vec<String> {
+        let given = self.given_of(keys, sense);
+        if more || !given.is_empty() {
+            return given;
+        }
+        self.look_now();
+        self.given_of(keys, sense)
     }
 
     fn tell(self: Arc<Self>, keys: &[String], cut_off: bool) {

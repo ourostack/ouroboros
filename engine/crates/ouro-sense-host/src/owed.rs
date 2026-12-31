@@ -376,6 +376,7 @@ impl Host {
             // turn would settle the earlier ones too.
             store.settle_elsewhere(&[key.to_string()], self.now())?;
         }
+        self.note_shown(job, &owed);
         Ok(owed)
     }
 

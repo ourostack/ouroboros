@@ -409,6 +409,8 @@ struct Turn {
     talked_over: bool,
     /// Another copy of the agent answered it ([`Host::answered_meanwhile`]).
     answered_elsewhere: bool,
+    /// The owed messages it was shown, when it is the one that answers those.
+    owed: Vec<String>,
 }
 
 /// One message a turn was given or wrote, in its sender's own words.
@@ -474,6 +476,7 @@ impl Turn {
             carries_on: false,
             talked_over: false,
             answered_elsewhere: false,
+            owed: Vec::new(),
             notes: Default::default(),
             opening: job.clone(),
             tell: None,
@@ -3215,7 +3218,8 @@ impl Host {
                 + &self.owed_replay_brief(&owed, self.tried_here(&ctx.job.key));
             let session_id = ctx.session_id.clone();
             let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
-            if finished && !ctx.recovering && ctx.rested {
+            let stopped = self.was_answered(&ck, &ctx.job.key);
+            if finished && !stopped && !ctx.recovering && ctx.rested {
                 // Shown them, it chose silence. One that goes on from saved steps may have been
                 // shown only its own.
                 let shown = if ctx.attempt == 1 {
@@ -3319,7 +3323,7 @@ impl Host {
                     }
                     drop(approvals);
                     self.settle_cards(&[pending.id], "expired");
-                    return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_EXPIRED, None);
+                    return self.say_aside(ctx, APPROVAL_EXPIRED);
                 }
                 // The message matches a typed approval reply for the active card, but either
                 // the card was never confirmed delivered, the journal entry lacked an
@@ -3348,14 +3352,14 @@ impl Host {
                 } else {
                     APPROVAL_NEWER
                 };
-                return self.deliver(ctx, OutboundKind::Message, None, refusal, None);
+                return self.say_aside(ctx, refusal);
             }
             if active_approval.is_none()
                 && ctx.job.ask.is_none()
                 && matches!(ctx.job.bound_approval, IngressApprovalContext::Open(_))
                 && is_typed_approval_reply(&text)
             {
-                return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
+                return self.say_aside(ctx, APPROVAL_NOT_CURRENT);
             }
         }
         if !has_words && media_notes.is_empty() {
@@ -3677,7 +3681,7 @@ impl Host {
                     &started.shown,
                 );
             }
-            return self.settle_elsewhere(&self.keys_of(ctx.job));
+            return self.settle_stopped(ctx.job);
         }
         // A tool error does not count as a successful reply. It must not make
         // the same turn's final text a second copy of an uncertain caption.
@@ -4593,13 +4597,14 @@ impl Host {
             l.tell_pause(paused);
         }
         self.emit("control", Level::Info, &[("paused", json!(paused))]);
-        self.deliver(
-            ctx,
-            OutboundKind::Message,
-            None,
-            control::acknowledgement(intent),
-            None,
-        )
+        self.say_aside(ctx, control::acknowledgement(intent))
+    }
+
+    /// Answers with a fixed line of the host's own, which no model wrote: a question asked before
+    /// it still waits for its answer.
+    fn say_aside(&self, ctx: &mut Ctx<'_>, line: &str) -> bool {
+        let _ = self.inner.store.mark_aside(&ctx.job.key, self.now());
+        self.deliver(ctx, OutboundKind::Message, None, line, None)
     }
 
     fn handle_answer(
@@ -4612,22 +4617,22 @@ impl Host {
     ) -> bool {
         let pending = lock(&self.inner.approvals).get(ck).cloned();
         let Some(pending) = pending else {
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
+            return self.say_aside(ctx, APPROVAL_NOT_CURRENT);
         };
         if pending.prompt.expires_at_ms <= self.now() {
             lock(&self.inner.approvals).remove(ck);
             self.settle_cards(&[pending.id], "expired");
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_EXPIRED, None);
+            return self.say_aside(ctx, APPROVAL_EXPIRED);
         }
         let id_matches = request_id == pending.prompt.checkpoint_id
             || pending.ui.actions.iter().any(|a| a.id == request_id)
             || request_id == format!("approval-{}", pending.out_key);
         let digest_matches = ct_eq_bytes(pending.prompt.digest.as_bytes(), digest.as_bytes());
         if !id_matches || !digest_matches {
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
+            return self.say_aside(ctx, APPROVAL_NOT_CURRENT);
         }
         if ctx.sender.effective < pending.prompt.min_trust {
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_ABOVE_THEM, None);
+            return self.say_aside(ctx, APPROVAL_ABOVE_THEM);
         }
         let approved = Approved {
             origin: pending.origin.or_else(|| {

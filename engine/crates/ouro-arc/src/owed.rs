@@ -45,6 +45,10 @@ fn elsewhere_flag(inbound_key: &str) -> String {
     format!("answered-elsewhere:{inbound_key}")
 }
 
+/// Starts the name of the flag that says a turn's answer settles nothing before its own message
+/// ([`ArcStore::mark_aside`]).
+const ASIDE_FLAG: &str = "answers-nothing-earlier:";
+
 /// Starts the name of the flag that says an outage ended a turn after its last try.
 const OUTAGE_FLAG: &str = "owed-outage:";
 
@@ -121,6 +125,8 @@ fn later_turns_sql(went_out: &str) -> String {
     let answered = answered_here_sql("l.idempotency_key");
     let unanswered = flagged_sql("unanswered:", "l.idempotency_key");
     let elsewhere = flagged_sql("answered-elsewhere:", "l.idempotency_key");
+    let settled = flagged_sql("owed-settled:", "l.idempotency_key");
+    let aside = flagged_sql(ASIDE_FLAG, "l.idempotency_key");
     format!(
         "FROM inbound_journal l
             JOIN turn_attempts lt ON lt.inbound_key = l.idempotency_key
@@ -134,6 +140,7 @@ fn later_turns_sql(went_out: &str) -> String {
             -- A stopped approval answer settles nothing before it.
             AND NOT EXISTS (SELECT 1 FROM side_effect_payloads p
                             WHERE p.idempotency_key = 'decisions:refusal_stop:' || l.idempotency_key)
+            AND ({settled} OR NOT {aside})
             AND ({answered}
               OR (lt.status = 'completed' AND lt.last_error IS NULL AND lt.attempts > 0
                 AND NOT {unanswered} AND NOT {elsewhere}
@@ -293,6 +300,8 @@ chat AS NOT MATERIALIZED (
                  WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
          EXISTS (SELECT 1 FROM control_flags f
                  WHERE f.name = 'answered-elsewhere:' || i.idempotency_key AND f.value = 1) AS elsewhere,
+         EXISTS (SELECT 1 FROM control_flags f
+                 WHERE f.name = 'answers-nothing-earlier:' || i.idempotency_key AND f.value = 1) AS aside,
          t.lost,
          EXISTS (SELECT 1 FROM side_effect_journal j
                  WHERE j.idempotency_key > 'out:' || t.answerer || ':'
@@ -325,7 +334,7 @@ answered AS MATERIALIZED (
     coalesce((
       SELECT c.seq FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.oldest
       AND substr(c.k, 1, 5) <> 'owed:'
-      AND (c.settled OR (NOT c.lost AND (c.replied
+      AND (c.settled OR (NOT c.lost AND NOT c.aside AND (c.replied
          OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0 AND NOT c.elsewhere
              AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)
              AND c.words))))
@@ -337,7 +346,7 @@ answered AS MATERIALIZED (
                   WHERE m.idempotency_key = substr(c.k, 6 + instr(substr(c.k, 6), ':'))))
       FROM chat c WHERE c.k > 'owed:' AND c.k < 'owed;' AND +c.tr = o.tr AND +c.conv = o.conv
       AND +c.seq > o.oldest
-      AND (c.settled OR (NOT c.lost AND (c.replied
+      AND (c.settled OR (NOT c.lost AND NOT c.aside AND (c.replied
          OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0 AND NOT c.elsewhere
              AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)))))
       ), 0)) AS s
@@ -545,6 +554,12 @@ impl ArcStore {
         self.set_flag(&format!("unanswered:{inbound_key}"), true, now_ms)
     }
 
+    /// Records that the host answers `inbound_key` with a fixed line of its own, such as that it is
+    /// paused. That line is the answer to this message alone: a question before it is still owed.
+    pub fn mark_aside(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&format!("{ASIDE_FLAG}{inbound_key}"), true, now_ms)
+    }
+
     /// Marks the failed turn `inbound_key` as settled by its recovery turn's answer.
     pub fn settle_owed(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&settled_flag(inbound_key), true, now_ms)
@@ -721,6 +736,7 @@ impl ArcStore {
                  OR (name > 'owed-failed-on:' AND name < 'owed-failed-on;') \
                  OR (name > 'owed-left:' AND name < 'owed-left;') \
                  OR (name > 'unanswered:' AND name < 'unanswered;') \
+                 OR (name > 'answers-nothing-earlier:' AND name < 'answers-nothing-earlier;') \
                  OR (name > 'unsent:' AND name < 'unsent;'))",
                 params![before],
             )?)
@@ -983,7 +999,9 @@ answered AS (
       SELECT m.seq FROM inbound_journal m
       WHERE m.idempotency_key = substr(k, 6 + instr(substr(k, 6), ':'))) ELSE seq END) AS s
   FROM chat
-  WHERE settled OR (NOT lost AND (replied
+  WHERE settled OR (NOT lost AND NOT EXISTS (SELECT 1 FROM control_flags f
+                                             WHERE f.name = 'answers-nothing-earlier:' || k AND f.value = 1)
+     AND (replied
      OR (status = 'completed' AND last_error IS NULL AND attempts > 0 AND NOT elsewhere
          AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1)
          AND (words OR substr(k, 1, 5) = 'owed:'))))
@@ -1079,6 +1097,7 @@ ORDER BY c.seq";
                 "turn-refused:",
                 "unanswered:",
                 "answered-elsewhere:",
+                ASIDE_FLAG,
             ] {
                 if roll(10) == 0 {
                     flag(format!("{name}{k}"), roll(3) > 0);
