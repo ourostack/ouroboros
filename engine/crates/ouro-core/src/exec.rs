@@ -907,6 +907,11 @@ impl Drop for Waits {
 
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
+
+    /// Monotonic time for elapsed intervals, independent of `now_ms`. Tests can override it.
+    fn instant(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 pub struct SystemClock;
@@ -920,7 +925,7 @@ impl Clock for SystemClock {
     }
 }
 
-/// Settable clock for deterministic tests (no wall-clock sleeps).
+/// Settable wall clock for deterministic tests.
 #[derive(Debug, Default)]
 pub struct ManualClock(AtomicU64);
 

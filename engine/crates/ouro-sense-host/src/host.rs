@@ -751,7 +751,13 @@ impl Conv {
     /// The rest of the burst `first` opened, taken off the queue: the same person's waiting
     /// messages up to their first that is no part of it. Or, while more may come, how long until
     /// `settle` has passed since the last of them.
-    fn burst(&mut self, first: &Job, ck: &str, settle: Duration) -> Result<Vec<Job>, Duration> {
+    fn burst(
+        &mut self,
+        first: &Job,
+        ck: &str,
+        settle: Duration,
+        clock: &dyn Clock,
+    ) -> Result<Vec<Job>, Duration> {
         let (mut rest, mut more) = (VecDeque::new(), Vec::new());
         let mut over = false;
         for job in &self.queue {
@@ -766,7 +772,10 @@ impl Conv {
                 rest.push_back(job.clone());
             }
         }
-        let left = settle.saturating_sub(more.last().unwrap_or(first).at.elapsed());
+        let elapsed = clock
+            .instant()
+            .saturating_duration_since(more.last().unwrap_or(first).at);
+        let left = settle.saturating_sub(elapsed);
         if !over && !left.is_zero() {
             return Err(left);
         }
@@ -3107,7 +3116,7 @@ impl Host {
 
     /// Admits a job to its conversation, unless the same job is already in flight.
     fn start(&self, mut job: Job) {
-        job.at = Instant::now();
+        job.at = self.inner.clock.instant();
         if !lock(&self.inner.active_keys).insert(job.key.clone()) {
             return;
         }
@@ -3259,7 +3268,9 @@ impl Host {
         let settle = Duration::from_millis(self.inner.config.settle_ms);
         let burst = loop {
             let waiting = (lock(&self.inner.convs).running.get_mut(ck))
-                .map_or(Ok(Vec::new()), |conv| conv.burst(job, ck, settle));
+                .map_or(Ok(Vec::new()), |conv| {
+                    conv.burst(job, ck, settle, self.inner.clock.as_ref())
+                });
             match waiting {
                 Ok(burst) => break burst,
                 Err(left) => std::thread::sleep(left),
