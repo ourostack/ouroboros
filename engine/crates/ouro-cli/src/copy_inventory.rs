@@ -573,6 +573,13 @@ fn stop(root: &Path, pid: Option<u32>, now: u64, limit: Duration) -> io::Result<
     Ok(Stop { confirmed, warning })
 }
 
+/// Since when a copy's bundle sync has failed, once its own `sync` line is red for that.
+fn sync_red_since(bundle: &Path, now: u64) -> Option<u64> {
+    let sync = crate::sync::report(bundle, now)?;
+    let since = sync["failed_since_ms"].as_u64()?;
+    (!crate::sync::says(&sync).0).then_some(since)
+}
+
 fn records(agent: &str, now: u64, all: &mut Vec<Value>) -> io::Result<()> {
     let entries = match fs::read_dir(directory()?) {
         Ok(entries) => entries,
@@ -599,11 +606,9 @@ fn records(agent: &str, now: u64, all: &mut Vec<Value>) -> io::Result<()> {
         );
         if record.stopped_ms.is_none() {
             if !record.test_copy
-                && let Some(sync) = crate::sync::report(&record.bundle, now)
-                && sync["failed_since_ms"].is_u64()
-                && !crate::sync::says(&sync).0
+                && let Some(since) = sync_red_since(&record.bundle, now)
             {
-                row["sync_failed_since_ms"] = sync["failed_since_ms"].clone();
+                row["sync_failed_since_ms"] = json!(since);
             }
             row["running"] = json!(may_run(record.pid));
             row["stop"] = json!(format!(
@@ -892,6 +897,25 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn a_copys_line_is_red_for_sync_only_when_its_own_sync_line_is() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("state")).unwrap();
+        fs::write(
+            dir.path().join("agent.json"),
+            r#"{"sync":{"enabled":true}}"#,
+        )
+        .unwrap();
+        let since = |trying_again: bool| {
+            let last = json!({"at_ms": 5_000, "failed_since_ms": 5_000, "problem": "git: refused",
+                "trying_again": trying_again});
+            fs::write(dir.path().join("state/bundle-sync.json"), last.to_string()).unwrap();
+            sync_red_since(dir.path(), 6_000)
+        };
+        assert_eq!(since(true), None);
+        assert_eq!(since(false), Some(5_000));
     }
 
     #[test]

@@ -9,6 +9,20 @@ use std::time::{Duration, Instant};
 /// Without a finished try for this long, the bundle's sync has stopped.
 pub const SYNC_STALE_MS: u64 = 60 * 60 * 1000;
 
+/// How long one failed bundle sync that may pass isn't called a failure. Chosen with #5235 on
+/// 2026-12-30 by the agent that built it, as a guess: the next try starts after 3 minutes, and a
+/// busy Mac took up to 7 more over one.
+const SYNC_NEXT_TRY_MS: u64 = 10 * 60 * 1000;
+
+/// Whether bundle sync's record `last` is of one failed try that the next may put right, while
+/// that next one is still due or running.
+pub fn sync_trying_again(last: &serde_json::Value, now_ms: u64) -> bool {
+    last["trying_again"] == true
+        && last["at_ms"]
+            .as_u64()
+            .is_some_and(|at| now_ms.saturating_sub(at) <= SYNC_NEXT_TRY_MS)
+}
+
 /// The address to commit under in the bundle's repository, which `git` runs in. A work remote may
 /// refuse one it doesn't know. With none set for the repository, one the remote already took is
 /// right, from the commits `taken` names: this agent's, or else the last.

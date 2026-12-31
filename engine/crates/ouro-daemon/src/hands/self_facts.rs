@@ -4,7 +4,7 @@
 //! guess it.
 
 use crate::credentials::is_copilot;
-use crate::heart::git::{SYNC_STALE_MS, git_in, run_until};
+use crate::heart::git::{SYNC_STALE_MS, git_in, run_until, sync_trying_again};
 use crate::providers::{LiveLanes, parse_lane_fallbacks};
 use ouro_arc::format_iso8601_utc;
 use ouro_core::policy::{PolicyDecision, PolicyEngine};
@@ -244,9 +244,12 @@ fn sync(bundle: &Path, now_ms: u64, guest: bool) -> Value {
         Some(age) if age > SYNC_STALE_MS => {
             Some(format!("it stopped: it last ran {} h ago", age / 3_600_000))
         }
-        Some(_) => last["problem"].as_str().map(|why| match guest {
-            true => "the last try failed".into(),
-            false => why.into(),
+        Some(_) => last["problem"].as_str().map(|why| {
+            let why = if guest { "the last try failed" } else { why };
+            match sync_trying_again(&last, now_ms) {
+                true => format!("{why} (one failed try, and sync tries again by itself)"),
+                false => why.into(),
+            }
         }),
     };
     json!({

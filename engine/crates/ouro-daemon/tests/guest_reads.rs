@@ -1133,6 +1133,14 @@ fn asked_about_itself_the_agent_reads_live_settings_and_a_guest_gets_nothing_pri
     assert!(said.contains("quillfeather"), "{said}");
     assert_eq!(own["session"]["session_id"], SAM);
 
+    let mut once = record.clone();
+    once["trying_again"] = json!(true);
+    write(&w.root, "state/bundle-sync.json", &once.to_string());
+    for trust in [Trust::Friend, Trust::Own] {
+        let (said, _) = status(trust);
+        assert!(said.contains("sync tries again by itself"), "{said}");
+    }
+
     write(&w.root, "state/bundle-sync.json", r#"{"at_ms": 1000}"#);
     let (_, late) = status(Trust::Friend);
     let problem = late["where_it_goes"]["sync"]["problem"].as_str().unwrap();

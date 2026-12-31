@@ -19,7 +19,7 @@ use std::{fs, thread};
 
 use ouro_arc::not_live_db;
 use ouro_core::{Clock, SystemClock};
-use ouro_daemon::heart::git::{SYNC_STALE_MS, address, git_in, run_until};
+use ouro_daemon::heart::git::{SYNC_STALE_MS, address, git_in, run_until, sync_trying_again};
 use serde_json::{Value, json};
 
 mod unfinished;
@@ -67,12 +67,27 @@ fn vanished(why: &str) -> bool {
             .any(|said| why.contains(said))
 }
 
+/// What git says when trying again can't help: a sign-in or an address to put right, or a bundle
+/// that is on no branch.
+const NEEDS_SOMEONE: [&str; 9] = [
+    "Permission denied (",
+    "Authentication failed",
+    "could not read Username",
+    "could not read Password",
+    "Host key verification failed",
+    "returned error: 403",
+    "epository not found",
+    "does not appear to be a git repository",
+    "ref HEAD is not a symbolic ref",
+];
+
 /// Whether the next try may work with nobody's help: git itself failed, or something changed while
-/// this ran. What sync words itself, such as a conflict or a missing branch, needs someone.
+/// this ran. Races keep taking new forms, so what git says passes unless it is known not to. What
+/// sync words itself, such as a conflict or a missing branch, needs someone.
 fn may_pass(why: &str) -> bool {
-    why.starts_with("git: ")
+    why.starts_with("git: ") && !NEEDS_SOMEONE.iter().any(|said| why.contains(said))
         || why.starts_with("could not ")
-        || why.ends_with("; check `git status`")
+        || why.contains("; check `git status`")
         || why.contains(" changed on the remote while being changed here. ")
 }
 
@@ -1007,7 +1022,11 @@ impl Repo<'_> {
         } else if let Some(now) = self.moved_head(ours)? {
             self.recover(ours, &to, &now, theirs)?;
         } else {
-            return Err(why);
+            // With files half replaced, the next try would only ask for someone.
+            return Err(match self.settled() {
+                Ok(()) => why,
+                Err(half) => format!("{half}. What git said: {why}"),
+            });
         }
         if *again == 0 {
             return Err(why);
@@ -1459,6 +1478,12 @@ pub(crate) fn report(root: &Path, now_ms: u64) -> Option<Value> {
     } else if let Some(why) = last["problem"].as_str() {
         last["problem"] = json!(ouro_daemon::heart::git::safe_problem(why));
     }
+    if last["trying_again"] == true && !sync_trying_again(&last, now_ms) {
+        let why = last["problem"].as_str().unwrap_or_default();
+        last["problem"] = json!(format!("{why}. The next try hasn't ended"));
+        last["trying_again"] = json!(false);
+        last["stopped"] = json!(true);
+    }
     last["kept"] = json!(fs::read_dir(kept_path(root)).is_ok_and(|mut d| d.next().is_some()));
     Some(last)
 }
@@ -1498,12 +1523,15 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
         );
     }
     let pushed = &report["pushed"];
+    let when = |at: &Value| {
+        at.as_u64()
+            .map_or("not known".into(), ouro_arc::format_iso8601_utc)
+    };
     let mut said = match pushed["commit"].as_str() {
         _ if trying_again => format!(
-            "the last try to reach the bundle's git remote failed, and the daemon tries again within 3 minutes; last push {}: {}",
-            pushed["at_ms"]
-                .as_u64()
-                .map_or("not known".into(), ouro_arc::format_iso8601_utc),
+            "one try to reach the bundle's git remote failed at {}, and the daemon tries again 3 minutes after that; last push {}: {}",
+            when(&report["at_ms"]),
+            when(&pushed["at_ms"]),
             report["problem"].as_str().unwrap_or_default()
         ),
         Some(commit) => format!(
@@ -1893,6 +1921,11 @@ exec cat
         let remote = w.sh("git -C remote.git rev-parse main");
         assert!(!w.sync());
         assert_eq!(w.sh("cat twin.ouro/b.md"), "remote");
+        assert!(
+            !w.line().0,
+            "half-replaced files are red at once: {:?}",
+            w.line()
+        );
         w.sh("git -C twin.ouro config filter.fail.smudge cat");
         assert!(!w.sync(), "{:?}", w.line());
         assert!(w.line().1.contains(INTERRUPTED), "{:?}", w.line());
@@ -2738,6 +2771,58 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
         assert!(w.line().0, "{:?}", w.line());
         assert_eq!(w.sh("git -C remote.git show main:a.md"), "hi");
         assert_eq!(w.sh("git -C remote.git ls-tree --name-only main z.new"), "");
+    }
+
+    #[test]
+    fn a_first_failure_is_red_only_when_trying_again_cannot_help() {
+        for (breaks, red) in [
+            ("git -C twin.ouro checkout -q --detach", true),
+            ("git -C twin.ouro remote set-url origin ../gone.git", true),
+            (
+                "git -C twin.ouro remote set-url origin http://127.0.0.1:1/x.git",
+                false,
+            ),
+        ] {
+            let w = World::new();
+            w.sh(breaks);
+            assert!(!w.sync());
+            assert_eq!(!w.line().0, red, "{breaks}: {:?}", w.line());
+        }
+        for (why, passes) in [
+            ("git: git@github.com: Permission denied (publickey).", false),
+            (
+                "git: fatal: Authentication failed for 'https://github.com/x/y.git/'",
+                false,
+            ),
+            ("git: ! [rejected] main -> main (non-fast-forward)", true),
+            ("git: no answer in 900 s", true),
+            ("the bundle and its remote don't agree on `a`", false),
+            (
+                "the staged files changed during sync; check `git status`. The scripts that wait here couldn't be saved on the remote either: git: x",
+                true,
+            ),
+        ] {
+            assert_eq!(may_pass(why), passes, "{why}");
+        }
+    }
+
+    #[test]
+    fn a_next_try_that_does_not_end_is_red_and_promises_nothing() {
+        let w = World::new();
+        w.sh(
+            "git -C twin.ouro remote set-url origin http://127.0.0.1:1/x.git
+              echo half > twin.ouro/run.py",
+        );
+        assert!(!w.sync() && w.line().0, "{:?}", w.line());
+        assert!(
+            !w.line().1.contains("saved on the remote"),
+            "{:?}",
+            w.line()
+        );
+        let later = SystemClock.now_ms() + 11 * 60 * 1000;
+        let (ok, said, fix) = says(&report(&w.bundle(), later).unwrap());
+        assert!(!ok && said.contains("next try hasn't ended"), "{said}");
+        assert!(!fix.unwrap().contains("within 3 minutes"));
     }
 
     #[test]

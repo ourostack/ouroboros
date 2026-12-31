@@ -80,6 +80,11 @@ pub(super) fn says(report: &Value) -> Option<(String, Option<String>)> {
         QUIET_MS / 60_000
     );
     Some(match report["unsaved"].as_str() {
+        // A try that failed may have stopped before it saved them.
+        None if report["problem"].is_string() => (
+            format!("{said} (perhaps only on this machine until a try works)"),
+            None,
+        ),
         None => (format!("{said} (saved on the remote meanwhile)"), None),
         Some(why) => (
             format!(
