@@ -1,0 +1,1 @@
+Say "wait", "stop" or "hang on", in any of a dozen languages, and the jobs that chat handed off stand still at once, with a running command frozen where it is. "Go on" lets them carry on from there, and anything else you write is read before they do more. In a group, it works when you say it to the agent by name, for the jobs you asked for.
