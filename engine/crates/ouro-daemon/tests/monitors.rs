@@ -3141,7 +3141,10 @@ fn the_end_of_an_unsaved_start_is_told_though_a_restart_was_asked_for() {
         .unwrap();
 
     let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
-    assert!(failed && reply.contains("the command has ended"), "{reply}");
+    assert!(
+        failed && reply.to_string().contains("the command has ended"),
+        "{reply}"
+    );
     let fired = w.scheduler.tick().monitors_fired.len() + w.scheduler.tick().monitors_fired.len();
     assert_eq!(fired, 1);
     let watch = w.record(&id);
