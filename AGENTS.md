@@ -78,6 +78,9 @@ This harness is built for the agent inhabiting it. Two principles guide everythi
 
 These emerged from real architectural decisions, competitive analysis, and extended review with the agent itself.
 
+### Talking With People
+- **The agent does its own talking.** The harness informs the agent; the agent informs the person. When something happens that a person should hear about, give the agent the facts (what happened, what was tried, what it can do next) and let it say so in its own words, with no notice, label or status line of ours added to the conversation. If the turn it happened in has failed or ended, start one more with just those facts. Fixed text goes into a conversation only when no model can or may run for that person, when that one more turn fails too, or to show the exact action they approve. Then tell the agent what was said.
+
 ### State and Truth
 - **One canonical source of truth per concept.** If a fact is rendered by multiple prompt sections, derive it once and pass it through. Sections that independently re-derive the same fact will eventually disagree.
 - **Don't solve two overlapping objects by adding a third.** When existing state objects carry overlapping data, collapse authority into the one that already owns it.
