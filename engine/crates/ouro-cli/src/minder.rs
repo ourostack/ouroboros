@@ -995,8 +995,8 @@ pub(crate) mod tests {
                 let (out, text) = previous::go_back(self.dir, self.now_ms(), None);
                 out.error.map_or(Ok(text.clone()), |_| Err(text))
             }
-            fn stop(&self, started: u64, pid: u32) -> Result<(), String> {
-                self.world.stop(started, pid)
+            fn stop(&self, started: u64, pid: u32, since: u64, why: &str) -> Result<(), String> {
+                self.world.stop(started, pid, since, why)
             }
             fn start(&self, owed: &Owed) -> Result<(), String> {
                 self.world.start(owed)

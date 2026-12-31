@@ -34,7 +34,7 @@ fn support(program: &Path) -> Result<Option<u32>, String> {
         return Ok(schema);
     }
     // #5030, 2026-12-31: every v2-2.0.N before this stamp opens schema 7, however many ship first.
-    // One that lost its stamp later opens 7 or more, so 7 can only refuse it, never let it in.
+    // A later one that lost its stamp never gets out: the release job checks for it.
     let tag = Record::read(program).and_then(|r| r.tag);
     Ok(tag.and_then(|tag| {
         let patch = tag.strip_prefix("v2-2.0.")?.parse::<u32>().ok()?;
@@ -55,7 +55,11 @@ pub(crate) fn check(installed: &Path, candidate: &Path) -> Result<Option<Guard>,
     installation(installed)?
         .replacing(supported)
         .map(Some)
-        .map_err(|e| format!("{WHY}: {e}"))
+        .map_err(|e| match e {
+            // Passes by itself, so it isn't told as a build that can't open the data.
+            ouro_arc::ArcError::CompatibilityBusy => e.to_string(),
+            e => format!("{WHY}: {e}"),
+        })
 }
 
 #[cfg(test)]
