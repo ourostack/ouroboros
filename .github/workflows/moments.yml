@@ -57,7 +57,7 @@ jobs:
     name: Saved asks, ${{ matrix.version }}
     runs-on: ubuntu-latest
     # Same cold-build and live-turn budget as the tool moments below.
-    timeout-minutes: 40
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       # #3804 asks for the release first. Keep provider traffic to one comparison at a time.

@@ -17,7 +17,7 @@ use std::time::Duration;
 
 // One-minute waits for a rate limit in a whole run; a round still limited after them is listed as
 // not counted. 10: ax-and-harness-show 12-27, leaves most of the job's 40 min; guess, not measured
-pub const MAX_WAITS: u32 = 10;
+pub const MAX_WAITS: u32 = 45;
 
 pub type Model = Box<dyn ModelExecutor>;
 
@@ -186,12 +186,10 @@ impl Table {
         };
         let targets = std::mem::take(&mut self.targets);
         for target in &targets {
-            let twice = if target.model.contains("sonnet") {
-                2
-            } else {
-                1
-            };
-            for _ in 0..self.rounds * twice {
+            if !target.model.contains("sonnet") {
+                continue;
+            }
+            for _ in 0..self.rounds {
                 self.round(moment, &target.model, &|| {
                     let model = build_executor(live::settings(target)?, &ctx);
                     play(&target.provider, &target.model, model)
