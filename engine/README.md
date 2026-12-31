@@ -376,7 +376,7 @@ The other copies leave that work alone while the machine's note is less than 3 m
 
 A copy that can't reach the bundle's git remote, or can't read a note because it lacks the key, can't tell whether that machine is up. It leaves the machine's work alone until it has read the notes and seen the machine go quiet, so the work runs late if the machine died meanwhile. `ouro-v2 doctor` then has a `waiting` line with the work and the reason. Work that names no machine, and messages from people, don't wait for this. With `sync` off or no remote in the bundle's git, the copy counts as the only one and runs everything.
 
-A git that is killed can leave a lock in the notes' own repository (`state/copies.git`). When a fetch or push fails with a lock there over 100 seconds old, the daemon removes it and tries again; where `ouro-v2 doctor` reports a fault with the notes, it also names a lock left on one. A fetch that fails for one note still brings the others, and after about 3 minutes this machine's own tasks, and messages it alone heard, no longer wait for a whole read.
+A git that is killed can leave a lock in the notes' own repository (`state/copies.git`). When a fetch or push fails with a lock there over 100 seconds old, the daemon removes it, and any note left empty as long ago, and tries again; where `ouro-v2 doctor` reports a fault with the notes, it also names a lock left on one. A fetch that fails for one note still brings the others, and after about 3 minutes this machine's own tasks, and messages it alone heard, no longer wait for a whole read.
 
 A background job and its watch stay on the machine that started them. Another copy never acts on a copied process id: `job_kill` there says which machine it runs on.
 
