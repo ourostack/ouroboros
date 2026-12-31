@@ -577,6 +577,8 @@ fn update(host: &dyn Host) -> Done {
             }
             // This one goes when macOS clears its crash reports away.
             before.remove(crate::launchd_check::MACOS_KILLS);
+            // This one goes when the daemon gives its full status again.
+            before.remove(crate::doctor_report::UNASKED);
             (a, before)
         })
         .collect();
@@ -1507,6 +1509,7 @@ mod tests {
             ];
             if !new {
                 lines.push((crate::launchd_check::MACOS_KILLS.into(), true));
+                lines.push((crate::doctor_report::UNASKED.into(), true));
             }
             Some(lines)
         }

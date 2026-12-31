@@ -119,6 +119,10 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
             || lines
                 .iter()
                 .any(|l| (l.untried.iter()).any(|p| line == peers::problem(&l.area, Some(p), "")))
+            || lines
+                .iter()
+                .flat_map(|l| &l.unasked)
+                .any(|area| line.starts_with(&format!("{area}:")))
     })
 }
 
@@ -1610,6 +1614,41 @@ mod tests {
             assert!(lines.iter().all(|l| l.area != "mcp"), "{lines:?}");
             assert_eq!(cleared(lines).len(), told.len());
         }
+    }
+
+    /// #5366: these areas come only from the running daemon.
+    #[test]
+    fn what_only_the_daemon_can_say_stays_told_until_it_answers_in_full() {
+        let full = json!({"mcp_servers": {"servers": [{"name": "desk", "connected": true}]}});
+        let health = json!({"status": "ok", "senses": []});
+        let areas = ["desk", "macos", "turns", "waiting"];
+        let told: BTreeMap<String, String> = areas
+            .into_iter()
+            .chain(["build"])
+            .map(|area| {
+                (
+                    format!("slugger {area}: it was broken"),
+                    String::from("red"),
+                )
+            })
+            .collect();
+        let cleared = |status: Option<Value>| {
+            let mut data = json!({"lanes": {}, "desk": {"version": "1", "skills": 1,
+                "servers": status.as_ref().map(|s| &s["mcp_servers"]["servers"])}});
+            crate::doctor_report::add_unasked(status.as_ref(), &mut data);
+            news(
+                &[(member("slugger"), crate::doctor_report::lines(&data))],
+                &told,
+            )
+            .1
+        };
+        let mac = cfg!(target_os = "macos");
+        for partial in [None, Some(health)] {
+            let cleared = cleared(partial);
+            assert_eq!(cleared[0], "slugger build: it was broken");
+            assert_eq!(cleared.len(), if mac { 1 } else { 2 }, "{cleared:?}");
+        }
+        assert_eq!(cleared(Some(full)).len(), told.len());
     }
 
     #[test]

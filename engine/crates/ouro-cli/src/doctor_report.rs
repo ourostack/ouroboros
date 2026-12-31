@@ -275,6 +275,7 @@ pub(super) fn report_with(
         let app = Path::new(crate::doctor_bluebubbles::APP);
         add_bluebubbles_fixes(home, app, |log| redactor.redact(log), &mut data);
     }
+    add_unasked(status.as_ref(), &mut data);
     let waiting = status.as_ref().map(|s| s["waiting_for_home"].clone());
     if let Some(waiting) = waiting.filter(|w| waiting_line(w).is_some()) {
         data["ok"] = json!(false);
@@ -710,6 +711,8 @@ pub(crate) struct Line {
     /// Problems that may still be there though no line is red for them: what they are about hasn't
     /// been tried yet.
     pub untried: Vec<String>,
+    /// Other areas this line says couldn't be read.
+    pub unasked: Vec<String>,
     /// Traffic alone can't prove delivery. Unlike an unread check, it doesn't keep a
     /// previous fault open after the sense has recovered.
     pub incoming_unproven: bool,
@@ -2183,7 +2186,10 @@ fn desk_line(desk: &Value) -> Option<Line> {
         format!("{why}; the daemon fetches it when a turn next needs it")
     });
     let Some(servers) = desk["servers"].as_array() else {
-        return Some(Line::green("desk", has));
+        return Some(Line {
+            unread: true,
+            ..Line::green("desk", format!("{has}; couldn't check that it's running"))
+        });
     };
     let name = |s: &Value| text(&s["name"]);
     let desks: Vec<&Value> = servers
@@ -2304,11 +2310,55 @@ fn package_line(server: &Value) -> Option<Line> {
     Some(line)
 }
 
+/// Whether this is a daemon's full status.
+fn lists_servers(status: Option<&Value>) -> bool {
+    status.is_some_and(|s| s["mcp_servers"]["servers"].is_array())
+}
+
+/// Names what only a daemon's full status says, when `status` isn't one: `/health` answers without
+/// it when the daemon can't read its own status.
+pub(super) fn add_unasked(status: Option<&Value>, data: &mut Value) {
+    if !lists_servers(status) {
+        let mac = cfg!(target_os = "macos").then_some("macos");
+        let areas = ["waiting", "turns"].into_iter().chain(mac);
+        data["unasked"] = json!(areas.collect::<Vec<_>>());
+    }
+}
+
+/// The area of the line that says which others couldn't be read.
+pub(crate) const UNASKED: &str = "daemon";
+
+/// What doctor asks only the running daemon, when it didn't get its full status. What was red
+/// there has not cleared.
+fn unasked_line(areas: &Value) -> Option<Line> {
+    let areas: Vec<String> = areas.as_array()?.iter().map(text).collect();
+    let named: Vec<&str> = areas
+        .iter()
+        .map(|area| match area.as_str() {
+            "waiting" => "messages waiting for an answer",
+            "turns" => "running turns",
+            "macos" => "macOS access",
+            other => other,
+        })
+        .collect();
+    Some(Line {
+        unread: true,
+        unasked: areas.clone(),
+        ..Line::green(
+            UNASKED,
+            format!(
+                "couldn't check {}: the daemon isn't running, or didn't give its full status",
+                named.join(", ")
+            ),
+        )
+    })
+}
+
 /// The names of the tool servers this agent has, when `status` doesn't list how they are: no
 /// daemon answered, as while one starts, or it couldn't read its own status. What they were red
 /// for has not cleared. `configured` leaves out an entry it can't read, which `named` still has.
 fn unlisted_servers(status: Option<&Value>, configured: &Value, named: &[String]) -> Option<Value> {
-    if status.is_some_and(|s| s["mcp_servers"]["servers"].is_array()) {
+    if lists_servers(status) {
         return None;
     }
     let servers = configured["servers"].as_array()?;
@@ -2736,6 +2786,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let kills = data["macos_kills"].as_str();
     out.extend(kills.map(|says| Line::green(crate::launchd_check::MACOS_KILLS, says)));
     out.extend(mcp_lines(&data["mcp"]));
+    out.extend(unasked_line(&data["unasked"]));
     let custody = |d: &Value| text(&d["code"]).starts_with("custody_");
     out.extend(
         diagnostics
@@ -4140,7 +4191,11 @@ for line in sys.stdin:
         let has = "Desk 3.2.953, 51 skills";
         assert_eq!(
             line(desk(Value::Null)),
-            Some((true, has.into(), String::new()))
+            Some((
+                true,
+                format!("{has}; couldn't check that it's running"),
+                String::new()
+            ))
         );
         let served = json!([{"name": "desk", "connected": true}, {"name": "desk-ari", "connected": false}, {"name": "gh"}]);
         let says = format!("{has}, served as desk, desk-ari");
@@ -4162,7 +4217,7 @@ for line in sys.stdin:
         let missing =
             |servers: Value| line(json!({"error": "not here yet", "servers": servers})).unwrap();
         let coming = "not here yet; the daemon fetches it when a turn next needs it";
-        assert_eq!(missing(Value::Null), (true, coming.into(), String::new()));
+        assert!(missing(Value::Null).1.starts_with(coming));
         let stopped = json!([{"name": "desk", "connected": false}]);
         let (ok, says, _) = missing(stopped);
         assert!(ok && says.starts_with(coming), "{says}");

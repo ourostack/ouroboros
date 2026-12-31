@@ -118,14 +118,25 @@ fn doctor_prints_one_line_per_sense_and_says_who_fixes_a_red_one() {
         lines[2],
         "  lanes   green  outward synthetic/m1, inner synthetic/m1"
     );
+    let macos = if cfg!(target_os = "macos") {
+        ", macOS access"
+    } else {
+        ""
+    };
+    assert_eq!(
+        lines[3],
+        format!(
+            "  daemon  unproven  couldn't check messages waiting for an answer, running turns{macos}: the daemon isn't running, or didn't give its full status"
+        )
+    );
     // On one machine, the copies line is the other red one.
     assert!(
-        lines[3].starts_with("  copies  red    `sync` is off in agent.json"),
+        lines[4].starts_with("  copies  red    `sync` is off in agent.json"),
         "{}",
         text.stdout
     );
-    assert_eq!(lines[4], "  work    green  nothing stuck");
-    assert!(lines[5].starts_with("  bundle  green"), "{}", text.stdout);
+    assert_eq!(lines[5], "  work    green  nothing stuck");
+    assert!(lines[6].starts_with("  bundle  green"), "{}", text.stdout);
 
     let v = json_of(&call(&["doctor", "--bundle", b, "--json"]));
     assert_eq!(v["data"]["ok"], false);
