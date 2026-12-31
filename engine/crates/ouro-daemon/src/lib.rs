@@ -110,7 +110,7 @@ pub use control_api::{
     BackupError, ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus,
     read_descriptor, remove_descriptor, write_descriptor,
 };
-pub use conversations::{ConversationPage, ConversationSummary};
+pub use conversations::{ConversationPage, ConversationSummary, SavedChat};
 pub use credentials::{
     CredentialError, CredentialSource, CredentialStatus, KeychainBackend, MemoryKeychain,
     MemoryVaultBackend, OsKeychain, ResolvedCredential, VaultSecretBackend,

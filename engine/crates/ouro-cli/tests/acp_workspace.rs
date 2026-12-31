@@ -5,7 +5,8 @@
 //! - each reads its own repository's `README.md`, never the other's and never the bundle's;
 //! - what a session writes lands in its own repository;
 //! - an MCP server one session declares is that session's alone;
-//! - `session/new` names the field it refuses.
+//! - `session/new` names the field it refuses;
+//! - `session/load` opens a chat a server that has ended saved, and not one held at a higher trust.
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -58,11 +59,16 @@ impl Agent {
     /// Starts the agent with the bundle as its working directory, where a session that
     /// ignored its `cwd` would end up.
     fn start(bundle: &Path) -> Self {
+        Self::start_at(bundle, "own")
+    }
+
+    /// [`Self::start`] with `--trust <trust>`.
+    fn start_at(bundle: &Path, trust: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
             .arg("acp-serve")
             .arg("--bundle")
             .arg(bundle)
-            .arg("--synthetic")
+            .args(["--synthetic", "--trust", trust])
             .current_dir(bundle)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -263,6 +269,49 @@ fn two_sessions_open_at_once_each_work_in_their_own_repository() {
     assert!(!said[&b].contains("synthetic reply: ping"), "{}", said[&b]);
 
     agent.close();
+}
+
+#[test]
+fn a_chat_is_loaded_by_a_later_server_unless_that_one_has_a_lower_trust() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "agent");
+    let repo = dir.path().join("repo");
+    write(&repo, "README.md", "from the repo");
+
+    let mut agent = Agent::start_at(&root, "own");
+    let (chat, _) = agent.open(&repo, json!([]));
+    agent.prompt_all(&[(&chat, "the heron is blue")]);
+    agent.close();
+    let params = json!({"sessionId": chat, "cwd": repo, "mcpServers": []});
+
+    let mut below = Agent::start_at(&root, "friend");
+    let id = below.request("session/load", params.clone());
+    let (replies, before) = below.until(&[id]);
+    assert_eq!(replies[&id]["error"]["code"], -32602, "{replies:?}");
+    assert!(before.is_empty(), "{before:?}");
+    // The refusal kept nothing of the chat, so it can't be prompted either.
+    let prompt = json!({"sessionId": chat, "prompt": [{"type": "text", "text": "hi"}]});
+    assert_eq!(
+        below.call("session/prompt", prompt)["error"]["code"],
+        -32602
+    );
+    below.close();
+
+    let mut later = Agent::start_at(&root, "own");
+    let init = later.call("initialize", json!({"protocolVersion": 1}));
+    assert_eq!(init["result"]["agentCapabilities"]["loadSession"], true);
+    let id = later.request("session/load", params);
+    let (replies, before) = later.until(&[id]);
+    let bound = replies[&id]["result"]["_meta"]["ouro"]["workspace"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{replies:?}"));
+    assert_eq!(canonical(Path::new(bound)), canonical(&repo));
+    assert_eq!(before.len(), 2, "{before:?}");
+    // It goes on in the folder, as before.
+    let read = r#"/tool read_file {"path":"README.md"}"#;
+    let said = later.prompt_all(&[(&chat, read)]);
+    assert!(said[&chat].contains("from the repo"), "{}", said[&chat]);
+    later.close();
 }
 
 #[test]

@@ -6,10 +6,14 @@
 //! `session/new` checks what the client sent (an absolute `cwd`, well-formed `mcpServers` with
 //! distinct names) and hands it to [`AgentDriver::open_session`], which binds the session to that
 //! folder and those servers or refuses it. A refused session is never kept.
+//!
+//! `session/load` takes the same `cwd` and `mcpServers` with the id of a saved chat, and hands them
+//! to [`AgentDriver::load_session`]. What was said in the chat goes to the client as
+//! `session/update`s before the reply.
 
 use crate::jsonrpc::{
-    INVALID_PARAMS, Incoming, METHOD_NOT_FOUND, PARSE_ERROR, RpcError, classify, notification,
-    request, response_err, response_ok,
+    INVALID_PARAMS, Incoming, METHOD_NOT_FOUND, PARSE_ERROR, RESOURCE_NOT_FOUND, RpcError,
+    classify, notification, request, response_err, response_ok,
 };
 use crate::util::lock;
 use ouro_core::{CancelToken, OsRng, Rng, random_hex};
@@ -64,6 +68,8 @@ impl ToolStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub enum DriverEvent {
     Text(String),
+    /// What the person said, when a saved chat is replayed.
+    UserText(String),
     ToolCall {
         id: String,
         title: String,
@@ -217,7 +223,7 @@ impl AcpMcpServer {
     }
 }
 
-/// A `session/new` request, checked: the folder the session works in, absolute and as the
+/// A `session/new` or `session/load` request, checked: the folder the session works in, absolute and as the
 /// client sent it, and the MCP servers it declared, each with its own name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewSession {
@@ -268,7 +274,7 @@ impl NewSession {
     }
 }
 
-/// A `session/new` parameter the client got wrong; `field` names it, as `mcpServers[0].url`.
+/// A `session/new` or `session/load` parameter the client got wrong; `field` names it, as `mcpServers[0].url`.
 fn invalid(field: &str, message: impl Into<String>) -> RpcError {
     RpcError::new(INVALID_PARAMS, message).with_data(json!({"field": field}))
 }
@@ -342,6 +348,19 @@ pub trait AgentDriver: Send + Sync {
         Ok(None)
     }
 
+    /// Opens the saved chat `session_id` again, bound like a new session to the folder and MCP
+    /// servers the client names now, and emits what was said in it. `Ok` and `Err` are as in
+    /// [`Self::open_session`]; an id with no saved chat is [`no_saved_chat`], which is also the
+    /// default.
+    fn load_session(
+        &self,
+        session_id: &str,
+        _session: &NewSession,
+        _emit: &mut dyn FnMut(DriverEvent),
+    ) -> Result<Option<Value>, RpcError> {
+        Err(no_saved_chat(session_id))
+    }
+
     fn prompt(
         &self,
         session_id: &str,
@@ -359,6 +378,21 @@ pub trait AgentDriver: Send + Sync {
         emit: &mut dyn FnMut(DriverEvent),
         cancel: &CancelToken,
     ) -> DriverOutcome;
+}
+
+/// The answer for an id with no saved chat. Clients start a new chat on this code.
+pub fn no_saved_chat(session_id: &str) -> RpcError {
+    RpcError::new(
+        RESOURCE_NOT_FOUND,
+        format!("no saved chat has the id `{session_id}`: start one with session/new"),
+    )
+}
+
+/// Whether `id` is one `session/new` makes, so no other name can reach a conversation.
+fn is_session_id(id: &str) -> bool {
+    id.strip_prefix("sess_").is_some_and(|hex| {
+        hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 struct Session {
@@ -527,15 +561,16 @@ impl<W: Write + Send> Ctx<'_, W> {
                 Ok(json!({
                     "protocolVersion": ACP_PROTOCOL_VERSION,
                     "agentCapabilities": {
-                        "loadSession": false,
+                        "loadSession": true,
                         "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true},
                         "mcpCapabilities": {"http": true, "sse": false},
                     },
-                    "agentInfo": {"name": "ouroboros", "version": env!("CARGO_PKG_VERSION")},
+                    "agentInfo": {"name": "ouroboros", "version": ouro_core::build::VERSION},
                     "authMethods": [],
                 }))
             }
             "session/new" => self.new_session(params),
+            "session/load" => self.load_session(params),
             other => Err(RpcError::new(
                 METHOD_NOT_FOUND,
                 format!("method `{other}` not found"),
@@ -560,6 +595,26 @@ impl<W: Write + Send> Ctx<'_, W> {
         Ok(reply)
     }
 
+    fn load_session(&self, params: &Value) -> Result<Value, RpcError> {
+        let id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("sessionId", "sessionId is required"))?;
+        let session = NewSession::parse(params)?;
+        if !is_session_id(id) {
+            return Err(no_saved_chat(id));
+        }
+        let mut emit = |e: DriverEvent| self.emit(id, e);
+        let meta = self.driver.load_session(id, &session, &mut emit)?;
+        // A chat this server already has open keeps its token, which may be stopping a turn.
+        lock(&self.sessions)
+            .entry(id.to_string())
+            .or_insert_with(|| Session {
+                cancel: CancelToken::new(),
+            });
+        Ok(meta.map_or_else(|| json!({}), |meta| json!({"_meta": meta})))
+    }
+
     fn update(&self, session: &str, update: Value) {
         self.send(&notification(
             "session/update",
@@ -571,6 +626,10 @@ impl<W: Write + Send> Ctx<'_, W> {
         let update = match event {
             DriverEvent::Text(text) => json!({
                 "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text},
+            }),
+            DriverEvent::UserText(text) => json!({
+                "sessionUpdate": "user_message_chunk",
                 "content": {"type": "text", "text": text},
             }),
             DriverEvent::ToolCall {

@@ -1,0 +1,1 @@
+A chat with an agent on ouro-v2 in an editor or in Orca can be picked up again after it was closed: the earlier messages show, and the agent still knows them. Before, it started from nothing. A chat held at a higher trust than the server runs at stays closed. The client is also told the real version of `ouro-v2` instead of always `0.1.0`.

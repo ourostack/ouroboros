@@ -6,7 +6,7 @@ use super::{
     spoken_text,
 };
 use ouro_arc::{ArcError, ArcStore, bundle_db_path};
-use ouro_core::{Message, Role};
+use ouro_core::{Message, Role, Trust};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
@@ -30,6 +30,14 @@ pub struct ConversationPage {
     pub store_error: Option<ArcError>,
 }
 
+/// A saved chat, for whoever opens it again.
+pub struct SavedChat {
+    /// The highest trust it was held at.
+    pub held_at: Trust,
+    /// What was said in it, oldest first and redacted; empty for a viewer below `held_at`.
+    pub said: Vec<(Role, String)>,
+}
+
 struct SavedHistory {
     id: String,
     updated_at_ms: u64,
@@ -51,6 +59,23 @@ fn authoritative(store: Option<&ArcStore>, id: &str) -> Result<bool> {
 }
 
 impl Daemon {
+    /// The chat saved as `session`, for a viewer of trust `viewer`; `None` when nothing was saved.
+    pub fn saved_chat(&self, session: &str, viewer: Trust) -> Result<Option<SavedChat>> {
+        let history = self.inspect_conversation(session)?;
+        if history.is_empty() {
+            return Ok(None);
+        }
+        let held_at = crate::recent_exchange::highest_trust(&history);
+        let mut said = Vec::new();
+        if viewer >= held_at {
+            said = crate::recent_exchange::as_said(viewer, &history);
+            for (_, text) in &mut said {
+                *text = self.redactor.redact(text);
+            }
+        }
+        Ok(Some(SavedChat { held_at, said }))
+    }
+
     /// The store for a report, which never sets it up or writes to it; `None` when there is none.
     pub(crate) fn report_store(&self) -> ouro_arc::Result<Option<ArcStore>> {
         match self.state.get() {
