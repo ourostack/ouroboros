@@ -19,7 +19,7 @@ import { createKeepInTouch, offersMidTurnSpeech, type KeepInTouch } from "./keep
 import { buildToolImagesMessage, canModelSeeToolImages, TOOL_IMAGES_INTRO, toolImagesNote, type ToolCallImages } from "./tool-images";
 import { digestJson, validateAdvertisedToolArguments } from "../repertoire/tool-arguments";
 import type { ApprovalContinuationClaim, ApprovalRecord, JsonObject } from "./approval-store";
-import { APPROVAL_TERMINAL_TEXT, DIRECT_REPLY_DELIVERED, materializeApprovalTerminal, STEP_LIMIT_AUTO_CONTINUE_PROMPT } from "./session-events";
+import { APPROVAL_TERMINAL_TEXT, DIRECT_REPLY_DELIVERED, materializeApprovalTerminal, PROVIDER_NOTE, STEP_LIMIT_AUTO_CONTINUE_PROMPT } from "./session-events";
 import { digestApprovalToolDefinition } from "./tool-approval";
 import type { ApprovalSuspensionCheckpoint } from "./tool-approval";
 import { getChannelCapabilities, channelToFacing, type Facing } from "@ouro.bot/friends"
@@ -1175,8 +1175,8 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
     const message = messages[index]
     if (message?.role !== "user") continue
     const text = messageContentText(message.content).replace(/\s+/g, " ").trim()
-    // The harness saved these two in the middle of a request's work; what fails after them is still that request's.
-    if (!text || text === STEP_LIMIT_AUTO_CONTINUE_PROMPT || text.startsWith(TOOL_IMAGES_INTRO)) continue
+    // The harness saved these in the middle of a request's work; what fails after them is still that request's.
+    if (!text || text === STEP_LIMIT_AUTO_CONTINUE_PROMPT || text.startsWith(TOOL_IMAGES_INTRO) || PROVIDER_NOTE.test(text)) continue
     userRequests.push({ index, text })
   }
   const current = userRequests.at(-1)

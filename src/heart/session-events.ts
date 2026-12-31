@@ -1183,6 +1183,9 @@ export function sanitizeProviderMessages(messages: OpenAI.ChatCompletionMessageP
 export const STEP_LIMIT_AUTO_CONTINUE_PROMPT =
   "Continue your work in progress from where the previous turn reached its step limit."
 
+/** How the notes open that `pipeline.ts` saves in place of a person's "switch to X" or "refresh X" after a provider failed. */
+export const PROVIDER_NOTE = /^\[provider (?:switch(?: refused)?|refresh(?: failed)?): /
+
 export function stampIngressTime(msg: OpenAI.ChatCompletionMessageParam): void {
   (msg as unknown as Record<string, unknown>)._ingressAt = new Date().toISOString()
 }

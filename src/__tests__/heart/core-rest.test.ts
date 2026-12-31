@@ -1256,6 +1256,9 @@ describe("rest tool in runAgent", () => {
     it.each([
       ["the images a tool returned", buildToolImagesMessage([{ toolName: "look", callId: "look_1", images: [] }])],
       ["the prompt that carries a turn past its step limit", { role: "user", content: STEP_LIMIT_AUTO_CONTINUE_PROMPT }],
+      ...["switch: anthropic timed out. switched outward lane to openai.", "switch refused: tried to switch outward lane to openai.",
+        "refresh: openai-codex refused the login. refreshed openai-codex credentials.", "refresh failed: tried to refresh openai-codex."]
+        .map((note): [string, object] => [`the note "provider ${note.split(":")[0]}"`, { role: "user", content: `[provider ${note}]` }]),
     ])("still owes the message's own change when it failed after %s", async (_what, harnessMessage) => {
       mockCreate.mockReturnValueOnce(call("house_chore", card("one"), "retry"))
       mockCreate.mockReturnValueOnce(makeStream(settleChunks("saved.")))
