@@ -837,7 +837,7 @@ struct Listener;
 const TAKES_LATE: &str = "@ouro.bot/friends@0.1.0-alpha.62";
 
 /// How long it takes to hear something when a test makes it `slow`.
-const SLOW: Duration = Duration::from_millis(300);
+const SLOW_TO_HEAR: Duration = Duration::from_millis(300);
 
 impl ServerBackend for Listener {
     fn server_info(&self) -> (String, String) {
@@ -892,7 +892,7 @@ impl ServerBackend for Listener {
             return ToolCallResult::text(json!({ "text": text }).to_string());
         }
         if Path::new("slow").exists() {
-            std::thread::sleep(SLOW);
+            std::thread::sleep(SLOW_TO_HEAR);
         }
         let before = std::fs::read_to_string("heard.jsonl").unwrap_or_default();
         let mut heard = std::fs::OpenOptions::new()
