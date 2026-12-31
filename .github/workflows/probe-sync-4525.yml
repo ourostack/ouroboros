@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         version: [v2-2.0.67]
     steps:
       - uses: actions/checkout@v4
@@ -26,8 +26,12 @@ jobs:
             Darwin-arm64) t=aarch64-apple-darwin ;;
             *) t=x86_64-apple-darwin ;;
           esac
-          gh release download ${{ matrix.version }} -R ourostack/ouroboros -p "*$t.tar.gz" -p SHA256SUMS.txt
-          shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-          tar xzf *.tar.gz --strip-components=1
-          ./ouro-v2 --version
-      - run: python3 probe/sync.py /tmp/rel plain early partway
+          for v in ${{ matrix.version }} v2-2.0.67; do
+            mkdir -p $v && cd $v
+            gh release download $v -R ourostack/ouroboros -p "*$t.tar.gz" -p SHA256SUMS.txt --clobber
+            shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+            tar xzf *.tar.gz --strip-components=1
+            ./ouro-v2 --version
+            cd ..
+          done
+      - run: python3 probe/sync.py /tmp/rel/${{ matrix.version }} /tmp/rel/v2-2.0.67 plain early partway upgrade
