@@ -76,8 +76,13 @@ impl ApiTurns {
         (held.is_some(), runs.len() - usize::from(held.is_some()))
     }
 
-    pub(super) fn running(&self) -> Vec<Arc<Running>> {
+    fn running(&self) -> Vec<Arc<Running>> {
         lock(&self.running).clone()
+    }
+
+    /// How many turns are listed.
+    pub(super) fn count(&self) -> usize {
+        lock(&self.running).len()
     }
 
     #[cfg(test)]

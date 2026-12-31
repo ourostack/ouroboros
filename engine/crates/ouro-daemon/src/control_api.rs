@@ -1727,7 +1727,7 @@ fn let_go(state: &ServerState, within: Duration, ends_in: Duration) -> Value {
     let running = || {
         let chats = state.daemon.turns_unsettled(state.sense_host.as_ref());
         // An approved call that goes on by itself is listed only here.
-        chats.max(state.turns.running().len())
+        chats.max(state.turns.count())
     };
     let ran = running();
     // Before anything is let go, so that whatever happens below this daemon ends. A restart that
