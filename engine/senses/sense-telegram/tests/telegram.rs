@@ -529,17 +529,18 @@ fn a_refused_poll_is_reported_and_clears_once_telegram_hands_over_messages() {
     assert_eq!(reaches(HealthStatus::Running).0, HealthStatus::Running);
 }
 
-/// Other people's messages, and this chat's, don't wait for a file to go up.
+/// Other people's messages, with files or without, don't wait for a file to go up.
 #[test]
 fn a_file_going_up_holds_up_no_other_message() {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
     let (release, released) = std::sync::mpsc::channel::<()>();
-    let released = Arc::new(Mutex::new(released));
+    let (going, is_going) = std::sync::mpsc::channel::<()>();
+    let released = Arc::new(Mutex::new(Some(released)));
     std::thread::spawn(move || {
         for s in listener.incoming() {
-            let (mut s, released) = (s.unwrap(), Arc::clone(&released));
+            let (mut s, released, going) = (s.unwrap(), Arc::clone(&released), going.clone());
             std::thread::spawn(move || {
                 let (mut seen, mut buf) = (Vec::new(), [0; 4_096]);
                 while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -550,7 +551,9 @@ fn a_file_going_up_holds_up_no_other_message() {
                     seen.extend_from_slice(&buf[..n]);
                 }
                 if String::from_utf8_lossy(&seen).contains("/sendDocument ") {
-                    let _ = released.lock().unwrap().recv();
+                    let first = released.lock().unwrap().take();
+                    let _ = going.send(());
+                    let _ = first.map(|r| r.recv());
                 }
                 let body = json!({"ok": true, "result": {"message_id": 5}}).to_string();
                 let _ = write!(
@@ -600,7 +603,9 @@ fn a_file_going_up_holds_up_no_other_message() {
     send(901, "1", true);
     send(902, "1", false);
     send(903, "2", false);
-    for id in [902, 903] {
+    is_going.recv_timeout(Duration::from_secs(10)).unwrap();
+    send(904, "2", true);
+    for id in [902, 903, 904] {
         let answer = host.recv_response(id, Duration::from_secs(10));
         assert!(matches!(answer, Some(Ok(_))), "{id}: {answer:?}");
     }

@@ -18,7 +18,7 @@ use ouro_sense_sdk::{
     TypingState, UiStyle, UploadTimes, code, media, now_ms,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -150,11 +150,22 @@ pub struct TelegramHandler {
     paused: AtomicBool,
     receipts: Mutex<BoundedMap<DeliveryReceipt>>,
     sent: Sent,
-    /// Held by the message with files being sent: one at a time, so a repeat finds the record.
-    files_turn: Mutex<()>,
+    /// The keys of the messages with files being sent, so a repeat waits and finds the record.
+    in_flight: Mutex<HashSet<String>>,
+    landed: Condvar,
     callbacks: Mutex<BoundedMap<(Decision, String, String)>>,
     streams: Mutex<HashMap<String, Arc<Mutex<Stream>>>>,
     typing: Mutex<HashMap<String, Typing>>,
+}
+
+/// A send under one key that is going; dropped, it lets the next one with that key start.
+struct Turn<'a>(&'a TelegramHandler, String);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.in_flight).remove(&self.1);
+        self.0.landed.notify_all();
+    }
 }
 
 impl TelegramHandler {
@@ -168,7 +179,8 @@ impl TelegramHandler {
         Self {
             api,
             sent,
-            files_turn: Mutex::new(()),
+            in_flight: Mutex::default(),
+            landed: Condvar::new(),
             cfg,
             telemetry,
             shutdown,
@@ -235,10 +247,10 @@ impl TelegramHandler {
             Instant::now() + needs <= host_waits
         };
         let no_time = || RpcError::new(code::RETRYABLE, "there was no time left to send it");
-        let _turn = lock(&self.files_turn);
+        let _turn = self.turn(key);
         let mut at = self.sent.get(key);
         let mut failed = None;
-        let words_by = Instant::now() + times.words;
+        let words_by = Instant::now() + times.words * 2;
         if at.words.len() < parts.len() && !fits(times.words * 2, &p.attachments) {
             failed = Some(no_time());
         }
@@ -255,15 +267,15 @@ impl TelegramHandler {
                     .filter(|_| at.words.is_empty() && !at.files.iter().any(Result::is_ok)),
             };
             if let Some(part) = parts.get(at.words.len()) {
-                let left = words_by.saturating_duration_since(Instant::now());
-                if left.is_zero() {
+                // Half to go up and half for the answer, however long the parts before it took.
+                if Instant::now() + times.words > words_by {
                     failed = Some(no_time());
                     break;
                 }
                 let last = at.words.len() + 1 == parts.len();
                 let keyboard = if last { keyboard.take() } else { None };
                 match self.step(key, &mut at, || {
-                    self.api.send_text(place, part, keyboard, left)
+                    self.api.send_text(place, part, keyboard, times.words / 2)
                 }) {
                     Ok(id) => at.words.push(id),
                     Err(e) => failed = Some(e),
@@ -294,6 +306,15 @@ impl TelegramHandler {
             return Ok(self.record_receipts(key, &first, ids));
         }
         Err(self.not_all_arrived(p, &parts, &at, failed))
+    }
+
+    /// Waits until no other send under `key` is going, and keeps others out until it is dropped.
+    fn turn(&self, key: &str) -> Turn<'_> {
+        let mut going = lock(&self.in_flight);
+        while !going.insert(key.to_string()) {
+            going = (self.landed.wait(going)).unwrap_or_else(PoisonError::into_inner);
+        }
+        Turn(self, key.to_string())
     }
 
     /// One post, with the record saying it is on its way for as long as nobody knows its answer.
@@ -385,6 +406,9 @@ impl TelegramHandler {
                 // Too long, too wide or a kind it won't draw: it still goes as a document.
                 Err(e) if e.code == code::TERMINAL => {}
                 sent => return sent,
+            }
+            if self.paused.load(Ordering::SeqCst) {
+                return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
             }
         }
         send(UploadAs::Document)
@@ -1575,9 +1599,10 @@ mod tests {
             request_body(&mut s, &head, 256 * 1_024, Duration::from_millis(120));
             accept(&mut s, 41);
         });
-        // It takes about eight seconds, more than any time here but what its size earns.
+        // It takes about eight seconds, twice the time a file gets to go up before its size counts.
         let slow = UploadTimes {
             bytes_per_second: 500_000,
+            answer: Duration::from_secs(30),
             ..short()
         };
         let (h, _) = handler_with(&url, timed(slow));
@@ -1723,17 +1748,16 @@ mod tests {
     #[test]
     fn a_message_that_waited_too_long_for_its_turn_is_never_sent_late() {
         let (api, dir) = (MockApi::start(), tempfile::tempdir().unwrap());
-        // What it needs is more than half of `spare` short of what the host waits.
         let times = UploadTimes {
             spare: Duration::from_millis(400),
             ..short()
         };
         let (h, _) = handler_with(&api.url, timed(times));
         let p = with_files(&dir, "late", "One", &[("a.pdf", PDF)]);
-        let turn = lock(&h.files_turn);
+        let turn = h.turn("late");
         let e = std::thread::scope(|s| {
             let sent = s.spawn(|| h.outbound(p.clone()));
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_secs(4));
             drop(turn);
             sent.join().unwrap().unwrap_err()
         });
@@ -1768,5 +1792,34 @@ mod tests {
             "`a.pdf` arrived. `b.pdf` didn't arrive: sense is paused. Don't send again what arrived."
         );
         assert_eq!(lock(&methods).len(), 1);
+    }
+
+    #[test]
+    fn a_picture_refused_during_a_pause_is_not_tried_as_a_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pause, paused) = std::sync::mpsc::channel::<()>();
+        let (going, is_going) = std::sync::mpsc::channel::<()>();
+        let (url, methods) = raw(move |mut s, head| {
+            use std::io::Write;
+            request_body(&mut s, &head, 1_024, Duration::ZERO);
+            going.send(()).unwrap();
+            paused.recv().unwrap();
+            let body = r#"{"ok":false,"error_code":400,"description":"PHOTO_INVALID"}"#;
+            let len = body.len();
+            let head = format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {len}\r\n");
+            let _ = write!(s, "{head}Connection: close\r\n\r\n{body}");
+        });
+        let (h, _) = handler_with(&url, OutboundConfig::default());
+        let png = b"\x89PNG\r\n\x1a\n picture";
+        let p = with_files(&dir, "hush-photo", "", &[("a.png", png)]);
+        let e = std::thread::scope(|s| {
+            let sent = s.spawn(|| h.outbound(p.clone()));
+            is_going.recv().unwrap();
+            h.pause(true);
+            pause.send(()).unwrap();
+            sent.join().unwrap().unwrap_err()
+        });
+        assert_eq!(e.code, code::RETRYABLE);
+        assert_eq!(*lock(&methods), ["sendPhoto"]);
     }
 }
