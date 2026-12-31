@@ -38,6 +38,13 @@ impl LinkError {
             && r.data.as_ref().is_some_and(|d| d["nothing_sent"] == true && d["partial"] != true))
     }
 
+    /// Nothing was sent, only because the message it is for couldn't be looked up just then.
+    pub(crate) fn target_not_looked_up(&self) -> bool {
+        self.imessage_refused()
+            && matches!(self, Self::Rejected(r) if r.code == code::RETRYABLE
+                && r.data.as_ref().is_some_and(|d| d["target_not_looked_up"] == true))
+    }
+
     pub(crate) fn partial(&self) -> Option<&str> {
         match self {
             Self::Rejected(r) if r.data.as_ref().is_some_and(|d| d["partial"] == true) => {

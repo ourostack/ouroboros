@@ -7593,11 +7593,40 @@ impl Host {
         self.inner.runner.sending(sense_id);
         self.catch_up_pause(link);
         let patience = receipt_timeout(&params.transport, &params.attachments);
-        let result = if imessage {
-            link.send_imessage(params, patience)
-        } else {
-            link.request(method::OUTBOUND, params, patience)
+        let send = |link: &SenseLink| {
+            if imessage {
+                link.send_imessage(params, patience)
+            } else {
+                link.request(method::OUTBOUND, params, patience)
+            }
         };
+        let mut result = send(link);
+        // Nothing was posted, and the words are lost if they are given up now (#5363).
+        for &wait_ms in &self.inner.config.outbound_retry_ms {
+            let Err(error) = &result else { break };
+            if !(imessage && supports_idempotency && error.target_not_looked_up()) {
+                break;
+            }
+            self.emit(
+                "outbound_retry",
+                Level::Warn,
+                &[
+                    ("key", json!(idempotency_key)),
+                    ("error", json!(error.to_string())),
+                    ("wait_ms", json!(wait_ms)),
+                ],
+            );
+            std::thread::sleep(Duration::from_millis(wait_ms));
+            if self.inner.closed.load(Ordering::SeqCst) || self.check_unprompted(sense_id).is_err()
+            {
+                break;
+            }
+            // The sense may have reconnected during the wait, or still be on its way back.
+            let Ok(link) = self.link_for(sense_id) else {
+                continue;
+            };
+            result = send(&link);
+        }
         match result {
             Ok(v) => {
                 if let Err(error) = self.record_returned_receipt(idempotency_key, &v) {

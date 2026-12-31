@@ -448,6 +448,103 @@ fn malformed_target_envelopes_do_not_break_the_next_call_on_the_same_sense() {
     sense.stop();
 }
 
+fn posted_texts(calls: &CallLog) -> Vec<Value> {
+    let calls = calls.lock().unwrap();
+    calls
+        .iter()
+        .filter(|(url, _)| url.starts_with("/api/v1/message/text?"))
+        .map(|(_, body)| body["selectedMessageGuid"].clone())
+        .collect()
+}
+
+#[test]
+fn a_reply_whose_first_lookup_takes_three_seconds_still_goes_out_once_in_its_thread() {
+    use ouro_sense_sdk::SenseHandler;
+    use sense_imessage::{BlueBubblesApi, BlueBubblesConfig, IMessageHandler, OutboundConfig};
+    let mut first = true;
+    let (addr, calls, _) = mock_with(move |path, _| {
+        if path == "/api/v1/message/query" && std::mem::take(&mut first) {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        None
+    })
+    .unwrap();
+    let api = BlueBubblesApi::new(BlueBubblesConfig {
+        base_url: format!("http://{addr}"),
+        password: "pass".into(),
+        allow_loopback_http: true,
+        timeout: sense_imessage::DEFAULT_REQUEST_TIMEOUT,
+    })
+    .unwrap();
+    let handler = IMessageHandler::new(
+        Arc::new(api),
+        OutboundConfig {
+            verdict_wait: Duration::ZERO,
+            ..OutboundConfig::default()
+        },
+        Arc::new(NullSink),
+        Arc::new(sense_imessage::ShutdownSignal::default()),
+    );
+    let sent = handler.outbound(garden_reply("slow-look", None)).unwrap();
+    assert_eq!(sent.external_message_id, "bb-sent-1");
+    assert_eq!(posted_texts(&calls), ["BLUEBIRD-one"]);
+}
+
+#[test]
+fn a_reply_whose_lookups_all_fail_says_so_and_goes_out_once_when_asked_again() {
+    use ouro_sense_sdk::SenseHandler;
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let stalled = Arc::clone(&down);
+    let (addr, calls, _) = mock_with(move |path, _| {
+        (path == "/api/v1/message/query" && stalled.load(std::sync::atomic::Ordering::SeqCst))
+            .then(|| json!({"status":504,"message":"Gateway timeout"}))
+    })
+    .unwrap();
+    let handler = stream_handler(addr).unwrap();
+    let p = garden_reply("stalled", None);
+    let unsent = |error: ouro_sense_sdk::RpcError| {
+        assert_eq!(error.code, code::RETRYABLE);
+        assert_eq!(
+            error.data,
+            Some(json!({"nothing_sent": true, "target_not_looked_up": true}))
+        );
+        assert!(error.message.contains("Nothing was sent"));
+        assert!(!error.message.contains("conversation_id"), "{error:?}");
+    };
+    unsent(handler.outbound(p.clone()).unwrap_err());
+    unsent(handler.recover_outbound(p.clone()).unwrap_err());
+    let looked = calls.lock().unwrap().len();
+    unsent(handler.outbound_receipt(p.clone()).unwrap_err());
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        looked,
+        "a check looks nothing up"
+    );
+    assert!(posted_texts(&calls).is_empty());
+
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let sent = handler.recover_outbound(p.clone()).unwrap();
+    assert_eq!(handler.recover_outbound(p).unwrap(), sent);
+    assert_eq!(posted_texts(&calls), ["BLUEBIRD-one"]);
+
+    let error = handler
+        .recover_outbound(garden_reply("never-seen", None))
+        .unwrap_err();
+    assert_eq!(error.code, code::UNCONFIRMED, "no record proves nothing");
+}
+
+#[test]
+fn a_message_id_that_is_not_in_the_chat_is_refused_after_one_lookup() {
+    use ouro_sense_sdk::SenseHandler;
+    let (addr, calls, _) = start_mock_bb().unwrap();
+    let mut p = garden_reply("missing", None);
+    p.in_reply_to = Some("missing".into());
+    let error = stream_handler(addr).unwrap().outbound(p).unwrap_err();
+    assert_eq!(error.code, code::TERMINAL);
+    assert!(error.message.contains("No message in this chat"));
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn an_explicit_crash_after_upload_keeps_the_file_and_stops_recovery_on_target_drift() {
     use ouro_sense_sdk::SenseHandler;
