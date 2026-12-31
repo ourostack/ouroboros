@@ -2035,6 +2035,10 @@ fn failed_up(root: &Path, extra: &[&str]) -> (String, String) {
     assert!(!up.status.success());
     let v: Value = serde_json::from_slice(&up.stdout).unwrap();
     println!("{}\n  Fix: {}", v["error"]["problem"], v["error"]["fix"]);
+    println!(
+        "Service output: {}",
+        std::fs::read_to_string(root.join("state/daemon.log")).unwrap_or_else(|e| e.to_string())
+    );
     let said = |key: &str| v["error"][key].as_str().unwrap().to_string();
     (said("problem"), said("fix"))
 }
