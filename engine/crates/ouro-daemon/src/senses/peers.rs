@@ -40,6 +40,7 @@ use ouro_arc::{PeerDoctorWake, PeerWarning};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -191,11 +192,13 @@ pub struct Doctor {
     read_ms: Option<u64>,
     /// Why the last try got no answer.
     error: Option<String>,
-    /// The red lines the agent was woken for and that are still red ([`problem`]).
+    /// The red lines the agent was woken for ([`problem`]); the last gap survives its display.
     red: BTreeSet<String>,
     /// Older watches kept one reminder time for the whole peer.
     #[serde(default)]
     said_ms: Option<u64>,
+    #[serde(default)]
+    legacy_gap_said_ms: Option<u64>,
     #[serde(default)]
     notices: BTreeMap<String, Notice>,
     /// Last complete read of each area missing from the latest report.
@@ -234,6 +237,362 @@ pub fn problem(area: &str, problem: Option<&str>, says: &str) -> String {
         "{area}: {}",
         problem.map_or_else(|| steady(says), str::to_string)
     )
+}
+
+/// The source of a once-only gap in the shared doctor notice state.
+pub fn gap_source(key: &str) -> Option<&str> {
+    let (source, problem) = key.rsplit_once(" events: ")?;
+    crate::senses::events::is_gap("events", Some(problem)).then_some(source)
+}
+
+pub fn gap_since(problem: &str) -> Option<u64> {
+    problem
+        .strip_prefix("missed relayed events at ")?
+        .split('-')
+        .next()?
+        .parse()
+        .ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GapDelivery {
+    Missing,
+    Pending,
+    Delivered,
+}
+
+/// Keeps accepted turns accountable until they complete, without posting another while one runs.
+pub fn gap_delivery(root: &Path, receipt: &Value) -> std::io::Result<GapDelivery> {
+    if receipt["pending"] != true {
+        return Ok(GapDelivery::Delivered);
+    }
+    let db = ouro_arc::bundle_db_path(root);
+    if !db.exists() {
+        return Ok(GapDelivery::Missing);
+    }
+    let sql = if let Some(wake) = receipt["wake"].as_str() {
+        format!(
+            "SELECT 1 FROM scheduled_tasks WHERE id = '{}'",
+            wake.replace('\'', "''")
+        )
+    } else if let Some(inbound) = receipt["inbound_key"].as_str() {
+        format!(
+            "SELECT t.status, t.last_error, json_extract(j.payload, '$.stepped') AS stepped \
+             FROM turn_attempts t JOIN inbound_journal j ON j.idempotency_key = t.inbound_key \
+             WHERE t.inbound_key = '{}'",
+            inbound.replace('\'', "''")
+        )
+    } else {
+        return Ok(GapDelivery::Missing);
+    };
+    let found = ouro_arc::query_readonly_sql(&db, &sql, Default::default())
+        .map_err(std::io::Error::other)?;
+    let Some(row) = found.rows.first() else {
+        return Ok(GapDelivery::Missing);
+    };
+    if receipt["wake"].is_string() {
+        return Ok(GapDelivery::Delivered);
+    }
+    if row["stepped"].as_u64().is_some_and(|step| step > 0) {
+        return Ok(GapDelivery::Delivered);
+    }
+    match row["status"].as_str() {
+        Some("completed") if row["last_error"].is_null() => Ok(GapDelivery::Delivered),
+        Some("pending" | "running") if row["last_error"].is_null() => Ok(GapDelivery::Pending),
+        Some("pending" | "running" | "completed" | "abandoned") => Ok(GapDelivery::Missing),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unknown doctor delivery status",
+        )),
+    }
+}
+
+/// Replaces receipt state without exposing a partial JSON file. Peer-only writes preserve
+/// its age: only the agent's own doctor may postpone `watch_own`.
+pub fn write_doctor_said(
+    root: &Path,
+    bytes: &[u8],
+    modified: Option<std::time::SystemTime>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(root.join("state"))?;
+    file.write_all(bytes)?;
+    if let Some(at) = modified {
+        file.as_file().set_modified(at)?;
+    }
+    let (_file, path) = file.keep().map_err(|error| error.error)?;
+    let mut path = tempfile::TempPath::try_from_path(path)?;
+    // Rust's rename supports open Windows readers; tempfile's MoveFileExW does not.
+    std::fs::rename(&path, doctor_said(root))?;
+    path.disable_cleanup(true);
+    Ok(())
+}
+
+/// Serializes the peer watch and CLI's writes to the same notice state.
+pub struct DoctorTelling(std::fs::File);
+
+impl Drop for DoctorTelling {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn lock_doctor_said(root: &Path) -> std::io::Result<DoctorTelling> {
+    let path = doctor_said(root).with_extension("lock");
+    ouro_core::private_files::create_dir(&root.join("state"))?;
+    let file = ouro_core::private_files::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => std::io::Error::from(std::io::ErrorKind::WouldBlock),
+        std::fs::TryLockError::Error(error) => error,
+    })?;
+    Ok(DoctorTelling(file))
+}
+
+fn forget_legacy_gap(root: &Path, agent: &str, now_ms: u64) -> std::io::Result<()> {
+    let path = doctor_said(root);
+    let before = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut told: BTreeMap<String, Value> = serde_json::from_slice(&before)?;
+    let legacy = format!("{agent} events: {}", crate::senses::events::MISSED_EVENTS);
+    let Some(receipt) = told.get(&legacy) else {
+        return Ok(());
+    };
+    if receipt["at_ms"].as_u64().is_some_and(|at| at > now_ms) {
+        return Ok(());
+    }
+    let _telling = lock_doctor_said(root)?;
+    if std::fs::read(&path)? != before {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "doctor notice state changed; the next check retries",
+        ));
+    }
+    let modified = std::fs::metadata(&path)?.modified()?;
+    told.remove(&legacy);
+    write_doctor_said(root, &serde_json::to_vec_pretty(&told)?, Some(modified))
+}
+
+/// Delivers new peer lines, sharing gap receipts with `doctor --tell` for this recipient.
+/// A failed delivery leaves both stores as they were, so the next check retries.
+pub fn tell_red(
+    root: &Path,
+    agent: &str,
+    seen: &mut Doctor,
+    lines: &[Value],
+    now_ms: u64,
+    send: &(impl Fn(&[String], Option<&str>) -> Result<(), String> + ?Sized),
+) -> std::io::Result<()> {
+    tell_notices(
+        root,
+        seen,
+        lines,
+        now_ms,
+        (agent, &BTreeMap::new()),
+        &|fresh, wake| {
+            let text: Vec<_> = fresh.iter().map(|line| line.text.clone()).collect();
+            send(&text, wake)
+        },
+    )
+}
+
+fn tell_notices(
+    root: &Path,
+    seen: &mut Doctor,
+    lines: &[Value],
+    now_ms: u64,
+    (agent, heard): (&str, &BTreeMap<String, u64>),
+    send: &(impl Fn(&[PeerWarning], Option<&str>) -> Result<(), String> + ?Sized),
+) -> std::io::Result<()> {
+    let gaps: Vec<&Value> = lines
+        .iter()
+        .filter(|line| {
+            line["ok"] == false
+                && crate::senses::events::is_gap("events", line["problem"].as_str())
+                && line["area"] == "events"
+        })
+        .collect();
+    let without_gap = |seen: &mut Doctor| {
+        let other: Vec<Value> = lines
+            .iter()
+            .filter(|line| !gaps.contains(line))
+            .cloned()
+            .collect();
+        let mut next = seen.clone();
+        let fresh = red_notices(&mut next, &other, now_ms, agent, heard);
+        if !fresh.is_empty() {
+            send(&fresh, None).map_err(std::io::Error::other)?;
+        }
+        *seen = next;
+        Ok::<(), std::io::Error>(())
+    };
+    if gaps.is_empty()
+        && lines
+            .iter()
+            .any(|line| line["area"] == "events" && line["ok"] == true && line["unread"] != true)
+        && let Err(error) = forget_legacy_gap(root, agent, now_ms)
+    {
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            without_gap(seen)?;
+        }
+        return Err(error);
+    }
+    if gaps.is_empty() {
+        return without_gap(seen);
+    }
+    let path = doctor_said(root);
+    let state = || {
+        let telling = lock_doctor_said(root)?;
+        let before = match std::fs::read(&path) {
+            Ok(bytes) => Some((bytes, std::fs::metadata(&path)?.modified()?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let told: BTreeMap<String, Value> = before
+            .as_ref()
+            .map(|(bytes, _)| serde_json::from_slice(bytes))
+            .transpose()?
+            .unwrap_or_default();
+        Ok::<_, std::io::Error>((telling, before, told))
+    };
+    let (_telling, before, mut told) = match state() {
+        Ok(state) => state,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Err(error),
+        Err(error) => {
+            without_gap(seen)?;
+            return Err(error);
+        }
+    };
+    let modified = Some(before.as_ref().map_or(std::time::UNIX_EPOCH, |(_, at)| *at));
+    let mut next = seen.clone();
+    let mut migrated = false;
+    let mut receipts = BTreeMap::new();
+    let mut new_keys = Vec::new();
+    for gap in &gaps {
+        let key = problem("events", gap["problem"].as_str(), "");
+        let shared = format!("{agent} {key}");
+        let legacy = format!("events: {}", crate::senses::events::MISSED_EVENTS);
+        let legacy_shared = format!("{agent} {legacy}");
+        let since = gap["problem"].as_str().and_then(gap_since);
+        if shared != legacy_shared
+            && !told.contains_key(&shared)
+            && told.get(&legacy_shared).is_some_and(|receipt| {
+                since.is_some_and(|since| receipt["at_ms"].as_u64().is_some_and(|at| at >= since))
+            })
+            && let Some(receipt) = told.remove(&legacy_shared)
+        {
+            told.insert(shared.clone(), receipt);
+            migrated = true;
+            next.red.remove(&legacy);
+            next.legacy_gap_said_ms = None;
+        }
+        let legacy_was_told = next.red.contains(&legacy)
+            && since.is_some_and(|since| {
+                next.legacy_gap_said_ms
+                    .or_else(|| next.notices.get(&legacy).and_then(|notice| notice.local_ms))
+                    .or(next.said_ms)
+                    .is_some_and(|at| at >= since)
+            });
+        if legacy_was_told {
+            next.red.remove(&legacy);
+            next.legacy_gap_said_ms = None;
+        }
+        let delivered = match told
+            .get(&shared)
+            .map(|receipt| gap_delivery(root, receipt))
+            .transpose()
+        {
+            Ok(delivered) => delivered.is_some_and(|state| state != GapDelivery::Missing),
+            Err(error) => {
+                without_gap(seen)?;
+                return Err(error);
+            }
+        };
+        if !delivered
+            && told.get(&shared).is_some_and(|receipt| {
+                receipt["pending"] == true
+                    && receipt["inbound_key"].is_string()
+                    && receipt["message"].is_string()
+            })
+        {
+            next.red.insert(key);
+            continue;
+        }
+        let already = delivered || (!told.contains_key(&shared) && legacy_was_told);
+        if already {
+            next.red.insert(key.clone());
+        }
+        let needs_wake = !next.red.contains(&key);
+        if needs_wake {
+            new_keys.push(if gap["problem"] == crate::senses::events::MISSED_EVENTS {
+                format!(
+                    "{shared}@{now_ms}:{}",
+                    gap["says"].as_str().unwrap_or_default()
+                )
+            } else {
+                shared.clone()
+            });
+        }
+        if told
+            .get(&shared)
+            .is_none_or(|receipt| receipt["pending"] == true && !delivered)
+        {
+            receipts.insert(
+                shared,
+                serde_json::json!({
+                    "at_ms": now_ms, "probe": false, "pending": needs_wake,
+                    "says": format!("{agent} events: {}", gap["says"].as_str().unwrap_or_default())
+                }),
+            );
+        }
+    }
+    new_keys.sort();
+    let wake = (!new_keys.is_empty()).then(|| {
+        format!(
+            "doctor-gap-{:x}",
+            Sha256::digest(new_keys.join("|").as_bytes())
+        )
+    });
+    for receipt in receipts
+        .values_mut()
+        .filter(|receipt| receipt["pending"] == true)
+    {
+        receipt["wake"] = serde_json::json!(wake);
+    }
+    let fresh = red_notices(&mut next, lines, now_ms, agent, heard);
+    if !receipts.is_empty() || migrated {
+        told.extend(receipts.clone());
+        if let Err(error) = write_doctor_said(root, &serde_json::to_vec_pretty(&told)?, modified) {
+            without_gap(seen)?;
+            return Err(error);
+        }
+    }
+    if !fresh.is_empty()
+        && let Err(error) = send(&fresh, wake.as_deref())
+    {
+        match before {
+            Some((bytes, _)) => {
+                write_doctor_said(root, &bytes, modified)?;
+            }
+            None => std::fs::remove_file(&path)?,
+        }
+        return Err(std::io::Error::other(error));
+    }
+    for receipt in receipts.values_mut() {
+        receipt["pending"] = Value::Bool(false);
+    }
+    if !receipts.is_empty() {
+        told.extend(receipts);
+        write_doctor_said(root, &serde_json::to_vec_pretty(&told)?, modified)?;
+    }
+    *seen = next;
+    Ok(())
 }
 
 /// Whether a peer's red line is news to this agent. Its failed turns are its own to report, and
@@ -396,6 +755,16 @@ fn red_notices(
     agent: &str,
     heard: &BTreeMap<String, u64>,
 ) -> Vec<PeerWarning> {
+    let legacy = format!("events: {}", crate::senses::events::MISSED_EVENTS);
+    if seen.legacy_gap_said_ms.is_none() && seen.red.contains(&legacy) {
+        seen.legacy_gap_said_ms = Some(
+            seen.notices
+                .get(&legacy)
+                .and_then(|notice| notice.local_ms)
+                .or(seen.said_ms)
+                .unwrap_or(0),
+        );
+    }
     let mut fresh = Vec::new();
     let mut red = BTreeSet::new();
     let mut sent: BTreeMap<String, (usize, bool)> = BTreeMap::new();
@@ -410,6 +779,7 @@ fn red_notices(
             continue;
         }
         let key = problem(area, text("problem"), says);
+        let gap = crate::senses::events::is_gap(area, text("problem"));
         let id = warning_id(agent, &key);
         let previous = seen.notices.get(&key);
         let was = seen.red.contains(&key) && previous.is_none_or(|n| n.id == id);
@@ -426,7 +796,7 @@ fn red_notices(
         let other = heard.get(&id).copied().filter(|at| Some(*at) > after_ms);
         let at = local.max(other);
         let human = needs_person(text("actor"));
-        if at.is_none_or(|at| !human && say_again(at, now_ms)) {
+        if (!gap || !was) && at.is_none_or(|at| !human && !gap && say_again(at, now_ms)) {
             let fix = text("fix").map_or_else(String::new, |fix| {
                 let actor = text("actor").map_or_else(String::new, |a| format!(" ({a})"));
                 format!(" Fix{actor}: {fix}")
@@ -461,6 +831,23 @@ fn red_notices(
             );
         }
     }
+    red.extend(
+        seen.red
+            .iter()
+            .filter(|key| {
+                crate::senses::events::is_gap("events", key.strip_prefix("events: "))
+                    && !(key.as_str() == legacy
+                        && lines.iter().any(|line| {
+                            line["area"] == "events" && line["ok"] == true && line["unread"] != true
+                        })
+                        && !lines.iter().any(|line| {
+                            line["area"] == "events"
+                                && line["ok"] == false
+                                && crate::senses::events::is_gap("events", line["problem"].as_str())
+                        }))
+            })
+            .cloned(),
+    );
     // An area that couldn't be read in full may still hold what was red in it.
     let mut unread = BTreeMap::new();
     for line in lines.iter().filter(|l| l["unread"] == true) {
@@ -854,42 +1241,64 @@ pub fn check(
                             .map_err(std::io::Error::other)?;
                     }
                     let heard = warnings::known_warnings(daemon);
-                    let mut fresh = red_notices(&mut seen.doctor, &lines, now_ms, agent, &heard);
-                    seen.doctor.read_ms = Some(now_ms);
-                    if !fresh.is_empty() {
-                        let title = format!("{} on {host} has a red doctor line", peer.name);
-                        for line in &mut fresh {
-                            line.text = daemon.redactor().redact(&line.text);
-                        }
-                        let wake = PeerDoctorWake {
-                            name: daemon.redactor().redact(&peer.name),
-                            host: daemon.redactor().redact(&host),
-                            agent: daemon.redactor().redact(agent),
-                            lines: fresh,
-                        };
-                        let id = format!(
-                            "{}{now_ms}-{}",
-                            warnings::WAKE_PREFIX,
-                            ouro_core::random_hex(&ouro_core::OsRng, 4)
-                        );
-                        for notice in seen.doctor.notices.values_mut() {
-                            if wake.lines.iter().any(|line| line.id == notice.id) {
-                                notice.pending = Some(id.clone());
+                    let pending = std::cell::RefCell::new(BTreeMap::new());
+                    let result = tell_notices(
+                        root,
+                        &mut seen.doctor,
+                        &lines,
+                        now_ms,
+                        (agent, &heard),
+                        &|fresh, wake_id| {
+                            let mut fresh = fresh.to_vec();
+                            let title = format!("{} on {host} has a red doctor line", peer.name);
+                            for line in &mut fresh {
+                                line.text = daemon.redactor().redact(&line.text);
                             }
+                            let wake = PeerDoctorWake {
+                                name: daemon.redactor().redact(&peer.name),
+                                host: daemon.redactor().redact(&host),
+                                agent: daemon.redactor().redact(agent),
+                                lines: fresh,
+                            };
+                            let id = wake_id.map(str::to_string).unwrap_or_else(|| {
+                                format!(
+                                    "{}{now_ms}-{}",
+                                    warnings::WAKE_PREFIX,
+                                    ouro_core::random_hex(&ouro_core::OsRng, 4)
+                                )
+                            });
+                            let store = daemon.arc_store().map_err(|error| error.to_string())?;
+                            let mut task = store.wake_task(
+                                id,
+                                title,
+                                red_prompt(&wake),
+                                ouro_core::Trust::Family.as_str(),
+                                now_ms,
+                            );
+                            task.peer_warnings = Some(wake.clone());
+                            store
+                                .create_scheduled_task(&task)
+                                .map_err(|error| error.to_string())?;
+                            for line in &wake.lines {
+                                pending
+                                    .borrow_mut()
+                                    .insert(line.id.clone(), task.id.clone());
+                            }
+                            daemon.mark_snapshots_dirty();
+                            Ok(())
+                        },
+                    );
+                    seen.doctor.read_ms = Some(now_ms);
+                    for notice in seen.doctor.notices.values_mut() {
+                        if let Some(task) = pending.borrow().get(&notice.id) {
+                            notice.pending = Some(task.clone());
                         }
-                        let store = daemon.arc_store().map_err(std::io::Error::other)?;
-                        let mut task = store.wake_task(
-                            id,
-                            title,
-                            red_prompt(&wake),
-                            ouro_core::Trust::Family.as_str(),
-                            now_ms,
-                        );
-                        task.peer_warnings = Some(wake);
-                        store
-                            .create_scheduled_task(&task)
-                            .map_err(std::io::Error::other)?;
-                        daemon.mark_snapshots_dirty();
+                    }
+                    if let Err(error) = result {
+                        seen.doctor.error = Some(format!(
+                            "doctor notice: {}",
+                            daemon.redactor().redact(&error.to_string())
+                        ));
                     }
                 }
             }
@@ -1334,5 +1743,383 @@ mod tests {
             1,
             "it had cleared"
         );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_busy_writer_defers_peer_notices_and_release_preserves_new_alerts() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = [
+            serde_json::json!({"area":"events","ok":false,
+                "problem":"missed relayed events at 7","says":"dropped events"}),
+            serde_json::json!({"area":"mail","ok":false,"says":"mail is off"}),
+        ];
+        let sent = std::cell::RefCell::new(Vec::new());
+        let send = |fresh: &[String], _: Option<&str>| {
+            sent.borrow_mut().extend_from_slice(fresh);
+            Ok(())
+        };
+        let lock = lock_doctor_said(dir.path()).unwrap();
+        let mut seen = Doctor::default();
+        let error = tell_red(dir.path(), "peer", &mut seen, &lines, 1, &send).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(sent.borrow().is_empty());
+        drop(lock);
+        tell_red(dir.path(), "peer", &mut seen, &lines, 2, &send).unwrap();
+        assert_eq!(sent.borrow().len(), 2);
+        tell_red(dir.path(), "peer", &mut seen, &lines, 3, &send).unwrap();
+        assert_eq!(sent.borrow().len(), 2);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_legacy_gap_survives_masking_but_a_healthy_interval_allows_the_next_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let gap = |date| {
+            serde_json::json!({"area":"events","ok":false,
+            "problem":"missed relayed events","says":format!("dropped events, found at {date}")})
+        };
+        let sent = std::cell::RefCell::new(Vec::new());
+        let send = |fresh: &[String], wake: Option<&str>| {
+            sent.borrow_mut()
+                .push((fresh.to_vec(), wake.map(str::to_string)));
+            Ok(())
+        };
+        let mut seen = Doctor::default();
+        tell_red(
+            dir.path(),
+            "peer",
+            &mut seen,
+            &[gap("2026-12-30")],
+            1,
+            &send,
+        )
+        .unwrap();
+        let unread = serde_json::json!({"area":"events","ok":true,"unread":true});
+        tell_red(dir.path(), "peer", &mut seen, &[unread], 2, &send).unwrap();
+        tell_red(
+            dir.path(),
+            "peer",
+            &mut seen,
+            &[gap("2026-12-30")],
+            3,
+            &send,
+        )
+        .unwrap();
+        let due = SAY_AGAIN.as_millis() as u64;
+        tell_red(
+            dir.path(),
+            "peer",
+            &mut seen,
+            &[gap("2026-12-30 later")],
+            due,
+            &send,
+        )
+        .unwrap();
+        assert_eq!(sent.borrow().len(), 1);
+        tell_red(
+            dir.path(),
+            "other",
+            &mut Doctor::default(),
+            &[gap("2026-12-30")],
+            due,
+            &|_, _| Ok(()),
+        )
+        .unwrap();
+        let healthy = serde_json::json!({"area":"events","ok":true,"says":"listening"});
+        tell_red(dir.path(), "peer", &mut seen, &[healthy], due * 4, &send).unwrap();
+        let kept: BTreeMap<String, Value> =
+            serde_json::from_slice(&std::fs::read(doctor_said(dir.path())).unwrap()).unwrap();
+        assert!(kept.contains_key("other events: missed relayed events"));
+        let mut seen = Doctor::default();
+        tell_red(
+            dir.path(),
+            "peer",
+            &mut seen,
+            &[gap("2026-12-31")],
+            due * 4 + 1,
+            &send,
+        )
+        .unwrap();
+        assert_eq!(sent.borrow().len(), 2);
+        assert_ne!(sent.borrow()[0].1, sent.borrow()[1].1);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn gap_receipts_survive_masking_restart_and_retry_without_muting_other_faults() {
+        use serde_json::json;
+        use std::cell::RefCell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let gap = |at| {
+            json!({"area":"events", "ok":false,
+            "problem":format!("missed relayed events at {at}"),
+            "says":"the relay dropped events", "actor":"agent-runnable"})
+        };
+        let mail = json!({"area":"mail", "ok":false, "says":"mail is off",
+            "actor":"agent-runnable"});
+        let outage = json!({"area":"events", "ok":false, "says":"the relay is unreachable",
+            "problem":"hears no relayed events", "actor":"agent-runnable"});
+        let sent = RefCell::new(Vec::new());
+        let send = |fresh: &[String], _: Option<&str>| {
+            sent.borrow_mut().extend_from_slice(fresh);
+            Ok(())
+        };
+        let mut seen = Doctor::default();
+        let lines = [gap(1), mail.clone()];
+        assert!(
+            tell_red(root, "peer", &mut seen, &lines, 0, &|_, _| Err(
+                "offline".into()
+            ))
+            .is_err()
+        );
+        assert_eq!(seen, Doctor::default());
+        assert!(!doctor_said(root).exists());
+        tell_red(root, "peer", &mut seen, &lines, 0, &send).unwrap();
+        assert_eq!(sent.borrow().len(), 2);
+        let due = SAY_AGAIN.as_millis() as u64;
+        for hour in 1..=4 {
+            seen = serde_json::from_value(serde_json::to_value(&seen).unwrap()).unwrap();
+            tell_red(root, "peer", &mut seen, &lines, due * hour, &send).unwrap();
+        }
+        assert_eq!(
+            sent.borrow()
+                .iter()
+                .filter(|s| s.contains("- events:"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            sent.borrow()
+                .iter()
+                .filter(|s| s.contains("- mail:"))
+                .count(),
+            5
+        );
+        // A current outage can hide a historical gap, but cannot reset its receipt.
+        tell_red(root, "peer", &mut seen, &[outage], due * 4 + 1, &send).unwrap();
+        tell_red(root, "peer", &mut seen, &[gap(1)], due * 4 + 2, &send).unwrap();
+        assert_eq!(
+            sent.borrow()
+                .iter()
+                .filter(|s| s.contains("dropped"))
+                .count(),
+            1
+        );
+        // Even a fresh peer-watch state adopts the fleet doctor's durable receipt.
+        tell_red(
+            root,
+            "peer",
+            &mut Doctor::default(),
+            &[gap(1)],
+            due * 4 + 3,
+            &send,
+        )
+        .unwrap();
+        assert_eq!(
+            sent.borrow()
+                .iter()
+                .filter(|s| s.contains("dropped"))
+                .count(),
+            1
+        );
+        tell_red(root, "peer", &mut seen, &[gap(2)], due * 4 + 4, &send).unwrap();
+        assert_eq!(
+            sent.borrow()
+                .iter()
+                .filter(|s| s.contains("dropped"))
+                .count(),
+            2
+        );
+        let kept: BTreeMap<String, Value> =
+            serde_json::from_slice(&std::fs::read(doctor_said(root)).unwrap()).unwrap();
+        assert_eq!(
+            kept.len(),
+            2,
+            "other copies' visible gaps keep their receipts"
+        );
+
+        let mut legacy: Doctor = serde_json::from_value(json!({
+            "red":["events: missed relayed events"], "said_ms": 3
+        }))
+        .unwrap();
+        tell_red(root, "legacy", &mut legacy, &[gap(3)], due, &send).unwrap();
+        assert_eq!(
+            sent.borrow()
+                .iter()
+                .filter(|s| s.contains("dropped"))
+                .count(),
+            2
+        );
+        legacy = serde_json::from_value(json!({
+            "red":["events: missed relayed events"], "said_ms": 2
+        }))
+        .unwrap();
+        turned_red(&mut legacy, std::slice::from_ref(&mail), due * 6);
+        tell_red(root, "earlier", &mut legacy, &[gap(3)], due, &send).unwrap();
+        assert_eq!(
+            sent.borrow()
+                .iter()
+                .filter(|s| s.contains("dropped"))
+                .count(),
+            3
+        );
+        tell_red(
+            root,
+            "peer",
+            &mut Doctor::default(),
+            &[gap(1)],
+            due * 5,
+            &send,
+        )
+        .unwrap();
+        assert_eq!(
+            sent.borrow()
+                .iter()
+                .filter(|s| s.contains("dropped"))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn a_gap_wake_interrupted_on_either_side_of_delivery_is_reconciled_once() {
+        use serde_json::json;
+        use std::cell::Cell;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        for legacy in [false, true] {
+            for phase in ["before queue", "after queue", "confirmed"] {
+                let delivered = phase != "before queue";
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                let store = ouro_arc::ArcStore::open_bundle(root).unwrap();
+                let mut gap = json!({"area":"events","ok":false,
+                "problem": if legacy {"missed relayed events"} else {"missed relayed events at 7"},
+                "says":"dropped 3 events"});
+                let queue = |fresh: &[String], id: Option<&str>| {
+                    let task = store.wake_task(
+                        id.unwrap().into(),
+                        "gap".into(),
+                        fresh.join("\n"),
+                        "family",
+                        7,
+                    );
+                    match store.create_local_task(&task, None) {
+                        Ok(_) | Err(ouro_arc::ArcError::AlreadyExists { .. }) => Ok(()),
+                        Err(error) => Err(error.to_string()),
+                    }
+                };
+                if phase == "confirmed" {
+                    tell_red(
+                        root,
+                        "peer",
+                        &mut Doctor::default(),
+                        std::slice::from_ref(&gap),
+                        7,
+                        &queue,
+                    )
+                    .unwrap();
+                } else {
+                    let interrupted = catch_unwind(AssertUnwindSafe(|| {
+                        tell_red(
+                            root,
+                            "peer",
+                            &mut Doctor::default(),
+                            std::slice::from_ref(&gap),
+                            7,
+                            &|fresh, id| {
+                                if delivered {
+                                    queue(fresh, id).unwrap();
+                                }
+                                panic!("synthetic restart");
+                            },
+                        )
+                        .unwrap();
+                    }));
+                    assert!(interrupted.is_err());
+                }
+                gap["problem"] = json!("missed relayed events at 7");
+                let retried = Cell::new(0);
+                tell_red(
+                    root,
+                    "peer",
+                    &mut Doctor::default(),
+                    std::slice::from_ref(&gap),
+                    8,
+                    &|fresh, id| {
+                        retried.set(retried.get() + 1);
+                        queue(fresh, id)
+                    },
+                )
+                .unwrap();
+                assert_eq!(retried.get(), usize::from(!delivered));
+                assert_eq!(store.list_scheduled_tasks().unwrap().len(), 1);
+                tell_red(root, "peer", &mut Doctor::default(), &[gap], 9, &|_, _| {
+                    panic!("a delivered gap cannot wake again")
+                })
+                .unwrap();
+                assert_eq!(
+                    std::fs::metadata(doctor_said(root))
+                        .unwrap()
+                        .modified()
+                        .unwrap(),
+                    std::time::UNIX_EPOCH
+                );
+                let stop = (Mutex::new(false), Condvar::new());
+                let called = Cell::new(false);
+                watch_own(root, &stop, Duration::from_millis(1), &mut || {
+                    called.set(true);
+                    *stop.0.lock().unwrap() = true;
+                });
+                assert!(
+                    called.get(),
+                    "a peer-only receipt cannot postpone the own doctor"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_failed_gap_reconciliation_still_delivers_an_unrelated_alert() {
+        use serde_json::json;
+        use std::cell::RefCell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::fs::write(ouro_arc::bundle_db_path(root), "not a database").unwrap();
+        let key = "peer events: missed relayed events at 7";
+        std::fs::write(
+            doctor_said(root),
+            json!({key:{
+                "pending":true,"wake":"synthetic","at_ms":7,"says":"dropped events"
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let lines = [
+            json!({"area":"events","ok":false,"problem":"missed relayed events at 7","says":"dropped events"}),
+            json!({"area":"mail","ok":false,"says":"mail is off"}),
+        ];
+        let sent = RefCell::new(Vec::new());
+        let error = tell_red(
+            root,
+            "peer",
+            &mut Doctor::default(),
+            &lines,
+            8,
+            &|fresh, _| {
+                sent.borrow_mut().extend_from_slice(fresh);
+                Ok(())
+            },
+        );
+        assert!(error.is_err());
+        assert_eq!(sent.borrow().len(), 1);
+        assert!(sent.borrow()[0].contains("- mail:"));
     }
 }

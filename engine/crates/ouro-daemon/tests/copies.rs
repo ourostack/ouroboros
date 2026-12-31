@@ -576,21 +576,26 @@ fn total(copies: &[&Copy], what: &str) -> usize {
 }
 
 fn check_peer(copy: &Copy, areas: &[&str]) {
+    let lines = areas
+        .iter()
+        .map(|area| json!({"area":area, "ok":false, "says":"down for 3 h", "problem":"offline"}))
+        .collect();
+    check_peer_lines(copy, lines);
+}
+
+fn check_peer_lines(copy: &Copy, lines: Vec<Value>) {
     let dir = copy.daemon.bundle().root().join("state/senses/a2a");
     std::fs::create_dir_all(&dir).unwrap();
     let peer = json!({"name":"A Friendly Alias", "did":"did:example:other", "url":"http://box"});
     std::fs::write(dir.join("peers.json"), json!([peer]).to_string()).unwrap();
     let card = json!({"name":"other", "metadata":{"ouro":{"machine":"box"}}});
-    let lines = areas
-        .iter()
-        .map(|area| json!({"area":area, "ok":false, "says":"down for 3 h", "problem":"offline"}));
     peers::check(
         &copy.daemon,
         &|_| Ok(card.clone()),
         &|_, _| None,
         &|_| Some(String::new()),
         &|_| false,
-        &|_, _| Ok(lines.clone().collect()),
+        &|_, _| Ok(lines.clone()),
     )
     .unwrap();
 }
@@ -658,6 +663,65 @@ fn peer_warning_from_fleet_counts_only_the_finished_turn_in_a_readable_note() {
         let tasks = b.store.list_scheduled_tasks().unwrap();
         assert_eq!(tasks.len(), wakes, "outcome={outcome}, readable={readable}");
     }
+}
+
+#[test]
+fn a_fleet_gap_completion_is_shared_without_losing_new_gaps_or_other_reminders() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let problem = format!("missed relayed events at {T0}-1");
+    let key = "doctor-gap:0123456789abcdef";
+    let said = json!({(format!("other events: {problem}")): {
+        "says":"other events: first gap", "at_ms":T0, "probe":true, "peer_turn":key,
+        "pending":true, "inbound_key":key, "message":"first gap"
+    }});
+    std::fs::write(
+        peers::doctor_said(a.daemon.bundle().root()),
+        said.to_string(),
+    )
+    .unwrap();
+    let mut request = TurnRequest::new("mcp:local:doctor", "first gap");
+    request.transport = Some("mcp".into());
+    request.inbound_key = Some(key.into());
+    assert_eq!(
+        a.daemon.run_turn(&request, &SyntheticModel).unwrap().status,
+        "completed"
+    );
+    a.copies.beat();
+    w.clock.advance(MINUTE);
+    b.copies.beat();
+    assert!(
+        peers::heard_warnings(b.daemon.bundle().root(), w.clock.now_ms())
+            .contains_key(&peers::warning_id("other", &format!("events: {problem}")))
+    );
+    let gap = |problem: &str, says: &str| json!({"area":"events","ok":false,"problem":problem,"says":says});
+    let mail = json!({"area":"mail","ok":false,"problem":"offline","says":"mail is down"});
+    let first = vec![gap(&problem, "first gap"), mail.clone()];
+    check_peer_lines(&b, first.clone());
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(b.asked("first gap"), 0);
+    assert_eq!(b.asked("mail is down"), 1);
+    w.clock.advance(peers::SAY_AGAIN.as_millis() as u64);
+    check_peer_lines(&b, first);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(b.asked("first gap"), 0);
+    assert_eq!(b.asked("mail is down"), 2);
+    w.clock.advance(peers::READ_EVERY.as_millis() as u64);
+    let next = format!("missed relayed events at {}-2", w.clock.now_ms());
+    check_peer_lines(&b, vec![gap(&next, "second gap"), mail]);
+    let task = b
+        .store
+        .list_scheduled_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|task| task.enabled && task.prompt.contains("second gap"))
+        .unwrap();
+    assert!(task.id.starts_with("doctor-gap-"));
+    assert!(task.peer_warnings.is_some());
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(b.asked("first gap"), 0);
+    assert_eq!(b.asked("second gap"), 1);
+    assert_eq!(b.asked("mail is down"), 2);
 }
 
 #[test]
