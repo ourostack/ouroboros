@@ -511,6 +511,11 @@ fn a_shell_passes_on_its_turns_trust_until_its_time_limit() {
         // Nothing stops a background job on time, so its details have no end.
         assert_eq!(turn(trust, true), json!({"trust": trust.as_str()}));
     }
+    // A coding tool works on after the command that started it.
+    let cancel = CancelToken::new();
+    let ran = jobs.run_as_owner(command, work.path(), "s", vec![], &cancel);
+    let given: Value = serde_json::from_str(ran.unwrap().stdout.trim()).unwrap();
+    assert_eq!(given, json!({"trust": "family"}));
 }
 
 #[cfg(unix)]

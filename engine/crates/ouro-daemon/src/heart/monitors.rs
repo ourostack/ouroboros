@@ -86,6 +86,8 @@ pub struct Scan {
     /// Ids of the tasks woken.
     pub fired: Vec<String>,
     pub errors: Vec<String>,
+    /// The handed-off jobs a coding tool does.
+    pub(crate) tools: Vec<(String, super::coding_tools::Run)>,
 }
 
 /// Reads every live monitor's job once and wakes the tasks whose condition holds.
@@ -93,6 +95,7 @@ pub fn scan(daemon: &Daemon, now_ms: u64) -> Scan {
     let scan = scan_all(daemon, now_ms).unwrap_or_else(|e| Scan {
         fired: Vec::new(),
         errors: vec![e.to_string()],
+        tools: Vec::new(),
     });
     if !scan.fired.is_empty() {
         daemon.mark_snapshots_dirty();
@@ -131,6 +134,13 @@ fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
         let quiet = daemon.bundle().agent.scheduler.detached_turn_idle_minutes;
         let quiet_ms = quiet.saturating_mul(60_000);
         super::hand_off::scan(arc, &daemon.redactor(), now_ms, quiet_ms, &mut scan)?;
+        let tools = super::coding_tools::Tools {
+            root: daemon.bundle().root().to_path_buf(),
+            jobs: std::sync::Arc::clone(&state.jobs),
+            redactor: daemon.redactor(),
+        };
+        let jobs = std::mem::take(&mut scan.tools);
+        super::coding_tools::look(daemon, &tools, jobs, now_ms, quiet_ms);
     }
     Ok(scan)
 }

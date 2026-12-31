@@ -386,7 +386,58 @@ They also get `OURO_TURN`, which says how far their turn is trusted, so `ouro mc
 
 On Unix, foreground commands, background jobs and `wake_on` watches start with `umask 022`. New files normally get `0644` and directories `0755`. A command can set a stricter mask, such as `umask 077` for private output. The daemon, its job logs and exit files, and MCP servers keep their existing defaults.
 
-**Long jobs, out of the chat.** `hand_off` moves a long job out of the chat it was asked for in, so the agent can go on answering there. The job is a scheduled task with a session of its own, `scheduled:<id>`, so it survives a restart. It carries what to do, what done means, the person's exact words, the chat and thread to answer in, and the plan it is part of (`part_of`), which it is told to read first. A job handed off without one starts all the same, and the agent is asked to look for one. The agent is woken once each when the job ends, asks something or goes quiet, or is told in the turn it is already in. An answer (`hand_off` with `id` and `say`) starts the job again in the same session, and so does telling one that ended to go on. A job that stops early comes back with the reason. With `tries`, several copies do the same job, and their results come back together. A job is quiet when it finishes no step for `scheduler.detachedTurnIdleMinutes` in `agent.json`, 15 minutes unless set. `list_scheduled_tasks` shows the jobs, and `cancel_scheduled_task` stops one. A handed-off job stays with the machine it was handed off on, as a background job does.
+**Long jobs, out of the chat.** `hand_off` moves a long job out of the chat it was asked for in, so the agent can go on answering there. The job is a scheduled task with a session of its own, `scheduled:<id>`, so it survives a restart. It carries what to do, what done means, the person's exact words, the chat and thread to answer in, and the plan it is part of (`part_of`), which it is told to read first (a coding tool, which can't look it up, is told to ask). A job handed off without one starts all the same, and the agent is asked to look for one. The agent is woken once each when the job ends, asks something or goes quiet, or is told in the turn it is already in. An answer (`hand_off` with `id` and `say`) starts the job again in the same session, and so does telling one that ended to go on. A job that stops early comes back with the reason. With `tries`, several copies do the same job, and their results come back together. A job is quiet when it finishes no step for `scheduler.detachedTurnIdleMinutes` in `agent.json`, 15 minutes unless set. `list_scheduled_tasks` shows the jobs, and `cancel_scheduled_task` stops one. A handed-off job stays with the machine it was handed off on, as a background job does.
+
+**A coding tool can do the job instead.** Name one under `codingTools` in `agent.json`, as four shell commands, and `hand_off` takes its name as `to` and a folder as `cwd`:
+
+```json
+"codingTools": {
+  "kit": {
+    "start": "~/bin/kit-job start",
+    "status": "~/bin/kit-job status",
+    "say": "~/bin/kit-job say",
+    "stop": "~/bin/kit-job stop"
+  }
+}
+```
+
+This `~/bin/kit-job` works for any tool that reads a prompt from its input, writes its answer to its output and can go on in a session it had before. It needs `tmux` and `jq`. Put your tool's own command where it says `kit --session`:
+
+```sh
+#!/bin/sh
+# kit-job start|status|say|stop
+dir="$HOME/.kit-jobs/$OURO_JOB"
+works() { tmux has-session -t "=$OURO_JOB" 2>/dev/null; }
+case "$1" in
+start | say)
+  if works; then echo "it is still working; say it when it stops" >&2; exit 1; fi
+  mkdir -p "$dir" && cd "$dir" || exit 1
+  printf '%s' "$OURO_TEXT" > in
+  rm -f code
+  tmux new-session -d -s "$OURO_JOB" -c "$OLDPWD" \
+    "echo x >> '$dir/turns'; kit --session $OURO_JOB < '$dir/in' > '$dir/out' 2> '$dir/log'; echo \$? > '$dir/code'"
+  ;;
+status)
+  cd "$dir" || exit 1
+  if works; then
+    tail -n 5 log | jq -Rs '{state: "working", text: .}'
+  else
+    code=$(cat code 2>/dev/null || echo "code missing, so it was killed")
+    jq -Rs --arg code "$code" --arg log "$(tail -n 5 log)" --arg turn "$(wc -l < turns)" \
+      '{state: "stopped", text: ., turn: $turn} + if $code == "0" then {} else {why: "exit \($code): \($log)"} end' out
+  fi
+  ;;
+stop) if works; then tmux kill-session -t "=$OURO_JOB"; fi ;;
+esac
+```
+
+- Every command runs in `cwd` with the job's id in `OURO_JOB`, and has two minutes. The turn that hands the job off waits for it, so do slow work, such as installing packages, in what `start` leaves running. It fails by exiting with anything but 0, and what it printed last goes back to the agent as the reason. It gets the daemon's environment, so a program your login shell finds may need its full path.
+- `start` gets the whole brief in `OURO_TEXT`. Pass that on in a file, as above: inside a `tmux` command line it would be run as shell code. The tool is ended with the command unless it runs somewhere that lasts, such as `tmux` or the tool's own service. If the first line `start` prints is a name for the session, the other three get it as `OURO_HANDLE`; without one they get the job's id there.
+- `status` prints `{"state": "working", "text": "..."}` until the tool has replied to what it was told last. `stopped` then puts the reply in `text`, and a `why` when it stopped early. `asking` puts a question there, if your tool can tell one from a result; otherwise the agent reads it in the reply. `turn` is anything that changes with each reply, so the same words twice are told twice.
+- `status` runs about every 10 seconds. The job counts as moving when it prints something new, and any other key may be in there for that.
+- `say` gets an answer, or more to do after a reply, in `OURO_TEXT`. `stop` ends the session. It runs when the job is cancelled, which is also how the agent closes one that is finished, and when `start` was cut off. It may run twice, so let it succeed when nothing is left to stop.
+
+With `tries`, all copies start in the same `cwd`, so for work on code have `start` give each a worktree named after `OURO_JOB`. The agent is woken as it is for its own jobs, and `list_scheduled_tasks` shows the last thing each tool showed. No sandbox confines these commands, so only a turn with Family trust can use them.
 
 A task switched off (`enabled: false`) on one copy is off on that copy only. Cancelling it ends it on all of them.
 
