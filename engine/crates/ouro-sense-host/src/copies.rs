@@ -252,7 +252,7 @@ impl Host {
                 self.leave_to_other(&job.key);
                 lock(&self.inner.returning).settled(&job.key);
             }
-            (ck, first) = self.give_up(copies, ck, first, &job.key, say)?;
+            (ck, first) = self.hand_back(copies, ck, first, &job.key, say)?;
         }
     }
 
@@ -278,7 +278,7 @@ impl Host {
     /// Takes `key` out of the running chat `ck`, whose turn hasn't begun: for good when it is
     /// `Done`, else back to the held ones, with the shared messages after it. Returns what holds
     /// the place now.
-    fn give_up(
+    fn hand_back(
         &self,
         copies: &Arc<dyn Copies>,
         ck: String,
