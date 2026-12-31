@@ -1,14 +1,15 @@
 //! A chat's request that hears nothing back is asked once more beside itself, and the first of
 //! the two to answer is the answer: from its first words on, the other is dropped. The first
 //! request goes as it would alone, its retries included. If it ends before either has answered, the
-//! second may still answer. When neither does, the turn gets what the first came to, or what the
-//! second did if only that is something the turn can mend itself. It gets the first's end at once
-//! when the second could only come to the same, or when asking anew is sooner than waiting.
+//! second may still answer. When neither does, the turn gets a policy's refusal of either, or what
+//! the first came to, or what the second did if only that is something the turn can mend itself. It
+//! gets the first's end at once when the second could only come to the same, or when asking anew is
+//! sooner than waiting.
 
 use crate::retry::{RetryingExecutor, Tries};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
-    CancelToken, ContentBlock, ModelError, ModelEvent, ModelRequest, ModelStream, Usage,
+    CancelToken, ContentBlock, ModelError, ModelEvent, ModelRequest, ModelStream, StopReason, Usage,
 };
 use std::sync::{Arc, mpsc};
 use std::thread::{Builder, Scope, ScopedJoinHandle};
@@ -161,12 +162,14 @@ impl Race {
     ) -> std::io::Result<Asked<'scope>> {
         let cancel = self.cancel.child();
         let tries = Arc::new(Tries::default());
+        let mut request = self.request.clone();
+        request.beside_another = id > 0;
         let worker = {
             let (cancel, tries, replies) = (cancel.clone(), Arc::clone(&tries), replies.clone());
             let work = move || {
                 let mut ended = Ended::default();
                 let ran = ouro_core::panics::catch(|| {
-                    let stream = match self.model.stream(&self.request, &cancel, tries) {
+                    let stream = match self.model.stream(&request, &cancel, tries) {
                         Ok(stream) => stream,
                         Err(error) => Box::new(std::iter::once(Err(error))),
                     };
@@ -258,10 +261,10 @@ impl Race {
                 let Some(second) = asked.get(1) else {
                     return Some(0);
                 };
-                if let Some(second) = &second.ended {
-                    return Some(self.which_end(ended, second));
+                if second.ended.is_some() {
+                    return Some(self.which_end(&asked[0], second));
                 }
-                let second_may_answer = if self.can_mend(ended) {
+                let second_may_answer = if self.can_mend(&asked[0]) {
                     let quiet = second.tries.unanswered_since().is_some_and(is_silent);
                     ended.is_ok() && !quiet && !second.tries.is_put_off()
                 } else {
@@ -289,22 +292,32 @@ impl Race {
         }
     }
 
-    /// Whether the turn mends a request that ended this way by itself: it asks again after a
-    /// blank response, and changes a request that was too long or that the provider can't read.
-    fn can_mend(&self, ended: &Result<(), ModelError>) -> bool {
-        match ended {
-            Ok(()) => !self.request.blank_fails,
-            Err(error) => matches!(
+    /// Whether the turn mends a request that ended this way by itself: it asks again after most
+    /// responses with no answer, and changes a request that was too long or that the provider
+    /// can't read.
+    fn can_mend(&self, request: &Asked<'_>) -> bool {
+        let ends_turn = self.request.ends_turn;
+        match &request.ended {
+            Some(Err(error)) => matches!(
                 error,
                 ModelError::ContextOverflow(_) | ModelError::InvalidRequest(_)
             ),
+            _ if request
+                .held
+                .contains(&ModelEvent::Stop(StopReason::MaxTokens)) =>
+            {
+                !ends_turn.cut_off
+            }
+            _ => !ends_turn.blank,
         }
     }
 
     /// Whose end the turn gets when neither answered. Nothing gets around a policy's refusal.
-    fn which_end(&self, first: &Result<(), ModelError>, second: &Result<(), ModelError>) -> usize {
-        let refused = matches!(first, Err(ModelError::Refused(_)));
-        usize::from(!refused && !self.can_mend(first) && self.can_mend(second))
+    fn which_end(&self, first: &Asked<'_>, second: &Asked<'_>) -> usize {
+        let refused = |asked: &Asked<'_>| matches!(asked.ended, Some(Err(ModelError::Refused(_))));
+        usize::from(
+            !refused(first) && (refused(second) || !self.can_mend(first) && self.can_mend(second)),
+        )
     }
 
     fn relay(

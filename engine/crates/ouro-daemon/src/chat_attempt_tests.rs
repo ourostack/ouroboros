@@ -254,7 +254,14 @@ fn one_set_of_tools_without_waiting_for_the_loser(winner: usize) {
             panic!("fixture request channel disconnected before its second request");
         }
     };
-    assert_eq!(first, second);
+    assert!(!first.beside_another && second.beside_another);
+    assert_eq!(
+        first,
+        ModelRequest {
+            beside_another: false,
+            ..second
+        }
+    );
     let send = |id: usize, event| events[id].send(Some(event)).unwrap();
     send(
         winner,
@@ -322,8 +329,20 @@ fn one_set_of_tools_without_waiting_for_the_loser(winner: usize) {
     assert_eq!(said, "one answer");
 }
 
+/// The turn asks again after one blank answer, so a second one would fail it.
 #[test]
 fn a_blank_first_attempt_leaves_the_turn_to_the_second_one() {
+    the_second_attempt_gives("the answer", "", StopReason::EndTurn);
+}
+
+/// Otherwise the reply would stay cut off.
+#[test]
+fn a_blank_first_attempt_leaves_the_rest_of_a_cut_off_reply_to_the_second_one() {
+    the_second_attempt_gives(" and the rest", "The start", StopReason::MaxTokens);
+}
+
+/// After a step that said `so_far`, asks twice for the next one, whose first attempt is blank.
+fn the_second_attempt_gives(rest: &str, so_far: &str, stop: StopReason) {
     let (_dir, daemon) = daemon();
     let clock = Arc::new(ManualClock::new(0));
     let (events, streams): (Vec<_>, Vec<_>) = (0..3).map(|_| mpsc::channel()).unzip();
@@ -355,9 +374,11 @@ fn a_blank_first_attempt_leaves_the_turn_to_the_second_one() {
         // The turn can close its stream as soon as Stop arrives.
         let _ = events[id].send(event);
     };
-    // The turn asks again after one blank answer, so a second one would fail it.
     requests.recv_timeout(WATCHDOG).unwrap();
-    send(0, Some(ModelEvent::Stop(StopReason::EndTurn)));
+    if !so_far.is_empty() {
+        send(0, Some(ModelEvent::TextDelta(so_far.into())));
+    }
+    send(0, Some(ModelEvent::Stop(stop)));
     send(0, None);
     requests.recv_timeout(WATCHDOG).unwrap();
     clock.advance(30_000);
@@ -373,14 +394,15 @@ fn a_blank_first_attempt_leaves_the_turn_to_the_second_one() {
         outcome.recv_timeout(Duration::from_millis(200)).is_err(),
         "the turn failed while its second attempt could still answer"
     );
-    send(2, Some(ModelEvent::TextDelta("the answer".into())));
+    send(2, Some(ModelEvent::TextDelta(rest.into())));
     send(2, Some(ModelEvent::Stop(StopReason::EndTurn)));
     send(2, None);
     let report = outcome.recv_timeout(WATCHDOG).unwrap().unwrap();
     worker.join().unwrap();
     assert_eq!(report.status, "completed");
-    assert_eq!(report.text, "the answer");
-    assert_eq!(words.try_iter().collect::<String>(), "the answer");
+    let whole = format!("{so_far}{rest}");
+    assert_eq!(report.text, whole);
+    assert_eq!(words.try_iter().collect::<String>(), whole);
     assert!(requests.try_recv().is_err(), "no further request may start");
 }
 

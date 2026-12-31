@@ -157,7 +157,7 @@ struct Rig {
     discarded: mpsc::Receiver<TelemetryEvent>,
     events: Vec<mpsc::Sender<EventMessage>>,
     cancel: CancelToken,
-    blank_fails: bool,
+    ends_turn: EndsTurn,
 }
 
 impl Rig {
@@ -193,7 +193,7 @@ impl Rig {
             discarded: usage,
             events,
             cancel: CancelToken::new(),
-            blank_fails: false,
+            ends_turn: EndsTurn::default(),
         }
     }
 
@@ -220,7 +220,7 @@ impl Rig {
         let mut request =
             ModelRequest::new("outward", "synthetic", vec![Message::user_text("hello")]);
         request.silent_chat = chat.then(|| "synthetic-chat".into());
-        request.blank_fails = self.blank_fails;
+        request.ends_turn = self.ends_turn;
         ask(&self.executor, request, &self.cancel)
     }
 
@@ -284,6 +284,13 @@ fn an_answerless_second_response_cannot_displace_the_firsts_answer() {
     }
 }
 
+/// The same request, told that it goes out beside another.
+fn beside(request: &ModelRequest) -> ModelRequest {
+    let mut request = request.clone();
+    assert!(!std::mem::replace(&mut request.beside_another, true));
+    request
+}
+
 #[test]
 fn a_silent_request_after_a_transient_refusal_is_also_asked_again() {
     let rig = Rig::new(None);
@@ -293,7 +300,7 @@ fn a_silent_request_after_a_transient_refusal_is_also_asked_again() {
     let (initial, _) = rig.start();
     rig.clock.set(30_000);
     let (extra, _) = rig.start();
-    assert_eq!(initial, extra);
+    assert_eq!(beside(&initial), extra);
     rig.send(2, ModelEvent::TextDelta("answer after refusal".into()));
     rig.usage(2);
     rig.end(2);
@@ -349,7 +356,8 @@ fn a_silent_model_is_asked_again_and_the_first_answer_is_used() {
         rig.clock.set(30_000);
         let (extra, second_cancel) = rig.start();
         assert_eq!(
-            initial, extra,
+            beside(&initial),
+            extra,
             "both attempts must receive exactly the same request"
         );
         let consumer = std::thread::spawn(move || collect_response(stream).unwrap());
@@ -857,7 +865,7 @@ fn a_quiet_second_can_still_answer_when_the_turn_cannot_ask_again() {
     for refused in [false, true] {
         for thinks in [false, true] {
             let mut rig = Rig::new(None);
-            rig.blank_fails = true;
+            rig.ends_turn.blank = true;
             let stream = rig.stream(true);
             rig.start();
             rig.clock.set(30_000);
@@ -883,46 +891,50 @@ fn a_quiet_second_can_still_answer_when_the_turn_cannot_ask_again() {
     }
 }
 
-/// The turn can shorten a request that was too long, whatever became of the other one.
+/// The turn can shorten a request that was too long, or go on from thinking that was cut off,
+/// whatever became of the other one. Nothing gets around a policy's refusal.
 #[test]
-fn an_end_the_turn_can_mend_is_the_one_it_gets() {
-    let too_long = || ModelError::ContextOverflow("synthetic".into());
-    let gave_up = ModelError::RateLimited {
-        retry_after_ms: Some(600_000),
+fn an_end_the_turn_can_mend_is_the_one_it_gets_unless_a_policy_refused_either() {
+    let too_long = || Err(ModelError::ContextOverflow("synthetic".into()));
+    let gave_up = || {
+        Err(ModelError::RateLimited {
+            retry_after_ms: Some(600_000),
+        })
     };
-    let policy = ModelError::Refused("synthetic".into());
-    for (first, mends) in [
-        (Some(gave_up), true),
-        (Some(sign_in_refused()), true),
-        (None, true),
-        (Some(policy), false),
+    let policy = || Err(ModelError::Refused("synthetic".into()));
+    let (blank, cut) = (|| Ok(StopReason::EndTurn), || Ok(StopReason::MaxTokens));
+    for (first, second, gets_second) in [
+        (gave_up(), too_long(), true),
+        (Err(sign_in_refused()), too_long(), true),
+        (blank(), too_long(), true),
+        (blank(), cut(), true),
+        (gave_up(), cut(), true),
+        (cut(), blank(), false),
+        (policy(), too_long(), false),
+        (gave_up(), policy(), true),
+        (Err(sign_in_refused()), policy(), true),
+        (blank(), policy(), true),
     ] {
-        for second_ends_first in [false, true] {
+        for order in [[2, 1], [1, 2]] {
             let mut rig = Rig::new(None);
-            rig.blank_fails = true;
+            rig.ends_turn.blank = true;
             let stream = rig.stream(true);
             rig.start();
             rig.clock.set(30_000);
             rig.start();
-            let end_second = || rig.events[1].send(Some(Err(too_long()))).unwrap();
-            if second_ends_first {
-                end_second();
-                rig.clock.settle();
+            for (nth, id) in order.into_iter().enumerate() {
+                match [&first, &second][id - 1] {
+                    Ok(stop) => say_nothing(&rig, id, stop),
+                    Err(error) => rig.events[id - 1].send(Some(Err(error.clone()))).unwrap(),
+                }
+                // Once both have ended, the race is over and looks no more.
+                if nth == 0 {
+                    rig.clock.settle();
+                }
             }
-            match &first {
-                Some(error) => rig.events[0].send(Some(Err(error.clone()))).unwrap(),
-                None => say_nothing(&rig, 1, &StopReason::EndTurn),
-            }
-            if !second_ends_first {
-                rig.clock.settle();
-                end_second();
-            }
-            let expected = if mends {
-                Some(too_long())
-            } else {
-                first.clone()
-            };
-            assert_eq!(collect_response(stream).err(), expected);
+            let got = collect_response(stream).map(|response| response.stop);
+            let expected = if gets_second { &second } else { &first };
+            assert_eq!(&got, expected, "{first:?} and {second:?}");
             assert!(rig.started.try_recv().is_err());
         }
     }
@@ -933,7 +945,7 @@ fn an_end_the_turn_can_mend_is_the_one_it_gets() {
 fn a_second_put_off_is_waited_for_only_when_the_turn_cannot_ask_again() {
     for blank_fails in [false, true] {
         let (mut rig, waiting, go_on) = Rig::paused();
-        rig.blank_fails = blank_fails;
+        rig.ends_turn.blank = blank_fails;
         let stream = rig.stream(true);
         rig.start();
         rig.clock.set(30_000);
@@ -958,21 +970,28 @@ fn a_second_put_off_is_waited_for_only_when_the_turn_cannot_ask_again() {
     }
 }
 
-/// The turn asks again itself, which is sooner than waiting for one that says nothing.
+/// The turn goes on by itself, which is sooner than waiting for one that says nothing.
 #[test]
-fn a_silent_second_is_not_waited_for_after_the_first_came_to_nothing() {
-    let rig = Rig::new(None);
-    let stream = rig.stream(true);
-    rig.start();
-    rig.clock.set(30_000);
-    let (_, second) = rig.start();
-    say_nothing(&rig, 1, &StopReason::EndTurn);
-    rig.clock.settle();
-    assert!(!second.is_cancelled());
-    rig.clock.now.store(60_000, Ordering::SeqCst);
-    assert_eq!(collect_response(stream).unwrap().text(), "");
-    assert!(second.is_cancelled());
-    let _ = rig.events[1].send(None);
+fn a_silent_second_is_not_waited_for_when_the_turn_can_go_on_from_the_first() {
+    for (ending, blank) in [
+        (StopReason::EndTurn, false),
+        (StopReason::MaxTokens, false),
+        (StopReason::MaxTokens, true),
+    ] {
+        let mut rig = Rig::new(None);
+        rig.ends_turn.blank = blank;
+        let stream = rig.stream(true);
+        rig.start();
+        rig.clock.set(30_000);
+        let (_, second) = rig.start();
+        say_nothing(&rig, 1, &ending);
+        rig.clock.settle();
+        assert!(!second.is_cancelled());
+        rig.clock.now.store(60_000, Ordering::SeqCst);
+        assert_eq!(collect_response(stream).unwrap().stop, ending);
+        assert!(second.is_cancelled());
+        let _ = rig.events[1].send(None);
+    }
 }
 
 #[test]

@@ -888,7 +888,9 @@ impl CopilotProvider {
         }
         let session = self.resolve_session_internal(false)?;
         // A cached listing error is not a completion rejection that a fresh bearer can retry.
-        let info = self.catalog.routing_info(&request.model)?;
+        let info = self
+            .catalog
+            .routing_info(&request.model, request.beside_another)?;
         let dispatch =
             |bearer: &str, base: &str| self.dispatch(request, cancel, bearer, base, &info);
         match session {

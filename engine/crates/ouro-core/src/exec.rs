@@ -1252,9 +1252,22 @@ pub struct ModelRequest {
     /// This is execution metadata, not provider wire or model-controlled input.
     #[serde(skip)]
     pub silent_chat: Option<String>,
-    /// Whether a blank response fails the turn, which has no more tries. Execution metadata too.
+    /// Which responses with no answer in them the turn can't go on from. Execution metadata too.
     #[serde(skip)]
-    pub blank_fails: bool,
+    pub ends_turn: EndsTurn,
+    /// Whether this is the second asking, beside one that has gone silent. It then waits for
+    /// nothing it can do without, since the first may be stuck on just that.
+    #[serde(skip)]
+    pub beside_another: bool,
+}
+
+/// What would end a turn with less than an answer: it won't ask again after one of these.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EndsTurn {
+    /// A response that ends with nothing said.
+    pub blank: bool,
+    /// One that its output limit cut while it was still thinking.
+    pub cut_off: bool,
 }
 
 /// The older model that takes over a turn from one whose provider blocked it.
@@ -1338,7 +1351,8 @@ impl ModelRequest {
             effort: None,
             fallback: None,
             silent_chat: None,
-            blank_fails: false,
+            ends_turn: EndsTurn::default(),
+            beside_another: false,
         }
     }
 
@@ -1362,7 +1376,8 @@ impl ModelRequest {
             effort: self.effort,
             fallback: self.fallback.clone(),
             silent_chat: self.silent_chat.clone(),
-            blank_fails: self.blank_fails,
+            ends_turn: self.ends_turn,
+            beside_another: self.beside_another,
         }
     }
 
