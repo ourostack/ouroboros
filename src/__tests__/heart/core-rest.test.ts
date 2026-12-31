@@ -1076,6 +1076,27 @@ describe("rest tool in runAgent", () => {
     expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I sent the log. I can't confirm the restart." } })
   })
 
+  it("in the last report, doesn't call a failed file closed while it can still be sent", async () => {
+    const file = { path: "/tmp/log.txt" }
+    await afterFailedRestarts(
+      makeStream([makeChunk("it'll arrive later.", undefined)]),
+      sameStep("file_again", "send_file", file),
+      makeStream(settleChunks("I sent the log.")),
+    )
+    const execTool = vi.fn(async () => "sent")
+    const result = await runAgent([
+      { role: "user", content: "send me the log" },
+      { role: "assistant", tool_calls: [{ id: "file_old", type: "function", function: { name: "send_file", arguments: JSON.stringify(file) } }] },
+      { role: "tool", tool_call_id: "file_old", content: "error: the upload was cut off" },
+      { role: "user", content: "send me the log" },
+    ] as any[], makeCallbacks({ settleOutputMode: "retractable_buffer" }), "telegram", undefined, { tools: [restartTool, named("send_file", ["path"])], execTool })
+
+    expect(requestAt(-2)).toContain("what failed before through send_file can still be sent in this turn")
+    expect(requestAt(-2)).not.toContain("It can't be tried again in this turn")
+    expect(ran(execTool, "send_file")).toBe(1)
+    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I sent the log." } })
+  })
+
   it("in the last report, sends the message it invited though an earlier change is still unconfirmed", async () => {
     await afterFailedRestarts(
       makeStream([makeChunk("it'll work later.", undefined)]),
@@ -1157,12 +1178,12 @@ describe("rest tool in runAgent", () => {
     expect(heard).toBe(answer)
   })
 
-  it.each(["settle", "plain text"])("asks about private work by %s even when the answer first went back for something else", async (how) => {
+  it.each(["settle", "plain text"])("in the last report, asks about private work by %s even when the answer first went back for something else", async (how) => {
     const claim = "The private pass is queued."
     const say = (text: string) => how === "settle" ? makeStream(settleChunks(text)) : plain(text)
     let heard = ""
     const { result } = await outOfSteps(
-      [toSelf(), say(`${claim} The total is 12.`), say(claim), say(claim)],
+      [toSelf(), makeStream([makeChunk(undefined, [{ index: 0, id: "torn_1", function: { name: "settle", arguments: '{"answer":' } }])]), say(`${claim} The total is 12.`), say(claim), say(claim)],
       { onTextChunk: (text: string) => { heard += text }, onClearText: () => { heard = "" } },
       { requiredToolCalls: { names: [], retryMessage: "unused", validateTerminalAnswer: (answer: string) => answer.includes("12") ? "The total isn't 12." : undefined } },
     )

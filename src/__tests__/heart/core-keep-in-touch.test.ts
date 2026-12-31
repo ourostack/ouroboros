@@ -943,5 +943,26 @@ describe("nobody is left on read (keep in touch)", () => {
       expect(answered(callbacks)).not.toContain(FALSE_DONE)
       expect(callbacks.onError).not.toHaveBeenCalledWith(expect.anything(), "terminal")
     })
+
+    it("tells the person the work may not be done when every later answer fails its check until the steps run out", async () => {
+      let step = 0
+      mockCreate.mockImplementation(() => {
+        advance(step === 0 ? 20_000 : 500)
+        step += 1
+        if (step === 1) return batch(call("write_1", "write_file", CHANGE))
+        if (step === 2) return batch(...settle("settle_2", FALSE_DONE))
+        return makeStream([makeChunk("It's at 12 now.")])
+      })
+      const { work, callbacks, run } = harness({
+        toolMs: 100,
+        run: { requiredToolCalls: { names: [], retryMessage: "unused", validateTerminalAnswer: (answer: string) => answer.includes("12") ? "It isn't at 12." : undefined } },
+      })
+
+      expect((await run()).outcome).toBe("blocked")
+
+      expect(work).toEqual([])
+      expect(answered(callbacks)).toBe("I stopped before I'd finished, so what you asked for may not be done.")
+      expect(callbacks.onError).not.toHaveBeenCalledWith(expect.anything(), "terminal")
+    })
   })
 })
