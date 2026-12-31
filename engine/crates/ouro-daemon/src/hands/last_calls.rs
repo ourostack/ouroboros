@@ -2,15 +2,28 @@
 
 use ouro_core::{CancelToken, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What a turn has left when it says something or ends: it takes a moment, and somebody waits.
 const LAST: [&str; 2] = ["send_message", "rest"];
 
 /// A turn's tools. Once `leaving` is cancelled they start none but the [`LAST`]: another would
-/// likely be cut off a moment later, and nobody could say what it had done.
+/// likely be cut off a moment later, and nobody could say what it had done. After one that didn't
+/// start, not even those: "it's done" was written before the agent knew.
 pub(crate) struct LastCalls {
-    pub(crate) tools: Arc<dyn ToolExecutor>,
-    pub(crate) leaving: CancelToken,
+    tools: Arc<dyn ToolExecutor>,
+    leaving: CancelToken,
+    refused: AtomicBool,
+}
+
+impl LastCalls {
+    pub(crate) fn new(tools: Arc<dyn ToolExecutor>, leaving: CancelToken) -> Self {
+        Self {
+            tools,
+            leaving,
+            refused: AtomicBool::new(false),
+        }
+    }
 }
 
 impl ToolExecutor for LastCalls {
@@ -28,7 +41,10 @@ impl ToolExecutor for LastCalls {
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> ToolOutcome {
-        if self.leaving.is_cancelled() && !LAST.contains(&call.name.as_str()) {
+        if self.leaving.is_cancelled()
+            && (!LAST.contains(&call.name.as_str()) || self.refused.load(Ordering::SeqCst))
+        {
+            self.refused.store(true, Ordering::SeqCst);
             return ToolOutcome::error(format!(
                 "`{}` did not run: the daemon is about to restart, which would have cut it off. Call it again when you go on.",
                 call.name
@@ -62,10 +78,7 @@ mod tests {
     #[test]
     fn once_turns_are_let_go_only_a_word_or_a_rest_still_goes_out() {
         let leaving = CancelToken::new();
-        let tools = LastCalls {
-            tools: Arc::new(Ran),
-            leaving: leaving.clone(),
-        };
+        let tools = LastCalls::new(Arc::new(Ran), leaving.clone());
         let ctx = ToolContext {
             bundle_id: "mock".into(),
             session_id: "s".into(),
@@ -84,7 +97,8 @@ mod tests {
         };
         assert!(!refused("shell") && !refused("send_message"));
         leaving.cancel();
-        assert!(refused("shell") && refused("read_file"));
         assert!(!refused("send_message") && !refused("rest"));
+        assert!(refused("shell") && refused("read_file"));
+        assert!(refused("send_message"), "it may say that the command ran");
     }
 }

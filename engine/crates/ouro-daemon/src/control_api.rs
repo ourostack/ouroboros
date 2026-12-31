@@ -1725,7 +1725,7 @@ const LEFT_OVER_AFTER: Duration = Duration::from_secs(30);
 fn let_go(state: &ServerState, within: Duration, ends_in: Duration) -> Value {
     let asked = Instant::now();
     let running = || state.daemon.turns_unsettled(state.sense_host.as_ref());
-    let ran = running();
+    let before = running();
     // Before anything is let go, so that whatever happens below this daemon ends. A restart that
     // asks again gets its whole time.
     let ends_after = |time: Duration| *lock(&state.ends_at) = Instant::now().checked_add(time);
@@ -1735,6 +1735,8 @@ fn let_go(state: &ServerState, within: Duration, ends_in: Duration) -> Value {
         scheduler.ask_to_stop();
     }
     state.daemon.let_turns_go();
+    // One may have started in between.
+    let ran = before.max(running());
     let still = loop {
         let still = running();
         if still == 0 || asked.elapsed() >= within {

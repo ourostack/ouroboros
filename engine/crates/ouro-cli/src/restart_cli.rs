@@ -85,12 +85,11 @@ fn let_go(bundle: &Path) {
 /// The line `restart.log` gets on what [`let_go`] was good for; none when no turn ran.
 fn steps_ended(answer: &serde_json::Value) -> Option<String> {
     let still = answer["still"].as_u64()?;
-    // A turn may have started after the first count.
     let ran = answer["ran"].as_u64()?.max(still);
     let seconds = answer["waited_ms"].as_u64()?.div_ceil(1000);
     (ran > 0).then(|| {
         format!(
-            "Of {ran} running turns, {} finished their step first, and {still} were still in one after {seconds} s and are cut off.",
+            "Of {ran} running turns, {} left in time to go on where they were, and {still} were still in a step after {seconds} s and are cut off.",
             ran - still
         )
     })
@@ -536,7 +535,7 @@ impl Restart<'_> {
         let agent = self.agent;
         if turns != Some(0) {
             return self.goes_on(&format!(
-                "Each turn it is running, yours too if this is one, gets up to {} seconds to finish the step it is in, and the new daemon goes on with each from its last saved step.",
+                "Each turn it is running, yours too if this is one, gets up to {} seconds to finish the answer or the call it is in the middle of, and the new daemon goes on with each from its last saved step.",
                 STEPS_END.as_secs()
             ));
         }
@@ -1023,9 +1022,9 @@ mod tests {
             |ran, still| steps_ended(&json!({"ran": ran, "still": still, "waited_ms": 4100}));
         assert_eq!(said(0, 0), None);
         let line = said(25, 3).unwrap();
-        assert!(
-            line.starts_with("Of 25 running turns, 22 finished their step first, and 3 were still")
-        );
+        assert!(line.starts_with(
+            "Of 25 running turns, 22 left in time to go on where they were, and 3 were"
+        ));
         // The line that says how the restart went comes after it.
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("state")).unwrap();

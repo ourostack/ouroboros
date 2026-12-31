@@ -7480,10 +7480,10 @@ impl Daemon {
                 ])),
             )
         };
-        let active_tools: Arc<dyn ToolExecutor> = Arc::new(hands::last_calls::LastCalls {
-            tools: active_tools,
-            leaving: self.leaving.clone(),
-        });
+        let active_tools: Arc<dyn ToolExecutor> = Arc::new(hands::last_calls::LastCalls::new(
+            active_tools,
+            self.leaving.clone(),
+        ));
         if cut_off.is_some() {
             resume::restore_imessage_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
