@@ -1,0 +1,1 @@
+- When Telegram, iMessage or mail drops briefly on the computer that has it, and that computer then loses its git remote, it no longer goes on answering beside another computer that took the channel meanwhile. It leaves the channel off until it can read who has it.

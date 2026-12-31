@@ -7469,6 +7469,56 @@ fn a_computer_the_others_heard_stop_keeps_its_channel_only_once_they_hear_it_is_
     }
 }
 
+/// The others heard that iMessage was off here, so one of them may take it at once.
+#[test]
+fn a_channel_that_was_briefly_off_stays_only_once_the_others_hear_it_is_back() {
+    for heard in [false, true] {
+        let w = World::new();
+        let (mut a, b) = (w.start("mini"), w.start("studio"));
+        w.takes("mini");
+        // Until its record is too old to keep the channel here by itself.
+        w.pass(21 * MINUTE, &[&a, &b]);
+        a.sense.shutdown();
+        until_gone(&a, "imessage");
+        w.pass(MINUTE, &[&a, &b]);
+        if !heard {
+            w.cut_off();
+        }
+        a.sense = w.phone(a.machine, &a.host, &a.sent);
+        w.pass(5 * MINUTE, &[&a, &b]);
+        if heard {
+            w.cut_off();
+            w.pass(5 * MINUTE, &[&a, &b]);
+        }
+        assert_eq!(a.refusal(), (!heard).then_some(Refusal::Unsure));
+        assert_eq!(a.takes_in(&w.message("one")), heard);
+
+        w.back_online();
+        if !heard {
+            w.takes("studio");
+        }
+        w.pass(MINUTE, &[&a, &b]);
+        let owner = (!heard).then(|| Refusal::Has("studio".into()));
+        assert_eq!(a.refusal(), owner);
+    }
+}
+
+/// `ouro connect` makes the record outside the daemon, which may not reach the remote again.
+#[test]
+fn a_channel_recorded_while_it_was_off_is_known_without_the_remote() {
+    let w = World::new();
+    let (mut a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    a.sense.shutdown();
+    until_gone(&a, "imessage");
+    w.pass(MINUTE, &[&a, &b]);
+    w.takes("mini");
+    w.cut_off();
+    a.sense = w.phone(a.machine, &a.host, &a.sent);
+    w.pass(5 * MINUTE, &[&a, &b]);
+    assert_eq!(a.refusal(), Some(Refusal::Unsure));
+}
+
 /// Its address picks the computer, so another may stand by, and one that was away has lost nothing.
 #[test]
 fn a_channel_with_one_address_is_never_turned_away() {

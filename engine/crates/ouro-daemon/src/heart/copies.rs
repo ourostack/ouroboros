@@ -646,6 +646,8 @@ pub struct Copies {
     state: Mutex<State>,
     /// Held while git runs, so two never do at once.
     git: Mutex<()>,
+    /// Held while `state/copies.up` is written.
+    saving_up: Mutex<()>,
     /// How long one git command may take. Its own, so a test can hold one for longer.
     git_limit: Duration,
     stop: AtomicBool,
@@ -872,6 +874,7 @@ impl Copies {
             log,
             state: Mutex::new(state),
             git: Mutex::new(()),
+            saving_up: Mutex::new(()),
             git_limit: GIT_LIMIT,
             stop: AtomicBool::new(false),
             kicked: (Mutex::new(false), Condvar::new()),
@@ -1188,7 +1191,15 @@ impl Copies {
         let tree = self.git(&["mktree"], Some(""))?;
         let commit = self.git(&["commit-tree", &tree, "-F", "-"], Some(&text))?;
         let to = format!("+{commit}:{REFS}{}", self.place.machine);
-        self.git(&["push", "-q", &self.place.remote, &to], None)?;
+        // A copy that stops has closed its senses, and [`Copies::up`] keeps that it stopped.
+        let before = (!stopped).then(|| self.telling(&senses, now));
+        if let Err(problem) = self.git(&["push", "-q", &self.place.remote, &to], None) {
+            if let Some(before) = before {
+                self.not_told(before);
+            }
+            return Err(problem);
+        }
+        self.told(&senses, self.clock.now_ms());
         let tidy = {
             let mut state = lock(&self.state);
             state.noted_ms = now;
@@ -1242,6 +1253,8 @@ impl Copies {
         );
         if fetched.is_ok() {
             self.learn_owners(from);
+        } else {
+            self.recall_owners();
         }
         // Offline, what was last read still says who is around.
         let read = read_notes(&self.place);

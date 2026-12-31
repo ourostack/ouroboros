@@ -7,7 +7,8 @@
 //! sense away, whoever started it. A channel with no record is anybody's, as before there were any.
 //!
 //! A copy that was away long enough for another to have taken its channels turns them away until it
-//! has read the records again. One that ran all through an outage carries on.
+//! has read the records again. One that ran all through an outage carries on, but for a channel the
+//! others last heard was off here.
 //!
 //! Teams and Voice deliver to one address, which picks the computer, so several may run them on
 //! purpose and none is turned away: their record only settles which of two that bring one at once
@@ -200,7 +201,7 @@ pub(super) fn owners(place: &Place) -> Option<Owners> {
 }
 
 /// When this copy was last up, kept so the next start knows how long it was away.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Up {
     at_ms: u64,
     /// When its note last reached the others.
@@ -208,6 +209,17 @@ struct Up {
     /// When it told them it stopped, or last read the records since. Zero once they have had time
     /// to hear that it is back.
     stopped_ms: u64,
+    /// The collected senses it told them are off here, until they have had time to hear otherwise.
+    #[serde(default)]
+    off: HashMap<String, Off>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Off {
+    /// When it told them, or last read the records since.
+    at_ms: u64,
+    /// When it first told them the sense is back.
+    back_ms: Option<u64>,
 }
 
 impl Up {
@@ -217,6 +229,26 @@ impl Up {
         self.noted_ms != 0
             && (self.stopped_ms != 0 && now.abs_diff(self.stopped_ms) >= SILENT
                 || now.abs_diff(self.at_ms) >= SILENT && now.abs_diff(self.noted_ms) >= LATELY)
+    }
+
+    /// Whether another computer may have taken `sense` since it heard that it is off here.
+    fn was_off(&self, sense: &str, now: u64) -> bool {
+        let off = self.off.get(sense);
+        off.is_some_and(|off| now.abs_diff(off.at_ms) >= SILENT)
+    }
+
+    /// Notes what a note made at `now` with `senses` connected says is off.
+    fn tells(&mut self, senses: &[String], now: u64) {
+        for sense in COLLECTED {
+            if !senses.iter().any(|s| s == sense) {
+                let off = self.off.entry(sense.into());
+                off.or_insert(Off {
+                    at_ms: now,
+                    back_ms: None,
+                })
+                .back_ms = None;
+            }
+        }
     }
 }
 
@@ -257,7 +289,7 @@ impl Copies {
     /// has read the records, so stopping before then leaves it as away as it was.
     pub(super) fn up(&self, stopped: bool) {
         let now = self.clock.now_ms();
-        let up = {
+        {
             let mut state = lock(&self.state);
             let noted_ms = state.channels.up.noted_ms.max(state.noted_ms);
             let back_ms = Some(state.noted_ms).filter(|ms| *ms != 0 && !stopped);
@@ -272,13 +304,46 @@ impl Copies {
                 0 if stopped => now,
                 before => before,
             };
-            channels.up = Up {
-                at_ms: now,
-                noted_ms,
-                stopped_ms,
-            };
-            channels.up
+            channels.up.at_ms = now;
+            channels.up.noted_ms = noted_ms;
+            channels.up.stopped_ms = stopped_ms;
+        }
+        self.save_up();
+    }
+
+    /// Notes, before the push, that the others are about to hear which senses are off here.
+    /// Returns what stood before, for [`Copies::not_told`].
+    pub(super) fn telling(&self, senses: &[String], now: u64) -> HashMap<String, Off> {
+        let before = {
+            let up = &mut lock(&self.state).channels.up;
+            let before = up.off.clone();
+            up.tells(senses, now);
+            before
         };
+        self.save_up();
+        before
+    }
+
+    /// The others can now read that `senses` are connected here.
+    pub(super) fn told(&self, senses: &[String], now: u64) {
+        let mut state = lock(&self.state);
+        for sense in senses {
+            if let Some(off) = state.channels.up.off.get_mut(sense) {
+                off.back_ms.get_or_insert(now);
+            }
+        }
+    }
+
+    /// The push failed, so the others heard nothing new.
+    pub(super) fn not_told(&self, before: HashMap<String, Off>) {
+        lock(&self.state).channels.up.off = before;
+        self.save_up();
+    }
+
+    /// Reads the state only once it may write, so that no older one lands over a newer.
+    fn save_up(&self) {
+        let _saving = lock(&self.saving_up);
+        let up = lock(&self.state).channels.up.clone();
         let file = up_file(&self.place.bundle);
         let new = file.with_extension("up.new");
         let text = serde_json::to_vec(&up).unwrap_or_default();
@@ -289,10 +354,17 @@ impl Copies {
                     "copies",
                     "up_not_saved",
                     ouro_core::telemetry::Level::Warn,
-                    now,
+                    self.clock.now_ms(),
                 )
                 .attr("error", error.to_string()),
             );
+        }
+    }
+
+    /// Takes in what `ouro connect` recorded here since the last read, while the remote is away.
+    pub(super) fn recall_owners(&self) {
+        if let Some(owners) = owners(&self.place) {
+            lock(&self.state).channels.owners = owners;
         }
     }
 
@@ -316,6 +388,11 @@ impl Copies {
                 _ if heard => 0,
                 _ => now,
             };
+            up.off.retain(|_, off| {
+                off.at_ms = now;
+                let heard = |back: u64| from.saturating_sub(back) >= SILENT;
+                !off.back_ms.is_some_and(heard)
+            });
         }
     }
 
@@ -326,11 +403,15 @@ impl Copies {
         let now = self.clock.now_ms();
         let state = lock(&self.state);
         let channels = &state.channels;
-        if let Some(owner) = channels.owners.get(sense)
+        let owner = channels.owners.get(sense);
+        if let Some(owner) = owner
             && owner.machine != self.place.machine
         {
             return Some(Refusal::Has(owner.name()));
         }
-        (channels.unsure || channels.up.was_away(now)).then_some(Refusal::Unsure)
+        let up = &channels.up;
+        // A channel with no record is not this computer's to lose.
+        let was_off = owner.is_some() && up.was_off(sense, now);
+        (channels.unsure || up.was_away(now) || was_off).then_some(Refusal::Unsure)
     }
 }
