@@ -14,8 +14,9 @@ use ouro_core::{
     Trust,
 };
 use ouro_daemon::{
-    BackgroundScheduler, ControlConfig, ControlServer, Daemon, DaemonTurnRunner, MemoryTools,
-    SchedulerConfig, TurnRequest, build_sense_host, ensure_sense_token,
+    BackgroundScheduler, ControlConfig, ControlServer, Daemon, DaemonTurnRunner,
+    LaneExecutorRegistry, MemoryTools, SchedulerConfig, TurnRequest, build_sense_host,
+    ensure_sense_token,
 };
 use ouro_mind::LaneName;
 use ouro_mind::prompt::{TURN_CONTEXT_OPEN, turn_context_of};
@@ -43,6 +44,7 @@ const NOW: u64 = 1_796_893_200_000;
 const SAM_PHONE: &str = "+15550100001";
 const SAM_CHAT: &str = "chat-sam";
 const SAM_SESSION: &str = "imessage:chat-sam";
+const WRONG_NIGHT: &str = "oh no, tonight is my sister's birthday dinner";
 const PROMISE: &str = "I'll send you the draft tomorrow morning.";
 
 fn write(root: &Path, rel: &str, text: &str) {
@@ -304,6 +306,8 @@ struct SenseWorld {
     daemon: Arc<Daemon>,
     host: Host,
     model: Arc<ScriptedModel>,
+    /// What judges whether a message means that the work should wait.
+    inner: Arc<ScriptedModel>,
     gate: Arc<Gate>,
     tools: Arc<TripTools>,
     plugin: Option<SenseClient>,
@@ -323,6 +327,15 @@ impl SenseWorld {
         let daemon = Daemon::open(&root).unwrap().with_clock(clock);
         daemon.capture_test_telemetry();
         let daemon = Arc::new(daemon.with_extra_tools(tools.clone()));
+        let inner = Arc::new(ScriptedModel::new(Box::new(|req, _| {
+            let asked = req.messages.last().map(Message::text).unwrap_or_default();
+            Ok(says(match asked.contains(WRONG_NIGHT) {
+                true => "WAIT",
+                false => "GO_ON",
+            }))
+        })));
+        daemon
+            .set_lane_executors(LaneExecutorRegistry::new(model.clone()).with_inner(inner.clone()));
         let host = build_sense_host(
             Arc::clone(&daemon),
             model.clone(),
@@ -339,6 +352,7 @@ impl SenseWorld {
             daemon,
             host,
             model,
+            inner,
             gate,
             tools,
             plugin: Some(plugin),
@@ -1142,6 +1156,7 @@ fn what_an_older_versions_side_turn_did_can_still_be_read() {
     let gate = Arc::new(Gate::default());
     let daemon = Daemon::open(bundle(dir.path()))
         .unwrap()
+<<<<<<< ours
         .with_extra_tools(TripTools::new(&gate));
     let runner = DaemonTurnRunner::new(Arc::new(daemon), trip_model(), LaneName::Outward);
     gate.release();
@@ -1152,6 +1167,168 @@ fn what_an_older_versions_side_turn_did_can_still_be_read() {
     let did = runner.did_beside(&side, key);
     assert_eq!(did, Some(vec!["lookup {}".into(), "book {}".into()]));
     assert_eq!(runner.did_beside(&side, "side:imessage:k3"), None);
+=======
+        .with_tools(Box::new(trip));
+    let runner = DaemonTurnRunner::new(Arc::new(daemon), model.clone(), LaneName::Outward);
+    std::thread::scope(|scope| {
+        let busy = scope.spawn(|| {
+            let ask = from_sam(SAM_SESSION, Some("friend-sam"), "copy the photos over");
+            runner.run(&ask, &mut |_| {})
+        });
+        gate.wait_reached(1);
+        for (takes, tools) in [(false, vec!["lookup"]), (true, vec!["book", "lookup"])] {
+            let side = format!("{SAM_SESSION}#side");
+            let mut ask = from_sam(&side, Some("friend-sam"), "what time's the van?");
+            ask.clean_context = true;
+            let beside = Beside {
+                chat: SAM_SESSION.into(),
+                takes,
+                paused: None,
+            };
+            let reply = runner.run_beside(&ask, &beside);
+            assert!(matches!(reply, TurnReply::Text(text) if text == "At 15:40."));
+            let asked = model.requests().pop().unwrap();
+            let heard = asked.messages.last().map(own_words).unwrap_or_default();
+            assert!(
+                heard.contains(r#"last tool call: lookup {"disk":"photos"}"#),
+                "{heard}"
+            );
+            assert!(heard.contains("copy the photos over"), "{heard}");
+            let mut held: Vec<_> = asked.tools.iter().map(|t| t.name.as_str()).collect();
+            held.retain(|name| ["book", "lookup"].contains(name));
+            held.sort_unstable();
+            assert_eq!(held, tools);
+        }
+        gate.release();
+        assert!(matches!(busy.join().unwrap(), TurnReply::Text(_)));
+    });
+}
+
+#[test]
+fn a_side_turn_is_briefed_at_its_own_trust() {
+    for (trust, told) in [(Trust::Friend, false), (Trust::Family, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Gate::default());
+        let model = Arc::new(ScriptedModel::new(Box::new(|_, call| {
+            Ok(match call {
+                0 => vec![
+                    ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                        "t1",
+                        "lookup",
+                        json!({"disk": "photos"}),
+                    )),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ],
+                _ => says("Soon."),
+            })
+        })));
+        let trip = TripTools {
+            gate: Arc::clone(&gate),
+            ran: Mutex::default(),
+        };
+        let daemon = Daemon::open(bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(trip));
+        let runner = DaemonTurnRunner::new(Arc::new(daemon), model.clone(), LaneName::Outward);
+        std::thread::scope(|scope| {
+            let busy = scope.spawn(|| {
+                let ask = from_sam(SAM_SESSION, Some("friend-sam"), "copy the photos over");
+                runner.run(&ask, &mut |_| {})
+            });
+            gate.wait_reached(1);
+            let side = format!("{SAM_SESSION}#side");
+            let mut ask = from_sam(&side, None, "what time's the van?");
+            ask.clean_context = true;
+            (ask.sender.friend_trust, ask.sender.effective) = (trust, trust);
+            let beside = Beside {
+                chat: SAM_SESSION.into(),
+                takes: false,
+                paused: None,
+            };
+            runner.run_beside(&ask, &beside);
+            let asked = model.requests().pop().unwrap();
+            let heard = asked.messages.last().map(own_words).unwrap_or_default();
+            assert!(heard.contains("copy the photos over"), "{heard}");
+            assert_eq!(heard.contains("last tool call"), told, "{heard}");
+            assert_eq!(heard.contains(r#"{"disk""#), told, "{heard}");
+            gate.release();
+            busy.join().unwrap();
+        });
+    }
+}
+
+/// Sam's chat, busy with a lookup when he asks for a booking, which its side turn makes before it
+/// takes `then`. The chat's own turns book whatever they are asked to, unless they are told of a
+/// booking.
+fn after_a_side_turn_books(
+    then: impl Fn() -> Result<Vec<ModelEvent>, ModelError> + Send + Sync + 'static,
+) -> (SenseWorld, String) {
+    let clock = Arc::new(ManualClock::new(NOW));
+    let calls = |name: &str| {
+        vec![
+            ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                name,
+                name,
+                json!({"table": "for two"}),
+            )),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]
+    };
+    let model = ScriptedModel::new(Box::new(move |req, call| {
+        let beside = |m: &Message| own_words(m).contains("answering beside yourself");
+        let read: Vec<String> = req.messages.iter().map(own_words).collect();
+        let read = read.join("\n");
+        match req.messages.iter().any(beside) {
+            true if req.messages.last().is_some_and(beside) => Ok(calls("book")),
+            true => then(),
+            false if call == 0 => Ok(calls("lookup")),
+            false if read.contains("and book it") && !read.contains("book {") => Ok(calls("book")),
+            false => Ok(vec![
+                ModelEvent::TextDelta("NO_REPLY".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]),
+        }
+    }));
+    let w = SenseWorld::with(Arc::new(model), clock.clone());
+    w.sam_writes("k1", "find somewhere to eat");
+    w.gate.wait_reached(1);
+    clock.advance(1_000);
+    w.host
+        .send_proactive("imessage", SAM_CHAT, "Looking now.", "w1")
+        .unwrap();
+    clock.advance(1_000);
+    w.sam_writes("k2", "and book it for two");
+    clock.advance(46_000);
+    wait_for("the side turn's end", || {
+        events(&w.daemon, "sense_host", "side_turn").len() == 1
+    });
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let asked = w.model.requests().pop().unwrap();
+    let read: Vec<String> = asked.messages.iter().map(own_words).collect();
+    (w, read.join("\n"))
+}
+
+/// A side turn books something and then its model fails. The busy turn takes the message back, and
+/// knows of the booking before it could book again.
+#[test]
+fn a_busy_turn_is_told_what_its_failed_side_turn_already_did() {
+    let (w, read) = after_a_side_turn_books(|| Err(ModelError::Refused("it breaks here".into())));
+    assert!(read.contains("and book it for two"), "{read}");
+    assert!(read.contains(r#"book {"table":"for two"}"#), "{read}");
+    assert_eq!(w.tools.ran(), ["book", "lookup"]);
+}
+
+/// The side turn did all he asked and said so: his message comes back with that, and nothing is
+/// booked or said again.
+#[test]
+fn what_a_side_turn_finished_is_not_done_again() {
+    let (w, read) = after_a_side_turn_books(|| Ok(says("Booked for two.")));
+    assert!(read.contains(r#"It told them "Booked for two.""#), "{read}");
+    assert_eq!(w.tools.ran(), ["book", "lookup"]);
+    let got: Vec<String> = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
+    assert_eq!(got, ["Looking now.", "Booked for two."]);
+>>>>>>> theirs
 }
 
 const TRAIN: &str = "Your train is at 9, from platform 2.";
@@ -1831,4 +2008,86 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
         let in_doubt = woken.filter(|task| task.id.starts_with(IN_DOUBT));
         assert_eq!(in_doubt.count(), 3);
     }
+}
+
+/// Sam's turn looks something up and has decided to book it. He says `hold`, then `then`, and his
+/// side turn does `what` with the held turn. Answers what ran, once all is quiet.
+fn after_sam_says(hold: &str, then: &'static str, what: &'static str) -> Vec<String> {
+    let call = |name: &str, input: Value| {
+        ModelEvent::Block(ouro_core::ContentBlock::tool_use(name, name, input))
+    };
+    let model = ScriptedModel::new(Box::new(move |req, nth| {
+        let beside = |m: &Message| own_words(m).contains("answering beside yourself");
+        let read: Vec<String> = req.messages.iter().map(own_words).collect();
+        let read = read.join("\n");
+        let booked = format!("{:?}", req.messages).contains("book done");
+        let holds = req.tools.iter().any(|tool| tool.name == "paused_work");
+        Ok(match req.messages.last().is_some_and(beside) {
+            true if !holds => says("Nothing is on hold."),
+            true if read.contains(then) => vec![
+                call("paused_work", json!({"do": what})),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
+            true => says("On hold."),
+            false if req.messages.iter().any(beside) => says("Done."),
+            false if nth == 0 => vec![
+                call("lookup", json!({})),
+                call("book", json!({"table": "for two"})),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
+            // What he wrote meanwhile puts a decided booking back to the turn, which reads it all.
+            false if what == "carry_on" && !booked => vec![
+                call("book", json!({"table": "for two"})),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
+            false => says("NO_REPLY"),
+        })
+    }));
+    let w = SenseWorld::with(Arc::new(model), Arc::new(ManualClock::new(NOW)));
+    w.sam_writes("k1", "find a table for tonight and book it");
+    w.gate.wait_reached(1);
+    w.sam_writes("k2", hold);
+    let said = |text: &str| {
+        let sent = w.outbox.sent.lock().unwrap();
+        sent.iter().any(|(_, said)| said == text)
+    };
+    wait_for("word that it is on hold", || said("On hold."));
+    // The lookup ends by itself, and nothing starts after it.
+    w.gate.release();
+    wait_for("the lookup's end", || w.tools.ran() == ["lookup"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(w.tools.ran(), ["lookup"]);
+    w.sam_writes("k3", then);
+    wait_for("word that it is done", || said("Done."));
+    assert!(w.host.wait_idle(WAIT));
+    let judged = w.inner.requests();
+    let judged = judged.iter().filter(|req| req.lane == "inner");
+    let judged: Vec<_> = judged.map(|req| req.messages[0].text()).collect();
+    if hold == WRONG_NIGHT {
+        assert_eq!(judged.len(), 1, "{judged:?}");
+        for told in ["find a table for tonight", "lookup", WRONG_NIGHT] {
+            assert!(judged[0].contains(told), "{}", judged[0]);
+        }
+    } else {
+        assert!(judged.is_empty(), "{judged:?}");
+    }
+    w.tools.ran()
+}
+
+#[test]
+fn what_was_paused_can_carry_on() {
+    let ran = after_sam_says("Hang on", "never mind, finish it", "carry_on");
+    assert_eq!(ran, ["lookup", "book"]);
+}
+
+#[test]
+fn what_was_paused_can_be_stopped() {
+    let ran = after_sam_says("Hang on", "cancel it, we're eating in", "stop");
+    assert_eq!(ran, ["lookup"]);
+}
+
+#[test]
+fn a_long_message_that_means_stop_pauses_it() {
+    let ran = after_sam_says(WRONG_NIGHT, "cancel it, we're eating in", "stop");
+    assert_eq!(ran, ["lookup"]);
 }

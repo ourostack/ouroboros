@@ -407,6 +407,13 @@ struct Turn {
     /// ([`Host::turn_spoke`]).
     spoken_through: usize,
     notes: ouro_core::SteerNotes,
+    /// Whether it is paused because the model took a message to mean that.
+    guessed: bool,
+    /// Whether that paused only what can't be undone, so its other work runs on.
+    partly: bool,
+    /// How many times the model was asked that, and the last of them it answered with no.
+    questions: u64,
+    ruled_out: u64,
     /// The message it opened with, without the rest of its quick burst (see [`Host::gather`]).
     opening: Job,
     /// Who hears each message it reads (see [`Host::said`]).
@@ -486,6 +493,10 @@ impl Turn {
             carries_on: false,
             talked_over: false,
             notes: Default::default(),
+            guessed: false,
+            partly: false,
+            questions: 0,
+            ruled_out: 0,
             opening: job.clone(),
             tell: None,
             left_out: None,
@@ -2795,26 +2806,57 @@ impl Host {
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let now = self.now();
         let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
+<<<<<<< ours
         let (start, joined) = {
+=======
+        let owed = (self.owes_a_word(&job, &ck)).then(|| (job.clone(), self.side_told(&job)));
+        // One that a side turn had was heard when it first came, and they may have said to go on
+        // since.
+        let new = (owed.as_ref().map(|(job, _)| job)).filter(|job| job.side_turn.is_none());
+        let word = new.and_then(|job| self.wait_word(job));
+        let params = word.map(|word| (word, job.params.clone()));
+        let unclear = new.filter(|_| word.is_none()).cloned();
+        let (start, joined, heard, came) = {
+>>>>>>> theirs
             let mut convs = lock(&self.inner.convs);
             let (conv, first) = match convs.entry(ck.clone()) {
                 Entry::Occupied(conv) => (conv.into_mut(), false),
                 Entry::Vacant(at) => (at.insert(Conv::new(&job, &ck, now)), true),
             };
+<<<<<<< ours
+=======
+            if let Some((owed, told)) = owed {
+                conv.owe(owed, told, now, &ck);
+            }
+            let heard = word.filter(|_| !first && conv.turn.same_voice(&job, &ck));
+            if let Some(word) = heard {
+                conv.turn.hear(word);
+            }
+            let came = conv.came_during();
+>>>>>>> theirs
             match first {
-                true => (Some(job), 0),
-                false => (None, conv.admit(job, &ck)),
+                true => (Some(job), 0, false, came),
+                false => (None, conv.admit(job, &ck), heard.is_some(), came),
             }
         };
+        if let Some((word, p)) = params {
+            self.tell_jobs(word, heard, &p, &ck);
+        }
         self.emit_steered(&transport, joined);
         let host = self.clone();
         let Some(job) = start else {
+            if let Some(job) = unclear.clone().filter(|_| unread.is_none()) {
+                self.ask_whether_to_wait(job, came.clone(), ck.clone());
+            }
             // It joins once its files are read; if the turn ends first, its own turn uses them.
             if let Some(job) = unread {
                 std::thread::spawn(move || {
                     host.read_files(&job);
                     let joined = (lock(&host.inner.convs).get_mut(&ck)).map_or(0, |c| c.join(&ck));
                     host.emit_steered(&transport, joined);
+                    if let Some(job) = unclear {
+                        host.ask_whether_to_wait(job, came, ck);
+                    }
                 });
             }
             return;

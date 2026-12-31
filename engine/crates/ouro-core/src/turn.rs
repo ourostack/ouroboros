@@ -26,7 +26,7 @@ use crate::policy::{
 };
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use crate::waiting::{NOT_SENT, Wait, Waiting};
+use crate::waiting::{HELD_ANSWER, NOT_SENT, Wait, Waiting};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -485,7 +485,7 @@ pub fn is_os_pid_alive(pid: u32) -> bool {
                     return true;
                 };
                 let state = stat[end + 1..].split_whitespace().next();
-                !matches!(state, Some("Z"))
+                !matches!(state, Some("Z" | "X"))
             }
             Err(_) => !std::path::Path::new("/proc/self/stat").exists(),
         }
@@ -5929,11 +5929,13 @@ fn drive(
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
         }
+        deps.cancel.hold_while_paused();
         if deps.cancel.is_cancelled() {
             return Ok(TurnOutcome::Cancelled);
         }
         let now_ms = deps.clock.now_ms();
-        if cfg.deadline_ms.is_some_and(|d| now_ms >= d) {
+        let paused_ms = deps.cancel.paused_for().as_millis() as u64;
+        if (cfg.deadline_ms).is_some_and(|d| now_ms >= d.saturating_add(paused_ms)) {
             return Ok(TurnOutcome::TimedOut { usage: *usage });
         }
         if cfg
@@ -5981,7 +5983,12 @@ fn drive(
         };
 
         let mut system = cfg.system.clone();
-        if let Some(bounds) = format_bound_orientation(cfg, breaker.steps(), usage, now_ms) {
+        if let Some(bounds) = format_bound_orientation(
+            cfg,
+            breaker.steps(),
+            usage,
+            now_ms.saturating_sub(paused_ms),
+        ) {
             append_uncached_system_note(&mut system, bounds);
         }
 
@@ -6234,10 +6241,28 @@ fn drive(
                 }
                 continue;
             }
+            // They told it to wait while it wrote this. What they wrote may change it.
+            deps.cancel.hold_while_paused();
+            if deps.cancel.is_cancelled() {
+                return Ok(TurnOutcome::Cancelled);
+            }
+            let shown =
+                dctx.observer.on_delta.is_some() && cfg.waiting.as_ref().is_none_or(|w| w.streams);
+            let silent = crate::is_silent_reply(&text);
+            if deps.cancel.held_unread() && !shown && steps_left && !silent {
+                history.extend([message, Message::user_text(HELD_ANSWER)]);
+                commit_step(
+                    history,
+                    dctx.observer,
+                    dctx.commit_history,
+                    dctx.ownership_fence,
+                )?;
+                continue;
+            }
             // Hand an unsent answer back, unless that is what it was just answering.
             let answered = mid_reply(history).1.last();
             let handed_back = answered.is_some_and(|m| m.text() == NOT_SENT);
-            if wrote && !handed_back && steps_left && !crate::is_silent_reply(&text) {
+            if wrote && !handed_back && steps_left && !silent {
                 history.extend([message, Message::user_text(NOT_SENT)]);
                 deps.telemetry
                     .emit(event(deps, cfg, "final_text_handed_back", Level::Info));
@@ -6597,6 +6622,8 @@ fn skipped(calls: &[ToolCall], from: usize, results: &mut Vec<ContentBlock>, why
 /// A call after its pre-tool hook and the policy check.
 struct Prepared {
     call: ToolCall,
+    /// Whether what it does may be there for good.
+    cannot_undo: bool,
     /// `Ok(approved)` runs the call; `Err` settles it with that error and runs nothing.
     action: Result<bool, String>,
     /// Context the pre-tool hooks added, delivered with the call's result.
@@ -6619,6 +6646,7 @@ fn preflight(
     if let Some(why) = cut_off_call(&original.input) {
         return Gate::Ready(Prepared {
             call: original.clone(),
+            cannot_undo: false,
             action: Err(why),
             context: Vec::new(),
         });
@@ -6632,6 +6660,7 @@ fn preflight(
     if let Some(reason) = pre.blocked {
         return Gate::Ready(Prepared {
             call,
+            cannot_undo: false,
             action: Err(format!("blocked by hook: {reason}")),
             context,
         });
@@ -6652,9 +6681,15 @@ fn preflight(
     };
     Gate::Ready(Prepared {
         call,
+        cannot_undo: cannot_undo(desc),
         action,
         context,
     })
+}
+
+/// Whether a call to the tool `desc` may do what can't be undone, as one nothing describes may.
+fn cannot_undo(desc: Option<&ToolDescriptor>) -> bool {
+    desc.is_none_or(ToolDescriptor::cannot_undo)
 }
 
 /// Runs a group's calls and returns one entry per member, in order: concurrently when more
@@ -6697,7 +6732,15 @@ fn execute_group(
                         .map(|c| c.action_key(&member.call.name, &member.call.input)),
                     ..base.clone()
                 };
-                cancel.beat();
+                let under_way = cancel.in_tool(&member.call, member.cannot_undo);
+                cancel.hold_while_paused();
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                if cancel.call_stopped() {
+                    let why = "not run: they stopped it before it started";
+                    return Ok(Some(ToolOutcome::error(why)));
+                }
                 let work = || tools.execute_cancellable(&member.call, &ctx, cancel);
                 let out = if *approved {
                     // Its panic fails the turn, and the replay says nobody knows what it did.
@@ -6710,7 +6753,7 @@ fn execute_group(
                         ))
                     })
                 };
-                cancel.beat();
+                drop(under_way);
                 Ok(Some(out))
             }
         }
@@ -6903,6 +6946,7 @@ fn process_calls(
     let mut forced_disposition: Option<ApprovalDisposition> = None;
     let mut i = start;
     while i < calls.len() {
+        deps.cancel.hold_while_paused();
         if let Some(fence) = ownership_fence
             && let Err(err) = fence.verify_still_owner()
         {
@@ -6943,12 +6987,14 @@ fn process_calls(
             } else {
                 Err("denied by the approver".to_string())
             };
+            let desc = descriptors.iter().find(|d| d.name == call.name);
             group.push(Prepared {
+                cannot_undo: cannot_undo(desc),
                 call,
                 action,
                 context: Vec::new(),
             });
-        } else if is_read(&calls[i].name) {
+        } else if is_read(&calls[i].name) && !deps.cancel.held_unread() {
             while let Some(next) = calls.get(i + group.len()) {
                 let alone = is_rest(next) && !group.is_empty();
                 if group.len() >= width || !is_read(&next.name) || alone {
@@ -6964,8 +7010,9 @@ fn process_calls(
             }
         } else {
             let tool = descriptors.iter().find(|d| d.name == calls[i].name);
+            let held = deps.cancel.held_unread();
             let yielding = tool.filter(|d| {
-                d.yields_to_guidance(&calls[i].input) && deps.cancel.has_steering()
+                held || d.yields_to_guidance(&calls[i].input) && deps.cancel.has_steering()
                     || d.yields_to_warning(&calls[i].input) && deps.cancel.holds_changes()
             });
             if let Some(tool) = yielding {

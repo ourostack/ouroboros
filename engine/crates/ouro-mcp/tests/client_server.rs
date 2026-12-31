@@ -73,7 +73,10 @@ fn executor_maps_names_effects_and_errors() {
         |d: &[ouro_core::ToolDescriptor], n: &str| d.iter().find(|t| t.name == n).cloned().unwrap();
     let d = exec.descriptors();
     assert_eq!(by_name(&d, "mcp__My_Srv__echo").effect, Effect::Read);
-    assert_eq!(by_name(&d, "mcp__My_Srv__save").effect, Effect::Write);
+    assert!(!by_name(&d, "mcp__My_Srv__echo").cannot_undo());
+    let save = by_name(&d, "mcp__My_Srv__save");
+    assert_eq!(save.effect, Effect::Write);
+    assert!(save.cannot_undo());
     let wipe = by_name(&d, "mcp__My_Srv__wipe");
     assert_eq!(wipe.effect, Effect::Consequential);
     assert!(wipe.confirm);

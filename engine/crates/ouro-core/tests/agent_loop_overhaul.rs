@@ -1103,6 +1103,84 @@ fn a_persons_message_still_skips_them() {
 }
 
 #[test]
+fn a_stop_while_the_model_thinks_keeps_what_it_decides_from_running() {
+    let read = ("w1", "read", json!({"tag": "it"}));
+    let write = ("w1", "write_note", json!({}));
+    // Even a read: what looks like one may start a sub-agent.
+    for (paused, call) in [(false, &write), (true, &write), (true, &read)] {
+        let model = Scripted::new(vec![calls(std::slice::from_ref(call)), say("ok")]);
+        let rig = Rig::new(model.on_request(move |nth, turn| {
+            if nth == 1 && paused {
+                turn.pause();
+            }
+            if nth == 1 {
+                turn.steer("stop");
+                turn.carry_on();
+            }
+        }));
+        let mut history = Vec::new();
+        rig.run(&cfg(), &mut history);
+        assert_eq!(rig.tools.started("w1"), !paused);
+        assert_eq!(rig.model.requests().len(), 2);
+    }
+}
+
+#[test]
+fn an_answer_they_stopped_waits_until_what_they_wrote_is_read() {
+    let model = Scripted::new(vec![say("It leaves at two."), say("Never mind, then.")]);
+    let rig = Rig::new(model.on_request(|nth, turn| {
+        if nth == 1 {
+            turn.pause();
+            turn.steer("stop");
+            turn.carry_on();
+        }
+    }));
+    let mut history = Vec::new();
+    let out = rig.run(&cfg(), &mut history);
+    assert!(
+        matches!(out, TurnOutcome::Completed { ref text, .. } if text == "Never mind, then."),
+        "{out:?}"
+    );
+    let read = rig.model.requests()[1].messages.last().map(texts).unwrap();
+    assert!(read[0].starts_with("[Not sent"), "{read:?}");
+    assert_eq!(read[1], "stop");
+}
+
+#[test]
+fn an_empty_answer_is_not_handed_back() {
+    let model = Scripted::new(vec![say(ouro_core::SILENT_REPLY), say("again")]);
+    let rig = Rig::new(model.on_request(|_, turn| {
+        turn.pause();
+        turn.steer("wait");
+        turn.carry_on();
+    }));
+    let mut history = Vec::new();
+    rig.run(&cfg(), &mut history);
+    assert_eq!(rig.model.requests().len(), 1);
+}
+
+#[test]
+fn a_pause_they_ended_changes_nothing_later() {
+    let model = Scripted::new(vec![
+        calls(&[("w1", "write_note", json!({}))]),
+        calls(&[("w2", "write_note", json!({}))]),
+        say("ok"),
+    ]);
+    let rig = Rig::new(model.on_request(|nth, turn| match nth {
+        1 => {
+            turn.pause();
+            turn.steer("wait");
+            turn.carry_on();
+        }
+        2 => turn.steer("and get milk"),
+        _ => {}
+    }));
+    let mut history = Vec::new();
+    rig.run(&cfg(), &mut history);
+    assert!(!rig.tools.started("w1") && rig.tools.started("w2"));
+}
+
+#[test]
 fn an_urgent_note_skips_them_too() {
     let note = json!({"text": "wrong account", "urgent": true});
     let (ran, read) = deploying_when(("t1", "tap", note));
@@ -2293,6 +2371,37 @@ fn a_wait_names_its_limit_once_and_grows_with_the_childs_steps() {
         assert!(spawner.beats(&handle) >= steps && turn.beats() >= before);
     });
     assert_eq!(turn.progress().call, 0, "the wait is over");
+}
+
+#[test]
+fn a_sub_agent_being_started_as_they_say_wait_is_held_too() {
+    struct Slow(CancelToken, Mutex<Vec<bool>>);
+    impl SubagentSpawner for Slow {
+        fn spawn(&self, _: SubagentSpec, _: &ToolContext) -> Result<SubagentHandle, SpawnError> {
+            self.0.pause();
+            Ok(SubagentHandle { id: "only".into() })
+        }
+        fn status(&self, _: &SubagentHandle) -> Option<SubagentResult> {
+            None
+        }
+        fn cancel(&self, _: &SubagentHandle) -> bool {
+            false
+        }
+        fn hold(&self, _: &SubagentHandle, held: bool) {
+            self.1.lock().unwrap().push(held);
+        }
+    }
+    let turn = CancelToken::new();
+    let spawner = Arc::new(Slow(turn.clone(), Mutex::default()));
+    let tools = SubagentTools::new(Arc::new(Lab::new(turn.clone())), spawner.clone());
+    let call = ToolCall {
+        id: "s1".into(),
+        name: "subagent_spawn".into(),
+        input: json!({"task": "look around"}),
+    };
+    let out = tools.execute_cancellable(&call, &parent(), &turn);
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(*spawner.1.lock().unwrap(), [true]);
 }
 
 #[test]

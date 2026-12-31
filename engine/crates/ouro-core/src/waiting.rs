@@ -11,6 +11,9 @@
 use crate::exec::ToolCall;
 use serde::{Deserialize, Serialize};
 
+/// What the model is told of an answer that was still to go when they told it to wait.
+pub const HELD_ANSWER: &str = "[Not sent: they told you to wait before it went. Read what they wrote, then answer again if they still want it.]";
+
 /// What the model is told when it ends with text in a chat it already wrote to with
 /// `send_message`.
 pub const NOT_SENT: &str = "[Not sent: you already wrote to this chat with send_message this turn, so only send_message reaches it. If that text says anything they don't have yet, send that part, then call rest.]";

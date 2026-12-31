@@ -14,9 +14,15 @@
 
 use crate::friends_living::{self, ToldSoFar};
 use crate::hands::outbound_record::{Sent, sent_text};
+use crate::hands::tools::child_registry::ChildRegistry;
 use crate::proprioception::receipts;
+<<<<<<< ours
 use crate::recent_exchange::calls_of;
 use crate::{Daemon, TurnRequest};
+=======
+use crate::recent_exchange::{calls_of, last_tool, recent_exchange};
+use crate::{Daemon, TurnRequest, wait_check};
+>>>>>>> theirs
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
@@ -28,8 +34,14 @@ use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{Handed, IN_DOUBT};
 use ouro_sense_host::runner::{
+<<<<<<< ours
     ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, OmissionBatcher, ReplyTo,
     ResumeReply, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
+=======
+    ApprovalDecision, ApprovalPrompt, Beside, FrictionNote, Hold, Omission, OmissionBatcher,
+    ReplyTo, ResumeReply, Running, RunningJob, TurnReply, TurnRequest as SenseTurnRequest,
+    TurnRunner, Wait,
+>>>>>>> theirs
 };
 pub use ouro_sense_host::transcribe::{Transcriber, Whisper};
 use serde_json::{Value, json};
@@ -530,6 +542,72 @@ impl TurnRunner for DaemonTurnRunner {
         self.answer(self.turn(req), key, req, on_delta)
     }
 
+<<<<<<< ours
+=======
+    fn run_beside(&self, req: &SenseTurnRequest, beside: &Beside) -> TurnReply {
+        let mut turn = self.turn(req);
+        let chat = self.daemon.canonical_session(&beside.chat);
+        let now = self.daemon.clock().now_ms();
+        let so_far = recent_exchange(&self.daemon, &chat, turn.trust, now);
+        let tool = last_tool(&self.daemon, &chat, turn.trust)
+            .map(|tool| format!("That turn's last tool call: {tool}.\n"));
+        turn.message = format!("{}\n{}{so_far}", req.text, tool.unwrap_or_default());
+        turn.beside = Some(beside.takes);
+        turn.paused = beside.paused.clone().map(|token| (chat.to_string(), token));
+        // The key its history is saved under, by which its deliveries are found if it fails.
+        let key = turn.inbound_key.clone();
+        let key = key.unwrap_or_else(|| format!("sense:{}", random_hex(&OsRng, 12)));
+        self.answer(turn, &key, req, &mut |_| {})
+    }
+
+    fn jobs(&self, session: &str) -> Vec<RunningJob> {
+        let session = self.daemon.canonical_session(session);
+        let store = self.daemon.arc_store();
+        store.map_or_else(
+            |_| Vec::new(),
+            |store| ChildRegistry::for_store(&store).running(&session),
+        )
+    }
+
+    fn should_wait(&self, running: &Running) -> Wait {
+        let clock = self.daemon.clock();
+        let began = clock.now_ms();
+        let answer = match self.daemon.inner_model() {
+            Some((model, executor)) => wait_check::ask(executor.as_ref(), &model, running)
+                .map_err(|why| format!("the agent's inner lane failed: {why}")),
+            None => Err("the agent's model is not ready yet".into()),
+        };
+        let now = clock.now_ms();
+        let level = if answer.is_ok() {
+            Level::Info
+        } else {
+            Level::Warn
+        };
+        let mut event = TelemetryEvent::new("daemon", "wait_check", level, now)
+            .attr("took_ms", now.saturating_sub(began));
+        if let Err(why) = &answer {
+            event = event.attr("error", why.clone());
+        }
+        let answer = answer.unwrap_or(Wait::Unsure);
+        let sink = self.daemon.telemetry_sink();
+        sink.emit(event.attr("answer", format!("{answer:?}").to_lowercase()));
+        answer
+    }
+
+    fn pause_jobs(&self, session: &str, which: Hold) -> bool {
+        let session = self.daemon.canonical_session(session);
+        let store = self.daemon.arc_store();
+        store.is_ok_and(|store| ChildRegistry::for_store(&store).pause(&session, which))
+    }
+
+    fn carry_on_jobs(&self, session: &str) {
+        let session = self.daemon.canonical_session(session);
+        if let Ok(store) = self.daemon.arc_store() {
+            ChildRegistry::for_store(&store).carry_on(&session);
+        }
+    }
+
+>>>>>>> theirs
     fn did_beside(&self, session: &str, key: &str) -> Option<Vec<String>> {
         calls_of(&self.daemon, &self.daemon.canonical_session(session), key)
     }

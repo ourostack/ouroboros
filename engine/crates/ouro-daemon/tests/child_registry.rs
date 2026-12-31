@@ -11,7 +11,9 @@ use ouro_core::{
     ModelStream, Role, StopReason, Usage,
 };
 use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
-use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use ouro_daemon::{Daemon, DaemonTurnRunner, SyntheticModel, TurnRequest};
+use ouro_mind::LaneName;
+use ouro_sense_host::runner::{Hold, TurnRunner};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -569,4 +571,45 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
         "{waited}"
     );
     assert_eq!(waited["evidence_refs"], json!([]), "{waited}");
+}
+
+#[test]
+fn only_the_sub_agents_of_the_chat_that_said_wait_are_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Arc::new(Daemon::open(synthetic_bundle(dir.path())).unwrap());
+    let (gate, model) = gated_model();
+    let theirs = spawn_child(&daemon, &model, "chat-1", "HOLD: draft the long report");
+    let other = spawn_child(&daemon, &model, "chat-2", "HOLD: count the open loops");
+    gate.wait_until_holding(2);
+    let runner = DaemonTurnRunner::new(Arc::clone(&daemon), Arc::clone(&model), LaneName::Outward);
+    let work = |session: &str, input: Value| {
+        call(&daemon, &model, session, "paused_work", input).to_string()
+    };
+
+    let running = |session: &str| {
+        let jobs = runner.jobs(session).into_iter();
+        jobs.map(|job| job.task).collect::<Vec<_>>()
+    };
+    assert_eq!(running("chat-1"), ["HOLD: draft the long report"]);
+
+    assert!(!runner.pause_jobs("chat-3", Hold::All));
+    // It does nothing now that can't be undone.
+    assert!(!runner.pause_jobs("chat-1", Hold::CannotUndo));
+    assert!(runner.pause_jobs("chat-1", Hold::All));
+    assert!(running("chat-1").is_empty());
+    let elsewhere = work("chat-2", json!({"do": "stop"}));
+    assert!(!elsewhere.contains("Stopped"), "{elsewhere}");
+    let on = work("chat-1", json!({"do": "carry_on", "job": theirs}));
+    assert!(on.contains(&format!("Carrying on: {theirs}")), "{on}");
+
+    assert!(runner.pause_jobs("chat-1", Hold::All));
+    let off = work("chat-1", json!({"do": "stop"}));
+    assert!(off.contains(&format!("Stopped: {theirs}")), "{off}");
+    let ended = |session: &str, id: &str| {
+        let wait = json!({"id": id, "timeout_ms": 120_000});
+        call(&daemon, &model, session, "subagent_wait", wait)["status"].clone()
+    };
+    assert_eq!(ended("chat-1", &theirs), "cancelled");
+    gate.open();
+    assert_eq!(ended("chat-2", &other), "completed");
 }

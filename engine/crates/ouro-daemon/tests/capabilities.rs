@@ -473,6 +473,7 @@ fn mcp_tool_effect_classification_and_per_server_require_approval() {
         (browser_unannotated.effect, browser_unannotated.confirm),
         (Effect::Write, false)
     );
+    assert!(browser_unannotated.cannot_undo() && !browser_health.cannot_undo());
 
     let payments_tabs = by_name("mcp__payments__browser_tabs");
     assert_eq!(
@@ -944,6 +945,12 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
             "missing tool `{expected}` in {names:?}"
         );
     }
+
+    // A message that may or may not mean "wait" holds these.
+    let for_good = descs.iter().filter(|d| d.cannot_undo());
+    let for_good: Vec<&str> = for_good.map(|d| d.name.as_str()).collect();
+    assert!(for_good.contains(&"send_message") && for_good.contains(&"shell"));
+    assert!(!for_good.contains(&"write_file") && !for_good.contains(&"read_file"));
 
     const MAX_DESCRIPTION_CHARS: usize = 600;
     let banned_allcaps = [

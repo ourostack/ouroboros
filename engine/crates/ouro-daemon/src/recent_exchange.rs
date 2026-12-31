@@ -283,7 +283,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
             })
             .collect();
         let mut words = text.join(" ");
-        if let Some(steer) = words.strip_prefix(ouro_core::waiting::NOT_SENT) {
+        if let Some(steer) = ouro_core::waiting::after_unsent(&words) {
             // The text before it reached no one.
             out.pop();
             words = steer.trim().into();
@@ -475,7 +475,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, r
     let handed_back = |m: &Message| {
         m.content.iter().any(|b| {
             matches!(b, ContentBlock::Text { text, .. }
-                if text.starts_with(ouro_core::waiting::NOT_SENT))
+                if ouro_core::waiting::after_unsent(text).is_some())
         })
     };
     let back: Vec<bool> = (1..=turn.len())
@@ -512,7 +512,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, r
                 ContentBlock::Text { text, .. } if sends.holds(text) => true,
                 ContentBlock::Text { text, .. } if !harness_wrote(text) => {
                     *text = without_notes(spoken(text));
-                    !text.trim().is_empty() && !text.starts_with(ouro_core::waiting::NOT_SENT)
+                    !text.trim().is_empty() && ouro_core::waiting::after_unsent(text).is_none()
                 }
                 ContentBlock::Media { .. } => true,
                 ContentBlock::ToolResult { .. } => retry,
@@ -933,6 +933,25 @@ mod tests {
     }
 
     #[test]
+    fn neither_was_an_answer_they_held() {
+        let history = vec![
+            inbound("Ari", t0(), "When is it?"),
+            Message::assistant_text("At 4."),
+            Message::user_text(ouro_core::waiting::HELD_ANSWER),
+            Message::user_text("wait"),
+        ];
+        let text = render_recent_exchange("teams:c", &history, t0());
+        assert!(
+            text.contains("When is it?") && text.contains("wait"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("At 4.") && !text.contains("Not sent"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn says_so_when_nothing_has_been_said() {
         assert_eq!(
             render_recent_exchange("teams:c", &[], t0()),
@@ -1324,6 +1343,19 @@ mod tests {
                 "{sent}"
             );
         }
+    }
+
+    #[test]
+    fn a_guest_hears_no_answer_that_was_held() {
+        let mut history = turn("Family (saved)", "Apples?", None);
+        history.push(Message::user_text(ouro_core::waiting::HELD_ANSWER));
+        history.push(Message::assistant_text("Pears, then."));
+        let (_, sent) = heard(Trust::Friend, &history);
+        assert!(sent.contains("Pears, then."), "{sent}");
+        assert!(
+            !sent.contains("LAST WORDS") && !sent.contains("Not sent"),
+            "{sent}"
+        );
     }
 
     #[test]

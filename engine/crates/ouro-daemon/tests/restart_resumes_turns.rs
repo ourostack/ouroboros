@@ -1607,6 +1607,69 @@ fn ours(root: &Path) -> Vec<[String; 3]> {
     kept_of(root, |e| e["from"] == "agent" && e["type"] == "message")
 }
 
+<<<<<<< ours
+=======
+/// A side turn's steps aren't told as they are saved, so friends hears what it sent once it ends.
+/// One that failed was looked for under a key it wasn't saved under (ouroboros#3603).
+#[test]
+fn friends_hears_what_a_side_turn_delivered_before_it_stopped_or_failed() {
+    let fails = ModelError::Invalid("not supported".into());
+    for (how, end) in [("stopped", Ok(REPLY)), ("failed", Err(fails))] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = chat_bundle(dir.path());
+        let _heard = listened(&root);
+        let model = Script::new(vec![some_sends()], end);
+        let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let (daemon, host, sense, _outbox, _) =
+            connected(&root, Arc::new(Stuck(None)), Arc::clone(&brain), NOON);
+        let runner = DaemonTurnRunner::new(daemon, brain, LaneName::Outward);
+        let asked = SenseTurnRequest {
+            session_id: "imessage:sam#side".into(),
+            text: "note it".into(),
+            sender: BoundSender {
+                transport: "imessage".into(),
+                external_id: SAM.into(),
+                friend_id: Some("sam".into()),
+                display_name: Some("Sam".into()),
+                friend_trust: Trust::Family,
+                ceiling: Trust::Family,
+                effective: Trust::Family,
+            },
+            attempt: 1,
+            cancel: CancelToken::new(),
+            media: Vec::new(),
+            group: None,
+            reply_to: Some(ReplyTo {
+                sense: "imessage".into(),
+                conversation_id: "sam".into(),
+                message_id: Some("m1".into()),
+                in_reply_to: None,
+            }),
+            clean_context: true,
+            inbound_key: Some(format!("side:{CHAT}")),
+        };
+        let beside = Beside {
+            chat: "imessage:sam".into(),
+            takes: true,
+            paused: None,
+        };
+        std::thread::scope(|scope| {
+            let ran = scope.spawn(|| runner.run_beside(&asked, &beside));
+            until(how, &root, || model.asked.load(Ordering::SeqCst) == 2);
+            assert_eq!(ours(&root), [[""; 3]; 0], "{how}");
+            if how == "stopped" {
+                asked.cancel.cancel();
+            }
+            model.let_on(usize::MAX);
+            ran.join().unwrap();
+        });
+        assert_eq!(ours(&root), [answered()], "{how}");
+        sense.shutdown();
+        host.shutdown();
+    }
+}
+
+>>>>>>> theirs
 /// friends counted a turn's last words as said before they were sent, so a message whose answer
 /// never arrived was no longer owed one (ouroboros#4314).
 #[test]

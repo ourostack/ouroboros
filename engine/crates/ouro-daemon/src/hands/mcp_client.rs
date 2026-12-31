@@ -3040,7 +3040,11 @@ impl ToolExecutor for McpClientTools {
                 .with_effect(effect, confirm)
                 .refusing_guests();
                 listed.in_chat = tool.only_records();
-                out.push(listed);
+                // Its server doesn't say whether what it changes can be changed back.
+                out.push(match effect {
+                    Effect::Read => listed,
+                    _ => listed.lasting(),
+                });
             }
         }
         out

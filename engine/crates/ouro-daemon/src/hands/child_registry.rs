@@ -26,6 +26,7 @@ use ouro_core::{
     CancelToken, OsRng, SubagentResult, SubagentState, SubagentStatus, Usage, random_hex,
 };
 use ouro_sandbox::{ProcInfo, inspect_process};
+use ouro_sense_host::runner::{Hold, RunningJob, cannot_undo};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -171,6 +172,12 @@ struct Child {
     result: Option<SubagentResult>,
     /// Whether `result` is saved too, so the entry can go and the store answer for it.
     saved: bool,
+}
+
+impl Child {
+    fn runs_for(&self, session: &str) -> bool {
+        self.result.is_none() && self.session == session
+    }
 }
 
 /// One bundle's sub-agents: the ones this process runs, and the records of all of them.
@@ -345,6 +352,71 @@ impl ChildRegistry {
             id
         });
         stopped.collect()
+    }
+
+    /// Holds the children of `session` that run here, all or just `which`. Whether any is held
+    /// now.
+    pub(crate) fn pause(&self, session: &str, which: Hold) -> bool {
+        let children = self.lock();
+        let running = children.values().filter(|c| c.runs_for(session));
+        let held = running.filter(|c| which == Hold::All || cannot_undo(&c.cancel.under_way()));
+        held.map(|child| child.cancel.pause()).count() > 0
+    }
+
+    /// The children of `session` that run here and aren't held.
+    pub(crate) fn running(&self, session: &str) -> Vec<RunningJob> {
+        let children = self.lock();
+        let running = children.values().filter(|c| c.runs_for(session));
+        let running = running.filter(|c| !c.cancel.is_paused());
+        running
+            .map(|c| RunningJob {
+                task: c.record["task"].as_str().unwrap_or_default().to_string(),
+                calls: c.cancel.under_way(),
+            })
+            .collect()
+    }
+
+    /// Holds only child `id` of `session`, or lets it go on.
+    pub(crate) fn hold(&self, id: &str, session: &str, held: bool) {
+        let children = self.lock();
+        let Some(child) = children.get(id).filter(|c| c.runs_for(session)) else {
+            return;
+        };
+        match held {
+            true => child.cancel.pause(),
+            false => {
+                child.cancel.carry_on();
+            }
+        }
+    }
+
+    /// Lets the held children of `session` go on.
+    pub(crate) fn carry_on(&self, session: &str) {
+        let children = self.lock();
+        for child in children.values().filter(|c| c.runs_for(session)) {
+            if child.cancel.is_paused() {
+                child.cancel.carry_on();
+            }
+        }
+    }
+
+    /// Lets the held child `id` of `session` go on, unless `asked`, the turn that asks for it, was
+    /// cancelled first.
+    pub(crate) fn carry_on_unless(&self, id: &str, session: &str, asked: &CancelToken) -> bool {
+        let children = self.lock();
+        let child = children.get(id).filter(|c| c.runs_for(session));
+        child.is_some_and(|c| c.cancel.carry_on_unless(asked))
+    }
+
+    /// The held children of `session`, oldest first, each with what it was asked.
+    pub(crate) fn paused(&self, session: &str) -> Vec<(String, String)> {
+        let children = self.lock();
+        let held = children.iter();
+        let held = held.filter(|(_, c)| c.runs_for(session) && c.cancel.is_paused());
+        let task = |c: &Child| c.record["task"].as_str().unwrap_or_default().to_string();
+        let mut held: Vec<_> = held.map(|(id, c)| (id.clone(), task(c))).collect();
+        held.sort();
+        held
     }
 
     /// Cancels child `id` of `session` if it is still running here. True when the id names a
@@ -759,6 +831,27 @@ mod tests {
             .unwrap()
             .body["state"]
             .clone()
+    }
+
+    #[test]
+    fn a_child_doing_what_cant_be_undone_is_held_when_nobody_is_sure() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ChildRegistry::for_store(&store(dir.path()));
+        let start = |id: &str, cannot_undo: bool| {
+            let cancel = CancelToken::new();
+            registry.start(id, "s", cancel.clone(), json!({"id": id}));
+            let call = ouro_core::exec::ToolCall {
+                id: "t1".into(),
+                name: "a_tool".into(),
+                input: json!({}),
+            };
+            let under_way = cancel.in_tool(&call, cannot_undo);
+            (cancel, under_way)
+        };
+        let (reads, _reading) = start("sub-reads", false);
+        let (sends, _sending) = start("sub-sends", true);
+        assert!(registry.pause("s", Hold::CannotUndo));
+        assert!(sends.is_paused() && !reads.is_paused());
     }
 
     #[test]
