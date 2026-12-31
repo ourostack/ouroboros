@@ -1673,7 +1673,7 @@ mod tests {
         assert_eq!(
             e.message,
             "Only the first 1 of the text's 2 parts arrived. Part 2 of the text, which \
-             starts `word word word word word word`, didn't arrive: \
+             starts `word word word word word word word`, didn't arrive: \
              telegram sendMessage: Too Many Requests. `a.pdf` wasn't tried. Don't send again \
              what arrived."
         );
