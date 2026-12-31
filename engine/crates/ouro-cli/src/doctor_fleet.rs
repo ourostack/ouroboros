@@ -383,6 +383,9 @@ pub(crate) fn lines_of_outcome(m: &Member, outcome: &Value) -> Vec<Line> {
         )];
     }
     let mut lines = doctor_report::lines(data);
+    if let Some(line) = lines.first_mut() {
+        line.probed = data["probe"]["lanes"].is_array();
+    }
     let did = data["fix"]["did"].as_array().into_iter().flatten();
     lines.extend(did.filter_map(|d| Some(Line::green(REPAIRED, d.as_str()?))));
     if data.get("senses").is_none() {
@@ -537,7 +540,9 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
         return match ouro_daemon::Daemon::open(&root) {
             Ok(daemon) => {
                 let daemon = daemon.with_desk(home.map(Path::to_path_buf));
-                let data = doctor_report::report_in(home, &daemon, &m.agent, mode.probe);
+                let mut data = doctor_report::report_in(home, &daemon, &m.agent, mode.probe);
+                let scan = crate::doctor_fix::Scan::of(daemon.bundle().root());
+                crate::doctor_fix::add_findings(&mut data, &scan.diagnostics);
                 lines_of_outcome(m, &json!({"data": data}))
             }
             Err(e) => vec![red(

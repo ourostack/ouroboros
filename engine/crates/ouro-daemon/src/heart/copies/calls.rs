@@ -313,8 +313,8 @@ pub(super) struct Calls {
     makes: std::sync::OnceLock<std::sync::Weak<Daemon>>,
     /// Its own, since the notes clear theirs to say goodbye.
     stop: AtomicBool,
-    /// Held while git runs in the calls' repository.
-    git: Mutex<()>,
+    /// One read of this machine's answers serves every caller already waiting for it.
+    reading: Mutex<Option<Arc<AnswerRead>>>,
     /// The answers given since this daemon started and whether they were left, by the call's id
     /// and when it was left: one left again after its answer was dropped is answered again.
     answers: Mutex<HashMap<(String, u64), (Answer, bool)>>,
@@ -329,6 +329,12 @@ pub(super) struct Calls {
 
 /// A call's files, for as long as their folder is kept, and its input, which names them.
 type Files = (tempfile::TempDir, Value);
+
+#[derive(Default)]
+struct AnswerRead {
+    result: Mutex<Option<Result<Vec<Answer>, String>>>,
+    ready: Condvar,
+}
 
 impl Calls {
     pub(super) fn sending(&self, key: &str) -> bool {
@@ -354,6 +360,9 @@ impl Copies {
     /// Ends the waits for other machines' answers, and making their calls.
     pub(crate) fn stop_calls(&self) {
         self.calls.stop.store(true, Ordering::SeqCst);
+        if let Some(read) = lock(&self.calls.reading).as_ref() {
+            read.ready.notify_all();
+        }
     }
 
     /// Has `daemon` make the calls other copies leave for this machine.
@@ -473,8 +482,17 @@ impl Copies {
         // Only the one that lists it, when one does.
         let keeps = |p: &Peer| input["id"].as_str().is_some_and(|id| p.keeps(id));
         let kept = state.peers.values().filter(recent).any(keeps);
+        // Only the one `read_chat` was told to read from.
+        let from = input["from"]
+            .as_str()
+            .map(|from| from.trim().to_lowercase());
+        let from = from.filter(|from| tool == For::ReadChat && !from.is_empty());
+        let meant = |p: &Peer| {
+            let name = p.note.name.to_lowercase();
+            (from.as_ref()).is_none_or(|f| *f == name || f.ends_with(&format!(" on {name}")))
+        };
         let peers = state.peers.values().filter(recent);
-        for p in peers.filter(|p| !kept || keeps(p)) {
+        for p in peers.filter(|p| (!kept || keeps(p)) && meant(p)) {
             let name = &p.note.name;
             let has = p.note.answers.as_ref();
             if has.is_some_and(|tools| !tools.iter().any(|t| t == tool.tool())) {
@@ -1098,7 +1116,7 @@ impl Copies {
             if left.is_err() {
                 left = self.leave(&at, call);
             }
-            if let Some(said) = self.answer_to(call) {
+            if let Some(said) = self.answer_to_until(call, cancel) {
                 return End::Said(said);
             }
             let late = self.waited(call.left_ms, began);
@@ -1599,11 +1617,63 @@ impl Copies {
         None
     }
 
+    #[cfg(test)]
     fn answer_to(&self, call: &Call) -> Option<Result<String, NoReceipt>> {
-        let answers = self.fetch::<Answer>(&format!("{ANSWERS}{}/", self.place.machine));
-        let mut answers = answers?.into_iter();
+        self.answer_to_until(call, &CancelToken::new())
+    }
+
+    fn answer_to_until(
+        &self,
+        call: &Call,
+        cancel: &CancelToken,
+    ) -> Option<Result<String, NoReceipt>> {
+        if self.ends(cancel) {
+            return None;
+        }
+        let (read, first) = {
+            let mut reading = lock(&self.calls.reading);
+            match reading.as_ref() {
+                Some(read) => (Arc::clone(read), false),
+                None => {
+                    let read = Arc::new(AnswerRead::default());
+                    *reading = Some(Arc::clone(&read));
+                    (read, true)
+                }
+            }
+        };
+        if first {
+            // A caller's cancellation must not cancel the read shared by the other callers.
+            let result = self.fetch_result::<Answer>(&format!("{ANSWERS}{}/", self.place.machine));
+            if let Err(why) = &result {
+                self.log.emit(
+                    TelemetryEvent::new(
+                        "copies",
+                        "answer_read_failed",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("why", why.as_str()),
+                );
+            }
+            let mut reading = lock(&self.calls.reading);
+            let mut given = lock(&read.result);
+            *given = Some(result);
+            // Future readers start afresh; existing waiters keep this immutable result.
+            *reading = None;
+            read.ready.notify_all();
+        }
+        let mut given = lock(&read.result);
+        while given.is_none() && !self.ends(cancel) {
+            let (next, _) = read
+                .ready
+                .wait_timeout(given, LOOK_FOR_ANSWER)
+                .unwrap_or_else(PoisonError::into_inner);
+            given = next;
+        }
+        // An answer already read remains true if its waiter was cancelled meanwhile.
+        let answers = given.as_ref()?.as_ref().ok()?;
         let ours = |a: &Answer| a.id == call.id && (a.said.is_ok() || a.left_ms == call.left_ms);
-        answers.find(ours).map(|a| a.said)
+        answers.iter().find(|a| ours(a)).map(|a| a.said.clone())
     }
 
     /// Drops a call that is over, and its answer.
@@ -1635,24 +1705,21 @@ impl Copies {
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let text = seal(what, &key).ok_or("it can't be encrypted")?;
         let repo = self.calls_repo()?;
-        let _git = lock(&self.calls.git);
-        let tree = self.git_at(&repo, &["mktree"], Some(""), &self.calls.stop)?;
+        let repo = repo.path();
+        let tree = self.git_at(repo, &["mktree"], Some(""), &self.calls.stop)?;
         let commit = self.git_at(
-            &repo,
+            repo,
             &["commit-tree", &tree, "-F", "-"],
             Some(&text),
             &self.calls.stop,
         )?;
         let to = format!("+{commit}:{at}");
         self.git_at(
-            &repo,
+            repo,
             &["push", "-q", &self.place.remote, &to],
             None,
             &self.calls.stop,
         )?;
-        // At git's own default, which is off for the bundle's repositories.
-        let tidy = ["-c", "gc.auto=6700", "gc", "--auto", "--prune=now", "-q"];
-        let _ = self.git_at(&repo, &tidy, None, &self.calls.stop);
         Ok(())
     }
 
@@ -1777,30 +1844,48 @@ impl Copies {
 
     /// What is on the remote under `prefix`, as far as it can be read.
     fn fetch<T: serde::de::DeserializeOwned>(&self, prefix: &str) -> Option<Vec<T>> {
+        self.fetch_result(prefix).ok()
+    }
+
+    fn fetch_result<T: serde::de::DeserializeOwned>(&self, prefix: &str) -> Result<Vec<T>, String> {
+        let repo = self.calls_repo()?;
         let refs = format!("+{prefix}*:{prefix}*");
         let remote = &self.place.remote;
-        self.calls_git(&["fetch", "-q", "--prune", "--no-tags", remote, &refs])
-            .ok()?;
-        let key = key(&self.place.bundle)?;
-        let listed = self.calls_git(&["for-each-ref", "--format=%(contents:subject)", prefix]);
-        let listed = listed.ok()?;
-        Some(listed.lines().filter_map(|l| unseal(l, &key)).collect())
+        self.git_at(
+            repo.path(),
+            &["fetch", "-q", "--prune", "--no-tags", remote, &refs],
+            None,
+            &self.calls.stop,
+        )?;
+        let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
+        let listed = self.git_at(
+            repo.path(),
+            &["for-each-ref", "--format=%(contents:subject)", prefix],
+            None,
+            &self.calls.stop,
+        )?;
+        Ok(listed.lines().filter_map(|l| unseal(l, &key)).collect())
     }
 
     fn calls_git(&self, args: &[&str]) -> Result<String, String> {
         let repo = self.calls_repo()?;
-        let _git = lock(&self.calls.git);
-        self.git_at(&repo, args, None, &self.calls.stop)
+        self.git_at(repo.path(), args, None, &self.calls.stop)
     }
 
-    /// The calls' own repository, so a slow one never holds up the notes.
-    fn calls_repo(&self) -> Result<PathBuf, String> {
-        let repo = self.place.bundle.join("state/calls.git");
-        let _git = lock(&self.calls.git);
-        if !repo.join("HEAD").exists() {
-            std::fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
-            self.git_at(&repo, &["init", "-q", "--bare"], None, &self.calls.stop)?;
-        }
+    /// Each operation owns its refs and objects, so neither network waits nor tidy-ups contend.
+    fn calls_repo(&self) -> Result<tempfile::TempDir, String> {
+        let state = self.place.bundle.join("state");
+        std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
+        let repo = tempfile::Builder::new()
+            .prefix("calls-")
+            .tempdir_in(state)
+            .map_err(|e| e.to_string())?;
+        self.git_at(
+            repo.path(),
+            &["init", "-q", "--bare"],
+            None,
+            &self.calls.stop,
+        )?;
         Ok(repo)
     }
 
@@ -1820,6 +1905,9 @@ impl Copies {
         }
     }
 }
+
+#[cfg(test)]
+mod contention;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

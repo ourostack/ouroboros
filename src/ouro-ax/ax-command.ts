@@ -1,4 +1,4 @@
-export { argUsage, BUILTIN_FLAGS, checkInput, checkSwitch, commandWords, defineCli, defineCommand, exampleArgv, findCommand, flagsOf, flagUsage, inputSchema, invocation, parse, switchStatus, toArgv, usageOf };
+export { argUsage, BUILTIN_FLAGS, checkInput, checkSwitch, commandWords, defineCli, defineCommand, exampleArgv, findCommand, groupCommands, flagsOf, flagUsage, inputSchema, invocation, parse, switchStatus, toArgv, usageOf };
 export type { ArgSpec, Cli, CliDef, CommandDef, FlagSpec, FlagType, HelpAsked, Input, InputValue, JsonSchema, Meaning, Parsed, PersonOnly, PersonSwitch, RunContext, SwitchStatus };
 
 // The export list comes first because the shadcn CLI drops comments before a file's
@@ -29,6 +29,12 @@ interface FlagSpec {
   /** The choices of an "enum" flag. */
   values?: readonly string[];
   min?: number;
+  /**
+   * The value must be more than this, in place of `min`: 0 for a scale factor, which can be 0.5 and never 0.
+   *
+   * @claim "The value must be more than this" registry/ouro/ax/ax-command.test.mts verify:testExists(registry/ouro/ax/ax-command.test.mts::exclusiveMinimum: a number must be more than it, on the command line, in an MCP call and as a default)
+   */
+  exclusiveMinimum?: number;
   max?: number;
   /** Whether "-" reads the value from stdin. */
   stdin?: boolean;
@@ -51,7 +57,7 @@ interface FlagSpec {
   /**
    * The value the flag takes when it is left out: `run()` gets it in place of the flag, help shows it as `(default: 90)`,
    * and the input schema carries it. A string for a string flag, one of `values` for an enum, a number for a number flag
-   * (within `min` and `max`), a true or false for a boolean. A required flag, and a list or repeat flag, takes none.
+   * (within its limits), a true or false for a boolean. A required flag, and a list or repeat flag, takes none.
    *
    * @claim "gets it in place of the flag" registry/ouro/ax/ax-command.test.mts verify:testExists(registry/ouro/ax/ax-command.test.mts::a default fills the word or flag left out, and a value given still wins)
    * @claim "A required flag, and a list or repeat flag, takes none" registry/ouro/ax/ax-command.test.mts verify:testExists(registry/ouro/ax/ax-command.test.mts::defineCli refuses a default that does not fit its word or flag, naming the fix)
@@ -376,6 +382,36 @@ function wordDefaultProblem(a: ArgSpec): string | null {
   return null;
 }
 
+type Limits = { [K in "min" | "exclusiveMinimum" | "max"]?: number | undefined };
+
+/**
+ * The lower limit to suggest: `min`, or the next whole number above `exclusiveMinimum` (halfway to `max` when that is too
+ * big). The later candidates are for a limit too large for adding one to change it.
+ */
+function leastOf({ min, exclusiveMinimum: above, max }: Limits): number | undefined {
+  if (min !== undefined || above === undefined) return min;
+  const candidates = [Math.floor(above) + 1, ...(max === undefined ? [] : [(above + max) / 2, max]), 0, above * 2];
+  return candidates.find((n) => n > above && (max === undefined || n <= max));
+}
+
+const tooSmall = (n: number, { min, exclusiveMinimum: above }: Limits) => (min !== undefined && n < min) || (above !== undefined && n <= above);
+
+/** The number itself when its limits allow it, else the nearest one to suggest. */
+function numberWithin(n: number, limits: Limits): number {
+  if (limits.max !== undefined && n > limits.max) return limits.max;
+  return tooSmall(n, limits) ? leastOf(limits)! : n;
+}
+
+/** Why a flag's `exclusiveMinimum` can't hold, or null when it can. */
+function flagLimitProblem(name: string, { type, min, exclusiveMinimum: above, max }: FlagSpec): string | null {
+  if (above === undefined) return null;
+  if (type !== "number") return `--${name} takes no number, so it takes no exclusiveMinimum. Fix: remove it, or type: "number".`;
+  if (!Number.isFinite(above)) return `--${name}'s exclusiveMinimum is ${String(above)}. Fix: a number the value must be more than, such as 0.`;
+  if (min !== undefined) return `--${name} has both min and exclusiveMinimum, two lower limits. Fix: min for "at least", or exclusiveMinimum for "more than".`;
+  if (max !== undefined && max <= above) return `--${name}'s max ${max} leaves no value more than exclusiveMinimum ${above}. Fix: a higher max, or a lower exclusiveMinimum.`;
+  return null;
+}
+
 /** Why a flag's default does not fit the flag's kind and range, as the refusal's problem reads, or null when it fits. */
 function flagDefaultProblem(name: string, spec: FlagSpec): string | null {
   const d = spec.default;
@@ -383,8 +419,8 @@ function flagDefaultProblem(name: string, spec: FlagSpec): string | null {
   if (spec.repeat || spec.type === "list") return `--${name} takes a list of values, so it takes no default. Fix: remove "default".`;
   if (spec.type === "boolean") return typeof d === "boolean" ? null : `--${name} is a flag, so its default is true or false, not ${JSON.stringify(d)}. Fix: default: true or default: false.`;
   if (spec.type === "number") {
-    if (typeof d !== "number") return `--${name} takes a number, so its default is a number, not ${JSON.stringify(d)}. Fix: default: ${spec.min ?? 1}.`;
-    if ((spec.min !== undefined && d < spec.min) || (spec.max !== undefined && d > spec.max)) return `--${name}'s default ${d} is outside its range. Fix: default: ${spec.max !== undefined && d > spec.max ? spec.max : spec.min}.`;
+    if (typeof d !== "number") return `--${name} takes a number, so its default is a number, not ${JSON.stringify(d)}. Fix: default: ${leastOf(spec) ?? 1}.`;
+    if (tooSmall(d, spec) || (spec.max !== undefined && d > spec.max)) return `--${name}'s default ${d} is outside its range. Fix: default: ${spec.max !== undefined && d > spec.max ? spec.max : leastOf(spec)}.`;
     return null;
   }
   if (spec.type === "enum") {
@@ -440,7 +476,7 @@ function defineCli<C extends RunContext = RunContext>(def: CliDef<C>): Cli<C> {
     const where = cmd === defaultCommand ? def.name : `${def.name} ${cmd.name}`;
     for (const [name, spec] of Object.entries(flags)) {
       if (spec.repeat !== undefined && (spec.repeat !== true || spec.type !== "string")) throw new Error(`${where}: --${name} takes repeat only as true on a string flag. Fix: type: "string" with repeat: true, or leave repeat out.`);
-      const problem = spec.default === undefined ? null : flagDefaultProblem(name, spec);
+      const problem = flagLimitProblem(name, spec) ?? (spec.default === undefined ? null : flagDefaultProblem(name, spec));
       if (problem) throw new Error(`${where}: ${problem}`);
     }
     args.forEach((a, i) => {
@@ -544,7 +580,7 @@ interface Parsed {
 }
 interface HelpAsked {
   kind: "help";
-  /** The command or topic asked about; undefined for the overview. */
+  /** The command, group or topic asked about; undefined for the overview. */
   topic: string | undefined;
   json: boolean;
   /** The command whose `--help` was asked: the one command of a tool defined with `command`, or the command named before it. */
@@ -612,7 +648,10 @@ function parse(cli: Cli, argv: readonly string[]): Parsed | HelpAsked {
   if (refused && (!found || wordsOf(refused).length > found.used)) throw ambiguousError(cli, refused, tokens.slice(wordsOf(refused).length));
   const theirs = longestKey(cli.personOnly, leading);
   if (theirs && (!found || wordsOf(theirs).length > found.used)) throw personOnlyError(cli, theirs);
-  if (!found) throw unknownCommand(cli, leading);
+  if (!found) {
+    if (helpIn(globals) && groupCommands(cli, leading).length) return { kind: "help", topic: leading.join(" "), json };
+    throw unknownCommand(cli, leading, tokens.slice(leading.length));
+  }
   const { command, used } = found;
   if (helpIn(flagsOf(cli, command))) {
     // A tool with a default command shows its overview for --help, which lists the default and its commands.
@@ -627,15 +666,7 @@ function parse(cli: Cli, argv: readonly string[]): Parsed | HelpAsked {
   const unchecked: Record<string, string | true> = {};
   const positional: string[] = [];
   const positionalAt: number[] = [];
-  // What a fix shows of the words: a sensitive flag's value as its placeholder.
-  const shown = rest.map((t, j) => {
-    const prev = rest[j - 1];
-    const prevSpec = prev?.startsWith("--") && !prev.includes("=") ? flags[prev.slice(2)] : undefined;
-    if (prevSpec?.sensitive && prevSpec.type !== "boolean") return placeholderOf(prev!.slice(2), prevSpec);
-    const eq = t.indexOf("=");
-    const own = t.startsWith("--") && eq !== -1 ? flags[t.slice(2, eq)] : undefined;
-    return own?.sensitive ? `${t.slice(0, eq)}=${placeholderOf(t.slice(2, eq), own)}` : t;
-  });
+  const shown = shownOf(rest, flags);
   /** The command line with `count` tokens from `start` replaced: the fix an error prints. */
   const at = (start: number, replacement: readonly string[], count: number = 1) => commandLine([cli.name, ...words, ...shown.slice(0, start), ...replacement, ...shown.slice(start + count)]);
   /** Whether a token is one of this command's flags, so it cannot be the value of the flag before it. */
@@ -766,11 +797,12 @@ function valueOf(cli: Cli, thing: string, name: string, spec: FlagSpec, raw: str
   if (spec.stdin && raw === "-") return raw;
   if (spec.type === "number") {
     const n = Number(raw);
-    const inRange = raw.trim() !== "" && Number.isFinite(n) && (spec.min === undefined || n >= spec.min) && (spec.max === undefined || n <= spec.max);
+    const inRange = raw.trim() !== "" && Number.isFinite(n) && !tooSmall(n, spec) && (spec.max === undefined || n <= spec.max);
     if (!inRange) {
-      const range = spec.min !== undefined && spec.max !== undefined ? ` from ${spec.min} to ${spec.max}` : spec.min !== undefined ? ` of at least ${spec.min}` : "";
+      const above = spec.exclusiveMinimum;
+      const range = above !== undefined ? ` more than ${above}${spec.max !== undefined ? ` and at most ${spec.max}` : ""}` : spec.min !== undefined && spec.max !== undefined ? ` from ${spec.min} to ${spec.max}` : spec.min !== undefined ? ` of at least ${spec.min}` : "";
       // The fix suggests the nearest allowed number: the most for one too big, else the least.
-      const nearest = raw.trim() !== "" && spec.max !== undefined && n > spec.max ? spec.max : (spec.min ?? 1);
+      const nearest = raw.trim() !== "" && spec.max !== undefined && n > spec.max ? spec.max : (leastOf(spec) ?? 1);
       throw new AxError({ code: "bad-value", exit: usage(cli), thing, problem: `--${name} takes a number${range}, not ${said}`, fix: fixWith(String(nearest)) });
     }
     return n;
@@ -882,28 +914,82 @@ function ambiguousError(cli: Cli, word: string, after: readonly string[]): AxErr
   });
 }
 
-function unknownCommand(cli: Cli, leading: readonly string[]): AxError {
+/** What a fix shows of the words after a command: a sensitive flag's value as its placeholder. */
+function shownOf(rest: readonly string[], flags: Readonly<Record<string, FlagSpec>>): string[] {
+  return rest.map((t, j) => {
+    const prev = rest[j - 1];
+    const prevSpec = prev?.startsWith("--") && !prev.includes("=") ? flags[prev.slice(2)] : undefined;
+    // A flag right after a sensitive one is not its value: hiding it would drop a --dry-run from the fix.
+    const isFlag = t.startsWith("--") && Object.hasOwn(flags, t.slice(2).split("=")[0]!);
+    if (prevSpec?.sensitive && prevSpec.type !== "boolean" && !isFlag) return placeholderOf(prev!.slice(2), prevSpec);
+    const eq = t.indexOf("=");
+    const own = t.startsWith("--") && eq !== -1 ? flags[t.slice(2, eq)] : undefined;
+    return own?.sensitive ? `${t.slice(0, eq)}=${placeholderOf(t.slice(2, eq), own)}` : t;
+  });
+}
+
+/** The listed commands under a group: `draft set` and `draft send` for `["draft"]`. */
+function groupCommands(cli: Cli, words: readonly string[]): readonly CommandDef[] {
+  return cli.commands.filter((c) => {
+    const w = wordsOf(c.name);
+    return !c.hidden && c !== cli.defaultCommand && w.length > words.length && words.every((x, i) => w[i] === x);
+  });
+}
+
+/** How many of the leading words name a group, taking the longest group. */
+function groupDepth(cli: Cli, leading: readonly string[]): number {
+  let depth = 0;
+  while (depth < leading.length && groupCommands(cli, leading.slice(0, depth + 1)).length) depth++;
+  return depth;
+}
+
+/**
+ * The fix for a mistyped command: the corrected `words`, then `after`, the flags the agent gave. Words that name only a
+ * group get that group's help. When the command lacks one of the flags the fix is its `--help`, since a line without
+ * the agent's `--dry-run` would offer the real act.
+ *
+ * @claim "a line without the agent's `--dry-run` would offer the real act" registry/ouro/ax/ax-command.test.mts verify:testExists(registry/ouro/ax/ax-command.test.mts::the fix for a mistyped command keeps the flags given, hides a sensitive value, and is --help when the command lacks one)
+ */
+function correctedLine(cli: Cli, words: readonly string[], after: readonly string[]): string {
+  const found = findCommand(cli, words);
+  if (!found) return commandLine([cli.name, "help", ...words.slice(0, groupDepth(cli, words))]);
+  const flags = flagsOf(cli, found.command);
+  const end = after.indexOf("--");
+  const lacks = after.slice(0, end === -1 ? undefined : end).some((t) => t.startsWith("--") && !Object.hasOwn(flags, t.slice(2).split("=")[0]!));
+  return commandLine(lacks ? [cli.name, ...words.slice(0, found.used), "--help"] : [cli.name, ...words, ...shownOf(after, flags)]);
+}
+
+function unknownCommand(cli: Cli, leading: readonly string[], after: readonly string[]): AxError {
   const word = leading[0]!;
-  const group = cli.commands.filter((c) => !c.hidden && wordsOf(c.name)[0] === word && wordsOf(c.name).length > 1);
-  if (group.length) {
-    const sub = leading[1];
-    const near = sub ? didYouMean(sub, group.map((c) => wordsOf(c.name)[1]!)) : null;
+  const depth = groupDepth(cli, leading);
+  if (depth) {
+    const group = leading.slice(0, depth);
+    const name = group.join(" ");
+    const commands = groupCommands(cli, group);
+    const sub = leading[depth];
+    const near = sub ? didYouMean(sub, [...new Set(commands.map((c) => wordsOf(c.name)[depth]!))]) : null;
+    const known = commands.map((c) => c.name).join(", ");
     return new AxError({
       code: "unknown-command",
       exit: usage(cli),
-      thing: word,
-      problem: sub ? `there is no "${word} ${sub}"; it is ${group.map((c) => c.name).join(", ")}` : `"${word}" needs one of ${group.map((c) => c.name).join(", ")}`,
-      fix: near ? commandLine([cli.name, word, near, ...leading.slice(2)]) : `${cli.name} help ${word}`,
+      thing: name,
+      problem: sub ? `there is no "${name} ${sub}"; it is ${known}` : `"${name}" needs one of ${known}`,
+      fix: near ? correctedLine(cli, [...group, near, ...leading.slice(depth + 1)], after) : `${cli.name} help ${name}`,
     });
   }
   const names = cli.commands.filter((c) => !c.hidden).flatMap((c) => [wordsOf(c.name)[0]!, ...(c.aliases ?? [])]);
   const near = didYouMean(word, [...new Set(names)]);
+  const corrected = near ? wordsOf(near) : [];
+  const next = leading.slice(1);
+  const rest = corrected.slice(1);
+  // After "show", "al" may be a slip for the alias "show all" or a name to act on, so the fix is help, which guesses neither.
+  const unsure = next.length > 0 && !rest.every((w, i) => next[i] === w);
   return new AxError({
     code: "unknown-command",
     exit: usage(cli),
     thing: word,
     problem: `there is no command "${word}"; the commands are ${[...new Set(names)].join(", ")}`,
-    fix: near ? commandLine([cli.name, near, ...leading.slice(1)]) : `${cli.name} --help`,
+    fix: near ? unsure ? commandLine([cli.name, ...corrected, "--help"]) : correctedLine(cli, [...corrected, ...next.slice(rest.length)], after) : `${cli.name} --help`,
   });
 }
 
@@ -914,6 +1000,7 @@ interface JsonSchema {
   enum?: readonly string[];
   items?: JsonSchema;
   minimum?: number;
+  exclusiveMinimum?: number;
   maximum?: number;
   properties?: Record<string, JsonSchema>;
   required?: string[];
@@ -941,6 +1028,7 @@ function inputSchema(cli: Pick<Cli, "globalFlags">, cmd: CommandDef): JsonSchema
     const type = spec.type === "boolean" ? "boolean" : spec.type === "number" ? "number" : array ? "array" : "string";
     const s: JsonSchema & { type: string } = { type, description: spec.description + (unless.length ? ` Not needed with ${unless.join(" or ")}.` : "") };
     if (spec.min !== undefined) s.minimum = spec.min;
+    if (spec.exclusiveMinimum !== undefined) s.exclusiveMinimum = spec.exclusiveMinimum;
     if (spec.max !== undefined) s.maximum = spec.max;
     if (array) s.items = { type: "string" };
     if (spec.values) s.enum = spec.values;
@@ -981,8 +1069,9 @@ function checkInput(cli: Cli, cmd: CommandDef, raw: unknown, thing: string = cmd
     const value = given[key];
     if (value === undefined || value === null) continue;
     const want = s.type;
+    const limits = { min: s.minimum, exclusiveMinimum: s.exclusiveMinimum, max: s.maximum };
     if (want === "array" ? !Array.isArray(value) || value.some((v) => typeof v !== "string") : typeName(value) !== want) {
-      fixed[key] = want === "array" ? [String(value)] : want === "number" ? Number(value) || 0 : want === "boolean" ? true : String(value);
+      fixed[key] = want === "array" ? [String(value)] : want === "number" ? numberWithin(Number(value) || 0, limits) : want === "boolean" ? true : String(value);
       fail("bad-value", `"${key}" is ${want === "array" ? "an array of strings" : `a ${want}`}, not ${typeName(value)}`);
     }
     if (s.enum && !s.enum.includes(value as string)) {
@@ -995,9 +1084,12 @@ function checkInput(cli: Cli, cmd: CommandDef, raw: unknown, thing: string = cmd
       fixed[key] = (value as string[]).map((v) => (listed.includes(v) ? v : (didYouMean(v, listed) ?? listed[0])));
       fail("bad-value", `"${key}" is one of ${listed.join(", ")}, not "${outside}"`);
     }
-    if (typeof value === "number" && ((s.minimum !== undefined && value < s.minimum) || (s.maximum !== undefined && value > s.maximum))) {
-      fixed[key] = s.minimum ?? s.maximum;
-      fail("bad-value", `"${key}" is out of range (${s.minimum ?? "-"} to ${s.maximum ?? "-"})`);
+    if (typeof value === "number") {
+      if (tooSmall(value, limits) || (s.maximum !== undefined && value > s.maximum)) {
+        fixed[key] = leastOf(limits) ?? s.maximum;
+        const least = s.exclusiveMinimum !== undefined ? `more than ${s.exclusiveMinimum}` : (s.minimum ?? "-");
+        fail("bad-value", `"${key}" is out of range (${least} to ${s.maximum ?? "-"})`);
+      }
     }
     input[key] = value as InputValue;
   }

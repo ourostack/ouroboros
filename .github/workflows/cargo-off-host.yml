@@ -2,7 +2,9 @@ name: cargo-off-host
 
 # Runs one cargo command from an agent's worktree, so the Mac the agents share doesn't.
 # engine/tools/cargo sends the worktree and prints the result; nobody starts this by hand.
-run-name: cargo ${{ join(fromJSON(inputs.args), ' ') }}
+# The commit tells scripts/prune-run-refs.sh which temporary branch is still in use. It comes first because GitHub cuts
+# a long title short.
+run-name: cargo @${{ inputs.sha }} ${{ join(fromJSON(inputs.args), ' ') }}
 
 on:
   workflow_dispatch:

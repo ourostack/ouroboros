@@ -1471,6 +1471,41 @@ fn structured_refusals_survive_http_and_plain_json_without_reclassifying_auth_or
     ));
 }
 
+/// The categories in the provider's docs, one it may add later, and none at all: which of these it
+/// was is the only thing that tells anyone afterwards why a turn was refused.
+#[test]
+fn a_refusal_keeps_the_category_the_provider_gave() {
+    for (category, other, kept) in [
+        (json!("cyber"), json!(null), "cyber"),
+        (json!("bio"), json!(null), "bio"),
+        (json!("frontier_llm"), json!(null), "frontier_llm"),
+        (
+            json!("reasoning_extraction"),
+            json!(null),
+            "reasoning_extraction",
+        ),
+        (json!("general_harms"), json!(null), "general_harms"),
+        (json!("cryptanalysis"), json!(null), "cryptanalysis"),
+        (json!("PRIVATE new one"), json!(null), "unlisted_category"),
+        // A code elsewhere doesn't stand in for the category it gave, only for a missing one.
+        (
+            json!("PRIVATE new one"),
+            json!("policy"),
+            "unlisted_category",
+        ),
+        (json!(null), json!("policy"), "policy"),
+        (json!(null), json!(null), "refusal"),
+    ] {
+        let event = json!({"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":
+            {"type":"refusal","category":category,"explanation":"PRIVATE"},"reason":other}});
+        let body = format!("data: {event}\n\n");
+        let (_, executor) = copilot(vec![("/v1/messages", FakeResponse::sse(&body))]);
+        let (_, error) = drain(&executor, &req("claude-opus-4.7"));
+        assert_eq!(error, Some(ModelError::Refused(kept.into())));
+        assert_eq!(ModelError::refusal_category(kept), Some(kept));
+    }
+}
+
 #[test]
 fn an_explicit_refusal_beats_tool_release_text_and_a_later_stream_failure() {
     for (model, path, event) in [

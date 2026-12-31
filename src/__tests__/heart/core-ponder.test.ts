@@ -995,7 +995,7 @@ describe("ponder packets in runAgent", () => {
   })
 
   it("does not treat an empty no-tool turn as a private-return queued acknowledgement", async () => {
-    mockCreate.mockReturnValueOnce(makeStream([]))
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk("")]))
 
     const callbacks = makeCallbacks()
     const result = await runAgent(

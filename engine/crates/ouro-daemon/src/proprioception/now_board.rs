@@ -22,8 +22,8 @@ use crate::proprioception::related::{Desk, OpenCards, about};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_OBLIGATIONS, Mark, Moment, MomentKind,
-    RunningInbound, ScheduledTask, Span, TASK_PAUSED, day_from_ms, lifecycle_open, record_due_ms,
-    record_time_ms,
+    RunningInbound, ScheduledTask, Span, TASK_PAUSED, TASK_WATCHING, day_from_ms, lifecycle_open,
+    record_due_ms, record_time_ms,
 };
 use ouro_core::{Message, Role, Trust};
 use ouro_mind::now::{
@@ -134,6 +134,7 @@ impl View<'_> {
             .map(|t| {
                 let asked = running.iter().flatten().find(|r| {
                     session_of(&r.transport, &r.payload).as_deref() == Some(&t.session_id)
+                        && !ouro_sense_host::relay::is_relay(&r.payload["params"]["transport_meta"])
                 });
                 let ext = asked
                     .and_then(|r| r.payload["params"]["sender_external_id"].as_str())
@@ -374,6 +375,11 @@ impl View<'_> {
             .into_iter()
             .map(|r| r.body)
             .collect();
+        // The board is for a session that may not be the one they came from.
+        for t in &mut tasks {
+            t.title = ouro_core::redact::hide_link_keys(&t.title);
+            t.prompt = ouro_core::redact::hide_link_keys(&t.prompt);
+        }
         let paused = self.arc.flag(crate::PAUSE_CONTROL_FLAG)?;
         let mut there = self.copies.map(Copies::watching).unwrap_or_default();
         there.retain(|(on, w)| {
@@ -661,7 +667,7 @@ impl View<'_> {
                 if (self.whole || theirs) && (soon || unkept.is_some()) {
                     let promise = Due {
                         friend_id: r.body["origin"]["friendId"].as_str().map(str::to_string),
-                        title: title(&r.body).unwrap_or(&r.id).to_string(),
+                        title: ouro_core::redact::hide_link_keys(title(&r.body).unwrap_or(&r.id)),
                         id: r.id,
                         day: at.map(day_from_ms),
                         overdue: at.is_some_and(|at| at < now_ms),
@@ -677,7 +683,8 @@ impl View<'_> {
 
     /// What the other sessions said and decided since this one last looked, for its running turn.
     pub(crate) fn news(&self, now_ms: u64) -> Option<String> {
-        self.said(now_ms, false).0.render_news()
+        let news = self.said(now_ms, false).0.render_news()?;
+        Some(ouro_core::redact::hide_link_keys(&news))
     }
 
     /// The turn's history is saved, so what [`Self::board`] and [`Self::news`] showed is read.
@@ -730,13 +737,13 @@ impl View<'_> {
                     chat: labels.session(&m.session),
                     by: labels.sender(&m.key, &m.session),
                     since: labels.since(&m, now_ms),
-                    text: m.text,
+                    text: ouro_core::redact::hide_link_keys(&m.text),
                     ago_ms,
                 });
             } else if whole {
                 board.rested.push(Rested {
                     chat: labels.session(&m.session),
-                    reason: m.text,
+                    reason: ouro_core::redact::hide_link_keys(&m.text),
                     ago_ms,
                 });
             } else if new {
@@ -884,17 +891,19 @@ fn session_of(transport: &str, payload: &Value) -> Option<String> {
     })
 }
 
-/// A received message in full or a preview of a running prompt.
+/// A received message in full or a preview of a running prompt, its links' keys hidden first, so a
+/// cut can't leave part of one.
 fn asked_text(payload: &Value) -> Option<String> {
     let blocks = payload["params"]["content_blocks"].as_array();
     let text = match blocks {
-        Some(blocks) => blocks
-            .iter()
-            .filter(|b| b["kind"] == "text")
-            .filter_map(|b| b["text"].as_str())
-            .collect::<Vec<_>>()
-            .join(" "),
-        None => ouro_mind::now::prompt_preview(payload["message"].as_str()?),
+        Some(blocks) => {
+            let texts = blocks.iter().filter(|b| b["kind"] == "text");
+            let texts: Vec<_> = texts.filter_map(|b| b["text"].as_str()).collect();
+            ouro_core::redact::hide_link_keys(&texts.join(" "))
+        }
+        None => ouro_mind::now::prompt_preview(&ouro_core::redact::hide_link_keys(
+            payload["message"].as_str()?,
+        )),
     };
     (!text.trim().is_empty()).then_some(text)
 }
@@ -1113,6 +1122,9 @@ impl<'a> Labels<'a> {
         if self.arc.has_session_history(asked).unwrap_or(false) {
             return Ok((asked.to_string(), Vec::new()));
         }
+        if let Some(id) = self.waiting_task(asked) {
+            return Ok((format!("scheduled:{id}"), Vec::new()));
+        }
         let mut ids = self.arc.sessions().map_err(|e| e.to_string())?;
         for turn in running {
             if !ids.contains(&turn.session_id) {
@@ -1208,6 +1220,23 @@ impl<'a> Labels<'a> {
             "no session is called `{asked}`{which} are:\n{}",
             closest.join("\n")
         ))
+    }
+
+    /// The task or watch of this machine that `asked` names, by its id or its session's, and that
+    /// can still run. Its session begins with its first turn, which reads what was left for it. A
+    /// `refusal-` task never would: its turn starts from a clean history.
+    fn waiting_task<'n>(&self, asked: &'n str) -> Option<&'n str> {
+        let id = asked.strip_prefix("scheduled:").unwrap_or(asked);
+        let task = self.arc.get_scheduled_task(id).ok()??.body;
+        let waits = matches!(
+            task.status.as_str(),
+            "active" | "running" | TASK_WATCHING | TASK_PAUSED
+        );
+        let elsewhere = match monitors::of(self.arc, id) {
+            Some(watch) => monitors::kept_by(self.arc, &task, &watch).is_some(),
+            None => self.arc.elsewhere()(task.machine_id.as_deref()),
+        };
+        (waits && !elsewhere && !id.starts_with("refusal-")).then_some(id)
     }
 
     /// Which of `fit` `asker`'s board shows newest: in flight, else the last to speak or rest.

@@ -204,7 +204,11 @@ authority. Mutating refreshes happen through explicit lifecycle triggers:
 post-turn checkpointing, provider failover, daemon startup/health, session-start
 hooks, and `ouro work sentinel refresh`.
 
-The daily `history/YYYY-MM-DD.jsonl` files are the durable receipt ledger.
+The daily `history/YYYY-MM-DD.jsonl` files are the recent receipt ledger. Each
+new receipt clears the oldest days once newer ones hold at least 512 receipts,
+as many as are kept in detail. A day goes whole or not at all, and the day being
+written always stays.
+
 Individual `receipts/<receiptId>.json` files are retained as a bounded
 recent-detail cache. Mutating refreshes prune old detail files while preserving
 the newest details and the current/latest-ready receipt details, preventing

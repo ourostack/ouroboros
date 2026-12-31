@@ -19,6 +19,9 @@ afterAll(async () => {
   __bypassVitestGuardForTests(false)
 })
 
+// These tests replace all of `net`, which this module calls as it loads.
+vi.mock("../../../heart/connect-time", () => ({}))
+
 describe("daemon socket client", () => {
   beforeEach(() => {
     vi.resetModules()

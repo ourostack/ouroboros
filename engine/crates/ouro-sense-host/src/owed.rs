@@ -6,16 +6,21 @@
 //! - A recovery turn quotes them alongside the message that just failed.
 //! - When a sense connects on a build that has not tried them yet (the daemon started on a new
 //!   build, often the one that fixed what failed), the host runs one turn per chat that owes,
-//!   on its newest owed message, with the earlier ones as context. The turn is journaled under
-//!   [`ouro_arc::OWED_REPLAY_PREFIX`] with the build in its key, so each build tries a chat
-//!   once and a restart on the same build never loops.
+//!   on its newest owed message it hasn't left, with the earlier ones as context. The turn is journaled under
+//!   [`ouro_arc::OWED_REPLAY_PREFIX`] with the build in its key, so it answers only once. One
+//!   that an outage ended runs again at the next connect.
+//! - When that turn, or the message's own, was given up on this build, the host runs it again by
+//!   itself, one try at a time, until the message is answered or the agent decides it needs no
+//!   reply. A refusal by the model, a sender who turns out not to be known and the end of
+//!   [`OWED_WINDOW_MS`] end the tries too. Tries thin out as the message ages (`next_try_ms`). When the last one was is in
+//!   the store, so a restart neither forgets the message nor starts a loop.
 //! - The owner's turns are told of any chat that has owed a message for more than
 //!   [`OWED_ORIENT_AFTER_MS`] ([`owed_orientation`]).
 
 use super::{APART_META, Ctx, Host, conv_key, lock, reply_target};
 use ouro_arc::{
     InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
-    ReplayTurn,
+    ReplayTurn, TurnStatus,
 };
 use ouro_core::telemetry::Level;
 use ouro_sense_sdk::InboundParams;
@@ -33,6 +38,25 @@ pub const STALE_OWED_MS: u64 = 24 * 60 * 60 * 1000;
 /// How long a chat may owe a message before the owner's turns are told of it.
 pub const OWED_ORIENT_AFTER_MS: u64 = 10 * 60 * 1000;
 
+/// The shortest and longest waits before a message that was given up is tried again.
+/// Ouroboros, 2026-12-30, ouroboros#5353: a minute lets a slow machine finish what it was doing,
+/// an hour still reaches whoever waits the same day. Both are judgement, not measured.
+const RETRY_WAIT_MS: std::ops::RangeInclusive<u64> = 60_000..=60 * 60 * 1000;
+
+/// How soon the host looks for owed messages again once a try at one ends.
+pub(super) const LOOK_AGAIN_MS: u64 = *RETRY_WAIT_MS.start();
+
+/// When a message from `received_ms` whose last try was at `last_ms` is tried again: after a
+/// quarter of the time it had waited by then, within [`RETRY_WAIT_MS`]. So tries come often while
+/// somebody has just written and thin out after that, whatever makes them fail.
+pub fn next_try_ms(received_ms: u64, last_ms: u64) -> u64 {
+    let waited = last_ms.saturating_sub(received_ms);
+    last_ms.saturating_add((waited / 4).clamp(*RETRY_WAIT_MS.start(), *RETRY_WAIT_MS.end()))
+}
+
+/// Starts the key of the booking that has the host look for owed messages of one sense.
+const LOOK: &str = "owed-look:";
+
 /// How much of each owed message a brief quotes, and how many it quotes at most (the newest).
 const OWED_QUOTE_CHARS: usize = 1_000;
 const OWED_SHOWN: usize = 10;
@@ -40,10 +64,8 @@ const OWED_SHOWN: usize = 10;
 /// What a turn is told before it says again what an unconfirmed iMessage may have said.
 pub const CHECK_IMESSAGE: &str = "Check the chat first. Do not resend an unconfirmed iMessage. If you cannot tell whether it arrived, leave it alone.";
 
-pub(super) fn uncertain_imessage(m: &OwedMessage) -> bool {
-    m.last_error.as_deref() == Some(REPLY_UNCONFIRMED)
-        && m.payload["params"]["transport"] == "imessage"
-}
+/// What an agent told to leave alone what may have arrived is told as well.
+const PROMISE: &str = "A promise isn't an answer: what you said comes next is still owed.";
 
 /// How long ago `at_ms` was, for a brief: "just now", "12 min ago", "3 h ago", "2 d ago".
 pub(super) fn ago(now_ms: u64, at_ms: u64) -> String {
@@ -112,7 +134,7 @@ pub fn owed_orientation(chats: &[OwedChat], now_ms: u64) -> Option<String> {
     }
     Some(format!(
         "owed answers (chats whose turns failed or whose replies may not have arrived; the host \
-         replays them when a new build starts, or you can answer them yourself):\n{}",
+         keeps trying them, or you can answer them yourself):\n{}",
         lines.join("\n")
     ))
 }
@@ -158,9 +180,10 @@ impl Host {
         for m in &owed[skip..] {
             let params = &m.payload["params"];
             let who = self.sender_name(params);
-            let replied = if uncertain_imessage(m) {
+            let unconfirmed = m.last_error.as_deref() == Some(REPLY_UNCONFIRMED);
+            let replied = if unconfirmed && params["transport"] == "imessage" {
                 " (you replied, but it may not have arrived; delivery unconfirmed)"
-            } else if m.last_error.as_deref() == Some(REPLY_UNCONFIRMED) {
+            } else if unconfirmed {
                 " (you replied, but it may not have arrived; if it still matters, say it again)"
             } else {
                 ""
@@ -173,6 +196,42 @@ impl Host {
             for line in heading.iter().map(String::as_str).chain(words.lines()) {
                 out.push_str(&format!("  > {line}\n"));
             }
+            out.push_str(&self.told_of_side(m));
+        }
+        out
+    }
+
+    /// Whether an iMessage that may have answered `m` was never confirmed: such a one is never said
+    /// again unless the agent knows it didn't arrive.
+    pub(super) fn uncertain_imessage(&self, m: &OwedMessage) -> bool {
+        m.payload["params"]["transport"] == "imessage"
+            && (m.last_error.as_deref() == Some(REPLY_UNCONFIRMED)
+                || self
+                    .sent_beside(m)
+                    .iter()
+                    .any(|sent| matches!(sent, Some((false, _)))))
+    }
+
+    /// What a brief says of what side turns sent about `m`.
+    fn told_of_side(&self, m: &OwedMessage) -> String {
+        let imessage = m.payload["params"]["transport"] == "imessage";
+        let mut out = String::new();
+        for sent in self.sent_beside(m) {
+            let Some((arrived, words)) = sent else {
+                out.push_str("  Your side turn wrote to them about it with `send_message`.\n");
+                continue;
+            };
+            let lost = match (arrived, imessage) {
+                (true, _) => "",
+                (false, true) => " (it may not have arrived; delivery unconfirmed)",
+                (false, false) => {
+                    " (it may not have arrived; if it still matters and you can't tell, say it again)"
+                }
+            };
+            let words = words.replace('\n', " ");
+            out.push_str(&format!(
+                "  Your side turn wrote to them about it: \"{words}\"{lost}\n"
+            ));
         }
         out
     }
@@ -189,36 +248,45 @@ impl Host {
 
     /// What a turn in a chat with owed messages is told before the message it answers.
     pub(super) fn owed_preface(&self, owed: &[OwedMessage]) -> String {
-        if owed.iter().any(uncertain_imessage) {
+        if owed.iter().any(|m| self.uncertain_imessage(m)) {
             return format!(
-                "[harness: owed] These earlier messages may still need attention. {CHECK_IMESSAGE}\n{}Answer only questions you know are still open, along with the new message.",
+                "[harness: owed] These earlier messages may still need attention. {CHECK_IMESSAGE}\n{}Answer only questions you know are still open, along with the new message. {PROMISE}",
                 self.quote_owed(owed)
             );
         }
         format!(
             "[harness: owed] Before the message below, these earlier messages in this chat never \
              got an answer that is known to have arrived:\n{}Answer them along with this one, \
-             each where it was written, unless they no longer need it. Don't mention the failure.",
+             each where it was written, unless they no longer need it. Don't mention the failure, \
+             or repeat what your side turn is known to have told them.",
             self.quote_owed(owed)
         )
     }
 
-    /// What the turn that answers a chat's owed messages starts from.
-    pub(super) fn owed_replay_brief(&self, owed: &[OwedMessage]) -> String {
+    /// What the turn that answers a chat's owed messages starts from. `again` when a try at them
+    /// was given up on this build.
+    pub(super) fn owed_replay_brief(&self, owed: &[OwedMessage], again: bool) -> String {
         let now = self.now();
-        let uncertain = owed.iter().any(uncertain_imessage);
+        let uncertain = owed.iter().any(|m| self.uncertain_imessage(m));
         let mut brief = if uncertain {
             format!(
                 "[harness: owed] Some replies may already be in the chat. {CHECK_IMESSAGE}\n{}",
                 self.quote_owed(owed)
             )
         } else {
+            let why_now = if again {
+                "Trying before didn't work, so this is another try:".to_string()
+            } else {
+                format!(
+                    "You are now running on build {}, which may have fixed the cause, so",
+                    self.inner.config.build
+                )
+            };
             format!(
                 "[harness: owed] These messages in this chat never got an answer that is known to \
-             have arrived: your turn on each failed, or its reply was lost. You are now running on build {}, which may have fixed the cause, so \
+             have arrived: your turn on each failed, or its reply was lost. {why_now} \
              answer them now, in your own voice, each where it was written and otherwise in one reply. Don't mention the \
              failure or quote any error there.\n{}",
-                self.inner.config.build,
                 self.quote_owed(owed)
             )
         };
@@ -248,13 +316,19 @@ impl Host {
         }
         let newest = owed.last().map_or(now, |m| m.received_at_ms);
         if uncertain {
-            brief.push_str("Reply NO_REPLY unless you know a question still needs an answer.");
+            brief.push_str("Reply NO_REPLY unless you know a question still needs an answer. ");
+            brief.push_str(PROMISE);
         } else if now.saturating_sub(newest) >= STALE_OWED_MS {
             brief.push_str(&format!(
                 "The newest of them arrived {}: decide whether a reply still makes sense. If it \
                  doesn't, reply NO_REPLY.",
                 ago(now, newest)
             ));
+        } else if owed.iter().any(|m| !self.sent_beside(m).is_empty()) {
+            brief.push_str(
+                "If what your side turn is known to have told them is all they asked for, reply \
+                 NO_REPLY. Otherwise answer what is left, with whatever they were told comes next.",
+            );
         } else {
             brief.push_str(
                 "Answering is the default. Reply NO_REPLY only if a reply would really be out \
@@ -267,7 +341,10 @@ impl Host {
     /// The agent was woken for answers that may not have arrived, and rested: it judged they did,
     /// so a later build doesn't ask again. A message whose turn failed stays owed.
     pub(super) fn settle_judged(&self, p: &InboundParams, turn: &str) {
-        let owed = self.owed_here(p, turn);
+        let mut owed = self.owed_here(p, turn);
+        // One that came after its own message wasn't put to it.
+        let own = (owed.iter()).position(|m| m.inbound_key == ouro_arc::answers(turn));
+        owed.truncate(own.map_or(0, |own| own + 1));
         let replied = |m: &OwedMessage| m.last_error.as_deref() == Some(REPLY_UNCONFIRMED);
         // Settling a message also settles the ones before it.
         for m in owed.iter().take_while(|m| replied(m)) {
@@ -275,11 +352,38 @@ impl Host {
         }
     }
 
+    /// What the replay `key` in `p`'s chat answers: its message and the owed ones before it, but
+    /// none the agent has left unanswered on this build. Empty once its message isn't owed. An error
+    /// is not that: the message may still be owed.
+    pub(super) fn owed_to_answer(
+        &self,
+        p: &InboundParams,
+        key: &str,
+    ) -> ouro_arc::Result<Vec<OwedMessage>> {
+        let (store, since) = (&self.inner.store, self.now().saturating_sub(OWED_WINDOW_MS));
+        let mut owed = store.owed_in_chat(&p.transport, &p.conversation_id, since)?;
+        let own = (owed.iter()).position(|m| m.inbound_key == ouro_arc::answers(key));
+        owed.truncate(own.map_or(0, |own| own + 1));
+        let build = &self.inner.config.build;
+        owed.retain(|m| {
+            m.inbound_key == ouro_arc::answers(key)
+                || !store
+                    .left_unanswered(build, &m.inbound_key)
+                    .unwrap_or(false)
+        });
+        Ok(owed)
+    }
+
     /// For a recovery turn: the message that failed and the chat's other owed messages. A
-    /// replay of owed messages has no message of its own, so its newest owed one stands in.
+    /// replay of owed messages has no message of its own, so the one it answers stands in.
     pub(super) fn recovery_owed(&self, ctx: &Ctx<'_>) -> (String, Vec<OwedMessage>, bool) {
-        let mut owed = self.owed_here(&ctx.job.params, &ctx.job.key);
-        let check_first = ctx.check_imessage || owed.iter().any(uncertain_imessage);
+        let mut owed = if is_owed_replay(&ctx.job.key) {
+            self.owed_to_answer(&ctx.job.params, &ctx.job.key)
+                .unwrap_or_default()
+        } else {
+            self.owed_here(&ctx.job.params, &ctx.job.key)
+        };
+        let check_first = ctx.check_imessage || owed.iter().any(|m| self.uncertain_imessage(m));
         let p = &ctx.job.params;
         if is_owed_replay(&ctx.job.key)
             && let Some(newest) = owed.last()
@@ -292,34 +396,89 @@ impl Host {
         (ctx.asked.clone(), owed, check_first)
     }
 
-    /// The flag that says turn `inbound_key` failed on this build for a reason no retry fixes.
-    fn failed_here_flag(&self, inbound_key: &str) -> String {
-        format!("owed-failed-on:{}:{inbound_key}", self.inner.config.build)
+    /// Records that a try at the turn `key` was given up on this build, and has the host look for
+    /// owed messages again. After an outage the next connect tries at once
+    /// ([`ouro_arc::ArcStore::reopen_after_outage`]); otherwise the next try waits its time.
+    pub(super) fn note_tried(&self, key: &str, sense_id: &str, outage: bool) {
+        let (store, build) = (&self.inner.store, &self.inner.config.build);
+        if let Err(e) = store.note_tried(build, key, outage, self.now()) {
+            self.alert("owed_replay_failed", key, &e.to_string());
+        }
+        self.look_for_owed(sense_id, self.now().saturating_add(LOOK_AGAIN_MS));
     }
 
-    /// Records that turn `inbound_key` failed on this build for a reason no retry fixes, so
-    /// [`Self::replay_owed`] leaves it to a later build. An outage is not recorded: it passes
-    /// on its own, and the next connect tries again.
-    pub(super) fn note_failed_here(&self, inbound_key: &str) {
-        let _ = self
-            .inner
-            .store
-            .set_flag(&self.failed_here_flag(inbound_key), true, self.now());
+    /// Whether a try at the turn `key`, or at the message it answers, was given up on this build.
+    pub(super) fn tried_here(&self, key: &str) -> bool {
+        [key, ouro_arc::answers(key)].iter().any(|key| {
+            let tried = self.inner.store.tried(&self.inner.config.build, key);
+            tried.is_ok_and(|tried| tried.is_some())
+        })
+    }
+
+    /// Whether the turn `key` answers owed messages and a round of its tries was given up before.
+    pub(super) fn tried_again(&self, key: &str) -> bool {
+        let tried = || self.inner.store.tried(&self.inner.config.build, key);
+        is_owed_replay(key) && tried().is_ok_and(|tried| tried.is_some())
+    }
+
+    /// The agent was asked about the message the turn `key` answers and chose silence: it isn't
+    /// asked again on this build.
+    pub(super) fn note_left_unanswered(&self, key: &str) {
+        let (store, build) = (&self.inner.store, &self.inner.config.build);
+        if let Err(e) = store.note_left_unanswered(build, ouro_arc::answers(key), self.now()) {
+            self.alert("owed_replay_failed", key, &e.to_string());
+        }
+    }
+
+    /// Has the host look for `sense_id`'s owed messages at `at_ms`, or sooner if it will already.
+    pub(super) fn look_for_owed(&self, sense_id: &str, at_ms: u64) {
+        if self.inner.config.outage_replay.backoff_ms.is_empty() {
+            return;
+        }
+        let key = format!("{LOOK}{sense_id}");
+        self.inner.replays.book_sooner(&key, sense_id, at_ms);
+        self.start_replay_thread();
+    }
+
+    /// Records, for a turn that answers owed messages, whether what stops it passes on its own
+    /// (an outage, or its sense being away), so the next connect tries it again.
+    pub(super) fn note_outage(&self, key: &str, outage: bool) {
+        if is_owed_replay(key)
+            && let Err(e) = self.inner.store.note_outage(key, outage, self.now())
+        {
+            self.alert("owed_replay_failed", key, &e.to_string());
+        }
     }
 
     /// Runs one turn per chat that owes messages and came through `sense_id`, on its newest
-    /// owed message with the earlier ones as context, unless this build already tried that
-    /// chat. Returns how many it queued. Held while the agent or the sense is paused; a resume
-    /// calls it again.
+    /// owed message with the earlier ones as context, now that the sense connected or a pause
+    /// ended. A chat this build already tried waits its time (`next_try_ms`), unless an outage
+    /// ended the try. Returns how many it queued. Held while the agent or the sense is paused; a
+    /// resume calls it again.
     pub fn replay_owed(&self, sense_id: &str) -> usize {
+        self.try_owed(sense_id, true)
+    }
+
+    /// Looks again at the owed messages of a sense that stayed connected, when `booking` says so.
+    pub(super) fn retry_owed(&self, key: &str, booking: &crate::outage_replay::Booking) -> usize {
+        self.inner.replays.remove_if_unchanged(key, booking);
+        self.try_owed(&booking.sense_id, false)
+    }
+
+    /// Runs the chats that owe messages and are due, and books a look at the others' time.
+    /// `connecting` when the sense just connected or was resumed: a chat no try was given up in
+    /// is then due at once.
+    fn try_owed(&self, sense_id: &str, connecting: bool) -> usize {
         if !self.is_connected(sense_id) {
             return 0;
         }
         let store = &self.inner.store;
+        let now = self.now();
         if self.holds_replays(sense_id) {
+            // A look waits out a pause, however it ends.
+            self.look_for_owed(sense_id, now.saturating_add(LOOK_AGAIN_MS));
             return 0;
         }
-        let now = self.now();
         let since = now.saturating_sub(OWED_WINDOW_MS);
         let read = store
             .forget_answers(since)
@@ -332,37 +491,113 @@ impl Host {
             Ok(chats) => chats,
             Err(e) => {
                 self.alert("owed_replay_failed", sense_id, &e.to_string());
+                self.look_for_owed(sense_id, now.saturating_add(LOOK_AGAIN_MS));
                 return 0;
             }
         };
+        let build = &self.inner.config.build;
         let mut queued = 0;
+        let mut next: Option<u64> = None;
+        let mut look = |at: u64| next = Some(next.map_or(at, |next| next.min(at)));
         for chat in chats {
-            let Some(newest) = chat.newest() else {
+            // One the agent was asked about on this build, and left or answered, is over with, and
+            // doesn't hold back an older one that failed after it.
+            let over = |m: &OwedMessage| {
+                let key = format!("{OWED_REPLAY_PREFIX}{build}:{}", m.inbound_key);
+                let ended = |t: ouro_arc::TurnAttempt| {
+                    t.status == TurnStatus::Completed && t.last_error.is_none()
+                };
+                store
+                    .left_unanswered(build, &m.inbound_key)
+                    .unwrap_or(false)
+                    || store.turn_attempt(&key).ok().flatten().is_some_and(ended)
+            };
+            let Some(at) = chat.messages.iter().rposition(|m| !over(m)) else {
                 continue;
             };
+            let (newest, owed) = (&chat.messages[at], &chat.messages[..=at]);
             if newest.payload["sense_id"].as_str() != Some(sense_id) {
                 continue;
             }
-            // A chat with a turn queued or running answers its owed messages in that turn.
+            // A chat with a turn queued or running answers its owed messages in that turn. That
+            // turn may fail or say nothing, so look again.
             let ck = conv_key(&chat.transport, &chat.conversation_id);
             let waits = |job: &super::Job| {
                 conv_key(&job.params.transport, &job.params.conversation_id) == ck
             };
-            if lock(&self.inner.convs).contains_key(&ck) || lock(&self.inner.held).iter().any(waits)
+            let key = format!("{OWED_REPLAY_PREFIX}{build}:{}", newest.inbound_key);
+            if lock(&self.inner.convs).contains_key(&ck)
+                || lock(&self.inner.held).iter().any(waits)
+                // Its last try is still being put away: `start` would drop it.
+                || lock(&self.inner.active_keys).contains(&key)
             {
+                look(next_try_ms(newest.received_at_ms, now));
                 continue;
             }
-            // It failed on this build for a reason no retry fixes: it would fail the same way.
-            if store
-                .flag(&self.failed_here_flag(&newest.inbound_key))
-                .unwrap_or(false)
-            {
-                continue;
+            let tried = match store.turn_attempt(&key) {
+                Ok(tried) => tried,
+                Err(e) => {
+                    self.alert("owed_replay_failed", sense_id, &e.to_string());
+                    look(next_try_ms(newest.received_at_ms, now));
+                    continue;
+                }
+            };
+            let mut reopened = None;
+            let at_once = match tried.as_ref().map(|turn| turn.status) {
+                None => {
+                    connecting
+                        && !store
+                            .tried(build, &newest.inbound_key)
+                            .is_ok_and(|t| t == Some(true))
+                }
+                Some(TurnStatus::Abandoned) if connecting => {
+                    reopened = store.reopen_after_outage(&key, now).unwrap_or_else(|e| {
+                        self.alert("owed_replay_failed", sense_id, &e.to_string());
+                        None
+                    });
+                    reopened.is_some()
+                }
+                Some(TurnStatus::Abandoned) => false,
+                // Over: it answered, or the agent chose not to.
+                Some(TurnStatus::Completed)
+                    if tried.as_ref().is_some_and(|turn| turn.last_error.is_none()) =>
+                {
+                    continue;
+                }
+                Some(TurnStatus::Completed) => false,
+                // No worker has it, so it waits for its next attempt. One whose booking was lost,
+                // as when the store failed just then, is booked again.
+                Some(TurnStatus::Pending | TurnStatus::Running) => {
+                    let at = next_try_ms(newest.received_at_ms, now);
+                    if self.inner.replays.booking(&key).is_none() {
+                        self.inner.replays.book(&key, sense_id, at);
+                    }
+                    look(at);
+                    continue;
+                }
+            };
+            if !at_once {
+                // The answer went out and may have arrived: nothing to try but at a connect.
+                if tried.is_none() && newest.last_error.as_deref() == Some(REPLY_UNCONFIRMED) {
+                    continue;
+                }
+                let keys = owed.iter().map(|m| m.inbound_key.as_str());
+                let last = (keys.chain([key.as_str()]))
+                    .filter_map(|key| store.last_try_ms(build, key).ok().flatten())
+                    .max()
+                    .unwrap_or(newest.received_at_ms);
+                let due = next_try_ms(newest.received_at_ms, last);
+                if now < due {
+                    look(due);
+                    continue;
+                }
+                // What it said may have arrived, so it is never said again.
+                if tried.is_some()
+                    && (self.answered(&key) || self.has_unresolved_approval_outbound(&key))
+                {
+                    continue;
+                }
             }
-            let key = format!(
-                "{OWED_REPLAY_PREFIX}{}:{}",
-                self.inner.config.build, newest.inbound_key
-            );
             let mut payload = newest.payload.clone();
             payload["key"] = json!(key);
             payload["came_from"] = json!(newest.machine);
@@ -373,10 +608,7 @@ impl Host {
                     .and_then(|p: InboundParams| reply_target(&p))
             };
             let newest_target = target(&newest.payload);
-            if chat
-                .messages
-                .iter()
-                .any(|m| target(&m.payload) != newest_target)
+            if owed.iter().any(|m| target(&m.payload) != newest_target)
                 && let Some(meta) = payload["params"]["transport_meta"].as_object_mut()
             {
                 meta.insert(APART_META.into(), json!(true));
@@ -389,9 +621,25 @@ impl Host {
                 },
                 now,
             );
-            if !matches!(recorded, Ok(InboundOutcome::Fresh { .. })) {
-                continue;
-            }
+            let again = || store.reopen_failed(&key, self.inner.config.max_turn_attempts, now);
+            let attempts = match (recorded, reopened) {
+                (_, Some(attempts)) => attempts,
+                (Ok(InboundOutcome::Fresh { .. }), _) => 0,
+                (Ok(InboundOutcome::Duplicate { .. }), _) => match again() {
+                    Ok(Some(attempts)) => attempts,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        self.alert("owed_replay_failed", sense_id, &e.to_string());
+                        look(next_try_ms(newest.received_at_ms, now));
+                        continue;
+                    }
+                },
+                (Err(e), _) => {
+                    self.alert("owed_replay_failed", sense_id, &e.to_string());
+                    look(next_try_ms(newest.received_at_ms, now));
+                    continue;
+                }
+            };
             // Paused while it was being recorded.
             if self.held_by_pause(&key, sense_id) {
                 continue;
@@ -402,7 +650,7 @@ impl Host {
                     inbound_key: key.clone(),
                     transport: chat.transport.clone(),
                     payload,
-                    attempts: 0,
+                    attempts,
                     last_started_ms: None,
                     last_error: None,
                     machine_id: None,
@@ -415,15 +663,28 @@ impl Host {
                 Level::Info,
                 &[
                     ("key", json!(key)),
-                    ("owed", json!(chat.messages.len())),
+                    ("owed", json!(owed.len())),
                     ("oldest_ms", json!(chat.oldest_ms())),
                 ],
             );
             self.enqueue(job);
             queued += 1;
         }
+        if let Some(at) = next {
+            self.emit(
+                "owed_retry_booked",
+                Level::Info,
+                &[("wait_ms", json!(at.saturating_sub(now)))],
+            );
+            self.look_for_owed(sense_id, at);
+        }
         queued
     }
+}
+
+/// Whether the booking `key` is a look for owed messages.
+pub(super) fn is_look(key: &str) -> bool {
+    key.starts_with(LOOK)
 }
 
 /// Whether `key` is a turn that answers a chat's owed messages.

@@ -119,29 +119,84 @@ fn every_turn_is_told_its_skills_and_when_each_is_for() {
     };
     let skill = "---\nname: expenses\ndescription: Use when someone paid for something, or asks what they spent. Not for budgets.\n---\nAttach every receipt.\n";
     let line = "\n- expenses: Use when someone paid for something, or asks what they spent. Not for budgets.";
-    assert!(!told("hello").contains("expenses"));
+    let first = told("hello");
+    assert!(!first.contains("expenses"));
 
+    // One that joins leaves the cached prefix as it was, and the conversation is told of it once.
     write(&root, "skills/expenses/SKILL.md", skill);
-    let with = told("hello");
-    assert!(with.contains(line), "{with}");
-    assert!(!with.contains("Attach every receipt."), "{with}");
-    assert_eq!(told("again"), with, "the cached prefix stays the same");
+    for text in ["hello", "again"] {
+        assert_eq!(told(text), first);
+        let sent = model.seen.lock().unwrap().last().unwrap().clone();
+        let sent: Vec<&str> = sent.messages.iter().filter_map(turn_context_of).collect();
+        assert_eq!(sent.concat().matches(line).count(), 1, "{sent:?}");
+        assert!(!sent.concat().contains("Attach every receipt."), "{sent:?}");
+    }
+    let other = TurnRequest::new("other", "hello");
+    d.run_turn(&other, &model).unwrap();
+    let sent = model.seen.lock().unwrap().last().unwrap().clone();
+    let block = sent.messages.last().and_then(turn_context_of).unwrap();
+    assert!(block.contains(line), "{block}");
 
     write(
         &root,
         "skills/expenses/SKILL.md",
         &skill.replace("paid for", "bought"),
     );
-    assert!(told("hello").contains("Use when someone bought something"));
+    let edited = told("hello");
+    assert!(edited.contains("Use when someone bought something"));
+    // A new start lists it with the rest, and says nothing more.
+    let d = Daemon::open(&root).unwrap();
+    d.run_turn(&TurnRequest::new("new", "hello"), &model)
+        .unwrap();
+    assert_eq!(model.system(), edited);
+    let sent = model.seen.lock().unwrap().last().unwrap().clone();
+    let block = sent.messages.last().and_then(turn_context_of).unwrap();
+    assert!(!block.contains("expenses"), "{block}");
+
+    std::fs::remove_file(root.join("skills/expenses/SKILL.md")).unwrap();
+    d.run_turn(&TurnRequest::new("new", "hello"), &model)
+        .unwrap();
+    assert!(!model.system().contains("expenses"));
 }
 
-/// Loads the skill `expenses` when a habit's prompt asks it to, and keeps what it was sent.
+/// A Family sender's turn in a group with someone unknown in it is sent its earlier Family turns
+/// without their context, so what only those said has to be said again.
+#[test]
+fn a_family_turn_in_a_group_with_an_unknown_member_is_told_again_of_a_late_skill() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let model = Capturing::default();
+    let told = |trust: Trust, text: &str| {
+        let mut req = TurnRequest::new("chat:orchard-group", text);
+        req.trust = trust;
+        req.group = Some(Default::default());
+        d.run_turn(&req, &model).unwrap();
+        let sent = model.seen.lock().unwrap().last().unwrap().clone();
+        let sent: Vec<&str> = sent.messages.iter().filter_map(turn_context_of).collect();
+        sent.concat()
+            .matches("\n- expenses: Files receipts.")
+            .count()
+    };
+    assert_eq!(told(Trust::Family, "hello"), 0);
+    let skill = "---\nname: expenses\ndescription: Files receipts.\n---\nAttach each one.\n";
+    write(&root, "skills/expenses/SKILL.md", skill);
+    for text in ["hello again", "and again"] {
+        assert_eq!(told(Trust::Family, text), 1);
+    }
+    // It is sent the whole of a turn of lower trust, so what that one said isn't said again.
+    assert_eq!(told(Trust::Acquaintance, "hi all"), 1);
+    assert_eq!(told(Trust::Family, "hello, you"), 1);
+}
+
+/// Loads the skill `expenses` when a habit's prompt asks it to, and keeps what the habit was sent.
 #[derive(Default)]
 struct LoadsExpenses(Mutex<String>);
 
 impl ModelExecutor for LoadsExpenses {
     fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
         let mut r = r.clone();
+        let habit = (r.messages.iter()).any(|m| m.text().contains("File expenses."));
         let asked = r
             .messages
             .last()
@@ -151,10 +206,10 @@ impl ModelExecutor for LoadsExpenses {
                 r#"/tool load_skill {"name":"expenses"}"#,
             )];
         }
-        self.0
-            .lock()
-            .unwrap()
-            .push_str(&format!("{:?}{:?}", r.system, r.messages));
+        if habit {
+            let sent = format!("{:?}{:?}", r.system, r.messages);
+            self.0.lock().unwrap().push_str(&sent);
+        }
         SyntheticModel.complete(&r, c)
     }
 }
@@ -507,6 +562,51 @@ fn a_lane_provider_edit_runs_the_next_turn_on_the_new_provider() {
 }
 
 #[test]
+fn a_habits_result_hides_its_links_key_and_says_where_it_is_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    for (id, trust, body) in [
+        ("plan", "family", link),
+        ("tidy", "family", "Tidy up."),
+        ("open", "acquaintance", link),
+    ] {
+        let habit = format!("---\ncadence: 1h\nstatus: active\ntrust: {trust}\n---\n{body}\n");
+        write(&root, &format!("habits/{id}.md"), &habit);
+    }
+    let d = Daemon::open(&root).unwrap();
+    let read_as = |trust: Trust, tool: &str, id: &str| -> serde_json::Value {
+        let mut req = TurnRequest::new("s", &format!(r#"/tool {tool} {{"id":"{id}"}}"#));
+        req.trust = trust;
+        d.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
+        let (text, is_error) = crate::scheduler::last_tool_result_for_session(&root, "s");
+        assert!(!is_error, "{text}");
+        serde_json::from_str(&text).unwrap()
+    };
+    let read = |tool: &str, id: &str| read_as(Trust::Family, tool, id);
+    let ran = read("run_habit_now", "plan");
+    for said in [&ran["summary"], &ran["receipt"]["summary"]] {
+        let said = said.as_str().unwrap();
+        let hidden = said.contains("plans.example/s/[REDACTED:link-key]");
+        assert!(hidden && !said.contains(link), "{ran}");
+    }
+    let how = ran["hidden"].as_str().unwrap();
+    assert!(how.contains("list_scheduled_tasks"), "{how}");
+    let whole = read("list_scheduled_tasks", "plan");
+    let receipt = &whole["habits"][0]["last_receipt"]["summary"];
+    assert!(receipt.as_str().unwrap().contains(link), "{whole}");
+    assert!(read("run_habit_now", "tidy")["hidden"].is_null());
+    // A guest can't list habits, so it isn't sent to look there.
+    let ran = read_as(Trust::Friend, "run_habit_now", "open");
+    let how = ran["hidden"].as_str().unwrap();
+    assert!(
+        how.contains("Only a Family turn") && !how.contains("list_"),
+        "{how}"
+    );
+}
+
+#[test]
 fn a_new_credential_leaves_a_daemon_that_reads_none_on_its_own_model() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
@@ -615,4 +715,86 @@ fn a_friend_file_nobody_can_read_is_reported_and_stops_no_turn() {
         says.contains("friends/sam.json") && says.contains("git conflict"),
         "{says}"
     );
+}
+
+/// Both files read well, so nothing else says that a message from that number has two senders.
+#[test]
+fn doctor_names_friend_files_that_claim_one_sender() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let friend = |name: &str, ids: &str| {
+        let trust = if name == "noa" { "stranger" } else { "friend" };
+        format!(r#"{{"id":"{name}","name":"{name}","trustLevel":"{trust}","externalIds":[{ids}]}}"#)
+    };
+    let phone = |provider: &str, number: &str| {
+        format!(r#"{{"provider":"{provider}","externalId":"{number}"}}"#)
+    };
+    let in_tenant = |t: &str| {
+        format!(
+            r#"{{"provider":"aad","externalId":"0f8fad5b-d9cb-469f-a165-70867728950e","tenantId":"{t}"}}"#
+        )
+    };
+    for (file, ids) in [
+        ("max", phone("imessage-handle", "+1 (555) 010-0004")),
+        ("noa", phone("imessage", "+15550100004")),
+        ("kim", phone("telegram", "15550100004")),
+        ("lee", in_tenant("tenant-a")),
+        ("sam", in_tenant("tenant-b")),
+        // The same access, so it changes nobody's: people share phones.
+        ("pat", phone("phone", "+15550100005")),
+        ("rob", phone("imessage", "+15550100005")),
+    ] {
+        write(&root, &format!("friends/{file}.json"), &friend(file, &ids));
+    }
+    let doctor = Daemon::open(&root).unwrap().doctor();
+    let found = doctor["diagnostics"].as_array().unwrap();
+    let named: Vec<_> = (found.iter())
+        .filter(|x| x["code"] == "friends_share_a_sender")
+        .collect();
+    assert_eq!(named.len(), 2, "{found:?}");
+    // The lower access already applies, and an error would have an update put back.
+    let severity = [&named[0]["severity"], &named[1]["severity"]];
+    assert_eq!(severity, ["warning", "warning"], "{found:?}");
+    let calls = named[1]["message"].as_str().unwrap();
+    assert!(calls.contains("the same voice id"), "{calls}");
+    let says = named[0]["message"].as_str().unwrap();
+    assert!(
+        says.contains("friends/max.json") && says.contains("friends/noa.json"),
+        "{says}"
+    );
+    assert!(!says.contains("0004"), "{says}");
+}
+
+/// friends' `upsert_group` puts a group chat's own id on everyone in it, as if it were theirs.
+#[test]
+fn doctor_says_nothing_of_friends_who_are_in_one_group_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let groups = [
+        ("imessage-handle", "group:any;+;g1"),
+        ("imessage-handle", "imessage:any;+;chat123456789"),
+        ("imessage-handle", "book club"),
+        ("aad", "group:team-chat"),
+        ("aad", "19:abc123@thread.v2"),
+        ("aad", "teams:19:meeting_abc@thread.v2"),
+        ("telegram-user", "-1001234567890"),
+        ("email-address", "group:book-club@example.com"),
+        ("a2a-agent", "group:any;+;g1"),
+        ("local", "group:family"),
+    ];
+    for (name, trust) in [
+        ("ana", "family"),
+        ("ben", "acquaintance"),
+        ("cy", "stranger"),
+    ] {
+        let ids: Vec<serde_json::Value> = (groups.iter())
+            .map(|(provider, id)| json!({"provider": provider, "externalId": id}))
+            .collect();
+        let file = json!({"id": name, "name": name, "trustLevel": trust, "externalIds": ids});
+        write(&root, &format!("friends/{name}.json"), &file.to_string());
+    }
+    let doctor = Daemon::open(&root).unwrap().doctor();
+    let found = doctor["diagnostics"].as_array().unwrap();
+    let shared = found.iter().any(|x| x["code"] == "friends_share_a_sender");
+    assert!(!shared, "{found:?}");
 }

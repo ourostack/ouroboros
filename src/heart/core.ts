@@ -11,7 +11,7 @@ import { isGuest } from "../repertoire/guest-tools";
 import { findToolsSkillNote } from "../repertoire/skill-search";
 import { declaredTools } from "../repertoire/skill-summaries";
 import { APPROVAL_UNAVAILABLE_REJECTION, approvalPolicyForToolName, classifyApprovalForInvocation, executeTool, preflightToolCall, summarizeArgs, buildToolResultSummary, selectToolsForChannel, reduceToolSelection, ToolSelectionError, riskProfileForToolName, resolveToolDefinition, turnAdmitsTool } from "../repertoire/tools";
-import { shellCommandOnlyReads } from "../repertoire/guardrails";
+import { shellCommandLooksUp, shellCommandOnlyReads } from "../repertoire/guardrails";
 import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelection } from "../repertoire/tools-base";
 import { withCode } from "../repertoire/tools-base";
 import { FLOW_TOOL_REFUSALS, SETTLE_CHECK_BACK_CADENCE } from "../repertoire/tools-flow";
@@ -2693,8 +2693,8 @@ async function runCountedTurn(
             callbacks.onError(new Error("request too large, sending less history and retrying..."), "transient");
             return callProviderTurnWithOverflowRecovery()
           }
-          // A provider may refuse an oversized request with a bare 400 (Copilot does): at half the window or more, treat it as one.
-          const refusedLarge = isRejectedRequest(error) && estimateTokensForMessages(attemptMessages) * 2 >= getContextConfig(providerRuntime.model).maxTokens
+          // A provider may refuse an oversized request with a bare 400 (Copilot does): at half the window or more, treat it as one unless it says why.
+          const refusedLarge = isRejectedRequest(error) && providerRuntime.classifyError(error as Error) === "unknown" && estimateTokensForMessages(attemptMessages) * 2 >= getContextConfig(providerRuntime.model).maxTokens
           if ((isContextOverflow(error) || refusedLarge) && !overflowRetried) {
             overflowRetried = true;
             const protectedStart = currentUserMessage ? Math.max(0, attemptMessages.indexOf(currentUserMessage)) : 0
@@ -2718,8 +2718,8 @@ async function runCountedTurn(
             callbacks.onError(new Error("context trimmed, retrying..."), "transient");
             return callProviderTurn()
           }
-          // A 400 for spent credit is not a malformed request: correcting history cannot fix it.
-          if (isRejectedRequest(error) && !rejectedRequestRetried && providerRuntime.classifyError(error as Error) !== "usage-limit") {
+          // A 400 for spent credit, a refused key or a busy provider is not a malformed request: correcting history cannot fix it.
+          if (isRejectedRequest(error) && !rejectedRequestRetried && providerRuntime.classifyError(error as Error) === "unknown") {
             // Never leave the agent unable to answer: correct what the runtime sent, tell the agent why, and let it carry on.
             rejectedRequestRetried = true;
             replayedReasoningDropped = true;
@@ -4102,9 +4102,9 @@ async function runCountedTurn(
           const changesState = toolRiskProfile?.mutates !== "none" || (dispatchedDefinition?.ax !== undefined && dispatchedDefinition.ax.effect !== "read")
           const fittedResult = shieldDelegatedBanner(fitToolOutputForModel(tc.name, rewriteToolResultForModel(tc.name, toolResult, toolFrictionLedger)));
           // Only the profile counts here: a mail read's card says "write" because the read is logged, and it is still a lookup.
-          // Every shell command has a changing profile; one that plainly only reads is a lookup too.
-          const bringsChange = toolRiskProfile?.mutates !== "none" && !(tc.name === "shell" && shellCommandOnlyReads(String(args.command)))
-          if (recordToolOutcome(toolLoopState, tc.name, args, fittedResult, success, bringsChange, answerSaysItFailed(tc.name, toolResult))) lastProgressIteration = providerIterations
+          // Every shell command and most MCP tools have a changing profile; one that says or shows it only looks is a lookup too.
+          const bringsChange = toolRiskProfile?.mutates !== "none" && !dispatchedDefinition?.looksUp && !(tc.name === "shell" && shellCommandLooksUp(String(args.command)))
+          if (recordToolOutcome(toolLoopState, tc.name, args, fittedResult, success, bringsChange, answerSaysItFailed(tc.name, toolResult), toolResult)) lastProgressIteration = providerIterations
           // A refused report comes back as text with an error code; only one that was filed or saved ends the tries.
           if (success && stepReportIteration !== null && tc.name === "report_failure" && !FAILURE_CODE.test(toolResult)) wrapUpReportTries = WRAP_UP_REPORT_TRIES
           const modelResult = withBudgetNote(invoked === false ? neverRan(fittedResult) : fittedResult, isLastCall(tc), candidateToolNames)

@@ -326,10 +326,11 @@ function fileKey(sodium: Sodium, filePath: string, file: IdentityFile): A2AIdent
 function readMovedIdentity(sodium: Sodium, filePath: string, file: IdentityFile): A2AFileIdentity {
   const slot = a2aKeySlotAt(file.movedTo!)
   if (!slot) throw new Error(`A2A identity file ${filePath} says its key is in ${file.movedTo}, which ouro can't read. Move it back to this machine's keychain with sense-a2a.`)
+  const spare = file.did === undefined ? null : readSpare(sodium, slot, file.did)
   let stored: A2AIdentity | null = null
   let problem: unknown
   try {
-    const seed = slot.read()
+    const seed = slot.read({ haveCopy: spare !== null })
     stored = seed === null ? null : deriveIdentity(sodium, decodeSeed(seed))
   } catch (error) {
     problem = error
@@ -338,7 +339,6 @@ function readMovedIdentity(sodium: Sodium, filePath: string, file: IdentityFile)
     keepSpare(slot, stored)
     return { ...stored, keptIn: slot.describe }
   }
-  const spare = file.did === undefined ? null : readSpare(sodium, slot, file.did)
   if (spare) {
     const restored = !stored && !problem && putBack(slot, spare)
     emitNervesEvent({ level: "warn", component: "channels", event: "channel.a2a_client_identity_spare_used", message: "the key store did not have the A2A client key; used the copy sealed to this machine", meta: { did: spare.did, store: slot.kind, restored } })
@@ -379,34 +379,43 @@ function keepSpare(slot: A2AKeySlot, identity: A2AIdentity): void {
 /** Gives an empty store its key back, for v2 and later runs. False when the store would not take it. */
 function putBack(slot: A2AKeySlot, identity: A2AIdentity): boolean {
   try {
-    slot.add(identity.seed)
-    return slot.read() === identity.seed
+    slot.add(identity.seed, { haveCopy: true })
+    return slot.read({ haveCopy: true }) === identity.seed
   } catch {
     return false
   }
 }
 
 /** Puts `identity` in `slot` unless the slot already has it. Reads it back, so the caller can let go of its own copy. */
-function addToSlot(sodium: Sodium, slot: A2AKeySlot, identity: A2AIdentity, from: string): void {
-  const stored = slot.read()
-  if (stored === null) slot.add(identity.seed)
-  const kept = deriveIdentity(sodium, decodeSeed(stored ?? slot.read() ?? ""))
+function addToSlot(sodium: Sodium, slot: A2AKeySlot, identity: A2AIdentity, from: string, haveCopy = false): void {
+  const stored = slot.read({ haveCopy })
+  if (stored === null) slot.add(identity.seed, { haveCopy })
+  const kept = deriveIdentity(sodium, decodeSeed(stored ?? slot.read({ haveCopy }) ?? ""))
   if (kept.did !== identity.did) throw new Error(`${from} holds ${identity.did}, but ${slot.describe} already keeps ${kept.did}. Nothing was changed. Keep the key your peers know: delete the other copy, then run this again.`)
 }
 
 function keepInStore(sodium: Sodium, slot: A2AKeySlot, filePath: string, file: IdentityFile | null): A2AFileIdentity {
-  let stored: string | null
-  try {
-    stored = slot.read()
-  } catch (error) {
+  // The store can't be reached, as over SSH with a locked keychain. The file still has the key, so use it and move it another time.
+  const leaveInFile = (error: unknown): A2AFileIdentity => {
     if (!file) throw error
-    // The store can't be reached, as over SSH with a locked keychain. The file still has the key, so use it and move it another time.
     const identity = fileKey(sodium, filePath, file)
     emitNervesEvent({ level: "warn", component: "channels", event: "channel.a2a_client_identity_not_moved", message: "could not reach the key store; the A2A client key is still in its plaintext file", meta: { did: identity.did, store: slot.kind, reason: String(error) } })
     return { ...identity, keptIn: `plaintext file (${filePath}), until ${slot.describe} can be reached` }
   }
+  let stored: string | null
+  try {
+    stored = slot.read({ haveCopy: file !== null })
+  } catch (error) {
+    return leaveInFile(error)
+  }
   const identity = file ? fileKey(sodium, filePath, file) : deriveIdentity(sodium, stored === null ? mintSeed() : decodeSeed(stored))
-  addToSlot(sodium, slot, identity, filePath)
+  try {
+    addToSlot(sodium, slot, identity, filePath, file !== null)
+  } catch (error) {
+    // A locked keychain can say it has no such item, then ask for the password to save one.
+    if ((error as { code?: unknown }).code === "keychain-refused") return leaveInFile(error)
+    throw error
+  }
   keepSpare(slot, identity)
   writeJsonAtomicSync(filePath, { version: 1, did: identity.did, movedTo: slot.describe, note: MOVED_NOTE })
   emitNervesEvent({

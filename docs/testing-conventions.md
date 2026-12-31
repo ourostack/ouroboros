@@ -52,6 +52,10 @@ Release preflight audits the root packages and fails a pull request only for a m
 
 Once an hour, the [npm advisories](https://github.com/ourostack/.github/blob/main/tools/npm-advisories/npm-advisories.mjs) job in ourostack/.github audits `main` and opens the pull request that fixes what it finds, raising the entry in `package.json`'s `overrides` where one holds the version. It lists an advisory no release fixes in an issue here.
 
+## Intentional Debt
+
+`docs/intentional-debt.json` lists shortcuts taken on purpose, each with an owner, a due date and what ends it. Preflight fails a pull request that adds or changes an entry that is invalid or already due. An entry that falls due on `main` fails nobody's checks: the daily `Intentional debt` workflow opens an issue for its owner, and closes it once the entry is resolved or given a later date.
+
 ## Dated npm Audit Exceptions
 
 The existing release-preflight policy permits reviewed entries in `docs/audit-exceptions.json` when no patched release exists. A normal repository-reviewed PR and required-check merge authorize an entry; the policy does not name a separate approval role. General `intentional-debt.json` records do not accept npm advisories.

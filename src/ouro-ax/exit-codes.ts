@@ -21,10 +21,15 @@ interface ExitCode {
   meaning: string;
 }
 
+/**
+ * The shared codes: 2 (`usage`) covers a missing or wrong argument, or a refusal before anything ran; nothing was done.
+ *
+ * @claim "2 (`usage`) covers a missing or wrong argument, or a refusal before anything ran" registry/ouro/ax/exit-codes.test.mts verify:testExists(registry/ouro/ax/exit-codes.test.mts::code 2 covers a usage mistake or a refusal before anything ran)
+ */
 const BASE_EXIT_CODES: readonly ExitCode[] = Object.freeze([
   { code: 0, name: "ok", short: "ok", meaning: "ok" },
   { code: 1, name: "error", short: "error", meaning: "error: the message says what to do" },
-  { code: 2, name: "usage", short: "usage", meaning: "usage: a missing or wrong argument; nothing was done" },
+  { code: 2, name: "usage", short: "usage", meaning: "usage: a missing or wrong argument, or a refusal before anything ran; nothing was done" },
 ]);
 
 /**

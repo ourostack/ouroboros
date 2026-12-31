@@ -4,7 +4,7 @@
 //! the ones that finished while it was down and marks only genuinely vanished ones `dead`.
 
 use ouro_arc::{ArcError, ArcStore, JobRecord, JobStatus, NewJob};
-use ouro_core::{OsRng, random_hex};
+use ouro_core::{Clock, OsRng, SystemClock, ToolContext, Trust, random_hex};
 use ouro_sandbox::{
     CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox, SandboxError,
     SandboxSpec, booted_at, inspect_process, kill_tree, open_plain,
@@ -178,17 +178,22 @@ impl JobManager {
     }
 
     /// Foreground commands and jobs get the same child-only environment. A Unix job's outer
-    /// shell also records its exit code so a restarted daemon can recover it.
+    /// shell also records its exit code so a restarted daemon can recover it. `limit_ms` is when
+    /// Ouro stops the command, if it does: what outlives it no longer has its turn's trust.
     pub(crate) fn shell_command(
         &self,
-        session: &str,
+        ctx: &ToolContext,
+        limit_ms: Option<u64>,
         command: &str,
         cwd: &Path,
         exit: Option<&Path>,
     ) -> Result<CommandSpec, JobError> {
         // Only the agent's command gets normal checkout modes. The job's outer shell
         // keeps the daemon's mask when it writes the exit file.
-        const RUN: &str = r#"umask 022 && exec /bin/sh -c "$1""#;
+        //
+        // It runs in bash, as agents write it: `echo` in a Mac's `/bin/sh` drops everything after a
+        // `\c`. Looked for here because a container may have none.
+        const RUN: &str = r#"umask 022 && if [ -x /bin/bash ]; then exec /bin/bash -c "$1"; else exec /bin/sh -c "$1"; fi"#;
         let mut cmd = if cfg!(windows) {
             CommandSpec::new("cmd", &["/C", command], cwd)
         } else if let Some(exit) = exit {
@@ -206,8 +211,11 @@ impl JobManager {
         } else {
             CommandSpec::new("/bin/sh", &["-c", RUN, "ouro-shell", command], cwd)
         };
-        let id = self.store.shell_session_id(session)?;
+        let id = self.store.shell_session_id(&ctx.session_id)?;
+        let until_ms = limit_ms.map(|limit| SystemClock.now_ms().saturating_add(limit));
         cmd.env.push(("OURO_SESSION_ID".into(), id));
+        cmd.env
+            .push((Trust::SHELL_ENV.into(), ctx.trust.for_shell(until_ms)));
         Ok(cmd)
     }
 
@@ -219,14 +227,14 @@ impl JobManager {
         spec: &SandboxSpec,
         command: &str,
         cwd: &Path,
-        session: &str,
+        ctx: &ToolContext,
     ) -> Result<String, JobError> {
         let id = format!("job-{}", random_hex(&OsRng, 6));
         let job_dir = self.dir.join(&id);
         ouro_core::private_files::create_dir(&self.dir).map_err(|e| JobError::Io(e.to_string()))?;
         let log = job_dir.join("out.log");
         let exit = exit_file(&self.dir, &id);
-        let mut cmd = self.shell_command(session, command, cwd, Some(&exit))?;
+        let mut cmd = self.shell_command(ctx, None, command, cwd, Some(&exit))?;
         std::fs::create_dir_all(&job_dir).map_err(|e| JobError::Io(e.to_string()))?;
         // A watch may try this again every minute.
         let undo = || {

@@ -218,6 +218,7 @@ fn hooks_receive_one_structured_json_object_on_stdin() {
         HookEvent::PreToolUse,
         "search",
         &json!({"query": "todo"}),
+        &CancelToken::new(),
     );
     assert_eq!(out.blocked, None);
     let payload = read_json(&native);

@@ -476,6 +476,21 @@ describe("vault unlock local stores", () => {
     expect(() => readVaultUnlockSecret(config, { platform: "darwin", spawnSync })).toThrow("Blocked by the sandbox this command runs in")
   })
 
+  it("reports a timed-out keychain read or removal rather than treating the vault secret as missing", () => {
+    emitTestEvent("vault unlock keychain read timeout")
+    const spawnSync = vi.fn(() => ({
+      status: null, stdout: "", stderr: "",
+      error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }),
+    })) as VaultUnlockDeps["spawnSync"]
+    expect(() => clearVaultUnlockSecret(config, { platform: "darwin", spawnSync }))
+      .toThrow("failed to clear vault unlock secret from macOS Keychain: the keychain did not respond")
+    expect(spawnSync).toHaveBeenCalledWith("security", expect.arrayContaining(["delete-generic-password"]), { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" })
+    expect(() => readVaultUnlockSecret(config, { platform: "darwin", spawnSync }))
+      .toThrow("the keychain did not respond; it may be locked")
+    // Answer once, so the next test's keychain gets the long wait again.
+    readVaultUnlockSecret(config, { platform: "darwin", spawnSync: vi.fn(() => ok("secret")) as VaultUnlockDeps["spawnSync"] })
+  })
+
   it("renders no-agent repair guidance for missing secure stores and locked stores", () => {
     emitTestEvent("vault unlock no agent repair guidance")
     const namelessConfig = { email: config.email, serverUrl: config.serverUrl }
@@ -515,7 +530,7 @@ describe("vault unlock local stores", () => {
     expect(storeVaultUnlockSecret(config, "new-material", { platform: "darwin", spawnSync: spawn as VaultUnlockDeps["spawnSync"] }))
       .toMatchObject({ kind: "macos-keychain" })
     // The secret goes in on standard input; a command line is readable by every process.
-    expect(spawn).toHaveBeenLastCalledWith("security", ["-i"], { encoding: "utf8", input: expect.stringMatching(/^add-generic-password -U "-s" .* "-w" "new-material"\n$/) })
+    expect(spawn).toHaveBeenLastCalledWith("security", ["-i"], { encoding: "utf8", input: expect.stringMatching(/^add-generic-password -U "-s" .* "-w" "new-material"\n$/), timeout: 30_000, killSignal: "SIGKILL" })
 
     const failedWrite = vi.fn(() => fail("access denied"))
     expect(() => storeVaultUnlockSecret(config, "new-material", { platform: "darwin", spawnSync: failedWrite as VaultUnlockDeps["spawnSync"] }))
@@ -877,7 +892,7 @@ describe("vault unlock local stores", () => {
     const spawn = vi.fn((_command: string, _args: readonly string[], options: { input?: string } = {}) => {
       const payload = JSON.parse(options.input ?? "{}") as { mode: string }
       if (payload.mode === "protect") return ok("ciphertext\n")
-      if (payload.mode === "unprotect") return ok("local-unlock-material\n")
+      if (payload.mode === "unprotect") return ok(`${Buffer.from("local-unlock-material").toString("base64")}\n`)
       return fail("bad mode")
     })
     const deps: VaultUnlockDeps = { platform: "win32", homeDir, spawnSync: spawn as VaultUnlockDeps["spawnSync"] }
@@ -900,6 +915,28 @@ describe("vault unlock local stores", () => {
     expect(fs.readFileSync(emptyStore.location, "utf8")).toBe("\n")
   })
 
+  it("asks Windows DPAPI in plain ASCII, so no console's character set can change a secret", () => {
+    emitTestEvent("vault unlock windows dpapi ascii")
+    const secret = "sk-é£😀 \"two\""
+    const asked: string[] = []
+    const scripts = new Set<string>()
+    const spawn = vi.fn((_command: string, args: readonly string[], options: { input?: string } = {}) => {
+      scripts.add(args.at(-1)!)
+      asked.push(options.input!)
+      const payload = JSON.parse(options.input!) as { secret?: string; ciphertext?: string }
+      return ok(payload.secret === undefined ? payload.ciphertext! : Buffer.from(payload.secret).toString("base64"))
+    })
+    const deps: VaultUnlockDeps = { platform: "win32", homeDir: tempHome(), spawnSync: spawn as VaultUnlockDeps["spawnSync"] }
+
+    storeVaultUnlockSecret(config, secret, deps)
+    expect(readVaultUnlockSecret(config, deps).secret).toBe(secret)
+    expect(asked[0]).toContain("sk-\\u00e9\\u00a3\\ud83d\\ude00")
+    expect(asked.join("")).toMatch(/^[\x20-\x7e]+$/)
+    // The engine's tests run its copy on Windows, so this one has to be the same.
+    const engine = fs.readFileSync(path.join(process.cwd(), "engine/crates/ouro-vault/src/local.rs"), "utf8").replaceAll("\r", "")
+    expect([...scripts]).toEqual([/const DPAPI_SCRIPT: &str = r#"([^]*?)"#;/.exec(engine)![1]])
+  })
+
   it("reuses legacy Windows DPAPI files without rewriting before validation", () => {
     emitTestEvent("vault unlock windows dpapi alias fallback")
     const homeDir = tempHome()
@@ -910,7 +947,7 @@ describe("vault unlock local stores", () => {
 
     const spawn = vi.fn((_command: string, _args: readonly string[], options: { input?: string } = {}) => {
       const payload = JSON.parse(options.input ?? "{}") as { mode: string }
-      if (payload.mode === "unprotect") return ok("legacy-unlock-material\n")
+      if (payload.mode === "unprotect") return ok(`${Buffer.from("legacy-unlock-material").toString("base64")}\n`)
       if (payload.mode === "protect") return fail("unexpected rewrite")
       return fail("bad mode")
     })

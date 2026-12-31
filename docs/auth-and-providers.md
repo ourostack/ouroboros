@@ -320,7 +320,7 @@ generate-key | ouro vault item set --agent <agent> --item ops/service --secret-f
 
 `--secret-stdin` takes no argument. Use it with exactly one `--secret-field`, no template, and a non-terminal input. Ouro reads through EOF (up to 64 KiB of UTF-8 text, no NUL bytes), removes one final LF or CRLF, preserves other whitespace and rejects blank input. The usual vault access checks and item replacement behavior apply. Keep secrets out of arguments, including public fields and notes.
 
-`status` checks metadata only. To use a value saved with `item set`, pipe `item get` directly to a trusted command that reads stdin without displaying or recording it. The linked local owner needs access to that agent's unlocked vault. With one secret, omit `--secret-field`; with several, name exactly one. Only its saved UTF-8 bytes go to the pipe, with no added newline. Terminals, regular files and managed records are refused.
+`status` checks metadata only. To use a value saved with `item set`, pipe `item get` directly to a trusted command that reads stdin without displaying or recording it. It works for the agent's linked local owner and for the agent on a login of its own, the one its bundle belongs to; that login needs access to the agent's unlocked vault. A refusal names the condition that failed. With one secret, omit `--secret-field`; with several, name exactly one. Only its saved UTF-8 bytes go to the pipe, with no added newline. Terminals, regular files and managed records are refused.
 
 Templates are convenience only. A template may shape hidden prompts and field names, but it does not create a new credential species. `--template porkbun-api` stores an ordinary vault item with hidden `apiKey` and `secretApiKey` fields.
 

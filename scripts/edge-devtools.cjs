@@ -38,21 +38,34 @@ async function launchEdge({ profile, beforeClose = async () => {}, app = EDGE })
     else waiter.resolve(message.result)
   }
   const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    if (socket.readyState !== WebSocket.OPEN) return reject(new Error(`${method}: Edge closed`))
     const id = ++nextId
     pending.set(id, { resolve, reject, method })
-    socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }))
+    try { socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) })) } catch (error) {
+      pending.delete(id)
+      reject(error)
+    }
   })
   // Edge gone or the socket dropped: fail what's waiting instead of hanging on it.
   socket.onclose = () => {
     for (const waiter of pending.values()) waiter.reject(new Error(`${waiter.method}: Edge closed`))
     pending.clear()
   }
-  const close = async () => {
-    await beforeClose(send).catch(() => {})
+  let closing
+  const close = () => closing ??= (async () => {
+    let timer
+    try {
+      // Chosen for #5036 on 2026-12-29: local cleanup commands get 5s before shutdown proceeds. A conservative guess.
+      await Promise.race([
+        beforeClose(send),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Edge cleanup timed out")), 5000) }),
+      ])
+    } catch { /* a lost DevTools connection must not prevent shutdown and profile removal */ }
+    finally { clearTimeout(timer) }
     socket.close()
     edge.kill()
     await exited
-  }
+  })()
   return { send, close }
 }
 
@@ -71,8 +84,8 @@ async function launchEdge({ profile, beforeClose = async () => {}, app = EDGE })
  * reset removes it first. When an earlier press signs while the count is being saved, arm() leaves the key alone and
  * returns "signed": don't press again. Returns the tab's page(method, params), evaluate(expression), credentials() and arm().
  */
-async function openTab(browser, { credential, transport = "usb", shared } = {}) {
-  const { targetId } = await browser.send("Target.createTarget", { url: "about:blank" })
+async function openTab(browser, { credential, transport = "usb", shared, browserContextId } = {}) {
+  const { targetId } = await browser.send("Target.createTarget", { url: "about:blank", ...(browserContextId ? { browserContextId } : {}) })
   const { sessionId } = await browser.send("Target.attachToTarget", { targetId, flatten: true })
   const page = (method, params) => browser.send(method, params, sessionId)
   await page("WebAuthn.enable", {})

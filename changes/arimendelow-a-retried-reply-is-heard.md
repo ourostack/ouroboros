@@ -1,0 +1,1 @@
+When a restart cuts off a turn in Telegram, Teams or another chat outside iMessage, and the agent sends a message there from another turn before that one goes on, the person now gets the first turn's reply. It used to count as already answered, so the person never got it and the agent's social memory missed it.

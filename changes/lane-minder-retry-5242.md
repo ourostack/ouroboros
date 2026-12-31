@@ -1,0 +1,1 @@
+Minder restart tests now give stopped synthetic daemons the same refused endpoint used by the restart CLI fixtures, outside the ephemeral ports allocated to parallel tests. A regression keeps the old port occupied while checking that the stopped descriptor still refuses connections. Production restart behavior and deadlines are unchanged.

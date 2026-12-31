@@ -268,9 +268,9 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     if (!pending) throw new AcpProtocolError(-32602, `unknown response id: ${response.id}`)
     pendingOutbound.delete(response.id)
     const outcome = (response.result as any)?.outcome
-    const optionId = outcome?.outcome === "selected" && typeof outcome.optionId === "string"
-      ? outcome.optionId
-      : "cancelled"
+    // An editor that couldn't ask, or gave the question up as it closed, brings no word from the person.
+    const optionId = response.error ? "abandoned"
+      : outcome?.outcome === "selected" && typeof outcome.optionId === "string" ? outcome.optionId : "cancelled"
     await (await client()).request("permission.resolve", { requestId: pending.requestId, optionId })
   }
 

@@ -148,7 +148,7 @@ for (const [name, change] of [
 test("the gate steps are the ones coverage.yml has", () => {
   const workflow = readFileSync(join(__dirname, "../workflows/coverage.yml"), "utf8")
   for (const [job, step] of Object.entries(GATE_STEPS)) {
-    const body = workflow.split(new RegExp(`^  ${job}:$`, "m"))[1].split(/^  [\w-]+:$/m)[0]
+    const body = workflow.replace(/\r\n/g, "\n").split(new RegExp(`^  ${job}:$`, "m"))[1].split(/^  [\w-]+:$/m)[0]
     assert.match(body, new RegExp(`- name: ${step}\n`))
   }
 })
@@ -251,7 +251,7 @@ test("coverage concurrency only supersedes runs belonging to the same PR", () =>
 test("elevated recovery executes only trusted default-branch code, never PR artifacts", () => {
   const workflow = readFileSync(join(__dirname, "../workflows/recover-cancelled-checks.yml"), "utf8")
   assert.match(workflow, /workflow_run:/)
-  assert.match(workflow, /types: \[completed\]/)
+  assert.match(workflow, /types: \[requested, completed\]/)
   assert.match(workflow, /group: recover-cancelled-\$\{\{ github.event.workflow_run.id \}\}/)
   assert.match(workflow, /cancel-in-progress: false/)
   assert.match(workflow, /ref: \$\{\{ github.event.repository.default_branch \}\}/)

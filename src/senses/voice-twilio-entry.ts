@@ -16,6 +16,7 @@ const agentName = readRequiredAgentName()
 
 import { configureDaemonRuntimeLogger } from "../heart/daemon/runtime-logging"
 import { emitNervesEvent } from "../nerves/runtime"
+import "../heart/connect-time"
 import {
   TWILIO_PHONE_WEBHOOK_BASE_PATH,
   startConfiguredTwilioPhoneTransport,

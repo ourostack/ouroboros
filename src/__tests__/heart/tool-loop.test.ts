@@ -241,6 +241,115 @@ describe("tool loop guard", () => {
     expect([edit(), edit("/a"), edit("/b"), edit("/a")]).toEqual([true, true, true, false])
   })
 
+  /** Whether each of many calls counted, so a loop shows as a run that ends and an exchange as one that doesn't. */
+  const counted = async (toolName: string, calls: number, args: (n: number) => Record<string, string>, answer: (n: number) => string) => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const state = createToolLoopState()
+    return Array.from({ length: calls }, (_, n) => recordToolOutcome(state, toolName, args(n), "[cut to fit]", true, true, false, answer(n))).filter(Boolean).length
+  }
+  const parts = [{ text: "not yet" }]
+  const at = (n: number) => ({ state: "TASK_STATE_COMPLETED", timestamp: `time ${n}` })
+
+  it.each([
+    ["a task whose history grows", (n: number) => ({ id: `t${n}`, status: at(n), history: Array.from({ length: n + 1 }, (_, i) => [{ role: "ROLE_USER", messageId: `a${i}`, parts: [{ text: `any news? ${i}` }] }, { role: "agent", messageId: `b${i}`, parts }]).flat() })],
+    ["a task without a history", (n: number) => ({ id: `t${n}`, status: at(n), artifacts: [{ artifactId: `${n}`, parts }] })],
+    ["a wrapped task", (n: number) => ({ task: { id: `t${n}`, status: { ...at(n), message: { role: "ROLE_AGENT", messageId: `m${n}`, parts } } } })],
+    ["a bare message", (n: number) => ({ kind: "message", role: "agent", messageId: `m${n}`, parts })],
+    ["a wrapped message", (n: number) => ({ message: { role: "agent", messageId: `m${n}`, parts } })],
+    ["a task with empty and broken fields", (n: number) => ({ id: `t${n}`, status: { ...at(n), message: null }, history: null, artifacts: {}, parts: null })],
+    ["a task with gaps in its lists", (n: number) => ({ id: `t${n}`, status: at(n), history: [null, { role: "agent", messageId: `m${n}`, parts: null }], artifacts: [null] })],
+    ["another shape", () => ({ ok: true })],
+    ["nothing", () => null],
+    ["a receipt", () => "sealed message delivered to Robin"],
+  ])("ends messages to another agent that keeps saying the same in %s", async (_kind, answer) => {
+    const { NOTHING_NEW_LIMIT } = await import("../../heart/tool-loop")
+    const text = (n: number) => { const value = answer(n); return typeof value === "string" ? value : JSON.stringify(value) }
+    expect(await counted("a2a_send_message", 80, (n) => ({ friend_id: "robin", message: `any news? ${n}` }), text)).toBe(NOTHING_NEW_LIMIT + 1)
+  })
+
+  it.each([
+    ["in a sentence", (n: number) => `No guests found for "word \\"${n}\\""`],
+    ["in JSON", (n: number) => JSON.stringify({ query: `word "${n}"`, results: [] })],
+    ...[
+      (n: string) => `No guests found for "${n}"`, (n: string) => `No guest named "${n}"`, (n: string) => `no guests for ${n}`, (n: string) => `Nothing matched "${n}"`,
+      (n: string) => `Could not find ${n}`, (n: string) => `Couldn't find ${n}`, (n: string) => JSON.stringify({ name: n, guests: [] }), (n: string) => JSON.stringify({ name: n, total: 0 }),
+    ].map((says) => [`under a name of its own: ${says("x")}`, (n: number) => says(`word "${n}"`), "name"] as const),
+  ])("ends a search whose empty answer repeats its words %s", async (_kind, answer, name = "query") => {
+    const { NOTHING_NEW_LIMIT, createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const state = createToolLoopState()
+    const progress = Array.from({ length: 80 }, (_, n) => recordToolOutcome(state, "guest_lookup", { [name]: `word "${n}"` }, answer(n), true, false))
+    expect(progress.filter(Boolean)).toHaveLength(NOTHING_NEW_LIMIT + 1)
+    // What an item's answer says of itself is still an answer: 80 orders read are 80 answers.
+    expect(Array.from({ length: 80 }, (_, n) => recordToolOutcome(state, "get_order", { id: `order-${n}` }, `order-${n} is open`, true, false)).every(Boolean)).toBe(true)
+  })
+
+  it.each([
+    ["echo", (n: number) => `echo -e "look ${n}"; gh pr checks 12`, (n: number) => `look ${n}\npending`],
+    ["bare echo", (n: number) => `echo look ${n}; gh pr checks 12`, (n: number) => `look ${n}\npending`],
+    ["echo around the check", (n: number) => `echo "look ${n}: $(gh pr view 1 --json state)"`, (n: number) => `look ${n}: pending`],
+    ["echo around a check with brackets", (n: number) => `echo "look ${n}: $(gh pr view 1 --json state --jq '.state | select(. != null)')"`, (n: number) => `look ${n}: pending`],
+    ["printf", (n: number) => `printf '%s\\n' "look ${n}"; gh pr checks 12`, (n: number) => `look ${n}\npending`],
+    ["a time in its own format", (n: number) => `date "+%d %b, %H.%M"; gh pr checks ${n % 2 ? 12 : "12 "}`, (n: number) => `29 Dec, 10.${10 + n % 50}\npending`],
+    ["a bare time", (n: number) => `date +%H%M%S; gh pr checks ${n % 2 ? 12 : "12 "}`, (n: number) => `1000${10 + n}\npending`],
+    ["an ISO time", (n: number) => `date -Iseconds; gh pr checks ${n % 2 ? 12 : "12 "}`, (n: number) => `2027-01-01T10:00:${10 + n}+00:00\npending`],
+    ["a time without its zeros", (n: number) => `date +%-H:%M:%S; gh pr checks ${n % 2 ? 12 : "12 "}`, (n: number) => `9:00:${10 + n}\npending`],
+    ["a time in milliseconds", (n: number) => `date +%s%3N; gh pr checks ${n % 2 ? 12 : "12 "}`, (n: number) => `1800000000${100 + n}\npending`],
+    ["a variable", (n: number) => `N=${n}; echo "look $N"; gh pr checks 1`, (n: number) => `look ${n}\npending`],
+    ["a time in backticks", (n: number) => `echo "look ${n} at \`date\`"; gh pr checks 1`, (n: number) => `look ${n} at Fri Jan  1 10:00:${10 + n} UTC 2027\npending`],
+  ])("ends shell checks headed by %s", async (_kind, command, answer) => {
+    const { NOTHING_NEW_LIMIT, createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const state = createToolLoopState()
+    expect(Array.from({ length: 80 }, (_, n) => recordToolOutcome(state, "shell", { command: command(n) }, answer(n), true, false)).filter(Boolean).length).toBeLessThanOrEqual(NOTHING_NEW_LIMIT + 1)
+  })
+
+  it("tells what a shell check found from its own headings, the time and how long ago it was", async () => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const state = createToolLoopState()
+    const look = (command: string, answer: string) => recordToolOutcome(state, "shell", { command }, answer, true, false)
+    expect(look("gh run view 1 # first", "started about 3 minutes ago\nqueued")).toBe(true)
+    expect(look("gh run view 1 # second", "started about 4 minutes ago\nqueued")).toBe(false)
+    expect(look("gh run view 1 # third", "started about 5 minutes ago\ncompleted")).toBe(true)
+    // An echoed word takes away its own line only, so the same word from the check still counts.
+    expect(look("gh run view 2; echo completed", "queued\ncompleted")).toBe(true)
+    expect(look("gh run view 2; echo completed", "completed\ncompleted")).toBe(true)
+    expect(look("date; gh run view 3", "Fri Jan  1 10:00:01 UTC 2027\nrunning")).toBe(true)
+    expect(look("date; gh run view 3", "Fri Jan  1 10:00:31 UTC 2027\nrunning")).toBe(false)
+    // Without `date`, a time is part of the answer.
+    expect(look("cat next-train", "10:00")).toBe(true)
+    expect(look("cat next-train", "10:30")).toBe(true)
+  })
+
+  it.each([
+    ["counts down beside the time", "date; ls queue | wc -l", (n: number) => `Fri Jan  1 10:00:01 UTC 2027\n${90 - n}`],
+    ["counts down beside a bare time", "ls queue | wc -l; date +%s", (n: number) => `${90 - n}\n1${800000000 + n}`],
+    ["counts commits by date", "git log --date=short --oneline | wc -l", (n: number) => `${n}`],
+    ["counts up beside the day", "date +%d; ls queue | wc -l", (n: number) => `29\n${11 + n}`],
+    ["sees a file change", "date +%s; stat -f %m out", (n: number) => `1800000${100 + n}\n1700000${100 + n}`],
+    ["reads a log that grows", "date; tail -1 log", (n: number) => `Fri Jan  1 10:00:01 UTC 2027\n09:00:${10 + n} tick`],
+    ["prints a time in a way not known here", "date +%c%M", (n: number) => `Fri ${10 + n}`],
+    ["reads when a file last changed", "date -r build.log", (n: number) => `Fri Jan  1 10:00:${10 + n} UTC 2027`],
+  ])("keeps going while a shell check %s", async (_kind, command, answer) => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const state = createToolLoopState()
+    expect(Array.from({ length: 30 }, (_, n) => recordToolOutcome(state, "shell", { command }, answer(n), true, false)).every(Boolean)).toBe(true)
+  })
+
+  it("reads a long answer without spaces at once, whatever time was asked for", async () => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const from = Date.now()
+    recordToolOutcome(createToolLoopState(), "shell", { command: "date +%A%B%a%b%d%M; cat bundle.min.js" }, "Abcdefgh".repeat(20_000), true, false)
+    expect(Date.now() - from).toBeLessThan(5_000)
+  })
+
+  it.each([
+    "test -f /tmp/done && echo done || echo waiting",
+    "if test -f /tmp/done; then echo done; else echo waiting; fi",
+  ])("sees a check that prints its own result change: %s", async (command) => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const state = createToolLoopState()
+    expect(["waiting", "waiting", "done"].map((answer) => recordToolOutcome(state, "shell", { command }, answer, true, false))).toEqual([true, false, true])
+  })
+
   it("counts a message as progress once for each person it goes to, whatever it says", async () => {
     const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
 

@@ -62,7 +62,7 @@ REPO_DIR = ENGINE_DIR.parent
 # A two-second QuickTime clip with sound, as an iPhone sends video.
 MOV = (ENGINE_DIR / "crates/ouro-sense-host/tests/fixtures/IMG_0524.mov").read_bytes()
 BINARIES = ("ouro-v2", "sense-imessage", "sense-ahp", "sense-a2a", "sense-teams")
-BUILD_COMMAND = ("cargo build --manifest-path engine/Cargo.toml "
+BUILD_COMMAND = ("cargo build --config engine/.cargo/config.toml --manifest-path engine/Cargo.toml "
                  + " ".join(f"--bin {name}" for name in BINARIES))
 
 AGENT_NAME = "synthetic-slugger"
@@ -75,7 +75,7 @@ CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
 SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
-                "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE")
+                "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE", "AF")
 # Scenarios that spend minutes waiting on the agent's own clocks run on a thread of their own,
 # beside the others, each in worlds of its own (`run`): N lets a look-up run for minutes, and V
 # waits for one copy to take over another.
@@ -137,9 +137,9 @@ HOOK_NOTE = "Owner note from a hook: travelling this week."
 # Scenario M: the Markdown markers its reply holds before `sense-imessage` formats it for a phone,
 # and none after (the reply has no `#` of its own, so any `#` left is a heading marker).
 MARKDOWN_MARKERS = ("#", "**", "](")
-# Scenario N: how long the tool has run when the friend writes, and how soon they hear something.
+# Scenario N: how long the tool goes on after the friend's second message. Older versions answered it
+# from a second turn within a minute (ouroboros#5463).
 BUSY_SECONDS = 120.0
-WORD_WITHIN_SECONDS = 60.0
 # How soon a text is answered while a job works (AE). Ari asked on 2026-12-29 that slow replies be
 # fixed first; ouroboros#4683 reads that as seconds, and this leaves room for a busy runner.
 ANSWER_WHILE_WORKING_SECONDS = 15.0
@@ -3910,55 +3910,47 @@ def scenario_n(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("N", TITLES["N"])
     ask, second = "Tell me when the photo archive is copied.", "what time's the van?"
     note = "The van comes at 15:40."
-    answer = f"{note} The photos are still copying."
-    last = "The photo archive is copied."
-    first = "Watching it now."
-    side = when_user_says("You are answering beside yourself.")
+    answer = f"The photo archive is copied. {note}"
     with World("N", ctx) as w:
         w._run.mkdir(w.bundle / "notes")
         (w.bundle / "notes" / "van.md").write_text(note + "\n")
         copied = w.root / "copied"
         # A look-up that is slow: work this long would be handed off, as in AE.
         w.set_agent_setting("mcpServers", {MCP_SERVER: write_mcp_server(w.root / "mcp")})
-        # Half a minute in, they have heard nothing about the photos either.
-        w.model.add_rule("side", lambda q: side(q) and second not in q.final_text(),
-                         Reply(text=first))
-        w.model.add_rule("side-van", side, Reply(
-            tool_name="read_file", tool_args={"path": "notes/van.md"}))
-        # As slow as the side replies that came after the minute in ouroboros#3756.
-        w.model.add_rule("noted", when_tool_returns(note), Reply(
-            chunks=[note, " The photos are still copying."], chunk_delay_s=16))
         w.model.add_rule("ask", when_user_ends_with(ask), Reply(
             tool_name=MCP_TOOL, tool_args={"until": str(copied)}))
-        w.model.add_rule("copied", lambda _: True, Reply(text=last))
+        w.model.add_rule("noted", when_tool_returns(note), Reply(text=answer))
+        w.model.add_rule("copied", lambda _: True, Reply(
+            tool_name="read_file", tool_args={"path": "notes/van.md"}))
+        def said() -> List[str]:
+            return [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"]
         w.start()
         w.deliver("li-n-1", ask)
         asked = wait_until(lambda: w.model.asked(ask), 30)
-        time.sleep(BUSY_SECONDS)
         w.deliver("li-n-2", second)
-        wrote = time.monotonic()
-        heard = wait_until(lambda: w.bb.agent_bubbles_after("li-n-2"),
-                           WORD_WITHIN_SECONDS + SETTLE_SECONDS, 0.25)
-        seconds = round(time.monotonic() - wrote, 1) if heard else None
+        time.sleep(BUSY_SECONDS)
+        meanwhile = said()
+        asked_meanwhile = [q.rule for q in w.model.requests_where(lambda _: True)]
         busy = w.turn_status(imessage_turn_key("li-n-1"))
         copied.touch()
-        done = wait_until(lambda: w.bb.agent_bubbles_with(last), 45)
+        done = wait_until(lambda: w.bb.agent_bubbles_with(answer), 45)
+        settled = [w.wait_turn_settled(imessage_turn_key(guid)) for guid in ("li-n-1", "li-n-2")]
         time.sleep(GRACE_SECONDS)
-        bubbles = [b.text for b in w.bb.agent_bubbles_after("li-n-2")]
-        everything = [b.text for b in w.bb.agent_bubbles_after("li-n-1")] + bubbles
+        sees = said()
+        rules = [q.rule for q in w.model.requests_where(lambda _: True)]
         told = [q for q in w.model.requests_where(lambda q: q.rule == "copied")
-                if any(answer in text for text in q.all_texts())]
-        r.metrics.update({"seconds_to_first_word": seconds, "person_sees": everything,
-                          "model_calls": [q.rule for q in w.model.requests_where(lambda _: True)]})
+                if any(second in text for text in q.all_texts())]
+        r.metrics.update({"person_sees": sees, "model_calls": rules})
         r.check("the_tool_was_still_running", asked and busy not in (None, "completed"),
-                f"the first turn was {busy!r} when the second message had been answered or given up")
-        r.check("heard_within_a_minute", heard and seconds <= WORD_WITHIN_SECONDS,
-                f"the first word came after {seconds}s" if heard else "they heard nothing")
-        r.check("the_word_is_true", bubbles[:1] == [answer], f"they saw {bubbles!r}")
-        r.check("the_busy_turn_is_told", told, "the first turn read what was said meanwhile"
-                if told else "the first turn never saw what was said meanwhile")
-        r.check("each_thing_is_said_once", done and everything == [first, answer, last],
-                f"they saw {everything!r}")
+                f"the first turn was {busy!r} after {BUSY_SECONDS:g}s")
+        r.check("nobody_answers_beside_it", meanwhile == [] and asked_meanwhile == ["ask"],
+                f"while the tool ran they saw {meanwhile!r}, and the model was asked "
+                f"{asked_meanwhile!r}")
+        r.check("the_running_turn_reads_it", told, "the first turn read the second message once "
+                "the tool had answered" if told else "the first turn never saw the second message")
+        r.check("both_are_answered_once", done and all(settled) and sees == [answer]
+                and rules == ["ask", "copied", "noted"],
+                f"they saw {sees!r}, the model was asked {rules!r}, and the turns settled {settled}")
     return r
 
 
@@ -5707,6 +5699,117 @@ def scenario_ae(ctx: Context) -> ScenarioResult:
     return r
 
 
+def scenario_af(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("AF", TITLES["AF"])
+    # #3800, 2026-12-29: 70 calls exceeds the production 50-repeat stop; the last reply
+    # terminates a broken build without allowing that fallback to count as a successful stop.
+    # 120 useful calls exceed both that boundary and the 100-step cap this product once had
+    # (removed in 8e073b8e53), so putting that cap back fails the last check.
+    calls = 70
+    useful_calls = 120
+    # #3800, 2026-12-29: allow 120 s a turn on a busy runner; a measured
+    # restored control exceeded the usual 20 s. This is a test deadline, not a runtime cap.
+    deadline = 120.0
+    reason = "50 calls in a row repeated earlier ones and got the same results"
+    with World("AF", ctx) as w:
+        w.set_agent_setting("desk", False)
+        w.set_agent_setting("autoUpdate", False)
+        notes = w.bundle / "notes"
+        notes.mkdir(exist_ok=True)
+        (notes / "unchanged.md").write_text("The report is unchanged.", encoding="utf-8")
+        evolving = notes / "evolving.md"
+        evolving.write_text("Report revision 0.", encoding="utf-8")
+        loop_ask = "Check the unchanged report."
+        useful_ask = "Check each new revision of the evolving report."
+        loop_match = lambda q: when_user_ends_with(loop_ask)(q) \
+            or when_tool_returns("The report is unchanged.")(q)
+        w.model.add_sequence("unchanged", loop_match, [
+            Reply(tool_name="read_file", tool_args={"path": "notes/unchanged.md"})
+            for _ in range(calls)
+        ] + [Reply(tool_name="rest", tool_args={"reason": "Synthetic loop fallback reached."})])
+
+        revision = 0
+
+        def useful_match(q: ModelRequest) -> bool:
+            nonlocal revision
+            if not (when_user_ends_with(useful_ask)(q)
+                    or when_tool_returns("Report revision ")(q)):
+                return False
+            revision += 1
+            evolving.write_text(f"Report revision {revision}.", encoding="utf-8")
+            return True
+
+        w.model.add_sequence("evolving", useful_match, [
+            Reply(tool_name="read_file", tool_args={"path": "notes/evolving.md"})
+            for _ in range(useful_calls)
+        ] + [Reply(tool_name="rest", tool_args={"reason": "Every new revision checked."})])
+        w.start_daemon()
+        pid = w.daemon.pid if w.daemon is not None else None
+
+        def drive(session: str, ask: str, key: str) -> Tuple[TurnStream, bool]:
+            stream = w.stream_turn({"session": session, "message": ask, "inbound_key": key},
+                                   timeout=deadline)
+            closed = stream.wait_closed(deadline)
+            if not closed:
+                w.control("POST", f"/v1/turns/{session}/cancel", {}, timeout=5)
+                stream.wait_closed(5)
+            return stream, closed
+
+        loop, loop_closed = drive("cli:li-af-loop", loop_ask, "li-af-loop")
+        repeated = w.model.requests_where(lambda q: q.rule.startswith("unchanged["))
+        warning = "[same call 3 times this turn; the result has not changed since the last one]"
+        warning_seen = any(q.final_role() == "tool" and warning in q.final_text()
+                           for q in repeated)
+        loop_last = loop.last()
+        loop_data = loop_last.data if loop_last and isinstance(loop_last.data, dict) else {}
+        loop_row = w.turn("li-af-loop")
+        r.check("model_sees_repeated_call_warning", warning_seen,
+                f"{len(repeated)} model calls; third-call warning in a tool result: {warning_seen}")
+        loop_summary = {k: loop_data.get(k) for k in ("status", "text", "id", "session")}
+        stopped = loop_closed and loop.status == 200 and loop_last is not None \
+            and loop_last.name == "done" and loop_data.get("status") == "loop_broken" \
+            and loop_data.get("text") == reason and loop_data.get("id") == "li-af-loop" \
+            and loop_data.get("session") == "cli:li-af-loop" and len(repeated) == 51 \
+            and loop_row == {"status": "completed", "attempts": 1} \
+            and len(loop.named("done")) == 1 and not loop.named("error")
+        r.check("unchanged_work_stops_without_fallback", stopped,
+                f"stream closed {loop_closed}; last event "
+                f"{loop_last.name if loop_last else None}: {loop_summary}; "
+                f"{len(repeated)} model calls; journal {loop_row}")
+
+        useful, useful_closed = drive("cli:li-af-useful", useful_ask, "li-af-useful")
+        continued = w.model.requests_where(lambda q: q.rule.startswith("evolving["))
+        seen = [q.final_text() for q in continued if q.final_role() == "tool"]
+        all_revisions = len(seen) == useful_calls and all(
+            f"Report revision {n}." in text for n, text in enumerate(seen, 1))
+        useful_row = w.turn("li-af-useful")
+        useful_last = useful.last()
+        useful_data = useful_last.data if useful_last \
+            and isinstance(useful_last.data, dict) else {}
+        same = w.daemon is not None and w.daemon.poll() is None and w.daemon.pid == pid
+        r.check("changing_results_keep_going_without_a_step_cap",
+                useful_closed and useful.status == 200 and all_revisions
+                and len(continued) == useful_calls + 1 and len(useful.named("done")) == 1
+                and useful_last is not None and useful_last.name == "done"
+                and useful_data.get("status") == "completed"
+                and useful_data.get("id") == "li-af-useful"
+                and useful_data.get("session") == "cli:li-af-useful"
+                and not useful.named("error")
+                and useful_row == {"status": "completed", "attempts": 1} and same,
+                f"{len(continued)} model calls; {len(seen)} tool results, all revisions "
+                f"read in order: {all_revisions}; stream closed {useful_closed}; "
+                f"events {[e.name for e in useful.snapshot()][-3:]}; journal {useful_row}; "
+                f"terminal status {useful_data.get('status')}; "
+                f"same daemon {same}")
+        r.metrics.update({"unchanged_model_calls": len(repeated),
+                          "useful_model_calls": len(continued),
+                          "useful_tool_results": len(seen),
+                          "loop_last_event": loop_summary,
+                          "useful_terminal_status": useful_data.get("status"),
+                          "journal": {"loop": loop_row, "useful": useful_row}})
+    return r
+
+
 def _tool_result(text: str) -> Dict[str, Any]:
     try:
         value = json.loads(text)
@@ -5752,6 +5855,7 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "AC": scenario_ac,
     "AD": scenario_ad,
     "AE": scenario_ae,
+    "AF": scenario_af,
 }
 TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
@@ -5767,7 +5871,7 @@ TITLES = {
     "K": "The doctor counts work in flight, then finds nothing left to repair",
     "L": "Edits to the psyche and hooks reach the next turn without a restart",
     "M": "A Markdown reply reads cleanly on a phone, and a tapback wakes no reply",
-    "N": "A friend who writes while a tool runs for minutes hears a true answer within a minute",
+    "N": "A friend who writes while a tool runs for minutes gets one answer, from the turn that runs",
     "O": "A rate limit, then a stream cut mid-tool-call, never run a partial call or lose the answer",
     "P": "An MCP server that crashes after a call is restarted by the next one, in the same ouro-v2",
     "R": "doctor --fix previews, then makes, exactly the repairs a restored bundle needs",
@@ -5784,6 +5888,7 @@ TITLES = {
     "AC": "An inline answer and a heart land on the right messages without leaking private thinking",
     "AD": "Two messages sent mid-turn reach the very next step once each, in order",
     "AE": "A text sent while work they asked for runs is answered in seconds, and the work reports",
+    "AF": "Repeated unchanged tools warn and stop, while changing results keep going",
 }
 
 

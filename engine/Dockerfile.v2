@@ -18,6 +18,7 @@ ENV RUSTFLAGS="-C debuginfo=0" \
     OURO_BUILD_COMMIT="${COMMIT}"
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml build-commit.rs ./
+COPY .cargo ./.cargo
 COPY crates ./crates
 COPY senses ./senses
 

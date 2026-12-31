@@ -4,6 +4,7 @@
 use ouro_core::exec::Trust;
 use ouro_core::friend_files::read_friends;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +61,37 @@ fn handles_match_phone_or_ci(stored: &str, incoming: &str) -> bool {
     stored_t.eq_ignore_ascii_case(incoming_t)
 }
 
+fn is_email(id: &str) -> bool {
+    let plain = |s: &str| !s.is_empty() && !s.contains([':', ';', '/', '@']);
+    !id.contains(char::is_whitespace)
+        && (id.split_once('@')).is_some_and(|(who, at)| plain(who) && plain(at) && at.contains('.'))
+}
+
+fn is_guid(id: &str) -> bool {
+    id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+}
+
 impl ExternalId {
+    /// Whether this looks like one person's or agent's id. friends' `upsert_group` puts a group
+    /// chat's own id, which can be any text, on everyone in it, and nothing marks it as a group's.
+    fn is_one_persons(&self) -> bool {
+        let id = self.external_id.trim();
+        let digits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+        match self.provider.as_str() {
+            "teams" | "aad" => id.starts_with("29:") || is_guid(id),
+            "mail" | "email" | "email-address" => is_email(id),
+            "a2a" | "a2a-agent" => ["did:", "https://", "http://"]
+                .iter()
+                .any(|start| id.starts_with(start)),
+            // Telegram gives groups negative ids.
+            "telegram" | "telegram-user" => digits,
+            "imessage" | "imessage-handle" | "bluebubbles" | "voice" | "voice_pstn" | "pstn"
+            | "phone" => digits || normalize_phone_handle(id).is_some() || is_email(id),
+            _ => false,
+        }
+    }
+
     /// Whether this stored identity matches the inbound sender.
     ///
     /// Supports migrated v1 provider aliases strictly per transport (never matching across
@@ -160,6 +191,74 @@ pub fn owner_of(records: impl IntoIterator<Item = FriendRecord>) -> Option<Frien
     owners.all(|o| o.id == first.id).then_some(first)
 }
 
+/// The one of `records` that `claims` a sender. Several can, since a sync brings in whole files:
+/// then it is the one with the lowest access, and it has none if any of them was shut out.
+fn claimant(
+    records: impl IntoIterator<Item = FriendRecord>,
+    claims: impl Fn(&FriendRecord) -> bool,
+) -> Option<FriendRecord> {
+    let mut found: Vec<_> = records.into_iter().filter(claims).collect();
+    let shared = found.len() > 1;
+    found.sort_by_key(|f| (!f.revoked(), f.trust_level));
+    let mut lowest = found.into_iter().next()?;
+    if shared && lowest.revoked() {
+        lowest.trust_level = Trust::Stranger;
+    }
+    Some(lowest)
+}
+
+/// Who among `friends` a message from this sender counts as, as [`FriendDirectory::lookup`] has it.
+pub fn sender_among(
+    friends: &[FriendRecord],
+    transport: &str,
+    external_id: &str,
+) -> Option<FriendRecord> {
+    claimant(friends.iter().cloned(), |f| {
+        (f.external_ids.iter()).any(|e| e.matches(transport, external_id, None))
+    })
+}
+
+/// The channels a sender is looked up on.
+const CHANNELS: [&str; 7] = [
+    "teams",
+    "imessage",
+    "mail",
+    "a2a",
+    "telegram",
+    "voice",
+    "voice_pstn",
+];
+
+/// Where a caller's number is looked up.
+const CALLER: [&str; 3] = ["voice", "voice_pstn", "imessage"];
+
+/// The kinds of id with which `a` and `b` both claim one sender. A group chat they are both in is
+/// none.
+pub fn shared_senders(a: &FriendRecord, b: &FriendRecord) -> BTreeSet<String> {
+    let matches = |id: &ExternalId, channel: &str, other: &ExternalId| {
+        id.matches(channel, &other.external_id, other.tenant_id.as_deref())
+    };
+    let mut kinds = BTreeSet::new();
+    for (from, to) in [(a, b), (b, a)] {
+        for id in &from.external_ids {
+            if !id.is_one_persons() {
+                continue;
+            }
+            for channel in CHANNELS {
+                let calls = matches!(channel, "voice" | "voice_pstn");
+                let also: &[&str] = if calls { &CALLER } else { &[] };
+                if matches(id, channel, id)
+                    && (to.external_ids.iter())
+                        .any(|e| matches(e, channel, id) || also.iter().any(|c| matches(e, c, id)))
+                {
+                    kinds.insert(if calls { "voice" } else { channel }.to_string());
+                }
+            }
+        }
+    }
+    kinds
+}
+
 pub trait FriendDirectory: Send + Sync {
     fn lookup_in_tenant(
         &self,
@@ -214,14 +313,11 @@ impl FriendDirectory for StaticFriends {
         external_id: &str,
         tenant: Option<&str>,
     ) -> Option<FriendRecord> {
-        self.0
-            .iter()
-            .find(|f| {
-                f.external_ids
-                    .iter()
-                    .any(|e| e.matches(transport, external_id, tenant))
-            })
-            .cloned()
+        claimant(self.0.iter().cloned(), |f| {
+            f.external_ids
+                .iter()
+                .any(|e| e.matches(transport, external_id, tenant))
+        })
     }
 
     fn records(&self) -> Vec<FriendRecord> {
@@ -260,7 +356,7 @@ impl FriendDirectory for BundleFriends {
         external_id: &str,
         tenant: Option<&str>,
     ) -> Option<FriendRecord> {
-        self.read_all().into_iter().find(|record| {
+        claimant(self.read_all(), |record| {
             record
                 .external_ids
                 .iter()

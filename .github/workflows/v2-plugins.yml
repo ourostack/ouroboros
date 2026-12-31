@@ -37,7 +37,7 @@ env:
 jobs:
   validate:
     name: validate v2 plugins
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - name: Checkout

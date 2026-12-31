@@ -73,6 +73,9 @@ async function countFriendStoreDiskSyncs(onTestFinished: (fn: () => void) => voi
   return counts
 }
 
+// These tests replace all of `net`, which this module calls as it loads.
+vi.mock("../../../heart/connect-time", () => ({}))
+
 describe("daemon CLI default dependency branches", () => {
   it("constructs the Shepherd service lazily and requests quiescence on the configured daemon socket", async () => {
     vi.resetModules()
@@ -226,6 +229,7 @@ describe("daemon CLI default dependency branches", () => {
 
       restorePlatform()
       restorePlatform = withProcessPlatform("linux")
+      vi.stubEnv("OURO_TURN", '{"trust":"friend"}')
       await expect(defaultStartDaemonForFrontend("/tmp/frontend-linux.sock", "boss-linux"))
         .resolves.toEqual({ pid: 54321 })
       expect(bootoutLaunchAgentByLabel).toHaveBeenCalledOnce()
@@ -234,12 +238,14 @@ describe("daemon CLI default dependency branches", () => {
         ["/mock/repo/dist/heart/daemon/daemon-entry.js", "--socket", "/tmp/frontend-linux.sock"],
         expect.objectContaining({
           detached: true,
-          env: expect.objectContaining({ OURO_DAEMON_REQUIRED_AGENT: "boss-linux" }),
+          // The daemon outlives the shell it was started from, so it doesn't get that shell's turn.
+          env: expect.objectContaining({ OURO_DAEMON_REQUIRED_AGENT: "boss-linux", OURO_TURN: undefined }),
         }),
       )
       expect(openSync).toHaveBeenCalledTimes(4)
       expect(unref).toHaveBeenCalledTimes(2)
     } finally {
+      vi.unstubAllEnvs()
       restorePlatform()
       vi.doUnmock("fs")
       vi.doUnmock("../../../heart/identity")

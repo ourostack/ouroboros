@@ -6,10 +6,9 @@
 //!   later turn resends every earlier one exactly as it was cached.
 //! - A turn reports the prompt-cache reads and writes of all its steps, in its report and in
 //!   its `turn_usage` telemetry.
-//! - Before a turn, while the session measures over `maxTokens × (1 − contextMargin/100)`, old
-//!   tool output leaves and then the oldest messages, and after a provider `ContextOverflow` the
-//!   same goes once more and the step is sent again; nothing is summarized
-//!   (docs/design/context.md).
+//! - Before a turn, once the session measures over `maxTokens`, old tool output leaves and then
+//!   the oldest messages. After a provider `ContextOverflow` more goes and the step is sent
+//!   again, twice at most; nothing is summarized (docs/design/context.md).
 //! - Images leave a request before any message does: the oldest go once they outgrow it, and
 //!   more go when a provider still refuses its size, each leaving a note that says how to see
 //!   it again.
@@ -38,6 +37,10 @@ use std::sync::{Arc, Mutex};
 
 /// 2026-01-01T00:00:00Z.
 const NEW_YEAR_MS: u64 = 1_767_225_600_000;
+
+/// A `maxTokens` with room for far longer instructions and tools than today's. The estimate counts
+/// them too, so with a tight limit a sentence added to them trims messages a test needs.
+const ROOMY: usize = 100_000;
 
 fn write(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
@@ -271,6 +274,12 @@ fn seed_history(root: &Path, session: &str, messages: &[Message]) {
     );
 }
 
+/// A bundle in which a refused request of four equally long messages and a short new one loses its
+/// first three. It counts as twice its room, so 40% of it stays.
+fn three_of_five_go(root: &Path) -> PathBuf {
+    bundle(root, json!({"context": {"contextMargin": 20}}))
+}
+
 /// Earlier turns of a long conversation: an objective, a decision and a next action, each with
 /// about `pad` bytes of routine progress after it. The first user turn carries the evidence a
 /// saved turn does.
@@ -497,7 +506,7 @@ fn a_turn_reports_the_prompt_cache_reads_and_writes_of_all_its_steps() {
 #[test]
 fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() {
     let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path(), json!({}));
+    let root = three_of_five_go(dir.path());
     let mut earlier = earlier_turns(6_000);
     earlier[2] = attach_turn_context(&earlier[2], "time_utc: 2025-12-31T11:00:00Z");
     seed_history(&root, "ledger", &earlier);
@@ -794,9 +803,9 @@ fn a_pre_turn_cut_and_overflow_give_one_combined_notice_for_the_rest_of_the_turn
 #[test]
 fn a_cut_before_a_guidance_checkpoint_reaches_the_same_key_retry_once() {
     let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path(), json!({"context": {"maxTokens": 20_000}}));
+    let root = bundle(dir.path(), json!({"context": {"maxTokens": ROOMY}}));
     let mut earlier = earlier_turns(200);
-    earlier[1] = Message::assistant_text("Progress. ".repeat(11_000));
+    earlier[1] = Message::assistant_text("Progress. ".repeat(55_000));
     seed_history(&root, "ledger", &earlier);
     let req = turn("ledger", "Which store did we choose?", "k1");
     let model = Scripted::new(|n, _| match n {
@@ -859,9 +868,9 @@ fn a_cut_before_a_guidance_checkpoint_reaches_the_same_key_retry_once() {
 #[test]
 fn a_turn_cancelled_before_the_model_runs_leaves_its_cut_for_the_next_turn() {
     let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path(), json!({"context": {"maxTokens": 20_000}}));
+    let root = bundle(dir.path(), json!({"context": {"maxTokens": ROOMY}}));
     let mut earlier = earlier_turns(200);
-    earlier[1] = Message::assistant_text("Progress. ".repeat(11_000));
+    earlier[1] = Message::assistant_text("Progress. ".repeat(55_000));
     seed_history(&root, "ledger", &earlier);
     let (d, _) = daemon(&root);
     let model = Scripted::new(|_, _| reply("Checked.", usage(900, 12, 0, 0)));
@@ -947,7 +956,8 @@ fn check_unseen_cut(next: &str, trust: Trust, times: &str) {
 #[test]
 fn another_cut_after_a_tool_call_leaves_the_cached_opening_and_result_intact() {
     let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path(), json!({}));
+    // At this margin the first cut leaves the message from 12:00 for the second to take.
+    let root = bundle(dir.path(), json!({"context": {"contextMargin": 20}}));
     let mut earlier = [earlier_turns(200), earlier_turns(200), earlier_turns(200)].concat();
     earlier[8] = attach_turn_context(
         &Message::user_text("Next batch"),
@@ -974,9 +984,12 @@ fn another_cut_after_a_tool_call_leaves_the_cached_opening_and_result_intact() {
     let (rejected, retried) = (&calls[2], &calls[3]);
     assert_eq!(cut_notice(rejected), cut_notice(&calls[1]));
     assert_eq!(retried.system, rejected.system);
-    assert_eq!(retried.messages[..2], rejected.messages[4..6]);
-    let tail = &retried.messages[2].content;
-    assert_eq!(tail[..1], rejected.messages[6].content[..1]);
+    let (result, before) = rejected.messages.split_last().unwrap();
+    let (retried_result, kept) = retried.messages.split_last().unwrap();
+    assert!((2..before.len()).contains(&kept.len()), "the turn stays");
+    assert_eq!(*kept, before[before.len() - kept.len()..]);
+    let tail = &retried_result.content;
+    assert_eq!(tail[..1], result.content[..1]);
     assert!(matches!(tail[0], ContentBlock::ToolResult { .. }));
     assert_eq!(
         tail[1],
@@ -997,7 +1010,8 @@ fn another_cut_after_a_tool_call_leaves_the_cached_opening_and_result_intact() {
 #[test]
 fn a_later_cut_no_model_answered_reaches_the_next_turn() {
     let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path(), json!({}));
+    // At this margin the first cut leaves the message from 12:00 for the second to take.
+    let root = bundle(dir.path(), json!({"context": {"contextMargin": 20}}));
     let mut earlier = [earlier_turns(200), earlier_turns(200), earlier_turns(200)].concat();
     earlier[8] = attach_turn_context(
         &Message::user_text("Next batch"),
@@ -1029,6 +1043,8 @@ fn a_later_cut_no_model_answered_reaches_the_next_turn() {
     }
     let calls = model.requests(Call::Loop);
     assert_eq!(calls.len(), 7);
+    let first = format!("{CUT} Known turn time: 2025-12-31T09:00:00Z.");
+    assert_eq!(cut_notice(&calls[1]), first);
     let both = format!("{CUT} Known turn times: 2025-12-31T09:00:00Z to 2025-12-31T12:00:00Z.");
     for call in &calls[3..6] {
         assert_eq!(cut_notice(call), both);
@@ -1064,7 +1080,7 @@ fn an_undated_cut_gives_a_guest_no_invented_times_or_family_lookup() {
 #[test]
 fn an_overflow_the_stream_reports_before_any_output_is_retried_the_same_way() {
     let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path(), json!({}));
+    let root = three_of_five_go(dir.path());
     seed_history(&root, "ledger", &earlier_turns(6_000));
     let (d, _) = daemon(&root);
     let model = Scripted::new(|n, _| match n {
@@ -1089,7 +1105,7 @@ fn an_overflow_the_stream_reports_before_any_output_is_retried_the_same_way() {
 }
 
 #[test]
-fn a_second_overflow_fails_the_turn_without_another_retry() {
+fn an_overflow_after_the_hard_cut_fails_the_turn_and_saves_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
     let earlier = earlier_turns(6_000);
@@ -1105,6 +1121,7 @@ fn a_second_overflow_fails_the_turn_without_another_retry() {
         error.to_string().contains("context window exceeded"),
         "{error}"
     );
+    // The provider has reported no size yet, so the first cut is the hard one.
     assert_eq!(model.requests(Call::Loop).len(), 2, "one retry, no more");
     assert_eq!(events(&d, "context_overflow_retry").len(), 1);
     // Nothing was saved over the earlier turns.
@@ -1327,14 +1344,14 @@ fn a_sub_agents_screenshots_fit_its_requests_too() {
 #[test]
 fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize() {
     let dir = tempfile::tempdir().unwrap();
-    // Ari's design (docs/design/context.md): the target is 20,000 × (1 − 20/100) = 16,000
-    // tokens. The earlier turns are about 3,000 tokens each, so with the system prompt the
-    // session measures over the target and loses its oldest messages before the turn.
+    // Ari's design (docs/design/context.md). The earlier turns are about 15,000 tokens each, so
+    // the session measures over the limit and loses its oldest messages before the turn, until the
+    // chat is 20% under the room the system prompt and the tools leave it.
     let root = bundle(
         dir.path(),
-        json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
+        json!({"context": {"maxTokens": ROOMY, "contextMargin": 20}}),
     );
-    let earlier = [earlier_turns(12_000), earlier_turns(12_000)].concat();
+    let earlier = [earlier_turns(60_000), earlier_turns(60_000)].concat();
     seed_history(&root, "ledger", &earlier);
     let (d, _) = daemon(&root);
     let model = Scripted::new(|_, _| reply("Batch 7 reconciles.", usage(9_000, 10, 0, 0)));
@@ -1364,10 +1381,16 @@ fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize
 
     let trimmed = events(&d, "context_trimmed");
     assert_eq!(trimmed.len(), 1);
-    assert_eq!(attr(&trimmed[0], "target_tokens"), 16_000);
+    let tokens = |key| attr(&trimmed[0], key).as_u64().unwrap();
+    let fixed = tokens("fixed_tokens");
+    assert!(fixed > 0, "{fixed}");
+    // The new message can't leave either, so the target is a little over the chat's own 80%.
+    let room = ROOMY as u64 - fixed;
+    let target = fixed + room * 80 / 100;
+    assert!((target..target + 500).contains(&tokens("target_tokens")));
     assert_eq!(attr(&trimmed[0], "messages_before"), earlier.len());
     assert_eq!(attr(&trimmed[0], "messages_dropped"), dropped);
-    assert!(attr(&trimmed[0], "measured_tokens").as_u64().unwrap() > 16_000);
+    assert!(tokens("measured_tokens") > ROOMY as u64);
     assert_eq!(
         attr(&trimmed[0], "measured_by"),
         "estimate",
@@ -1380,27 +1403,67 @@ fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize
 }
 
 #[test]
-fn the_trim_measures_by_what_the_provider_reported_for_the_last_request_as_v1_does() {
+fn a_skill_told_of_in_a_message_the_trim_drops_is_told_again_on_that_turn() {
     let dir = tempfile::tempdir().unwrap();
-    // A short session by the estimate, but the provider measures each request at 18,000
-    // tokens (uncached input, cache reads and cache writes together), over the 16,000 target.
     let root = bundle(
         dir.path(),
         json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
     );
-    let earlier = earlier_turns(400);
+    let (d, _) = daemon(&root);
+    // Measured far over the limit, and the message that tells of the skill is most of the chat, so
+    // the next turn drops it.
+    let model = Scripted::new(|_, _| reply("Noted.", usage(60_000, 10, 0, 0)));
+    let ask = |text: &str, key: &str| {
+        let report = d.run_turn(&turn("ledger", text, key), model.as_ref());
+        assert_completed(&report.unwrap());
+    };
+    ask("Next?", "k1");
+    let skill = root.join("skills/expenses");
+    std::fs::create_dir_all(&skill).unwrap();
+    let text = "---\nname: expenses\ndescription: Files receipts.\n---\nAttach each one.\n";
+    std::fs::write(skill.join("SKILL.md"), text).unwrap();
+    ask(&"Look at this. ".repeat(3_000), "k2");
+    ask("Next?", "k3");
+
+    let calls = model.requests(Call::Loop);
+    let told = |at: usize| {
+        let sent = calls[at].messages.iter();
+        let texts = sent.filter_map(ouro_mind::prompt::turn_context_of);
+        texts
+            .filter(|t| t.contains("\n- expenses: Files receipts."))
+            .count()
+    };
+    assert_eq!([told(0), told(1), told(2)], [0, 1, 1]);
+    assert!(
+        !calls[2]
+            .messages
+            .iter()
+            .any(|m| calls[1].messages.last() == Some(m))
+    );
+}
+
+#[test]
+fn the_trim_sizes_the_chat_in_the_tokens_the_provider_counted_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    // A short session by the estimate, but the provider measures each request at 120,000
+    // tokens (uncached input, cache reads and cache writes together), over the limit.
+    let root = bundle(
+        dir.path(),
+        json!({"context": {"maxTokens": ROOMY, "contextMargin": 20}}),
+    );
+    let earlier = earlier_turns(40_000);
     seed_history(&root, "ledger", &earlier);
     let (d, _) = daemon(&root);
-    let model = Scripted::new(|_, _| reply("Noted.", usage(9_000, 10, 6_000, 3_000)));
+    let model = Scripted::new(|_, _| reply("Noted.", usage(60_000, 10, 40_000, 20_000)));
 
-    // No measure yet: the estimate decides, and the session is under the target.
+    // No measure yet: the estimate decides, and the session is under the limit.
     let first = d
         .run_turn(&turn("ledger", "First question?", "k1"), model.as_ref())
         .unwrap();
     assert_completed(&first);
     assert_eq!(first.trimmed_messages, 0, "{first:?}");
 
-    // The provider's 18,000 decides the next turn, as v1 trims by `usage.input_tokens`.
+    // The provider's 120,000 decides the next turn.
     let second = d
         .run_turn(&turn("ledger", "Second question?", "k2"), model.as_ref())
         .unwrap();
@@ -1409,9 +1472,251 @@ fn the_trim_measures_by_what_the_provider_reported_for_the_last_request_as_v1_do
     let trimmed = events(&d, "context_trimmed");
     assert_eq!(trimmed.len(), 1);
     assert_eq!(attr(&trimmed[0], "measured_by"), "provider");
-    assert!(attr(&trimmed[0], "measured_tokens").as_u64().unwrap() > 18_000);
+    assert!(attr(&trimmed[0], "measured_tokens").as_u64().unwrap() > 120_000);
     let sent = &model.requests(Call::Loop)[1].messages;
     assert_eq!(spoken(sent.last().unwrap()), "Second question?");
+}
+
+/// Thinking from earlier turns and messages taken out of the chat are kept in the saved history
+/// and never sent again, so they are no reason to cut what is.
+#[test]
+fn only_what_a_request_would_carry_counts_toward_the_limit() {
+    let long = "Row 0042 matched the bank export. ".repeat(6_000);
+    let removed = |why: &str| {
+        let mut message = Message::user_text(&*long);
+        message.removed = Some(why.into());
+        message
+    };
+    let thought = Message::assistant(vec![
+        ContentBlock::Thinking {
+            provider: "anthropic".into(),
+            thinking: long.clone(),
+            signature: Some("sig".into()),
+        },
+        ContentBlock::text("Noted."),
+    ]);
+    let kept_aside = [
+        thought,
+        removed("the provider refuses it"),
+        removed("model refused the turn"),
+    ];
+    for trust in [Trust::Family, Trust::Friend] {
+        for (said, cuts) in [
+            (Message::user_text("Hello."), 0),
+            (Message::user_text(&*long), 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = bundle(dir.path(), json!({"context": {"maxTokens": 40_000}}));
+            let mut earlier = earlier_turns(4_000);
+            earlier.extend(kept_aside.clone());
+            earlier.push(said);
+            seed_history(&root, "ledger", &earlier);
+            let (d, _) = daemon(&root);
+            let mut asked = turn("ledger", "Where were we?", "k1");
+            asked.trust = trust;
+            let model = Scripted::new(|_, _| reply("Batch 7.", Usage::default()));
+            assert_completed(&d.run_turn(&asked, model.as_ref()).unwrap());
+            assert_eq!(events(&d, "context_trimmed").len(), cuts, "{trust:?}");
+        }
+    }
+}
+
+/// A step's request is measured before its tools run, so a turn that dies next leaves a measure
+/// that knows nothing of their output.
+#[test]
+fn output_saved_by_a_turn_that_died_counts_in_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"context": {"maxTokens": 60_000}}));
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(ReportTool { len: 400_000 }));
+    let model = Scripted::new(|n, _| match n {
+        0 => tool_call("call-1", "fetch_report", usage(10_000, 10, 0, 0)),
+        1 => Err(ModelError::Unavailable("synthetic outage".into())),
+        _ => reply("Here.", usage(10_000, 10, 0, 0)),
+    });
+    d.run_turn(&turn("ledger", "Fetch it.", "k1"), model.as_ref())
+        .unwrap_err();
+    let saved = unmarked(&saved_history(&root, "ledger")).len();
+    assert!(saved > 300_000, "the output is in the chat: {saved}");
+    assert_eq!(events(&d, "context_trimmed").len(), 0);
+
+    let next = d
+        .run_turn(&turn("ledger", "Anything odd?", "k2"), model.as_ref())
+        .unwrap();
+    assert_completed(&next);
+    assert_eq!(events(&d, "context_trimmed").len(), 1);
+}
+
+/// A provider can count far more thinking than it shows, and no later turn sends any. Taken for
+/// the chat's own size it would have later turns cut a chat that fits.
+#[test]
+fn a_request_that_carried_thinking_does_not_make_the_chat_look_longer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"context": {"maxTokens": 60_000}}));
+    seed_history(&root, "ledger", &earlier_turns(20_000));
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(ReportTool { len: 200 }));
+    let model = Scripted::new(|n, request| match n {
+        0 => stream(vec![
+            Ok(ModelEvent::Block(ContentBlock::Thinking {
+                provider: "synthetic".into(),
+                thinking: "Fetch it first.".into(),
+                signature: Some("sig".into()),
+            })),
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "call-1",
+                "fetch_report",
+                json!({}),
+            ))),
+            Ok(ModelEvent::Usage(usage(30_000, 10, 0, 0))),
+            Ok(ModelEvent::Stop(StopReason::ToolUse)),
+        ]),
+        1 => {
+            let sent = request.messages.iter().flat_map(|m| &m.content);
+            assert!(sent.into_iter().any(ContentBlock::is_thinking));
+            reply("Here.", usage(100_000, 10, 0, 0))
+        }
+        _ => reply("Fine.", Usage::default()),
+    });
+    for (key, asked) in [("k1", "Fetch it."), ("k2", "Anything odd?")] {
+        let report = d.run_turn(&turn("ledger", asked, key), model.as_ref());
+        assert_completed(&report.unwrap());
+        assert_eq!(events(&d, "context_trimmed").len(), 0, "{asked}");
+    }
+}
+
+/// The size a provider's counts give a refused chat costs it no more than it has to, but can be
+/// too low. Refused again, the chat is cut hard rather than failing the turn.
+#[test]
+fn a_refused_chat_is_cut_by_its_known_size_and_then_hard() {
+    let dropped = [1, 2].map(|refusals| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path(), json!({}));
+        let earlier = [
+            earlier_turns(33_000),
+            earlier_turns(33_000),
+            earlier_turns(33_000),
+        ];
+        seed_history(&root, "ledger", &earlier.concat());
+        let (d, _) = daemon(&root);
+        let model = Scripted::new(move |n, _| match n {
+            0 => reply("Noted.", usage(130_000, 10, 0, 0)),
+            n if n <= refusals => Err(overflow()),
+            _ => reply("Here.", usage(60_000, 10, 0, 0)),
+        });
+        d.run_turn(&turn("ledger", "First?", "k1"), model.as_ref())
+            .unwrap();
+        let report = d
+            .run_turn(&turn("ledger", "Second?", "k2"), model.as_ref())
+            .unwrap();
+        assert_completed(&report);
+        assert_eq!(report.overflow_retries as usize, refusals);
+        report.trimmed_messages
+    });
+    // About half of the chat stays, or then about a quarter of that.
+    assert!((1..=8).contains(&dropped[0]), "{dropped:?}");
+    assert!((10..14).contains(&dropped[1]), "{dropped:?}");
+}
+
+/// A chat with no size from an earlier turn is cut by what this turn's first step was counted at,
+/// whether the refusal of the next one is the call's own error or comes inside the stream.
+#[test]
+fn a_refusal_inside_the_stream_keeps_the_size_the_turn_already_has() {
+    let dropped = [false, true].map(|in_stream| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path(), json!({}));
+        let earlier = [
+            earlier_turns(33_000),
+            earlier_turns(33_000),
+            earlier_turns(33_000),
+        ];
+        seed_history(&root, "ledger", &earlier.concat());
+        let (d, _) = daemon(&root);
+        let d = d.with_tools(Box::new(ReportTool { len: 200 }));
+        let model = Scripted::new(move |n, _| match n {
+            0 => tool_call("call-1", "fetch_report", usage(130_000, 10, 0, 0)),
+            1 if in_stream => stream(vec![Err(overflow())]),
+            1 => Err(overflow()),
+            _ => reply("Here.", usage(60_000, 10, 0, 0)),
+        });
+        let report = d
+            .run_turn(&turn("ledger", "Fetch it.", "k1"), model.as_ref())
+            .unwrap();
+        assert_completed(&report);
+        assert_eq!(report.overflow_retries, 1);
+        report.trimmed_messages
+    });
+    assert_eq!(dropped[0], dropped[1]);
+    assert!((1..=8).contains(&dropped[1]), "{dropped:?}");
+}
+
+/// With a known size the step is sent again twice, and a provider that refuses both has the last
+/// word. The chat is left as it was.
+#[test]
+fn a_chat_of_known_size_refused_three_times_fails_the_turn_and_saves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    seed_history(&root, "ledger", &earlier_turns(100_000));
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|n, _| match n {
+        0 => reply("Noted.", usage(130_000, 10, 0, 0)),
+        _ => Err(overflow()),
+    });
+    d.run_turn(&turn("ledger", "First?", "k1"), model.as_ref())
+        .unwrap();
+    let before = unmarked(&saved_history(&root, "ledger"));
+    let error = d
+        .run_turn(&turn("ledger", "Second?", "k2"), model.as_ref())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("context window exceeded"),
+        "{error}"
+    );
+    assert_eq!(model.requests(Call::Loop).len(), 1 + 3);
+    assert_eq!(events(&d, "context_overflow_retry").len(), 2);
+    assert_eq!(unmarked(&saved_history(&root, "ledger")), before);
+}
+
+/// The measure from before a cut describes messages that have left. A turn that dies after its cut
+/// mustn't leave it for the next one, which would cut again.
+#[test]
+fn a_turn_that_dies_after_a_cut_does_not_have_the_next_one_cut_again() {
+    for after_cut in [usage(10_000, 10, 0, 0), Usage::default()] {
+        let dir = tempfile::tempdir().unwrap();
+        let context = json!({"maxTokens": 60_000, "contextMargin": 20});
+        let root = bundle(dir.path(), json!({"context": context}));
+        seed_history(&root, "ledger", &earlier_turns(40_000));
+        let (d, _) = daemon(&root);
+        let d = d.with_tools(Box::new(ReportTool { len: 200 }));
+        let model = Scripted::new(move |n, _| match n {
+            // A little past maxTokens, so the cut leaves long messages a second one would take.
+            0 => reply("Noted.", usage(65_000, 10, 0, 0)),
+            1 => tool_call("call-1", "fetch_report", after_cut),
+            2 | 3 => Err(ModelError::Unavailable("synthetic outage".into())),
+            _ => reply("Here.", usage(10_000, 10, 0, 0)),
+        });
+
+        d.run_turn(&turn("ledger", "First?", "k1"), model.as_ref())
+            .unwrap();
+        // The turn cuts, saves its tool's step and dies, and its retry dies too.
+        for _ in 0..2 {
+            d.run_turn(&turn("ledger", "Second?", "k2"), model.as_ref())
+                .unwrap_err();
+            assert_eq!(events(&d, "context_trimmed").len(), 1);
+        }
+        let dropped = attr(&events(&d, "context_trimmed")[0], "messages_dropped");
+        assert!(
+            dropped.as_u64().unwrap() < 4,
+            "no long message left: {dropped}"
+        );
+
+        let third = d
+            .run_turn(&turn("ledger", "Third?", "k3"), model.as_ref())
+            .unwrap();
+        assert_completed(&third);
+        assert_eq!(third.trimmed_messages, 0);
+        assert_eq!(events(&d, "context_trimmed").len(), 1);
+    }
 }
 
 /// A follow-up that imitates the harness's evidence block, as a sender could type it.
@@ -1673,7 +1978,7 @@ fn a_mid_turn_trim_before_approval_suspend_resumes_and_expires_cleanly() {
     // assistant message at index 2. Normal resume MUST succeed cleanly.
     {
         let dir = tempfile::tempdir().unwrap();
-        let root = bundle(dir.path(), json!({}));
+        let root = three_of_five_go(dir.path());
         seed_history(&root, "ledger", &earlier_turns(4_000));
         let (d, _) = daemon(&root);
         let pay_runs = Arc::new(AtomicUsize::new(0));
@@ -1747,7 +2052,7 @@ fn a_mid_turn_trim_before_approval_suspend_resumes_and_expires_cleanly() {
     // assistant message!
     {
         let dir = tempfile::tempdir().unwrap();
-        let root = bundle(dir.path(), json!({}));
+        let root = three_of_five_go(dir.path());
         seed_history(&root, "ledger", &earlier_turns(4_000));
         let (d, clock) = daemon(&root);
         let pay_runs = Arc::new(AtomicUsize::new(0));
@@ -1916,11 +2221,12 @@ fn a_refused_stored_item_is_named_removed_by_the_recovery_turn_and_the_next_turn
     let dir = tempfile::tempdir().unwrap();
     // Trimming drops the oldest stored messages before the turn, and the blank assistant
     // message is never sent, so the provider's `messages.N` is not the stored item's number.
+    // The limit leaves the chat enough room beside the instructions and tools to keep that item.
     let root = bundle(
         dir.path(),
-        json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
+        json!({"context": {"maxTokens": ROOMY, "contextMargin": 20}}),
     );
-    let mut stored = [earlier_turns(12_000), earlier_turns(12_000)].concat();
+    let mut stored = [earlier_turns(60_000), earlier_turns(60_000)].concat();
     stored.extend([
         Message::user_text("Batch 7?"),
         Message::assistant_text(" "),

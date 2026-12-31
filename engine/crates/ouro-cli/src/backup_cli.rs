@@ -11,7 +11,9 @@
 //!   integrity check, its SHA-256 and the records in each of the agent's core tables. It needs no
 //!   bundle, so a copy can be checked anywhere, before it is restored.
 
-use crate::ax::{AxRef, OutcomeBuilder, Postcondition, TOOL_NAME, error_line, next_step};
+use crate::ax::{
+    AxRef, OutcomeBuilder, OutcomeState, Postcondition, TOOL_NAME, error_line, next_step,
+};
 use crate::memory_cli::shell_word;
 use crate::{
     ControlClient, ExecResult, Parsed, Reached, Usage, absolute, arg, failure, flag,
@@ -23,7 +25,7 @@ use ouro_arc::{
     query_readonly_sql, utc_from_ms,
 };
 use ouro_core::{OsRng, random_hex};
-use ouro_daemon::Daemon;
+use ouro_daemon::{BackupError, Daemon};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -145,27 +147,15 @@ pub(crate) fn backup(p: &Parsed, daemon: &Daemon, agent: &str) -> Result<ExecRes
         Via::Here
     };
     if let Reached::Live(descriptor, client) = reached {
-        let made = client.backup(keep).and_then(|reply| {
-            serde_json::from_value::<Receipt>(reply)
-                .map_err(|e| format!("its reply is not a backup receipt ({e})"))
-        });
-        return Ok(match made {
-            Ok(receipt) => backed_up(root, agent, receipt, &Via::Daemon(&descriptor.addr)),
-            Err(problem) => reply(
-                failure(
-                    "backup",
-                    "control_api_error",
-                    format!(
-                        "the daemon at {} could not back up the database: {problem}",
-                        descriptor.addr
-                    ),
-                    format!(
-                        "run `{TOOL_NAME} status{scope}` to check the daemon, then retry; once `{TOOL_NAME} down{scope}` stops it, backup runs here instead"
-                    ),
-                ),
-                String::new(),
-            ),
-        });
+        return Ok(backup_from_daemon(
+            root,
+            agent,
+            &scope,
+            &descriptor.addr,
+            &client,
+            keep,
+            now_ms,
+        ));
     }
 
     if !db.is_file() {
@@ -181,6 +171,66 @@ pub(crate) fn backup(p: &Parsed, daemon: &Daemon, agent: &str) -> Result<ExecRes
         Ok(online) => backed_up(root, agent, Receipt::kept(online), &here),
         Err(failed) => reply(*failed, String::new()),
     })
+}
+
+fn backup_from_daemon(
+    root: &Path,
+    agent: &str,
+    scope: &str,
+    addr: &str,
+    client: &ControlClient,
+    keep: Option<usize>,
+    requested_at_ms: u64,
+) -> ExecResult {
+    let made = client.backup(keep).and_then(|value| {
+        serde_json::from_value::<Receipt>(value).map_err(|e| {
+            BackupError::Unconfirmed(format!(
+                "the daemon replied, but its reply is not a backup receipt ({e})"
+            ))
+        })
+    });
+    match made {
+        Ok(receipt) => backed_up(root, agent, receipt, &Via::Daemon(addr)),
+        Err(BackupError::Rejected(problem)) => reply(
+            failure(
+                "backup",
+                "control_api_error",
+                format!("the daemon at {addr} could not back up the database: {problem}"),
+                format!(
+                    "run `{TOOL_NAME} status{scope}` to check the daemon, then resolve the reported problem before retrying"
+                ),
+            ),
+            String::new(),
+        ),
+        Err(BackupError::Unconfirmed(problem)) => {
+            let summary = format!(
+                "backup result for {agent} not confirmed: {problem}; the daemon may still be working on it"
+            );
+            let list = format!("{TOOL_NAME} backup list{scope} --json");
+            let since = format_iso8601_utc(requested_at_ms);
+            let guidance = format!(
+                "this did not cancel the daemon's work; run `{list}` and look for a new file created since {since}, then run `{TOOL_NAME} backup verify <file>{scope} --json` to check it, rather than starting another backup"
+            );
+            let mut out = OutcomeBuilder::done("backup", &summary);
+            out.state = OutcomeState::Uncertain;
+            out.postcondition = Postcondition {
+                checked: false,
+                holds: None,
+                how: "no usable backup receipt was received; the daemon's result is unknown".into(),
+            };
+            out.data = Some(json!({
+                "via": "daemon",
+                "daemon_addr": addr,
+                "requested_at_ms": requested_at_ms,
+                "requested_at": since,
+            }));
+            out.next = vec![next_step(
+                list,
+                "look for the completed file without requesting another backup",
+            )];
+            reply(out, format!("{summary}\n  {guidance}"))
+        }
+    }
 }
 
 /// The reply for a backup made.
@@ -1021,6 +1071,287 @@ pub(crate) fn reply(out: OutcomeBuilder, text: String) -> ExecResult {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    const BACKUP_TEST_MS: u64 = 1_797_244_200_123;
+    // Issue #4812 regression fixture, 2026-12-29: short client deadlines and a gated
+    // loopback daemon reproduce slow copies without waiting five minutes or using live data.
+    const TEST_DEADLINE: Duration = Duration::from_millis(50);
+
+    fn slow_backup_fixture(
+        test: impl FnOnce(
+            &Path,
+            &ControlClient,
+            mpsc::Sender<()>,
+            mpsc::Receiver<()>,
+            thread::JoinHandle<Value>,
+        ),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("keeper.ouro");
+        fs::create_dir_all(root.join("psyche")).unwrap();
+        fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
+        fs::write(
+            root.join("agent.json"),
+            json!({
+                "name": "keeper",
+                "outward": {"provider": "synthetic", "model": "synthetic-1"},
+                "inner": {"provider": "synthetic", "model": "synthetic-1"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = ArcStore::open_bundle(&root).unwrap();
+        store
+            .put_record(
+                "episodes",
+                "one",
+                &json!({"id": "one", "summary": "synthetic"}),
+            )
+            .unwrap();
+        store.online_backup_at(7, BACKUP_TEST_MS - 60_000).unwrap();
+        drop(store);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let client = ControlClient::new(format!("http://{}", server.server_addr()), "test")
+            .with_turn_timeout(TEST_DEADLINE);
+        let (release, gate) = mpsc::channel();
+        let (accepted, seen) = mpsc::channel();
+        let copy_root = root.clone();
+        let worker = thread::spawn(move || {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.method(), &tiny_http::Method::Post);
+            assert_eq!(request.url(), "/v1/backup");
+            accepted.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            let store = ArcStore::open_bundle(&copy_root).unwrap();
+            let receipt = store.online_backup_at(7, BACKUP_TEST_MS).unwrap();
+            let value = serde_json::to_value(receipt).unwrap();
+            // A caller that stopped waiting has gone away; the copy still finishes.
+            let _ = request.respond(tiny_http::Response::from_string(value.to_string()));
+            assert!(
+                server.try_recv().unwrap().is_none(),
+                "a second backup was requested"
+            );
+            value
+        });
+        test(&root, &client, release, seen, worker);
+    }
+
+    fn daemon_reply(root: &Path, client: &ControlClient) -> ExecResult {
+        backup_from_daemon(
+            root,
+            "keeper",
+            &format!(" --bundle {}", shell_word(&root.display().to_string())),
+            "loopback fixture",
+            client,
+            None,
+            BACKUP_TEST_MS,
+        )
+    }
+
+    fn outcome(result: ExecResult) -> (Value, String) {
+        let ExecResult::Outcome { outcome, text } = result else {
+            panic!("expected an outcome")
+        };
+        if outcome.state == OutcomeState::Uncertain {
+            assert_eq!(outcome.exit_code(), crate::EXIT_ERROR);
+        }
+        let value = outcome.to_json();
+        assert!(crate::ax::validate_outcome(&value).is_empty(), "{value}");
+        (value, text)
+    }
+
+    #[test]
+    fn slow_daemon_backup_waits_past_the_turn_deadline_for_the_real_receipt() {
+        slow_backup_fixture(|root, client, release, seen, worker| {
+            thread::scope(|scope| {
+                let (done, result) = mpsc::channel();
+                scope.spawn(move || done.send(daemon_reply(root, client)).unwrap());
+                seen.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(matches!(
+                    result.recv_timeout(TEST_DEADLINE * 2),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ));
+                release.send(()).unwrap();
+                let receipt = worker.join().unwrap();
+                let (value, text) = outcome(result.recv_timeout(Duration::from_secs(5)).unwrap());
+                assert_eq!(value["state"], "done", "{value}");
+                assert_eq!(value["data"]["path"], receipt["path"]);
+                let path = PathBuf::from(receipt["path"].as_str().unwrap());
+                assert_eq!(value["data"]["bytes"], fs::metadata(&path).unwrap().len());
+                assert_eq!(
+                    value["data"]["sha256"],
+                    format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+                );
+                assert_eq!(value["data"]["integrity_ok"], true);
+                assert_eq!(client.turn_timeout(), TEST_DEADLINE);
+                eprintln!("slow success: {text}");
+            });
+        });
+    }
+
+    #[test]
+    fn stopping_waiting_is_uncertain_and_list_and_verify_find_the_finished_copy() {
+        slow_backup_fixture(|root, client, release, seen, worker| {
+            let (value, text) = outcome(daemon_reply(
+                root,
+                &client.clone().with_backup_timeout(TEST_DEADLINE),
+            ));
+            seen.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(value["state"], "uncertain", "{value}");
+            assert_eq!(value["postcondition"]["checked"], false);
+            assert_eq!(value["postcondition"]["holds"], Value::Null);
+            assert_eq!(value["data"]["requested_at_ms"], BACKUP_TEST_MS);
+            assert!(value.get("error").is_none(), "{value}");
+            assert!(
+                text.contains("may still be working")
+                    && text.contains("created since 2026-12-14T10:30:00Z")
+            );
+            assert!(!text.contains("could not back up") && !text.contains("ouro-v2 down"));
+            assert!(!backups_dir(root).join(backup_name(BACKUP_TEST_MS)).exists());
+            eprintln!("stopped waiting: {text}");
+            release.send(()).unwrap();
+            let receipt = worker.join().unwrap();
+            let list = value["next"][0]["command"].as_str().unwrap();
+            assert!(list.starts_with("ouro-v2 backup list --bundle "));
+            let call = |args: &[&str]| {
+                let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+                let out = crate::run(&args, &mut io::Cursor::new(Vec::new()));
+                assert_eq!(out.exit, crate::EXIT_DONE, "{out:?}");
+                serde_json::from_str::<Value>(&out.stdout).unwrap()
+            };
+            let listed = call(&[
+                "backup",
+                "list",
+                "--bundle",
+                root.to_str().unwrap(),
+                "--json",
+            ]);
+            assert_eq!(
+                listed["data"]["count"], 2,
+                "the old copy is not the pending result"
+            );
+            assert_eq!(listed["data"]["backups"][0]["path"], receipt["path"]);
+            let verified = call(&[
+                "backup",
+                "verify",
+                receipt["path"].as_str().unwrap(),
+                "--bundle",
+                root.to_str().unwrap(),
+                "--json",
+            ]);
+            assert_eq!(verified["data"]["sha256"], receipt["sha256"]);
+            assert_eq!(verified["data"]["integrity_ok"], true);
+            eprintln!(
+                "finished copy observed without another backup: {}",
+                verified["summary"]
+            );
+        });
+    }
+
+    #[test]
+    fn a_disconnected_or_unusable_daemon_reply_is_not_a_failed_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client =
+            ControlClient::new(format!("http://{}", listener.local_addr().unwrap()), "test")
+                .with_backup_timeout(Duration::from_secs(5));
+        let worker = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = String::new();
+            io::BufReader::new(&mut peer)
+                .read_line(&mut request)
+                .unwrap();
+            assert!(request.starts_with("POST /v1/backup "));
+            peer.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let (value, text) = outcome(daemon_reply(dir.path(), &client));
+        worker.join().unwrap();
+        assert_eq!(value["state"], "uncertain", "{value}");
+        assert_eq!(value["postcondition"]["holds"], Value::Null);
+        assert!(!text.contains("could not back up") && !text.contains("ouro-v2 down"));
+
+        for body in ["{\"ok\":true}", "not json"] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let client = ControlClient::new(format!("http://{}", server.server_addr()), "test")
+                .with_backup_timeout(Duration::from_secs(5));
+            let worker = thread::spawn(move || {
+                let request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                request
+                    .respond(tiny_http::Response::from_string(body))
+                    .unwrap();
+            });
+            let (value, text) = outcome(daemon_reply(dir.path(), &client));
+            worker.join().unwrap();
+            assert_eq!(value["state"], "uncertain", "{value}");
+            assert_eq!(value["postcondition"]["holds"], Value::Null);
+            assert!(!text.contains("could not back up") && !text.contains("ouro-v2 down"));
+        }
+    }
+
+    #[test]
+    fn daemon_backup_preserves_address_and_redirect_guards_with_either_wait() {
+        for bounded in [false, true] {
+            let client = ControlClient::new("http://127.0.0.1", "test");
+            let client = if bounded {
+                client.with_backup_timeout(TEST_DEADLINE)
+            } else {
+                client
+            };
+            assert!(
+                matches!(client.backup(None), Err(BackupError::Unconfirmed(problem))
+                    if problem.contains("needs a host and a port"))
+            );
+
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let client = ControlClient::new(format!("http://{}", server.server_addr()), "test");
+            let client = if bounded {
+                client.with_backup_timeout(Duration::from_secs(5))
+            } else {
+                client
+            };
+            let worker = thread::spawn(move || {
+                let request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.url(), "/v1/backup");
+                request
+                    .respond(
+                        tiny_http::Response::from_string("{}")
+                            .with_status_code(302)
+                            .with_header(
+                                tiny_http::Header::from_bytes("Location", "/again").unwrap(),
+                            ),
+                    )
+                    .unwrap();
+                let repeated = server.recv_timeout(TEST_DEADLINE * 2).unwrap();
+                if let Some(request) = repeated {
+                    request
+                        .respond(tiny_http::Response::from_string("{}"))
+                        .unwrap();
+                    true
+                } else {
+                    false
+                }
+            });
+            let result = client.backup(None);
+            assert!(!worker.join().unwrap(), "backup followed a redirect");
+            assert!(matches!(result, Err(BackupError::Rejected(problem))
+                    if problem.contains("HTTP 302")));
+        }
+    }
 
     #[test]
     fn backup_names_carry_the_utc_time_to_the_millisecond_and_read_back() {

@@ -30,7 +30,9 @@ export function runOuroEntry(args: string[]): void {
   } else if (gate.kind === "preview" || gate.kind === "help") {
     process.stdout.write(`${gate.text}\n`)
   } else {
-    void runOuroCli(gate.args).catch((error) => {
+    // `ouro --version` makes no request and starts lean (lean-startup.test.ts), so it skips this.
+    const ready = gate.args[0] === "--version" ? Promise.resolve() : import("../connect-time")
+    void ready.then(() => runOuroCli(gate.args)).catch((error) => {
       const message = error instanceof Error ? error.message : String(error)
       const code = error instanceof Error ? (error as Error & { code?: unknown }).code : undefined
       process.stderr.write(withCode(message, code))

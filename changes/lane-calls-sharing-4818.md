@@ -1,0 +1,1 @@
+Calls to another machine share an answer read instead of waiting behind each other's git operations. Leaving a new call or response no longer waits for that read; routing, sealed messages and single delivery stay unchanged.

@@ -1,0 +1,1 @@
+A pause that `ouro-v2 senses --pause` saves while the daemon is frozen now also holds an iMessage reply that was already waiting to be sent, as an ordinary pause does. Before, if an earlier resume had just let that reply go, it could still go out when the daemon woke. A sense also hears within 15 seconds of a pause or resume it missed.

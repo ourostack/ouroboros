@@ -35,7 +35,8 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 tiny_http_fork = "0.12.18"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-tiny_http = "0.12"
+# From 0.12.1 a client that resets its connection early no longer panics, which ended the sense.
+tiny_http = "0.12.2"
 
 [dev-dependencies]
 # Who gets a turn is settled between this sense and the real host. Test-only, as in sense-ahp.
@@ -43,10 +44,10 @@ ouro-sense-host.workspace = true
 ouro-core.workspace = true
 ouro-arc.workspace = true
 rand = "0.10"
+socket2 = "0.6"
 tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-socket2 = "0.6"
 tiny_http = "0.12"
 
 [lints]

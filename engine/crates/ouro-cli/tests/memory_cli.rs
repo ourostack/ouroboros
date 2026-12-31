@@ -735,6 +735,20 @@ fn obligations_show_gives_one_promise_whole() {
             .unwrap();
     };
 
+    // Made up: it opens nothing. Any session can run the command, so the key is hidden.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    put(
+        "obligations",
+        json!({"id": "plan-link", "content": format!("Update {link}"), "status": "pending",
+               "createdAt": "2026-12-02T09:00:00Z"}),
+    );
+    let (out, v) = show("plan-link");
+    assert!(!out.stdout.contains(link), "{v}");
+    assert_eq!(
+        v["data"]["promise"],
+        "Update https://plans.example/s/[REDACTED:link-key]"
+    );
+
     // The list leads to it, and it leads to the conversation it was made in.
     let (_, v) = call_json(&["obligations", "--friend", "jordan", "--bundle", b]);
     let next = v["next"][0]["command"].as_str().unwrap();
@@ -849,7 +863,7 @@ fn obligations_show_gives_one_promise_whole() {
     assert!(fix.contains("--show obl-coffee --bundle "), "{fix}");
     let (_, v) = show("nothing-like-it");
     let valid = v["error"]["valid"].as_array().unwrap();
-    assert_eq!(valid.len(), 7, "{valid:?}");
+    assert_eq!(valid.len(), 8, "{valid:?}");
     let (_, v) = show("[episode:ep-coffee 2026-12-01]");
     let problem = v["error"]["problem"].as_str().unwrap();
     assert!(problem.contains("record, not a promise"), "{problem}");
@@ -1696,6 +1710,58 @@ fn sessions_says_who_each_conversation_is_with() {
         text.contains("who each one is with couldn't be read: "),
         "{text}"
     );
+}
+
+#[test]
+fn a_link_the_agent_sent_is_listed_without_its_key_and_read_whole_by_its_command() {
+    // Made up: it opens nothing.
+    let link = "Here: https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let b = root.to_str().unwrap();
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let now = JAN_2026 * 1000;
+    let send = |key: &str, text: &str| {
+        let attempt = ouro_arc::SideEffectAttempt {
+            idempotency_key: key,
+            action: "sense.outbound",
+            digest: "d",
+            supports_idempotency: true,
+            can_reconcile: false,
+        };
+        let sent = json!({"transport": "a2a", "conversation_id": "sam-chat", "text": text,
+                          "kind": "message"});
+        (store.begin_side_effect_with_payload(&attempt, &sent, None, now)).unwrap();
+    };
+    let unsure = format!("Again. {link}");
+    let refused = format!("Once more. {link}");
+    send("send-1", link);
+    send("send-2", &unsure);
+    send("send-3", &refused);
+    for key in ["send-2", "send-3"] {
+        (store.unconfirmed_send(key, "No answer came.", false, now)).unwrap();
+    }
+    store.refuse_unconfirmed("send-3", now).unwrap();
+    let receipt = json!({"delivered_at": now, "external_message_id": "x1"});
+    store.record_receipt("send-1", &receipt, now).unwrap();
+    drop(store);
+    let mut turns = vec![Message::user_text("Where?")];
+    turns.extend([link, &unsure, &refused].map(Message::assistant_text));
+    save_session(&root, "a2a:sam-chat", &turns, JAN_2026);
+
+    let (_, v) = call_json(&["sessions", "--show", "a2a:sam-chat", "--bundle", b]);
+    let said = &v["data"]["messages"][1];
+    assert_eq!(
+        said["text"],
+        "Here: https://plans.example/s/[REDACTED:link-key]"
+    );
+    for (turn, key) in [(1, "send-1"), (2, "send-2"), (3, "send-3")] {
+        let whole = &v["data"]["messages"][turn]["whole"];
+        let command = format!("sessions --message {key}");
+        assert!(whole.to_string().contains(&command), "{key}: {v}");
+    }
+    let out = call(&["sessions", "--message", "send-1", "--bundle", b]);
+    assert_eq!(out.stdout, link);
 }
 
 /// Sam's long message arrives over A2A while its opening is quoted in the turn context, as a

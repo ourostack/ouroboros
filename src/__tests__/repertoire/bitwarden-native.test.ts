@@ -283,6 +283,13 @@ describe("NativeVaultReader", () => {
     await expect(reader(timeout).items()).rejects.toThrow("vault request to /identity/accounts/prelogin timed out")
     const offline = { fetch: vi.fn(async () => { throw new TypeError("fetch failed", { cause: new Error("getaddrinfo ENOTFOUND vault.example.test") }) }), calls: [], bodies: [] }
     await expect(reader(offline).items()).rejects.toThrow("vault request to /identity/accounts/prelogin failed: fetch failed: getaddrinfo ENOTFOUND vault.example.test")
+    // What Node throws when no address connects: no message of its own, one error for each address.
+    const noAddress = () => new AggregateError([new Error("connect ETIMEDOUT 192.0.2.1:443"), new Error("connect EHOSTUNREACH 2001:db8::1:443")])
+    const unreached = "vault request to /identity/accounts/prelogin failed: connect ETIMEDOUT 192.0.2.1:443; connect EHOSTUNREACH 2001:db8::1:443"
+    const slow = { fetch: vi.fn(async () => { throw noAddress() }), calls: [], bodies: [] }
+    await expect(reader(slow).items()).rejects.toThrow(unreached)
+    const slowFetch = { fetch: vi.fn(async () => { throw new TypeError("fetch failed", { cause: noAddress() }) }), calls: [], bodies: [] }
+    await expect(reader(slowFetch).items()).rejects.toThrow(unreached.replace("failed: ", "failed: fetch failed: "))
     const odd = { fetch: vi.fn(async () => { throw "boom" }), calls: [], bodies: [] }
     await expect(reader(odd).items()).rejects.toThrow("vault request to /identity/accounts/prelogin failed: boom")
   })

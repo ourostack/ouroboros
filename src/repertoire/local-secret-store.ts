@@ -40,9 +40,10 @@ export interface LocalSecretSlot {
 }
 
 export interface LocalSecretStore {
-  read(slot: LocalSecretSlot): string | null
+  /** `haveCopy` says the caller has the secret elsewhere, so macOS Keychain gets seconds to answer, not time for a person to unlock it. */
+  read(slot: LocalSecretSlot, options?: { haveCopy?: boolean }): string | null
   /** With `replace: false`, a macOS Keychain item that already exists is an error instead of being overwritten. */
-  write(slot: LocalSecretSlot, secret: string, options?: { replace: boolean }): void
+  write(slot: LocalSecretSlot, secret: string, options?: { replace?: boolean; haveCopy?: boolean }): void
   /** Whether there was one to remove. */
   remove(slot: LocalSecretSlot): boolean
 }
@@ -57,13 +58,14 @@ export function localSecretPlatform(deps: LocalSecretDeps): NodeJS.Platform {
   return deps.platform ?? process.platform
 }
 
-function run(deps: LocalSecretDeps, command: string, args: string[], input?: string) {
-  const result = (deps.spawnSync ?? defaultSpawnSync)(command, args, { encoding: "utf8", ...(input === undefined ? {} : { input }) })
+function run(deps: LocalSecretDeps, command: string, args: string[], input?: string, timeout?: number) {
+  const result = (deps.spawnSync ?? defaultSpawnSync)(command, args, { encoding: "utf8", ...(input === undefined ? {} : { input }), ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }) })
   const stderr = typeof result.stderr === "string" ? result.stderr.trim() : ""
   return {
     status: result.status,
     stdout: typeof result.stdout === "string" ? result.stdout.trim() : "",
     detail: stderr || (result.error instanceof Error ? result.error.message : ""),
+    timedOut: (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT",
   }
 }
 
@@ -92,27 +94,28 @@ const KEYCHAIN_REFUSALS = [
 
 /** A keychain reached through its command-line tool. `missing` is that tool's way of saying there is no such item. */
 function keychainStore(name: string, missing: (ran: Ran) => boolean, commands: {
-  read(slot: LocalSecretSlot): Ran
-  write(slot: LocalSecretSlot, secret: string, replace: boolean): Ran
+  read(slot: LocalSecretSlot, haveCopy: boolean): Ran
+  write(slot: LocalSecretSlot, secret: string, replace: boolean, haveCopy: boolean): Ran
   remove(slot: LocalSecretSlot): Ran
 }): LocalSecretStore {
   const refusalOf = (ran: Ran) => KEYCHAIN_REFUSALS.find(({ says }) => says.test(ran.detail))
   // A sandboxed read says "could not be found" too, after its refusal, so the refusal is looked for first.
-  const absent = (ran: Ran) => !refusalOf(ran) && missing(ran)
+  const absent = (ran: Ran) => !ran.timedOut && !refusalOf(ran) && missing(ran)
   const failed = (doing: string, ran: Ran) => {
+    if (ran.timedOut) return Object.assign(new Error(`failed to ${doing} ${name}: the keychain did not respond; it may be locked or waiting for approval. Fix: unlock the login keychain and try again.`), { code: "keychain-refused" })
     const refusal = refusalOf(ran)
     const said = `failed to ${doing} ${name}: ${ran.detail || (ran.status === null ? "the tool was stopped" : `exit ${ran.status}`)}`
     return refusal ? Object.assign(new Error(`${said.replace(/\.$/, "")}. ${refusal.because}`), { code: "keychain-refused" }) : new Error(said)
   }
   return {
-    read(slot) {
-      const ran = commands.read(slot)
+    read(slot, { haveCopy = false } = {}) {
+      const ran = commands.read(slot, haveCopy)
       if (ran.status === 0) return ran.stdout || null
       if (absent(ran)) return null
       throw failed(`read ${slot.noun} from`, ran)
     },
-    write(slot, secret, { replace } = { replace: true }) {
-      const ran = commands.write(slot, secret, replace)
+    write(slot, secret, { replace = true, haveCopy = false } = {}) {
+      const ran = commands.write(slot, secret, replace, haveCopy)
       if (ran.status !== 0) throw failed(`store ${slot.noun} in`, ran)
     },
     remove(slot) {
@@ -131,13 +134,26 @@ function quoteSecurityArg(value: string): string {
 }
 
 const SECURITY_ITEM_NOT_FOUND = 44
+// How long the keychain gets to answer, with macOS's password dialog up: v2's SAVE_WAIT (macos_keychain.rs, Ari's agents, 2026-12-23). Under the identity file lock's 45 s, so a second command outlasts it.
+const KEYCHAIN_WAIT_MS = 30_000
+// How long it gets when the caller has another copy, or it has just left this process waiting: a slugger-mini session 2026-12-29, for #4742; a guess, since an unlocked keychain answers in well under a second.
+const KEYCHAIN_SHORT_WAIT_MS = 5_000
+// Reads block the whole process, and the daemon retries a vault it can't open, so only the first unanswered wait is the long one.
+let keychainSilent = false
+
+function security(deps: LocalSecretDeps, args: string[], haveCopy: boolean, input?: string): Ran {
+  const ran = run(deps, "security", args, input, haveCopy || keychainSilent ? KEYCHAIN_SHORT_WAIT_MS : KEYCHAIN_WAIT_MS)
+  // Only success shows it is open: a locked keychain still says that an item isn't there.
+  if (ran.timedOut) keychainSilent = true
+  else if (ran.status === 0) keychainSilent = false
+  return ran
+}
 
 /**
  * Whether this account has no default keychain, or names one whose file is gone. Saving then opens macOS's
  * "Keychain Not Found" dialog, whose default button resets the person's keychains. Asking opens nothing.
  */
-function lacksDefaultKeychain(deps: LocalSecretDeps): boolean {
-  const ran = run(deps, "security", ["default-keychain"])
+function lacksDefaultKeychain(ran: Ran): boolean {
   if (/default keychain could not be found/i.test(ran.detail)) return true
   const file = ran.stdout.replace(/^"|"$/g, "")
   if (ran.status !== 0 || !path.isAbsolute(file)) return false
@@ -156,15 +172,18 @@ function macosKeychain(deps: LocalSecretDeps): LocalSecretStore {
     "macOS Keychain",
     (ran) => ran.status === SECURITY_ITEM_NOT_FOUND || /could not be found in the keychain/i.test(ran.detail),
     {
-      read: (slot) => run(deps, "security", ["find-generic-password", ...item(slot), "-w"]),
+      read: (slot, haveCopy) => security(deps, ["find-generic-password", ...item(slot), "-w"], haveCopy),
       // The secret goes in on standard input: any process can see another's command line.
-      write: (slot, secret, replace) => {
-        if (lacksDefaultKeychain(deps)) {
+      write: (slot, secret, replace, haveCopy) => {
+        // Not through `security()`: a locked keychain answers this too.
+        const asked = run(deps, "security", ["default-keychain"], undefined, KEYCHAIN_SHORT_WAIT_MS)
+        if (asked.timedOut) return asked
+        if (lacksDefaultKeychain(asked)) {
           throw new Error(`failed to store ${slot.noun} in macOS Keychain: this account has no default keychain. Fix: choose one in Keychain Access, then try again.`)
         }
-        return run(deps, "security", ["-i"], `${["add-generic-password", ...(replace ? ["-U"] : []), ...[...item(slot), "-w", secret].map(quoteSecurityArg)].join(" ")}\n`)
+        return security(deps, ["-i"], haveCopy, `${["add-generic-password", ...(replace ? ["-U"] : []), ...[...item(slot), "-w", secret].map(quoteSecurityArg)].join(" ")}\n`)
       },
-      remove: (slot) => run(deps, "security", ["delete-generic-password", ...item(slot)]),
+      remove: (slot) => security(deps, ["delete-generic-password", ...item(slot)], false),
     },
   )
 }
@@ -183,28 +202,55 @@ function linuxSecretService(deps: LocalSecretDeps): LocalSecretStore {
   )
 }
 
-const DPAPI_SCRIPT = `
+/**
+ * The same script as `DPAPI_SCRIPT` in `engine/crates/ouro-vault/src/local.rs`, which says why it is as it is, and whose
+ * tests run it on Windows. Both read each other's files.
+ */
+const DPAPI_SCRIPT = String.raw`
 $ErrorActionPreference = "Stop"
-$inputJson = [Console]::In.ReadToEnd()
-$payload = $inputJson | ConvertFrom-Json
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
 Add-Type -AssemblyName System.Security
+$user = [Security.Cryptography.DataProtectionScope]::CurrentUser
+$utf8 = New-Object Text.UTF8Encoding $false, $true
+function Mend($bytes) {
+  $text = $utf8.GetString($bytes)
+  if ($text -notmatch '[^\x00-\x7f]') { return $bytes }
+  $pages = @([Console]::OutputEncoding.CodePage, [Console]::InputEncoding.CodePage)
+  if ($pages[0] -eq 65001 -and $pages[1] -eq 65001) { return $bytes }
+  try {
+    $system = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage'
+    $pages += [int]$system.OEMCP, [int]$system.ACP
+  } catch {}
+  foreach ($page in $pages) {
+    if ($page -eq 65001) { continue }
+    try {
+      $set = [Text.Encoding]::GetEncoding($page)
+      $given = $set.GetBytes($text)
+      if (-not [string]::Equals($set.GetString($given), $text)) { continue }
+      [void]$utf8.GetString($given)
+      return $given
+    } catch {}
+  }
+  return $bytes
+}
 if ($payload.mode -eq "protect") {
-  $bytes = [Text.Encoding]::UTF8.GetBytes([string]$payload.secret)
-  $protected = [Security.Cryptography.ProtectedData]::Protect($bytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
-  [Console]::Out.Write([Convert]::ToBase64String($protected))
-} elseif ($payload.mode -eq "unprotect") {
-  $protected = [Convert]::FromBase64String([string]$payload.ciphertext)
-  $bytes = [Security.Cryptography.ProtectedData]::Unprotect($protected, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
-  [Console]::Out.Write([Text.Encoding]::UTF8.GetString($bytes))
+  $secret = [string]$payload.secret
+  $sealed = [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect($utf8.GetBytes($secret), $null, $user))
+  if ($secret -match '[^\x00-\x7f]') { $sealed = $sealed.Insert(64, "${"`"}n") }
+  [Console]::Out.Write($sealed)
 } else {
-  throw "unknown DPAPI mode"
+  $sealed = ([string]$payload.ciphertext).Trim()
+  $bytes = [Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($sealed), $null, $user)
+  if ($sealed -notmatch '\s') { $bytes = [byte[]](Mend $bytes) }
+  [Console]::Out.Write([Convert]::ToBase64String($bytes))
 }
 `
 
 function dpapi(deps: LocalSecretDeps, payload: { mode: "protect"; secret: string } | { mode: "unprotect"; ciphertext: string }): string {
-  const ran = run(deps, "powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", DPAPI_SCRIPT], JSON.stringify(payload))
+  const asked = JSON.stringify(payload).replace(/[\u0080-\uffff]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
+  const ran = run(deps, "powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", DPAPI_SCRIPT], asked)
   if (ran.status !== 0) throw new Error(`Windows DPAPI ${payload.mode} failed${ran.detail ? `: ${ran.detail}` : ""}`)
-  return ran.stdout
+  return payload.mode === "protect" ? ran.stdout : Buffer.from(ran.stdout, "base64").toString("utf8")
 }
 
 const MACHINE_IDENTITY_FILES: Record<Exclude<MachineIdentitySource, "io-platform-uuid">, string> = {

@@ -343,17 +343,23 @@ pub fn map_http_error(status: u16, headers: &[(String, String)], body: &str) -> 
 /// conversation text, error messages or the refusal itself as the reason.
 pub(crate) fn refusal(code: &str, details: &Value) -> Option<ModelError> {
     let fallback = ModelError::refusal(code)?;
-    let category = [
-        &details["stop_details"]["category"],
-        &details["stop_details"]["reason"],
-        &details["refusal_reason"],
-        &details["category"],
-        &details["reason"],
-    ]
-    .into_iter()
-    .filter_map(Value::as_str)
-    .map(str::trim)
-    .find_map(ModelError::refusal_category);
+    fn named(value: &Value) -> Option<&str> {
+        ModelError::refusal_category(value.as_str()?.trim())
+    }
+    let given = &details["stop_details"]["category"];
+    let category = if given.as_str().is_some_and(|name| !name.trim().is_empty()) {
+        // Its own words never leave here, only that it named one.
+        Some(named(given).unwrap_or(ModelError::UNLISTED_REFUSAL))
+    } else {
+        [
+            &details["stop_details"]["reason"],
+            &details["refusal_reason"],
+            &details["category"],
+            &details["reason"],
+        ]
+        .into_iter()
+        .find_map(named)
+    };
     Some(category.map_or(fallback, |why| ModelError::Refused(why.into())))
 }
 

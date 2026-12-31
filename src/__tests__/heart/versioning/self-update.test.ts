@@ -454,6 +454,40 @@ describe("runSelfUpdate", () => {
     }
   })
 
+  it.each(["memory", "a version check", "nothing, after a killed pass,"])("remembers the previous version when a release waiting for %s takes its place", async (waitsFor) => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-waiting-"))
+    try {
+      const cli = path.join(homeDir, ".ouro-cli")
+      const versions = path.join(cli, "versions")
+      const [previous, current, waiting] = ["804", "805", "896"].map(n => `0.1.0-alpha.${n}`)
+      for (const v of [previous, current, waiting]) fs.mkdirSync(path.join(versions, v), { recursive: true })
+      fs.symlinkSync(path.join(versions, current), path.join(cli, "CurrentVersion"))
+      fs.symlinkSync(path.join(versions, previous), path.join(cli, "previous"))
+      fs.writeFileSync(path.join(cli, "self-update.json"), JSON.stringify({ schemaVersion: 1, enabled: true, lean: true, keepVersions: 2, reserveMb: 0, minMemAvailableMb: 250 }))
+      const m = machine({ current, latest: waiting, daemonRunning: true, daemonVersion: current })
+      const { getCurrentVersion, activate, missingPrevious, pruneWaiting } = createDefaultSelfUpdateDeps({ homeDir })
+      Object.assign(m.deps, { getCurrentVersion, activate, missingPrevious, pruneWaiting, isInstalled: () => true, sleep: async () => {} })
+      if (waitsFor === "memory") m.deps.memory = () => ({ availableBytes: 0, floorBytes: 250 * 1024 * 1024 })
+      if (waitsFor === "a version check") vi.mocked(m.deps.smokeTest).mockResolvedValueOnce({ ok: false, timedOutAfterMs: 60_000 })
+
+      if (waitsFor.startsWith("nothing")) fs.rmSync(path.join(versions, previous), { recursive: true })
+      else {
+        expect((await runSelfUpdate(m.deps)).outcome).toBe(waitsFor === "memory" ? "deferred" : "check-timed-out")
+        expect(fs.readdirSync(versions).sort()).toEqual([current, waiting])
+        expect(fs.readdirSync(cli)).not.toContain("previous")
+        expect(m.state?.removedPrevious).toBe(previous)
+      }
+
+      m.deps.memory = () => null
+      m.deps.restartDaemon = vi.fn(async () => ({ ok: false, detail: "no answer" }))
+      expect((await runSelfUpdate(m.deps)).outcome).toBe("rolled-back")
+      expect(getCurrentVersion()).toBe(current)
+      expect(m.state?.removedPrevious).toBe(previous)
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true })
+    }
+  })
+
   it("updates a machine with a stopped daemon and leaves the daemon stopped", async () => {
     const m = machine({ intent: { schemaVersion: 1, mode: "latest", targetVersion: "0.1.0-alpha.805" } })
 
@@ -876,6 +910,7 @@ describe("runSelfUpdate", () => {
     const stillTight = machine()
     stillTight.deps.diskSpace = () => ({ freeBytes: 150 * 1024 * 1024, neededBytes: 287 * 1024 * 1024 })
     stillTight.deps.reclaimDisk = vi.fn()
+    stillTight.deps.previousFrees = () => 200 * 1024 * 1024
     const result = await runSelfUpdate(stillTight.deps)
     expect(result.outcome).toBe("install-failed")
     expect(stillTight.deps.reclaimDisk).toHaveBeenCalledTimes(2)
@@ -936,6 +971,112 @@ describe("runSelfUpdate", () => {
       }
     } finally {
       fs.rmSync(homeDir, { recursive: true, force: true })
+    }
+  })
+
+  /** A machine with files on disk: a previous version of 1 MiB of its own and 1 MiB shared with the current one. */
+  function onDisk() {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-way-back-"))
+    const cli = path.join(homeDir, ".ouro-cli")
+    const dir = (version: string) => path.join(cli, "versions", version)
+    const [previous, current] = ["0.1.0-alpha.804", "0.1.0-alpha.805"]
+    for (const version of [previous, current]) fs.mkdirSync(dir(version), { recursive: true })
+    fs.writeFileSync(path.join(dir(previous), "own"), Buffer.alloc(1024 ** 2, 1))
+    fs.writeFileSync(path.join(dir(current), "shared"), Buffer.alloc(1024 ** 2, 1))
+    fs.linkSync(path.join(dir(current), "shared"), path.join(dir(previous), "shared"))
+    fs.symlinkSync(dir(current), path.join(cli, "CurrentVersion"))
+    fs.symlinkSync(dir(previous), path.join(cli, "previous"))
+    const local = createDefaultSelfUpdateDeps({ homeDir, socketPath: path.join(homeDir, "none.sock") })
+    const m = machine()
+    const hasLink = () => fs.readdirSync(cli).includes("previous")
+    return { homeDir, dir, previous, current, hasLink, m, deps: () => ({ ...local, ...m.deps }) }
+  }
+
+  it("keeps the previous version when removing it would still leave too little room", async () => {
+    const d = onDisk()
+    try {
+      fs.mkdirSync(d.dir("0.1.0-alpha.803"))
+      // The previous version takes 2 MiB, but removing it frees only the 1 MiB it doesn't share.
+      d.m.deps.diskSpace = () => ({ freeBytes: 0, neededBytes: 1.5 * 1024 ** 2 })
+      expect((await runSelfUpdate(d.deps())).outcome).toBe("install-failed")
+      expect(fs.existsSync(d.dir("0.1.0-alpha.803"))).toBe(false)
+      expect(fs.existsSync(d.dir(d.previous))).toBe(true)
+      expect(d.hasLink()).toBe(true)
+      expect(d.m.state).not.toHaveProperty("removedPrevious")
+    } finally {
+      fs.rmSync(d.homeDir, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps the previous version when memory is too short to install", async () => {
+    const d = onDisk()
+    try {
+      d.m.deps.diskSpace = () => ({ freeBytes: 0, neededBytes: 1024 ** 2 })
+      d.m.deps.memory = () => ({ availableBytes: 180 * 1024 ** 2, floorBytes: 250 * 1024 ** 2 })
+      expect((await runSelfUpdate(d.deps())).summary).toContain("not enough free memory")
+      expect(fs.existsSync(d.dir(d.previous))).toBe(true)
+    } finally {
+      fs.rmSync(d.homeDir, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps the recorded way back when the version it removes next is one that failed", async () => {
+    const d = onDisk()
+    try {
+      d.m.deps.readState = () => ({
+        schemaVersion: 1, lastRunAt: "", outcome: "rolled-back", currentVersion: d.current, consecutiveFailures: 1, detail: "",
+        failedVersions: [d.previous], removedPrevious: "0.1.0-alpha.803",
+      })
+      d.m.deps.diskSpace = () => ({ freeBytes: fs.existsSync(d.dir(d.previous)) ? 0 : 1024 ** 2, neededBytes: 1024 ** 2 })
+      d.m.deps.install = async () => { throw new Error("npm failed") }
+      expect((await runSelfUpdate(d.deps())).outcome).toBe("install-failed")
+      expect(fs.existsSync(d.dir(d.previous))).toBe(false)
+      expect(d.m.state?.removedPrevious).toBe("0.1.0-alpha.803")
+    } finally {
+      fs.rmSync(d.homeDir, { recursive: true, force: true })
+    }
+  })
+
+  it("counts what npm has on disk at its fullest, and only the download to look at a release", async () => {
+    const d = onDisk()
+    try {
+      const own = path.join(d.dir(d.current), "node_modules", "@ouro.bot", "cli")
+      fs.mkdirSync(own, { recursive: true })
+      fs.writeFileSync(path.join(own, "own"), Buffer.alloc(40 * 1024 ** 2, 1))
+      const { diskSpace } = createDefaultSelfUpdateDeps({ homeDir: d.homeDir, socketPath: path.join(d.homeDir, "none.sock") })
+      expect(diskSpace!(true)!.neededBytes).toBeLessThan(108 * 1024 ** 2)
+      fs.writeFileSync(path.join(d.homeDir, ".ouro-cli", "self-update.json"), JSON.stringify({ schemaVersion: 1, enabled: true, lean: true, keepVersions: 2, reserveMb: 0, minMemAvailableMb: 250 }))
+      // With npm on a lean machine, a 92 MB version took 305 to 319 MB, and 280 MB was too little (#4427).
+      expect(diskSpace!(true)!.neededBytes).toBeGreaterThan(41 * (305 / 92) * 1024 ** 2)
+      expect(diskSpace!(false)!.neededBytes).toBeLessThan(106 * 1024 ** 2)
+      expect(diskSpace!(false)!.downloadBytes).toBeLessThan(21 * 1024 ** 2)
+    } finally {
+      fs.rmSync(d.homeDir, { recursive: true, force: true })
+    }
+  })
+
+  it("leaves no link to a previous version it removed when the install then fails, and records its name until an update succeeds", async () => {
+    const d = onDisk()
+    try {
+      d.m.deps.diskSpace = () => ({ freeBytes: fs.existsSync(d.dir(d.previous)) ? 0 : 1024 ** 2, neededBytes: 1024 ** 2 })
+      d.m.deps.install = vi.fn(async () => { throw new Error("npm failed") })
+      expect((await runSelfUpdate(d.deps())).outcome).toBe("install-failed")
+      expect(d.m.deps.install).toHaveBeenCalledOnce()
+      expect(fs.existsSync(d.dir(d.previous))).toBe(false)
+      expect(d.hasLink()).toBe(false)
+      expect(d.m.state?.removedPrevious).toBe(d.previous)
+
+      expect((await runSelfUpdate(d.deps())).outcome).toBe("install-failed")
+      expect(d.m.state?.removedPrevious).toBe(d.previous)
+      // Naming the version already in use updates nothing, so the way back stays.
+      expect((await runSelfUpdate({ ...d.deps(), isInstalled: () => true }, d.current)).outcome).toBe("updated")
+      expect(d.m.state?.removedPrevious).toBe(d.previous)
+
+      d.m.deps.install = vi.fn(async () => "github" as const)
+      expect((await runSelfUpdate(d.deps())).outcome).toBe("updated")
+      expect(d.m.state).not.toHaveProperty("removedPrevious")
+    } finally {
+      fs.rmSync(d.homeDir, { recursive: true, force: true })
     }
   })
 

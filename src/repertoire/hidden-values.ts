@@ -2,6 +2,7 @@ import { getAgentName, getAgentRoot } from "../heart/identity"
 import { productHiddenValues } from "../heart/product/active"
 import type { ProductHiddenValue } from "../heart/product/types"
 import { emitNervesEvent } from "../nerves/runtime"
+import { BASIC_AUTHORIZATION } from "../nerves/redact"
 import type { ToolContext } from "./tools-base"
 
 /** What a tool's result says when the saved keys couldn't be read: showing it might show one. */
@@ -33,6 +34,7 @@ function ordinary(value: string): boolean {
 
 const JSON_SHORT: Record<string, string> = { "\t": "t", "\b": "b", "\f": "f", "\r": "r" }
 const NAMED: Record<string, string> = { "&": "amp", "<": "lt", ">": "gt", '"': "quot", "'": "apos" }
+const AUTHORIZATION_HIDDEN = "[hidden: authorization header]"
 
 /**
  * Matches the value however JSON, a URL or HTML writes it. Which characters each one escapes differs from program to program
@@ -83,15 +85,37 @@ export function valueHider(ctx?: Pick<ToolContext, "agentName" | "agentRoot">): 
     get withheld() { return withheld },
     hide(text) {
       if (withheld) return text === "" ? text : RESULT_WITHHELD
-      if (!pattern) return text
-      return text.replace(pattern, (_found, ...rest) => {
-        // Each part of the pattern has one group for the label and then one for each value.
+      const spans: { start: number; end: number; shown: string }[] = []
+      if (pattern) for (const match of text.matchAll(pattern)) {
+        const groups = match.slice(1)
         const part = shownFor.length + 1
-        const hit = rest.findIndex((group, i) => i % part > 0 && group !== undefined)
-        return `${rest[hit - (hit % part)]}${shownFor[(hit % part) - 1]}`
-      })
+        const hit = groups.findIndex((group, i) => i % part > 0 && group !== undefined)
+        const label = groups[hit - (hit % part)]!
+        spans.push({ start: match.index + label.length, end: match.index + match[0].length, shown: shownFor[(hit % part) - 1]! })
+      }
+      BASIC_AUTHORIZATION.lastIndex = 0
+      for (const match of text.matchAll(BASIC_AUTHORIZATION)) {
+        const start = match.index + match[1]!.length
+        const prefixHidden = spans.some((span) => span.start < start && span.end > match.index)
+        spans.push({ start: prefixHidden ? start - match[4]!.length : start, end: match.index + match[0].length, shown: prefixHidden ? `${match[4]}${AUTHORIZATION_HIDDEN}` : AUTHORIZATION_HIDDEN })
+      }
+      // Locate both kinds on the original text: replacing one first can split the other's match.
+      spans.sort((a, b) => a.start - b.start || b.end - a.end)
+      const merged: typeof spans = []
+      for (const span of spans) {
+        const previous = merged.at(-1)
+        if (previous && span.start < previous.end) previous.end = Math.max(previous.end, span.end)
+        else merged.push(span)
+      }
+      let shown = ""
+      let offset = 0
+      for (const span of merged) {
+        shown += text.slice(offset, span.start) + span.shown
+        offset = span.end
+      }
+      return shown + text.slice(offset)
     },
-    replacementIn: (text) => shownFor.find((replacement) => text.includes(replacement)),
+    replacementIn: (text) => [...shownFor, AUTHORIZATION_HIDDEN].find((replacement) => text.includes(replacement)),
     reread() {
       try {
         for (const { name, value } of read()) {

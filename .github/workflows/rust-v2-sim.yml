@@ -45,7 +45,7 @@ env:
 jobs:
   changes:
     name: rust-v2-sim changes
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 3
     defaults:
       run:
@@ -82,7 +82,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MG_BASE_REF: ${{ github.event.merge_group.base_ref }}
           MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           COMMIT_SHA: ${{ github.sha }}
@@ -117,10 +117,15 @@ jobs:
               fi
               ;;
             merge_group)
-              if [ -z "$MG_BASE_SHA" ] || [ -z "$MG_HEAD_SHA" ]; then
-                emit "true" "merge_group SHAs unavailable; failing safe"
+              if [ -z "$MG_BASE_REF" ] || [ -z "$MG_HEAD_SHA" ]; then
+                emit "true" "merge_group range unavailable; failing safe"
               fi
-              BASE="$MG_BASE_SHA"
+              # Once the queue merges a pull request on a later one's pass, a pass must cover every engine change that isn't
+              # on main yet, and not only this pull request's own (#3074).
+              if ! git fetch --no-tags --filter=blob:none --depth=1 origin "$MG_BASE_REF"; then
+                emit "true" "git fetch failed for ${MG_BASE_REF}; failing safe"
+              fi
+              BASE="$(git rev-parse FETCH_HEAD)"
               TARGET="$MG_HEAD_SHA"
               ;;
             push)
@@ -165,7 +170,7 @@ jobs:
     name: ouro-sim & ouro-eval
     needs: changes
     if: needs.changes.outputs.engine == 'true'
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
       RUSTFLAGS: "-C debuginfo=0"
@@ -244,7 +249,7 @@ jobs:
     name: lived-in gate
     needs: changes
     if: needs.changes.outputs.engine == 'true'
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
       RUSTFLAGS: "-C debuginfo=0"
@@ -311,7 +316,7 @@ jobs:
     name: rust-v2-sim
     needs: [changes, sim-and-eval, lived-in]
     if: always()
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 3
     defaults:
       run:

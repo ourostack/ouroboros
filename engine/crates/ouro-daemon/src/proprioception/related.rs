@@ -764,6 +764,10 @@ impl Desk {
             .filter(|(_, worth)| *worth > 0.0)
             .collect();
         let fit = |card: &Card| -> f64 {
+            // Its 0/0 would outrank every other card where a NaN is positive, as on Apple silicon.
+            if card.length == 0 {
+                return 0.0;
+            }
             let words = words.iter().map(|(word, worth)| {
                 let used = card.uses.get(*word).copied().unwrap_or(0) as f64;
                 let title = if card.named.contains(*word) { 2.0 } else { 0.0 };

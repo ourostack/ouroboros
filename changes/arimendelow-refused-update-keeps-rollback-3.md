@@ -1,0 +1,1 @@
+An update that can't fit no longer deletes the version `ouro rollback` returns to: `ouro` first works out what removing it would free, and keeps it when that is too little. When an update does remove it and then fails, `ouro version` says so, and `ouro rollback` still goes back to it by downloading it again.

@@ -1,0 +1,1 @@
+- An entry in `docs/intentional-debt.json` that falls due no longer fails every open pull request. It opens an issue for its owner instead, and only a pull request that adds or changes a due entry fails.

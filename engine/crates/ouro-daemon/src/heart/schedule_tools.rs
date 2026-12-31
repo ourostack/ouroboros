@@ -8,8 +8,11 @@ use super::hand_off;
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::obligations::is_card;
-use crate::heart::scheduler::{resolve_habit_trust, resolve_task_trust, will_run_as_guest};
+use crate::heart::scheduler::{
+    habit_cancelled, manual_habit_trust, resolve_task_trust, will_run_as_guest,
+};
 use crate::heart::{asks, monitors};
+use crate::senses::events::Coverage;
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
     ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
@@ -27,6 +30,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 const MAX_MINUTES_SCHEDULE: u64 = 525_600 * 10; // 10 years
 const MS_PER_MINUTE: u64 = 60_000;
+
+/// How the agent gets a link that another session put in a task.
+const WHOLE_TASK: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
+    list_scheduled_tasks with the task's `id` shows it whole. Copy a prompt from there.";
+
+const WHOLE_HABIT: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
+    list_scheduled_tasks with the habit's `id` shows it whole in `last_receipt`.";
 
 /// Outcome returned by [`HabitRunner::run_habit_now`] and surfaced by the `run_habit_now` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -155,7 +165,8 @@ impl ScheduleTools {
         self
     }
 
-    /// The bundle whose `habits/*.md` files `tune_habit` edits, and whose desks hold the cards.
+    /// The bundle whose `habits/*.md` files `tune_habit` edits and `run_habit_now` rereads, and
+    /// whose desks hold the cards.
     pub fn with_bundle_root(mut self, root: std::path::PathBuf) -> Self {
         self.is_card = cards_of(Arc::clone(&self.store), root.clone());
         self.bundle_root = Some(root);
@@ -201,11 +212,18 @@ impl ScheduleTools {
         }
     }
 
+    /// `text` in brief, its links whole: for the session it came from.
     fn brief(&self, text: &str) -> String {
         alarms::brief(&self.redactor, text)
     }
 
-    /// `task` as a list shows it: what it is, when it runs next and how it last went.
+    /// `text` in brief, with working links only when it is the session's `own`.
+    fn brief_for(&self, text: &str, own: bool) -> String {
+        alarms::brief_for(&self.redactor, text, own)
+    }
+
+    /// `task` as a list shows it: what it is, when it runs next and how it last went. Its links
+    /// are whole, so hide their keys from a session it isn't from.
     fn brief_task(
         &self,
         task: &ScheduledTask,
@@ -476,6 +494,10 @@ impl ScheduleTools {
         let copies = self.copies.get().filter(|_| !ctx.trust.is_guest());
         let mut unknown_here = copies.map_or_else(Vec::new, |c| c.watches_elsewhere());
         unknown_here.retain(|(id, ..)| all_tasks.iter().all(|t| t.id != *id));
+        // An older build there sends them whole.
+        for (_, title, _) in &mut unknown_here {
+            *title = ouro_core::redact::hide_link_keys(title);
+        }
         for mut task in all_tasks {
             if asked.is_some_and(|id| id != task.id) {
                 continue;
@@ -542,12 +564,13 @@ impl ScheduleTools {
                 status,
                 "active" | "running" | TASK_WATCHING | TASK_PAUSED | "unknown"
             );
+            let own = alarms::made_here(&self.store, &task, ctx);
             if !is_active && asked.is_none() {
                 // An agent finishes hundreds, and all of them whole don't fit in a prompt.
                 if include_completed {
                     scheduled_tasks.push(json!({
                         "id": task.id,
-                        "title": self.brief(&task.title),
+                        "title": self.brief_for(&task.title, own),
                         "status": status,
                         "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
                         "machine": machine,
@@ -569,7 +592,10 @@ impl ScheduleTools {
                 if let Some(how) = runs_as {
                     brief["runs_as"] = json!(how);
                 }
-                scheduled_tasks.push(brief);
+                scheduled_tasks.push(match own {
+                    true => brief,
+                    false => ouro_core::redact::hide_link_keys_in(&brief),
+                });
                 continue;
             }
             let last_receipt = self.store.latest_habit_receipt(&task.id).ok().flatten();
@@ -584,6 +610,7 @@ impl ScheduleTools {
                 "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
                 "enabled": task.enabled,
                 "one_shot": task.one_shot,
+                "wrote": hand_off::wrote(&self.store, &task.id, task.machine_id.as_deref()),
                 "status": status,
                 "target_sense": task.target_sense,
                 "target_conversation_id": task.target_conversation_id,
@@ -751,16 +778,28 @@ impl ScheduleTools {
                 "tasks that are over, by status: include_completed true lists them, and id shows one whole"
             );
         }
+        if payload["scheduled_tasks"]
+            .to_string()
+            .contains(ouro_core::redact::LINK_KEY)
+        {
+            payload["hidden"] = json!(WHOLE_TASK);
+        }
         Ok(self.scrub(&payload))
     }
 
     fn tune_watch(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         ctx.needs_friend("tune_watch")?;
         let id = text(input, "id").ok_or("pass a watch `id` from list_scheduled_tasks")?;
-        let pause = match text(input, "status") {
-            Some(TASK_PAUSED) => true,
-            Some(TASK_WATCHING) => false,
-            _ => return Err("set `status` to `paused` or `watching` to resume".into()),
+        let (pause, restart) = match text(input, "status") {
+            Some(TASK_PAUSED) => (true, false),
+            Some(TASK_WATCHING) => (false, false),
+            Some("restart") => (false, true),
+            _ => {
+                return Err(
+                    "set `status` to `restart` to load a changed script, `paused`, or `watching` to resume"
+                        .into(),
+                );
+            }
         };
         let _scanning = monitors::scanning();
         let elsewhere = |on: &str| format!("Watch `{id}` belongs to {on}. Run tune_watch there.");
@@ -818,11 +857,14 @@ impl ScheduleTools {
             .jobs
             .as_deref()
             .ok_or("Run tune_watch in the daemon that keeps this watch.")?;
-        if pause != paused {
+        if restart || pause != paused {
             if pause {
                 monitors::pause(jobs, &mut task, &mut watch)?;
-            } else {
+            } else if paused {
                 monitors::resume(&mut task, &mut watch, self.clock.now_ms())?;
+            }
+            if restart {
+                monitors::start_afresh(jobs, id, &mut watch, self.clock.now_ms())?;
             }
             monitors::save(
                 &self.store,
@@ -838,7 +880,20 @@ impl ScheduleTools {
                 hook();
             }
         }
-        let note = if pause {
+        let restarts;
+        let note = if restart {
+            monitors::stop_old_job(jobs, &watch);
+            let when = if self.store.flag("paused").unwrap_or(false) {
+                "once you are unpaused; until then the old copy is stopped and nothing watches"
+            } else {
+                "usually within seconds"
+            };
+            restarts = format!(
+                "The command starts again by itself from the top, with the script as it is then, {when}. You need no other turn or call. If the old copy printed matching lines you haven't had, the latest {} wake you first, after any wake turn running now, and the command starts after that, unless they use the last wake. The id, expiry, wakes used and prompt stay the same.",
+                monitors::MAX_MATCHED
+            );
+            restarts.as_str()
+        } else if pause {
             monitors::stop_paused_job(jobs, &watch)
                 .map_err(|e| format!("Pause saved, but the job may still be running: {e}. Retry tune_watch with status `paused`."))?;
             "No wakes until you set status `watching`. The expiry stays the same."
@@ -851,7 +906,7 @@ impl ScheduleTools {
         };
         Ok(self.scrub(&json!({
             "id": id, "status": if pause { TASK_PAUSED } else { TASK_WATCHING },
-            "changed": pause != paused, "expires": format_iso8601_utc(watch.expires_at_ms),
+            "changed": restart || pause != paused, "expires": format_iso8601_utc(watch.expires_at_ms),
             "note": note,
         })))
     }
@@ -954,13 +1009,19 @@ impl ScheduleTools {
         // Never wait on another machine under the scan lock. Once cancelled locally a
         // concurrent scan must not be able to start the command again.
         let _scanning = monitors::scanning();
-        let task = self
+        let mut task = self
             .store
             .cancel_scheduled_task(id)
             .map_err(|e| e.to_string())?;
         let noted = asks::note_cancel(&self.store, id, ctx.starting_session());
         if let Some(hook) = &self.on_arc_write {
             hook();
+        }
+        if !alarms::made_here(&self.store, &task, ctx) {
+            task.title = ouro_core::redact::hide_link_keys(&task.title);
+            task.prompt = ouro_core::redact::hide_link_keys(&task.prompt);
+            // A watch's holds its pattern.
+            task.schedule = ouro_core::redact::hide_link_keys(&task.schedule);
         }
         let mut payload = json!({
             "cancelled": true,
@@ -979,6 +1040,12 @@ impl ScheduleTools {
             if let Some(on) = others.find(|o| task.machine_id.as_ref() == Some(&o.machine)) {
                 payload["machine"] = json!(on.name);
             }
+        }
+        if payload["task"]
+            .to_string()
+            .contains(ouro_core::redact::LINK_KEY)
+        {
+            payload["hidden"] = json!(WHOLE_TASK);
         }
         Ok(self.scrub(&payload))
     }
@@ -1050,8 +1117,10 @@ impl ScheduleTools {
                         "`after_activity` `{v}` isn't a duration; use one like `10m` or `1h`"
                     ));
                 }
-                "status" if v != "active" && v != "paused" => {
-                    return Err(format!("`status` is `active` or `paused`, not `{v}`"));
+                "status" if !matches!(&*v, "active" | "paused" | "cancelled") => {
+                    return Err(format!(
+                        "`status` is `active`, `paused` or `cancelled`, not `{v}`"
+                    ));
                 }
                 "machine" if !v.is_empty() => {
                     let known = self.machines();
@@ -1110,6 +1179,10 @@ impl ScheduleTools {
             ("paused", _) => {
                 "paused: it runs only with run_habit_now until you set status active".into()
             }
+            (status, _) if habit_cancelled(status) => {
+                "cancelled: it never runs, not even with run_habit_now, until you set status active"
+                    .into()
+            }
             (_, Some(at)) => format_iso8601_utc(at.max(now_ms)),
             (_, None) if due.after_activity_ms.is_some() => {
                 "after the next conversation settles".into()
@@ -1128,15 +1201,22 @@ impl ScheduleTools {
 
     /// A local `ouro event submit` adapter can still feed the watch without a relay.
     fn report_source(&self, pattern: &str, payload: &mut Value) {
-        use crate::senses::events::{self, Coverage};
-        let Some((source, repository)) = events::relay_source(pattern) else {
+        Self::report_source_with(pattern, payload, |source, repository| {
+            self.event_relay
+                .as_ref()
+                .map(|r| crate::senses::events::coverage(r, &self.store, source, repository))
+        });
+    }
+
+    fn report_source_with(
+        pattern: &str,
+        payload: &mut Value,
+        check: impl FnOnce(&str, Option<String>) -> Option<Result<Coverage, &'static str>>,
+    ) {
+        let Some((source, repository)) = crate::senses::events::relay_source(pattern) else {
             return;
         };
-        let reason = match self
-            .event_relay
-            .as_ref()
-            .map(|r| events::coverage(r, &self.store, source, repository))
-        {
+        let reason = match check(source, repository) {
             Some(Ok(Coverage::Ready)) => return,
             Some(Ok(Coverage::UnknownRepositories)) => {
                 if let Value::String(note) = &mut payload["note"] {
@@ -1201,8 +1281,7 @@ impl ScheduleTools {
             .get_record(KIND_HABITS, id)
             .map_err(|e| e.to_string())?
         {
-            let habit_trust =
-                resolve_habit_trust(&rec.body).map_err(|e| format!("habit `{id}`: {e}"))?;
+            let habit_trust = manual_habit_trust(&rec)?;
             if habit_trust > ctx.trust {
                 return Err(format!(
                     "habit `{id}` runs with {} trust, more than this {}-trust turn has, so it can't \
@@ -1217,7 +1296,7 @@ impl ScheduleTools {
             .get()
             .ok_or_else(|| format!("no live model executor is attached to run habit `{id}`"))?;
         let outcome = runner.run_habit_now(id)?;
-        let payload = json!({
+        let mut payload = json!({
             "ran": true,
             "habit_id": outcome.habit_id,
             "status": outcome.status,
@@ -1225,6 +1304,17 @@ impl ScheduleTools {
             "summary": outcome.summary,
             "receipt": outcome.receipt,
         });
+        // The habit ran in a session of its own.
+        let shown = ouro_core::redact::hide_link_keys_in(&payload);
+        if shown != payload {
+            payload = shown;
+            payload["hidden"] = json!(match ctx.trust.is_guest() {
+                true =>
+                    "A link's key lets anyone in, so it reads [REDACTED:link-key] here. Only a \
+                         Family turn can read it whole.",
+                false => WHOLE_HABIT,
+            });
+        }
         Ok(self.scrub(&payload))
     }
 }
@@ -1263,13 +1353,14 @@ impl ToolExecutor for ScheduleTools {
                 json!({
                     "type": "object",
                     "properties": {
-                        "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat: what to do, and the files, links and facts it needs."},
+                        "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat: what to do, and the files, links and facts it needs. Write a limit as what mustn't happen, such as new spending, or a step the person kept for themselves. Don't tell it to stop and ask them just because a site may want a code or a sign-in: it tries the ways it's allowed first, and asks only for what's really missing."},
                         "done_when": {"type": "string", "description": "With job: what is true when it is done, so the result can be checked."},
                         "words": {"type": "string", "description": "With job: what the person wrote, copied letter for letter. Needed with answer_to."},
+                        "part_of": {"type": "string", "description": "With job: the plan this belongs to, so it's done as part of that and not beside it. Always give it. Look before you hand off: an open card, or a bigger ask of theirs, that this helps finish or would change. Give its `track/slug` and which part, once you've opened it. If nothing covers it, say where you looked."},
                         "answer_to": {"type": "object", "description": "With job: your turn context's `reply_to`, copied as it is, so the answer reaches the chat and thread they asked in. Leave it out only when there is none.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
                         "by": {"type": "string", "description": "With job: when they want it, if they said."},
                         "tries": {"type": "integer", "minimum": 1, "description": "With job: how many copies do the same job side by side, each its own way. You are woken once, with all the results together. Default 1."},
-                        "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on."},
+                        "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on, and `wrote` is what you were shown of its words with a link's key hidden, whole."},
                         "say": {"type": "string", "description": "With id: what to tell the job. Pass on a person's answer in their words."},
                         "ask": {"type": "string", "description": "From inside a job: the one question it needs answered, with the choices if there are any. End your turn after it."}
                     }
@@ -1291,13 +1382,13 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "tune_watch",
-                "Pause or resume one watch on its own machine. Pausing stops its job and holds wakes across restarts. Resume keeps the watch's place and expiry, starting the command afresh if needed. Use list_scheduled_tasks for the id and machine.",
+                "Restart, pause or resume one watch on its own machine. After you change the script a watch runs, `restart` loads it in one call, also from the turn the watch woke: same id, expiry, wakes used and prompt, so don't set a new watch. Pausing stops its job and holds wakes across restarts. Resume keeps the watch's place and expiry, starting the command afresh if needed. Use list_scheduled_tasks for the id and machine.",
                 json!({
                     "type": "object",
                     "required": ["id", "status"],
                     "properties": {
                         "id": {"type": "string", "description": "Watch id, not the job id."},
-                        "status": {"type": "string", "enum": ["paused", "watching"], "description": "`paused` holds the watch; `watching` resumes it."}
+                        "status": {"type": "string", "enum": ["restart", "paused", "watching"], "description": "`restart` stops the watch's command and runs the same command again from the top, so it loads a changed script. Matching lines the old copy printed that haven't woken you still do, the latest 20 of them. `paused` holds the watch; `watching` resumes it."}
                     }
                 }),
             )
@@ -1326,7 +1417,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause and resume it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
+                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause, resume or end it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -1334,7 +1425,7 @@ impl ToolExecutor for ScheduleTools {
                         "id": {"type": "string", "description": "Habit identifier (stem of `habits/<id>.md`)."},
                         "cadence": {"type": "string", "description": "How often it runs, each run a model turn: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). `none` drops it."},
                         "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you in a chat (`10m`; MCP and CLI sessions don't count), at most once per conversation. `none` drops it."},
-                        "status": {"type": "string", "enum": ["active", "paused"], "description": "`paused` stops it until you set `active` again."},
+                        "status": {"type": "string", "enum": ["active", "paused", "cancelled"], "description": "`paused` stops it until you set `active` again; run_habit_now still works. `cancelled` ends it: it never runs."},
                         "machine": {"type": "string", "description": "The machine whose files or apps it needs, by name or id. While that machine is up, only it runs the habit; once it has been quiet for 3 minutes, another copy of you does. `none` lets any copy run it."}
                     }
                 }),
@@ -1343,7 +1434,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "run_habit_now",
-                "Run one habit (the stem of `habits/<id>.md`) now as its own turn, record a receipt in `habit_receipts` and return it.",
+                "Run one habit (the stem of `habits/<id>.md`) now as its own turn, record a receipt in `habit_receipts` and return it. A paused habit can run this way; a cancelled one can't.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -1429,4 +1520,108 @@ fn set_frontmatter(text: &str, changes: &[(&str, String)]) -> Option<String> {
         }
     }
     Some(format!("---\n{}{tail}", lines.join("\n")))
+}
+
+#[cfg(test)]
+mod source_warning_tests {
+    use super::*;
+
+    #[test]
+    fn setup_warns_only_about_the_named_relay_source_and_distinguishes_unknown() {
+        for pattern in [
+            "^a2a ",
+            "^tailscale host online",
+            "pull_request closed",
+            "github-actions",
+            "desk online",
+            "^github x|^desk y",
+        ] {
+            let mut reply = json!({});
+            ScheduleTools::report_source_with(pattern, &mut reply, |_, _| {
+                panic!("unexpected relay check for {pattern}")
+            });
+            assert!(reply.get("warning").is_none(), "{reply}");
+        }
+        for (pattern, source) in [
+            (r"(?i)^github.*#(42|43)\b.*closed", "github"),
+            (r"(?i)^desk\s+news", "desk"),
+        ] {
+            let mut reply = json!({});
+            ScheduleTools::report_source_with(pattern, &mut reply, |asked, _| {
+                assert_eq!(asked, source);
+                Some(Ok(Coverage::MissingSource))
+            });
+            let warning = reply["warning"].as_str().unwrap();
+            for part in [source, "won't fire", "`shell`", "wake_on: line"] {
+                assert!(warning.contains(part), "{warning}");
+            }
+            assert!(!warning.contains("couldn't verify"), "{warning}");
+        }
+        for pattern in ["^github ping", "(?i)^AppStore Example", "^desk news"] {
+            let mut reply = json!({});
+            ScheduleTools::report_source_with(pattern, &mut reply, |_, _| {
+                Some(Err("the relay check failed"))
+            });
+            let warning = reply["warning"].as_str().unwrap();
+            assert!(
+                warning.contains("couldn't verify") && warning.contains("wake_on: line"),
+                "{warning}"
+            );
+            assert!(!warning.contains("won't fire"), "{warning}");
+        }
+    }
+
+    #[test]
+    fn setup_names_a_repository_the_relay_does_not_list_and_says_when_it_cannot_tell() {
+        for pattern in [
+            r"(?i)^github example/project#(7|8) issue_comment",
+            r"github example/project@main push",
+            r"^github\s+example/project#42\s+pull_request closed",
+            r"^github(\s+)example/project#43",
+        ] {
+            let ask = |answer: fn(String) -> Coverage| {
+                let mut reply = json!({"note": "Watching."});
+                ScheduleTools::report_source_with(pattern, &mut reply, |source, repository| {
+                    assert_eq!(source, "github");
+                    Some(Ok(answer(repository.expect(pattern))))
+                });
+                reply
+            };
+            let reply = ask(Coverage::MissingRepository);
+            let warning = reply["warning"].as_str().unwrap();
+            for part in [
+                "example/project",
+                "won't fire",
+                "relayed",
+                "`shell`",
+                "wake_on: line",
+            ] {
+                assert!(warning.contains(part), "{warning}");
+            }
+            assert_eq!(reply["note"], "Watching.");
+
+            let reply = ask(|_| Coverage::UnknownRepositories);
+            assert!(reply.get("warning").is_none(), "{reply}");
+            let note = reply["note"].as_str().unwrap();
+            assert!(note.contains("doesn't say which repositories"), "{note}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_covering_multiple_repositories_names_none_to_the_relay() {
+        for pattern in [
+            "^github example/project#7|^github example/other#8",
+            "^github example/project.*#7",
+            "^github example/project",
+            r"^github example/project\s*.*",
+            r"^github(\s+)example/project#7|^github(\s+)example/other#7",
+        ] {
+            let mut reply = json!({"note": "Watching."});
+            ScheduleTools::report_source_with(pattern, &mut reply, |source, repository| {
+                assert_eq!((source, repository), ("github", None), "{pattern}");
+                Some(Ok(Coverage::UnknownRepositories))
+            });
+            assert!(reply.get("warning").is_none(), "{reply}");
+        }
+    }
 }

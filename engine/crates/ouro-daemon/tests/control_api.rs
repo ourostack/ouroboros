@@ -1409,7 +1409,7 @@ fn spawn_delayed_http_server(
                 break;
             };
             workers.push(std::thread::spawn(move || {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut request_line = String::new();
                 let _ = reader.read_line(&mut request_line);
@@ -1472,9 +1472,10 @@ fn control_client_uses_distinct_snappy_read_and_generous_turn_timeouts() {
     let (base_url, server_handle) = spawn_delayed_http_server(Duration::from_millis(350), 6);
     let client = ControlClient::new(&base_url, "tok")
         .with_read_timeout(Duration::from_millis(120))
-        .with_turn_timeout(Duration::from_millis(2_000));
+        // #5119, 2026-12-29: only the negative read/turn cases use the short limit.
+        .with_turn_timeout(Duration::from_secs(10));
     assert_eq!(client.read_timeout(), Duration::from_millis(120));
-    assert_eq!(client.turn_timeout(), Duration::from_millis(2_000));
+    assert_eq!(client.turn_timeout(), Duration::from_secs(10));
 
     // Snappy control/read endpoints respect the short read timeout.
     let health_err = client.health().unwrap_err();
@@ -1789,6 +1790,43 @@ fn a_stopping_daemon_leaves_a_newer_daemons_sense_socket() {
     }
     newer.stop();
     assert!(std::fs::symlink_metadata(&sock_path).is_err());
+}
+
+/// A program that has stopped accepting still owns its socket. Trying it again and again would fill
+/// its queue of 128, and a Mac then refuses the next try as it does for a dead one.
+#[cfg(unix)]
+#[test]
+fn waiting_for_a_sense_socket_never_takes_it_from_a_live_program() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    daemon.migrate_arc().unwrap();
+    let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
+    let host = Arc::new(build_sense_host(daemon, model, LaneName::Outward, vec![]).unwrap());
+    let sock_path = ouro_daemon::default_sense_socket_path(&root);
+    std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+    let frozen = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    let file = || std::fs::symlink_metadata(&sock_path).unwrap().ino();
+    let before = file();
+    let bind =
+        |within| ouro_daemon::SenseSocketServer::bind_within(&sock_path, Arc::clone(&host), within);
+    let start = Instant::now();
+    let refused = bind(Duration::from_secs(6)).err().unwrap();
+    assert_eq!(refused.kind(), std::io::ErrorKind::AddrInUse, "{refused}");
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert_eq!(file(), before);
+
+    // It dies during the next wait and leaves its file behind, which is free to take.
+    let dies = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(frozen);
+    });
+    let start = Instant::now();
+    bind(Duration::from_secs(60)).unwrap().stop();
+    assert!(start.elapsed() < Duration::from_secs(30));
+    dies.join().unwrap();
 }
 
 /// A symlink at the socket path is someone's link, never a stale socket: binding refuses it and

@@ -1473,8 +1473,17 @@ impl Hub {
         }
     }
 
+    /// Pauses or resumes the sense. A resume starts the next pending message in each chat whose
+    /// turn ended during the pause.
     pub fn set_paused(&self, paused: bool) {
-        self.lock().paused = paused;
+        let mut st = self.lock();
+        st.paused = paused;
+        if !paused {
+            let chats: Vec<String> = st.chats.keys().cloned().collect();
+            for chat in &chats {
+                st.start_next_queued(chat);
+            }
+        }
     }
 
     pub fn is_paused(&self) -> bool {

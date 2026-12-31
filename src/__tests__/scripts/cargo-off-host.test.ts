@@ -60,6 +60,7 @@ function setUp({ workflowOnMain = true, code = 0, finishes = true, answers = [] 
   fs.mkdirSync(path.join(repo, "engine/src"), { recursive: true })
   fs.mkdirSync(path.join(repo, ".github/workflows"), { recursive: true })
   if (workflowOnMain) fs.writeFileSync(path.join(repo, ".github/workflows/cargo-off-host.yml"), "")
+  fs.writeFileSync(path.join(repo, "engine/Cargo.toml"), "[workspace]\n")
   fs.writeFileSync(path.join(repo, "engine/Cargo.lock"), "")
   fs.writeFileSync(path.join(repo, "engine/src/lib.rs"), "old\n")
   git(repo, "add", ".")
@@ -213,9 +214,10 @@ esac
   // One status and optional attempt number per look, then completed.
   fs.writeFileSync(path.join(base, "answers"), answers.map((answer) => `${answer}\n`).join(""))
   fs.writeFileSync(path.join(base, "used"), "0")
-  // Signal the launcher itself, not the shell running gh inside a command substitution.
+  // Signal the launcher itself, not the shell running gh inside a command substitution. 5 seconds of
+  // processor time (a guess, 2026-12-29) ends a loop that would otherwise hang the tests.
   const cargo = (args: string[], cwd = path.join(repo, "engine"), extra: NodeJS.ProcessEnv = {}) =>
-    childProcess.spawnSync("/bin/bash", ["-c", 'export LAUNCHER_PID=$$; exec "$@"', "bash", shim, ...args], {
+    childProcess.spawnSync("/bin/bash", ["-c", 'ulimit -t 5; export LAUNCHER_PID=$$; exec "$@"', "bash", shim, ...args], {
       cwd,
       encoding: "utf8",
       env: {
@@ -233,6 +235,104 @@ esac
 
 // Each test starts dozens of git processes, which a busy Mac runs slowly.
 describe("engine/tools/cargo", { timeout: 60_000 }, () => {
+  it.each([
+    ["--remote-only", "test"],
+    ["test"],
+    ["t"],
+    ["check"],
+    ["c"],
+    ["clippy"],
+    ["--private", "--remote-only", "on-macos", "test"],
+    ["on-windows", "check"],
+    ["test", "--", "--manifest-path", "engine/Cargo.toml"],
+    ["check", "--manifest-path-other=engine/Cargo.toml"],
+  ])("refuses %j from a folder without a manifest before sending anything", (...args) => {
+    const { base, bare, repo, cargo, calls } = setUp()
+    const before = [git(bare, "count-objects"), git(repo, "status", "--porcelain")]
+    const run = cargo(args, repo, { TMPDIR: base })
+    expect(run.status, run.stderr).toBe(1)
+    expect(run.stderr).toContain("Cargo.toml")
+    expect(run.stderr).toContain(repo)
+    expect(run.stderr).toContain("engine/")
+    expect(run.stderr).toContain("Nothing sent")
+    expect(run.stderr).not.toContain("cargo on-host")
+    expect(calls()).toEqual([])
+    expect(fs.existsSync(path.join(base, "api"))).toBe(false)
+    expect(fs.readdirSync(base).some((name) => name.startsWith("cargo-run."))).toBe(false)
+    expect(git(bare, "for-each-ref", "refs/run")).toBe("")
+    expect([git(bare, "count-objects"), git(repo, "status", "--porcelain")]).toEqual(before)
+  })
+
+  it("names the invoking folder without suggesting an engine manifest that is absent", () => {
+    const { base, repo, cargo } = setUp()
+    fs.unlinkSync(path.join(repo, "engine/Cargo.toml"))
+    const cwd = path.join(repo, "docs")
+    fs.mkdirSync(cwd)
+    const run = cargo(["--remote-only", "check"], cwd)
+    expect(run.status).toBe(1)
+    expect(run.stderr).toContain(cwd)
+    expect(run.stderr).not.toContain("engine/")
+    expect(fs.existsSync(path.join(base, "api"))).toBe(false)
+  })
+
+  it.each(["separate", "equals"])("refuses invalid %s explicit manifests before sending anything", (form) => {
+    const { base, bare, repo, cargo, calls } = setUp()
+    const before = [git(bare, "count-objects"), git(repo, "status", "--porcelain")]
+    for (const manifest of ["missing/Cargo.toml", `${repo}/missing/Cargo.toml`, "src", ""]) {
+      const options = form === "equals" ? [`--manifest-path=${manifest}`] : ["--manifest-path", manifest]
+      const run = cargo(["--remote-only", "test", ...options])
+      expect(run.status, run.stderr).toBe(1)
+      expect(run.stderr).toContain("--manifest-path")
+      expect(run.stderr).toContain("engine/")
+      expect(run.stderr).toContain("Nothing sent")
+    }
+    if (form === "separate") {
+      expect(cargo(["--remote-only", "test", "--manifest-path"]).status).toBe(1)
+    }
+    expect(calls()).toEqual([])
+    expect(fs.existsSync(path.join(base, "api"))).toBe(false)
+    expect(git(bare, "for-each-ref", "refs/run")).toBe("")
+    expect([git(bare, "count-objects"), git(repo, "status", "--porcelain")]).toEqual(before)
+  })
+
+  it.each(["engine", "engine/src", "engine/crates/example"])("keeps manifest discovery from %s", (dir) => {
+    const { repo, cargo, request } = setUp()
+    fs.mkdirSync(path.join(repo, "engine/crates/example"), { recursive: true })
+    fs.writeFileSync(path.join(repo, "engine/crates/example/Cargo.toml"), "[package]\nname = 'example'\nversion = '0.1.0'\n")
+    const run = cargo(["--remote-only", "test", "--locked"], path.join(repo, dir))
+    expect(run.status, run.stderr).toBe(0)
+    expect(request().inputs).toMatchObject({ dir: `${dir}/`, args: '["test","--locked"]' })
+  })
+
+  it.each(["separate", "equals"])("keeps %s explicit manifest paths and options from the root", (form) => {
+    const { repo, cargo, request } = setUp()
+    fs.mkdirSync(path.join(repo, "engine/a crate"))
+    fs.writeFileSync(path.join(repo, "engine/a crate/Cargo.toml"), "[workspace]\n")
+    const manifest = `${repo}/engine/a crate/Cargo.toml`
+    const options = form === "equals" ? [`--manifest-path=${manifest}`] : ["--manifest-path", manifest]
+    const run = cargo(["--remote-only", "test", "--locked", "-p", "a crate", ...options, "--", "--nocapture"], repo)
+    expect(run.status, run.stderr).toBe(0)
+    expect(request().inputs.dir).toBe(".")
+    expect(JSON.parse(request().inputs.args)).toEqual([
+      "test", "--locked", "-p", "a crate",
+      ...(form === "equals" ? ["--manifest-path=@root@/engine/a crate/Cargo.toml"] : ["--manifest-path", "@root@/engine/a crate/Cargo.toml"]),
+      "--", "--nocapture",
+    ])
+  })
+
+  it.each([
+    ["on-host", "test"],
+    ["build", "--release"],
+    ["test", "--no-run"],
+    ["clippy", "--fix"],
+    ["check", "--message-format=json"],
+  ])("keeps local %j routing from a folder without a manifest", (...args) => {
+    const { base, repo, cargo, calls } = setUp()
+    expect(cargo(args, repo).status).toBe(0)
+    expect(calls()).toEqual(["local"])
+    expect(fs.existsSync(path.join(base, "api"))).toBe(false)
+  })
+
   it("warns before pushing that anyone can still read a public commit after cleanup", () => {
     const { bare, repo, cargo } = setUp()
     const publicUrl = "https://github.com/ourostack/ouroboros.git"
@@ -823,6 +923,16 @@ setTimeout(() => process.exit(1), ${watchdogMs})
     const run = setUp({ code: 101, ghLogs }).cargo(["test"])
     expect(run.status).toBe(101)
     expect(run.stdout).toContain("error at ")
+  })
+
+  it.each(["at", "inside"])("ends with cargo's output and exit code from a checkout %s the runner's own path", (where) => {
+    const { base, repo, cargo } = setUp({ code: 101 })
+    const far = where === "inside" ? path.dirname(repo) : repo
+    const log = fs.readFileSync(path.join(base, "log"), "utf8").replaceAll("/home/runner/work/w/w", far)
+    fs.writeFileSync(path.join(base, "log"), log.replace("error at", `${far}/a and`))
+    const run = cargo(["test"])
+    expect(run.stdout).toBe(`${repo}/a and ${repo}/engine/src/lib.rs\n`)
+    expect(run.status).toBe(101)
   })
 
   it("says so, and how to run it here, when the runner stops early", () => {
