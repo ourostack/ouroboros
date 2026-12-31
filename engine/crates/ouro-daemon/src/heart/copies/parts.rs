@@ -7,7 +7,7 @@
 use super::{Copies, FORGOTTEN, is_home, lock, monitors};
 use ouro_arc::{ArcStore, ScheduledTask};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::BTreeMap;
 
 const KIND: &str = "copies_parts";
