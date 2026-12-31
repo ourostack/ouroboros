@@ -249,7 +249,7 @@ fn json_rpc_error_on_http_200_is_a_refusal_and_never_relayed() {
     );
     assert_eq!(
         err.data,
-        Some(json!({"verdict": "refused", "peer_code": -32001}))
+        Some(json!({"verdict": "refused", "peer_code": -32001, "may_have_arrived": false}))
     );
     assert_eq!(asked.lock().unwrap().len(), 1);
     assert!(
@@ -389,12 +389,13 @@ fn a_v1_peer_that_says_replayed_may_have_refused_it_before_so_it_is_not_delivere
     let err = Rig::new(Some(&url), None).send("k-1").unwrap_err();
     assert_eq!(err.code, code::TERMINAL);
     assert!(err.message.contains("already received"), "{}", err.message);
+    assert_eq!(err.data.unwrap()["may_have_arrived"], true);
 }
 
 #[test]
 fn an_unrecognized_acknowledgement_is_uncertain_and_never_relayed() {
     let (url, asked) = peer(vec![
-        (200, "<html>tunnel offline</html>"),
+        (503, "<html>tunnel offline</html>"),
         (502, "bad gateway"),
         (
             200,
@@ -493,12 +494,118 @@ fn a_busy_peer_is_retryable_and_never_relayed() {
     );
     assert_eq!(
         err.data,
-        Some(json!({"verdict": "refused", "peer_code": -32012}))
+        Some(json!({"verdict": "refused", "peer_code": -32012, "whole_message": true}))
     );
     let err = rig.send("k-down").unwrap_err();
     assert_eq!(err.code, code::RETRYABLE);
     assert!(err.message.contains("host unavailable"), "{}", err.message);
     assert!(queued.lock().unwrap().is_empty());
+}
+
+/// `no` rules a delivery out. `again` doesn't, but the same key may still go again, which it
+/// never may after `yes`.
+#[test]
+fn a_failed_send_says_whether_the_peer_may_have_taken_it() {
+    let refused = |code: i64, data: Value| {
+        json!({"jsonrpc":"2.0","id":"$ID","error":{"code":code,"message":"no","data":data}})
+            .to_string()
+            .replace("\"$ID\"", "$ID")
+    };
+    let state = |state: &str| {
+        format!(r#"{{"jsonrpc":"2.0","id":$ID,"result":{{"status":{{"state":"{state}"}}}}}}"#)
+    };
+    for (status, body, arrived) in [
+        (503, refused(-32010, Value::Null), "again"),
+        (503, refused(-32001, Value::Null), "again"),
+        (503, "tunnel offline".into(), "yes"),
+        (408, "too slow".into(), "yes"),
+        (
+            503,
+            refused(-32010, json!({"may_have_arrived": false})),
+            "no",
+        ),
+        (
+            503,
+            refused(-32010, json!({"may_have_arrived": true})),
+            "yes",
+        ),
+        (403, refused(-32002, Value::Null), "no"),
+        (429, r#"{"error":"rate_limited"}"#.into(), "no"),
+        (413, "too large".into(), "no"),
+        (200, state("rejected"), "no"),
+        (200, state("failed"), "yes"),
+        (200, refused(-32603, Value::Null), "yes"),
+        (200, refused(-32000, Value::Null), "yes"),
+        (502, refused(-32010, Value::Null), "yes"),
+        (500, "crashed".into(), "yes"),
+        (200, "cut sho".into(), "yes"),
+    ] {
+        let (url, _) = peer(vec![(status, &body)]);
+        let err = Rig::new(Some(&url), None).send("k").unwrap_err();
+        let said = err.data.clone().unwrap();
+        let why = format!("{status} {body}: {said}");
+        assert_eq!(said["may_have_arrived"], arrived != "no", "{why}");
+        assert_eq!(err.may_go_again(), arrived != "yes", "{why}");
+    }
+}
+
+#[test]
+fn a_peer_that_stays_down_does_not_make_this_sense_unwell() {
+    let down = r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32010,"message":"host unavailable"}}"#;
+    let (url, _) = peer(vec![(503, down); 3]);
+    let rig = Rig::new(Some(&url), None);
+    for key in ["one", "two", "three"] {
+        rig.send(key).unwrap_err();
+    }
+    let report = rig.handler.health().report(true);
+    assert_eq!(report.consecutive_send_failures, 0);
+}
+
+#[test]
+fn busy_requires_a_correlated_whole_refusal_and_does_not_break_local_health() {
+    let busy = r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32012,"message":"busy"}}"#;
+    let (url, _) = peer(vec![
+        (429, busy),
+        (429, busy),
+        (
+            429,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32012,"message":"busy"}}"#,
+        ),
+        (
+            429,
+            r#"{"jsonrpc":"2.0","id":$ID,"result":{},"error":{"code":-32012,"message":"busy"}}"#,
+        ),
+        (
+            429,
+            r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32012,"message":"busy","data":{"partial":true}}}"#,
+        ),
+        (
+            429,
+            r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32012,"message":"busy","partial":true}}"#,
+        ),
+        (429, r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32012}}"#),
+        (200, busy),
+    ]);
+    let rig = Rig::new(Some(&url), None);
+    for key in ["one", "two"] {
+        let err = rig.send(key).unwrap_err();
+        assert_eq!(err.data.unwrap()["whole_message"], true);
+    }
+    assert_eq!(
+        rig.handler.health().report(true).consecutive_send_failures,
+        0
+    );
+    for key in [
+        "no-id",
+        "both",
+        "partial",
+        "extra",
+        "incomplete",
+        "wrong-status",
+    ] {
+        let err = rig.send(key).unwrap_err();
+        assert_ne!(err.data.unwrap()["whole_message"], true);
+    }
 }
 
 #[test]
@@ -608,6 +715,26 @@ impl Agent {
             other => panic!("expected an inbound message, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn a_daemon_that_drops_out_while_taking_a_message_may_have_it() {
+    let alice = Agent::start();
+    let bob = Agent::with_ack(A2AIdentity::generate().unwrap(), None, false);
+    alice.sense.handler().register_peer(bob.contact());
+    let mut out = message(&bob.did(), "a-1");
+    out.meta = alice.host.meta();
+    assert!(alice.host.push(method::OUTBOUND, &out, Some(9_001)));
+    bob.heard();
+    bob.host.drop_connection();
+
+    let err = answer(&alice.host, 9_001).unwrap_err();
+    assert_eq!(
+        err.data,
+        Some(json!({"verdict": "refused", "peer_code": -32010, "may_have_arrived": true}))
+    );
+    alice.sense.stop();
+    bob.sense.stop();
 }
 
 #[test]

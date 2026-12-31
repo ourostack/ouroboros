@@ -30,7 +30,8 @@ use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
 use crate::hands::outbound_record::{
-    OutboundRecorder, Sent, SessionRecord, is_unconfirmed, note_read, say_unconfirmed, sent_text,
+    Delivery, OutboundRecorder, Sent, SessionRecord, is_unconfirmed, note_read, say_unconfirmed,
+    sent_text,
 };
 use crate::hands::self_facts::{self, LanesNow};
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
@@ -80,7 +81,7 @@ use ouro_providers::{
 };
 use ouro_sandbox::{Sandbox, SandboxSpec};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord, to_dial};
-use ouro_sense_host::host::Host;
+use ouro_sense_host::host::{Host, PeerSender};
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::steer::ActiveTurn;
@@ -274,6 +275,8 @@ fn send_receipt(mut receipt: Value, unannounced: Option<String>) -> String {
     if let Some(why) = unannounced {
         let went = if receipt["handed"] == true {
             "it was handed over anyway"
+        } else if receipt["queued"] == true {
+            "it's waiting to go anyway"
         } else {
             "it went anyway"
         };
@@ -1888,8 +1891,36 @@ impl DaemonTools {
                 return Ok(send_receipt(receipt, unannounced));
             }
         }
-        let sent =
-            self.recorder()
+        let recorder = self.recorder();
+        let result = if made_here && sense == receipts::PEERS && attachments.is_empty() {
+            let turn = host.mailbox_turn(cancel).or_else(|| {
+                let own = self.steering.as_ref()?.own();
+                let running = own.get(&ctx.session_id)?;
+                running.inbound_key.clone().filter(|_| {
+                    running.transport == "scheduler" && running.token.shares_mailbox(cancel)
+                })
+            });
+            host.send_peer_message(
+                conversation_id,
+                to.in_reply_to,
+                goes,
+                &idempotency_key,
+                Some(PeerSender {
+                    session: &ctx.session_id,
+                    turn: turn.as_deref(),
+                }),
+            )
+            .and_then(|delivery| {
+                recorder.record_peer(
+                    &host,
+                    delivery,
+                    goes,
+                    &idempotency_key,
+                    Some(&ctx.session_id),
+                )
+            })
+        } else {
+            recorder
                 .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
                     // An approval continuation may not have saved this step yet. Its
                     // cancellation fence still shares the answering turn's mailbox.
@@ -1904,14 +1935,31 @@ impl DaemonTools {
                                 format!("could not save the iMessage turn before sending: {e}")
                             })?;
                     }
-                    let (message_id, replayed) = host.send_proactive_with_receipt(
-                        sense,
-                        conversation_id,
-                        to.in_reply_to,
-                        goes,
-                        &attachments,
-                        &idempotency_key,
-                    )?;
+                    // To the peer it is answering, the files answer what it has read so far.
+                    let answering = (made_here && sense == receipts::PEERS)
+                        .then(|| host.mailbox_turn(cancel))
+                        .flatten();
+                    let (message_id, replayed) = match answering.as_deref() {
+                        Some(turn) => host.send_peer_files(
+                            conversation_id,
+                            to.in_reply_to,
+                            goes,
+                            &attachments,
+                            &idempotency_key,
+                            PeerSender {
+                                session: &ctx.session_id,
+                                turn: Some(turn),
+                            },
+                        ),
+                        None => host.send_proactive_with_receipt(
+                            sense,
+                            conversation_id,
+                            to.in_reply_to,
+                            goes,
+                            &attachments,
+                            &idempotency_key,
+                        ),
+                    }?;
                     Ok(Sent {
                         said: sent_text(
                             text,
@@ -1924,11 +1972,13 @@ impl DaemonTools {
                         message_id,
                         replayed,
                     })
-                });
+                })
+                .map(Delivery::Sent)
+        };
         if let Some(copies) = copies {
-            copies.after_send(&idempotency_key, sent.is_err());
+            copies.after_send(&idempotency_key, result.is_err());
         }
-        let sent = sent.map_err(|error| {
+        let sent = match result.map_err(|error| {
             // Only when it certainly didn't go out: "carry on another way" after a send that
             // may have would send it twice.
             let never_tried = !host.is_connected(sense)
@@ -1938,7 +1988,10 @@ impl DaemonTools {
             } else {
                 error
             }
-        })?;
+        })? {
+            Delivery::Retrying(wait) => return Ok(send_receipt(wait, unannounced)),
+            Delivery::Sent(sent) => sent,
+        };
         if !sent.replayed
             && sent.record == SessionRecord::SkippedCurrentSession
             && !text.trim().is_empty()

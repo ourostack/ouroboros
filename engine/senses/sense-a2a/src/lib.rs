@@ -47,7 +47,9 @@ pub use peers::{
 pub use program::DaemonProgram;
 pub use relay::{RelayClient, RelayError};
 pub use seen::{FileSeenLedger, MemorySeenLedger, SEEN_RETENTION_MS, SeenLedger};
-pub use sense::{A2AConfig, A2AHandler, A2ASense, PeerEndpoint, ShutdownSignal, capabilities};
+pub use sense::{
+    A2AConfig, A2AHandler, A2ASense, Arrival, PeerEndpoint, ShutdownSignal, capabilities,
+};
 pub use server::{A2AHttpServer, DirectSendOptions, send_direct};
 
 pub const SENSE_ID: &str = "a2a";

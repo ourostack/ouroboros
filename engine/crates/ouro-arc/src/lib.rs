@@ -79,10 +79,10 @@ pub use jobs::{
 };
 pub use journals::{
     ApprovalStop, AttemptOutcome, CallMade, ForwardedReminder, HAS_STEPPED, InboundEvent,
-    InboundOutcome, RecentTurn, ReconcileResult, RecoveryDecision, Refusal, ReminderHandoffs,
-    ReminderRelay, ReplayTurn, SENT_ELSEWHERE, SideEffectAttempt, SideEffectRecord,
-    SideEffectRecovery, SideEffectStatus, SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery,
-    TurnStart, TurnStatus, chat_id,
+    InboundOutcome, PeerWait, RecentTurn, ReconcileResult, RecoveryDecision, Refusal,
+    ReminderHandoffs, ReminderRelay, ReplayTurn, SENT_ELSEWHERE, SideEffectAttempt,
+    SideEffectRecord, SideEffectRecovery, SideEffectStatus, SideEffectWithPayloadOutcome,
+    TurnAttempt, TurnRecovery, TurnStart, TurnStatus, chat_id,
 };
 pub use machine::UNKNOWN_MACHINE;
 pub use machine_work::{LEFT_ELSEWHERE, MachineWork, WatchWork};

@@ -473,6 +473,52 @@ fn a_missing_card_and_the_old_size_refusal_deliver_the_caption_once() {
     alice.sense.stop();
 }
 
+/// The peer's own address fails in a way that leaves it open whether the files got there, and the
+/// relay won't take files from us. The words still go, under the id the peer drops as a repeat.
+#[test]
+fn a_reply_with_a_file_still_brings_its_text_when_the_relay_takes_no_files() {
+    use crate::delivery::{peer, sealed_in};
+    for answer in [(500, "crashed"), (200, "<html>sign in</html>")] {
+        let (url, direct) = peer(vec![(404, "no card"), answer]);
+        let (relay_url, relayed) = peer(vec![
+            (403, r#"{"error":"bad_send_credential"}"#),
+            (202, r#"{"taskId":"q1"}"#),
+        ]);
+        let [a, b] = [(); 2].map(|()| A2AIdentity::generate().unwrap());
+        let handler = sense_a2a::A2AHandler::new(
+            a.clone(),
+            HashMap::from([(b.did.clone(), endpoint(&b.did, Some(&url)))]),
+            Some(Arc::new(RelayClient::new(&relay_url, &a).unwrap())),
+            Arc::new(sense_a2a::ShutdownSignal::default()),
+            Arc::new(NullSink),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = message(&b.did, "with-a-file");
+        out.attachments
+            .push(file(dir.path(), "note.txt", "text/plain", b"note"));
+        let receipt = handler.outbound(out.clone()).unwrap();
+        assert_eq!(
+            receipt.external_message_id,
+            "a2a-text-only:relay:with-a-file"
+        );
+
+        let (direct, relayed) = (direct.lock().unwrap(), relayed.lock().unwrap());
+        assert_eq!(relayed.len(), 2, "{answer:?}: the text goes once");
+        let open = |sealed: &Value| {
+            let sealed = serde_json::from_value(sealed.clone()).unwrap();
+            sense_a2a::open_sealed_envelope(&sealed, &b)
+                .unwrap()
+                .envelope
+        };
+        let whole = open(sealed_in(direct.last().unwrap()));
+        let words = open(&relayed[1]["parts"][0]["data"]);
+        assert!(whole["attachments"].is_array(), "{whole}");
+        assert_eq!(words["text"], out.text);
+        assert!(words.get("attachments").is_none(), "{words}");
+        assert_eq!(relayed[0]["messageId"], relayed[1]["messageId"]);
+    }
+}
+
 #[test]
 fn a_lost_caption_receipt_does_not_tell_the_sender_nothing_went_out() {
     let (url, log) = crate::delivery::peer(vec![

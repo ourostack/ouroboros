@@ -505,6 +505,7 @@ impl ArcStore {
                  LEFT JOIN side_effect_payloads p USING (idempotency_key)
                  LEFT JOIN runtime_blobs note ON note.key = 'send-check:' || j.idempotency_key
                  WHERE j.status = 'unknown' AND j.resolved_at_ms >= ?1 AND j.action IN ('sense.outbound', 'send_message')
+                   AND NOT EXISTS (SELECT 1 FROM control_flags WHERE name = 'refused:' || j.idempotency_key AND value = 1)
                  ORDER BY j.resolved_at_ms DESC, j.idempotency_key",
             )?;
             let unified = serde_json::json!(UNIFIED_THREAD_TRANSPORTS).to_string();
