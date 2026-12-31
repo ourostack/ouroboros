@@ -218,12 +218,17 @@ pub(crate) fn remove_container(c: &ContainerHandle) {
     let _ = try_remove_container(c);
 }
 
-fn try_remove_container(c: &ContainerHandle) -> std::io::Result<()> {
-    let status = Command::new(c.runtime.binary())
+pub(crate) fn container_removal(c: &ContainerHandle) -> Command {
+    let mut command = Command::new(c.runtime.binary());
+    command
         .args(["rm", "-f", &c.name])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
+        .stderr(Stdio::null());
+    command
+}
+
+fn try_remove_container(c: &ContainerHandle) -> std::io::Result<()> {
+    let status = container_removal(c).status()?;
     if status.success() {
         Ok(())
     } else {

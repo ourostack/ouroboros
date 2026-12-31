@@ -3233,7 +3233,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         }
         // Before any turn runs, so a stop leaves none of their commands behind, except those the next
         // daemon waits for.
-        ouro_daemon::watch_for_stop();
+        daemon.watch_for_stop();
         #[cfg(unix)]
         if let Ok(program) = std::env::current_exe() {
             daemon.start_commands_with(program);

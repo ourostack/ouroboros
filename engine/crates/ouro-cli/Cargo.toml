@@ -45,7 +45,7 @@ tiny_http = "0.12"
 windows-registry = "0.6"
 
 [target.'cfg(unix)'.dev-dependencies]
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["fs", "net"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-spawn = "0.1.0"
