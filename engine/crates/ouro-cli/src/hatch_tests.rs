@@ -2,9 +2,12 @@
 //! daemon and Telegram.
 
 use super::*;
+use ouro_core::exec::ManualClock;
+use ouro_providers::{FakeResponse, FakeTransport, RecordingSleeper};
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
-const SECRETS: [&str; 2] = ["sk-secret-1", "77:bot-secret"];
+const SECRETS: [&str; 4] = ["sk-secret-1", "77:bot-secret", "gho_made_up", "dev-half"];
 
 /// A computer called `noras-mac`, and everything a hatch did on it.
 struct Here {
@@ -17,6 +20,10 @@ struct Here {
     held: Option<&'static str>,
     /// Whether the keychain won't let go of a credential.
     stuck: Cell<bool>,
+    /// What GitHub says once somebody has the code, or None while Ouro has no app there.
+    github: Option<Value>,
+    /// What was printed while it ran.
+    said: RefCell<Vec<u8>>,
 }
 
 impl Here {
@@ -28,7 +35,19 @@ impl Here {
             fails: Cell::new(""),
             held: None,
             stuck: Cell::new(false),
+            github: None,
+            said: RefCell::default(),
         }
+    }
+
+    /// Where `ouro-v2` is here: a folder no `PATH` has, with a space in its name.
+    fn program(&self) -> PathBuf {
+        let name = if cfg!(windows) {
+            "ouro-v2.cmd"
+        } else {
+            "ouro-v2"
+        };
+        self.home.path().join("Nora's programs").join(name)
     }
 
     fn step(&self, name: &'static str, said: String) -> bool {
@@ -54,10 +73,14 @@ impl Here {
     }
 
     fn hatch(&self, answers: &Value) -> OutcomeBuilder {
-        self.hatch_text(&answers.to_string())
+        self.hatch_text(&answers.to_string(), false)
     }
 
-    fn hatch_text(&self, answers: &str) -> OutcomeBuilder {
+    fn sign_in(&self, answers: &Value) -> OutcomeBuilder {
+        self.hatch_text(&answers.to_string(), true)
+    }
+
+    fn hatch_text(&self, answers: &str, sign_in_now: bool) -> OutcomeBuilder {
         std::fs::write(self.file(), answers).unwrap();
         self.did.borrow_mut().clear();
         let ran = |name: &'static str, said: String| {
@@ -82,8 +105,27 @@ impl Here {
             };
             refused(stop("x", format!("{name} broke"), fix))
         };
+        let by_code = |show: &dyn Fn(&Code)| {
+            self.did.borrow_mut().push("asked for a code".into());
+            // Somebody else's setup can go ahead while this one waits on a phone.
+            let turn = self.home.path().join("AgentBundles/.hatching.lock");
+            if let Ok(turn) = std::fs::File::open(turn) {
+                turn.try_lock().unwrap();
+            }
+            let web = FakeTransport::new();
+            let code =
+                json!({"device_code": "dev-half", "user_code": "WDJB-MJHT", "expires_in": 900});
+            web.push(FakeResponse::json(200, &code));
+            web.push(FakeResponse::json(200, self.github.as_ref().unwrap()));
+            let clock = Arc::new(ManualClock::new(0));
+            let sleeper = RecordingSleeper::advancing(clock.clone());
+            sign_in("ouro-app", &web, clock.as_ref(), &sleeper, show)
+        };
         let hands = Hands {
+            sign_in: self.github.as_ref().map(|_| &by_code as SignIn),
             computer: "noras-mac",
+            program: self.program(),
+            says: &self.said,
             bundles: self.home.path().join("AgentBundles"),
             account: "nora".into(),
             mac: self.mac,
@@ -125,7 +167,7 @@ impl Here {
             },
             telegram: &|_, token| ran("telegram", format!("telegram {token}")),
         };
-        let result = hatch(&self.file(), &hands).unwrap_or_else(refused);
+        let result = hatch(&self.file(), sign_in_now, &hands).unwrap_or_else(refused);
         let ExecResult::Outcome { outcome, text } = result else {
             panic!("a hatch ends in an outcome");
         };
@@ -348,7 +390,7 @@ fn a_key_kept_from_before_is_put_back() {
     here.stuck.set(true);
     let error = here.hatch(&answers()).error.unwrap();
     assert!(
-        error.problem.contains("still keeps the `anthropic`"),
+        error.problem.contains("still keeps that `anthropic`"),
         "{}",
         error.problem
     );
@@ -530,7 +572,7 @@ fn a_wrong_answer_is_named_before_anything_is_made() {
         ("{\"apiKey\": \"sk-secret-1\"", "not JSON"),
         ("[]", "not a JSON object"),
     ] {
-        let error = here.hatch_text(text).error.unwrap();
+        let error = here.hatch_text(text, false).error.unwrap();
         assert!(error.problem.contains(says), "{}", error.problem);
     }
     let elsewhere = Here {
@@ -618,6 +660,366 @@ fn copilot_takes_a_token_with_or_without_its_address() {
         assert!(here.root().join("friends/friend-friend.json").exists());
         assert!(here.text("psyche/TACIT.md").contains("hasn't said how"));
     }
+}
+
+fn by_code() -> Value {
+    with(json!({"provider": "github-copilot", "credentials": null, "talk": null}))
+}
+
+#[test]
+fn a_code_typed_on_a_phone_gives_the_new_agent_copilot() {
+    let mut here = Here::new();
+    here.github = Some(json!({"access_token": "gho_made_up"}));
+    // First it says how, and asks GitHub for nothing.
+    let how = here.hatch(&by_code());
+    assert!(matches!(how.state, OutcomeState::NeedsHuman));
+    let reason = how.human.unwrap().reason;
+    assert!(reason.contains("ten times before"), "{reason}");
+    assert!(here.did.borrow().is_empty());
+    assert!(!here.home.path().join("AgentBundles").exists());
+    let watch = &how.data.unwrap()["watch"];
+    assert!(
+        watch["command"]
+            .as_str()
+            .unwrap()
+            .contains("--sign-in --json")
+    );
+    let out = here.sign_in(&by_code());
+    assert!(out.error.is_none(), "{out:?}");
+    // The clock in this test starts at 0, and the code lasts 900 seconds.
+    let line = String::from_utf8(here.said.take()).unwrap();
+    assert_eq!(line.lines().count(), 1, "{line}");
+    let ends = format!("until {}", clock_time(900_000));
+    for says in ["WDJB-MJHT", &ends, "ten times before"] {
+        assert!(line.contains(says), "{line}");
+    }
+    let pattern = watch["match"].as_str().unwrap().replace('\\', "");
+    assert!(line.contains(&pattern), "{pattern}");
+    assert_eq!(
+        here.did.borrow()[..3],
+        [
+            "asked for a code",
+            "kept github-copilot gho_made_up",
+            "asked github-copilot/claude-opus-5.5",
+        ]
+    );
+    // The agent is made, so running it again asks nobody for another code.
+    let again = here.sign_in(&by_code());
+    assert_eq!(again.data.unwrap()["already_here"], true);
+    assert_eq!(*here.did.borrow(), ["started Juniper"]);
+
+    // One made on another account hears how to give it this one before the switch.
+    let mut other = Here::new();
+    other.hatch(&with(json!({})));
+    other.github = Some(json!({"access_token": "gho_made_up"}));
+    let said = other.hatch(&by_code()).summary;
+    let keep = "auth --agent Juniper --provider github-copilot --credential-stdin";
+    assert!(said.contains(keep), "{said}");
+    let now = other.sign_in(&by_code()).summary;
+    assert!(now.contains(keep), "{now}");
+}
+
+#[test]
+fn a_sign_in_that_ends_without_a_yes_leaves_nothing_behind() {
+    for (github, says) in [
+        (
+            json!({"error": "expired_token"}),
+            "the code ended before a yes",
+        ),
+        (json!({"error": "access_denied"}), "Nora Ek said no"),
+        (
+            json!({"access_token": "gho_made_up", "expires_in": 28800}),
+            "ends within hours",
+        ),
+        (
+            json!({"error": "device_flow_disabled"}),
+            "device_flow_disabled",
+        ),
+    ] {
+        let mut here = Here::new();
+        here.held = Some("from-before");
+        here.github = Some(github);
+        let call = here.hatch(&by_code()).data;
+        let ended = here.sign_in(&by_code());
+        // The next code is one an agent gets to see. A new one can't mend a sign-in that ends soon.
+        let another = says != "ends within hours";
+        assert_eq!(ended.data, call.filter(|_| another), "{says}");
+        let error = ended.error.unwrap();
+        assert_eq!(error.code, "sign_in_ended");
+        assert!(error.problem.contains(says), "{}", error.problem);
+        let fix = error.fix.unwrap();
+        assert!(fix.contains("run `ouro-v2 hatch --answers "), "{fix}");
+        assert_eq!(fix.contains("`data.watch`"), another, "{fix}");
+        assert_eq!(*here.did.borrow(), ["asked for a code"]);
+        assert!(!here.home.path().join("AgentBundles").exists());
+    }
+}
+
+#[test]
+fn a_github_account_without_copilot_keeps_the_sign_in_from_before() {
+    let mut here = Here::new();
+    here.held = Some("from-before");
+    here.github = Some(json!({"access_token": "gho_made_up"}));
+    here.fails.set("answers");
+    let call = here.hatch(&by_code()).data;
+    let ended = here.sign_in(&by_code());
+    assert_eq!(ended.data, call);
+    let error = ended.error.unwrap();
+    assert_eq!(error.code, "model_not_ready");
+    let fix = error.fix.unwrap();
+    for says in [
+        "has Copilot",
+        "--sign-in`",
+        "types a new code",
+        "`data.watch`",
+    ] {
+        assert!(fix.contains(says), "{fix}");
+    }
+    assert_eq!(
+        here.did.borrow().last().unwrap(),
+        "put back github-copilot from-before"
+    );
+    assert!(!here.root().exists());
+}
+
+#[test]
+fn a_code_is_offered_only_while_ouro_can_ask_for_one() {
+    let mut here = Here::new();
+    let no_account = with(json!({"provider": null, "credentials": null}));
+    for (github, offers) in [(None, false), (Some(json!({})), true)] {
+        here.github = github;
+        let human = here.hatch(&no_account).human.unwrap();
+        assert_eq!(human.reason.contains("typing a code"), offers);
+        assert_eq!(human.reason.contains("gh auth token"), !offers);
+    }
+    here.github = None;
+    let human = here.sign_in(&by_code()).human.unwrap();
+    for says in ["gh auth token", "`--sign-in` can't get a code yet"] {
+        assert!(human.reason.contains(says), "{}", human.reason);
+    }
+}
+
+#[test]
+fn asking_for_a_code_the_answers_have_no_use_for_makes_nothing() {
+    let mut here = Here::new();
+    here.github = Some(json!({"access_token": "gho_made_up"}));
+    let own = json!({"provider": "github-copilot", "credentials": {"githubToken": "sk-secret-1"}});
+    for answers in [with(json!({})), with(own)] {
+        let error = here.sign_in(&answers).error.unwrap();
+        assert!(error.problem.contains("--sign-in"), "{}", error.problem);
+        assert!(here.did.borrow().is_empty() && !here.root().exists());
+    }
+}
+
+/// The skill is what an agent reads before anybody chooses, so it says what Copilot takes today.
+#[test]
+fn the_skill_says_what_copilot_takes() {
+    let skill = include_str!("../../ouro-hands/skills/set-up-an-agent/SKILL.md");
+    assert_eq!(
+        ["gh auth token", "githubToken"].map(|old| skill.contains(old)),
+        [CLIENT_ID.is_none(); 2],
+        "with a GitHub app, the skill's Copilot line is: a GitHub account that has Copilot; they allow it by typing a code on their phone, so leave `credentials` out"
+    );
+}
+
+/// Makes the call in `data.watch` with the real `shell` tool of an agent that works in another
+/// folder. A stand-in for `ouro-v2` prints a code, waits and ends.
+#[test]
+fn the_watch_brings_every_code_and_the_end() {
+    use ouro_core::Trust;
+    use ouro_daemon::{BackgroundScheduler, SchedulerConfig, SyntheticModel, TurnRequest};
+
+    let mut here = Here::new();
+    here.github = Some(json!({}));
+    let watch = here.hatch(&by_code()).data.unwrap()["watch"].clone();
+    let program = here.program();
+    let folder = program.parent().unwrap();
+    std::fs::create_dir_all(folder).unwrap();
+    let line = |code: &str| {
+        let code = Code {
+            user_code: code.into(),
+            ends_ms: 900_000,
+        };
+        std::fs::write(
+            folder.join("line"),
+            format!("{}\n", code_line("Nora Ek", &code)),
+        )
+        .unwrap();
+    };
+    line("AAAA-1111");
+    let script = if cfg!(windows) {
+        "@echo off\r\n>\"%~dp0args\" echo %~1 %~2 %~3 %~4 %~5\r\ntype \"%~dp0line\" 1>&2\r\n:wait\r\nif exist \"%~dp0go\" goto done\r\nping -n 2 127.0.0.1 >nul\r\ngoto wait\r\n:done\r\necho all set up\r\n"
+    } else {
+        "#!/bin/sh\nhere=$(dirname \"$0\")\necho \"$*\" > \"$here/args\"\ncat \"$here/line\" >&2\nwhile [ ! -f \"$here/go\" ]; do sleep 0.1; done\necho all set up\n"
+    };
+    std::fs::write(&program, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let bundle = here.home.path().join("helper.ouro");
+    write_bundle(
+        &Answers {
+            agent: "helper".into(),
+            person: "Ada".into(),
+            help_with: "setting up agents".into(),
+            manner: None,
+            provider: SYNTHETIC_PROVIDER.into(),
+            model: "synthetic".into(),
+            chose_model: true,
+            credential: None,
+            by_code: false,
+            talk: None,
+        },
+        &bundle,
+        "ada",
+    )
+    .unwrap();
+    let clock = Arc::new(ManualClock::new(
+        jiff::Timestamp::now().as_millisecond() as u64
+    ));
+    let daemon = Arc::new(Daemon::open(&bundle).unwrap().with_clock(clock.clone()));
+    let call = |tool: &str, input: &Value| {
+        clock.advance(1_000);
+        let mut turn = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
+        turn.trust = Trust::Family;
+        let model = Arc::new(SyntheticModel);
+        daemon.run_turn_arc(&turn, model).unwrap();
+        let history = bundle.join("state/sessions/cli.history.json");
+        let history: Vec<Value> =
+            serde_json::from_str(&std::fs::read_to_string(history).unwrap()).unwrap();
+        let results = history.iter().rev().filter_map(|m| m["content"].as_array());
+        let result = results
+            .flatten()
+            .find(|block| block["type"] == "tool_result")
+            .unwrap();
+        assert_ne!(result["is_error"], true, "{result}");
+        serde_json::from_str::<Value>(result["content"].as_str().unwrap()).unwrap()
+    };
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::new(SyntheticModel),
+        SchedulerConfig::default(),
+    );
+    let id = call("shell", &watch)["watch_id"].clone();
+    let id = id.as_str().unwrap();
+    let monitor = || {
+        let arc = daemon.arc_store().unwrap();
+        let kept = arc.get_record(ouro_arc::KIND_JOB_MONITORS, id).unwrap();
+        serde_json::from_value::<ouro_arc::JobMonitor>(kept.unwrap().body).unwrap()
+    };
+    let job = || {
+        let jobs = daemon.job_manager().unwrap();
+        let job = jobs.status(&monitor().job_id).unwrap();
+        (
+            job.status == ouro_arc::JobStatus::Running,
+            jobs.log_tail(&job, 4_000),
+        )
+    };
+    let wakes = |times: u32| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while monitor().wakes < times {
+            assert!(std::time::Instant::now() < end, "wake {times}: {:?}", job());
+            clock.advance(1_000);
+            scheduler.tick();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(monitor().wakes, times);
+    };
+
+    // What a woken turn was told, in any session the scheduler ran.
+    let woken_by = |says: &str| {
+        let mut all = Vec::<String>::new();
+        for file in std::fs::read_dir(bundle.join("state/sessions")).unwrap() {
+            let path = file.unwrap().path();
+            if !path.to_string_lossy().ends_with(".history.json") {
+                continue;
+            }
+            let text = std::fs::read_to_string(path).unwrap();
+            let history: Vec<Value> = serde_json::from_str(&text).unwrap();
+            all.extend(history.iter().filter(|m| m["role"] == "user").map(|m| {
+                match &m["content"] {
+                    Value::String(text) => text.clone(),
+                    blocks => blocks
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect(),
+                }
+            }));
+        }
+        all.into_iter()
+            .find(|text| text.contains("Watch: background job") && text.contains(says))
+    };
+    // The turn runs a little after the wake is counted.
+    let told = |says: &str| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if let Some(woken) = woken_by(says) {
+                return woken;
+            }
+            assert!(std::time::Instant::now() < end, "no turn was told {says}");
+            clock.advance(1_000);
+            scheduler.tick();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    let ends = clock_time(900_000);
+
+    wakes(1);
+    let first = monitor().job_id;
+    let (running, said) = job();
+    assert!(running && said.contains("AAAA-1111"), "{said}");
+    let woken = told("AAAA-1111");
+    for says in [
+        &ends,
+        &first,
+        "`job_status`",
+        "It keeps watching",
+        "running with a code, send Nora Ek",
+        "the job has ended or shows no code, send nothing",
+    ] {
+        assert!(woken.contains(says), "{says}: {woken}");
+    }
+    let args = std::fs::read_to_string(folder.join("args")).unwrap();
+    assert_eq!(
+        args.trim(),
+        format!("hatch --answers {} --sign-in --json", here.file())
+    );
+    // Stopped and started again, it has a new code, and still somebody waiting for its answer.
+    line("BBBB-2222");
+    call("tune_watch", &json!({"id": id, "status": "paused"}));
+    assert!(!job().0);
+    call("tune_watch", &json!({"id": id, "status": "watching"}));
+    // Read only now, the first wake names a job that is over. It says to send nothing then.
+    let late = call("job_status", &json!({"job_id": first}));
+    assert_ne!(late["status"], "running", "{late}");
+    wakes(2);
+    let (running, said) = job();
+    assert!(running && said.contains("BBBB-2222"), "{said}");
+    assert!(!said.contains("AAAA-1111"), "{said}");
+    let woken = told("BBBB-2222");
+    assert!(
+        woken.contains("BBBB-2222") && woken.contains(&ends),
+        "{woken}"
+    );
+    assert!(!woken.contains("AAAA-1111"), "{woken}");
+    std::fs::write(folder.join("go"), "").unwrap();
+    wakes(3);
+    let (running, said) = job();
+    assert!(!running && said.contains("all set up"), "{said}");
+    let woken = told("The watch is finished");
+    for says in [
+        "the watch is over",
+        "all set up",
+        "the watch is finished, no code works any more",
+    ] {
+        assert!(woken.contains(says), "{says}: {woken}");
+    }
+    assert_eq!(monitor().ended.unwrap().exit_code, Some(0));
 }
 
 #[test]
