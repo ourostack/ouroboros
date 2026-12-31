@@ -795,7 +795,7 @@ impl Desk {
 
     /// The lines of the best card that a turn about `topic` should have in front of it: what people
     /// said on it, newest first, then the passage that fits best. Nothing that `history` already
-    /// holds comes again, and a topic no card is about gets nothing. Every line is redacted
+    /// shows the model comes again, and a topic no card is about gets nothing. Every line is redacted
     /// first, so what was shown is recognised.
     pub(crate) fn related(
         &self,
@@ -818,6 +818,7 @@ impl Desk {
         let seen_line = |line: &str| {
             history
                 .iter()
+                .filter(|m| m.removed.is_none())
                 .flat_map(|m| &m.content)
                 .any(|block| match block {
                     ContentBlock::Text { text, .. } => text.contains(line),
@@ -889,7 +890,7 @@ impl Desk {
         // What a person or the agent wrote names a card; what the harness or a tool showed doesn't.
         let mut named = String::new();
         let mut held = String::new();
-        for message in history {
+        for message in history.into_iter().filter(|m| m.removed.is_none()) {
             named.push_str(&spoken(message));
             for block in &message.content {
                 match block {
@@ -1028,6 +1029,23 @@ mod tests {
             &[],
             &SecretRedactor::default(),
         )
+    }
+
+    #[test]
+    fn what_only_a_removed_message_showed_is_shown_again() {
+        let temp = desk_of(20);
+        let desk = seen(temp.path(), &Shelf::default());
+        let redactor = SecretRedactor::default();
+        let about = Message::user_text("site/page-7: gate7 barn7 mill7");
+        let related =
+            |history: &[Message]| desk.related(&Topic::opening(&about, &[]), history, &redactor);
+        let changed = |history: &[Message]| desk.changed(history.iter().chain([&about]), &redactor);
+        let first = related(&[]).unwrap();
+        let next = changed(&[]).unwrap();
+        let mut told = [Message::user_text(format!("{first}\n{next}"))];
+        assert_eq!((related(&told), changed(&told)), (None, None));
+        told[0].removed = Some("the model provider refused it".into());
+        assert_eq!((related(&told), changed(&told)), (Some(first), Some(next)));
     }
 
     #[test]

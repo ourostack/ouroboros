@@ -7617,6 +7617,7 @@ impl Daemon {
             end: before + turn_start,
             unsaved,
         });
+        let refused_unsaved = Cell::new(false);
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
             let dropped = trim.messages_dropped + looped.dropped();
@@ -7654,9 +7655,12 @@ impl Daemon {
                 }
                 let turn = history.get(mine..).unwrap_or_default();
                 self.tell_wrote(req, key, &sent_in(turn), &wrote, false);
-                self.view(req, &shared.arc, &req.session)
-                    .for_board(req)
-                    .saved(self.clock.now_ms());
+                // What only a refused step was shown is hidden with it, so the next turn needs it.
+                if !refused_unsaved.get() {
+                    self.view(req, &shared.arc, &req.session)
+                        .for_board(req)
+                        .saved(self.clock.now_ms());
+                }
             }
         };
         let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
@@ -7701,7 +7705,9 @@ impl Daemon {
         let refused = match &outcome {
             Err(TurnError::Model(ModelError::Refused(reason))) => {
                 // Refused at its first step, nothing of it is saved yet, and the next turn
-                // couldn't be told that it was here. Every read hides its words.
+                // couldn't be told that it was here. Once the refusal is settled,
+                // `resume::hide_refused` keeps its words from every later turn.
+                refused_unsaved.set(true);
                 checkpoint(&history);
                 Some(self.settle_refusal(req, key, reason, &history, listing.as_mut(), false))
             }

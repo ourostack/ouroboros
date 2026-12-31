@@ -2503,11 +2503,12 @@ impl HabitRunner for LiveHabitRunner {
             Some(files) => writing_for(Some(ouro_arc::HabitOrigin::SelfMade), files, tools),
             None => tools,
         };
+        let key = format!("habit-manual:{habit_id}:{}", random_hex(&OsRng, 12));
         let rest = crate::rest::Rest::local(
             self.store.clone(),
             self.clock.clone(),
             self.redactor.clone(),
-            format!("habit-manual:{habit_id}:{}", random_hex(&OsRng, 12)),
+            key.clone(),
         );
         let tools: Arc<dyn ToolExecutor> = Arc::new(ouro_hands::CompositeTools::new(vec![
             Arc::new(rest),
@@ -2541,6 +2542,8 @@ impl HabitRunner for LiveHabitRunner {
         let hist_path = self.history_path(&session);
         let loaded = load_session_history_authoritative(&self.store, &session, bundle.root())?;
         let mut history: Vec<Message> = loaded.messages;
+        crate::resume::hide_refused(&self.store, &mut history, &self.redactor)
+            .map_err(|e| e.to_string())?;
         let own = history.len();
         let history_gen = std::cell::Cell::new(loaded.generation);
 
@@ -2699,11 +2702,14 @@ impl HabitRunner for LiveHabitRunner {
             on_step_complete: Some(&mut checkpoint),
             news: Some(&mut news),
         };
+        let opening =
+            ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence);
         let outcome = run_turn_observed(
             &deps,
             &cfg,
             &mut history,
-            ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence),
+            // Its own mark, or it would read as more of a refused run before it.
+            crate::resume::mark(opening, &key),
             observer,
         );
         own_jobs.end(

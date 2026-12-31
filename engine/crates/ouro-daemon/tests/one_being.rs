@@ -4058,6 +4058,12 @@ fn only_a_turn_that_was_saved_whole_has_read_the_board() {
     let down = Down(Mutex::new(Vec::new()));
     d.run_turn(&req(Trust::Family), &down).unwrap_err();
     assert!(turn_context(&down.0.lock().unwrap()[0]).contains(&long(1)));
+    // Nor has a refused turn: it is saved, and the next one can't see what it showed.
+    let refused = ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
+    let mut blocked = req(Trust::Family);
+    blocked.inbound_key = Some("refused-board".into());
+    assert_eq!(d.run_turn(&blocked, &refused).unwrap().status, "refused");
+    assert!(turn_context(&refused.requests()[0]).contains(&long(1)));
     // Someone else's turn in the session hasn't read these messages either.
     let friend = Recording(Mutex::new(Vec::new()));
     d.run_turn(&req(Trust::Friend), &friend).unwrap();
