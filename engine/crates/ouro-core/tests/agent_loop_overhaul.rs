@@ -1412,6 +1412,69 @@ fn a_second_block_stops_the_turn_and_no_third_model_is_asked() {
     }
 }
 
+/// Blocked partway through its first words, which the reader may have on screen already.
+struct BlockedMidway(Scripted);
+
+impl ModelExecutor for BlockedMidway {
+    fn complete(
+        &self,
+        req: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        if self.0.requests().is_empty() && req.fallback.is_none() {
+            let said = Ok(ModelEvent::TextDelta("I'll look".into()));
+            return Ok(Box::new(
+                [said, blocked().map(|_| unreachable!())].into_iter(),
+            ));
+        }
+        self.0.complete(req, cancel)
+    }
+}
+
+#[test]
+fn words_from_before_a_block_stand_apart_and_are_not_kept() {
+    let rig = Rig::new(Scripted::new(Vec::new()));
+    let model = BlockedMidway(Scripted::new(vec![
+        calls(&[("t1", "read", json!({"tag": "a"}))]),
+        say("Done."),
+    ]));
+    let deps = TurnDeps {
+        model: &model,
+        ..rig.deps()
+    };
+    let mut streamed = String::new();
+    let mut on_delta = |d: &str| streamed.push_str(d);
+    let observer = TurnObserver {
+        on_delta: Some(&mut on_delta),
+        ..TurnObserver::default()
+    };
+    let mut history = Vec::new();
+    let user = Message::user_text("go");
+    run_turn_observed(&deps, &cfg(), &mut history, user, observer).unwrap();
+    assert_eq!(streamed, format!("I'll look\n\nDone.\n\n{LABEL}"));
+    assert!(!format!("{history:?}").contains("I'll look"));
+}
+
+#[test]
+fn a_repaired_request_that_is_then_blocked_is_the_one_handed_over() {
+    let rig = Rig::new(Scripted::with_replies(vec![
+        Err(ModelError::InvalidRequest("a block it can't take".into())),
+        blocked(),
+        Ok(say("Fine.")),
+    ]));
+    let mut cfg = cfg();
+    cfg.thinking = Some(ouro_core::ThinkingConfig {
+        adaptive: true,
+        budget_tokens: None,
+    });
+    run_turn(&rig.deps(), &cfg, &mut Vec::new(), Message::user_text("go")).unwrap();
+    let seen = rig.model.requests();
+    assert!(seen[0].thinking.is_some() && seen[1].thinking.is_none());
+    let mut over = seen[2].clone();
+    over.fallback = None;
+    assert_eq!(over, seen[1]);
+}
+
 /// Some chats show words before a tool call as a message of their own, and others drop them, so both
 /// those and the last words say who wrote them.
 #[test]
@@ -1474,7 +1537,8 @@ fn a_message_the_older_model_sends_is_labelled_and_silence_stays_silent() {
         blocked(),
         send("s0", "chat-1", "Fail."),
         send("s1", "chat-1", "One."),
-        send("s2", "chat-1", "Two."),
+        send("s2", "teams:chat-1", "Two."),
+        send("s4", "chat-3", " "),
         send("s3", "chat-2", "Three."),
         Ok(say(ouro_core::SILENT_REPLY)),
     ]));
@@ -1499,6 +1563,7 @@ fn a_message_the_older_model_sends_is_labelled_and_silence_stays_silent() {
         labelled("Fail."),
         labelled("One."),
         "Two.".into(),
+        " ".into(),
         labelled("Three."),
     ];
     assert_eq!(sent, expect);

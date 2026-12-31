@@ -2450,8 +2450,10 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let history = heard.map_or(Cow::Borrowed(&*guarded), Cow::Owned);
         let session = (state.dropped > 0 || state.outputs_before > 0 || differs)
             .then(|| without_cache_marks(self.trimmed(&state, &history)));
+        // An older model gets a blocked turn's request whole, and never costs the chat its history.
+        let may_trim = request.fallback.is_none();
         let mut overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
-            Err(error) if is_context_overflow(&error) => error,
+            Err(error) if may_trim && is_context_overflow(&error) => error,
             other => {
                 let sent = session.as_deref().unwrap_or(&request.messages);
                 let first = state.dropped;
