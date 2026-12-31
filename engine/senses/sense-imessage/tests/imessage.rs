@@ -2219,13 +2219,12 @@ fn a_failed_text_that_starts_with_spaces_is_still_known() {
             let mut frame = stream_frame(OutboundKind::Message, "k", &text);
             frame.stream_id = None;
             let failed = handler.outbound(frame.clone()).unwrap_err();
-            let known = if first == 0 {
-                "nothing_sent"
+            let not_sent = if first == 0 {
+                failed.data == Some(json!({"nothing_sent": true}))
             } else {
-                "partial"
+                failed.message.contains("Not sent: text 2")
             };
-            let known = Some(json!({ known: true }));
-            assert_eq!(failed.data == known, !delivered, "{failed:?}");
+            assert_eq!(not_sent, !delivered, "{failed:?}");
             let again = handler.recover_outbound(frame);
             assert_eq!(again.is_ok(), !delivered, "{again:?}");
             let calls = calls.lock().unwrap();
