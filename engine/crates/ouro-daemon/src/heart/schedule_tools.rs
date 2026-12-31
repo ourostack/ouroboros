@@ -521,6 +521,7 @@ impl ScheduleTools {
         let done = hand_off::call(
             &self.store,
             host.as_ref(),
+            self.bundle_root.as_deref(),
             &self.redactor,
             now_ms,
             input,
