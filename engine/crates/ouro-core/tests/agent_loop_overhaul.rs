@@ -1497,7 +1497,7 @@ fn a_picture_left_out_before_a_block_stays_out_for_the_older_model() {
         alt_text: None,
     };
     let mut user = Message::user_text("Compare these.");
-    user.content.extend([picture("good"), picture("damaged")]);
+    user.content.extend([picture("damaged"), picture("good")]);
     run_turn(&rig.deps(), &cfg(), &mut Vec::new(), user).unwrap();
     let seen = rig.model.requests();
     let has = |i: usize, name: &str| format!("{:?}", seen[i].messages).contains(name);
