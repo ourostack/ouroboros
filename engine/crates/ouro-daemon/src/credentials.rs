@@ -456,6 +456,17 @@ fn a_retry_never_takes_a_keychain_that_cannot_be_read_for_an_empty_one() {
     assert!(matches!(retry(), Err(CredentialError::Backend { .. })));
     keychain.1.store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(retry().unwrap().unwrap().secret.as_str(), "repaired");
+
+    // One that already used the vault's looks there again.
+    keychain.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    let credentials = credentials.with_provider_vault(Arc::new(|_: &str| {
+        Ok(Some(Zeroizing::new("from-vault".to_string())))
+    }));
+    let used = credentials.resolve("github-copilot", &CredentialLookup::default());
+    assert_eq!(used.unwrap().secret.as_str(), "from-vault");
+    let retry = || credentials.read_kept("github-copilot", crate::providers::LOOK_AGAIN);
+    assert!(retry().unwrap().is_none());
+    assert_eq!(credentials.vault_instead()[0].why, "locked");
 }
 
 #[cfg(test)]
@@ -1704,7 +1715,7 @@ impl CredentialManager {
     /// `None`, when it keeps none, lets a retry take the vault's: a busy Mac can be slow to answer,
     /// a locked keyring shows nothing, and the vault's copy may be older than the one it holds. A
     /// keyring that can't be asked at all is one a host never had, and that host has only its vault.
-    /// `None` too when the one it had was the vault's because the keyring is locked.
+    /// `None` too when the one it had was the vault's because this machine's couldn't be read.
     pub(crate) fn read_kept(
         &self,
         provider: &str,
@@ -1720,14 +1731,14 @@ impl CredentialManager {
             backend: self.keychain.backend_name(),
             detail,
         };
-        let kept = self
-            .keychain
-            .get_before(&service, &item, deadline)
-            .map_err(unread)?
-            .map(Zeroizing::new)
-            .filter(|secret| !secret.trim().is_empty());
+        let read = self.keychain.get_before(&service, &item, deadline);
+        let (kept, failed) = match read {
+            Ok(kept) => (kept.map(Zeroizing::new), None),
+            Err(why) => (None, Some(Unseen::Failed(why))),
+        };
+        let kept = kept.filter(|secret| !secret.trim().is_empty());
         if kept.is_none() {
-            let unseen = self.keychain.unseen(&service, &item, deadline);
+            let unseen = failed.or_else(|| self.keychain.unseen(&service, &item, deadline));
             self.note_unseen(provider, unseen.clone());
             // The one refused was the vault's already, so its repair may be there too.
             if self.from_vault().contains(provider) {

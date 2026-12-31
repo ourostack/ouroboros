@@ -4137,7 +4137,9 @@ fn run_auth(
     // Default or --check: inspect status without revealing any secret value.
     let status = creds.status(provider, allow_env);
     // A running agent looked from its own place and time, so only it knows which one it uses.
-    let live = live_status_for(root);
+    let reached = Reached::look(root, ControlClient::DEFAULT_READ_TIMEOUT);
+    let runs = !matches!(reached, Reached::Gone);
+    let live = reached.live().and_then(|(_, c)| live_status(&c).ok());
     let agents = live.as_ref().and_then(|live| {
         let mut all = doctor_report::agents_vault_instead(live).into_iter();
         all.find(|v| v.provider == provider)
@@ -4148,9 +4150,13 @@ fn run_auth(
             v.why,
             doctor_report::vault_instead_repair(root, v)
         ),
-        (None, Some(v)) if live.is_some() => format!(
-            " This command couldn't read this machine's own ({}), so it shows the vault's. The running agent doesn't say it uses the vault's instead.",
-            v.why
+        (None, Some(v)) if runs => format!(
+            " This command couldn't read this machine's own ({}), so it shows the vault's. The running agent {}.",
+            v.why,
+            match live {
+                Some(_) => "doesn't say it uses the vault's instead",
+                None => "didn't answer when asked which one it uses",
+            }
         ),
         (None, Some(v)) => format!(
             " This machine's own couldn't be read ({}), and may be newer: {}.",
