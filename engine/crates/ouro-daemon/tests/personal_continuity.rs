@@ -7,9 +7,8 @@ use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, ToolCall,
     ToolContext, ToolExecutor, Trust,
 };
-use ouro_daemon::executor::SyntheticModel;
-use ouro_daemon::{Daemon, MemoryTools, TurnRequest};
 use ouro_daemon::friend_context::build_friend_context;
+use ouro_daemon::{Daemon, MemoryTools, SyntheticModel, TurnRequest};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

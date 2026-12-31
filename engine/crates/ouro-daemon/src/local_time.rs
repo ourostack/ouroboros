@@ -443,6 +443,26 @@ pub fn ago(ms: u64) -> String {
 mod tests {
 
     #[test]
+    fn a_name_two_friends_share_gives_no_zone_and_an_id_still_does() {
+        let root = tempfile::tempdir().unwrap();
+        let rhythms = root.path().join("friends/_rhythms");
+        std::fs::create_dir_all(&rhythms).unwrap();
+        for (id, zone) in [
+            ("sam-la", "America/Los_Angeles"),
+            ("sam-uk", "Europe/London"),
+        ] {
+            let friend = serde_json::json!({"id": id, "name": "Sam", "trustLevel": "friend"});
+            let path = root.path().join(format!("friends/{id}.json"));
+            std::fs::write(path, friend.to_string()).unwrap();
+            let zone = serde_json::json!({"timeZone": zone}).to_string();
+            std::fs::write(rhythms.join(format!("{id}.json")), zone).unwrap();
+        }
+        assert!(zone_named(Some(root.path()), "Sam").is_err());
+        let (zone, _) = zone_named(Some(root.path()), "sam-uk").unwrap();
+        assert_eq!(zone.iana_name(), Some("Europe/London"));
+    }
+
+    #[test]
     fn local_times_read_as_people_write_them() {
         let la = TimeZone::get("America/Los_Angeles").unwrap();
         let ms = |iso: &str| ouro_arc::parse_iso8601_utc_ms(iso).unwrap();

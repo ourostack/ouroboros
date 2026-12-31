@@ -10,7 +10,7 @@
 
 use crate::error::Result;
 use crate::machine::remembered;
-use crate::{ArcStore, KIND_SCHEDULED_TASKS, ScheduledTask, Tx, UNIFIED_THREAD_TRANSPORTS};
+use crate::{ArcStore, KIND_SCHEDULED_TASKS, ScheduledTask, Tx};
 use ouro_core::ToolContext;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -53,10 +53,6 @@ fn known<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
     Ok(serde_json::from_value(Value::deserialize(d)?).unwrap_or_default())
 }
 
-fn text(v: &Value) -> Option<&str> {
-    v.as_str().filter(|s| !s.trim().is_empty())
-}
-
 impl Source {
     /// A direct session, before any forwarding. A scheduled session needs its saved parent.
     pub fn session(session: &str, at_ms: Option<u64>) -> Self {
@@ -71,41 +67,6 @@ impl Source {
             at_ms,
             ..Self::default()
         }
-    }
-
-    /// The journal entry that supplied quoted words. Never infer a speaker from the chat's
-    /// latest participant or from the person a promise is owed to.
-    pub fn inbound(payload: &Value, at_ms: u64, confirmed: Option<&str>) -> Self {
-        let p = &payload["params"];
-        let meta = &p["transport_meta"];
-        let mut source = match (text(&p["transport"]), text(&p["conversation_id"])) {
-            (Some(transport), Some(chat)) => {
-                let mut session = format!("{transport}:{chat}");
-                if let Some(thread) = text(&p["thread_id"])
-                    && !UNIFIED_THREAD_TRANSPORTS.contains(&transport)
-                {
-                    session.push('#');
-                    session.push_str(thread);
-                }
-                Self::session(&session, Some(at_ms))
-            }
-            _ => Self::session(text(&payload["session"]).unwrap_or_default(), Some(at_ms)),
-        };
-        source.tenant = text(&meta["tenant_id"])
-            .or_else(|| text(&meta["tenantId"]))
-            .map(str::to_owned);
-        source.said_by = confirmed.map(str::to_owned);
-        source
-    }
-
-    /// Whether both were said in one place, by the same person.
-    pub fn agrees_with(&self, other: &Self) -> bool {
-        let at_ms = self.at_ms;
-        *self
-            == Self {
-                at_ms,
-                ..other.clone()
-            }
     }
 }
 

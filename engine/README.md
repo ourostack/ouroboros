@@ -49,7 +49,7 @@ Most crates belong to one organ of the agent (senses in, mind between, hands out
 
 ### Where a record came from
 
-The [continuity store](crates/ouro-arc/src/places.rs) keeps the original place beside promises, scheduled tasks and watches. Arc snapshots carry these records under `record_sources/`. A scheduled task also carries its source in the private note exchanged between copies, separately from where it should send a reply.
+The [continuity store](crates/ouro-arc/src/places.rs) keeps the original place beside scheduled tasks and watches. Arc snapshots carry these records under `record_sources/`. A scheduled task also carries its source in the private note exchanged between copies, separately from where it should send a reply.
 
 `Unknown` means nobody noted where it came from, as for every record from before this and what a habit saves; a record's body is never searched for a guess. Sources are evidence only. They do not set access or change search results, and `arc_query` leaves them out.
 
