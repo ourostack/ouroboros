@@ -2731,6 +2731,82 @@ mod tests {
     }
 
     #[test]
+    fn a_message_whose_sender_got_nothing_is_not_told_as_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let take = |key: &str, chat: &str| {
+            let text = json!([{"kind": "text", "text": "Hello"}]);
+            let event = InboundEvent {
+                transport: "a2a",
+                idempotency_key: key,
+                payload: &json!({"params": {"conversation_id": chat, "content_blocks": text}}),
+            };
+            store.record_inbound(&event, 1).unwrap();
+            store.begin_turn(key, 1, 2).unwrap();
+        };
+        let send = |answer: &str, receipt: &str| {
+            let attempt = SideEffectAttempt {
+                idempotency_key: answer,
+                action: "send_message",
+                digest: "digest",
+                supports_idempotency: false,
+                can_reconcile: false,
+            };
+            store.begin_side_effect(&attempt, 4).unwrap();
+            let receipt = json!({"external_message_id": receipt});
+            store.record_receipt(answer, &receipt, 5).unwrap();
+        };
+        // Each chat's first message failed. What came after it got no answer either, so it's
+        // still to give, but for the last chat's.
+        for (failed, later) in [
+            ("known-1", "stranger"),
+            ("known-2", "nowhere"),
+            ("known-3", "sent"),
+        ] {
+            take(failed, failed);
+            store.fail_turn(failed, "the provider is down", 1).unwrap();
+            take(later, failed);
+        }
+        // Each took in the next one of a burst.
+        for (first, next) in [("stranger", "stranger-next"), ("nowhere", "nowhere-next")] {
+            take(next, "burst");
+            store.join_turn(first, next, 3).unwrap();
+        }
+        take("silent", "rest");
+        store.hold_stranger("stranger", &json!({}), 3).unwrap();
+        send("out:nowhere:1", "a2a-no-reply:out:nowhere:1");
+        send("out:sent:1", "m1");
+        for key in [
+            "stranger",
+            "stranger-next",
+            "nowhere",
+            "nowhere-next",
+            "sent",
+            "silent",
+        ] {
+            store.complete_turn(key).unwrap();
+        }
+        let turns = store.recent_turns(0, 20).unwrap();
+        for (key, answered) in [
+            ("known-1", false),
+            ("stranger", false),
+            ("stranger-next", false),
+            ("known-2", false),
+            ("nowhere", false),
+            ("nowhere-next", false),
+            ("known-3", true),
+            ("sent", true),
+            ("silent", true),
+        ] {
+            assert_eq!(crate::owed::answered_in(&turns, key), answered, "{key}");
+        }
+        let owed = store.owed_inbound(0).unwrap();
+        let owed: Vec<_> = owed.iter().flat_map(|chat| &chat.messages).collect();
+        assert!(owed.iter().any(|m| m.inbound_key == "known-1"), "{owed:?}");
+        assert!(owed.iter().all(|m| m.inbound_key != "known-3"), "{owed:?}");
+    }
+
+    #[test]
     fn other_copies_hear_that_a_later_turn_answered_a_message_that_had_failed() {
         // Whether another machine gave the later answer, whether the failed one may have arrived,
         // whether the later turn was shown the message, and what the other copies hear.
