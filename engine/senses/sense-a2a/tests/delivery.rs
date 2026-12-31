@@ -125,15 +125,27 @@ struct Rig {
 
 impl Rig {
     fn new(url: Option<&str>, relay: Option<Arc<RelayClient>>) -> Self {
+        Self::with_identity(url, relay, A2AIdentity::generate().unwrap(), None)
+    }
+
+    fn with_identity(
+        url: Option<&str>,
+        relay: Option<Arc<RelayClient>>,
+        identity: A2AIdentity,
+        receipts_file: Option<&Path>,
+    ) -> Self {
         let peer_did = did();
         let telemetry = Arc::new(MemorySink::default());
-        let handler = A2AHandler::new(
-            A2AIdentity::generate().unwrap(),
+        let mut handler = A2AHandler::new(
+            identity,
             HashMap::from([(peer_did.clone(), endpoint(&peer_did, url))]),
             relay,
             Arc::new(ShutdownSignal::default()),
             telemetry.clone(),
         );
+        if let Some(path) = receipts_file {
+            handler.open_outbound_receipts(path.to_path_buf()).unwrap();
+        }
         Self {
             handler,
             telemetry,
@@ -289,6 +301,7 @@ fn a_task_the_peer_turned_down_is_refused_and_a_taken_one_is_delivered() {
         assert_eq!(err.code, code::TERMINAL, "{key}");
         assert!(err.message.contains(said), "{key}: {}", err.message);
     }
+
     assert_eq!(rig.send("k-submitted").unwrap(), "direct:k-submitted");
     assert_eq!(rig.send("k-message").unwrap(), "direct:k-message");
     let states: Vec<Value> = rig
@@ -1061,5 +1074,27 @@ fn a_paused_agent_answers_a_peer_and_starts_nothing() {
     assert!(rig.send("tool:send_message:1").unwrap_err().is_paused());
     assert!(asked.lock().unwrap().is_empty());
     rig.send("out:a2a:a2a:question:1").unwrap();
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn an_a2a_receipt_survives_a_restart() {
+    let (url, asked) = peer(vec![(
+        200,
+        r#"{"jsonrpc":"2.0","id":$ID,"result":{"status":{"state":"TASK_STATE_SUBMITTED"}}}"#,
+    )]);
+    let dir = tempfile::tempdir().unwrap();
+    let receipts = dir.path().join("outbound-receipts.json");
+    let identity = A2AIdentity::generate().unwrap();
+    let first = Rig::with_identity(Some(&url), None, identity.clone(), Some(&receipts));
+
+    assert_eq!(first.send("after-restart").unwrap(), "direct:after-restart");
+    drop(first);
+
+    let second = Rig::with_identity(Some(&url), None, identity, Some(&receipts));
+    assert_eq!(
+        second.send("after-restart").unwrap(),
+        "direct:after-restart"
+    );
     assert_eq!(asked.lock().unwrap().len(), 1);
 }
