@@ -2872,13 +2872,21 @@ fn after_an_outage_a_persons_turn_still_gets_ready_first() {
             .create_scheduled_task(&due_task(id, due, true))
             .unwrap();
     }
-    // A reminder whose time has passed, and news of a job, both for a chat.
-    for (id, due) in [("told-late", now - 3_600_000), ("wake-handoff-1", now)] {
+    // A reminder whose time has passed, and news of two jobs, one watched, all for a chat.
+    for (id, due) in [
+        ("told-late", now - 3_600_000),
+        ("wake-handoff-1", now),
+        ("watched", now),
+    ] {
         let mut told = due_task(id, due, true);
         told.target_sense = Some("chat".into());
         told.target_conversation_id = Some("sam".into());
         store.create_scheduled_task(&told).unwrap();
     }
+    let watch = json!({"job_id": "", "command": "", "cwd": "", "wake_on": "exit",
+        "expires_at_ms": now + 3_600_000, "max_wakes": 1, "done": true,
+        "wake": {"reason": "exited", "last": true, "at_ms": now}});
+    store.put_record("job_monitors", "watched", &watch).unwrap();
     let sam = sams_chat(&daemon, clock.clone());
     let turn = sam.writes("sam", now);
     let scheduler = BackgroundScheduler::new(
@@ -2906,12 +2914,15 @@ fn after_an_outage_a_persons_turn_still_gets_ready_first() {
 
     turn.set_ready(true);
     let mut ran = Vec::new();
-    while ran.len() < ids.len() {
+    while !ran.contains(&"watched".to_string()) {
         let report = scheduler.tick();
         assert!(!report.tasks_ran.is_empty(), "{report:?}");
-        ran.extend(report.tasks_ran.into_iter().filter(|id| ids.contains(id)));
+        ran.extend(report.tasks_ran);
         clock.advance(1_000);
     }
+    ran.extend(scheduler.tick().tasks_ran);
+    assert_eq!(ran.iter().filter(|id| *id == "watched").count(), 1);
+    ran.retain(|id| ids.contains(id));
     assert_eq!(ran, ids, "in the order they were due");
     all_ran_once(&store, &ids);
     assert_eq!(store.list_habit_receipts(Some("look")).unwrap().len(), 1);
@@ -2991,7 +3002,7 @@ impl ModelExecutor for Out {
 /// While its model is out a habit waits for that, not for the people who write meanwhile. Doctor
 /// says it is late, and whoever writes when the model is back still comes first.
 #[test]
-fn a_model_outage_uses_up_no_habits_wait_and_hides_no_late_one() {
+fn a_model_outage_uses_up_no_wait_and_hides_no_late_habit() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "out", json!({}));
     let mut now = parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap();
@@ -2999,6 +3010,10 @@ fn a_model_outage_uses_up_no_habits_wait_and_hides_no_late_one() {
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
     let habit = "---\ntitle: Look\ncadence: 1h\nstatus: active\nlastRun: 2026-12-10T11:00:00Z\n---\nLook around.\n";
     write_file(&root, "habits/look.md", habit);
+    let store = daemon.arc_store().unwrap();
+    store
+        .create_scheduled_task(&due_task("late", now, true))
+        .unwrap();
     let model = Arc::new(Out(RecordingModel::new(), true.into()));
     let scheduler = BackgroundScheduler::new(
         Arc::clone(&daemon),
@@ -3007,10 +3022,9 @@ fn a_model_outage_uses_up_no_habits_wait_and_hides_no_late_one() {
     );
     let sam = sams_chat(&daemon, clock.clone());
     for minute in 0..30 {
-        if minute % 4 == 0 {
-            sam.writes(&format!("chat-{minute}"), now);
-        }
-        assert_eq!(scheduler.tick().habits_ran, [""; 0]);
+        sam.writes(&format!("chat-{minute}"), now);
+        let beside = scheduler.tick();
+        assert_eq!((beside.tasks_ran, beside.habits_ran), (vec![], vec![]));
         clock.advance(60_000);
         now += 60_000;
     }
@@ -3023,10 +3037,13 @@ fn a_model_outage_uses_up_no_habits_wait_and_hides_no_late_one() {
     );
     model.1.store(false, std::sync::atomic::Ordering::SeqCst);
     let turn = sam.writes("back", now);
-    assert_eq!(scheduler.tick().habits_ran, [""; 0]);
+    let beside = scheduler.tick();
+    assert_eq!((beside.tasks_ran, beside.habits_ran), (vec![], vec![]));
     turn.set_ready(true);
     clock.advance(3 * 60_000);
-    assert_eq!(scheduler.tick().habits_ran, ["look"]);
+    let after = scheduler.tick();
+    assert_eq!(after.tasks_ran, ["late"]);
+    assert_eq!(after.habits_ran, ["look"]);
     sam.ends();
 }
 
