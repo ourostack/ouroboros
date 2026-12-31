@@ -1299,9 +1299,17 @@ impl<'a> SchemaValidator<'a> {
     fn permits_without_family(&mut self, mut choices: Vec<RestrictedArgument<'_>>) -> bool {
         let mut pending = vec![(std::slice::from_ref(self.root), 0)];
         let mut alternatives = Vec::new();
+        let mut exclusive = Vec::new();
         loop {
             let Some((group, depth)) = pending.pop() else {
-                return true;
+                if self.permits_exclusive(&exclusive, &choices) {
+                    return true;
+                }
+                let Some(next) = alternatives.pop() else {
+                    return false;
+                };
+                (pending, choices, exclusive) = next;
+                continue;
             };
             if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
                 return false;
@@ -1312,20 +1320,20 @@ impl<'a> SchemaValidator<'a> {
             };
             if !rest.is_empty() {
                 // Bound saved branch state by the same work budget as validation.
-                let saved = pending.len() + choices.len();
+                let saved = pending.len() + choices.len() + exclusive.len();
                 if saved > MAX_VALIDATION_STEPS - self.steps {
                     return false;
                 }
                 self.steps += saved;
                 let mut next = pending.clone();
                 next.push((rest, depth));
-                alternatives.push((next, choices.clone()));
+                alternatives.push((next, choices.clone(), exclusive.clone()));
             }
             if !self.restrict_arguments(rule, &mut choices, depth) {
                 let Some(next) = alternatives.pop() else {
                     return false;
                 };
-                (pending, choices) = next;
+                (pending, choices, exclusive) = next;
                 continue;
             }
             if let Some(reference) = rule.get("$ref") {
@@ -1348,10 +1356,125 @@ impl<'a> SchemaValidator<'a> {
             }
             for either in ["anyOf", "oneOf"] {
                 if let Some(branches) = rule[either].as_array().filter(|a| !a.is_empty()) {
+                    if either == "oneOf" && branches.len() > 1 {
+                        exclusive.push((branches.as_slice(), depth));
+                    }
                     pending.push((branches.as_slice(), depth + 1));
                 }
             }
         }
+    }
+
+    /// When the restricted fields decide a oneOf, use the dispatch validator
+    /// to check exactly one match. An unrestricted field can still distinguish
+    /// otherwise identical branches, so don't guess its value.
+    fn permits_exclusive(
+        &mut self,
+        groups: &[(&[Value], usize)],
+        choices: &[RestrictedArgument<'_>],
+    ) -> bool {
+        if groups.is_empty() {
+            return true;
+        }
+        let mut relevant = BTreeSet::new();
+        let checks: Vec<_> = groups
+            .iter()
+            .copied()
+            .filter(|&(branches, depth)| {
+                branches
+                    .iter()
+                    .all(|branch| self.restricted_only(branch, choices, &mut relevant, depth + 1))
+            })
+            .collect();
+        if self.steps >= MAX_VALIDATION_STEPS {
+            return false;
+        }
+        if checks.is_empty() {
+            return true;
+        }
+        let mut input = Value::Object(serde_json::Map::new());
+        let mut optional = Vec::new();
+        for arg in choices {
+            if !relevant.contains(arg.name) {
+                continue;
+            }
+            if !arg.omit {
+                input[arg.name] = Value::Null;
+            } else if arg.null {
+                optional.push(arg.name);
+            }
+        }
+        'assignments: while self.steps < MAX_VALIDATION_STEPS {
+            if checks.iter().all(|&(branches, depth)| {
+                let mut problems = Vec::new();
+                self.validate_one_of(branches, &input, "$", depth, &mut problems);
+                self.aborted.take().is_none() && problems.is_empty()
+            }) {
+                return true;
+            }
+            // Advance to the next combination of omitted and nullable fields.
+            for &name in &optional {
+                if input.get(name).is_none() {
+                    input[name] = Value::Null;
+                    continue 'assignments;
+                }
+                input.as_object_mut().expect("argument object").remove(name);
+            }
+            break;
+        }
+        false
+    }
+
+    /// True only when changing an unrestricted field cannot affect this branch.
+    fn restricted_only(
+        &mut self,
+        rule: &Value,
+        choices: &[RestrictedArgument<'_>],
+        relevant: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> bool {
+        if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
+            return false;
+        }
+        self.steps += 1;
+        if rule.get("const").is_some()
+            || rule.get("enum").is_some()
+            || rule
+                .get("additionalProperties")
+                .is_some_and(|v| !matches!(v, Value::Bool(true)))
+        {
+            return false;
+        }
+        let required = rule["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str);
+        let properties = rule["properties"]
+            .as_object()
+            .into_iter()
+            .flat_map(|p| p.keys().map(String::as_str));
+        for key in required.chain(properties) {
+            if !choices.iter().any(|arg| arg.name == key) {
+                return false;
+            }
+            relevant.insert(key.to_owned());
+        }
+        if let Some(reference) = rule.get("$ref")
+            && !reference
+                .as_str()
+                .and_then(|r| resolve_local_ref(self.root, r))
+                .is_some_and(|target| self.restricted_only(target, choices, relevant, depth + 1))
+        {
+            return false;
+        }
+        ["allOf", "anyOf", "oneOf"].iter().all(|&key| {
+            rule[key].as_array().is_none_or(|parts| {
+                parts
+                    .iter()
+                    .all(|part| self.restricted_only(part, choices, relevant, depth + 1))
+            })
+        })
     }
 
     fn restrict_arguments(
@@ -3610,6 +3733,14 @@ mod tests {
             }));
             ToolContract::of(&lookup, false).family_requirement()
         };
+        let referenced = json!({
+            "$defs":{"by_id":{"properties":{"id":{"type":"string"}}}},
+            "oneOf":[{"$ref":"#/$defs/by_id"},{"allOf":[{"properties":{"id":{"type":"integer"}}}]}]
+        });
+        assert_eq!(rule(referenced), FamilyRequirement::Always);
+        let alternate = json!({"oneOf":[{"required":["alias"]}, mandatory]});
+        assert!(argument_problems(&alternate, &json!({"alias":"example"})).is_empty());
+        assert!(matches!(rule(alternate), FamilyRequirement::Arguments(_)));
         for either in ["anyOf", "oneOf"] {
             let split = |other: Value| {
                 json!({"allOf":[

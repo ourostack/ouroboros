@@ -144,6 +144,27 @@ fn v2_tools(change: &str) -> Vec<Value> {
             ]})
         };
         for (name, schema) in [
+            (
+                "exclusive",
+                json!({"oneOf":[
+                    {"properties":{"id":{"type":"string"}}},
+                    {"properties":{"id":{"type":"integer"}}}
+                ]}),
+            ),
+            (
+                "optional",
+                json!({"oneOf":[
+                    {"required":["id"],"properties":{"id":{"type":"string"}}},
+                    {"properties":{"id":{"type":"integer"}}}
+                ]}),
+            ),
+            (
+                "nullable",
+                json!({"oneOf":[
+                    {"properties":{"id":{"type":"string"}}},
+                    {"properties":{"id":{"type":["integer","null"]}}}
+                ]}),
+            ),
             ("itineraries", split(true, json!("string"))),
             ("passes", split(false, json!("string"))),
             ("vouchers", split(true, json!(["string", "null"]))),
@@ -1149,7 +1170,14 @@ fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
         .find(|t| t.name == "find_tools")
         .unwrap()
         .description;
-    for name in ["tickets", "bookings", "rentals", "lookup", "itineraries"] {
+    for name in [
+        "tickets",
+        "bookings",
+        "rentals",
+        "lookup",
+        "itineraries",
+        "exclusive",
+    ] {
         let names = ["a", "b"].map(|server| format!("mcp__{server}__{name}"));
         let [a, b] = &names;
         assert!(!listing.contains(a) && listing.contains(b));
@@ -1192,6 +1220,8 @@ fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
         .is_error
     );
     for (name, args) in [
+        ("optional", json!({})),
+        ("nullable", json!({"id":null})),
         ("invoices", json!({})),
         ("passes", json!({})),
         ("receipts", json!({"id":null})),
