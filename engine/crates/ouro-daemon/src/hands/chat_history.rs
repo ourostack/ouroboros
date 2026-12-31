@@ -109,7 +109,7 @@ impl ChatHistory {
     }
 
     fn preview(&self, m: &Message) -> String {
-        if m.removed.as_deref() == Some(crate::resume::REFUSED) {
+        if crate::resume::is_refused(m) {
             return "[refused turn]".into();
         }
         if m.removed.as_deref() == Some(NOT_FOR_GUESTS) {
@@ -184,7 +184,7 @@ impl ChatHistory {
         let around = self.item(input, "around")?;
         if remove
             .or(restore)
-            .is_some_and(|i| self.stored[i].removed.as_deref() == Some(crate::resume::REFUSED))
+            .is_some_and(|i| crate::resume::is_refused(&self.stored[i]))
         {
             return Err(
                 "The model refused that turn. Its contents cannot be restored or resent.".into(),
