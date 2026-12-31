@@ -691,6 +691,33 @@ fn stale_news(kind: ouro_arc::MomentKind, old: bool, on_record: impl FnOnce() ->
     kind != ouro_arc::MomentKind::Unconfirmed && old && on_record()
 }
 
+/// What a turn is told of an iMessage nobody can say arrived.
+const UNCONFIRMED: &str = "delivery unconfirmed";
+
+/// Whether `block`, the evidence of an earlier turn, is kept from a guest reading at `viewer`'s
+/// trust.
+fn kept_from(viewer: Trust, block: &str) -> bool {
+    viewer.is_guest() && recent_exchange::trust_of(block).is_none_or(|trust| trust > viewer)
+}
+
+/// Whether a turn in `history` was told of the iMessage tried `at`. Requests leave out what is
+/// before `out`, so a doubt `viewer` read only there doesn't count: its verdict is still to be
+/// told.
+fn imessage_on_record(history: &[Message], out: usize, viewer: Trust, at: &str) -> bool {
+    let when = format!(" at {at}: ");
+    let doubt = format!("{when}{UNCONFIRMED}");
+    history.iter().enumerate().any(|(i, message)| {
+        turn_context_of(message).is_some_and(|text| {
+            let any = i >= out || kept_from(viewer, text);
+            text.lines().any(|line| {
+                line.starts_with("[Outgoing iMessage")
+                    && line.contains(&when)
+                    && (any || !line.contains(&doubt))
+            })
+        })
+    })
+}
+
 /// Which parts of a send arrived, from the `told` of an unconfirmed one: `Accepted: file 1.
 /// Unconfirmed: text 1.` What follows says why, and can name a file.
 fn parts_in(told: &str) -> Option<String> {
@@ -857,12 +884,11 @@ impl BundleVersion {
 /// `viewer`'s trust. A guest gets no higher trust's, a clean turn gets no history and nobody gets a
 /// removed message, so what only those said has to be said again.
 fn evidence_sent<'h>(req: &TurnRequest, viewer: Trust, history: &'h [Message]) -> Vec<&'h str> {
-    let sent = |block: &str| recent_exchange::trust_of(block).is_some_and(|trust| trust <= viewer);
     history
         .iter()
         .filter(|m| !req.clean_context && m.removed.is_none())
         .filter_map(turn_context_of)
-        .filter(|block| !viewer.is_guest() || sent(block))
+        .filter(|block| !kept_from(viewer, block))
         .collect()
 }
 
@@ -2138,7 +2164,9 @@ impl TurnGuard {
 /// first and then the oldest messages, and sends the step again, twice at most
 /// (docs/design/context.md). The loop's own history keeps every message whole; the trimmed
 /// session, with the sender's look-alike tags defused ([`TurnGuard`]), is what the provider
-/// gets and what the daemon checkpoints and saves ([`TrimmingExecutor::saved`]).
+/// gets and what the daemon checkpoints and saves ([`TrimmingExecutor::saved`]). When that isn't
+/// enough, a request also leaves out the turn's own earlier steps, but for its question. Those stay
+/// saved: they say what the turn already did, who may see it and what a refusal hides.
 struct TrimmingExecutor<'a> {
     inner: &'a SessionMediaExecutor<'a>,
     budget: ContextBudget,
@@ -2152,19 +2180,36 @@ struct TrimmingExecutor<'a> {
     keep_from: usize,
     /// The session's measure from before the turn.
     earlier_measure: Option<Measure>,
+    /// What is saved keeps everything from here on, though a request can leave it out: the turn's
+    /// own messages, and before them any turn that is still waiting ([`resume::before_waiting`]).
+    save_from: usize,
+    /// How many messages the trim before the turn left out of its requests but not of what is
+    /// saved.
+    left_out: usize,
+    /// The turn that runs, whose opening every request keeps.
+    turn: Option<&'a str>,
     /// Whose turn it is and the chat it answers: what of the chat's other turns it may be sent
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
     /// The sends come from the stored history: a request's messages don't hold their ids.
     viewer: (Trust, Option<&'a ReplyTo>, outbound_record::TakenSends),
+    /// Sends to the chat that nobody has settled yet, which a cut must leave in it.
+    unsettled_sends: Vec<Message>,
     state: Mutex<TrimState>,
 }
 
 #[derive(Default)]
 struct TrimState {
-    /// Messages dropped from the front of the loop's history.
+    /// Messages a request leaves out from the front of the loop's history. What is saved keeps
+    /// those from `save_from` on.
     dropped: usize,
     /// Where in the loop's history the tool results that still have their output start.
     outputs_before: usize,
+    /// What it starts with instead ([`outbound_record::left_by_cut`]).
+    left: Vec<Message>,
+    /// Where the turn's question is in the loop's history, once a cut has gone past it.
+    opened: Option<usize>,
+    /// Whether any of those is a step this turn took, and not another turn's between its attempts.
+    own_steps_out: bool,
     overflow_retries: u32,
     /// What this turn tells of cuts, including any made before the loop started.
     notice: Option<TrimNotice>,
@@ -2244,22 +2289,42 @@ impl TrimNotice {
         if can_peek {
             line.push_str(" Check this chat's timeline with peek_session if needed.");
         }
-        // Only the request's volatile tail changes, never a cached opening or saved history.
-        if let Some(tail) = messages.last_mut()
-            && turn_context_of(tail).is_some()
-            && let ContentBlock::Text { text, .. } = &mut tail.content[0]
-        {
-            text.insert_str(text.len() - TURN_CONTEXT_CLOSE.len(), &format!("{line}\n"));
-        } else if let Some(block) = render_turn_context(&line) {
-            // A later step (including approval resume) can start with tool results or guidance.
-            match messages.last_mut() {
-                Some(tail) if tail.role == Role::User => {
-                    tail.content.push(ContentBlock::text(block))
-                }
-                _ => messages.push(Message::user_text(block)),
-            }
+        tell(messages, &line);
+    }
+}
+
+/// Adds `line` to the evidence a request ends with. Only its volatile tail changes, never a
+/// cached opening or saved history.
+fn tell(messages: &mut Vec<Message>, line: &str) {
+    if let Some(tail) = messages.last_mut()
+        && turn_context_of(tail).is_some()
+        && let ContentBlock::Text { text, .. } = &mut tail.content[0]
+    {
+        text.insert_str(text.len() - TURN_CONTEXT_CLOSE.len(), &format!("{line}\n"));
+    } else if let Some(block) = render_turn_context(line) {
+        // A later step (including approval resume) can start with tool results or guidance.
+        match messages.last_mut() {
+            Some(tail) if tail.role == Role::User => tail.content.push(ContentBlock::text(block)),
+            _ => messages.push(Message::user_text(block)),
         }
     }
+}
+
+/// Told while a request leaves out steps the turn took itself, since a retry is told they are
+/// above.
+const OWN_STEPS_LEFT_OUT: &str = "This turn's oldest steps are too long to show here. They did run: before you repeat a call that sends or changes something, check whether it was done.";
+
+/// Where turn `key`'s last step in `history` starts, whatever other turns and sends came after it.
+fn last_own_step(history: &[Message], key: &str) -> Option<usize> {
+    let (mut own, mut last) = (false, None);
+    for (i, message) in history.iter().enumerate() {
+        if let Some(turn) = resume::turn_key(message) {
+            own = turn == key;
+        } else if own && message.role == Role::Assistant && !message.proactive_outbound {
+            last = Some(i);
+        }
+    }
+    last
 }
 
 impl<'a> TrimmingExecutor<'a> {
@@ -2279,9 +2344,13 @@ impl<'a> TrimmingExecutor<'a> {
             sink,
             clock,
             keep_from: guard.start,
+            save_from: guard.start,
+            left_out: 0,
+            turn: None,
             guard,
             earlier_measure: None,
             viewer,
+            unsettled_sends: Vec::new(),
             state: Mutex::new(TrimState::default()),
         }
     }
@@ -2290,20 +2359,75 @@ impl<'a> TrimmingExecutor<'a> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `history` as it should be checkpointed and saved: defused, without what a step trimmed.
+    /// `history` as it should be checkpointed and saved: defused, without what a step trimmed, and
+    /// with a mark on what only requests leave out.
     fn saved<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
         let state = self.state();
-        let dropped = state.dropped.min(history.len());
+        let left_out = state.dropped.min(history.len());
+        let dropped = left_out.min(self.save_from);
         let mut saved = match self.guard.apply(history) {
-            Cow::Borrowed(h) if state.outputs_before <= state.dropped => {
-                Cow::Borrowed(&h[dropped..])
-            }
-            h => Cow::Owned(self.trimmed(&state, &h)),
+            Cow::Borrowed(h) if state.outputs_before <= dropped => Cow::Borrowed(&h[dropped..]),
+            h => Cow::Owned(self.trimmed(&state, &h, dropped)),
         };
-        if history[..dropped].iter().any(|m| !m.read_notes.is_empty()) {
-            outbound_record::keep_send_ids(&history[..dropped], saved.to_mut());
+        // The turn's own steps are only too long for its own requests. Later turns see them.
+        let left_out = left_out.min(self.keep_from).saturating_sub(dropped);
+        if saved[..left_out].iter().any(|m| !m.left_out) {
+            let left_out = &mut saved.to_mut()[..left_out];
+            left_out.iter_mut().for_each(|m| m.left_out = true);
+        }
+        if dropped > 0 {
+            let (dropped, saved) = (&history[..dropped], saved.to_mut());
+            outbound_record::keep_split_turn(dropped, saved);
+            let sends = outbound_record::sends_cut(dropped, saved, &self.unsettled_sends, true);
+            saved.splice(..0, sends);
         }
         saved
+    }
+
+    /// Where the running turn's question is in `history`.
+    fn opening(&self, history: &[Message]) -> Option<usize> {
+        let turn = self.turn?;
+        history
+            .iter()
+            .position(|m| resume::turn_key(m) == Some(turn))
+    }
+
+    /// How much of `history` a request may leave out: what came before the last step the turn
+    /// goes on from, whose results it may not have answered yet.
+    fn cut_limit(&self, history: &[Message]) -> usize {
+        let start = self.guard.start.min(history.len());
+        self.turn
+            .and_then(|turn| last_own_step(&history[..start], turn))
+            .unwrap_or(self.keep_from)
+    }
+
+    /// Has requests leave out the first `cut` messages of `guarded`, the loop's history, which the
+    /// viewer hears as `history`.
+    fn leave_out(
+        &self,
+        state: &mut TrimState,
+        cut: usize,
+        guarded: &[Message],
+        history: &[Message],
+    ) {
+        state.dropped = cut.min(guarded.len());
+        let (dropped, kept) = guarded.split_at(state.dropped);
+        state.opened = self.opening(dropped);
+        state.own_steps_out = self
+            .turn
+            .is_some_and(|turn| last_own_step(dropped, turn).is_some());
+        let unsettled = &self.unsettled_sends;
+        let mut left = outbound_record::left_by_cut(dropped, kept, state.opened, unsettled);
+        // The question goes on as the viewer may hear it.
+        if let Some((place, at)) = self.opening(&left).zip(state.opened) {
+            left[place] = history[at].clone();
+        }
+        let (trust, room, _) = &self.viewer;
+        let mut left = Cow::Owned(left);
+        if trust.is_guest() {
+            outbound_record::hide_sessions(&mut left, *room);
+        }
+        state.left = without_cache_marks(left.into_owned());
     }
 
     /// Marks the opening of turn `key` in `saved` with a cut that no model has answered since,
@@ -2323,17 +2447,17 @@ impl<'a> TrimmingExecutor<'a> {
         }
     }
 
-    /// The loop's `history` without what its steps trimmed.
-    fn trimmed(&self, state: &TrimState, history: &[Message]) -> Vec<Message> {
-        let mut kept = history.get(state.dropped..).unwrap_or_default().to_vec();
-        let outputs_before = state.outputs_before.saturating_sub(state.dropped);
+    /// The loop's `history` from `from` on, without the output its steps trimmed.
+    fn trimmed(&self, state: &TrimState, history: &[Message], from: usize) -> Vec<Message> {
+        let mut kept = history.get(from..).unwrap_or_default().to_vec();
+        let outputs_before = state.outputs_before.saturating_sub(from);
         drop_tool_outputs(&mut kept, outputs_before, self.inner.bundle_root);
         kept
     }
 
-    /// How many of the loop's messages its steps have dropped.
-    fn dropped(&self) -> usize {
-        self.state().dropped
+    /// How many of the first messages in `history`, the loop's own, are no longer saved.
+    fn unsaved(&self, history: &[Message]) -> usize {
+        self.state().dropped.min(self.save_from).min(history.len())
     }
 
     /// The turn's latest [`Measure`], if the provider has reported one.
@@ -2354,18 +2478,27 @@ impl<'a> TrimmingExecutor<'a> {
     /// Notes which of `sent` (the loop's history from `first` on) a refusal points at, as `stored`,
     /// the whole history, holds it when what was sent leaves some of it out.
     fn note_refusal(
+        &self,
         state: &mut TrimState,
         sent: &[Message],
         stored: Option<&[Message]>,
         first: usize,
         result: std::result::Result<ModelStream, ModelError>,
     ) -> std::result::Result<ModelStream, ModelError> {
+        let left = state.left.len();
+        // The question can stand apart from its place in the history.
+        let opened = self.opening(&state.left).zip(state.opened);
         state.refused = match &result {
             Err(ModelError::InvalidRequest(detail)) => ouro_core::message::pointed_message(detail)
                 .and_then(|n| ouro_core::message::sendable_with_sources(sent).get(n)?.0)
-                .map(|i| {
-                    let whole = stored.and_then(|h| h.get(first + i));
-                    (whole.unwrap_or(&sent[i]).clone(), first + i)
+                .and_then(|i| {
+                    let at = match (i.checked_sub(left), opened) {
+                        (Some(i), _) => first + i,
+                        (None, Some((place, at))) if place == i => at,
+                        _ => return None,
+                    };
+                    let whole = stored.and_then(|h| h.get(at));
+                    Some((whole.unwrap_or(&sent[i]).clone(), at))
                 }),
             _ => None,
         };
@@ -2375,7 +2508,11 @@ impl<'a> TrimmingExecutor<'a> {
     /// Adds what happened between the turn's steps to its report.
     fn annotate(&self, report: &mut TurnReport) {
         let state = self.state();
-        report.trimmed_messages += state.dropped;
+        // The trim before the turn has reported what it left out.
+        report.trimmed_messages += state
+            .dropped
+            .min(self.keep_from)
+            .saturating_sub(self.left_out);
         report.overflow_retries = state.overflow_retries;
     }
 
@@ -2398,11 +2535,14 @@ impl<'a> TrimmingExecutor<'a> {
             (messages, notice) => {
                 let mut messages = messages.unwrap_or(&request.messages).to_vec();
                 if let Some(notice) = notice {
-                    let last = state.dropped + messages.len().saturating_sub(1);
+                    let last = state.dropped + messages.len().saturating_sub(1 + state.left.len());
                     notice.told_at.get_or_insert(last);
                     let can_peek = self.viewer.0 == Trust::Family
                         && request.tools.iter().any(|tool| tool.name == "peek_session");
                     notice.attach(&mut messages, can_peek);
+                }
+                if state.own_steps_out {
+                    tell(&mut messages, OWN_STEPS_LEFT_OUT);
                 }
                 apply_conversation_cache_checkpoint(&mut messages, 1);
                 let mut sent = ModelRequest::new(&request.lane, &request.model, messages);
@@ -2469,54 +2609,102 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         // A refused item is looked up in the stored history, which holds it whole.
         let stored = heard.is_some().then_some(&*guarded);
         let history = heard.map_or(Cow::Borrowed(&*guarded), Cow::Owned);
-        let session = (state.dropped > 0 || state.outputs_before > 0 || differs)
-            .then(|| without_cache_marks(self.trimmed(&state, &history)));
+        if state.dropped < self.left_out {
+            self.leave_out(&mut state, self.left_out, &guarded, &history);
+        }
+        let session = (state.dropped > 0 || state.outputs_before > 0 || differs).then(|| {
+            let rest = self.trimmed(&state, &history, state.dropped);
+            without_cache_marks([&state.left[..], &rest].concat())
+        });
         let mut overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
             Err(error) if is_context_overflow(&error) => error,
             other => {
                 let sent = session.as_deref().unwrap_or(&request.messages);
                 let first = state.dropped;
-                return Self::note_refusal(&mut state, sent, stored, first, other);
+                return self.note_refusal(&mut state, sent, stored, first, other);
             }
         };
-        let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
         // Sized from the request itself, so every caller's instructions and tools count.
         let overhead = request_overhead_tokens(&request.system, &request.tools);
-        let mut budget = self.budget.after_refusal().with_fixed(overhead);
-        let measure = Self::latest_measure(&state).or(self.earlier_measure);
-        let known = measure
+        let refused = self.budget.after_refusal();
+        let carried = estimate_sent_tokens(session.as_deref().unwrap_or(&history));
+        let known = Self::latest_measure(&state)
+            .or(self.earlier_measure)
             .map(|m| {
-                let scaled = |estimate: usize| (estimate as f64 * m.scale()) as usize;
-                let fixed = scaled(overhead);
-                (fixed, fixed + scaled(estimate_sent_tokens(&working)))
+                (
+                    m.scale(),
+                    ((overhead + carried) as f64 * m.scale()) as usize,
+                )
             })
-            .filter(|(_, size)| budget.explains_refusal(*size))
-            .map(|(fixed, size)| {
-                budget.fixed_tokens = fixed;
-                size
-            });
+            .filter(|(_, size)| refused.explains_refusal(*size));
+        let scale = known.map_or(1.0, |(scale, _)| scale);
         // First by the size the provider's counts give, which can be too low: it may count thinking
         // it doesn't show. Refused again, or without such a size, as if the chat were far too long.
-        for size in known.map(Some).into_iter().chain([None]) {
+        let mut sizes = known.map(|(_, size)| Some(size)).into_iter().chain([None]);
+        let own_limit = self.cut_limit(&guarded);
+        let mut into_own = false;
+        loop {
+            // The turn's own steps go only once what came before them can't make the room, and then
+            // all of that goes first.
+            let size = if into_own {
+                None
+            } else if let Some(size) = sizes.next() {
+                size
+            } else if own_limit > self.keep_from {
+                into_own = true;
+                None
+            } else {
+                break;
+            };
+            let before = state.dropped;
+            let older = self.keep_from.saturating_sub(before);
+            let limit = if into_own {
+                own_limit.saturating_sub(before)
+            } else {
+                older
+            };
+            let mut shown = self.trimmed(&state, &history, before);
+            // What stands in for an earlier cut stays, as the instructions do.
+            let mut fixed = overhead + estimate_sent_tokens(&state.left);
+            // So does the turn's question: a cut only moves it, which makes no room.
+            let own = &guarded[before..][..limit.min(guarded.len() - before)];
+            if let Some(at) = self.opening(own) {
+                fixed += estimate_sent_tokens(&shown[at..=at]);
+                shown[at].content.clear();
+            }
+            let budget = refused.clone().with_fixed((fixed as f64 * scale) as usize);
             // The cut is made in the saved history too, so it is chosen where every call is in
             // sight.
-            let whole = self.trimmed(&state, &guarded);
             let trim = trim_report(
-                &whole,
-                &working,
+                &self.trimmed(&state, &guarded, before),
+                &shown,
                 &budget,
                 budget.refused_tokens(size),
-                self.keep_from.saturating_sub(state.dropped),
-                self.guard.start.saturating_sub(state.dropped),
+                limit,
+                self.guard.start.saturating_sub(before),
             );
-            if !trim.trimmed() {
+            let cut = if into_own {
+                trim.messages_dropped.max(older)
+            } else {
+                trim.messages_dropped
+            };
+            // The question is only moved, so a cut of nothing else would send the same request.
+            let question = guarded
+                .get(before..before + cut)
+                .and_then(|dropped| self.opening(dropped));
+            if cut <= usize::from(question.is_some()) && trim.outputs_dropped == 0 {
+                if into_own {
+                    break;
+                }
                 continue;
             }
-            state.note_cut(&working[..trim.messages_dropped]);
-            drop_tool_outputs(&mut working, trim.outputs_before, self.inner.bundle_root);
-            working.drain(..trim.messages_dropped);
-            state.outputs_before = (state.outputs_before).max(state.dropped + trim.outputs_before);
-            state.dropped += trim.messages_dropped;
+            if older > 0 {
+                state.note_cut(&history[before..before + cut.min(older)]);
+            }
+            state.outputs_before = state.outputs_before.max(before + trim.outputs_before);
+            self.leave_out(&mut state, before + cut, &guarded, &history);
+            let rest = self.trimmed(&state, &history, state.dropped);
+            let working = without_cache_marks([&state.left[..], &rest].concat());
             state.overflow_retries += 1;
             self.sink.emit(
                 TelemetryEvent::new(
@@ -2528,14 +2716,14 @@ impl ModelExecutor for TrimmingExecutor<'_> {
                 .attr("session_id", self.session_id)
                 .attr("error", overflow.to_string())
                 .attr("messages_before", trim.messages_before)
-                .attr("messages_dropped", trim.messages_dropped)
+                .attr("messages_dropped", cut)
                 .attr("outputs_dropped", trim.outputs_dropped),
             );
             match self.send(request, Some(&working), cancel, &mut state) {
                 Err(error) if is_context_overflow(&error) => overflow = error,
                 other => {
                     let first = state.dropped;
-                    return Self::note_refusal(&mut state, &working, stored, first, other);
+                    return self.note_refusal(&mut state, &working, stored, first, other);
                 }
             }
         }
@@ -5321,6 +5509,23 @@ impl Daemon {
         self.drain_at_boundary(session, None);
     }
 
+    fn unsettled_sends(&self, session: &str, history: &[Message]) -> Vec<Message> {
+        let root = self.bundle().root();
+        outbound_record::unsettled_sends(root, session, history).unwrap_or_else(|error| {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "outbound_record_failed",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", session)
+                .attr("error", error),
+            );
+            Vec::new()
+        })
+    }
+
     fn drain_at_boundary(&self, session: &str, finished: Option<&str>) {
         match outbound_record::has_pending_records(self.bundle().root(), session) {
             Ok(false) => return,
@@ -5529,6 +5734,7 @@ impl Daemon {
                 load_session_history_authoritative(&shared.arc, session, self.bundle().root())
                     .map_err(|detail| DaemonError::History { path, detail })?;
             resume::hide_refused(&shared.arc, &mut loaded.messages)?;
+            resume::keep_sends_in_sight(&mut loaded.messages);
             return Ok(loaded);
         }
         let messages =
@@ -7190,6 +7396,17 @@ impl Daemon {
             .view(req, &shared.arc, &req.session)
             .for_board(req)
             .history_trust(req.trust);
+        // An approval's answer that is tried again goes on with the turn that asked for it.
+        let asked = shared.arc.answered_turn(key)?;
+        // Where the turn's own messages start (at its first step when it goes on from one), where
+        // those start with the turn it goes on with, and where what earlier trims left out ends.
+        let own_start = cut_off.as_ref().map(|(start, _)| *start);
+        let starts = |history: &[Message]| {
+            let own = own_start.unwrap_or(history.len());
+            let goes_on = asked.as_deref().and_then(|key| resume::span(history, key));
+            let keep = goes_on.map_or(own, |(start, _, _)| start.min(own));
+            (own, keep, resume::left_out(history))
+        };
         // A send the caller couldn't confirm has no "you sent" record. Read its
         // one journal entry here, including a receipt found after that call ended.
         if req.session.starts_with("imessage:") {
@@ -7197,7 +7414,9 @@ impl Daemon {
                 Some(host) => host.check_imessage_sends(&req.session)?,
                 None => shared.arc.checked_sends(&req.session)?,
             };
-            let told = evidence_sent(req, history_trust, &history);
+            let (_, keep, marked) = starts(&history);
+            let out = marked.min(keep);
+            let told = evidence_sent(req, history_trust, &history[out..]);
             for send in sends.iter().rev() {
                 let at = format_utc_iso8601(send.at_ms);
                 let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
@@ -7207,10 +7426,7 @@ impl Daemon {
                         "not sent after all: it reached nobody".into()
                     }
                     Some(id) => format!("now confirmed (message {id})"),
-                    None => format!(
-                        "delivery unconfirmed. {}",
-                        ouro_sense_host::host::CHECK_IMESSAGE
-                    ),
+                    None => format!("{UNCONFIRMED}. {}", ouro_sense_host::host::CHECK_IMESSAGE),
                 };
                 let clean =
                     |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
@@ -7239,14 +7455,7 @@ impl Daemon {
                         push_line(&mut evidence, &header);
                     }
                 } else if !seen(&header) {
-                    let on_record = || {
-                        let when = format!(" at {at}: ");
-                        history.iter().filter_map(turn_context_of).any(|text| {
-                            text.lines().any(|line| {
-                                line.starts_with("[Outgoing iMessage") && line.contains(&when)
-                            })
-                        })
-                    };
+                    let on_record = || imessage_on_record(&history, out, history_trust, &at);
                     let old = self.clock.now_ms().saturating_sub(send.at_ms) > SETTLED_NEWS_MS;
                     if !stale_news(send.kind, old, on_record) {
                         push_line(&mut evidence, &format!("{header} {words}"));
@@ -7300,13 +7509,12 @@ impl Daemon {
         } else {
             Vec::new()
         };
-        // Where the turn's own messages start: at its first step when it goes on from one.
-        let own = cut_off.as_ref().map_or(history.len(), |(start, _)| *start);
-        // `dropped` is how many stored items `turn` no longer holds.
-        let stored = |turn: Cow<'_, [Message]>, dropped: usize| -> Vec<Message> {
+        let (own, keep, marked) = starts(&history);
+        // `turn` no longer holds the first `dropped` stored items, and starts with `sends` it kept.
+        let stored = |turn: Cow<'_, [Message]>, dropped: usize, sends: usize| -> Vec<Message> {
             let mut saved: Vec<Message> =
                 kept.iter().cloned().chain(turn.iter().cloned()).collect();
-            chat_history.apply(&mut saved, dropped);
+            chat_history.apply(&mut saved, dropped, sends);
             saved
         };
         let hooks = Arc::new(self.hooks()?);
@@ -7424,8 +7632,10 @@ impl Daemon {
             }
             attach_turn_context(&user_message, &evidence)
         };
-        let mut opening_message = with_evidence(&history);
-        let mut sent = without_thinking(&history);
+        // What an earlier trim left out stays out.
+        let out = marked.min(keep);
+        let mut opening_message = with_evidence(&history[out..]);
+        let mut sent = without_thinking(&history[out..]);
         sent.push(opening_message.clone());
         let (measured, measured_by, budget) = self.measure(
             &cfg,
@@ -7434,14 +7644,41 @@ impl Daemon {
         );
         // Before the trim, which may drop the message that carries it.
         let unseen = TrimNotice::unseen(&mut history, history_trust);
-        let trim = trim_report(&history, &sent, &budget, measured, own, own);
+        // The turn's own messages start at `own`, and at `keep` with the turn it goes on with.
+        let trim = trim_report(
+            &history[out..],
+            &sent,
+            &budget,
+            measured,
+            keep - out,
+            keep - out,
+        );
+        // Output leaves the saved chat too: each step stays, with a line in its output's place.
+        let root = self.bundle().root().to_path_buf();
+        drop_tool_outputs(&mut history[out..], trim.outputs_before, &root);
+        let out_now = out + trim.messages_dropped;
+        let mut left = 0;
+        let unsettled_sends = self.unsettled_sends(&req.session, &history);
+        // The saved chat keeps a turn that is still waiting. Only requests leave that out.
+        let mut save_from =
+            resume::before_waiting(&shared.arc, &history, keep, self.clock.now_ms())?;
+        let cut = out_now.min(save_from);
+        if cut > 0 {
+            let (dropped, kept) = history.split_at_mut(cut);
+            outbound_record::keep_split_turn(dropped, kept);
+            let sends = outbound_record::sends_cut(dropped, kept, &unsettled_sends, true);
+            left = sends.len();
+            history.splice(..cut, sends);
+        }
+        // The sends at the cut are in the history now, before what only requests leave out.
+        let left_out = if out_now > cut {
+            out_now - cut + left
+        } else {
+            0
+        };
         if trim.trimmed() {
-            drop_tool_outputs(&mut history, trim.outputs_before, self.bundle().root());
-            let (dropped, kept) = history.split_at_mut(trim.messages_dropped);
-            outbound_record::keep_send_ids(dropped, kept);
-            history.drain(..trim.messages_dropped);
-            // The trim may have dropped the message that told of the late skills.
-            opening_message = with_evidence(&history);
+            // The trim may have left out the message that told of the late skills.
+            opening_message = with_evidence(&history[left_out..]);
             log.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -7460,7 +7697,9 @@ impl Daemon {
             );
         }
         // Trimming only drops messages from before the turn's own.
-        let mine = own - trim.messages_dropped;
+        let own = own - cut + left;
+        save_from = save_from - cut + left;
+        let mine = own;
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
         let mut looped = TrimmingExecutor::new(
@@ -7488,6 +7727,10 @@ impl Daemon {
         // refusal covers every attempt of this key.
         looped.keep_from = mine;
         looped.earlier_measure = self.saved_measure(&req.session);
+        looped.save_from = save_from;
+        looped.left_out = left_out;
+        looped.turn = Some(key);
+        looped.unsettled_sends = unsettled_sends;
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -7498,30 +7741,37 @@ impl Daemon {
         );
         looped.state().notice = unseen;
         if trim.trimmed() {
-            looped
-                .state()
-                .note_cut(&chat_history.shown()[..trim.messages_dropped]);
+            looped.state().note_cut(&chat_history.shown()[out..out_now]);
         }
         let note_ran = |history: &[Message]| {
             let tools = receipts::ran(history.get(mine..).unwrap_or_default());
             self.steering.note_ran(&req.session, tools);
         };
         note_ran(&history);
-        let before = kept.len() + trim.messages_dropped;
+        // The loop's history lacks the first `cut` stored items and starts with `left` sends.
+        let items = |history: &[Message]| (kept.len() + cut + history.len()).saturating_sub(left);
+        // How many stored items a save of `saved` messages lacks, and how many sends it opens with.
+        let gone = |history: &[Message], saved: usize| {
+            let past = looped.unsaved(history).max(left);
+            (cut + past - left, saved + past - history.len())
+        };
         let on_disk = Cell::new(chat_history::OnDisk {
             dropped: 0,
-            end: before + turn_start,
+            sends: 0,
+            end: items(&history),
             unsaved,
         });
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
-            let dropped = trim.messages_dropped + looped.dropped();
-            let mut saved = stored(looped.saved(history), dropped);
+            let turn = looped.saved(history);
+            let (dropped, sends) = gone(history, turn.len());
+            let mut saved = stored(turn, dropped, sends);
             looped.keep_untold(history, &mut saved, key);
             if self.checkpoint_history(&req.session, &saved, &history_gen) {
                 on_disk.set(chat_history::OnDisk {
                     dropped,
-                    end: before + history.len(),
+                    sends,
+                    end: items(history),
                     unsaved: None,
                 });
                 if !req.clean_context {
@@ -7619,15 +7869,18 @@ impl Daemon {
         if outcome.is_err() && waits.left() {
             return Ok(report(key, "in_progress", ""));
         }
-        let outcome = outcome
-            .map_err(|e| self.name_refused_item(&req.session, e, &looped, before, on_disk.get()))?;
-        let dropped = trim.messages_dropped + looped.dropped();
-        let mut saved = stored(looped.saved(&history), dropped);
+        let outcome = outcome.map_err(|e| {
+            let item = |at: usize| (kept.len() + cut + at).saturating_sub(left);
+            self.name_refused_item(&req.session, e, &looped, item, on_disk.get())
+        })?;
+        let turn = looped.saved(&history);
+        let (dropped, sends) = gone(&history, turn.len());
+        let mut saved = stored(turn, dropped, sends);
         looped.keep_untold(&history, &mut saved, key);
         let new_gen = self
             .save_history_cas(&req.session, &saved, history_gen.get())
             .inspect_err(|_| {
-                let turn = history.get(own - trim.messages_dropped..);
+                let turn = history.get(own..);
                 self.keep_unsaved(&shared.arc, req, turn.unwrap_or_default());
             })?;
         history_gen.set(new_gen);
@@ -7641,7 +7894,6 @@ impl Daemon {
         let finished = matches!(outcome, TurnOutcome::Completed { .. }).then_some(key);
         self.drain_at_boundary(&req.session, finished);
         // The loop's own history keeps every message of the turn, trimmed or not.
-        let own = own - trim.messages_dropped;
         let delivered = delivered_by(history.get(own..).unwrap_or_default(), &outcome, sent_in);
         let mut report = self.render(key, outcome, trim.messages_dropped);
         looped.annotate(&mut report);
@@ -7653,7 +7905,7 @@ impl Daemon {
 
     /// `error` naming the stored history item a provider refused the request for, when it
     /// pointed at one (`messages.N`), so a recovery turn can remove it (`chat_history`).
-    /// `before` is how many stored items came before the loop's history, and `on_disk` which
+    /// `item` says which stored item each message in the loop's history was, and `on_disk` which
     /// items the saved history holds. An item it doesn't hold isn't named: an older one can look
     /// the same.
     fn name_refused_item(
@@ -7661,7 +7913,7 @@ impl Daemon {
         session: &str,
         error: TurnError,
         looped: &TrimmingExecutor<'_>,
-        before: usize,
+        item: impl Fn(usize) -> usize,
         on_disk: chat_history::OnDisk,
     ) -> TurnError {
         let TurnError::Model(ModelError::InvalidRequest(detail)) = &error else {
@@ -7671,7 +7923,7 @@ impl Daemon {
         else {
             return error;
         };
-        let Some(place) = on_disk.place(before + at) else {
+        let Some(place) = on_disk.place(item(at)) else {
             return error;
         };
         match chat_history::locate(&history, &message, place) {
@@ -8166,6 +8418,15 @@ impl Daemon {
             .as_deref()
             .and_then(|key| resume::span(&history, key))
             .map_or(opened, |(first, _, _)| first);
+        let now = self.clock.now_ms();
+        looped.save_from =
+            match resume::before_waiting(&shared.arc, &history, looped.keep_from, now) {
+                Ok(save_from) => save_from,
+                Err(error) => return early_err(error.into()),
+            };
+        looped.left_out = resume::left_out(&history).min(looped.keep_from);
+        looped.turn = original_key.as_deref();
+        looped.unsettled_sends = self.unsettled_sends(&req.session, &history);
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
@@ -10308,6 +10569,42 @@ mod imessage_verdict_tests {
     }
 
     #[test]
+    fn a_doubt_requests_leave_out_does_not_keep_back_the_verdict() {
+        let at = "2026-12-27T10:00:00Z";
+        let told = |trust: Trust, status: &str| {
+            let trust = format_trust(trust);
+            let line = format!("[Outgoing iMessage at {at}: {status}] Hi");
+            attach_turn_context(
+                &Message::user_text("Hello"),
+                &format!("trust: {trust}\n{line}"),
+            )
+        };
+        let family = [
+            told(Trust::Family, UNCONFIRMED),
+            Message::user_text("Later"),
+        ];
+        let friend = [
+            told(Trust::Friend, UNCONFIRMED),
+            Message::user_text("Later"),
+        ];
+        let verdict = [told(Trust::Family, "now confirmed (message 2)")];
+        for (history, out, viewer, on_record) in [
+            (&family[..], 0, Trust::Family, true),
+            (&family[..], 1, Trust::Family, false),
+            // A friend was never sent what the family turn was told.
+            (&family[..], 1, Trust::Friend, true),
+            (&friend[..], 0, Trust::Friend, true),
+            (&friend[..], 1, Trust::Friend, false),
+            (&verdict[..], 1, Trust::Family, true),
+        ] {
+            let found = imessage_on_record(history, out, viewer, at);
+            assert_eq!(found, on_record, "out {out}, viewer {viewer:?}");
+        }
+        let later = "2026-12-27T11:00:00Z";
+        assert!(!imessage_on_record(&family, 0, Trust::Family, later));
+    }
+
+    #[test]
     fn a_guest_hears_which_parts_arrived_and_not_the_files_name() {
         let told = "Accepted: file 1. Unconfirmed: file 2. attachment `SECRET.png` failed\nHi";
         let parts = parts_in(told).unwrap();
@@ -10567,5 +10864,27 @@ mod shared_orientation_tests {
         ] {
             assert!(STATIC_INSTRUCTIONS.contains(line), "missing: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod long_turn_tests {
+    use super::*;
+
+    #[test]
+    fn a_turns_last_step_is_its_own_whatever_came_after_it() {
+        let step = || Message::assistant_text("Booked.");
+        let opens = |key| resume::mark(Message::user_text("Book a table"), key);
+        let sent = step().with_proactive_outbound();
+        let first = [opens("k"), step(), step()];
+        assert_eq!(last_own_step(&first, "k"), Some(2));
+        let after_a_send = [&first[..], &[sent]].concat();
+        assert_eq!(last_own_step(&after_a_send, "k"), Some(2));
+        let after_a_turn = [&first[..], &[opens("x"), step()]].concat();
+        assert_eq!(last_own_step(&after_a_turn, "k"), Some(2));
+        assert_eq!(last_own_step(&after_a_turn, "new"), None);
+        // Another turn's steps between two attempts are not this one's.
+        let between = [opens("k"), opens("x"), step(), opens("k")];
+        assert_eq!(last_own_step(&between, "k"), None);
     }
 }

@@ -70,16 +70,18 @@ impl ChatHistory {
         &self.shown
     }
 
-    /// Marks in `history`, the history about to be saved without the first `dropped` stored
-    /// items, each item this turn removed or put back. One trimmed away since needs nothing.
-    pub fn apply(&self, history: &mut [Message], dropped: usize) {
+    /// Marks in `history`, the history about to be saved, each item this turn removed or put back.
+    /// It no longer holds the first `dropped` stored items, and starts with `sends` kept of them.
+    pub fn apply(&self, history: &mut [Message], dropped: usize, sends: usize) {
+        let (sends, rest) = history.split_at_mut(sends);
         for (&item, mark) in self.edits().iter() {
             // Where it is now: results whose output left can look the same everywhere else.
-            let Some(near) = item.checked_sub(dropped) else {
-                continue;
+            let (part, near) = match item.checked_sub(dropped) {
+                Some(near) => (&mut *rest, near),
+                None => (&mut *sends, 0),
             };
-            if let Some(at) = locate(history, &self.stored[item], near) {
-                history[at].removed = mark.clone();
+            if let Some(at) = locate(part, &self.stored[item], near) {
+                part[at].removed = mark.clone();
             }
         }
     }
@@ -238,6 +240,8 @@ impl ChatHistory {
 pub struct OnDisk {
     /// How many of the first items a trim has taken out of it.
     pub dropped: usize,
+    /// How many sends it starts with, kept of those.
+    pub sends: usize,
     /// Where the items it holds end.
     pub end: usize,
     /// An item before `end` that no save holds yet.
@@ -251,7 +255,7 @@ impl OnDisk {
             return None;
         }
         let skipped = usize::from(self.unsaved.is_some_and(|unsaved| unsaved < item));
-        item.checked_sub(self.dropped + skipped)
+        (item + self.sends).checked_sub(self.dropped + skipped)
     }
 }
 
@@ -405,7 +409,7 @@ mod tests {
             "This chat has no stored history."
         );
         let mut saved = stored();
-        t.apply(&mut saved, 0);
+        t.apply(&mut saved, 0, 0);
         assert_eq!(saved, stored());
     }
 
@@ -426,13 +430,13 @@ mod tests {
 
         // A trim since moved it: it is found as the same message.
         let mut saved = stored()[1..].to_vec();
-        t.apply(&mut saved, 1);
+        t.apply(&mut saved, 1, 0);
         assert_eq!(saved[1].removed.as_deref(), Some("refused"));
         assert_eq!(saved[1].text(), "the refused one");
 
         let said = t.run(&json!({"restore": 3})).unwrap();
         assert!(said.contains("3 user: the refused one"), "{said}");
-        t.apply(&mut saved, 1);
+        t.apply(&mut saved, 1, 0);
         assert_eq!(saved[1].removed, None);
         assert!(t.run(&json!({})).unwrap().contains("Around item 4:"));
     }
@@ -448,12 +452,12 @@ mod tests {
             assert_eq!(t.run(&filled).unwrap(), shown, "{filled}");
         }
         let mut saved = stored();
-        t.apply(&mut saved, 0);
+        t.apply(&mut saved, 0, 0);
         assert_eq!(saved, stored());
 
         let said = t.run(&json!({"around": 0, "remove": 1, "restore": 0}));
         assert!(said.unwrap().starts_with("Removed item 1."));
-        t.apply(&mut saved, 0);
+        t.apply(&mut saved, 0, 0);
         assert!(saved[0].removed.is_some());
         assert_eq!(saved[1..], stored()[1..]);
     }
@@ -476,9 +480,21 @@ mod tests {
             tool.run(&json!({"remove": item})).unwrap();
         }
         let mut saved = vec![step(OUTPUT_LEFT); 4];
-        tool.apply(&mut saved, 1);
+        tool.apply(&mut saved, 1, 0);
         let marked: Vec<_> = saved.iter().map(|m| m.removed.is_some()).collect();
         assert_eq!(marked, [false, true, false, false]);
+
+        // Kept sends stand before the items that stayed, and an edit of one marks it there.
+        let send = Message::assistant_text("Dinner is at 7.");
+        let stored = [send.clone(), step("hay"), step("oats"), send.clone()];
+        let tool = self::tool(stored.to_vec());
+        for item in [1, 3] {
+            tool.run(&json!({"remove": item})).unwrap();
+        }
+        let mut saved = vec![send.clone(), step(OUTPUT_LEFT), step(OUTPUT_LEFT), send];
+        tool.apply(&mut saved, 1, 1);
+        let marked: Vec<_> = saved.iter().map(|m| m.removed.is_some()).collect();
+        assert_eq!(marked, [true, false, true, false]);
     }
 
     #[test]
@@ -486,16 +502,25 @@ mod tests {
         let places = |disk: OnDisk| [0, 1, 2, 3, 4].map(|item| disk.place(item));
         let loaded = OnDisk {
             dropped: 0,
+            sends: 0,
             end: 4,
             unsaved: Some(2),
         };
         assert_eq!(places(loaded), [Some(0), Some(1), None, Some(2), None]);
         let saved = OnDisk {
             dropped: 1,
+            sends: 0,
             end: 5,
             unsaved: None,
         };
         assert_eq!(places(saved), [None, Some(0), Some(1), Some(2), Some(3)]);
+        // A send it kept stands before the items that stayed.
+        let kept = OnDisk {
+            dropped: 3,
+            sends: 1,
+            ..saved
+        };
+        assert_eq!(places(kept), [None, None, Some(0), Some(1), Some(2)]);
     }
 
     /// A provider can use a call's id again, so only output that has left matches any other.
