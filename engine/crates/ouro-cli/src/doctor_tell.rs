@@ -786,6 +786,21 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_waited_for_is_told_once_while_its_watches_expire() {
+        let key_of = |message: &str| {
+            let data = json!({"diagnostics": [{"severity": "error", "code": "waiting_for_machine",
+                "message": message, "repair": "Reconnect it.", "actor": "human-choice"}]});
+            let lines = crate::doctor_report::lines(&data);
+            let line = lines.iter().find(|l| l.area == "work").unwrap();
+            assert!(!line.ok);
+            key("slugger", line)
+        };
+        let both = key_of("Waiting for mini: watch `a`: report a; watch `b`: report b");
+        assert_eq!(key_of("Waiting for mini: watch `b`: report b"), both);
+        assert_ne!(key_of("Waiting for studio: watch `b`: report b"), both);
+    }
+
+    #[test]
     fn each_model_that_goes_red_and_recovers_is_told_and_cleared_once() {
         let run = |models: &[(&str, &str, &str)]| {
             let found: Vec<Value> = models

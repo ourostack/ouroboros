@@ -3222,6 +3222,37 @@ mod machine_loss {
         }
     }
 
+    /// Nothing says which machine keeps these, so the task list goes on showing the last two.
+    #[test]
+    fn an_expired_watch_of_an_unknown_machine_is_named_while_it_is_paused_or_has_a_wake_waiting() {
+        let w = World::new();
+        let old = w.start("mini");
+        for id in ["expired", "held", "woken"] {
+            watch(&old, id, T0);
+        }
+        w.copy_database();
+        let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("studio"))).unwrap();
+        db.execute_batch(
+            r#"DELETE FROM runtime_blobs WHERE key = 'machine';
+            UPDATE scheduled_tasks SET body = json_remove(body, '$.machine_id');
+            UPDATE scheduled_tasks SET body = json_set(body, '$.status', 'paused') WHERE id = 'held';
+            UPDATE arc_records SET body = json_set(body, '$.wake',
+                json('{"reason":"matched","last":false,"at_ms":1}'))
+                WHERE kind = 'job_monitors' AND id = 'woken';"#,
+        )
+        .unwrap();
+        drop(db);
+        w.clock.advance(61 * MINUTE);
+        let new = w.start("studio");
+        let found = waited_for(&new);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let message = &found[0].0;
+        assert!(message.contains("machine unknown"), "{message}");
+        assert!(message.contains("watch `held`"), "{message}");
+        assert!(message.contains("watch `woken`"), "{message}");
+        assert!(!message.contains("`expired`"), "{message}");
+    }
+
     #[test]
     fn only_family_can_end_earlier_watches_and_a_second_loss_covers_new_work() {
         let w = World::new();

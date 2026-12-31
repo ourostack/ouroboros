@@ -41,17 +41,20 @@ struct Orphan {
 }
 
 impl Group {
-    fn include(&mut self, work: &MachineWork) {
+    fn include(&mut self, id: &str, work: &MachineWork) {
         for watch in &work.watches {
+            let paused = watch.task.status == TASK_PAUSED;
+            // The task list goes on showing these after the expiry when it can't say whose they are.
+            let stays = id == UNKNOWN_MACHINE && (paused || watch.monitor.wake.is_some());
             self.watches.insert(
                 watch.task.id.clone(),
                 Orphan {
                     what: watch.task.prompt.clone(),
-                    paused: watch.task.status == TASK_PAUSED,
+                    paused,
                     turns: watch.turns.iter().cloned().collect(),
                     restart: monitors::restart(&watch.task, &watch.monitor),
                     remote_only: false,
-                    expires_at_ms: Some(watch.monitor.expires_at_ms),
+                    expires_at_ms: (!stays).then_some(watch.monitor.expires_at_ms),
                 },
             );
         }
@@ -82,7 +85,7 @@ fn groups(
     let local = store.machine_work()?;
     for (id, work) in &local {
         if Some(id) != here.as_ref() {
-            groups.entry(id.clone()).or_default().include(work);
+            groups.entry(id.clone()).or_default().include(id, work);
         }
     }
     let losses = store.machine_losses()?;
@@ -174,7 +177,7 @@ pub(crate) fn diagnostics(daemon: &Daemon) -> ouro_arc::Result<Vec<Diagnostic>> 
         let cancel = if group.watches.is_empty() {
             ""
         } else {
-            "If a watch is no longer wanted, `cancel_scheduled_task` with its id. "
+            "If a watch is no longer wanted, cancel it: `cancel_scheduled_task` with its id. "
         };
         let mut items = Vec::new();
         for (id, watch) in group.watches {
