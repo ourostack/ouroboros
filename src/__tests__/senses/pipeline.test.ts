@@ -2703,6 +2703,10 @@ describe("handleInboundTurn", () => {
       const noError = await handleInboundTurn(makeInput({ channel: "bluebubbles", runAgent: vi.fn().mockResolvedValue({ usage: usageData, outcome: "errored" }) }))
       expect(noError.failoverMessage).toMatch(/something went wrong/u)
 
+      const refused = await handleInboundTurn(makeInput({ channel: "telegram", runAgent: vi.fn().mockResolvedValue({ usage: usageData, outcome: "errored", error: new Error("insufficient balance (1008)"), errorClassification: "usage-limit", askingAgainWontHelp: true }) }))
+      expect(refused.failoverMessage).toMatch(/can't answer right now.*Asking again won't help/u)
+      expect(refused.failoverMessage).not.toContain("1008")
+
       for (const channel of ["inner", "cli"] as const) {
         const quiet = await handleInboundTurn(makeInput({ channel, runAgent: vi.fn().mockResolvedValue({ usage: usageData, outcome: "errored" }) }))
         expect(quiet.failoverMessage).toBeUndefined()

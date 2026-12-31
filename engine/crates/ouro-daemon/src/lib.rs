@@ -52,7 +52,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
     ArcError, ArcStore, DebouncedSnapshotExporter, ExportOptions, ExportReceipt,
-    FencedHistoryCommit, HabitInput, ImportReceipt, InboundEvent, KIND_OBLIGATIONS,
+    FencedHistoryCommit, HabitInput, ImportReceipt, InboundEvent, KIND_HABITS, KIND_OBLIGATIONS,
     KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart, bundle_db_path, export_snapshots_with_options,
     import_v1_arc, update_bundle_runtime_version,
 };
@@ -124,7 +124,7 @@ pub use heart::schedule_tools::{
     ScheduleTools,
 };
 pub use heart::scheduler::{
-    BackgroundScheduler, DEFAULT_SCHEDULER_TICK, HABIT_CANNOT_RUN, SchedulerConfig,
+    BackgroundScheduler, DEFAULT_SCHEDULER_TICK, HABIT_CANNOT_RUN, HABIT_LATE, SchedulerConfig,
     SchedulerHandle, TickReport, resolve_habit_trust, run_habit_now_on_daemon, scheduler_lane,
 };
 pub use mcp_bridge::{
@@ -309,6 +309,9 @@ pub enum DaemonError {
     ApprovalStillWaits,
     #[error("control API error: {0}")]
     ControlApi(String),
+    /// The address asked for can't be listened on.
+    #[error("control API error: {0}")]
+    Address(String),
     #[error("unknown action `{0}`")]
     UnknownAction(String),
     #[error("invalid action input: {0}")]
@@ -331,7 +334,9 @@ impl DaemonError {
             Self::History { .. } => "history_unreadable",
             Self::Hooks(_) => "hooks_invalid",
             Self::NoPendingApproval(_) => "approval_not_found",
-            Self::ControlApi(_) | Self::ApprovalStillWaits => "control_api_error",
+            Self::ControlApi(_) | Self::ApprovalStillWaits | Self::Address(_) => {
+                "control_api_error"
+            }
             Self::UnknownAction(_) => "unknown_action",
             Self::InvalidActionInput(_) => "invalid_action_input",
         }
@@ -1124,6 +1129,11 @@ pub struct Daemon {
     sense_host: Arc<Mutex<Option<Host>>>,
     /// Per-session serialization locks across CLI, Control API, Sense Host, MCP, ACP, and Scheduler.
     session_locks: SessionLocks,
+    /// Habit workers, from admission through saving their receipt and heartbeat followup.
+    habit_runs: Mutex<BTreeMap<String, &'static str>>,
+    /// Due habits the scheduler has held back while a person's turn got ready, until they ran.
+    habits_after_person: Mutex<BTreeSet<String>>,
+    scheduler_tick_ms: AtomicU64,
     /// The turns running now, and how to steer one: [`Daemon::steer_turn`] and the
     /// `steer_session` tool share it.
     steering: Arc<Steering>,
@@ -2574,12 +2584,7 @@ impl Daemon {
         let extensions = Arc::new(BundleExtensions::load(bundle.root(), Vec::new()));
         let credentials = CredentialManager::new(bundle.agent.name.clone(), Arc::clone(&redactor));
         let credentials = match ouro_vault::AgentVault::of(bundle.root()) {
-            Some(vault) => {
-                let (read, save) = credentials::provider_vault(vault);
-                credentials
-                    .with_provider_vault(read)
-                    .with_provider_vault_save(save)
-            }
+            Some(vault) => credentials.with_agent_vault(vault),
             None => credentials,
         };
         let credentials = Arc::new(credentials);
@@ -2622,6 +2627,9 @@ impl Daemon {
             state_init: Mutex::new(()),
             sense_host: Arc::clone(&sense_host),
             session_locks: Arc::new(Mutex::new(HashMap::new())),
+            habit_runs: Mutex::default(),
+            habits_after_person: Mutex::default(),
+            scheduler_tick_ms: AtomicU64::new(DEFAULT_SCHEDULER_TICK.as_millis() as u64),
             steering: Arc::new(Steering::new(sense_host, sink)),
             lanes,
             lane_lookup: Mutex::new(None),
@@ -3214,6 +3222,10 @@ impl Daemon {
             Ok(receipt) => receipt,
             Err(e) => return failed(e),
         };
+        let anchored = match store.anchor_first_habit_due(self.clock.now_ms()) {
+            Ok(count) => count,
+            Err(e) => return failed(e),
+        };
         let retired = heart::scheduler::retire_removed_habits(store, &habits, &receipt.skipped)
             .unwrap_or_else(|e| {
                 failed(e);
@@ -3227,7 +3239,7 @@ impl Daemon {
                     .attr("reason", habit.reason),
             );
         }
-        if receipt.inserted + receipt.updated > 0 || !retired.is_empty() {
+        if receipt.inserted + receipt.updated > 0 || anchored > 0 || !retired.is_empty() {
             state.exporter.mark_dirty();
         }
     }
@@ -3615,6 +3627,20 @@ impl Daemon {
                 self.bundle().agent.name
             )
         };
+        let running_habits = self.running_habits();
+        let habit_process_waits = match &store {
+            Some(arc) => arc
+                .list(KIND_HABITS)?
+                .into_iter()
+                .filter(|habit| {
+                    self.is_session_in_doubt(
+                        &self.canonical_session(&format!("habit:{}", habit.id)),
+                    )
+                })
+                .map(|habit| habit.id)
+                .collect::<Vec<_>>(),
+            None => Vec::new(),
+        };
         let mut status = json!({
             "status": status_label,
             "message": message,
@@ -3646,6 +3672,12 @@ impl Daemon {
             "senses": sense_bridge::senses_with_pauses(self, effective_host, paused, |name| paused_senses.contains(name)),
             "mcp_servers": self.mcp_tools.status_snapshot(),
             "active_turns": self.active_turns(effective_host),
+            "habit_workers": self.habit_runs.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+            "habits_after_person": self.habits_after_person.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+            "running_habits": running_habits,
+            "running_habits_elsewhere": self.copies().map(|c| c.running_habits()).unwrap_or_default(),
+            "habit_process_waits": habit_process_waits,
+            "scheduler_tick_ms": self.scheduler_tick_ms.load(Ordering::Relaxed),
             "recent_turn_failures": imessage_health::recent_turn_failures(
                 &db,
                 self.clock.now_ms(),
@@ -3654,6 +3686,8 @@ impl Daemon {
         });
         if let Some(copies) = self.copies() {
             status["waiting_for_home"] = json!(copies.waiting()?);
+            status["habit_copy_waits"] = json!(copies.habit_waits()?);
+            status["habit_copies_take_ms"] = json!(copies.habits_take_ms());
         }
         if let Some(at) = last_inbound {
             status["last_inbound_ms"] = at;
@@ -3677,12 +3711,27 @@ impl Daemon {
     }
 
     pub fn doctor(&self) -> Value {
-        self.doctor_beside(&[])
+        self.doctor_with_status(None)
     }
 
-    /// [`Self::doctor`], when the daemon that runs the agent is another build that `has` these
-    /// plugins loaded: this build lacking its own copy of one isn't a fault yet.
-    pub fn doctor_beside(&self, has: &[&str]) -> Value {
+    pub(crate) fn running_habits(&self) -> Vec<String> {
+        self.session_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, lock)| lock.try_lock().is_err())
+            .filter_map(|(session, _)| session.strip_prefix("habit:").map(str::to_string))
+            .collect()
+    }
+
+    /// Doctor using the running daemon's status when read from a separate CLI process.
+    pub fn doctor_with_status(&self, status: Option<&Value>) -> Value {
+        self.doctor_beside(status, &[])
+    }
+
+    /// [`Self::doctor_with_status`], when the daemon that runs the agent is another build that
+    /// `has` these plugins loaded: this build lacking its own copy of one isn't a fault yet.
+    pub fn doctor_beside(&self, status: Option<&Value>, has: &[&str]) -> Value {
         let mut diagnostics = self.bundle().diagnostics().to_vec();
         let plugin_problems = self.extensions().plugin_problems_beside(has);
         diagnostics.extend(plugin_problems.iter().map(|why| {
@@ -3786,10 +3835,11 @@ impl Daemon {
         let (cannot_run, heartbeat) = store
             .as_ref()
             .and_then(|arc| {
-                heart::scheduler::check_habits(arc, self.bundle().root(), self.clock.now_ms()).ok()
+                heart::scheduler::check_habits(self, arc, status, self.clock.now_ms()).ok()
             })
             .unwrap_or_default();
-        checks.push(json!({"check": "habits_can_run", "ok": cannot_run.is_empty()}));
+        let fault = cannot_run.iter().any(|d| d.severity == Severity::Error);
+        checks.push(json!({"check": "habits_can_run", "ok": !fault}));
         diagnostics.extend(cannot_run);
 
         match heart::copies::loss::diagnostics(self) {
@@ -6871,6 +6921,24 @@ impl Daemon {
             Ok(r) if r.status == "refused" => Ok(r),
             Ok(r) => {
                 arc.complete_turn(&key)?;
+                // The journal also closes cancelled and timed-out attempts. Only an
+                // actual answer (including rest) settles a fleet warning for other copies.
+                if req.session == "mcp:local:doctor"
+                    && r.status == "completed"
+                    && key.starts_with("doctor:")
+                    && let Err(error) =
+                        senses::peers::fleet_finished(self.bundle().root(), arc, &key)
+                {
+                    self.sink.emit(
+                        TelemetryEvent::new(
+                            "daemon",
+                            "peer_warnings_unrecorded",
+                            Level::Warn,
+                            self.clock.now_ms(),
+                        )
+                        .attr("error", error.to_string()),
+                    );
+                }
                 self.after_turn();
                 Ok(r)
             }

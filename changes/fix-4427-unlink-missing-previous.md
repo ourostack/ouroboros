@@ -1,0 +1,1 @@
+If an update removes the previous version to make room and then fails, Ouro removes the dangling `previous` link directly. The recorded version remains available to `ouro rollback`, which downloads it again; impossible updates still keep the installed previous version.

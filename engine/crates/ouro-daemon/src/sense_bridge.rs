@@ -32,6 +32,8 @@ use ouro_sense_host::runner::{
     ResumeReply, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
 };
 pub use ouro_sense_host::transcribe::{Transcriber, Whisper};
+#[cfg(any(unix, windows))]
+use ouro_sense_sdk::transport::Connection;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -45,7 +47,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 // Windows has AF_UNIX sockets since Windows 10 1803; std has them only on Unix.
 #[cfg(windows)]
-use uds_windows::UnixListener as SocketListener;
+use uds_windows::{UnixListener as SocketListener, UnixStream as SocketStream};
+
+#[cfg(all(test, windows))]
+#[path = "sense_bridge_tests.rs"]
+mod tests;
 
 /// Implements `ouro_sense_host::runner::TurnRunner` directly against `Daemon`'s unified turn
 /// loop without double-journaling inbound or turn-attempt records.
@@ -505,6 +511,14 @@ impl TurnRunner for DaemonTurnRunner {
 
     fn abandon(&self, session: &str) {
         self.daemon.leave_turn_behind(session);
+    }
+
+    fn goes_on(&self, session: &str, key: &str) -> Result<bool, String> {
+        let history = self.daemon.load_history(session);
+        Ok(crate::resume::goes_on(
+            &history.map_err(|e| e.to_string())?,
+            key,
+        ))
     }
 
     fn already_sent(&self, session: &str, key: &str, to: &ReplyTo) -> Result<bool, String> {
@@ -1243,8 +1257,6 @@ impl SenseSocketServer {
     ) -> std::io::Result<Self> {
         #[cfg(any(unix, windows))]
         {
-            use ouro_sense_sdk::transport::Connection;
-
             let path = path.as_ref().to_path_buf();
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
@@ -1274,18 +1286,8 @@ impl SenseSocketServer {
                     if stream.set_nonblocking(false).is_err() {
                         continue;
                     }
-                    let Ok(reader) = stream.try_clone() else {
+                    let Ok(conn) = Self::sense_connection(stream) else {
                         continue;
-                    };
-                    let Ok(closer) = stream.try_clone() else {
-                        continue;
-                    };
-                    let conn = Connection {
-                        reader: Box::new(reader),
-                        writer: Box::new(stream),
-                        closer: Arc::new(move || {
-                            let _ = closer.shutdown(std::net::Shutdown::Both);
-                        }),
                     };
                     let h = Arc::clone(&accept_host);
                     std::thread::spawn(move || h.serve_connection(conn));
@@ -1308,6 +1310,21 @@ impl SenseSocketServer {
                 "sense sockets need Unix or Windows",
             ))
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn sense_connection(stream: SocketStream) -> std::io::Result<Connection> {
+        // Unlike std's TCP clone, uds_windows 1.2.1 clears HANDLE_FLAG_INHERIT on both
+        // duplicates. The Windows tests exercise this setup with a child alive and after its exit.
+        let reader = stream.try_clone()?;
+        let closer = stream.try_clone()?;
+        Ok(Connection {
+            reader: Box::new(reader),
+            writer: Box::new(stream),
+            closer: Arc::new(move || {
+                let _ = closer.shutdown(std::net::Shutdown::Both);
+            }),
+        })
     }
 
     pub fn path(&self) -> &Path {

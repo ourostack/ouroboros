@@ -12,6 +12,8 @@ use zeroize::Zeroizing;
 
 /// The Copilot credential `ouro` reads too, which has no place for an integration id.
 const SHARED_COPILOT: &str = "providers/github-copilot";
+const PROVIDER_NOTE: &str =
+    "Ouro provider credentials. The vault item password is a versioned JSON payload.";
 const COPIES_KEY: &str = "runtime/copies-key";
 
 /// What an item's login holds.
@@ -28,6 +30,66 @@ pub fn copies_key_is_valid(text: &str) -> bool {
         .is_ok_and(|key| key.len() == 32)
 }
 
+/// The v2 model adapters that take a bare API key, not a browser sign-in.
+pub fn takes_api_key(provider: &str) -> bool {
+    matches!(
+        provider,
+        "anthropic" | "minimax" | "openai-codex" | "openai" | "openai-compat"
+    )
+}
+
+fn api_key_item(provider: &str) -> Result<String, VaultError> {
+    if !takes_api_key(provider) {
+        return Err(VaultError::failed("not an API key provider on ouro-v2"));
+    }
+    Ok(format!("providers/{provider}"))
+}
+
+fn provider_record(items: &Items, name: &str, provider: &str) -> Result<Option<Value>, VaultError> {
+    let Some(item) = item_in(items, name)? else {
+        return Ok(None);
+    };
+    if items.all.iter().filter(|item| item.name == name).count() > 1 {
+        return Err(VaultError::failed(format!(
+            "the vault holds more than one {name}; a person needs to sign in to it and delete the wrong one"
+        )));
+    }
+    let invalid = || VaultError::failed(format!("the vault's {name} is not one ouro wrote"));
+    let record: Value = serde_json::from_str(&item.password).map_err(|_| invalid())?;
+    if record["provider"] != provider
+        || record["kind"] != "provider-credential"
+        || record["schemaVersion"] != 1
+        || !record["credentials"].is_object()
+        || !record["config"].is_object()
+    {
+        return Err(invalid());
+    }
+    Ok(Some(record))
+}
+
+fn api_key_record(items: &Items, name: &str, provider: &str) -> Result<Option<Value>, VaultError> {
+    let Some(record) = provider_record(items, name, provider)? else {
+        return Ok(None);
+    };
+    // These adapters always use their own endpoint. A key meant for a proxy must not go there.
+    if record["config"].get("baseUrl").is_some() {
+        return Err(VaultError::failed(format!(
+            "{name} specifies a base URL that ouro-v2 can't use"
+        )));
+    }
+    Ok(Some(record))
+}
+
+fn provider_password(provider: &str, mut record: Value) -> Secret {
+    let now = format!("{:.3}", jiff::Timestamp::now());
+    record["schemaVersion"] = json!(1);
+    record["kind"] = json!("provider-credential");
+    record["provider"] = json!(provider);
+    record["updatedAt"] = json!(now);
+    record["provenance"] = json!({"source": "manual", "updatedAt": now});
+    Zeroizing::new(record.to_string())
+}
+
 impl AgentVault {
     /// The item called `name`, or `None` when the vault has none.
     pub fn item(&self, name: &str) -> Result<Option<ItemText>, VaultError> {
@@ -42,22 +104,12 @@ impl AgentVault {
 
     /// The Copilot credential in the item `name` as JSON, `{githubToken, baseUrl?, integrationId?}`.
     pub fn copilot_credential(&self, name: &str) -> Result<Option<Secret>, VaultError> {
-        let items = self.read()?;
-        let Some(item) = item_in(&items, name)? else {
+        let Some(record) = provider_record(&self.read()?, name, "github-copilot")? else {
             return Ok(None);
         };
-        if items.all.iter().filter(|item| item.name == name).count() > 1 {
-            return Err(VaultError::failed(format!(
-                "the vault holds more than one {name}; a person needs to sign in to it and delete the wrong one"
-            )));
-        }
         let invalid = || VaultError::failed(format!("the vault's {name} is not one ouro wrote"));
-        let record: Value = serde_json::from_str(&item.password).map_err(|_| invalid())?;
         let token = record["credentials"]["githubToken"].as_str();
         let token = token.filter(|t| !t.trim().is_empty());
-        if record["provider"] != "github-copilot" || record["kind"] != "provider-credential" {
-            return Err(invalid());
-        }
         let mut credential = json!({"githubToken": token.ok_or_else(invalid)?});
         for setting in ["baseUrl", "integrationId"] {
             match &record["config"][setting] {
@@ -75,22 +127,63 @@ impl AgentVault {
     /// token and maybe a base URL and, except in the item `ouro` shares, an integration id.
     pub fn save_copilot_credential(&self, name: &str, text: &str) -> Result<(), VaultError> {
         let (token, config) = copilot_parts(text, name != SHARED_COPILOT)?;
-        let now = jiff::Timestamp::now();
-        let now = format!("{now:.3}");
-        let record = json!({
-            "schemaVersion": 1,
-            "kind": "provider-credential",
-            "provider": "github-copilot",
-            "updatedAt": now,
-            "credentials": {"githubToken": *token},
-            "config": config,
-            "provenance": {"source": "manual", "updatedAt": now},
-        });
-        self.write(
+        self.write_with(
             name,
             "github-copilot",
-            &Zeroizing::new(record.to_string()),
-            "Ouro provider credentials. The vault item password is a versioned JSON payload.",
+            |items| {
+                let mut record = provider_record(items, name, "github-copilot")?
+                    .unwrap_or_else(|| json!({"credentials": {}, "config": {}}));
+                record["credentials"]["githubToken"] = json!(*token);
+                // Replace the settings belonging to this token, not v1's pool or fleet settings.
+                if let Some(settings) = record["config"].as_object_mut() {
+                    settings.remove("baseUrl");
+                    settings.remove("integrationId");
+                    settings.extend(config);
+                }
+                Ok(provider_password("github-copilot", record))
+            },
+            PROVIDER_NOTE,
+            &|_| true,
+        )
+    }
+
+    /// Only the API key is usable by v2. A v1 sign-in in the same record is not a backup of it.
+    pub fn provider_api_key(&self, provider: &str) -> Result<Option<Secret>, VaultError> {
+        let name = api_key_item(provider)?;
+        let Some(record) = api_key_record(&self.read()?, &name, provider)? else {
+            return Ok(None);
+        };
+        let Some(key) = record["credentials"].get("apiKey") else {
+            return Ok(None);
+        };
+        let key = key
+            .as_str()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| {
+                VaultError::failed(format!("the vault's {name} has an invalid API key"))
+            })?;
+        Ok(Some(Zeroizing::new(key.to_owned())))
+    }
+
+    /// Change only the API key, keeping any v1 sign-in beside it.
+    pub fn save_provider_api_key(&self, provider: &str, key: &str) -> Result<(), VaultError> {
+        let name = api_key_item(provider)?;
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(VaultError::failed("the API key is empty"));
+        }
+        self.write_with(
+            &name,
+            provider,
+            |items| {
+                let mut record = api_key_record(items, &name, provider)?
+                    .unwrap_or_else(|| json!({"credentials": {}, "config": {}}));
+                record["credentials"]["apiKey"] = key.into();
+                Ok(provider_password(provider, record))
+            },
+            PROVIDER_NOTE,
+            &|_| true,
         )
     }
 

@@ -2568,6 +2568,116 @@ fn a_daemon_killed_in_several_tasks_goes_on_with_each_once() {
 }
 
 #[test]
+#[ignore = "bounded child-process helper for two active habits"]
+fn daemon_that_dies_in_habits() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    let stuck = Arc::new(Stuck(Some(Default::default())));
+    let (_daemon, _model, _server) = start(Path::new(line.trim()), Arc::clone(&stuck));
+    stuck.wait_for(2);
+    println!("{STUCK}");
+    std::io::stdout().flush().unwrap();
+    std::thread::sleep(PATIENCE);
+}
+
+#[test]
+fn restarting_during_two_active_habits_loses_neither_and_repeats_no_saved_work() {
+    use crate::turn_watchdog::stop_and_reap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    std::fs::create_dir_all(root.join("habits")).unwrap();
+    for id in ["first", "second"] {
+        std::fs::write(
+            root.join(format!("habits/{id}.md")),
+            "---\ncadence: 1h\nlastRun: 1970-01-01T00:00:00Z\n---\nnote it\n",
+        )
+        .unwrap();
+    }
+    let log_path = dir.path().join("two-habits.log");
+    let mut dying = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "restart_resumes_turns::daemon_that_dies_in_habits",
+            "--nocapture",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(std::fs::File::create(&log_path).unwrap())
+        .spawn()
+        .unwrap();
+    writeln!(dying.stdin.as_mut().unwrap(), "{}", root.display()).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let ready = loop {
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        if log.contains(STUCK) {
+            break true;
+        }
+        if dying.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let reaped = stop_and_reap(&mut dying);
+    assert!(
+        ready,
+        "{reaped}: {}",
+        std::fs::read_to_string(&log_path).unwrap()
+    );
+
+    let store = ArcStore::open_bundle(&root).unwrap();
+    for id in ["first", "second"] {
+        let turn = store
+            .turn_attempt(&format!("habit:{id}:3600000"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.status, TurnStatus::Running, "{id}");
+        assert!(store.list_habit_receipts(Some(id)).unwrap().is_empty());
+    }
+    let (_daemon, model, server) = start(&root, Arc::new(Stuck(None)));
+    let deadline = Instant::now() + PATIENCE;
+    while ["first", "second"]
+        .iter()
+        .any(|id| store.list_habit_receipts(Some(id)).unwrap().is_empty())
+    {
+        assert!(Instant::now() < deadline, "both habits must recover");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(server);
+    for id in ["first", "second"] {
+        let turn = store
+            .turn_attempt(&format!("habit:{id}:3600000"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (turn.status, turn.attempts),
+            (TurnStatus::Completed, 2),
+            "{id}"
+        );
+        let receipts = store.list_habit_receipts(Some(id)).unwrap();
+        assert_eq!(receipts.len(), 1, "{receipts:?}");
+        assert_eq!(receipts[0].outcome, "completed");
+    }
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    let mut notes: Vec<_> = notes.lines().collect();
+    notes.sort_unstable();
+    assert_eq!(notes, ["habit:first", "habit:second"]);
+    assert_eq!(model.1.lock().unwrap().len(), 2);
+
+    // A second, idle restart neither repeats a completed occurrence nor adds a receipt.
+    let (daemon, model, store) = quiet(&root);
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    assert!(
+        BackgroundScheduler::new(daemon, model, SchedulerConfig::default())
+            .tick()
+            .habits_ran
+            .is_empty()
+    );
+    assert_eq!(store.list_habit_receipts(Some("first")).unwrap().len(), 1);
+    assert_eq!(store.list_habit_receipts(Some("second")).unwrap().len(), 1);
+}
+
+#[test]
 fn a_task_an_old_daemon_may_still_run_does_not_use_up_the_start_of_the_next() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

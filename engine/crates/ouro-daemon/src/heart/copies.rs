@@ -125,8 +125,14 @@ struct Note {
     without: HashMap<String, u64>,
     #[serde(default)]
     turns: Vec<RecentTurn>,
+    /// Currently held habit sessions, independently of the bounded turn journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    running_habits: Option<Vec<String>>,
     #[serde(default)]
     receipts: Vec<HabitReceipt>,
+    /// When this copy last warned about each peer doctor line in the note window.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    peer_warnings: BTreeMap<String, u64>,
     #[serde(default)]
     tasks: Vec<ScheduledTask>,
     /// Where those came from, as it is kept there: a source this build can't read must not cost
@@ -229,6 +235,7 @@ pub struct Here {
     pub sessions: HashMap<String, (String, Progress)>,
     /// How far each other turn is, by its session.
     pub others: HashMap<String, Progress>,
+    pub running_habits: Vec<String>,
     /// Chats with an approval open.
     pub asking: Vec<String>,
     /// What this copy says about Teams.
@@ -256,6 +263,7 @@ impl Here {
             answers,
             sessions: host.map(Host::running_sessions).unwrap_or_default(),
             others: daemon.steering.progress(),
+            running_habits: daemon.running_habits(),
             asking: host.map(Host::chats_asking).unwrap_or_default(),
             teams: None,
             addresses: host
@@ -987,6 +995,13 @@ impl Copies {
                 turn.limit_ms = u64::try_from(progress.limit.as_millis()).unwrap_or(u64::MAX);
             }
         }
+        let peer_warnings = peers::completed_warnings(store, since).unwrap_or_else(|error| {
+            self.log.emit(
+                TelemetryEvent::new("copies", "peer_warnings_unread", Level::Warn, now)
+                    .attr("error", error.to_string()),
+            );
+            BTreeMap::new()
+        });
         let mut receipts = store.list_habit_receipts(None).map_err(err)?;
         receipts.retain(|r| r.kind == "habit" && r.ran_at_ms >= since);
         for r in &mut receipts {
@@ -1104,7 +1119,9 @@ impl Copies {
             without,
             asking: here.asking,
             turns,
+            running_habits: Some(here.running_habits),
             receipts,
+            peer_warnings,
             task_sources: store.task_sources(&tasks).map_err(err)?,
             tasks,
             handed,
@@ -1248,6 +1265,7 @@ impl Copies {
         let _ = self.learn_cancels(&notes).map_err(unsaved);
         let now = self.clock.now_ms();
         let (mut receipts, mut done, mut shown) = (Vec::new(), Vec::new(), Vec::new());
+        let mut warnings = BTreeMap::<String, u64>::new();
         let mut state = lock(&self.state);
         unread.retain(|(m, at)| *m != self.place.machine && now.saturating_sub(*at) < FORGOTTEN);
         state.unread = unread;
@@ -1263,6 +1281,17 @@ impl Copies {
                     }
                 }
                 continue;
+            }
+            if fetched.is_ok()
+                && !note.stopped
+                && now.checked_sub(note.at_ms).is_some_and(|age| age < SILENT)
+            {
+                for (id, &at) in &note.peer_warnings {
+                    if at <= note.at_ms {
+                        let latest = warnings.entry(id.clone()).or_default();
+                        *latest = (*latest).max(at);
+                    }
+                }
             }
             receipts.extend(note.receipts.iter().cloned());
             for (send, status) in &note.relay_answers {
@@ -1346,6 +1375,12 @@ impl Copies {
         state.acts_blind |= blind;
         let last_note = state.peers.values().map(|p| p.note.at_ms).max();
         drop(state);
+        if let Err(error) = peers::remember_warnings(&self.place.bundle, now, warnings) {
+            self.log.emit(
+                TelemetryEvent::new("copies", "peer_warnings_unrecorded", Level::Warn, now)
+                    .attr("error", error.to_string()),
+            );
+        }
         if fetched.is_ok() {
             self.tell_takeovers();
         }
@@ -1438,6 +1473,88 @@ impl Copies {
 
     pub fn habit_ended(&self, id: &str) {
         self.ended(&format!("habit:{id}"));
+    }
+
+    /// Habits another live copy says are running, from notes this copy has read recently.
+    /// Reading this does not ask for ownership or change the takeover decision.
+    pub(crate) fn running_habits(&self) -> Vec<String> {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        if now.saturating_sub(state.read_ms) >= SILENT {
+            return Vec::new();
+        }
+        state
+            .peers
+            .values()
+            .filter(|p| p.alive(now))
+            .flat_map(|p| {
+                p.note.running_habits.clone().unwrap_or_else(|| {
+                    p.note
+                        .turns
+                        .iter()
+                        .filter(|t| t.state == "running" && t.key != t.chat)
+                        .filter_map(|t| t.chat.strip_prefix("habit:").map(str::to_string))
+                        .collect()
+                })
+            })
+            .collect()
+    }
+
+    /// How long the copies may take to agree on which of them runs a due habit: each one's turn to
+    /// act, and a beat each for its word to go out and to be read. One that has just stopped is
+    /// waited for, since it may only be starting again.
+    pub(crate) fn habits_take_ms(&self) -> u64 {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        let near = (state.peers.values()).filter(|p| now.saturating_sub(p.moved_ms) < SILENT);
+        let (mut others, mut stopped) = (0, false);
+        for peer in near {
+            others += 1;
+            stopped |= peer.note.stopped;
+        }
+        match others {
+            0 => 0,
+            _ if stopped => SILENT.max(others * TURN_TO_ACT + 2 * BEAT),
+            _ => others * TURN_TO_ACT + 2 * BEAT,
+        }
+    }
+
+    /// Why an unstarted habit waits on copy coordination, without asking for ownership.
+    pub(crate) fn habit_waits(&self) -> ouro_arc::Result<BTreeMap<String, String>> {
+        let habits = self.store.list(ouro_arc::KIND_HABITS)?;
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        Ok(habits
+            .into_iter()
+            .filter_map(|rec| {
+                let key = format!("habit:{}", rec.id);
+                if state.acting.contains_key(&key) {
+                    return None;
+                }
+                let home = rec.body["frontmatter"]["machine"]
+                    .as_str()
+                    .filter(|home| !is_home(home, &self.place.machine, &self.place.name));
+                let why = if let Some((home, why)) =
+                    home.and_then(|h| state.cant_hear(h, now).map(|w| (h, w)))
+                {
+                    format!("waiting for its home machine `{home}`: {why}")
+                } else if state.unsure(now) {
+                    "waiting for copy coordination to settle".to_string()
+                } else if let Some(home) = home.filter(|home| {
+                    state.peers.values().any(|p| {
+                        is_home(home, &p.note.machine, &p.note.name)
+                            && (p.alive(now) || state.read_ms.saturating_sub(p.moved_ms) < SILENT)
+                    })
+                }) {
+                    format!("waiting for its home machine `{home}`")
+                } else if state.asked.contains_key(&key) {
+                    "waiting for its turn among the agent's copies".to_string()
+                } else {
+                    return None;
+                };
+                Some((rec.id, why))
+            })
+            .collect())
     }
 
     /// Work begun with [`Say::Act`] whose end the store doesn't show has ended.
@@ -2414,4 +2531,314 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
     assert!(note.watching.iter().all(|w| w.held && w.id == "print"));
     hear(serde_json::to_value(note).unwrap());
     assert!(board(now).contains("nobody linked: #1 front; #2 back"));
+}
+
+#[test]
+fn actual_running_habits_outlive_the_note_journal_and_include_manual_tools() {
+    use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream};
+    use std::sync::mpsc;
+
+    struct Held {
+        started: mpsc::Sender<()>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+    struct Release(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            *lock(&self.0.0) = true;
+            self.0.1.notify_all();
+        }
+    }
+    impl ModelExecutor for Held {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            let user = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == ouro_core::Role::User);
+            let text = user.map(|m| m.text()).unwrap_or_default();
+            let evidence = user
+                .and_then(ouro_mind::prompt::turn_context_of)
+                .unwrap_or_default();
+            let asked = text.strip_prefix(evidence).unwrap_or(&text);
+            if !asked.starts_with("/tool") && asked.contains("Check the synthetic pulse.") {
+                self.started.send(()).unwrap();
+                let _guard = self
+                    .release
+                    .1
+                    .wait_while(lock(&self.release.0), |released| !*released)
+                    .unwrap();
+            }
+            crate::SyntheticModel.complete(request, cancel)
+        }
+    }
+
+    for manual in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("companion.ouro");
+        std::fs::create_dir_all(root.join("habits")).unwrap();
+        std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
+        std::fs::write(root.join("agent.json"), r#"{"name":"companion","outward":{"provider":"synthetic","model":"synthetic-1"},"inner":{"provider":"synthetic","model":"synthetic-1"}}"#).unwrap();
+        std::fs::write(
+            root.join("habits/heartbeat.md"),
+            "---\ncadence: 30m\nlastRun: 2026-12-10T08:00:00Z\n---\nCheck the synthetic pulse.\n",
+        )
+        .unwrap();
+        let now = ouro_arc::parse_iso8601_utc_ms("2026-12-10T09:30:00Z").unwrap();
+        let clock = Arc::new(ouro_core::ManualClock::new(now));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+        let weak = Arc::downgrade(&daemon);
+        let copies = Copies::new(
+            Place {
+                bundle: root.clone(),
+                machine: "other".into(),
+                name: "other".into(),
+                host: "other".into(),
+                remote: String::new(),
+                vault: None,
+            },
+            daemon.arc_store().unwrap(),
+            clock.clone(),
+            Box::new(move || Here::of(&weak.upgrade().unwrap(), None)),
+            Arc::new(ouro_core::telemetry::NullSink),
+        );
+        assert_eq!(
+            copies.note(now, false).unwrap().running_habits,
+            Some(Vec::new())
+        );
+        let (started, arrived) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let model = Arc::new(Held {
+            started,
+            release: release.clone(),
+        });
+        daemon.set_model(model.clone());
+        let running = daemon.clone();
+        std::thread::scope(|threads| {
+            let turn = threads.spawn(move || {
+                if manual {
+                    let mut req =
+                        crate::TurnRequest::new("cli", r#"/tool run_habit_now {"id":"heartbeat"}"#);
+                    req.trust = ouro_core::Trust::Family;
+                    running.run_turn_arc(&req, model).unwrap();
+                } else {
+                    crate::BackgroundScheduler::new(
+                        running,
+                        model,
+                        crate::SchedulerConfig::default(),
+                    )
+                    .tick();
+                }
+            });
+            let release_on_exit = Release(release);
+            let began = arrived.recv_timeout(Duration::from_secs(20));
+            if began.is_ok() && !manual {
+                for n in 0..=NOTE_TURNS {
+                    clock.advance(1);
+                    let req = crate::TurnRequest::new(&format!("chat-{n}"), "Hello.");
+                    daemon
+                        .run_turn_arc(&req, Arc::new(crate::SyntheticModel))
+                        .unwrap();
+                }
+            }
+            let note = copies.note(clock.now_ms(), false).unwrap();
+            drop(release_on_exit);
+            turn.join().unwrap();
+            assert!(began.is_ok(), "{began:?}");
+            assert!(
+                !note
+                    .turns
+                    .iter()
+                    .any(|t| t.chat == "habit:heartbeat" && t.key != t.chat),
+                "fixture must exercise execution absent from the journal"
+            );
+            assert_eq!(note.running_habits, Some(vec!["heartbeat".into()]));
+            assert_eq!(
+                copies.note(clock.now_ms(), false).unwrap().running_habits,
+                Some(Vec::new())
+            );
+            let observer = Copies::new(
+                Place {
+                    bundle: root,
+                    machine: "here".into(),
+                    name: "here".into(),
+                    host: "here".into(),
+                    remote: String::new(),
+                    vault: None,
+                },
+                daemon.arc_store().unwrap(),
+                clock.clone(),
+                Box::new(Here::default),
+                Arc::new(ouro_core::telemetry::NullSink),
+            );
+            {
+                let mut state = lock(&observer.state);
+                state.read_ms = clock.now_ms();
+                state
+                    .peers
+                    .insert("other".into(), Peer::new(note, clock.now_ms(), None));
+            }
+            assert_eq!(observer.running_habits(), ["heartbeat"]);
+            let note = copies.note(clock.now_ms(), false).unwrap();
+            lock(&observer.state)
+                .peers
+                .insert("other".into(), Peer::new(note, clock.now_ms(), None));
+            assert!(observer.running_habits().is_empty());
+        });
+    }
+}
+
+#[test]
+fn doctor_exempts_only_habits_reported_running_in_fresh_live_copy_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("companion.ouro");
+    std::fs::create_dir_all(root.join("habits")).unwrap();
+    std::fs::write(root.join("agent.json"), r#"{"name":"companion","outward":{"provider":"synthetic","model":"synthetic-1"},"inner":{"provider":"synthetic","model":"synthetic-1"}}"#).unwrap();
+    std::fs::write(
+        root.join("habits/heartbeat.md"),
+        "---\ncadence: 30m\nlastRun: 2026-12-10T08:00:00Z\n---\nBeat.\n",
+    )
+    .unwrap();
+    let now = ouro_arc::parse_iso8601_utc_ms("2026-12-10T09:30:00Z").unwrap();
+    let clock = Arc::new(ouro_core::ManualClock::new(now));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let copies = Arc::new(Copies::new(
+        Place {
+            bundle: root.clone(),
+            machine: "here".into(),
+            name: "here".into(),
+            host: "here".into(),
+            remote: String::new(),
+            vault: None,
+        },
+        daemon.arc_store().unwrap(),
+        clock.clone(),
+        Box::new(Here::default),
+        Arc::new(ouro_core::telemetry::NullSink),
+    ));
+    daemon.set_copies(Arc::clone(&copies));
+    let note = |stopped, turn_state: &str| {
+        serde_json::from_value::<Note>(json!({
+                "machine":"other", "name":"other", "at_ms":now, "stopped":stopped,
+                "turns":[{"key":"habit:heartbeat:1","chat":"habit:heartbeat","started_ms":now-60*MINUTE,"state":turn_state}]
+            })).unwrap()
+    };
+    let hear = |note| {
+        let mut state = lock(&copies.state);
+        state.read_ms = clock.now_ms();
+        state
+            .peers
+            .insert("other".into(), Peer::new(note, clock.now_ms(), None));
+    };
+    let late = || {
+        daemon.doctor()["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "habit_late")
+    };
+    assert!(late());
+    let mut company = note(false, "done");
+    company.turns.clear();
+    hear(company.clone());
+    let live = daemon.status().unwrap();
+    // Due at 08:30. Two looks 30 s apart, the other copy's 45 s and two beats: 165 s.
+    for (after_ms, expected) in [(165_000, false), (165_001, true)] {
+        let at = now - 60 * MINUTE + after_ms;
+        let other = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::new(ouro_core::ManualClock::new(at)));
+        let report = other.doctor_with_status(Some(&live));
+        let named =
+            (report["diagnostics"].as_array().unwrap().iter()).any(|d| d["code"] == "habit_late");
+        assert_eq!(named, expected, "{after_ms}: {report}");
+    }
+    company.stopped = true;
+    hear(company);
+    let take = daemon.status().unwrap()["habit_copies_take_ms"].clone();
+    assert_eq!(take, SILENT, "it may only be starting again");
+    hear(note(false, "running"));
+    assert!(!late(), "another copy is running the heartbeat");
+    let mut explicit = note(false, "running");
+    explicit.running_habits = Some(Vec::new());
+    hear(explicit);
+    assert!(late(), "a new empty list supersedes old journal entries");
+    let mut explicit = note(false, "done");
+    explicit.turns.clear();
+    explicit.running_habits = Some(vec!["heartbeat".into()]);
+    hear(explicit.clone());
+    assert!(!late(), "execution need not appear in the bounded journal");
+    explicit.stopped = true;
+    hear(explicit.clone());
+    assert!(late(), "a stopped copy's explicit list proves no run");
+    explicit.stopped = false;
+    hear(explicit);
+    clock.advance(SILENT);
+    assert!(late(), "a stale explicit list proves no run");
+    let mut ownership = note(false, "running");
+    ownership.turns[0].key = "habit:heartbeat".into();
+    hear(ownership);
+    assert!(
+        late(),
+        "ownership held through a followup is not an executing heartbeat"
+    );
+    hear(note(false, "done"));
+    assert!(
+        late(),
+        "a finished turn without a current receipt is not a running turn"
+    );
+    hear(note(true, "running"));
+    assert!(late(), "a stopped copy's old note proves no run");
+    hear(note(false, "running"));
+    clock.advance(SILENT);
+    assert!(late(), "a stale note proves no run");
+    std::fs::write(
+        root.join("habits/heartbeat.md"),
+        "---\ncadence: 30m\nmachine: other\nlastRun: 2026-12-10T08:00:00Z\n---\nBeat.\n",
+    )
+    .unwrap();
+    let mut idle_home = note(false, "done");
+    idle_home.turns.clear();
+    idle_home.at_ms = clock.now_ms();
+    hear(idle_home);
+    let report = crate::BackgroundScheduler::new(
+        daemon.clone(),
+        Arc::new(crate::SyntheticModel),
+        crate::SchedulerConfig::default(),
+    )
+    .tick();
+    assert!(report.habits_ran.is_empty(), "{report:?}");
+    let live = daemon.status().unwrap();
+    let other = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    for report in [daemon.doctor(), other.doctor_with_status(Some(&live))] {
+        let fault = report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == "habit_late")
+            .unwrap();
+        let says = fault["message"].as_str().unwrap();
+        assert!(
+            says.contains("home machine `other`") && !says.contains("scheduler dispatch"),
+            "{report}"
+        );
+        assert_eq!(
+            fault["severity"], "error",
+            "it is there and hasn't started it"
+        );
+    }
+    clock.advance(SILENT);
+    let live = daemon.status().unwrap();
+    for report in [daemon.doctor(), other.doctor_with_status(Some(&live))] {
+        let all = report["diagnostics"].as_array().unwrap();
+        let late = all.iter().find(|d| d["code"] == "habit_late").unwrap();
+        assert_eq!(
+            late["severity"], "info",
+            "its machine can't be heard: {report}"
+        );
+    }
 }

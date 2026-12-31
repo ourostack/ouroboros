@@ -172,12 +172,33 @@ pub fn kill_tree(pid: u32, container: Option<&ContainerHandle>) {
     }
 }
 
+/// Unlike best-effort cleanup, a job stop needs to know whether anything was signalled.
+pub fn try_kill_tree(pid: u32, container: Option<&ContainerHandle>) -> std::io::Result<bool> {
+    let stopped = procinfo::try_kill_group(pid)?;
+    if let Some(c) = container {
+        try_remove_container(c)?;
+        return Ok(true);
+    }
+    Ok(stopped)
+}
+
 pub(crate) fn remove_container(c: &ContainerHandle) {
-    let _ = Command::new(c.runtime.binary())
+    let _ = try_remove_container(c);
+}
+
+fn try_remove_container(c: &ContainerHandle) -> std::io::Result<()> {
+    let status = Command::new(c.runtime.binary())
         .args(["rm", "-f", &c.name])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "container removal returned {status}"
+        )))
+    }
 }
 
 pub(crate) fn start(command: &mut Command) -> std::io::Result<Child> {

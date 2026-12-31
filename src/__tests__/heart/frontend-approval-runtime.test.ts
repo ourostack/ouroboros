@@ -110,11 +110,14 @@ describe("frontend approval runtime", () => {
       baseSessionRevision: "d".repeat(64),
     })
 
+    const heldCalls = { messages: 1, answerOwed: true }
     const suspension = await coordinator.propose({
       ...proposal("house_restart", { container: "photo-backup" }),
+      heldCalls,
       liveToolContext: { signin: async () => undefined, toolSelection: { ordinary: [ownerRestartTool], engine: [] } },
     })
 
+    expect(new FileApprovalCheckpointStore(path.join(root, "boss.ouro", "state", "approvals", "checkpoints.json")).read(suspension.approvalId)).toMatchObject({ heldCalls })
     expect(runtime.pendingPermissions({
       agent: request.agent,
       friendId: request.friendId,

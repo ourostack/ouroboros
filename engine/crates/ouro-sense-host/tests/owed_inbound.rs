@@ -1360,6 +1360,166 @@ fn an_answer_leaves_a_later_message_that_was_still_being_tried() {
     stop(d, client);
 }
 
+/// A later message is answered while an earlier one still waits for its next try. The answer was
+/// given without it, so when it is given up it is still owed.
+#[test]
+fn an_answer_leaves_an_earlier_message_that_was_still_being_tried() {
+    let phase = Arc::new(Mutex::new("out"));
+    let p2 = phase.clone();
+    let (runner, _) = model(move |req| match *p2.lock().unwrap() {
+        "well" if req.text.contains("Thursday?") => TurnReply::Text("Thursday works.".into()),
+        "well" => TurnReply::Text("Friday too.".into()),
+        _ => unreachable_model(),
+    });
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.outage_replay.backoff_ms = vec![5 * MINUTE];
+    });
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    *phase.lock().unwrap() = "well";
+    send(&d, &client, &in_group("e2", "juno-ext", "And Friday?"));
+    assert_eq!(sent_to(&rec, GROUP), ["Friday too."]);
+    *phase.lock().unwrap() = "out";
+    over(&d, 20 * MINUTE);
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up, and owed");
+    *phase.lock().unwrap() = "well";
+    over(&d, HOUR);
+    assert_eq!(sent_to(&rec, GROUP), ["Friday too.", "Thursday works."]);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// The turn that answers the first message reads the third as it runs, while the second waits for
+/// its next try. Its answer covers those two and not the second.
+#[test]
+fn an_answer_leaves_a_waiting_message_between_two_it_read() {
+    let phase = Arc::new(Mutex::new("stuck"));
+    let p2 = phase.clone();
+    let (runner, seen) = model(move |req| match *p2.lock().unwrap() {
+        "well" => TurnReply::Text("Friday too.".into()),
+        "mixed" if req.text.starts_with("[harness: owed] These") => {
+            let end = std::time::Instant::now() + T;
+            while !req.cancel.has_steering() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(req.cancel.take_steering().len(), 1);
+            TurnReply::Text("Thursday works, and Saturday.".into())
+        }
+        "mixed" | "out" => unreachable_model(),
+        _ => TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        },
+    });
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.outage_replay.backoff_ms = vec![5 * MINUTE];
+    });
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    *phase.lock().unwrap() = "out";
+    send(&d, &client, &in_group("e2", "juno-ext", "And Friday?"));
+    *phase.lock().unwrap() = "mixed";
+    let before = seen.lock().unwrap().len();
+    d.clock.advance(MINUTE);
+    assert_eq!(d.rig.host.poll_outage_replays(), 1, "the first's try");
+    wait_for("the first message's try runs", || {
+        seen.lock().unwrap().len() > before
+    });
+    send(&d, &client, &in_group("e3", "juno-ext", "Saturday?"));
+    assert_eq!(sent_to(&rec, GROUP), ["Thursday works, and Saturday."]);
+    *phase.lock().unwrap() = "out";
+    over(&d, 20 * MINUTE);
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "the second is owed");
+    *phase.lock().unwrap() = "well";
+    over(&d, HOUR);
+    assert_eq!(
+        sent_to(&rec, GROUP),
+        ["Thursday works, and Saturday.", "Friday too."]
+    );
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// Two messages wait for their next tries and the first is given up. The second's next try answers
+/// it too if it is shown it, and not if it goes on from the steps it saved before.
+#[test]
+fn a_retried_turn_answers_what_was_given_up_since_only_if_shown_it() {
+    for goes_on in [false, true] {
+        let well = Arc::new(Mutex::new(false));
+        let w2 = well.clone();
+        // Only the second's own turn gets through, not the try at the first that is due as well.
+        let (runner, _) = model(move |req| {
+            if *w2.lock().unwrap() && !req.text.starts_with("[harness: owed] These") {
+                TurnReply::Text("Both work.".into())
+            } else {
+                unreachable_model()
+            }
+        });
+        runner
+            .goes_on
+            .store(goes_on, std::sync::atomic::Ordering::SeqCst);
+        let d = start_with(None, "v1", runner, T15, |c| {
+            c.outage_replay.backoff_ms = vec![5 * MINUTE];
+        });
+        let (client, rec) = connected(&d);
+        send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+        later(&d, 4 * MINUTE);
+        send(&d, &client, &in_group("e2", "juno-ext", "And Friday?"));
+        let gave_up = (0..30).any(|_| {
+            later(&d, MINUTE);
+            !owed(&d).is_empty()
+        });
+        assert!(gave_up, "the first is given up");
+        assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "and not yet the second");
+        *well.lock().unwrap() = true;
+        while sent_to(&rec, GROUP).is_empty() {
+            later(&d, MINUTE);
+        }
+        let left = if goes_on {
+            vec![(GROUP.to_string(), 1)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(owed(&d), left, "goes on from saved steps: {goes_on}");
+        stop(d, client);
+    }
+}
+
+/// A message is given up, and then somebody resumes check-ins. The host says so without the model,
+/// which answers nothing they asked before.
+#[test]
+fn what_the_host_says_itself_answers_no_earlier_message() {
+    let well = Arc::new(Mutex::new(false));
+    let w2 = well.clone();
+    let (runner, _) = model(move |_| {
+        if *w2.lock().unwrap() {
+            TurnReply::Text("Thursday works.".into())
+        } else {
+            unreachable_model()
+        }
+    });
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.outage_replay.backoff_ms = vec![5 * MINUTE];
+    });
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    over(&d, 20 * MINUTE);
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up");
+    send(&d, &client, &in_group("e2", "juno-ext", "/resume"));
+    assert_eq!(sent_to(&rec, GROUP).len(), 1, "the host says it resumed");
+    assert_eq!(
+        owed(&d),
+        [(GROUP.to_string(), 1)],
+        "and still owes the first"
+    );
+    *well.lock().unwrap() = true;
+    over(&d, HOUR);
+    assert_eq!(sent_to(&rec, GROUP)[1..], ["Thursday works."]);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
 /// The agent leaves the newest message. An older one that is given up after that is still tried.
 #[test]
 fn a_message_the_agent_left_does_not_hold_back_an_older_one() {

@@ -305,6 +305,12 @@ pub trait TurnRunner: Send + Sync {
         true
     }
 
+    /// Whether the turn for `key` would go on from what an earlier attempt saved, without being
+    /// shown its message again or what the host puts before it.
+    fn goes_on(&self, _session: &str, _key: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// A durable runner can confirm a prior send when a restart separated the turn's
     /// last model step from delivery of its receipt.
     fn already_sent(&self, _session: &str, _key: &str, _to: &ReplyTo) -> Result<bool, String> {

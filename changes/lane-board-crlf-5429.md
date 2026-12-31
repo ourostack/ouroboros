@@ -1,0 +1,1 @@
+Desk cards saved with Windows CRLF line endings now remain readable to the now board, just like LF cards. Live card watches, individual row details and parts with nobody linked stay visible, without rewriting the card or ticking any step.

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import * as fs from "node:fs"
 import * as http from "node:http"
+import * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import * as zlib from "node:zlib"
@@ -88,6 +89,25 @@ async function startGateway(options: Partial<CreditGatewayOptions> & { keysDir: 
 
 function post(gateway: CreditGatewayHandle, headers: Record<string, string> = { "x-api-key": MASTER }, body = '{"model":"m"}', urlPath = "/v1/messages?beta=true"): Promise<Response> {
   return fetch(`${gateway.url}${urlPath}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body })
+}
+
+/** A caller on a bare socket, so a test sees how its connection ended. It keeps its own side open until it ends it. */
+function rawCaller(gateway: CreditGatewayHandle): { socket: net.Socket; answer: Promise<string>; closed: Promise<void> } {
+  const socket = net.connect({ port: gateway.port, host: "127.0.0.1", allowHalfOpen: true })
+  cleanups.push(() => { socket.destroy() })
+  const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()))
+  const answer = new Promise<string>((resolve, reject) => {
+    let said = ""
+    socket.on("data", (chunk: Buffer) => { said += chunk.toString("utf8") })
+    socket.once("end", () => resolve(said))
+    socket.on("error", reject)
+  })
+  answer.catch(() => undefined)
+  return { socket, answer, closed }
+}
+
+function requestHead(method: string, key: string, bodyLength: number, urlPath = "/v1/messages"): string {
+  return `${method} ${urlPath} HTTP/1.1\r\nHost: gateway\r\nx-api-key: ${key}\r\nConnection: close\r\nContent-Length: ${bodyLength}\r\n\r\n`
 }
 
 afterEach(async () => {
@@ -349,6 +369,75 @@ describe("credit gateway server", () => {
     expect(response.status).toBe(413)
     expect((await response.json()).error.type).toBe("request_too_large")
     expect(stub.requests).toHaveLength(0)
+  })
+
+  it.each([
+    { status: 413, type: "request_too_large", key: MASTER },
+    { status: 401, type: "authentication_error", key: "wrong" },
+  ])("lets a caller refused with $status while still sending read the whole answer and a normal end", async ({ status, type, key }) => {
+    const stub = await startStub((_req, res) => res.end("{}"))
+    const { gateway } = await startGateway({ keysDir: makeKeysDir(), upstream: stub.url, maxRequestBytes: 16 })
+    const { socket, answer, closed } = rawCaller(gateway)
+    const half = Buffer.alloc(4 * 1024 * 1024, "x")
+    socket.write(requestHead("POST", key, half.length * 2))
+    socket.write(half)
+    const [head, body] = (await answer).split("\r\n\r\n")
+    expect(head).toMatch(new RegExp(`^HTTP/1\\.1 ${status} `))
+    expect(JSON.parse(body).error.type).toBe(type)
+    // The rest is taken too.
+    await new Promise<void>((resolve, reject) => {
+      socket.write(half, (error) => { if (error) reject(error) })
+      socket.end(() => resolve())
+    })
+    await closed
+    expect(stub.requests).toHaveLength(0)
+  })
+
+  it("doesn't pass on a request sent behind a refused one", async () => {
+    const stub = await startStub((_req, res) => res.end("{}"))
+    const { gateway } = await startGateway({ keysDir: makeKeysDir(), upstream: stub.url })
+    // The caller's own `close` comes as soon as its last bytes leave, before the gateway has read them.
+    const gatewayClosed = new Promise<void>((resolve) => {
+      gateway.server.once("connection", (accepted: net.Socket) => accepted.once("close", () => resolve()))
+    })
+    const { socket, answer } = rawCaller(gateway)
+    // Node reads nothing behind a request that says `Connection: close`.
+    socket.write(requestHead("POST", "wrong", 1).replace("Connection: close\r\n", ""))
+    expect(await answer).toMatch(/^HTTP\/1\.1 401 /)
+    // In one write with the end of the refused body, so the gateway reads both before it closes.
+    socket.write(`x${requestHead("GET", MASTER, 0, "/v1/models")}`)
+    await gatewayClosed
+    // A request passed on would reach the upstream before this later one.
+    const later = rawCaller(gateway)
+    later.socket.write(requestHead("GET", MASTER, 0, "/v1/later"))
+    expect(await later.answer).toMatch(/^HTTP\/1\.1 200 /)
+    expect(stub.requests.map((request) => request.url)).toEqual(["/v1/later"])
+  })
+
+  it("answers a refused HEAD request with its headers", async () => {
+    const { gateway } = await startGateway({ keysDir: makeKeysDir() })
+    const { socket, answer } = rawCaller(gateway)
+    socket.end(requestHead("HEAD", "wrong", 0))
+    expect(await answer).toMatch(/^HTTP\/1\.1 401 [^]*\r\n\r\n$/)
+  })
+
+  it("keeps the answer to a good request when a refused one is sent behind it", async () => {
+    const stub = await startStub((_req, res) => { setTimeout(() => res.end("good answer"), 100) })
+    const { gateway } = await startGateway({ keysDir: makeKeysDir(), upstream: stub.url })
+    const { socket, answer } = rawCaller(gateway)
+    socket.write(["one", "two"].map((name, i) => `GET /v1/${name} HTTP/1.1\r\nHost: gateway\r\nx-api-key: ${i === 0 ? MASTER : "wrong"}\r\n\r\n`).join(""))
+    expect(await answer).toMatch(/^HTTP\/1\.1 200 [^]*good answer[^]*HTTP\/1\.1 401 [^]*authentication_error/)
+  })
+
+  it("cuts off a refused caller that never stops sending", async () => {
+    const { gateway } = await startGateway({ keysDir: makeKeysDir(), maxRequestBytes: 16, refusedForMs: 100 })
+    const { socket, answer, closed } = rawCaller(gateway)
+    const chunk = Buffer.alloc(64 * 1024, "x")
+    const send = (): void => { if (!socket.destroyed) socket.write(chunk, () => setImmediate(send)) }
+    socket.write(requestHead("POST", MASTER, Number.MAX_SAFE_INTEGER))
+    send()
+    expect(await answer).toMatch(/^HTTP\/1\.1 413 /)
+    await closed
   })
 
   it("keeps serving when the state file cannot be written", async () => {

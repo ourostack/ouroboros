@@ -163,7 +163,7 @@ function oneLine(value: string): string {
  * Validates an ask_owner request. The question and choices are collapsed to single lines because they are archived as
  * frontmatter, and choices may not contain "|" because the archive joins them with " | ".
  */
-function parseAskOwner(question: unknown, choices: unknown): { ok: true; question: string; choices: string[] } | { ok: false; error: string } {
+function parseAskOwner(question: unknown, choices: unknown, why: unknown): { ok: true; question: string; choices: string[]; why: string } | { ok: false; error: string } {
   const cleanQuestion = typeof question === "string" ? oneLine(question) : ""
   if (!cleanQuestion) return { ok: false, error: "question is required for ask_owner: put the decision to the owner in plain words" }
   if (!Array.isArray(choices) || choices.length < ASK_OWNER_MIN_CHOICES || choices.length > ASK_OWNER_MAX_CHOICES) {
@@ -172,11 +172,11 @@ function parseAskOwner(question: unknown, choices: unknown): { ok: true; questio
   const cleanChoices = choices.map((choice) => typeof choice === "string" ? oneLine(choice) : "")
   if (cleanChoices.some((choice) => !choice)) return { ok: false, error: "every ask_owner choice must be a non-empty string" }
   if (cleanChoices.some((choice) => choice.includes("|"))) return { ok: false, error: 'ask_owner choices must not contain "|"' }
-  return { ok: true, question: cleanQuestion, choices: cleanChoices }
+  return { ok: true, question: cleanQuestion, choices: cleanChoices, why: typeof why === "string" ? oneLine(why) : "" }
 }
 
-function formatOwnerQuestion(question: string, choices: string[]): string {
-  return `${question}\n\n${choices.map((choice) => `- ${choice}`).join("\n")}`
+function formatOwnerQuestion(question: string, choices: string[], why: string): string {
+  return `${question}\n\n${why ? `${why}\n\n` : ""}${choices.map((choice) => `- ${choice}`).join("\n")}`
 }
 
 function failedAskOwner(agentName: string, name: string, error: unknown): string {
@@ -273,8 +273,8 @@ function delivered(alert: AwaitAlertResult | null): boolean {
  * when that path blocked or failed. When someone other than the owner filed the await, the text says whose request it is
  * about, and a non-A2A filer is also told that the owner was asked (the obligation stays open if that could not be said).
  */
-async function askOwnerTool(name: string, observation: string, question: unknown, choices: unknown, existing: AwaitFile, agentRoot: string, agentName: string): Promise<string> {
-  const parsed = parseAskOwner(question, choices)
+async function askOwnerTool(name: string, observation: string, question: unknown, choices: unknown, why: unknown, existing: AwaitFile, agentRoot: string, agentName: string): Promise<string> {
+  const parsed = parseAskOwner(question, choices, why)
   if (!parsed.ok) return JSON.stringify({ error: parsed.error, code: "invalid-ask-owner" })
   const inFlightKey = `${agentRoot}\0${name}`
   if (askOwnerInFlight.has(inFlightKey)) return JSON.stringify({ error: `await "${name}" is already being asked; wait for the owner's reply instead of asking again`, code: "ask-in-flight" })
@@ -292,7 +292,7 @@ async function askOwnerTool(name: string, observation: string, question: unknown
     }
     const isA2A = existing.filed_from === "a2a"
     const noticeId = `await:${name}:asked_owner:${String(existing.created_at)}`
-    const question = formatOwnerQuestion(parsed.question, parsed.choices)
+    const question = formatOwnerQuestion(parsed.question, parsed.choices, parsed.why)
     const ownerText = filer.isOwner ? question : askedOwnerText(question, filer.name ?? (isA2A ? "a connected agent" : "a friend"))
 
     let alert: AwaitAlertResult | null = null
@@ -604,7 +604,7 @@ async function resolveAwaitTool(args: Record<string, string>, ctx: ToolContext |
     return JSON.stringify({ error: "observation is required", code: "missing-observation" })
   }
 
-  if (verdict === "ask_owner") return askOwnerTool(name, observation, args.question, args.choices, existing, agentRoot, agentName)
+  if (verdict === "ask_owner") return askOwnerTool(name, observation, args.question, args.choices, args.why, existing, agentRoot, agentName)
 
   if (verdict === "no") {
     // Update runtime state via recordAwaitCheck-style write
@@ -946,6 +946,7 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
             message: { type: "string", description: "Only for yes: what I tell whoever asked, in plain words, sent as is" },
             question: { type: "string", description: "Only for ask_owner: the decision I need from my owner, in plain words." },
             choices: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 4, description: "Only for ask_owner: 2 to 4 short options the owner can pick from." },
+            why: { type: "string", description: "Only for ask_owner: what I already tried or looked at for this question, and what only my owner can give (taste, money or an approval), sent with it." },
           },
           required: ["name", "verdict", "observation"],
         },

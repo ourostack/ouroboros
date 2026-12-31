@@ -192,11 +192,7 @@ impl FakeCloud {
                     ),
                 );
             }
-            Ok(Incoming::Upgrade {
-                request,
-                mut stream,
-                leftover,
-            }) => {
+            Ok(Incoming::Upgrade { request, leftover }) => {
                 let model = request.query_param("model");
                 let bearer = request.header("Authorization");
                 let refusal = match (request.path(), request.header("api-key")) {
@@ -567,6 +563,96 @@ fn bridge_config(cloud: SocketAddr) -> BridgeConfig {
         ..ReconnectConfig::default()
     };
     cfg
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "child fixture, run by a_short_pause_preserves_the_call_and_its_model_connection"]
+fn paused_voice_subject() {
+    use crate::paused_process::{input, report};
+    let cloud = input().parse().unwrap();
+    let telemetry = Arc::new(MemorySink::default());
+    let bridge = Arc::new(TwilioRealtimeBridge::new(
+        bridge_config(cloud),
+        Arc::clone(&telemetry) as _,
+    ));
+    let (host, sense, _audio) = start_sense(bridge, Arc::clone(&telemetry));
+    report(sense.local_addr().unwrap());
+    assert_eq!(input(), "reply");
+    assert!(host.push(
+        method::OUTBOUND,
+        &outbound(&host, "CA-PAUSE", "pause-reply", "Still here."),
+        Some(1)
+    ));
+    assert_eq!(
+        recv_response(&host, 1, WAIT).unwrap()["external_message_id"],
+        "resp:pause-reply"
+    );
+    report("reply");
+    assert_eq!(input(), "closed");
+    assert!(wait_until(WAIT, || {
+        sense.handler().active_calls() == 0
+            && telemetry
+                .events()
+                .iter()
+                .any(|e| e.name == "call_ended" && e.attrs["reason"] == "stream_closed")
+    }));
+    report("closed");
+    assert_eq!(input(), "quit");
+    sense.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_short_pause_preserves_the_call_and_its_model_connection() {
+    use crate::paused_process::Subject;
+    let (cloud, addr) = FakeCloud::start();
+    let mut subject = Subject::start("media_plane::paused_voice_subject", &addr.to_string());
+    let listen = subject.receive().parse().unwrap();
+    let mut caller = dial_in(listen, "CA-PAUSE");
+    assert!(wait_until(WAIT, || cloud.sessions.load(Ordering::SeqCst) == 1));
+    for paused in [false, true] {
+        // A quiet read is more likely to be interrupted than one carrying audio continuously.
+        // Twelve 5 ms pauses exercise both independently scheduled polling loops (#5441).
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(20));
+            if paused {
+                subject.pause();
+            }
+            let before = cloud.frames_of("input_audio_buffer.append").len();
+            caller.send(&json!({"event": "media", "streamSid": "MZ1",
+                "media": {"payload": STANDARD.encode([0xff; 160])}}));
+            assert!(
+                wait_until(WAIT, || cloud.frames_of("input_audio_buffer.append").len()
+                    > before),
+                "caller audio stopped reaching the model (paused={paused})"
+            );
+            assert_eq!(
+                cloud.sessions.load(Ordering::SeqCst),
+                1,
+                "model reconnected"
+            );
+            assert_eq!(cloud.closed_sessions.load(Ordering::SeqCst), 0);
+        }
+    }
+    subject.send("reply");
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:pause-reply")));
+    assert_eq!(
+        of_event(&caller.heard, "media")[0]["media"]["payload"],
+        reply_audio(1)
+    );
+    assert_eq!(subject.receive(), "reply");
+    assert_eq!(cloud.sessions.load(Ordering::SeqCst), 1);
+    assert_eq!(cloud.closed_sessions.load(Ordering::SeqCst), 0);
+    caller.ws.close(None).unwrap();
+    let _ = caller.ws.flush();
+    subject.send("closed");
+    assert_eq!(subject.receive(), "closed");
+    assert!(wait_until(WAIT, || cloud
+        .closed_sessions
+        .load(Ordering::SeqCst)
+        == 1));
+    subject.finish();
 }
 
 fn start_sense(

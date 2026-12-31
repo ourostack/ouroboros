@@ -90,6 +90,27 @@ describe("ouro-version-manager", () => {
     })
   })
 
+  it("forgets a dangling previous link without changing one whose version is still installed", async () => {
+    const { getMissingPrevious, getPreviousVersion } = await import("../../../heart/versioning/ouro-version-manager")
+    const homeDir = writeInstalledRuntime("0.1.0-alpha.79", {})
+    const cliHome = path.join(homeDir, ".ouro-cli")
+    const versionDir = path.join(cliHome, "versions", "0.1.0-alpha.79")
+    const previousPath = path.join(cliHome, "previous")
+    expect(getMissingPrevious(homeDir)).toBeNull()
+    fs.symlinkSync(versionDir, previousPath)
+    expect(getMissingPrevious(homeDir)).toBeNull()
+    expect(getPreviousVersion({ homeDir })).toBe("0.1.0-alpha.79")
+
+    fs.rmSync(versionDir, { recursive: true })
+    const missing = getMissingPrevious(homeDir)
+    expect(missing?.version).toBe("0.1.0-alpha.79")
+    missing!.forget()
+
+    expect(fs.readdirSync(cliHome)).not.toContain("previous")
+    expect(getPreviousVersion({ homeDir })).toBeNull()
+    expect(getMissingPrevious(homeDir)).toBeNull()
+  })
+
   describe("buildChangelogCommand", () => {
     it("returns ouro changelog command when current and previous versions differ", async () => {
       const { buildChangelogCommand } = await import("../../../heart/versioning/ouro-version-manager")

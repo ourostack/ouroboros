@@ -16,6 +16,61 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(windows)]
+#[test]
+fn websocket_connection_ends_while_a_program_started_during_upgrade_is_running() {
+    use sense_voice::http::{HttpListener, HttpRequest, HttpResponse, HttpService};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+
+    struct Upgrade(mpsc::Sender<Child>);
+    impl HttpService for Upgrade {
+        fn request(&self, _: HttpRequest) -> HttpResponse {
+            panic!("expected a websocket upgrade");
+        }
+
+        fn upgrade(&self, _: HttpRequest, mut stream: TcpStream, _: Vec<u8>) {
+            stream.write_all(b"last voice bytes").unwrap();
+            let mut child = Command::new("cmd.exe")
+                .args(["/D", "/Q", "/C", "echo ready&set /p hold=&exit /b 0"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut ready = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut ready)
+                .unwrap();
+            assert_eq!(ready.trim(), "ready");
+            self.0.send(child).unwrap();
+        }
+    }
+
+    let (started, child) = mpsc::channel();
+    let server = HttpListener::start("127.0.0.1:0", 1024, Arc::new(Upgrade(started))).unwrap();
+    let mut peer = TcpStream::connect(server.local_addr()).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    peer.write_all(
+        b"GET /media-stream HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: test\r\n\r\n",
+    )
+    .unwrap();
+    let mut child = child.recv_timeout(Duration::from_secs(10)).unwrap();
+    let mut reply = Vec::new();
+    let ended = peer.read_to_end(&mut reply);
+    let still_running = child.try_wait().unwrap().is_none();
+    drop(child.stdin.take());
+    let status = child.wait().unwrap();
+    server.stop();
+
+    assert!(still_running, "the child exited before the EOF check");
+    assert!(status.success());
+    assert!(ended.is_ok(), "the child held the websocket: {ended:?}");
+    assert_eq!(reply, b"last voice bytes");
+}
+
 #[test]
 fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
     let audio_dir = tempfile::tempdir().unwrap();

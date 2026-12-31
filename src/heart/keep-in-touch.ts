@@ -29,6 +29,11 @@ export const KEEP_IN_TOUCH_MAX_HOLDS = 2
 /** Turn tools the person isn't waiting on: they end the turn, speak, think privately, load a door or report a fault. */
 const NOT_WORK = new Set(["settle", "observe", "rest", "speak", "ponder", "surface", "find_tools", "report_failure"])
 
+/** Whether a call is work a hold keeps back, rather than a turn tool that happened to be in the same batch. */
+export function isHeldWork(callName: string): boolean {
+  return !NOT_WORK.has(callName)
+}
+
 /**
  * Whether the channel's sense delivers `speak` mid-turn. The Friends package still marks iMessage `chatStyle: false`
  * from when its adapter took one reply per turn; since the adapter records each mid-turn send durably, it speaks too.

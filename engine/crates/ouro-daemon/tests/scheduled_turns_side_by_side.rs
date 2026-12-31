@@ -74,7 +74,7 @@ impl ModelExecutor for HoldsLong {
         // Without the harness's evidence in front, which may name other tasks.
         let evidence = user.and_then(turn_context_of).unwrap_or_default();
         let asked = text.strip_prefix(evidence).unwrap_or(&text);
-        let task = ["long", "next", "boom"]
+        let task = ["long", "next", "next-task", "boom", "heartbeat"]
             .into_iter()
             .find(|id| !asked.starts_with("/tool") && asked.contains(&format!("Run {id}.")))
             .unwrap_or("other");
@@ -87,7 +87,7 @@ impl ModelExecutor for HoldsLong {
             drop(turns);
             panic!("boom went off");
         }
-        if task == "long" {
+        if task == "long" || task == "heartbeat" {
             // Longer than a test waits, and not forever: one that panics must still end.
             turns = self
                 .changed
@@ -112,6 +112,10 @@ struct World {
 
 impl World {
     fn new() -> Self {
+        Self::with_clock(Arc::new(ouro_core::SystemClock))
+    }
+
+    fn with_clock(clock: Arc<dyn ouro_core::Clock>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("busy.ouro");
         std::fs::create_dir_all(root.join("psyche")).unwrap();
@@ -124,7 +128,7 @@ impl World {
             "senses": {"cli": {"enabled": true}},
         });
         std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
-        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
         let store = daemon.arc_store().unwrap();
         Self {
             _dir: dir,
@@ -161,6 +165,7 @@ impl World {
             created_at_ms: Some(at),
             trust: Some("friend".into()),
             machine_id: None,
+            peer_warnings: Default::default(),
         };
         self.store.create_scheduled_task(&task).unwrap();
     }
@@ -243,6 +248,51 @@ impl World {
 }
 
 #[test]
+fn background_habits_and_the_heartbeat_followup_share_the_pass_limit() {
+    for (limit, another_habit, expects_fix) in
+        [(1, false, false), (2, false, true), (2, true, false)]
+    {
+        let w = World::new();
+        w.habit("heartbeat");
+        if another_habit {
+            w.habit("next");
+        }
+        std::fs::create_dir_all(w.root.join("desk/_friction")).unwrap();
+        std::fs::write(
+            w.root.join("desk/_friction/send.json"),
+            r#"{"fingerprint":"send","occurrences":3}"#,
+        )
+        .unwrap();
+        let config = SchedulerConfig {
+            tick_interval: Duration::from_secs(60 * 60),
+            max_runs_per_tick: limit,
+            ..SchedulerConfig::default()
+        };
+        let handle = BackgroundScheduler::new(w.daemon.clone(), w.model.clone(), config).spawn();
+        let heartbeat_started = w.model.sees("heartbeat started");
+        let next_finished = !another_habit || (heartbeat_started && w.model.sees("next ended"));
+        let held = w.model.seen();
+        w.model.let_go();
+        drop(handle);
+        assert!(heartbeat_started, "{held:?}");
+        assert!(
+            next_finished,
+            "another due habit waited for heartbeat: {held:?}"
+        );
+        assert!(!held.contains(&"heartbeat ended".to_string()), "{held:?}");
+        let receipts = w.store.list_habit_receipts(None).unwrap();
+        assert!(
+            receipts.iter().all(|r| r.outcome == "completed"),
+            "{receipts:?}"
+        );
+        assert_eq!(w.runs("heartbeat").len(), 1);
+        assert_eq!(w.runs("next").len(), usize::from(another_habit));
+        assert_eq!(w.runs("body-fix").len(), usize::from(expects_fix));
+        assert!(receipts.len() <= limit, "{receipts:?}");
+    }
+}
+
+#[test]
 fn a_task_that_comes_due_during_a_long_turn_starts_beside_it() {
     let w = World::new();
     let handle = w.start_with_long_going(TICK);
@@ -283,6 +333,137 @@ fn two_tasks_due_at_once_start_together_without_waiting_for_the_next_tick() {
     w.due("next", 0);
     let handle = w.start_with_long_going(SchedulerConfig::default().tick_interval);
     w.next_starts_beside_long(handle, "next");
+}
+
+#[test]
+fn two_due_habits_start_together_and_neither_runs_beside_itself() {
+    let w = World::new();
+    w.habit("long");
+    w.habit("next");
+    let handle = w.scheduler().spawn();
+    let long_started = w.model.sees("long started");
+    let next_finished = w.model.sees("next ended");
+    std::thread::sleep(TICK * 5);
+    let held = w.model.seen();
+    w.model.let_go();
+    drop(handle);
+    assert!(long_started && next_finished, "{held:?}");
+    assert!(!held.contains(&"long ended".into()), "{held:?}");
+    assert_eq!(
+        held.iter().filter(|s| *s == "long started").count(),
+        1,
+        "{held:?}"
+    );
+    assert_eq!(w.runs("long").len(), 1);
+    assert_eq!(w.runs("next").len(), 1);
+}
+
+#[test]
+fn a_habit_added_during_a_long_habit_starts_before_the_long_one_ends() {
+    let w = World::new();
+    w.habit("long");
+    let handle = w.scheduler().spawn();
+    let started = w.model.sees("long started");
+    w.habit("next");
+    let progressed = w.model.sees("next ended");
+    let held = w.model.seen();
+    w.model.let_go();
+    drop(handle);
+    assert!(started && progressed, "{held:?}");
+    assert!(!held.contains(&"long ended".into()), "{held:?}");
+    assert_eq!(w.runs("long").len(), 1);
+    assert_eq!(w.runs("next").len(), 1);
+}
+
+#[test]
+fn an_already_loaded_habit_and_a_task_become_due_during_a_long_habit() {
+    let now = ouro_arc::parse_iso8601_utc_ms("2026-12-10T08:30:00Z").unwrap();
+    let clock = Arc::new(ouro_core::ManualClock::new(now));
+    let w = World::with_clock(clock.clone());
+    w.habit("long");
+    w.habit("next");
+    std::fs::write(
+        w.root.join("habits/next.md"),
+        "---\ncadence: 1h\nlastRun: 2026-12-10T08:00:00Z\n---\nRun next.\n",
+    )
+    .unwrap();
+    let handle = w.scheduler().spawn();
+    let started = w.model.sees("long started");
+    let before_due = w.model.seen();
+    clock.advance(31 * 60_000);
+    w.due("next-task", 0);
+    w.model.sees("next ended");
+    w.model.sees("next-task ended");
+    let until = Instant::now() + PATIENCE;
+    while (w.runs("next").is_empty()
+        || w.runs("next-task").is_empty()
+        || w.status("next-task") != "completed")
+        && Instant::now() < until
+    {
+        std::thread::sleep(TICK);
+    }
+    let held = w.model.seen();
+    let completed = w.status("next-task");
+    let habit_runs = w.store.list_habit_receipts(Some("next")).unwrap();
+    let task_runs = w.store.list_habit_receipts(Some("next-task")).unwrap();
+    w.model.let_go();
+    drop(handle);
+    assert!(
+        started
+            && !before_due.contains(&"next started".into())
+            && !before_due.contains(&"next-task started".into()),
+        "{before_due:?}"
+    );
+    assert_eq!(completed, "completed", "{held:?}");
+    assert!(!held.contains(&"long ended".into()), "{held:?}");
+    assert_eq!(
+        held.iter().filter(|s| *s == "next started").count(),
+        1,
+        "{held:?}"
+    );
+    assert_eq!(
+        held.iter().filter(|s| *s == "next-task started").count(),
+        1,
+        "{held:?}"
+    );
+    for (runs, kind) in [(&habit_runs, "habit"), (&task_runs, "scheduled_task")] {
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(runs[0].kind, kind, "{runs:?}");
+        assert_eq!(runs[0].outcome, "completed", "{runs:?}");
+    }
+    assert_ne!(habit_runs[0].id, task_runs[0].id);
+    assert_eq!(w.runs("long").len(), 1);
+    assert_eq!(w.runs("next").len(), 1);
+    assert_eq!(w.runs("next-task").len(), 1);
+}
+
+#[test]
+fn a_task_receipt_cannot_postpone_a_due_habit_with_the_same_id() {
+    let clock = Arc::new(ouro_core::ManualClock::new(
+        ouro_arc::parse_iso8601_utc_ms("2026-12-10T09:01:00Z").unwrap(),
+    ));
+    let w = World::with_clock(clock);
+    w.habit("next");
+    std::fs::write(
+        w.root.join("habits/next.md"),
+        "---\ncadence: 1h\nlastRun: 2026-12-10T08:00:00Z\n---\nRun next.\n",
+    )
+    .unwrap();
+    w.due("next", 0);
+    let report = w.scheduler().tick();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.tasks_ran, ["next"]);
+    assert_eq!(report.habits_ran, ["next"]);
+    let mut receipts = w.store.list_habit_receipts(Some("next")).unwrap();
+    receipts.sort_by(|a, b| a.kind.cmp(&b.kind));
+    assert_eq!(receipts.len(), 2, "{receipts:?}");
+    assert_eq!(receipts[0].kind, "habit");
+    assert_eq!(receipts[1].kind, "scheduled_task");
+    assert!(
+        receipts.iter().all(|r| r.outcome == "completed"),
+        "{receipts:?}"
+    );
+    assert_ne!(receipts[0].id, receipts[1].id);
 }
 
 #[test]

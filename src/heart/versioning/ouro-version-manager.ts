@@ -96,7 +96,7 @@ export function getMissingPrevious(homeDir?: string): { version: string; forget:
   return {
     version,
     forget: () => {
-      fs.rmSync(path.join(cliHome, "previous"), { force: true })
+      fs.unlinkSync(path.join(cliHome, "previous"))
       emitNervesEvent({ component: "daemon", event: "daemon.cli_missing_previous_forgotten", message: "removed the link to a previous version that is no longer installed", meta: { version } })
     },
   }

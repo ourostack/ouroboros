@@ -92,6 +92,7 @@ describe("approval cards go to the primary agent over A2A first", () => {
     expect(slugger.heard).toHaveLength(1)
     expect(slugger.heard[0]).toContain("critical: yes")
     expect(slugger.heard[0]).toContain("Restart calibre-web?\n\nOptions: Approve, Deny. The buttons are on the card in the Caretaker's Telegram chat.")
+    expect(slugger.heard[0]).toContain("why only Ada: it needs an approval, which only Ada can give")
     expect(slugger.heard[0]).toMatch(/dedupe key: sample-approval-c4d7bee81059802e-prompt$/u)
     expect(slugger.heard[0]).not.toContain("restart-1")
     expect(telegram.cards()).toEqual([expect.objectContaining({ chat_id: "42", text: "Restart calibre-web?", disable_notification: true })])

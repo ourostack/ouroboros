@@ -163,9 +163,15 @@ export async function startV2Chat(agent: string, bundleRoot: string, lookup: Our
   return await runInTerminal(binary, ["chat", "--bundle", bundleRoot])
 }
 
-/** `ouro-v2 auth` arguments: take the credential from stdin, or from the agent's vault. `ouro` itself takes neither flag. */
-export function v2AuthArgs(provider: string, from: "stdin" | "vault"): string[] {
-  return ["--provider", provider, from === "vault" ? "--from-vault" : "--credential-stdin"]
+/**
+ * `ouro-v2 auth` arguments: take the credential from stdin, or from the agent's vault. `ouro` itself takes neither flag.
+ * Without "new-in-vault", ouro-v2 keeps an API key of its own that differs from the vault's, and says so.
+ */
+export function v2AuthArgs(provider: string, from: "stdin" | "vault" | "new-in-vault"): string[] {
+  if (from === "stdin") return ["--provider", provider, "--credential-stdin"]
+  // An older ouro-v2 knows no --replace, and Copilot's sign-in needs none.
+  const replace = from === "new-in-vault" && provider !== "github-copilot" ? ["--replace"] : []
+  return ["--provider", provider, "--from-vault", ...replace]
 }
 
 /**

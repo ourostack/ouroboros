@@ -1,5 +1,6 @@
 //! Typed errors. Corrupt data and conflicts always surface; nothing is swallowed.
 
+use rusqlite::ErrorCode;
 use std::path::PathBuf;
 
 #[derive(Debug, thiserror::Error)]
@@ -53,13 +54,39 @@ impl ArcError {
     /// Another process held the database for too long; the next try may find it free.
     pub fn is_busy(&self) -> bool {
         matches!(
-            self,
-            Self::Sqlite(rusqlite::Error::SqliteFailure(inner, _))
-                if matches!(
-                    inner.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                )
+            self.sqlite_code(),
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
         )
+    }
+
+    /// The file is there, and SQLite can't read it as a database.
+    pub fn is_damaged(&self) -> bool {
+        matches!(
+            self.sqlite_code(),
+            Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+        )
+    }
+
+    /// The system wouldn't let this user open, read or write the file.
+    pub fn is_out_of_reach(&self) -> bool {
+        matches!(self, Self::Io { .. })
+            || matches!(
+                self.sqlite_code(),
+                Some(
+                    ErrorCode::CannotOpen
+                        | ErrorCode::PermissionDenied
+                        | ErrorCode::ReadOnly
+                        | ErrorCode::DiskFull
+                        | ErrorCode::SystemIoFailure
+                )
+            )
+    }
+
+    fn sqlite_code(&self) -> Option<ErrorCode> {
+        match self {
+            Self::Sqlite(e) => e.sqlite_error_code(),
+            _ => None,
+        }
     }
 }
 

@@ -2023,6 +2023,228 @@ fn up_says_why_a_daemon_ended_while_starting() {
     assert_eq!(std::fs::read_to_string(&taken).unwrap(), "kept");
 }
 
+/// `up` in the background, as a person runs it, and the problem and fix it gives.
+fn failed_up(root: &Path, extra: &[&str]) -> (String, String) {
+    let up = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["up", "--synthetic", "--json", "--bundle"])
+        .arg(root)
+        .args(extra)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!up.status.success());
+    let v: Value = serde_json::from_slice(&up.stdout).unwrap();
+    println!("{}\n  Fix: {}", v["error"]["problem"], v["error"]["fix"]);
+    let said = |key: &str| v["error"][key].as_str().unwrap().to_string();
+    (said("problem"), said("fix"))
+}
+
+#[test]
+fn up_suggests_another_address_only_when_the_address_is_the_problem() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "anthropic");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
+    for addr in [addr.as_str(), "0.0.0.0:0", "no-such-name"] {
+        let (problem, fix) = failed_up(&root, &["--addr", addr]);
+        assert!(problem.contains(addr), "{problem}");
+        assert!(fix.contains("leave out `--addr`"), "{fix}");
+    }
+}
+
+/// Runs the command `fix` gives that starts with `start`, and says whether it succeeded.
+fn follow(fix: &str, start: &str) -> bool {
+    let command = fix
+        .split('`')
+        .find(|said| said.starts_with(start))
+        .unwrap_or_else(|| panic!("no `{start}` in: {fix}"));
+    let args = command
+        .split(' ')
+        .skip(1)
+        .map(|word| word.trim_matches(['\'', '"']));
+    let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    println!(
+        "{command}: {}\n{}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.status.success()
+}
+
+/// Moves the database and every file named for it into a new folder, as the fix says to.
+fn move_database(db: &Path, kept: &Path) {
+    std::fs::create_dir(kept).unwrap();
+    for entry in std::fs::read_dir(db.parent().unwrap()).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        if name == "ouro.db" || name.starts_with("ouro.db-") {
+            // Windows refuses while a daemon that was just told to stop still has the file. 10
+            // seconds: a guess by butler-sanctuary on 2026-12-29 (#5025), far above what one takes.
+            let until = Instant::now() + Duration::from_secs(10);
+            while let Err(e) = std::fs::rename(entry.path(), kept.join(&name)) {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    break; // SQLite removes its `-wal` and `-shm` as it closes.
+                }
+                assert!(cfg!(windows) && Instant::now() < until, "{name}: {e}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn start_and_stop(root: &Path) {
+    for args in [
+        &["up", "--synthetic", "--bundle"][..],
+        &["down", "--bundle"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(args)
+            .arg(root)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+fn made_up_rows(db: &Path) -> i64 {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row("SELECT count(*) FROM made_up", [], |row| row.get(0))
+        .unwrap()
+}
+
+/// A database whose newest row is only in its `-wal`: the bytes of both files.
+fn database_with_a_wal(db: &Path) -> (Vec<u8>, Vec<u8>) {
+    let live = rusqlite::Connection::open(db).unwrap();
+    live.execute_batch(
+        "PRAGMA journal_mode=WAL; CREATE TABLE made_up(x); INSERT INTO made_up VALUES(1);
+         PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;
+         INSERT INTO made_up VALUES(2);",
+    )
+    .unwrap();
+    let read = |name: &str| std::fs::read(db.with_file_name(name)).unwrap();
+    let files = (read("ouro.db"), read("ouro.db-wal"));
+    assert!(!files.1.is_empty());
+    files
+}
+
+#[test]
+fn a_folder_where_the_database_goes_is_replaced_by_a_backup_and_nothing_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "anthropic");
+    let b = root.to_str().unwrap();
+    let db = ouro_arc::bundle_db_path(&root);
+    drop(ouro_arc::ArcStore::open_bundle(&root).unwrap());
+    let made = json_of(&call(&["backup", "--bundle", b, "--json"]));
+    let backup = PathBuf::from(made["data"]["path"].as_str().unwrap());
+    let (_, wal) = database_with_a_wal(&db);
+    // The old database went somewhere else, and left its latest changes behind.
+    move_database(&db, &dir.path().join("gone"));
+    std::fs::create_dir(&db).unwrap();
+    std::fs::write(db.join("inside"), "kept").unwrap();
+    std::fs::write(db.with_file_name("ouro.db-wal"), &wal).unwrap();
+
+    let (problem, fix) = failed_up(&root, &[]);
+    assert!(
+        problem.contains("unable to open database file"),
+        "{problem}"
+    );
+    assert!(fix.contains("is a folder"), "{fix}");
+    assert!(follow(&fix, "ouro-v2 down"));
+    let kept = dir.path().join("kept");
+    move_database(&db, &kept);
+    assert!(follow(&fix, "ouro-v2 backup verify"));
+    std::fs::copy(&backup, &db).unwrap();
+    start_and_stop(&root);
+    assert!(follow(&fix, "ouro-v2 backup --bundle"), "it is intact");
+    assert_eq!(std::fs::read(kept.join("ouro.db/inside")).unwrap(), b"kept");
+    assert_eq!(std::fs::read(kept.join("ouro.db-wal")).unwrap(), wal);
+}
+
+#[test]
+fn an_unreadable_database_is_replaced_by_the_newest_good_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "anthropic");
+    let b = root.to_str().unwrap();
+    let db = ouro_arc::bundle_db_path(&root);
+    drop(ouro_arc::ArcStore::open_bundle(&root).unwrap());
+    let (main, wal) = database_with_a_wal(&db);
+    let made = json_of(&call(&["backup", "--bundle", b, "--json"]));
+    let good = PathBuf::from(made["data"]["path"].as_str().unwrap());
+    let bad = good.with_file_name("ouro-29990101T000000.000Z.db");
+    std::fs::write(&bad, "").unwrap();
+    move_database(&db, &dir.path().join("first"));
+    std::fs::write(&db, "not a database").unwrap();
+
+    let (problem, fix) = failed_up(&root, &[]);
+    assert!(problem.contains("file is not a database"), "{problem}");
+    assert_eq!(std::fs::read(&db).unwrap(), b"not a database");
+    assert!(follow(&fix, "ouro-v2 down"));
+    let kept = dir.path().join("kept");
+    move_database(&db, &kept);
+    assert_eq!(
+        std::fs::read(kept.join("ouro.db")).unwrap(),
+        b"not a database"
+    );
+    assert!(!follow(&fix, "ouro-v2 backup verify"), "the newest is bad");
+    assert!(follow(&fix, "ouro-v2 backup list"));
+    std::fs::copy(&good, &db).unwrap();
+    start_and_stop(&root);
+    assert_eq!(made_up_rows(&db), 2);
+
+    // No backup, so the copy comes from elsewhere: a damaged one is caught, and a good one in
+    // two files loses nothing.
+    std::fs::rename(good.parent().unwrap(), dir.path().join("backups")).unwrap();
+    move_database(&db, &dir.path().join("second"));
+    std::fs::write(&db, "not a database").unwrap();
+    let (_, fix) = failed_up(&root, &[]);
+    assert!(fix.contains("There's no backup"), "{fix}");
+    assert!(follow(&fix, "ouro-v2 down"));
+    move_database(&db, &dir.path().join("third"));
+    let mut damaged = main.clone();
+    damaged[100..600].fill(0x5A);
+    std::fs::write(&db, damaged).unwrap();
+    assert!(!follow(&fix, "ouro-v2 backup --bundle"), "it is damaged");
+    assert!(fix.contains("move that copy's files out again"), "{fix}");
+    move_database(&db, &dir.path().join("fourth"));
+    std::fs::write(&db, main).unwrap();
+    std::fs::write(db.with_file_name("ouro.db-wal"), wal).unwrap();
+    assert!(follow(&fix, "ouro-v2 backup --bundle"));
+    start_and_stop(&root);
+    assert_eq!(made_up_rows(&db), 2);
+}
+
+#[test]
+fn up_keeps_a_newer_database_and_one_that_may_be_fine() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "anthropic");
+    let db = ouro_arc::bundle_db_path(&root);
+    drop(ouro_arc::ArcStore::open_bundle(&root).unwrap());
+    let change = |sql: &str| {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    };
+    change("DROP TABLE turn_attempts;");
+    let (_, fix) = failed_up(&root, &[]);
+    assert!(fix.contains("it may be fine"), "{fix}");
+    change("PRAGMA user_version=999;");
+    let (_, fix) = failed_up(&root, &[]);
+    assert!(fix.contains("ouro-v2 update"), "{fix}");
+}
+
 #[test]
 fn a_daemon_that_cannot_open_its_bundle_leaves_its_reason() {
     let dir = tempfile::tempdir().unwrap();

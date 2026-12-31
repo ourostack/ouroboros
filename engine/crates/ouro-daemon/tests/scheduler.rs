@@ -465,6 +465,7 @@ fn inner_lane_falls_back_to_outward_when_inner_is_unconfigured() {
             created_at_ms: Some(t0),
             trust: Some("family".into()),
             machine_id: None,
+            peer_warnings: Default::default(),
         })
         .unwrap();
 
@@ -512,6 +513,7 @@ fn paused_flag_suppresses_all_runs_until_unpaused() {
             created_at_ms: Some(t0),
             trust: Some("family".into()),
             machine_id: None,
+            peer_warnings: Default::default(),
         })
         .unwrap();
 
@@ -557,6 +559,7 @@ fn due_task(id: &str, at: u64, one_shot: bool) -> ScheduledTask {
         created_at_ms: Some(at),
         trust: Some("friend".into()),
         machine_id: None,
+        peer_warnings: Default::default(),
     }
 }
 
@@ -752,6 +755,7 @@ fn a_recurring_task_runs_while_the_chat_that_made_it_is_busy_and_only_its_own_se
             created_at_ms: Some(t0),
             trust: Some("family".into()),
             machine_id: None,
+            peer_warnings: Default::default(),
         })
         .unwrap();
 
@@ -1542,6 +1546,7 @@ fn control_server_autostarts_background_scheduler_and_stops_cleanly_on_drop() {
             created_at_ms: Some(t0),
             trust: Some("family".into()),
             machine_id: None,
+            peer_warnings: Default::default(),
         })
         .unwrap();
 
@@ -1644,6 +1649,7 @@ fn a_scheduled_task_into_a_chat_sees_the_recent_exchange_there() {
                 created_at_ms: Some(t0),
                 trust: Some("family".into()),
                 machine_id: None,
+                peer_warnings: Default::default(),
             })
             .unwrap();
     }
@@ -2507,6 +2513,24 @@ impl ouro_sense_host::runner::TurnRunner for GettingReady {
     }
 }
 
+/// Runs its hook each time a turn asks whether its model is ready.
+struct AsksFirst(RecordingModel, Box<dyn Fn() + Send + Sync>);
+
+impl ModelExecutor for AsksFirst {
+    fn not_yet(&self) -> Option<ouro_core::exec::NotYet> {
+        self.1();
+        None
+    }
+
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        self.0.complete(request, cancel)
+    }
+}
+
 /// Takes nothing: these turns say nothing to anyone.
 struct Deaf;
 
@@ -2577,7 +2601,7 @@ fn background_turns_let_a_persons_turn_get_ready_first() {
             began,
             done: Mutex::new(done),
         }),
-        clock,
+        clock: clock.clone(),
         telemetry: Arc::new(ouro_core::telemetry::MemorySink::default()),
     });
     daemon.attach_sense_host(host.clone());
@@ -2613,6 +2637,28 @@ fn background_turns_let_a_persons_turn_get_ready_first() {
     assert_eq!(beside.habits_ran, ["new"], "{beside:?}");
     assert_eq!(status("soon"), "active");
 
+    // `look`, due at noon, waits on purpose. Doctor says it is late only once it would have
+    // started all the same, in this process or in one that reads this one's status.
+    let live = daemon.status().unwrap();
+    assert_eq!(live["habits_after_person"], json!(["look"]));
+    for (after_ms, late) in [(5 * 60_000 + 30_000, false), (5 * 60_000 + 30_001, true)] {
+        let at = Arc::new(ManualClock::new(now + after_ms));
+        let other = Daemon::open(&root).unwrap().with_clock(at);
+        let report = other.doctor_with_status(Some(&live));
+        let named = (report["diagnostics"].as_array().unwrap().iter()).any(|d| {
+            d["code"] == "habit_late" && d["message"].as_str().unwrap().contains("`look`")
+        });
+        assert_eq!(named, late, "{after_ms}: {report}");
+    }
+
+    // Held for a minute, it isn't late in this process either.
+    clock.advance(60_000);
+    let named = |report: Value| {
+        (report["diagnostics"].as_array().unwrap().iter())
+            .any(|d| d["code"] == "habit_late" && d["message"].as_str().unwrap().contains("`look`"))
+    };
+    assert!(!named(daemon.doctor()));
+
     // It has asked its model, so nothing more is held back though it still runs. The task that
     // waited starts then, long before the next tick.
     drop(scheduler);
@@ -2627,9 +2673,27 @@ fn background_turns_let_a_persons_turn_get_ready_first() {
             std::thread::sleep(Duration::from_millis(50));
         }
     };
+    let on_its_way = Arc::new(Mutex::new(Vec::new()));
+    let (seen, about) = (Arc::clone(&on_its_way), Arc::downgrade(&daemon));
+    let asks_doctor = move || {
+        let Some(daemon) = about.upgrade() else {
+            return;
+        };
+        // Only while `look` is on its way: let go, and its turn not started.
+        let mut status = daemon.status().unwrap();
+        // This scheduler's hour between looks would excuse anything.
+        status["scheduler_tick_ms"] = json!(30_000);
+        let started = format!("{}", status["active_turns"]).contains("habit:look");
+        if status["habit_workers"].get("look").is_some() && !started {
+            let report = daemon.doctor_with_status(Some(&status));
+            seen.lock().unwrap().push(report);
+        }
+    };
+    let model: Arc<dyn ModelExecutor> =
+        Arc::new(AsksFirst(RecordingModel::new(), Box::new(asks_doctor)));
     let running = BackgroundScheduler::new(
         Arc::clone(&daemon),
-        Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
+        Arc::clone(&model),
         SchedulerConfig {
             tick_interval: Duration::from_secs(3600),
             run_on_start: true,
@@ -2643,13 +2707,13 @@ fn background_turns_let_a_persons_turn_get_ready_first() {
     finishes("soon");
     drop(running);
     // Either scheduler may have been the one to run the habit.
-    BackgroundScheduler::new(
-        Arc::clone(&daemon),
-        Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
-        SchedulerConfig::default(),
-    )
-    .tick();
+    BackgroundScheduler::new(Arc::clone(&daemon), model, SchedulerConfig::default()).tick();
     assert_eq!(store.list_habit_receipts(Some("look")).unwrap().len(), 1);
+    let reports = on_its_way.lock().unwrap().split_off(0);
+    assert!(!reports.is_empty(), "nobody asked before its turn started");
+    for report in reports {
+        assert!(!named(report.clone()), "{report}");
+    }
     let_go.send(()).unwrap();
     assert!(host.wait_idle(Duration::from_secs(30)));
     sense.shutdown();

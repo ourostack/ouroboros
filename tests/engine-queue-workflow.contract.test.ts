@@ -114,6 +114,11 @@ describe("what the merge queue tests of the engine", () => {
   })
 })
 
+it("compares the advisories of a run by hand with main and with where its branch left it", () => {
+  mkdirSync(checkout)
+  expect(runStep("rust-v2.yml", "Detect engine changes", { EVENT_NAME: "workflow_dispatch", COMMIT_SHA: "abc" })).toBe("engine=true\nbase=main...abc")
+})
+
 describe("waiting for the engine tests ahead", () => {
   // The queue is main <- engine <- docs <- near <- this entry. Each answer is what GitHub gives to one ask, and the last one
   // repeats. "refused" is a failed call, "hangs" one that never ends and "none" no runs. Only the commits the step names are

@@ -50,6 +50,7 @@ jobs:
         working-directory: .
     outputs:
       engine: ${{ steps.wait.outputs.engine || steps.detect.outputs.engine }}
+      base: ${{ steps.detect.outputs.base }}
     steps:
       # A download from GitHub sometimes hangs until the job's time limit. Stop it, and download again.
       - name: Checkout
@@ -88,18 +89,20 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
           WATCH_PATTERN: '^(engine/|\.github/workflows/rust-v2\.yml$)'
         run: |
+          BASE=""
+          TARGET=""
           emit() {
             echo "engine=$1" >> "$GITHUB_OUTPUT"
+            echo "base=$BASE" >> "$GITHUB_OUTPUT"
             echo "rust-v2 changes: engine=$1 ($2)"
             exit 0
           }
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            # Main as it is now and as it was where the branch left it: neither's advisories are the branch's to fix.
+            BASE="main...$COMMIT_SHA"
             emit "true" "workflow_dispatch always runs"
           fi
-
-          BASE=""
-          TARGET=""
 
           case "$EVENT_NAME" in
             pull_request)
@@ -416,8 +419,8 @@ jobs:
         run: python3 -u tools/test_v2_install.py -v
 
   # RustSec advisories against engine/Cargo.lock. cargo-audit reads the lockfile alone, so this
-  # job builds nothing and runs in seconds. It fails on any vulnerability not ignored below and
-  # prints yanked crates as warnings.
+  # job builds nothing and runs in seconds. It fails for a vulnerability the change adds, names the
+  # ones the base already has, and prints yanked crates as warnings.
   audit:
     name: rustsec advisories
     needs: changes
@@ -426,9 +429,6 @@ jobs:
     timeout-minutes: 3
     defaults:
       run:
-        # cargo-audit runs `cargo --version` to read the crates.io index for yanked crates. From
-        # the repository root that is the runner's cargo; under engine/ it would first install
-        # the toolchain engine/rust-toolchain.toml pins.
         working-directory: .
     steps:
       - name: Checkout
@@ -437,14 +437,20 @@ jobs:
         continue-on-error: true
         uses: actions/checkout@v6
         with:
-          sparse-checkout: engine/Cargo.lock
+          sparse-checkout: |
+            /engine/Cargo.lock
+            /engine/.cargo/
+            /engine/tools/
           sparse-checkout-cone-mode: false
       - name: Checkout again after a hang
         if: steps.checkout.outcome == 'failure'
         timeout-minutes: 1
         uses: actions/checkout@v6
         with:
-          sparse-checkout: engine/Cargo.lock
+          sparse-checkout: |
+            /engine/Cargo.lock
+            /engine/.cargo/
+            /engine/tools/
           sparse-checkout-cone-mode: false
 
       # The release binary, pinned by its SHA-256: about a second to fetch, where building it
@@ -463,42 +469,19 @@ jobs:
           tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP" "$name/cargo-audit"
           echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
 
-      # Each ignored advisory needs a change beyond the lockfile; the pull request that makes it
-      # deletes its line here.
-      # RUSTSEC-2026-0459: libsqlite3-sys 0.35 bundles SQLite before 3.54.0. Fixed in 0.39, which
-      #   comes with rusqlite 0.41 (the workspace `rusqlite` in engine/Cargo.toml).
-      # RUSTSEC-2026-0620: curve25519-dalek 4.1 builds its AVX-512 backend only on nightly, and
-      #   engine/rust-toolchain.toml pins stable. Fixed in 5.1, which needs new ed25519-dalek and
-      #   x25519-dalek majors (sense-a2a).
+      - name: Test how it tells an added advisory from one the base has
+        run: python3 engine/tools/test_audit_lock.py
+
       - name: Audit engine/Cargo.lock
-        run: |
-          # cargo-audit has no limit on a whole fetch, and exits 1 both for a failed one and for a
-          # vulnerability, so only its words tell which to try again.
-          # 30 s: an agent 2026-12-28, #4484, six times the slowest of 11 usual runs (2 to 5 s); measured.
-          audit_seconds=30
-          log="$RUNNER_TEMP/audit.log"
-          yanked=()
-          for attempt in 1 2 3; do
-            status=0
-            # Each try gets its own database: one cut off partway can leave a lock behind.
-            timeout --kill-after=5 "$audit_seconds" cargo-audit audit --file engine/Cargo.lock "${yanked[@]}" \
-              --db "$RUNNER_TEMP/advisory-db-$attempt" \
-              --ignore RUSTSEC-2026-0459 \
-              --ignore RUSTSEC-2026-0620 > "$log" 2>&1 || status=$?
-            cat "$log"
-            # 124 and 137 mean timeout stopped it.
-            if [ "$status" -ne 124 ] && [ "$status" -ne 137 ] && ! grep -q "couldn't fetch advisory database" "$log"; then
-              exit "$status"
-            fi
-            echo "::warning::Audit try $attempt couldn't fetch what it needs within $audit_seconds seconds."
-            # Past the database, only crates.io can hold it up, and yanked crates are just warnings.
-            if grep -q "Loaded .* security advisories" "$log"; then
-              yanked=(--no-yanked)
-              echo "::warning::crates.io is slow, so this audit skips the check for yanked crates."
-            fi
-          done
-          echo "::error::The audit couldn't fetch what it needs in 3 tries. Run this job again."
-          exit 1
+        env:
+          BASE: ${{ needs.changes.outputs.base }}
+          # A pass in the merge queue can also merge the entries ahead (#3074), so there it's compared with main too.
+          QUEUE_BASE: ${{ github.event.merge_group.base_ref }}
+          GH_TOKEN: ${{ github.token }}
+          # cargo-audit runs `cargo --version` to read the crates.io index for yanked crates. In
+          # engine/ that would first install the toolchain engine/rust-toolchain.toml pins.
+          RUSTUP_TOOLCHAIN: stable
+        run: python3 engine/tools/audit_lock.py --base "$BASE" --base "$QUEUE_BASE"
 
   # The required check for pull requests and the merge queue. Passes when `changes` reports nothing to test; otherwise
   # requires the cross-OS `rust` matrix, `install` and `audit` to succeed.

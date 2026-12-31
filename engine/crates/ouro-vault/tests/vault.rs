@@ -50,6 +50,100 @@ fn it_reads_a_vault_ouro_wrote() {
 }
 
 #[test]
+fn v2_rotates_only_the_api_key_beside_a_v1_sign_in() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "fixture"));
+    let vault = server.vault(home.path(), "ada");
+    let provider = "openai-codex";
+    let name = "providers/openai-codex";
+    let mut credentials = json!({"oauthAccessToken": "dummy-sign-in", "refreshToken": "dummy-refresh", "expiresAt": 42});
+    let record = json!({
+        "schemaVersion": 1, "kind": "provider-credential", "provider": provider,
+        "credentials": credentials, "config": {}, "updatedAt": "before",
+        "provenance": {"source": "auth-flow", "updatedAt": "before"}
+    });
+    server.put(name, provider, &record.to_string());
+    assert!(vault.provider_api_key(provider).unwrap().is_none());
+    for key in ["dummy-first", "dummy-replacement"] {
+        vault.save_provider_api_key(provider, key).unwrap();
+        credentials["apiKey"] = key.into();
+        let item = vault.item(name).unwrap().unwrap();
+        assert_eq!(item.username, provider);
+        let saved: Value = serde_json::from_str(&item.password).unwrap();
+        assert_eq!(saved["credentials"], credentials);
+        assert_eq!(saved["provenance"]["updatedAt"], saved["updatedAt"]);
+        assert_eq!(saved["provenance"]["source"], "manual");
+        assert_eq!(
+            vault.provider_api_key(provider).unwrap().unwrap().as_str(),
+            key
+        );
+    }
+}
+
+#[test]
+fn api_key_records_are_provider_bound_and_fail_closed_without_echoing_values() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "fixture"));
+    let vault = server.vault(home.path(), "ada");
+    let record = |provider: &str| {
+        json!({
+            "schemaVersion": 1, "kind": "provider-credential", "provider": provider,
+            "credentials": {"apiKey": "dummy-private"}, "config": {}
+        })
+    };
+    let mut proxy = record("anthropic");
+    proxy["config"]["baseUrl"] = json!("https://dummy-private.invalid");
+    let mut future = record("openai-compat");
+    future["schemaVersion"] = json!(2);
+    server.put("providers/anthropic", "", &proxy.to_string());
+    server.put("providers/openai-compat", "", &future.to_string());
+    server.put("providers/minimax", "", &record("openai").to_string());
+    server.put("providers/openai", "", "dummy-private");
+    for _ in 0..2 {
+        server.put(
+            "providers/openai-codex",
+            "",
+            &record("openai-codex").to_string(),
+        );
+    }
+    for provider in [
+        "anthropic",
+        "openai-compat",
+        "minimax",
+        "openai",
+        "openai-codex",
+        "../other",
+    ] {
+        let read = vault.provider_api_key(provider).unwrap_err();
+        let save = vault
+            .save_provider_api_key(provider, "dummy-private")
+            .unwrap_err();
+        assert!(!format!("{read} {save}").contains("dummy-private"));
+    }
+    assert!(vault.save_provider_api_key("minimax", "  ").is_err());
+    assert_eq!(server.asked("/api/ciphers"), 0);
+}
+
+#[test]
+fn a_copilot_save_keeps_pool_fields_and_refuses_an_ambiguous_record() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "fixture"));
+    let vault = server.vault(home.path(), "ada");
+    let record = json!({
+        "schemaVersion": 1, "kind": "provider-credential", "provider": "github-copilot",
+        "credentials": {"githubToken": "old", "accountPool": "dummy-pool", "fleetGistToken": "dummy-fleet"},
+        "config": {"baseUrl": "https://old.invalid", "fleetMachine": "fixture"}
+    });
+    server.put(COPILOT, "github-copilot", &record.to_string());
+    vault.save_copilot_credential(COPILOT, "new").unwrap();
+    let kept: Value = serde_json::from_str(&password(&vault, COPILOT).unwrap()).unwrap();
+    assert_eq!(kept["credentials"]["githubToken"], "new");
+    assert_eq!(kept["credentials"]["accountPool"], "dummy-pool");
+    assert_eq!(kept["credentials"]["fleetGistToken"], "dummy-fleet");
+    assert_eq!(kept["config"], json!({"fleetMachine": "fixture"}));
+    server.put(COPILOT, "github-copilot", &record.to_string());
+    assert!(vault.save_copilot_credential(COPILOT, "another").is_err());
+    assert_eq!(server.asked("/api/ciphers"), 1);
+}
+
+#[test]
 fn a_copilot_credential_is_saved_in_ouros_record_and_replaced_in_place() {
     let (home, server) = (home(), StandIn::start(EMAIL, "one"));
     let vault = server.vault(home.path(), "ada");

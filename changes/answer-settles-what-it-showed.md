@@ -1,0 +1,1 @@
+- A message still waiting for its next try is no longer counted as answered when the agent answers another message in the same chat without having seen it. If its tries run out, the agent comes back to it.

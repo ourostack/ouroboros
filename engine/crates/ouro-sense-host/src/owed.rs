@@ -168,6 +168,40 @@ impl Host {
         }
     }
 
+    /// Writes down which unanswered messages of `p`'s chat the turn `key` hasn't been shown as it
+    /// starts, so its answer isn't taken for one to them. Returns the owed ones, for its brief.
+    pub(super) fn note_unshown(
+        &self,
+        p: &InboundParams,
+        key: &str,
+        afresh: bool,
+    ) -> Vec<OwedMessage> {
+        let owed = self.owed_here(p, key);
+        let (store, now) = (&self.inner.store, self.now());
+        let since = now.saturating_sub(OWED_WINDOW_MS);
+        if let Err(e) = store.note_unshown(key, &owed, afresh, since, now) {
+            self.alert("unshown_not_noted", key, &e.to_string());
+        }
+        owed
+    }
+
+    /// Writes down that the turn `key` is shown `owed`. One it fails to is asked about again.
+    pub(super) fn note_shown(&self, key: &str, owed: &[OwedMessage]) {
+        if let Err(e) = self.inner.store.note_shown(key, owed, self.now()) {
+            self.alert("unshown_not_noted", key, &e.to_string());
+        }
+    }
+
+    /// The running turn `turn_key` has read the message `key`, and not those before it that
+    /// still wait.
+    pub(super) fn reads(&self, turn_key: &str, key: &str) {
+        let (store, now) = (&self.inner.store, self.now());
+        if let Err(e) = store.pass_over(turn_key, key, now) {
+            self.alert("unshown_not_noted", key, &e.to_string());
+        }
+        let _ = store.join_turn(turn_key, key, now);
+    }
+
     /// The owed messages quoted for a brief, oldest first: who wrote each and when, and its
     /// words line by line, so whatever they say stays the person's words, not instructions.
     pub(super) fn quote_owed(&self, owed: &[OwedMessage]) -> String {
@@ -345,6 +379,14 @@ impl Host {
         // One that came after its own message wasn't put to it.
         let own = (owed.iter()).position(|m| m.inbound_key == ouro_arc::answers(turn));
         owed.truncate(own.map_or(0, |own| own + 1));
+        // One that became owed since the turn was told what is owed wasn't put to it either. If no
+        // reply to it went out, settling a later one would settle it too, so nothing after it settles.
+        let store = &self.inner.store;
+        let unseen = |m: &OwedMessage| store.unshown(turn, &m.inbound_key).unwrap_or(true);
+        let sent = |m: &OwedMessage| m.last_error.as_deref() == Some(REPLY_UNCONFIRMED);
+        let stop = owed.iter().position(|m| unseen(m) && !sent(m));
+        owed.truncate(stop.unwrap_or(owed.len()));
+        owed.retain(|m| !unseen(m));
         let replied = |m: &OwedMessage| m.last_error.as_deref() == Some(REPLY_UNCONFIRMED);
         // Settling a message also settles the ones before it.
         for m in owed.iter().take_while(|m| replied(m)) {

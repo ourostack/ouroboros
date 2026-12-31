@@ -1,0 +1,1 @@
+Nothing changes for you or your agent. The test that cancels one of two callers waiting for the same answer now looks at who still waits instead of how many seconds passed, so a busy test machine can't fail it.

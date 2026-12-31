@@ -10,11 +10,11 @@
 use crate::error::{ArcError, Result};
 use crate::jobs::{JobMonitor, KIND_JOB_MONITORS, TASK_WATCHING};
 use crate::machine::remembered;
-use crate::store::{ArcStore, KIND_HABIT_RECEIPTS, KIND_SCHEDULED_TASKS, Record};
+use crate::store::{ArcStore, KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_SCHEDULED_TASKS, Record};
 use crate::util::{day_from_ms, validate_id};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const MS_PER_SECOND: u64 = 1_000;
 const MS_PER_MINUTE: u64 = 60 * MS_PER_SECOND;
@@ -915,6 +915,23 @@ pub fn extract_habit_last_run_ms(body: &Value) -> Option<u64> {
     None
 }
 
+/// A peer warning can finish elsewhere between scheduling and delivery. Keep its
+/// redacted lines separate so the scheduler can send just those still owed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerDoctorWake {
+    pub name: String,
+    pub host: String,
+    pub agent: String,
+    pub lines: Vec<PeerWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerWarning {
+    pub id: String,
+    pub after_ms: Option<u64>,
+    pub text: String,
+}
+
 /// Persistent scheduled task stored in `ouro.db`'s `scheduled_tasks` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledTask {
@@ -948,6 +965,10 @@ pub struct ScheduledTask {
     /// The machine it was made on ([`ArcStore::machine`]), whose files it may need.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
+    /// For a peer doctor wake, each warning's ID and the last time it was known clear.
+    /// These travel with the task so a copy taking it over can check it before running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_warnings: Option<PeerDoctorWake>,
 }
 
 /// How a task's trust is saved. An older build runs a one-shot task as Family when it doesn't know
@@ -1094,6 +1115,7 @@ impl ArcStore {
             created_at_ms: Some(now_ms),
             trust: Some(trust.into()),
             machine_id: self.machine(),
+            peer_warnings: None,
         }
     }
 
@@ -1561,10 +1583,19 @@ impl ArcStore {
 
     /// Reserve a paid follow-up once, including across overlapping ticks or a restart.
     /// An interrupted dispatch keeps its reservation: it may already have spent the turn.
-    pub fn reserve_habit_turn(&self, receipt: &HabitReceipt) -> Result<Option<u64>> {
+    /// Calls `admit` only for a new paid reservation, inside its write transaction.
+    /// The callback must not reenter the store.
+    pub fn reserve_habit_turn(
+        &self,
+        receipt: &HabitReceipt,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<Option<u64>> {
         validate_id("habit receipt id", &receipt.id)?;
         self.transaction(|tx| {
-            if !receipt.paid_turn || tx.get_record(KIND_HABIT_RECEIPTS, &receipt.id)?.is_some() {
+            if !receipt.paid_turn
+                || tx.get_record(KIND_HABIT_RECEIPTS, &receipt.id)?.is_some()
+                || !admit()
+            {
                 return Ok(None);
             }
             tx.put_record(
@@ -1597,9 +1628,9 @@ impl ArcStore {
     /// `after_activity` and `status`, its receipts, and the time people last messaged the agent.
     pub fn habit_due(&self, rec: &Record, now_ms: u64) -> HabitDue {
         let receipt_last = self
-            .latest_habit_receipt(&rec.id)
+            .list_habit_receipts(Some(&rec.id))
             .ok()
-            .flatten()
+            .and_then(|receipts| receipts.into_iter().find(|r| r.kind == "habit"))
             .map(|r| r.ran_at_ms);
         let last_ms = receipt_last.max(extract_habit_last_run_ms(&rec.body));
         let cadence = extract_habit_schedule_str(&rec.body);
@@ -1618,6 +1649,20 @@ impl ArcStore {
             .cadence
             .as_deref()
             .and_then(|c| match ScheduleExpr::parse(c) {
+                Ok(expr) if last_ms.is_none() => {
+                    let first_due = self
+                        .get_record("habit_first_due", &rec.id)
+                        .ok()
+                        .flatten()
+                        .filter(|r| {
+                            r.body["cadence"].as_str() == due.cadence.as_deref()
+                                || (r.body["cadence"].is_null()
+                                    && matches!(expr, ScheduleExpr::Interval { .. }))
+                        })
+                        .and_then(|r| r.body["at_ms"].as_u64())
+                        .unwrap_or(now_ms);
+                    expr.habit_next_run_ms(None, first_due)
+                }
                 Ok(expr) => expr.habit_next_run_ms(last_ms, now_ms),
                 Err(_) => {
                     due.invalid_cadence = true;
@@ -1636,6 +1681,76 @@ impl ArcStore {
             (a, b) => a.or(b),
         };
         due
+    }
+
+    /// Keeps the discovery time used to calculate a never-run habit's first occurrence.
+    /// Polling and restarts keep it; cadence edits invalidate it.
+    pub fn anchor_first_habit_due(&self, now_ms: u64) -> Result<usize> {
+        let mut first = Vec::new();
+        let mut removed = 0;
+        for rec in self.list(KIND_HABITS)? {
+            let cadence = extract_habit_schedule_str(&rec.body);
+            let previous = self.get_record("habit_first_due", &rec.id)?;
+            if previous.as_ref().is_some_and(|r| {
+                r.body["cadence"].as_str() == cadence.as_deref()
+                    || (r.body["cadence"].is_null()
+                        && cadence.as_deref().is_some_and(|c| {
+                            matches!(ScheduleExpr::parse(c), Ok(ScheduleExpr::Interval { .. }))
+                        }))
+            }) {
+                continue;
+            }
+            let due = self.habit_due(&rec, now_ms);
+            if due.last_ms.is_none()
+                && cadence.as_deref().is_some_and(|c| {
+                    matches!(
+                        ScheduleExpr::parse(c),
+                        Ok(ScheduleExpr::Interval { .. } | ScheduleExpr::Cron(_))
+                    )
+                })
+            {
+                first.push((rec.id, cadence));
+            } else if let Some(previous) = previous {
+                self.delete_record("habit_first_due", &rec.id, previous.generation)?;
+                removed += 1;
+            }
+        }
+        if first.is_empty() {
+            return Ok(removed);
+        }
+        self.transaction(|tx| {
+            let mut inserted = 0;
+            for (id, cadence) in &first {
+                if tx
+                    .get_record(KIND_HABITS, id)?
+                    .is_none_or(|r| extract_habit_schedule_str(&r.body) != *cadence)
+                {
+                    continue;
+                }
+                let body = json!({"at_ms": now_ms, "cadence": cadence});
+                match tx.get_record("habit_first_due", id)? {
+                    Some(previous) => {
+                        if previous.body["cadence"].as_str() == cadence.as_deref()
+                            || (previous.body["cadence"].is_null()
+                                && cadence.as_deref().is_some_and(|c| {
+                                    matches!(
+                                        ScheduleExpr::parse(c),
+                                        Ok(ScheduleExpr::Interval { .. })
+                                    )
+                                }))
+                        {
+                            continue;
+                        }
+                        tx.cas_update("habit_first_due", id, previous.generation, &body)?;
+                    }
+                    None => {
+                        tx.put_record("habit_first_due", id, &body)?;
+                    }
+                }
+                inserted += 1;
+            }
+            Ok(inserted + removed)
+        })
     }
 
     /// When a person last messaged the agent, or `None` when nobody has. The agent's own work,
@@ -1674,6 +1789,63 @@ impl ArcStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn first_habit_due_is_idempotent_under_concurrent_ticks_and_reanchors_an_edited_cadence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        store
+            .put_record(
+                KIND_HABITS,
+                "pulse",
+                &json!({"cadence": "1h", "status": "active"}),
+            )
+            .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let changed = std::thread::scope(|threads| {
+            let barrier = &barrier;
+            let store = &store;
+            let first = threads.spawn(move || {
+                barrier.wait();
+                store.anchor_first_habit_due(1_000).unwrap()
+            });
+            let second = threads.spawn(move || {
+                barrier.wait();
+                store.anchor_first_habit_due(1_001).unwrap()
+            });
+            first.join().unwrap() + second.join().unwrap()
+        });
+        assert_eq!(changed, 1);
+        let first = store
+            .get_record("habit_first_due", "pulse")
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.anchor_first_habit_due(2_000).unwrap(), 0);
+        assert_eq!(
+            store
+                .get_record("habit_first_due", "pulse")
+                .unwrap()
+                .unwrap(),
+            first
+        );
+        let habit = store.get_record(KIND_HABITS, "pulse").unwrap().unwrap();
+        store
+            .cas_update(
+                KIND_HABITS,
+                "pulse",
+                habit.generation,
+                &json!({"cadence":"0 9 * * *","status":"active"}),
+            )
+            .unwrap();
+        assert_eq!(store.anchor_first_habit_due(3_000).unwrap(), 1);
+        let edited = store
+            .get_record("habit_first_due", "pulse")
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.body["at_ms"], 3_000);
+        assert_eq!(edited.body["cadence"], "0 9 * * *");
+        assert_eq!(edited.generation, first.generation + 1);
+    }
+
     #[test]
     fn an_older_build_reads_the_agents_own_task_as_friend() {
         let saved = |trust: &str| {
@@ -1934,6 +2106,7 @@ mod tests {
             created_at_ms: Some(t0 - 60_000),
             trust: Some("family".into()),
             machine_id: None,
+            peer_warnings: Default::default(),
         };
         store.create_scheduled_task(&one_shot).unwrap();
 
@@ -1955,6 +2128,7 @@ mod tests {
             created_at_ms: Some(t0 - 60_000),
             trust: Some("friend".into()),
             machine_id: None,
+            peer_warnings: Default::default(),
         };
         store.create_scheduled_task(&recurring).unwrap();
 
@@ -2068,6 +2242,7 @@ mod tests {
             created_at_ms: Some(t0),
             trust: None,
             machine_id: None,
+            peer_warnings: Default::default(),
         };
         store.create_scheduled_task(&task("rem-1", true)).unwrap();
 
