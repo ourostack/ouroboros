@@ -215,7 +215,19 @@ mod tool_path_tests {
         for (place, mode) in [(&first, 0o644), (&second, 0o755)] {
             std::fs::create_dir_all(place).unwrap();
             let tool = place.join("ouro-tool");
-            std::fs::write(&tool, "#!/bin/sh\necho \"$1 $KEPT ${GONE-gone} $PWD\"\n").unwrap();
+            // Only the child opens the script for writing. Otherwise a parallel test's fork can
+            // hold it open until its exec, and Linux refuses to run the script (ETXTBSY).
+            let wrote = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh"])
+                .arg("#!/bin/sh\necho \"$1 $KEPT ${GONE-gone} $PWD\"\n")
+                .arg(&tool)
+                .status()
+                .unwrap();
+            assert!(
+                wrote.success(),
+                "writing {} failed: {wrote}",
+                tool.display()
+            );
             std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(mode)).unwrap();
         }
         let start = |program: &str| {
