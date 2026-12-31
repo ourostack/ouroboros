@@ -6620,18 +6620,27 @@ impl Host {
         }
     }
 
-    /// A send stopped before the local write, relay or handoff could begin.
-    pub fn refused_before_attempt(&self, key: &str, why: &str) -> String {
+    fn refused_before_attempt(&self, key: &str, why: &str) -> String {
+        match self.record_preflight_refusal(key, why) {
+            Ok(reason) | Err(reason) => reason,
+        }
+    }
+
+    /// Only a recorded refusal lets another copy say that nothing was sent.
+    pub fn record_preflight_refusal(&self, key: &str, why: &str) -> Result<String, String> {
         let reason = failure_detail(&self.inner.config.redactor, why);
-        if let Err(error) = self
+        match self
             .inner
             .store
             .record_failed_send(key, None, &reason, self.now())
         {
-            self.alert("outbound_refusal_not_saved", key, &error.to_string());
-            return format!("{reason}. Could not save the outcome: {error}");
+            Ok(true) => Ok(reason),
+            Ok(false) => Err(reason),
+            Err(error) => {
+                self.alert("outbound_refusal_not_saved", key, &error.to_string());
+                Err(format!("{reason}. Could not save the outcome: {error}"))
+            }
         }
-        reason
     }
 
     /// Refuses an outbound action while the host or the sense is paused.

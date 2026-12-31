@@ -4749,6 +4749,58 @@ fn a_message_that_cannot_be_handed_over_is_tried_until_it_is_too_old_and_then_is
 }
 
 #[test]
+fn a_saved_receipt_without_its_row_blocks_both_refusal_and_handoff() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let store = &second.store;
+    let now = w.clock.now_ms();
+    let key = "call-1";
+    store
+        .begin_side_effect(
+            &ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: ouro_sense_sdk::method::OUTBOUND,
+                digest: "synthetic",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            now,
+        )
+        .unwrap();
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_receipt BEFORE UPDATE ON side_effect_journal
+         WHEN NEW.status = 'receipt' BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;",
+    )
+    .unwrap();
+    assert!(
+        store
+            .record_receipt(key, &json!({"external_message_id":"sent"}), now)
+            .is_err()
+    );
+    db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+    db.execute(
+        "DELETE FROM side_effect_journal WHERE idempotency_key = ?1",
+        [key],
+    )
+    .unwrap();
+    assert!(store.has_saved_receipt(key).unwrap());
+
+    for paused in [true, false] {
+        store.set_flag("paused", paused, now).unwrap();
+        let error = until_sent(&w, &[&first, &second], sending(&second, "ready", key)).unwrap_err();
+        assert!(!error.never_sent, "{error:?}");
+        assert_eq!(sent_by(&teams), 0);
+    }
+    assert!(
+        store
+            .flight_events(&ouro_arc::day_from_ms(now))
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "side_effect.failed" || e["idempotency_key"] != key)
+    );
+}
+
+#[test]
 fn a_message_goes_through_no_other_copy_while_either_one_is_paused() {
     let (w, first, second, teams) = teams_on_the_first();
     let up = [&first, &second];

@@ -633,6 +633,11 @@ impl Copies {
         let (row, sent) =
             (self.store.get_side_effect_and_payload(key)).map_err(|e| e.to_string())?;
         let Some(row) = row else {
+            if tool == For::SendMessage
+                && !self.store.send_never_left(key).map_err(|e| e.to_string())?
+            {
+                return Err("an earlier send has delivery evidence outside the journal".into());
+            }
             return Ok(None);
         };
         if tool == For::VoiceCall && row.status == SideEffectStatus::Cleared {
@@ -1325,7 +1330,10 @@ impl Copies {
                     "{why}, and a turn here may already have the message"
                 ));
             }
-            return tool.undone(host.refused_before_attempt(key, why));
+            return match host.record_preflight_refusal(key, why) {
+                Ok(reason) => tool.undone(reason),
+                Err(reason) => tool.blocked(reason),
+            };
         }
         tool.undone(why)
     }
