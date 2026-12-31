@@ -1,0 +1,2 @@
+- A Mac that updates itself now looks for a new `ouro-v2` release every minute instead of once an hour, so an urgent fix starts installing within about two minutes of being published, even while an older release waits for a quiet moment. Ordinary releases still wait for a quiet moment, for at most 24 hours. Looking needs no GitHub sign-in and doesn't use up GitHub's hourly request limit.
+- When updating `ouro` fails, `ouro-v2 doctor` now names `ouro update` as the way to try again at once.

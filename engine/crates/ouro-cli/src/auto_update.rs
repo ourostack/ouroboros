@@ -1,6 +1,8 @@
-//! `ouro-v2 update --at-lull`: the launchd job a daemon starts once an hour while its agent's
-//! `autoUpdate` is on ([`ouro_daemon::heart::launchd::submit_update`]). It installs a newer
-//! `v2-*` release through the same [`updater::run_update`] as `ouro-v2 update`, and only at a
+//! `ouro-v2 update --at-lull`: the launchd job a daemon starts, unless it runs already, while its
+//! agent's `autoUpdate` is on ([`ouro_daemon::heart::launchd::submit_update`]). It looks for a
+//! newer `v2-*` release every minute, also while one waits, and launchd starts it again whenever
+//! it ends, so a new build looks with its own program. It installs
+//! through the same [`updater::run_update`] as `ouro-v2 update`, and only at a
 //! lull for ordinary releases: no turn running in any agent this install starts and no person messaging them for
 //! [`QUIET_MS`]. After waiting [`FALLBACK_MS`] for a lull it installs at its next check, busy or
 //! not. A verified priority fix takes that path at the next check, without the daily wait.
@@ -38,9 +40,16 @@ pub(crate) const FALLBACK_MS: u64 = 24 * 60 * 60 * 1000;
 // 1 min: coordinating session for #2979 12-22, fine next to the 15-minute window; guess, not
 // measured.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
-// 60 looks: coordinating session for #2979 12-22, one hour, when the daemon starts the job
-// again; derived from the hourly start.
+// 60 looks: coordinating session for #2979 12-22, one hour, after which launchd starts the job
+// again, which also updates v1's `ouro` hourly; derived from that hour.
 const LOOKS: u32 = 60;
+// 30 min: butler-sanctuary for #5583 12-31, the longest gap between tries of something that keeps
+// failing. From one minute up, doubled each time, that is at most 7 tries an hour, so neither
+// GitHub's 60 requests an hour nor a big download is used up; derived from those 60.
+const LONGEST_GAP_MS: u64 = 30 * 60 * 1000;
+// 1 h: butler-sanctuary for #5583 12-31, before a release put back because an agent was busy is
+// tried again, as when the job ran hourly; derived from that hour.
+const PUT_BACK_GAP_MS: u64 = 60 * 60 * 1000;
 // 12 min: coordinating session for #2979 12-22, the restart job's own 11-minute wait for a
 // daemon plus a minute for its senses; derived from restart_cli's COMES_BACK.
 const SETTLE_LOOKS: u32 = 72;
@@ -82,7 +91,7 @@ pub(crate) enum Done {
     UpToDate,
     /// The newest release is one that was put back; a newer one installs.
     KnownBad(String),
-    /// No lull came while it looked; the daemon starts the job again within the hour.
+    /// No lull came while it looked; launchd starts the job again at once.
     Waiting(String),
     /// Nothing was changed.
     Failed(String),
@@ -460,8 +469,25 @@ pub(crate) fn run(host: &dyn Host) -> Done {
     done
 }
 
-/// Finds a newer release, waits up to an hour for a lull, installs it, restarts every agent here
-/// and checks them, and puts the old build back when one fails.
+/// When to try something again that keeps failing.
+#[derive(Default)]
+struct Again {
+    at_ms: u64,
+    gap_ms: u64,
+}
+
+impl Again {
+    fn failed(&mut self, now: u64) {
+        let first = u64::try_from(LOOK_EVERY.as_millis()).unwrap_or(LONGEST_GAP_MS);
+        self.gap_ms = (self.gap_ms * 2).clamp(first, LONGEST_GAP_MS);
+        self.at_ms = now + self.gap_ms;
+    }
+}
+
+/// Looks for a newer release every minute for an hour, and installs it at the first lull, or at
+/// once when it is urgent. It returns early only once it has installed something, or when updates
+/// are off or on hold: launchd starts the job again when it ends, so ending early on a failure
+/// would repeat that failure every few seconds.
 fn update(host: &dyn Host) -> Done {
     let held = |agents: &[Agent]| {
         let off = agents.iter().find(|a| !a.auto_update);
@@ -469,64 +495,16 @@ fn update(host: &dyn Host) -> Done {
             .or_else(|| host.on_hold().map(Done::OnHold))
     };
     let none = || Done::Failed("no agent's LaunchAgent starts this install".into());
-    let agents = host.agents();
-    if let Some(done) = held(&agents) {
-        return done;
-    }
-    if agents.is_empty() {
-        return none();
-    }
     let mut state = host.state();
-    let up_to_date = |mut state: State| {
-        if state.candidate.take().is_some() {
-            state.held = None;
-            state.looked_ms = 0;
-            host.save(&state);
-        }
-        Done::UpToDate
-    };
-    let tag = match host.newer() {
-        Ok(Some(tag)) => tag,
-        Ok(None) => return up_to_date(state),
-        Err(e) => {
-            return Done::Failed(format!(
-                "could not look for a release, and tries again within the hour: {e}"
-            ));
-        }
-    };
-    if state.failed.as_ref().is_some_and(|f| f.tag == tag) {
-        return Done::KnownBad(tag);
-    }
-    if state.candidate.as_deref() != Some(tag.as_str()) {
-        // One installed by hand since the last look has ended its wait.
-        let ended = state.candidate.as_deref().is_none_or(|old| {
-            host.installed()
-                .is_some_and(|(build, _)| !updater::is_newer(&build, old))
-        });
-        if ended {
-            state.seen_ms = host.now_ms();
-        }
-        state.candidate = Some(tag.clone());
-        host.save(&state);
-    }
-    let priority = match host.installed() {
-        // What it was put back from had these fixes, so only later ones are a reason to hurry.
-        Some((installed, _)) if state.failed.as_ref().is_some_and(|f| f.from == installed) => {
-            let failed = state.failed.as_ref().map_or("", |f| f.commit.as_str());
-            if failed.is_empty() {
-                Err("which commit the failed update was built from is not known".into())
-            } else {
-                host.priority(failed, &tag)
-            }
-        }
-        Some((_, commit)) => host.priority(&commit, &tag),
-        None => Err("the installed build could not be read".into()),
-    };
-    let priority_commit = priority.as_ref().ok().and_then(|commit| commit.as_deref());
-    let urgent = priority_commit.is_some();
-    let mut look = 0;
+    let mut found: Option<String> = None;
+    let mut asked = None;
+    let mut priority = Ok(None);
+    let mut ask_again = Again::default();
+    let mut tried: Option<(String, Done)> = None;
+    let mut try_again = Again::default();
     let mut back = BTreeMap::new();
-    let (names, (running, late)) = loop {
+    let mut look = 1;
+    loop {
         let agents = host.agents();
         if let Some(done) = held(&agents) {
             return done;
@@ -534,32 +512,149 @@ fn update(host: &dyn Host) -> Done {
         if agents.is_empty() {
             return none();
         }
-        let why = match at_lull(
-            host,
-            &agents,
-            urgent || state.overdue(host.now_ms()),
-            &mut back,
-        ) {
-            Ok(found) => {
-                let names: Vec<String> = agents.into_iter().map(|a| a.name).collect();
-                break (names, found);
+        let done = 'look: {
+            let tag = match host.newer() {
+                Ok(Some(tag)) => tag,
+                Ok(None) => {
+                    found = None;
+                    break 'look up_to_date(&mut state, host);
+                }
+                Err(e) => match &found {
+                    Some(tag) => tag.clone(),
+                    None => {
+                        let done = Done::Failed(format!("could not look for a release: {e}"));
+                        if state.candidate.is_some() {
+                            state.held = Some(said(&done).0);
+                            state.looked_ms = host.now_ms();
+                            host.save(&state);
+                        }
+                        break 'look done;
+                    }
+                },
+            };
+            if state.failed.as_ref().is_some_and(|f| f.tag == tag) {
+                found = None;
+                break 'look Done::KnownBad(tag);
             }
-            Err(why) => why,
+            found = Some(tag.clone());
+            let installed = host.installed();
+            if state.candidate.as_deref() != Some(tag.as_str()) {
+                // One installed by hand since the last look has ended its wait.
+                let ended = state.candidate.as_deref().is_none_or(|old| {
+                    installed
+                        .as_ref()
+                        .is_some_and(|(build, _)| !updater::is_newer(build, old))
+                });
+                if ended {
+                    state.seen_ms = host.now_ms();
+                }
+                state.candidate = Some(tag.clone());
+                host.save(&state);
+            }
+            let base = match &installed {
+                // What it was put back from had these fixes, so only later ones are a reason to
+                // hurry.
+                Some((installed, _))
+                    if state.failed.as_ref().is_some_and(|f| f.from == *installed) =>
+                {
+                    let failed = state.failed.as_ref().map_or("", |f| f.commit.as_str());
+                    if failed.is_empty() {
+                        Err("which commit the failed update was built from is not known")
+                    } else {
+                        Ok(failed.to_string())
+                    }
+                }
+                Some((_, commit)) => Ok(commit.clone()),
+                None => Err("the installed build could not be read"),
+            };
+            // Asked once for each pair of commits, since GitHub counts these requests.
+            let question = Some((base.clone(), tag.clone()));
+            let new = asked != question;
+            if new || (priority.is_err() && host.now_ms() >= ask_again.at_ms) {
+                if new {
+                    ask_again = Again::default();
+                }
+                priority = base
+                    .map_err(str::to_string)
+                    .and_then(|base| host.priority(&base, &tag));
+                asked = question;
+                if priority.is_err() {
+                    ask_again.failed(host.now_ms());
+                }
+            }
+            match &tried {
+                Some((last, done)) if *last == tag => {
+                    if host.now_ms() < try_again.at_ms {
+                        state.looked_ms = host.now_ms();
+                        host.save(&state);
+                        break 'look done.clone();
+                    }
+                }
+                _ => try_again = Again::default(),
+            }
+            let priority_commit = priority.as_ref().ok().and_then(|commit| commit.as_deref());
+            let cut = priority_commit.is_some() || state.overdue(host.now_ms());
+            let ready = match at_lull(host, &agents, cut, &mut back) {
+                Ok(ready) => ready,
+                Err(why) => {
+                    let why = match &priority {
+                        Err(error) => format!("{why}; priority not verified: {error}"),
+                        _ => why,
+                    };
+                    state.held = Some(why.clone());
+                    state.looked_ms = host.now_ms();
+                    host.save(&state);
+                    break 'look Done::Waiting(format!("{tag} waits for a lull: {why}"));
+                }
+            };
+            let names = agents.into_iter().map(|a| a.name).collect();
+            let done = move_onto(host, state, &tag, priority_commit, names, ready, cut);
+            if !matches!(done, Done::Waiting(_) | Done::Failed(_) | Done::UpToDate)
+                || host.installed() != installed
+            {
+                return done;
+            }
+            state = host.state();
+            try_again.failed(host.now_ms());
+            if matches!(done, Done::Waiting(_)) {
+                try_again.at_ms = host.now_ms() + PUT_BACK_GAP_MS;
+            } else if state.candidate.is_some() {
+                state.held = Some(said(&done).0);
+                state.looked_ms = host.now_ms();
+                host.save(&state);
+            }
+            tried = Some((tag, done.clone()));
+            done
         };
-        let why = match &priority {
-            Err(error) => format!("{why}; priority not verified: {error}"),
-            _ => why,
-        };
-        state.held = Some(why.clone());
-        state.looked_ms = host.now_ms();
-        host.save(&state);
-        if look + 1 >= LOOKS {
-            return Done::Waiting(format!("{tag} waits for a lull: {why}"));
+        if look >= LOOKS {
+            return done;
         }
         look += 1;
         host.pause(LOOK_EVERY);
-    };
-    let cut = urgent || state.overdue(host.now_ms());
+    }
+}
+
+/// Ends the wait of a release that is installed, or gone.
+fn up_to_date(state: &mut State, host: &dyn Host) -> Done {
+    if state.candidate.take().is_some() {
+        state.held = None;
+        state.looked_ms = 0;
+        host.save(state);
+    }
+    Done::UpToDate
+}
+
+/// Installs `tag`, restarts the agents that are running or late and checks them, and puts the old
+/// build back when one fails. `names` are all the agents here.
+fn move_onto(
+    host: &dyn Host,
+    mut state: State,
+    tag: &str,
+    priority_commit: Option<&str>,
+    names: Vec<String>,
+    (running, late): (Vec<Agent>, Vec<Agent>),
+    cut: bool,
+) -> Done {
     // Those that answered at the lull, without asking again: one that has begun to restart since
     // is checked like the rest.
     let running: Vec<(Agent, BTreeSet<String>)> = running
@@ -592,9 +687,9 @@ fn update(host: &dyn Host) -> Done {
     if let Some(hold) = host.on_hold() {
         return Done::OnHold(hold);
     }
-    let tag = match host.install(&tag, priority_commit) {
+    let tag = match host.install(tag, priority_commit) {
         Ok(Some(tag)) => tag,
-        Ok(None) => return up_to_date(state),
+        Ok(None) => return up_to_date(&mut state, host),
         Err(e) => {
             return host.on_hold().map_or_else(
                 || {
@@ -872,16 +967,12 @@ impl Mac {
         self.dir.join(self.target.main_binary_name())
     }
 
-    fn update(
-        &self,
-        check_only: bool,
-        pinned: Option<(&str, &str)>,
-    ) -> Result<updater::UpdateResult, String> {
+    fn update(&self, pinned: Option<(&str, &str)>) -> Result<updater::UpdateResult, String> {
         let options = updater::UpdateOptions {
             current_version: crate::cli_version().to_string(),
             repo: updater::DEFAULT_REPO.to_string(),
             requested_version: None,
-            check_only,
+            check_only: false,
             install_dir: Some(self.dir.clone()),
             target: self.target,
         };
@@ -957,12 +1048,9 @@ impl Host for Mac {
     }
 
     fn newer(&self) -> Result<Option<String>, String> {
-        match self.update(true, None)? {
-            updater::UpdateResult::Check(rep) if rep.update_available => {
-                Ok(Some(rep.latest_version))
-            }
-            _ => Ok(None),
-        }
+        let transport = updater::HttpsReleaseTransport::new(crate::cli_version());
+        let tag = Record::read(&self.main_binary()).and_then(|record| record.tag);
+        updater::newer_release(&transport, tag.as_deref(), self.target)
     }
 
     fn priority(&self, base: &str, tag: &str) -> Result<Option<String>, String> {
@@ -980,7 +1068,7 @@ impl Host for Mac {
     }
 
     fn install(&self, tag: &str, priority_commit: Option<&str>) -> Result<Option<String>, String> {
-        match self.update(false, priority_commit.map(|commit| (tag, commit)))? {
+        match self.update(priority_commit.map(|commit| (tag, commit)))? {
             updater::UpdateResult::Installed(rep) => {
                 // Where builds before this one kept the replaced build.
                 let _ = std::fs::remove_dir_all(self.state.join("auto-update-previous"));
@@ -1108,8 +1196,7 @@ fn said(done: &Done) -> (String, bool) {
 }
 
 /// `ouro-v2 update --at-lull`. launchd runs one job per label, so only its job does the work, and
-/// a run by hand asks for that job. The job is removed once it ends, and the daemon starts it
-/// again within the hour.
+/// a run by hand asks for that job.
 pub(crate) fn command(starter: Option<&str>) -> ExecResult {
     let (out, text) = match job(starter.map(PathBuf::from)) {
         Ok(done) => {
@@ -1150,8 +1237,18 @@ pub(crate) fn command(starter: Option<&str>) -> ExecResult {
     crate::backup_cli::reply(out, text)
 }
 
-/// Runs the job once, and removes it from launchd however it ends, since launchd runs a
-/// submitted job again each time it exits. Run by hand, it only asks launchd for the job.
+/// Whether launchd is to start the job again now that a run ended with `done`. If not, the hourly
+/// sweep of a daemon whose agent has `autoUpdate` on starts it. The job names the bundle it was
+/// started for, so it ends with that agent, and while every agent here is stopped.
+fn goes_on(host: &dyn Host, done: &Done, starter: Option<&Path>) -> bool {
+    let agents = host.agents();
+    !matches!(done, Done::Held(_) | Done::OnHold(_))
+        && starter.is_none_or(|root| agents.iter().any(|a| a.root == root))
+        && agents.iter().any(|a| !host.stopped(a))
+}
+
+/// Runs the job for an hour, or until it has installed something. launchd then starts it again,
+/// unless it is removed ([`goes_on`]). Run by hand, it only asks launchd for the job.
 fn job(starter: Option<PathBuf>) -> Result<Done, String> {
     if !cfg!(target_os = "macos") {
         return Err("automatic updates run under macOS launchd".into());
@@ -1170,7 +1267,7 @@ fn job(starter: Option<PathBuf>) -> Result<Done, String> {
             let _ = writeln!(stdout, "{now} {text}");
             let _ = stdout.flush();
         };
-        // First, since it needs no lull and the run below may wait an hour for one.
+        // First, since it needs no lull and the run below takes up to an hour.
         if let Some(home) = crate::user_home_dir()
             && let Some(did) =
                 crate::ouro_update::run(&home, &mac.agents(), &launchd::system, mac.now_ms())
@@ -1179,8 +1276,10 @@ fn job(starter: Option<PathBuf>) -> Result<Done, String> {
         }
         let done = run(&mac);
         log(&said(&done).0);
-        // Ends this process, which is why everything is said first.
-        let _ = launchd::system("launchctl", &["remove", launchd::UPDATE_JOB]);
+        if !goes_on(&mac, &done, mac.starter.as_deref()) {
+            // Ends this process, which is why everything is said first.
+            let _ = launchd::system("launchctl", &["remove", launchd::UPDATE_JOB]);
+        }
         return Ok(done);
     }
     let agents = mac.agents();
@@ -1198,11 +1297,11 @@ fn ask(run: launchd::Runner<'_>, agents_dir: &Path, agent: &Agent) -> Result<Don
     Ok(Done::Waiting(if started {
         let log = launchd::update_log(&agent.root);
         format!(
-            "started the update job, which waits for a lull; {} says what it did",
+            "started the update job, which looks for a release every minute and installs it at a lull; {} says what it did",
             log.display()
         )
     } else {
-        "the update job is already under way".into()
+        "the update job is already under way, and looks for a release every minute".into()
     }))
 }
 
@@ -1235,7 +1334,17 @@ mod tests {
         turns: RefCell<Vec<usize>>,
         last_inbound: Cell<Option<u64>>,
         release: Option<&'static str>,
+        /// What a look finds from each minute on, instead of `release`, or why it fails.
+        looks: Vec<(u64, Result<Option<&'static str>, String>)>,
+        began: u64,
         priority: Result<bool, String>,
+        /// The one release that is urgent whatever `priority` says.
+        urgent: Option<&'static str>,
+        /// The minute and release of each question about priority.
+        asked: RefCell<Vec<(u64, String)>>,
+        /// Whether downloads fail, and the minute of each try.
+        no_download: bool,
+        downloads: RefCell<Vec<u64>>,
         /// The build that already has that priority fix.
         fixed_in: Option<&'static str>,
         installed: RefCell<&'static str>,
@@ -1291,7 +1400,13 @@ mod tests {
                 turns: RefCell::new(vec![0]),
                 last_inbound: Cell::new(None),
                 release: Some(NEW),
+                looks: Vec::new(),
+                began: 100 * FALLBACK_MS,
                 priority: Ok(false),
+                urgent: None,
+                asked: RefCell::default(),
+                no_download: false,
+                downloads: RefCell::default(),
                 fixed_in: None,
                 installed: RefCell::new(OLD),
                 by_hand: Cell::new(None),
@@ -1315,6 +1430,10 @@ mod tests {
                 hold_during_checks: RefCell::default(),
                 steps: RefCell::default(),
             }
+        }
+
+        fn minute(&self) -> u64 {
+            (self.now.get() - self.began) / MIN
         }
 
         /// The commit `agent`'s daemon runs.
@@ -1397,9 +1516,20 @@ mod tests {
             Live::Up(status)
         }
         fn newer(&self) -> Result<Option<String>, String> {
-            Ok(self.release.map(str::to_string))
+            let mut release = self.release;
+            for (from, next) in &self.looks {
+                if self.minute() >= *from {
+                    release = next.clone()?;
+                }
+            }
+            let newer = |tag: &&str| updater::is_newer(*self.installed.borrow(), tag);
+            Ok(release.filter(newer).map(str::to_string))
         }
-        fn priority(&self, base: &str, _: &str) -> Result<Option<String>, String> {
+        fn priority(&self, base: &str, tag: &str) -> Result<Option<String>, String> {
+            self.asked.borrow_mut().push((self.minute(), tag.into()));
+            if self.urgent == Some(tag) {
+                return Ok(Some(format!("commit-of-{tag}")));
+            }
             if self
                 .fixed_in
                 .is_some_and(|build| base == format!("commit-of-{build}"))
@@ -1408,7 +1538,7 @@ mod tests {
             }
             self.priority
                 .clone()
-                .map(|urgent| urgent.then(|| format!("commit-of-{}", self.release.unwrap())))
+                .map(|urgent| urgent.then(|| format!("commit-of-{tag}")))
         }
         fn installed(&self) -> Option<(String, String)> {
             let tag = *self.installed.borrow();
@@ -1424,8 +1554,11 @@ mod tests {
         ) -> Result<Option<String>, String> {
             let idle = self.turns.borrow()[0] == 0;
             assert!(idle || self.may_cut, "installed during a running turn");
-            let release = self.release.unwrap();
-            assert_eq!(tag, release);
+            if self.no_download {
+                self.downloads.borrow_mut().push(self.minute());
+                return Err("connection reset".into());
+            }
+            let release = [NEW, NEWER].into_iter().find(|r| *r == tag).unwrap();
             if let Some(commit) = priority_commit {
                 assert_eq!(commit, format!("commit-of-{release}"));
             }
@@ -1567,6 +1700,88 @@ mod tests {
         *world.hold.borrow_mut() = None;
         run(&world);
         assert_eq!(*world.installed.borrow(), NEW);
+    }
+
+    #[test]
+    fn a_release_published_while_it_looks_installs_at_the_next_look() {
+        let mut world = World::new(true);
+        world.looks = vec![
+            (0, Ok(None)),
+            (7, Err("connection reset".into())),
+            (9, Ok(Some(NEW))),
+        ];
+        assert_eq!(run(&world), onto(NEW));
+        assert_eq!(world.minute(), 9);
+
+        // A look that fails all hour is repeated every minute, and never ends the run early.
+        let mut world = World::new(true);
+        world.looks = vec![(0, Err("connection reset".into()))];
+        let done = run(&world);
+        assert!(matches!(done, Done::Failed(_)), "{done:?}");
+        assert_eq!(world.minute(), 59);
+    }
+
+    #[test]
+    fn a_newer_release_replaces_the_one_that_waits_and_only_an_urgent_one_hurries() {
+        for (urgent, minute) in [(Some(NEWER), 20), (None, 40)] {
+            let mut world = World::new(true);
+            world.looks = vec![(0, Ok(Some(NEW))), (20, Ok(Some(NEWER)))];
+            world.urgent = urgent;
+            world.may_cut = urgent.is_some();
+            // A turn that ends after 40 minutes.
+            *world.turns.borrow_mut() = [vec![1; 40], vec![0]].concat();
+            assert_eq!(run(&world), onto(NEWER), "{urgent:?}");
+            assert_eq!(world.minute(), minute, "{urgent:?}");
+            // GitHub counts this question, so it is asked once for each release.
+            let asked = [(0, NEW.to_string()), (20, NEWER.to_string())];
+            assert_eq!(*world.asked.borrow(), asked);
+        }
+    }
+
+    #[test]
+    fn what_keeps_failing_is_tried_less_and_less_often() {
+        let tries = [0, 1, 3, 7, 15, 31];
+        let mut world = never_idle(true, 0);
+        world.priority = Err("HTTP 403".into());
+        assert!(matches!(run(&world), Done::Waiting(_)));
+        let asked: Vec<u64> = world.asked.borrow().iter().map(|(at, _)| *at).collect();
+        assert_eq!(asked, tries);
+
+        let mut world = World::new(true);
+        world.no_download = true;
+        let done = run(&world);
+        assert!(matches!(done, Done::Failed(_)), "{done:?}");
+        assert_eq!(*world.downloads.borrow(), tries);
+        let held = world.state().held.unwrap();
+        assert!(held.contains("connection reset"), "{held}");
+    }
+
+    #[test]
+    fn a_release_put_back_for_a_busy_agent_is_not_tried_again_in_the_same_hour() {
+        let mut world = World::new(true);
+        world.busy_neighbour = true;
+        assert!(matches!(run(&world), Done::Waiting(_)));
+        let steps = world.steps.borrow();
+        assert_eq!(steps.iter().filter(|s| s.starts_with("install")).count(), 1);
+    }
+
+    #[test]
+    fn the_job_goes_on_until_updates_are_off_or_its_agent_is_gone_or_stopped() {
+        let world = World::new(true);
+        let root = world.agent().root;
+        let again = |done: &Done, starter: &Path| goes_on(&world, done, Some(starter));
+        for done in [
+            Done::UpToDate,
+            Done::Failed("offline".into()),
+            Done::KnownBad(NEW.into()),
+            onto(NEW),
+        ] {
+            assert!(again(&done, &root), "{done:?}");
+        }
+        assert!(!again(&Done::Held("slugger".into()), &root));
+        assert!(!again(&Done::UpToDate, Path::new("/b/gone.ouro")));
+        world.stopped.set(true);
+        assert!(!again(&Done::UpToDate, &root));
     }
 
     #[test]
@@ -1845,6 +2060,7 @@ mod tests {
         world.release = None;
         assert_eq!(run(&world), Done::UpToDate);
 
+        let now = world.now.get();
         world.release = Some(NEWER);
         world.last_inbound.set(Some(now));
         assert_eq!(run(&world), onto(NEWER));

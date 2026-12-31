@@ -1335,9 +1335,9 @@ impl BackgroundScheduler {
         });
     }
 
-    /// With `autoUpdate` on, starts the launchd job that installs a newer release at the next
-    /// lull (`ouro-v2 update --at-lull`), at most once an hour since it runs with the sweep. The
-    /// job, not the daemon, waits for the lull, so a daemon it restarts cannot cut it off. Only a
+    /// With `autoUpdate` on, sees to it once an hour, with the sweep, that the launchd job runs
+    /// that looks for a newer release every minute and installs it at a lull
+    /// (`ouro-v2 update --at-lull`). The job, not the daemon, waits for the lull, so a daemon it restarts cannot cut it off. Only a
     /// Mac's launchd runs it; doctor says so elsewhere.
     fn start_auto_update(&self, now_ms: u64) {
         let bundle = self.daemon.bundle();
