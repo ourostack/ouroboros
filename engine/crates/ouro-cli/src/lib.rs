@@ -5901,6 +5901,8 @@ fn execute(
                     rate_limit_fix(&again, repo, &problem)
                 } else if schema_compatibility::refused(&problem) {
                     schema_compatibility::REPAIR.to_owned()
+                } else if schema_compatibility::busy(&problem) {
+                    format!("run `{check}` again in a minute")
                 } else if code == "checksum_mismatch" {
                     format!(
                         "retry `{check} --check --json` or verify the release assets on https://github.com/{repo}/releases"
