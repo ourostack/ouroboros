@@ -33,3 +33,5 @@ mod stop_ends_commands;
 mod time_turns;
 mod two_machines;
 mod up_after_down;
+#[cfg(windows)]
+mod windows_daemon_record;
