@@ -13,7 +13,7 @@ use ouro_sense_sdk::{
 use sense_a2a::crypto::{FriendsKind, seal_envelope};
 use sense_a2a::seen::MemorySeenLedger;
 use sense_a2a::server::RateLimitConfig;
-use sense_a2a::{A2AConfig, A2AHealthReport, A2AIdentity, A2ASense, PeerEndpoint};
+use sense_a2a::{A2AConfig, A2AHealthReport, A2AIdentity, A2ASense, DaemonProgram, PeerEndpoint};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -464,6 +464,58 @@ fn a_sense_cut_off_from_the_daemon_answers_503() {
     assert_eq!(post(&rig, "/a2a", &message), 200);
     assert_eq!(rig.sense.client().health(), (HealthStatus::Running, None));
     rig.sense.stop();
+}
+
+/// 2026-12-31: security software removed `ouro-v2`, and only the senses were left to say so.
+#[test]
+fn the_card_says_when_the_daemons_program_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = |name: &str| {
+        dir.path()
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    };
+    std::fs::write(exe("sense-mail"), "").unwrap();
+    std::fs::write(
+        dir.path().join("launchd.log"),
+        "2026-12-31 03:10:45.1 (gui/501/bot.ouro.v2.assistant [7]) <Notice>: exited due to SIGKILL | sent by wdavdaemon[88], ran for 5ms\n",
+    )
+    .unwrap();
+    let mut cfg = A2AConfig::new("assistant", "127.0.0.1:0", "https://agent.example.test/a2a");
+    cfg.daemon_program = Arc::new(DaemonProgram::at(
+        Some(dir.path().into()),
+        dir.path(),
+        "assistant",
+    ));
+    // The daemon's end of the link is held, and never answers.
+    let (link, _daemon) = duplex();
+    let link = Mutex::new(Some(link));
+    let sense = A2ASense::start(
+        cfg,
+        SENSE_TOKEN,
+        A2AIdentity::generate().unwrap(),
+        Arc::new(MemorySeenLedger::default()),
+        None,
+        Arc::new(move || {
+            let link = link.lock().unwrap().take();
+            link.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+        }),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let listen = sense.local_addr().unwrap();
+    let ouro = || {
+        let path = "/.well-known/agent-card.json";
+        request(listen, "GET", path, "localhost", &[], "").json()["metadata"]["ouro"].take()
+    };
+    let gone = ouro();
+    assert_eq!(gone["daemonAnswers"], false);
+    assert_eq!(gone["daemonProgramGone"], true);
+    assert_eq!(gone["daemonKilledBy"], "wdavdaemon");
+    std::fs::write(exe("ouro-v2"), "").unwrap();
+    let back = ouro();
+    assert_eq!(back["daemonAnswers"], false);
+    assert!(back.get("daemonProgramGone").is_none() && back.get("daemonKilledBy").is_none());
+    sense.stop();
 }
 
 #[test]

@@ -17,6 +17,7 @@ use crate::crypto::{
     open_sealed_envelope, seal_envelope, verify_envelope_signature, x25519_public_from_ed25519,
 };
 use crate::handoff::KEY_HANDOFFS_FIELD;
+use crate::program::DaemonProgram;
 use crate::seen::SeenLedger;
 use crate::sense::A2AHandler;
 use crate::{MAX_A2A_REQUEST_BYTES, TRANSPORT, attachments};
@@ -195,6 +196,7 @@ pub struct ServerContext {
     pub agent_name: String,
     pub public_url: Option<String>,
     pub intake: Arc<Intake>,
+    daemon_program: Arc<DaemonProgram>,
     limiter: Mutex<RateLimiter>,
 }
 
@@ -210,6 +212,7 @@ pub struct ServerStartParams {
     pub public_url: Option<String>,
     pub rate_limit: RateLimitConfig,
     pub intake: Arc<Intake>,
+    pub daemon_program: Arc<DaemonProgram>,
 }
 
 impl A2AHttpServer {
@@ -224,6 +227,7 @@ impl A2AHttpServer {
             agent_name: params.agent_name,
             public_url: params.public_url,
             intake: params.intake,
+            daemon_program: params.daemon_program,
             limiter: Mutex::new(RateLimiter::new(params.rate_limit)),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -440,6 +444,7 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
             return;
         }
         if path == "/.well-known/agent-card.json" || path == "/agent-card.json" {
+            let daemon_answers = ctx.intake.client.wait_connected(Duration::ZERO);
             let mut card = json!({
                 "name": ctx.agent_name,
                 "description": "Ouroboros v2 signed A2A agent",
@@ -460,9 +465,15 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
                     "machineId": ouro_sense_sdk::read_local_machine_id(),
                     "machine": ouro_sense_sdk::read_local_machine_name(),
                     // This sense outlives its daemon, and peers watch the agent by this card.
-                    "daemonAnswers": ctx.intake.client.wait_connected(Duration::ZERO),
+                    "daemonAnswers": daemon_answers,
                 }}
             });
+            if !daemon_answers && let Some(gone) = ctx.daemon_program.gone() {
+                card["metadata"]["ouro"]["daemonProgramGone"] = json!(true);
+                if let Some(by) = gone.killed_by {
+                    card["metadata"]["ouro"]["daemonKilledBy"] = json!(by);
+                }
+            }
             if ctx.intake.staging_dir.is_some() {
                 card["metadata"]["ouro"]["maxAttachmentBytes"] = json!(attachments::MAX_BYTES);
             }

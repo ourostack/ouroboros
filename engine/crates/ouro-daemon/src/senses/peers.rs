@@ -12,6 +12,11 @@
 //!   <machine>`, and the agent is woken by a one-shot scheduled task that names the machine and
 //!   how to bring it back. If the machine couldn't say, the wake says so and starts with this side.
 //!
+//! A peer whose card says that its `ouro-v2` program is gone ([`Fault::Program`]) can't be restarted
+//! or asked anything there. The agent is told that instead, also when it is found after the peer
+//! went dark (`a2a <peer> program-gone <machine>`), and that putting back what security software
+//! removed is for the machine's owner to decide.
+//!
 //! The machine is asked at every check until the card answers, so either verdict is corrected: a
 //! peer that goes down behind a broken link is dark within minutes, and a dark one whose daemon
 //! has run for [`DARK_AFTER`] checks has only lost its link.
@@ -95,6 +100,8 @@ const SETTLED: u32 = 2;
 const MOST_DOUBLINGS: u32 = 2;
 /// [`probe_card`]'s error for a card whose sense says that it can't reach its daemon.
 const SENSE_ALONE: &str = "its a2a sense answers there, and its daemon does not";
+/// How its error starts when that sense also says that the daemon's program is gone.
+const PROGRAM_GONE: &str = "its a2a sense answers there, its daemon does not, and the `ouro-v2` program is gone from that machine";
 /// When this machine's `ouro-v2 doctor --all --tell` last told the agent about each peer, by name.
 const TOLD: &str = "doctor-told";
 
@@ -148,6 +155,12 @@ pub struct Seen {
     /// It is dark, and the agent was told that its a2a sense lost its daemon.
     #[serde(default)]
     pub sense_told: bool,
+    /// Its a2a sense said at the last check that the daemon's program is gone from its machine.
+    #[serde(default)]
+    pub program_gone: bool,
+    /// It is dark, and the agent was told that.
+    #[serde(default)]
+    pub program_told: bool,
     /// How many checks it may miss for the planned work last seen on its machine.
     #[serde(default)]
     pub planned: u32,
@@ -162,6 +175,7 @@ pub struct Seen {
 impl Seen {
     fn fault(&self) -> Fault {
         match self {
+            s if s.program_gone && !s.link_broken => Fault::Program,
             s if s.daemon_down => Fault::Daemon,
             s if s.sense_alone => Fault::Sense,
             s if s.link_broken => Fault::Link,
@@ -177,6 +191,8 @@ pub enum Fault {
     Link,
     /// Its a2a sense answers, and can't reach its daemon.
     Sense,
+    /// Its a2a sense says that the daemon's program is gone, so nothing there can start it.
+    Program,
     /// Its machine says that its daemon doesn't run.
     Daemon,
     /// Its machine couldn't say, so it can be on either side.
@@ -559,7 +575,7 @@ pub fn observe(
         (seen.down, seen.flips) = (0, 0);
         (seen.planned, seen.worked) = (0, 0);
         (seen.dark, seen.link_broken, seen.daemon_down) = (false, false, false);
-        seen.sense_told = false;
+        (seen.sense_told, seen.program_told) = (false, false);
         return told.then(|| line("back")).flatten();
     }
     seen.misses = seen.misses.saturating_add(1);
@@ -614,14 +630,17 @@ pub fn observe(
         // Told already where to look, which the daemon's answer doesn't change.
         let known = seen.sense_told && seen.fault() == Fault::Sense;
         seen.flips += u32::from(seen.dark);
-        seen.sense_told = false;
+        (seen.sense_told, seen.program_told) = (false, false);
         (seen.dark, seen.link_broken, seen.daemon_down) = (false, true, false);
         return if known { None } else { line("link-broken") };
     }
     let down = seen.down >= SETTLED;
     if seen.dark {
         seen.daemon_down |= down;
-        return None;
+        // What the agent was told to do, such as a restart, can't work.
+        let news = seen.program_gone && !seen.program_told;
+        seen.program_told |= news;
+        return news.then(|| line("program-gone")).flatten();
     }
     // A daemon that keeps crashing is caught running now and then, so how often it was down counts
     // too, and a peer nothing was said of yet isn't left in doubt for long.
@@ -644,6 +663,7 @@ pub fn observe(
         seen.down = 0;
     }
     seen.sense_told = seen.fault() == Fault::Sense;
+    seen.program_told = seen.fault() == Fault::Program;
     line("dark")
 }
 
@@ -694,7 +714,31 @@ pub fn recovery(
     );
     // Known only by a `url` that goes through this machine.
     let unnamed = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]");
+    let there = if unnamed {
+        "its own machine"
+    } else {
+        host.as_str()
+    };
+    // For a sense too old to say so, or one that is gone as well.
+    let lost = "If `ouro-v2` itself is gone there, find out what removed it before anything else: \
+                putting back a file that security software removed is for the machine's owner to \
+                decide.";
     match fault {
+        Fault::Program => {
+            return format!(
+                "Its a2a sense still runs on {there} and says that the agent's `ouro-v2` file is \
+                 gone. The daemon, its minder and the updater are all that file, so nothing there \
+                 can bring the agent back, and `ouro-v2 status`, `doctor` and `restart` can't run. \
+                 If an update of the agent is running there, let it finish and check again. If not, \
+                 find out what removed the file, only by reading: on a Mac, \
+                 `/var/log/com.apple.xpc.launchd/launchd.log` says what killed the daemon, and \
+                 `mdatp threat list` what Microsoft Defender removed. If security software removed \
+                 it, or you can't tell what did, don't put it back, install it again, or change \
+                 that software: that is for the machine's owner to decide, so tell your owner what \
+                 you found and ask. Only if you have seen that something else removed it, install \
+                 `ouro-v2` there again."
+            );
+        }
         Fault::Link => {
             return format!(
                 "Its daemon on {host} is running, so don't restart it or take over its work. Start \
@@ -703,17 +747,12 @@ pub fn recovery(
             );
         }
         Fault::Sense => {
-            let there = if unnamed {
-                "its own machine"
-            } else {
-                host.as_str()
-            };
             return format!(
                 "Your link to it works: its a2a sense answers, and says it can't reach the agent's \
                  daemon. So look on {there}: `ouro-v2 status` and `ouro-v2 doctor` there say what is \
                  wrong. If an upgrade or restart of the agent is running, let it finish and check \
                  again. If its daemon runs, leave that and its work alone and mend the a2a sense; \
-                 restart the daemon only if it isn't running. {hung}"
+                 restart the daemon only if it isn't running. {lost} {hung}"
             );
         }
         Fault::Daemon => {
@@ -736,7 +775,8 @@ pub fn recovery(
         Some(true) => format!(
             "{host} is still on the tailnet, so the machine is up: ssh in and run `ouro-v2 status`. \
              If an upgrade or restart of the agent is running there, let it finish and check \
-             again; restart the agent's daemon only if it isn't running, or runs and stays silent."
+             again; restart the agent's daemon only if it isn't running, or runs and stays silent. \
+             {lost}"
         ),
         Some(false) => format!(
             "{host} is off the tailnet too, so the machine is down or frozen, unless \
@@ -772,6 +812,7 @@ pub fn dark_prompt(peer: &Peer, misses: u32, why: &str, fault: Fault, recovery: 
     let lanes =
         format!("Its lanes' work lives on their pushed branches and desk cards, not on {host}");
     let state = match fault {
+        Fault::Program => "has lost its `ouro-v2` program",
         Fault::Sense => "has an a2a sense that lost its daemon",
         _ => "can't be reached from here",
     };
@@ -780,6 +821,7 @@ pub fn dark_prompt(peer: &Peer, misses: u32, why: &str, fault: Fault, recovery: 
             "{recovery} If you can't mend the link, tell your owner what you tried. You are woken \
              again if its daemon stops."
         ),
+        Fault::Program => format!("{recovery} {lanes}: while it stays down, {take_over}."),
         Fault::Daemon => format!(
             "You are on another machine, so bringing it back may be yours. {recovery} {lanes}: if \
              it stays down, {take_over}. If you can't bring it back, tell your owner what you tried."
@@ -894,7 +936,9 @@ pub fn check(
                 }
             }
         }
-        seen.sense_alone = result.as_ref().is_err_and(|why| why == SENSE_ALONE);
+        let why = result.as_ref().err();
+        seen.program_gone = why.is_some_and(|why| why.starts_with(PROGRAM_GONE));
+        seen.sense_alone = seen.program_gone || why.is_some_and(|why| why == SENSE_ALONE);
         let on = |host: &str| match tailnet.get(host) {
             Some(false) => Some(String::new()),
             _ => commands(host),
@@ -1086,6 +1130,7 @@ fn wake(
     let title = match fault {
         Fault::Link => format!("Your link to {name} on {host} is broken"),
         Fault::Sense => format!("{name}'s a2a sense on {host} can't reach its daemon"),
+        Fault::Program => format!("{name}'s `ouro-v2` program is gone from {host}"),
         Fault::Daemon => format!("{name} on {host} is dark"),
         Fault::Unknown => format!("{name} on {host} can't be reached from here"),
     };
@@ -1120,8 +1165,29 @@ pub fn probe_card(peer: &Peer) -> Result<Value, String> {
         .map_err(|e| format!("its agent card is not JSON: {e}"))?;
     match card["did"].as_str() {
         Some(did) if did != peer.did => Err(format!("another agent answers there ({did})")),
-        _ if card["metadata"]["ouro"]["daemonAnswers"] == false => Err(SENSE_ALONE.into()),
+        _ if card["metadata"]["ouro"]["daemonAnswers"] == false => {
+            Err(sense_alone(&card["metadata"]["ouro"]))
+        }
         _ => Ok(card),
+    }
+}
+
+/// What a sense without its daemon says is wrong there, from its card's `ouro` part.
+fn sense_alone(ouro: &Value) -> String {
+    if ouro["daemonProgramGone"] != true {
+        return SENSE_ALONE.into();
+    }
+    // The name lands in the agent's prompt, so only what looks like a program's name does.
+    let named = |by: &&str| {
+        let ok = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+        !by.is_empty() && by.len() <= 64 && by.chars().all(ok)
+    };
+    match ouro["daemonKilledBy"].as_str().filter(named) {
+        Some("wdavdaemon") => {
+            format!("{PROGRAM_GONE}; `wdavdaemon` (Microsoft Defender) killed the daemon")
+        }
+        Some(by) => format!("{PROGRAM_GONE}; `{by}` killed the daemon"),
+        None => PROGRAM_GONE.into(),
     }
 }
 

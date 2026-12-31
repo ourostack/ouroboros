@@ -1,0 +1,1 @@
+When security software removes an agent's `ouro-v2` file, the agents that watch it from other machines are now told that within minutes, with what killed it when the Mac's log says. They are told that putting the file back is for the machine's owner to decide, where before they were told to restart an agent that couldn't start.
