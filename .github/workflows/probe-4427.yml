@@ -1,0 +1,91 @@
+name: Installed rollback 4427 on alpha.3752
+on:
+  push:
+    branches: [probe/4427-installed-3752-44a6682b]
+permissions:
+  contents: read
+jobs:
+  installed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 64
+          persist-credentials: false
+          sparse-checkout: scripts/probe-4427.cjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.12.0'
+      - name: Check the published bytes and all ten fixed cases
+        run: |
+          set -eu
+          test "$(git hash-object scripts/probe-4427.cjs)" = 8910b8b9c02f1c34fdf675f72e61656d05cd751d
+          mkdir -p proof/home proof/work
+          env -i PATH="$PATH" HOME="$PWD/proof/home" TMPDIR="$PWD/proof/work" OURO_SELF_UPDATE_E2E=1 npm_config_cache="$PWD/proof/cache" npm_config_userconfig="$PWD/proof/home/.npmrc" node <<'NODE'
+          const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path')
+          const exec = (cmd, args, opts = {}) => require('node:child_process').execFileSync(cmd, args, { timeout: 90000, ...opts })
+          const hash = (bytes, algo = 'sha256', format = 'hex') => require('node:crypto').createHash(algo).update(bytes).digest(format)
+          async function get(url) {
+            const r = await fetch(url, {redirect: 'error', signal: AbortSignal.timeout(30000)})
+            assert.equal(r.status, 200, url)
+            return r
+          }
+          async function replay() {
+            const version = '0.1.0-alpha.3752', previous = '0.1.0-alpha.3232'
+            const manifest = await (await get(`https://registry.npmjs.org/@ouro.bot%2fcli/${version}`)).json()
+            assert.equal(manifest.name, '@ouro.bot/cli')
+            assert.equal(manifest.version, version)
+            assert.equal(manifest.gitHead, '5ca9a1011e17d3d958ba5a093e3a178b011fd08b')
+            const merge = 'baa9f416a9b6d3ff8ebe1749c10e475f411df6fa'
+            exec('git', ['merge-base', '--is-ancestor', merge, manifest.gitHead])
+            const {tarball, integrity} = manifest.dist
+            assert.equal(new URL(tarball).origin, 'https://registry.npmjs.org')
+            const bytes = Buffer.from(await (await get(tarball)).arrayBuffer())
+            assert.equal('sha512-' + hash(bytes, 'sha512', 'base64'), integrity)
+            console.log({merge, gitHead: manifest.gitHead, tarball, integrity, sha256: hash(bytes)})
+            const archive = path.resolve('proof/published.tgz'), prefix = path.resolve('proof/installation')
+            fs.writeFileSync(archive, bytes)
+            exec('npm', ['install', '--prefix', prefix, '--ignore-scripts', '--no-audit', '--no-fund', archive], {timeout: 145000, stdio: 'inherit'})
+            const root = path.join(prefix, 'node_modules/@ouro.bot/cli')
+            const installed = JSON.parse(fs.readFileSync(path.join(root, 'package.json')))
+            assert.equal(installed.name, manifest.name)
+            assert.equal(installed.version, version)
+            const entry = 'daemon/ouro-entry.js'
+            const modules = ['versioning/self-update.js', 'versioning/self-update-defaults.js', 'versioning/release-sources.js', 'versioning/ouro-version-manager.js', 'versioning/version-intent.js', 'versioning/update-state.js', 'daemon/versions-here.js', 'versioning/ouro-path-installer.js']
+            const file = name => path.join(root, 'dist/heart', name)
+            for (const name of [entry, ...modules]) {
+              const digest = hash(exec('tar', ['-xOf', archive, 'package/dist/heart/' + name], {maxBuffer: 16777216}))
+              assert.equal(hash(fs.readFileSync(file(name))), digest, name)
+              console.log('Installed matches archive:', name, digest)
+            }
+            const cli = exec(process.execPath, [file(entry), '--version']).toString().trim()
+            assert.equal(cli, version)
+            console.log({installed: installed.version, cli})
+            fs.writeFileSync('proof/loaded.cjs', `process.on('exit', () => require('node:fs').writeFileSync('proof/modules.json', JSON.stringify(Object.keys(require.cache))))`)
+            const result = path.resolve('proof/cases.json')
+            exec(process.execPath, ['--require', './proof/loaded.cjs', 'scripts/probe-4427.cjs', '--worker', root, result, 'fixed'], {stdio: 'inherit'})
+            const loaded = JSON.parse(fs.readFileSync('proof/modules.json'))
+            for (const name of modules) assert.ok(loaded.includes(file(name)), name)
+            console.log('Loaded all eight verified fixture modules')
+            const {cases} = JSON.parse(fs.readFileSync(result))
+            assert.equal(cases.length, 10)
+            assert.equal(new Set(cases.map(c => c.scenario.name)).size, 10)
+            for (const {scenario: s, checks, unexpected, after, counts, rolledBack} of cases) {
+              console.log(s.name, {current: after.current, previous: after.previous, removed: after.state.removedPrevious, counts, rollback: rolledBack.current})
+              assert.deepEqual(unexpected, [])
+              assert.ok(Object.values(checks).every(Boolean))
+              assert.equal(after.previous, s.removed ? null : s.updated ? version : previous)
+              assert.equal(after.current, s.updated ? '0.1.0-alpha.9002' : version)
+              if (s.removed) {
+                assert.equal(after.state.removedPrevious, previous)
+                assert.ok(!after.held.includes(previous))
+              }
+              assert.equal(counts.npm > 0, !s.impossible && s.mode !== 'share')
+              assert.deepEqual(counts.restored, s.removed ? [previous] : [])
+            }
+            console.log('PASS: all ten installed cases, including rollback')
+          }
+          replay().catch(error => { console.error(error); process.exitCode = 1 })
+          NODE
