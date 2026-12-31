@@ -645,6 +645,90 @@ fn an_agent_put_down_tells_its_other_machines_however_its_daemon_ended() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "../../../test-support/escaped_command.rs"]
+mod escaped_command;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn escaped_workers_daemon_shutdown_and_recovery() {
+    use ouro_sandbox::inspect_process;
+    for how in ["shutdown", "term", "kill"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let (mut daemon, client) = start(&root);
+        let command = format!("echo $$ > leader; {}", escaped_command::command());
+        let asked = ask(&root, &command);
+        let pids: Vec<u32> = wait_for("the disposable timeout and sleep", || {
+            let text = std::fs::read_to_string(root.join("workers")).ok()?;
+            let parsed: Result<Vec<_>, _> = text.split_whitespace().map(str::parse).collect();
+            parsed.ok().filter(|pids| pids.len() == 2)
+        });
+        let mut all = pids.clone();
+        all.push(
+            std::fs::read_to_string(root.join("leader"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap(),
+        );
+        let identities: Vec<_> = all
+            .iter()
+            .map(|&pid| (pid, inspect_process(pid).unwrap().unwrap().start_token))
+            .collect();
+        match how {
+            "shutdown" => {
+                client.shutdown().unwrap();
+            }
+            "term" => {
+                assert!(signal("-TERM", &daemon.0.id().to_string()));
+            }
+            "kill" => {
+                daemon.0.kill().unwrap();
+            }
+            _ => unreachable!(),
+        }
+        daemon.0.wait().unwrap();
+        let next = (how == "kill").then(|| start(&root));
+        let remains = || {
+            identities
+                .iter()
+                .filter_map(|&(pid, start)| {
+                    inspect_process(pid)
+                        .unwrap()
+                        .is_some_and(|info| info.start_token == start)
+                        .then_some(pid)
+                })
+                .collect::<Vec<_>>()
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !remains().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let survivors = remains();
+        for &(pid, start) in &identities {
+            if inspect_process(pid)
+                .unwrap()
+                .is_some_and(|info| info.start_token == start && !info.zombie)
+            {
+                assert!(signal("-KILL", &pid.to_string()));
+            }
+        }
+        if let Some((mut recovered, client)) = next {
+            client.shutdown().unwrap();
+            recovered.0.wait().unwrap();
+        }
+        assert!(
+            asked.join().unwrap().is_err(),
+            "the stopped turn reported a result"
+        );
+        eprintln!(
+            "actual daemon {how}: timeout/sleep={pids:?}, all={all:?}, survivors={survivors:?}"
+        );
+        assert!(survivors.is_empty());
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn killing_a_daemon_ends_its_foreground_shell_and_child_before_resume() {
