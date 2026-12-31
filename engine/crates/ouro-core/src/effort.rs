@@ -3,7 +3,7 @@
 use crate::exec::Effort;
 use crate::message::{ContentBlock, Message, Role};
 use crate::turn::{CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT};
-use crate::waiting::NOT_SENT;
+use crate::waiting::{NOT_SENT, is_line};
 
 /// How the id of the message that opens a turn starts, before the turn's key. A turn picked up
 /// again opens with the same id.
@@ -87,7 +87,7 @@ pub fn chosen_effort(
     let mut start = turn_start;
     while let Some(message) = history.get(start)
         && opened(message).is_none()
-        && (same_step(message) || message.text().starts_with(NOT_SENT))
+        && (same_step(message) || message.text().starts_with(NOT_SENT) || is_line(&message.text()))
         && let Some(earlier) = history[..start]
             .iter()
             .rposition(|m| m.role == Role::User && !has_results(m))
@@ -254,6 +254,13 @@ mod tests {
         // Handing an answer back is a new step of the same turn.
         history.push(Message::assistant_text("four"));
         history.push(Message::user_text(NOT_SENT));
+        assert_eq!(chosen_effort(&history, history.len() - 1, None), medium);
+
+        // So is what comes after a first word.
+        history.push(Message::assistant_text("Looking at the puzzle."));
+        history.push(Message::user_text(
+            "[Nora has waited 9 s for your reply; you last wrote to them 0 s ago.]",
+        ));
         assert_eq!(chosen_effort(&history, history.len() - 1, None), medium);
 
         history.push(Message::user_text("Kit's next question"));

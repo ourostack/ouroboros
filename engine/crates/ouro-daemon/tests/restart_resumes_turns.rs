@@ -3670,7 +3670,8 @@ fn a_wait_on_another_machine_is_left_alone() {
 
 #[test]
 fn a_model_thinking_without_sending_is_left_alone() {
-    let (sent, asked, _, starts) = played(vec![Act::Think(REPLY)]);
+    // By mail, where nobody is owed a first word that would let the request go.
+    let (sent, asked, _, starts) = played_as(["mail", SAM_MAIL], vec![Act::Think(REPLY)]);
     assert_eq!(sent, [REPLY]);
     assert_eq!((asked.len(), starts), (1, 1));
 }

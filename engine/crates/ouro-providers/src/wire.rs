@@ -800,6 +800,8 @@ pub trait Decoder: Send {
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ModelError>;
     /// True once the terminal event arrived; the driver stops reading.
     fn done(&self) -> bool;
+    /// Whether the model has begun a tool call. The call itself only comes out whole.
+    fn began_call(&self) -> bool;
     /// Usage already received but not emitted when the response is interrupted.
     fn interrupted_usage(&mut self) -> Usage {
         Usage::default()
@@ -853,6 +855,10 @@ impl<D: Decoder + 'static> DecodedStream<D> {
             match self.decoder.on_event(&ev) {
                 Ok(out) => {
                     self.accepted = true;
+                    // A long call is written without a word, and isn't silence.
+                    if self.decoder.began_call() && !self.cancel.keep() {
+                        return self.fail(ModelError::Cancelled);
+                    }
                     if matches!(out.last(), Some(ModelEvent::TextDelta(_))) {
                         self.thinking = None;
                     } else if self.thinking.is_none() {

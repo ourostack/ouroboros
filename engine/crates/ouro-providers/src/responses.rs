@@ -496,4 +496,8 @@ impl Decoder for ResponsesDecoder {
     fn done(&self) -> bool {
         self.done
     }
+
+    fn began_call(&self) -> bool {
+        self.holding
+    }
 }

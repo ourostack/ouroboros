@@ -7,9 +7,15 @@
 //! A turn has one voice in the chat it answers: its final text, or, once it has written there
 //! with `send_message`, only that. The turn loop then hands a final text back once
 //! ([`NOT_SENT`]), so an answer written there is sent rather than lost.
+//!
+//! The first word is not left to the model alone, since it can't speak while it thinks. Once they
+//! have gone [`Waiting::word_within`] without one, the turn loop lets go of a request that has
+//! said nothing yet and asks for that word first ([`Waiting::ask`]).
 
 use crate::exec::ToolCall;
+use crate::message::AS_SAID;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// What the model is told when it ends with text in a chat it already wrote to with
 /// `send_message`.
@@ -20,7 +26,7 @@ pub const NOT_SENT: &str = "[Not sent: you already wrote to this chat with send_
 pub const BESIDE: &str = "#side";
 
 /// The chat a turn answers, where `send_message` reaches it mid-turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Waiting {
     /// How the line names the one person who waits: their display name, or "The person".
     /// `None` (a group, mail) shows no line.
@@ -36,6 +42,9 @@ pub struct Waiting {
     pub streams: bool,
     /// Whether an earlier attempt of the turn already wrote there with `send_message`.
     pub wrote: bool,
+    /// How long they may go without a word before the turn asks for one. `None` leaves it to the
+    /// model.
+    pub word_within: Option<Duration>,
 }
 
 /// How long the person has waited, and when the agent last wrote to them. Kept with the turn's
@@ -44,7 +53,7 @@ pub struct Waiting {
 /// They wait since the oldest message the agent hasn't written to them after reading. When it has
 /// written since every one, nothing shows whether that was the answer or only a word on the way,
 /// so the count goes on until they write again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Wait {
     /// When they sent the message they wait on (`Clock` ms).
     pub since_ms: u64,
@@ -89,6 +98,45 @@ impl Wait {
 }
 
 impl Waiting {
+    /// What the model is asked in the one step that writes the word they are owed. It goes with
+    /// that request only.
+    pub fn ask(&self, now_ms: u64, wait: &Wait) -> String {
+        let who = self.who.as_deref().unwrap_or("The person");
+        let waited = span(now_ms.saturating_sub(wait.since_ms));
+        format!(
+            "[{who} has waited {waited} and you haven't written to them since they wrote. Write to them now, as plain text: the answer if you have it, otherwise one short line of your own about what they asked and what you're doing about it. It reaches them as soon as you've written it, and you go on right after, so start nothing else first. If it needs no reply, call rest.]"
+        )
+    }
+
+    /// The `send_message` arguments that send them `text`, in the thread they wrote in.
+    pub fn word(&self, text: &str, wait: Option<&Wait>) -> serde_json::Value {
+        let mut input = serde_json::json!({
+            AS_SAID: "They have had no word from me since they wrote.",
+            "sense": self.sense,
+            "conversation_id": self.conversation_id,
+            "text": text.trim(),
+        });
+        if let Some(thread) = self.thread_now(wait) {
+            input["in_reply_to"] = thread.into();
+        }
+        input
+    }
+
+    /// The thread an answer goes in. One that joined later may be from elsewhere in the chat.
+    pub fn thread_now(&self, wait: Option<&Wait>) -> Option<&str> {
+        let joined = wait.is_some_and(|wait| wait.joined);
+        self.thread.as_deref().filter(|_| !joined)
+    }
+
+    /// The line after a word that reached them as plain text, which didn't end the turn.
+    pub fn after_word(&self, now_ms: u64, wait: &Wait) -> Option<String> {
+        let line = self.line(now_ms, wait, false)?;
+        let line = line.trim_end_matches(']');
+        Some(format!(
+            "{line} What you just wrote has reached them. If it was the whole answer, call rest; if not, go on and end with the answer.]"
+        ))
+    }
+
     /// Whether `call` is a message to them.
     pub fn reaches_them(&self, call: &ToolCall) -> bool {
         let arg = |key: &str| call.input[key].as_str().map(str::trim);
@@ -121,9 +169,7 @@ impl Waiting {
             ""
         };
         // A batch of results puts the turn's opening, which gives the same id, further back.
-        // One that joined later may be from elsewhere in the chat.
-        let thread = self.thread.as_ref().filter(|_| !wait.joined);
-        let thread = thread.map_or(String::new(), |id| {
+        let thread = self.thread_now(Some(wait)).map_or(String::new(), |id| {
             format!(
                 " The message that opened this turn is in a thread, so its answer goes there: in_reply_to \"{id}\"."
             )
@@ -162,6 +208,7 @@ mod tests {
             thread: None,
             streams: true,
             wrote: false,
+            word_within: None,
         }
     }
 

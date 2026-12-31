@@ -734,6 +734,10 @@ impl Decoder for AnthropicDecoder {
         self.done
     }
 
+    fn began_call(&self) -> bool {
+        self.holding
+    }
+
     fn interrupted_usage(&mut self) -> Usage {
         std::mem::take(&mut self.usage)
     }

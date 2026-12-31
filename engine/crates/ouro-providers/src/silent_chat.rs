@@ -126,7 +126,7 @@ impl Race {
                 let Ok(ended) = request.worker.join() else {
                     continue;
                 };
-                if twice && winner != Some(id) {
+                if twice && winner != Some(id) || self.cancel.ran_out() {
                     self.dropped(id, &request.cancel, &ended);
                 }
             }

@@ -226,6 +226,11 @@ const MID_TURN_CHATS: &[(&str, bool, &str)] = &[
 /// which arrives whole and silences that text, is not.
 const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It goes where the message that opened this turn was written, in its thread or the main chat; answer one from anywhere else in the chat with send_message. For the message that opened it, write a word or an update as plain text just before the tool calls it goes with (it is sent as its own message), end with the answer as plain text, and use send_message only to send a file. Once you use send_message here, plain text no longer reaches them this turn: send the rest with it too.";
 
+/// How long someone on a chat goes without a word before the turn is made to write one. Chosen by
+/// the agent on #4434, 2026-12-31, from a week of one person's chats: of 401 turns, one had spoken
+/// within 6 s and half were still silent at 40 s. Fairly sure of the size, not of the second.
+const WORD_WITHIN: std::time::Duration = std::time::Duration::from_secs(6);
+
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
 /// mid-turn is shown to the model as how long they have waited, since `since_ms`.
 fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiting> {
@@ -247,6 +252,8 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         // The app shows it live too, though nobody there is timed.
         streams: to.sense == "ahp" || chat.is_some_and(|(_, streams, _)| *streams),
         wrote: false,
+        // A caller hears nothing written, so a call needs its own way to be told (#4434).
+        word_within: (waits && to.sense != "voice").then_some(WORD_WITHIN),
     })
 }
 
@@ -10564,7 +10571,9 @@ mod waiting_tests {
         );
         assert!(w.streams);
         assert!(!waiting(&dm("imessage"), 0).unwrap().streams);
-        assert!(waiting(&dm("voice"), 0).is_some());
+        assert_eq!(w.word_within, Some(WORD_WITHIN));
+        // A caller hears nothing written.
+        assert_eq!(waiting(&dm("voice"), 0).unwrap().word_within, None);
         assert_eq!(w.thread, None);
         let mut threaded = dm("imessage");
         threaded.reply_to.as_mut().unwrap().in_reply_to = Some("m-7".into());
