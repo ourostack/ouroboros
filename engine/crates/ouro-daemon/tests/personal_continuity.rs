@@ -1064,6 +1064,7 @@ fn a_chat_and_its_side_turn_read_each_others_promised_links_whole() {
     for (maker, reader, whole) in [
         ("cli:orchard", "cli:orchard#side", true),
         ("cli:orchard#side", "cli:orchard", true),
+        ("cli:orchard#side/sub-1", "cli:orchard", true),
         ("cli:orchard#side", "cli:orchard2", false),
         ("cli:orchard2", "cli:orchard", false),
     ] {

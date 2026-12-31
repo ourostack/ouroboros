@@ -1299,10 +1299,13 @@ fn step_number(input: &Value, id: &str, steps: &[Value]) -> Result<usize, String
     ))
 }
 
-/// Whether the session `by` is `session`, a side turn of it or a helper it started.
+/// Whether the session `by` is `session`, a side turn of it or a helper either started.
 fn is_of(by: &str, session: &str) -> bool {
     by.strip_prefix(session).is_some_and(|rest| {
-        rest.is_empty() || rest == ouro_core::waiting::BESIDE || rest.starts_with("/sub-")
+        let rest = rest
+            .strip_prefix(ouro_core::waiting::BESIDE)
+            .unwrap_or(rest);
+        rest.is_empty() || rest.starts_with("/sub-")
     })
 }
 
