@@ -918,15 +918,25 @@ fn whoever_was_blocked_hears_where_things_stand_in_the_agents_own_words() {
         let task = after_a_block(&root, &daemon, (trust, group), t0);
         let told =
             "I couldn't finish answering your message from about 5. The shelf is half drilled.";
-        let send = move |id: &str, chat: &str| {
-            let to = json!({"sense": "teams", "conversation_id": chat, "text": told,
-                "as_said": "they are waiting", "attachments": [{"path": "/etc/hosts"}]});
+        let send = move |id: &str, chat: &str, more: Value| {
+            let mut to = json!({"sense": "teams", "conversation_id": chat, "text": told,
+                "as_said": "they are waiting"});
+            for (key, value) in more.as_object().unwrap() {
+                to[key] = value.clone();
+            }
             call(id, "send_message", to)
         };
+        let thread = || json!({"in_reply_to": "thread-7"});
         let model = ScriptedModel::new(move |step, _| {
             Ok(match step {
-                0 => send("astray", "conv-other"),
-                1 => send("tell", "conv-owner"),
+                0 => send("astray", "conv-other", thread()),
+                1 => send("above", "conv-owner", json!({})),
+                2 => send(
+                    "file",
+                    "conv-owner",
+                    json!({"in_reply_to": "thread-7", "attachments": [{"path": "/etc/hosts"}]}),
+                ),
+                3 => send("tell", "conv-owner", thread()),
                 _ => say("Told them."),
             })
         });
@@ -987,6 +997,7 @@ fn a_block_told_before_the_turn_broke_is_not_told_again() {
             "tell",
             "send_message",
             json!({"sense": "teams", "conversation_id": "conv-owner",
+                "in_reply_to": "thread-7",
                 "text": "I couldn't finish that one.", "as_said": "they are waiting"}),
         )),
         _ => Err(ModelError::Invalid("it broke here".into())),
@@ -1001,6 +1012,84 @@ fn a_block_told_before_the_turn_broke_is_not_told_again() {
     let store = daemon.arc_store().unwrap();
     let done = store.get_scheduled_task(&task.id).unwrap().unwrap().body;
     assert_eq!(done.status, "completed");
+    sense.close(&daemon);
+}
+
+/// A send of the agent's own that may have gone out is not followed by the fixed line.
+#[test]
+fn a_block_told_perhaps_is_not_told_again_in_a_fixed_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "perhaps-agent", json!({}));
+    let t0 = ms("2026-12-10T17:00:00Z");
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+    let sense = TeamsSense::connect(&daemon, &root);
+    let task = after_a_block(&root, &daemon, (Trust::Family, false), t0);
+    let store = daemon.arc_store().unwrap();
+    let key = format!("tool:send_message:scheduled:{}:tell:0011", task.id);
+    let send = ouro_arc::SideEffectAttempt {
+        idempotency_key: &key,
+        action: "sense.outbound",
+        digest: "d",
+        supports_idempotency: false,
+        can_reconcile: false,
+    };
+    store.begin_side_effect(&send, t0).unwrap();
+    let model = ScriptedModel::new(|_, _| Err(ModelError::Refused("safety".into())));
+    let runs = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    BackgroundScheduler::new(daemon.clone(), runs, SchedulerConfig::default()).tick();
+    assert_eq!(model.count(), 1);
+    assert!(sense.sent().is_empty());
+    let done = store.get_scheduled_task(&task.id).unwrap().unwrap().body;
+    assert_eq!(done.status, "failed", "and the agent is told so");
+    sense.close(&daemon);
+}
+
+/// With no model to ask, whoever waits hears the fixed line after a few minutes.
+#[test]
+fn a_block_is_told_when_no_model_can_be_asked() {
+    struct Locked;
+    impl ModelExecutor for Locked {
+        fn not_yet(&self) -> Option<ouro_core::NotYet> {
+            Some(ouro_core::NotYet {
+                provider: "synthetic".into(),
+                why: "locked".into(),
+            })
+        }
+        fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            panic!("it can't be asked")
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "locked-agent", json!({}));
+    let t0 = ms("2026-12-10T17:00:00Z");
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let sense = TeamsSense::connect(&daemon, &root);
+    let task = after_a_block(&root, &daemon, (Trust::Family, false), t0);
+    let store = daemon.arc_store().unwrap();
+    let mut other = reminder("rem-waits", t0);
+    other.one_shot = true;
+    store.create_scheduled_task(&other).unwrap();
+    let scheduler =
+        BackgroundScheduler::new(daemon.clone(), Arc::new(Locked), SchedulerConfig::default());
+    scheduler.tick();
+    assert!(
+        sense.sent().is_empty(),
+        "the agent may still tell them itself"
+    );
+    clock.advance(5 * 60_000);
+    scheduler.tick();
+    scheduler.tick();
+    let sent: Vec<_> = sense.sent().into_iter().map(|m| m.text).collect();
+    assert_eq!(sent, [ouro_daemon::REFUSAL_REPLY]);
+    let status = |id: &str| store.get_scheduled_task(id).unwrap().unwrap().body.status;
+    assert_eq!(status(&task.id), "completed");
+    assert_eq!(
+        status("rem-waits"),
+        "active",
+        "anything else still waits for the model"
+    );
     sense.close(&daemon);
 }
 

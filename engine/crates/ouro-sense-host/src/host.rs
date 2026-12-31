@@ -3716,6 +3716,23 @@ impl Host {
             self.end_step(ctx, stream, group_typing);
             return;
         }
+        if delta == ouro_core::turn::SET_ASIDE {
+            let shows = &ctx.link.capabilities;
+            let shown = std::mem::take(&mut stream.buffer);
+            // Ends its display without keeping it as something the agent said. Where the turn
+            // stays one reply, what follows takes its place.
+            if shows.typing
+                && let Some(id) = stream.id.take()
+            {
+                let _ = self.send_outbound_unjournaled(
+                    ctx,
+                    OutboundKind::StreamFinal,
+                    Some(id),
+                    &shown,
+                );
+            }
+            return;
+        }
         // A new message starts with its words, not the break before them.
         let delta = if stream.buffer.is_empty() {
             delta.trim_start()

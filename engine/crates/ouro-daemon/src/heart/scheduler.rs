@@ -987,8 +987,8 @@ impl BackgroundScheduler {
     }
 
     /// Nobody is left in silence: when the agent can't tell somebody that their message was blocked,
-    /// as when that turn is blocked too, the harness says it in the one fixed line. Its key is the
-    /// task's, so it goes out once.
+    /// as when that turn is blocked too, the harness says it in the one fixed line, on whichever
+    /// machine has the chat. Its key is the task's, so it goes out once.
     fn say_it_stopped(
         &self,
         task: &ScheduledTask,
@@ -996,33 +996,125 @@ impl BackgroundScheduler {
         now_ms: u64,
         (why, diagnostic): (String, String),
     ) -> ReminderVerdict {
-        let (Some((sense, chat)), Some(host)) = (reminder_target(task), self.daemon.sense_host())
-        else {
+        let Some((sense, chat)) = reminder_target(task) else {
             return ReminderVerdict::Undelivered { why, diagnostic };
         };
         let key = format!("told:{}", task.id);
-        let recorder = self.daemon.outbound_recorder("scheduler");
-        let under = task.target_in_reply_to.as_deref();
-        let line = crate::REFUSAL_REPLY;
-        let sent = recorder.send_through(&host, &key, None, |host| {
-            let (message_id, replayed) =
-                host.send_proactive_with_receipt(sense, chat, under, line, &[], &key)?;
-            Ok(crate::outbound_record::Sent {
-                message_id,
-                replayed,
-                said: line.into(),
-            })
-        });
-        match sent {
-            Ok(_) => ReminderVerdict::Delivered,
-            Err(e) if attempt < MAX_REMINDER_ATTEMPTS => ReminderVerdict::Retry {
+        let session = format!("scheduled:{}", task.id);
+        let (under, line) = (task.target_in_reply_to.as_deref(), crate::REFUSAL_REPLY);
+        let mut input = json!({"sense": sense, "conversation_id": chat, "text": line});
+        if let Some(under) = under {
+            input["in_reply_to"] = under.into();
+        }
+        let host = self.daemon.sense_host();
+        let here = host.as_ref().is_some_and(|h| h.is_connected(sense));
+        let there = (self.daemon.copies()).filter(|c| c.carries(here, &session, &key, &input));
+        // Why it didn't go out, and whether that is certain.
+        let failed = match (there, host) {
+            (Some(copies), _) => copies
+                .send_through_another(
+                    crate::heart::copies::For::SendMessage,
+                    &session,
+                    resolve_task_trust(task),
+                    &key,
+                    &input,
+                    &[],
+                    &ouro_core::CancelToken::new(),
+                )
+                .err()
+                .map(|e| (e.why, e.never_sent)),
+            (None, Some(host)) => self
+                .daemon
+                .outbound_recorder("scheduler")
+                .send_through(&host, &key, None, |host| {
+                    let (message_id, replayed) =
+                        host.send_proactive_with_receipt(sense, chat, under, line, &[], &key)?;
+                    Ok(crate::outbound_record::Sent {
+                        message_id,
+                        replayed,
+                        said: line.into(),
+                    })
+                })
+                .err()
+                .map(|e| (e, matches!(host.store().get_side_effect(&key), Ok(None)))),
+            (None, None) => Some(("no sense host is running".into(), true)),
+        };
+        match failed {
+            None => ReminderVerdict::Delivered,
+            Some((e, true)) if attempt < MAX_REMINDER_ATTEMPTS => ReminderVerdict::Retry {
                 at_ms: now_ms.saturating_add(REMINDER_RETRY_BACKOFF_MS[0]),
                 why: format!("{why}, and the fixed notice didn't go out: {e}"),
             },
-            Err(e) => ReminderVerdict::Undelivered {
-                diagnostic: format!("{diagnostic} The fixed notice didn't go out: {e}"),
+            Some((e, never_sent)) => ReminderVerdict::Undelivered {
+                diagnostic: format!(
+                    "{diagnostic} The fixed notice {}: {e}",
+                    if never_sent {
+                        "didn't go out"
+                    } else {
+                        "may not have arrived"
+                    }
+                ),
                 why,
             },
+        }
+    }
+
+    /// While no model can be asked, whoever has waited [`LATE_ENOUGH_MS`] to hear of a blocked
+    /// message gets the fixed line.
+    fn tell_without_a_model(
+        &self,
+        arc: &ArcStore,
+        tasks: &[ScheduledTask],
+        now_ms: u64,
+        report: &mut TickReport,
+    ) {
+        let waits = |t: &ScheduledTask| {
+            t.id.starts_with("refusal-")
+                && t.enabled
+                && t.status == "active"
+                && reminder_target(t).is_some()
+                && (t.created_at_ms).is_some_and(|at| late_enough(at, now_ms))
+        };
+        if !tasks.iter().any(waits) {
+            return;
+        }
+        let others: Vec<String> = (tasks.iter().filter(|t| !waits(t)))
+            .map(|t| t.id.clone())
+            .collect();
+        let left = (self.daemon.copies()).map_or(Ok(Vec::new()), |c| c.tasks_to_leave(&others));
+        let mut skip = match left {
+            Ok(left) => left,
+            Err(e) => return report.errors.push(e.to_string()),
+        };
+        skip.extend(others);
+        loop {
+            let token = format!("sched-{now_ms}-{}", random_hex(&OsRng, 4));
+            let claimed = match arc.claim_due_scheduled_task(now_ms, &token, true, &skip) {
+                Ok(Some(claimed)) => claimed,
+                Ok(None) => return,
+                Err(e) => return report.errors.push(e.to_string()),
+            };
+            let id = claimed.task.id.clone();
+            let why = "no model could be asked".to_string();
+            let settled = match self.say_it_stopped(&claimed.task, 1, now_ms, (why.clone(), why)) {
+                ReminderVerdict::Retry { at_ms, .. } => {
+                    arc.retry_scheduled_task(&id, &token, at_ms).map(|_| ())
+                }
+                verdict => {
+                    let delivered = matches!(verdict, ReminderVerdict::Delivered);
+                    let outcome = if delivered {
+                        "completed"
+                    } else {
+                        "undelivered"
+                    };
+                    arc.complete_scheduled_task(&id, &token, outcome)
+                        .map(|_| ())
+                }
+            };
+            if let Err(e) = settled {
+                report.errors.push(e.to_string());
+            }
+            skip.push(id);
         }
     }
 
@@ -1282,6 +1374,7 @@ impl BackgroundScheduler {
         let held_up = waiting.is_some();
         self.waits(TASKS, waiting);
         if held_up {
+            self.tell_without_a_model(arc, &tasks, now_ms, report);
             return;
         }
 
@@ -1764,7 +1857,10 @@ impl BackgroundScheduler {
         });
         let verdict = match verdict {
             Some(ReminderVerdict::Undelivered { why, diagnostic })
-                if claimed.task.id.starts_with("refusal-") =>
+                if claimed.task.id.starts_with("refusal-")
+                    // The agent's own words may have gone out, or still go once approved.
+                    && waiting_on.is_none()
+                    && !arc.send_unconfirmed(&run_session).unwrap_or(true) =>
             {
                 let why = (why, diagnostic);
                 Some(self.say_it_stopped(&claimed.task, attempt, finished_ms, why))

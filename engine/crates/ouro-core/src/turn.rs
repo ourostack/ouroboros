@@ -195,6 +195,15 @@ pub struct TurnDeps<'a> {
 /// after it is a new message, not more of this one.
 pub const STEP_END: &str = "\u{1e}";
 
+/// Streamed as its own piece when the model that wrote the last words was blocked, or failed in a
+/// blocked one's place: they are no part of the answer that follows.
+pub const SET_ASIDE: &str = "\u{1d}";
+
+/// Whether a streamed piece is a mark between messages and not text.
+pub fn is_stream_mark(piece: &str) -> bool {
+    matches!(piece, STEP_END | SET_ASIDE)
+}
+
 type OnDelta<'a> = &'a mut dyn FnMut(&str);
 type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
 type News<'a> = &'a mut dyn FnMut(&[Message]) -> Result<Vec<String>, String>;
@@ -202,7 +211,7 @@ type News<'a> = &'a mut dyn FnMut(&[Message]) -> Result<Vec<String>, String>;
 /// Optional callbacks into a running turn; all default to none.
 #[derive(Default)]
 pub struct TurnObserver<'a> {
-    /// Receives assistant text as it streams, with [`STEP_END`] as a piece of its own.
+    /// Receives assistant text as it streams, with [`STEP_END`] and [`SET_ASIDE`] as pieces of their own.
     pub on_delta: Option<OnDelta<'a>>,
     /// Receives the whole history each time the turn adds to it: tool calls about to run, their
     /// results, delivered guidance, a continuation request, or the final reply. A host that saves
@@ -6096,10 +6105,12 @@ fn drive(
                             Ok(_) => emitted_prior_step = true,
                             // What it had begun to say may be on screen already.
                             Err(ModelError::RefusedForNow { .. }) => {
+                                cb(SET_ASIDE);
                                 separate = true;
                                 emitted_prior_step = true;
                             }
                             Err(_) if request.is_handed_over() => {
+                                cb(SET_ASIDE);
                                 separate = true;
                                 emitted_prior_step = true;
                             }
@@ -6382,13 +6393,11 @@ fn after_a_stand_in(
     request: &ModelRequest,
     err: ModelError,
 ) -> Result<crate::exec::ModelFallback, TurnError> {
-    let out_of_reach = err.is_outage()
-        || matches!(
-            err,
-            ModelError::UnsupportedModel(_)
-                | ModelError::InvalidRequest(_)
-                | ModelError::ContextOverflow(_)
-        );
+    // A sign-in is waited for, and serves the usual model too.
+    let out_of_reach = !matches!(
+        err,
+        ModelError::Cancelled | ModelError::SignInRefused { .. } | ModelError::SignInMissing { .. }
+    );
     let Some((to, category)) = fallback.clone() else {
         return Err(err.into());
     };

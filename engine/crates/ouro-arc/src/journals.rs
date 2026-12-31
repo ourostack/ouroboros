@@ -870,6 +870,20 @@ impl ArcStore {
         })
     }
 
+    /// Whether a `send_message` of `session`'s may have gone out without a word that it did.
+    pub fn send_unconfirmed(&self, session: &str) -> Result<bool> {
+        let from = format!("tool:send_message:{session}:");
+        let to = format!("tool:send_message:{session};");
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM side_effect_journal WHERE idempotency_key >= ?1 \
+                 AND idempotency_key < ?2 AND status IN ('attempted', 'unknown'))",
+                [from, to],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     pub fn inbound_received_at(&self, key: &str) -> Result<u64> {
         self.read_transaction(|tx| {
             Ok(tx.conn().query_row(

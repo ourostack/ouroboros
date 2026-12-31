@@ -1496,6 +1496,23 @@ fn a_stand_in_out_of_reach_is_passed_over() {
         .collect();
     assert_eq!(asked, MODELS);
 
+    // One that isn't allowed is no different: what stands is the block, not a broken turn.
+    let no = || Err(ModelError::Invalid("authorization rejected".into()));
+    let rig = Rig::new(Scripted::with_replies(vec![blocked(), no(), no(), no()]));
+    let error = run_turn(&rig.deps(), &cfg(), &mut Vec::new(), user()).unwrap_err();
+    assert!(matches!(error, TurnError::Model(ModelError::Refused(c)) if c == "cyber"));
+    // A sign-in is waited for as ever.
+    let out = Err(ModelError::SignInRefused {
+        provider: None,
+        why: "401".into(),
+    });
+    let rig = Rig::new(Scripted::with_replies(vec![blocked(), out]));
+    let error = run_turn(&rig.deps(), &cfg(), &mut Vec::new(), user()).unwrap_err();
+    assert!(matches!(
+        error,
+        TurnError::Model(ModelError::SignInRefused { .. })
+    ));
+
     // Once it has answered, an outage is only that.
     let read = Ok(calls(&[("t1", "read", json!({"tag": "a"}))]));
     let rig = Rig::new(Scripted::with_replies(vec![blocked(), read, busy()]));
@@ -1545,7 +1562,11 @@ fn words_from_before_a_block_stand_apart_and_are_not_kept() {
     let mut history = Vec::new();
     let user = Message::user_text("go");
     run_turn_observed(&deps, &cfg(), &mut history, user, observer).unwrap();
-    assert_eq!(streamed, "I'll look\n\nDone.");
+    let marked = format!("I'll look{}\n\nDone.", ouro_core::turn::SET_ASIDE);
+    assert_eq!(
+        streamed, marked,
+        "whoever shows it knows which words don't count"
+    );
     assert!(!format!("{history:?}").contains("I'll look"));
 }
 

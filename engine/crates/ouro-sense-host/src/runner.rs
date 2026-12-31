@@ -213,6 +213,9 @@ pub fn refusal_notice(
                 format!("which model isn't known here; the reason given was {reason}")
             }
         };
+        let under = (waits.to.in_reply_to.as_deref()).map_or_else(String::new, |id| {
+            format!("\n- Where: in a reply thread, so send with `in_reply_to` `{id}`.")
+        });
         task.title = "Tell them what happened to a blocked message".into();
         task.prompt = format!(
             "A message in this chat was blocked, and whoever wrote it is waiting. They know nothing of it yet unless the exchange above shows otherwise.\n\
@@ -221,7 +224,7 @@ pub fn refusal_notice(
              - Blocked by: the model provider's safety check, before your turn was finished. Such a check can be wrong, and it reads the whole chat, so what set it off isn't known.\n\
              - Asked: {tried}.\n\
              - Said or done before the block: what the exchange above says of that turn, which still stands. If it says nothing, that isn't known. They may have seen the start of an answer that was never finished.\n\
-             - Next: nothing will answer it by itself. Whatever they write next goes to your usual model as always.\n\
+             - Next: nothing will answer it by itself. Whatever they write next goes to your usual model as always.{under}\n\
              Tell them now, in your own words and in a sentence or two, the way you talk to them: which message you mean, that it was blocked and by whom, that the other models were tried if they were, that no answer to it is coming by itself, and where the thing they want stands if you know. \
              Go only by what is here. Leave out what isn't known, and give a clock time only if you know their time zone. \
              You can't see the blocked words. Don't look for them, and don't ask for them again or reworded so that they get through. \

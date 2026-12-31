@@ -298,17 +298,25 @@ impl ToolExecutor for TellsOneChat {
         }
         match hands::tools::destination(&call.input) {
             Ok(to) if to.sense == self.sense && to.conversation_id == self.chat => {
-                // Words only, and where they wrote.
-                let mut call = call.clone();
-                if let Some(input) = call.input.as_object_mut() {
-                    input.retain(|k, _| {
-                        matches!(k.as_str(), "sense" | "conversation_id" | "text" | "as_said")
-                    });
-                    if let Some(under) = &self.under {
-                        input.insert("in_reply_to".into(), under.as_str().into());
-                    }
+                // The call goes as it was saved, or a restart couldn't tell that it had gone.
+                if call.input["attachments"]
+                    .as_array()
+                    .is_some_and(|f| !f.is_empty())
+                {
+                    return ToolOutcome::error(
+                        "this turn sends words only; leave `attachments` out",
+                    );
                 }
-                self.tools.execute_cancellable(&call, ctx, cancel)
+                if to.in_reply_to != self.under.as_deref() {
+                    return ToolOutcome::error(match &self.under {
+                        Some(id) => format!(
+                            "not sent: they wrote in a reply thread, so pass `in_reply_to` `{id}`"
+                        ),
+                        None => "not sent: they wrote in the main chat, so leave `in_reply_to` out"
+                            .into(),
+                    });
+                }
+                self.tools.execute_cancellable(call, ctx, cancel)
             }
             Ok(_) => ToolOutcome::error("this turn writes only to its delivery target"),
             Err(why) => ToolOutcome::error(why),
@@ -7810,7 +7818,7 @@ impl Daemon {
     ) -> Result<TurnReport> {
         let m_ref = Arc::clone(&model);
         let mut text_only = |piece: &str| {
-            if piece != ouro_core::turn::STEP_END {
+            if !ouro_core::turn::is_stream_mark(piece) {
                 on_delta(piece);
             }
         };
