@@ -219,6 +219,7 @@ fn parse_reaction(
                 "update_id": update_id,
                 "message_id": message_id,
                 "raw_emoji": emoji,
+                "chat_type": rx["chat"]["type"],
             }),
         }),
     })
@@ -276,6 +277,7 @@ fn parse_callback_query(
             transport_meta: json!({
                 "update_id": update_id,
                 "callback_query_id": cq_id,
+                "chat_type": cq["message"]["chat"]["type"],
             }),
         }),
     })

@@ -721,7 +721,7 @@ impl DaemonTools {
             } else if running {
                 "before its running turn's next step, after the calls it has already decided on (`urgent` puts a note ahead of those); nobody in the chat sees it"
             } else {
-                "when it next runs; nobody in the chat sees it"
+                "when it next runs. This started no turn and sent nothing: nobody in the chat sees it, and this note won't wake it. If a person should get something now, send it to them yourself with `send_message`"
             },
             "check": match listed {
                 Ok(()) => "peek_session shows steer_pending until read, then steer_delivered; steer_undelivered means a refused turn never read it".into(),

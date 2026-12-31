@@ -93,6 +93,45 @@ fn a_failed_group_turn_tells_the_owner_in_their_chat_and_says_nothing_in_the_gro
 }
 
 #[test]
+fn an_unmarked_reaction_in_a_group_does_not_make_it_the_owners_own_chat() {
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+    client
+        .send_inbound(&group_message("g1", "hi all", None))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    // The same person, later, in the same group, without a word about what kind of chat it is.
+    client
+        .send_inbound(&inbound("chat-dm", GROUP, "alice-ext", "g2", "+1"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    // By the sense's name, which is what a message is sent through, not by its transport's.
+    let chat = rig.host.owners_own_chat();
+    assert_eq!(chat, Some(("chat".into(), OWNER_CHAT.into())));
+    client.shutdown();
+}
+
+#[test]
+fn a_call_the_owner_made_since_is_not_their_own_chat() {
+    let mut everyone = friends();
+    everyone.push(owner_friend("alice", Trust::Family, "phone", "+15550199"));
+    let rig = rig_with_friends(failing_on_fail(), |_| {}, everyone);
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+    let (voice, _) = connect(&rig.host, "voice", "tok-voice", text_caps());
+    assert!(voice.wait_connected(T));
+    voice
+        .send_inbound(&inbound("phone", "call-1", "+15550199", "p1", "hello"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    let chat = rig.host.owners_own_chat();
+    assert_eq!(chat, Some(("chat".into(), OWNER_CHAT.into())));
+    voice.shutdown();
+    client.shutdown();
+}
+
+#[test]
 fn repeated_failures_in_the_same_group_tell_the_owner_once_and_flag_the_streak() {
     let rig = rig_with(failing_on_fail(), |_| {});
     let (client, rec) = connected(&rig);
@@ -831,6 +870,40 @@ fn the_streak_survives_a_restart() {
     assert_eq!(runner.friction.lock().unwrap().len(), 1);
     assert_eq!(sent_to(&rec, OWNER_CHAT), [STREAK_NOTE]);
     client.shutdown();
+}
+
+/// A reaction kept by an older version doesn't say what kind of chat it came from.
+#[test]
+fn a_chat_that_never_said_its_kind_is_not_the_owners_own_chat() {
+    for (transport, key, direct) in [
+        ("teams", "conversation_type", "personal"),
+        ("telegram", "chat_type", "private"),
+    ] {
+        let rig = rig_with_friends(
+            failing_by_kind(),
+            |c| {
+                let binding = TransportBinding {
+                    transport: transport.into(),
+                    trust_ceiling: Trust::Family,
+                };
+                let sense = SenseBinding::new(transport, "tok", vec![binding], true);
+                c.senses.push(sense);
+            },
+            vec![owner_friend("alice", Trust::Family, transport, "alice-ext")],
+        );
+        let (client, _rec) = connect(&rig.host, transport, "tok", text_caps());
+        assert!(client.wait_connected(T));
+        let mut said = inbound(transport, "alice-direct", "alice-ext", "m1", "hi");
+        said.transport_meta = json!({ key: direct });
+        client.send_inbound(&said).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let unsaid = inbound(transport, "quiet-group", "alice-ext", "m2", "+1");
+        client.send_inbound(&unsaid).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let chat = rig.host.owners_own_chat();
+        assert_eq!(chat, Some((transport.into(), "alice-direct".into())));
+        client.shutdown();
+    }
 }
 
 /// Teams and Telegram say a chat is a group in their own words, not with `is_group`.

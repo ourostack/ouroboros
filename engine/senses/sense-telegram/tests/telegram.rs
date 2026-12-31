@@ -70,6 +70,26 @@ fn start_mock_tg() -> std::io::Result<(std::net::SocketAddr, CallLog)> {
     Ok((addr, calls))
 }
 
+/// Without it, a group whose newest event is a reaction or a button can pass for a private chat.
+#[test]
+fn a_reaction_and_a_button_say_what_kind_of_chat_they_came_from() {
+    let chat = json!({"id": 500, "type": "supergroup"});
+    let reaction = json!({"update_id": 1, "message_reaction": {
+        "chat": chat, "message_id": 10, "user": {"id": 99},
+        "new_reaction": [{"type": "emoji", "emoji": "\u{1f44d}"}],
+    }});
+    let button = json!({"update_id": 2, "callback_query": {
+        "id": "cq-1", "from": {"id": 99}, "data": "yes",
+        "message": {"message_id": 10, "chat": chat},
+    }});
+    for update in [reaction, button] {
+        let ParsedUpdate::Inbound { params, .. } = parse_update(&update, 1000).unwrap() else {
+            panic!("expected an inbound event: {update}");
+        };
+        assert_eq!(params.transport_meta["chat_type"], "supergroup");
+    }
+}
+
 #[test]
 fn parses_callback_approval_and_atomic_offset_store_fails_loud_on_corruption() {
     let cb = encode_approval_callback(Decision::Granted, "req-9", "abcdef1234");
