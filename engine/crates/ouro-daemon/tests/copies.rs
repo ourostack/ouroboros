@@ -4079,11 +4079,23 @@ impl Reach {
 
     /// [`Self::peer_message`], with the peer's `board`.
     fn peer_message_with(&self, text: &str, board: Option<Value>) -> SealedEnvelope {
+        self.peer_message_in(text, board, None)
+    }
+
+    fn peer_message_in(
+        &self,
+        text: &str,
+        board: Option<Value>,
+        thread: Option<&str>,
+    ) -> SealedEnvelope {
         let (peer, to) = (&self.peer.key, &self.agent);
         let id = message_id(&peer.did, &to.did, text, text);
         let mut plain = message_envelope(&peer.did, text, now_ms());
         if let Some(board) = board {
             plain["board"] = board;
+        }
+        if let Some(thread) = thread {
+            plain["conversationId"] = json!(thread);
         }
         let kind = FriendsKind::Message;
         seal_envelope_as(&plain, kind, peer, &to.did, &to.x25519_public, &id).unwrap()
@@ -4126,6 +4138,412 @@ fn turn_for(copy: &Copy, id: &str) -> Option<String> {
         .into_iter()
         .map(|t| t.key)
         .find(|key| key.ends_with(id))
+}
+
+#[cfg(unix)]
+fn teams_on_chat_dm() -> (World, Copy, Chatting) {
+    let w = World::new();
+    let path = w.root("mini").join("agent.json");
+    let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    agent["senses"]["teams"]["transport"] = json!("chat-dm");
+    std::fs::write(path, agent.to_string()).unwrap();
+    let a = w.start("mini");
+    let teams = w.teams_on(&a);
+    (w, a, teams)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_main_chat_send_recovers_its_receipt_for_each_spelling() {
+    for address in ["club", "teams:club", "chat-dm:club"] {
+        let (_w, a, teams) = teams_on_chat_dm();
+        let input = json!({"sense":"teams", "conversation_id":address, "text":"Ready."});
+        let mut req = TurnRequest::new("cli:transport", &format!("/tool send_message {input}"));
+        req.trust = Trust::Family;
+        req.inbound_key = Some("test:transport".into());
+        let run = || {
+            a.daemon
+                .run_turn_unjournaled(&req, &SyntheticModel, CancelToken::new())
+                .unwrap()
+        };
+        let first = run();
+        assert_eq!(first.delivered.len(), 1, "{address}");
+        assert_eq!(first.delivered[0].conversation_id, "club");
+        assert_eq!(first.delivered[0].thread_session, None);
+        cut_off_after_send(&a, &req);
+        let again = run();
+        assert_eq!(
+            again.delivered, first.delivered,
+            "{address}: {}",
+            again.text
+        );
+        assert_eq!(*teams.sent.lock().unwrap(), ["Ready."]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_main_chat_reminder_follows_the_busy_turn_for_each_spelling() {
+    for address in ["club", "teams:club", "chat-dm:club"] {
+        let (w, a, teams) = teams_on_chat_dm();
+        w.pass(5 * MINUTE, &[&a]);
+        let mut question = w.in_teams();
+        question.transport = "chat-dm".into();
+        question.conversation_id = "club".into();
+        question.transport_meta = json!({"admitted":true});
+        let before = a.model.asked.lock().unwrap().len();
+        let hangs = w.hang_next();
+        assert!(teams.sense.send_inbound(&question).unwrap().accepted);
+        wait_for_model_calls(&a, before + 1);
+        let input = json!({"sense":"teams","conversation_id":address,"text":"Time to stretch."});
+        *w.tool.lock().unwrap() = Some(("send_message", input));
+        a.remind_in(Some(("teams", address)), "stretch", w.clock.now_ms());
+        let tick = a.scheduler.tick();
+        let pending = a.store.latest_habit_receipt("stretch").unwrap();
+        hangs.store(false, SeqCst);
+        assert!(a.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!(pending.unwrap().outcome, "handed", "{address}: {tick:?}");
+        w.pass(6 * MINUTE, &[&a]);
+        let receipts = a.store.list_habit_receipts(Some("stretch")).unwrap();
+        assert_eq!(receipts.len(), 1, "{address}");
+        assert_eq!(receipts[0].outcome, "completed", "{address}");
+        assert_eq!(a.asked("remember stretch"), 1);
+        let sent = teams.sent.lock().unwrap();
+        assert_eq!(
+            sent.iter()
+                .filter(|s| s.contains("Time to stretch."))
+                .count(),
+            1,
+            "{address}: {sent:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_thread_named_by_peek_session_uses_the_bound_transport() {
+    let (w, a, teams) = teams_on_chat_dm();
+    let mut question = w.in_teams();
+    question.transport = "chat-dm".into();
+    question.thread_id = Some("one".into());
+    question.transport_meta = json!({"admitted":true});
+    assert!(teams.sense.send_inbound(&question).unwrap().accepted);
+    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    let peek = tool_on(&a, "peek_session", json!({})).unwrap();
+    let seen = peek["newest_first"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["kind"] == "received")
+        .unwrap();
+    assert_eq!(seen["session"], "chat-dm:a:chat#one");
+    let input = json!({"sense":"teams", "conversation_id":seen["session"], "text":"Ready."});
+    let mut req = TurnRequest::new("cli:transport", &format!("/tool send_message {input}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some("test:transport".into());
+    let run = || {
+        a.daemon
+            .run_turn_unjournaled(&req, &SyntheticModel, CancelToken::new())
+            .unwrap()
+    };
+    let first = run();
+    let receipt: Value =
+        serde_json::from_str(first.text.strip_prefix("synthetic: tool result: ").unwrap()).unwrap();
+    assert_eq!(receipt["conversation_id"], "a:chat");
+    assert_eq!(receipt["session"], "chat-dm:a:chat");
+    assert!(receipt["thread_fallback"].is_string());
+    assert_eq!(
+        first.delivered[0].thread_session.as_deref(),
+        Some("chat-dm:a:chat#one")
+    );
+    cut_off_after_send(&a, &req);
+    assert_eq!(run().delivered, first.delivered);
+    assert_eq!(
+        teams
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| *s == "Ready.")
+            .count(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn send_message_reaches_the_a2a_thread_named_by_peek_session() {
+    let w = World::new();
+    let a = w.start("mini");
+    let reach = w.reach(&[&a]);
+    let peer = &reach.peer.key.did;
+    let send = |to: &str| {
+        let input = json!({"sense":"a2a", "conversation_id":to, "text":"Ready to sail."});
+        tool_on(&a, "send_message", input)
+    };
+    for thread in ["default", "boat:one#weather"] {
+        reach.a2a_to(&a, &reach.peer_message_in(thread, None, Some(thread)));
+        assert!(a.host.wait_idle(Duration::from_secs(30)));
+        let peek = tool_on(&a, "peek_session", json!({})).unwrap();
+        let received = peek["newest_first"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["kind"] == "received" && m["text"] == thread)
+            .unwrap();
+        let session = received["session"].as_str().unwrap();
+        assert_eq!(session, format!("a2a:{peer}#{thread}"));
+        let mut req = TurnRequest::new("cli:board", "Which chat was that?");
+        req.trust = Trust::Family;
+        req.inbound_key = Some(format!("look:{thread}"));
+        let next = a.model.asked.lock().unwrap().len();
+        let report = a.daemon.run_turn(&req, a.model.as_ref()).unwrap();
+        assert_eq!(report.status, "completed");
+        let board = {
+            let calls = a.model.asked.lock().unwrap();
+            let prompt = calls[next].last.as_ref().unwrap();
+            ouro_mind::prompt::turn_context_of(prompt)
+                .unwrap()
+                .to_string()
+        };
+        let (_, address) = board.match_indices(session).next().unwrap();
+        let receipt = send(address).unwrap();
+        assert_eq!(receipt["delivered"], true, "{receipt}");
+        assert_eq!(receipt["conversation_id"], peer.as_str());
+        assert_eq!(receipt["thread_id"], thread);
+        assert_eq!(receipt["session"], session);
+        let (taken, refused) = reach.peer();
+        assert!(refused.is_empty());
+        assert!(taken.last().unwrap().text.starts_with("Ready to sail."));
+        assert_eq!(
+            reach.peer.opened.lock().unwrap().last().unwrap()["conversationId"],
+            thread
+        );
+        let history = a.daemon.read_conversation(session).unwrap();
+        assert!(
+            history["messages"].as_array().unwrap().last().unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .contains("Ready to sail."),
+            "{history}"
+        );
+        assert!(send(session).unwrap_err().contains("these exact words"));
+    }
+    let main = send(peer).unwrap();
+    assert_eq!(main["session"], format!("a2a:{peer}"));
+    assert!(main.get("thread_id").is_none());
+    let unknown = send("a2a:did:key:unknown#default").unwrap_err();
+    assert!(
+        unknown.contains("peer `did:key:unknown` is unknown here"),
+        "{unknown}"
+    );
+    let too_long = "x".repeat(sense_a2a::server::MAX_CONVERSATION_ID_CHARS + 1);
+    for invalid in [&too_long, peer, &reach.agent.did] {
+        let error = send(&format!("a2a:{peer}#{invalid}")).unwrap_err();
+        assert!(error.contains("invalid A2A thread"), "{error}");
+    }
+    assert_eq!(reach.peer().0.len(), 5);
+}
+
+#[test]
+fn a_tool_answer_in_the_peers_own_thread_is_the_only_answer() {
+    let w = World::new();
+    let a = w.start("mini");
+    let reach = w.reach(&[&a]);
+    let friend = json!({"id":"biscuit", "name":"Biscuit", "kind":"agent", "trustLevel":"friend",
+        "externalIds":[{"provider":"a2a","externalId":reach.peer.key.did}],
+        "retiredDids":{"did:key:previous":reach.peer.key.did}});
+    std::fs::write(
+        w.root("mini").join("friends/biscuit.json"),
+        friend.to_string(),
+    )
+    .unwrap();
+    // The sender used a saved address. Its receipt names the current session.
+    let input =
+        json!({"sense":"a2a", "conversation_id":"a2a:did:key:previous#default ", "text":"Aye."});
+    *w.tool.lock().unwrap() = Some(("send_message", input));
+    reach.a2a_to(&a, &reach.peer_message_in("Ready?", None, Some("default ")));
+    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    let (answers, _) = reach.peer();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(answers[0].text.starts_with("Aye."), "{answers:?}");
+    assert_eq!(
+        reach.peer.opened.lock().unwrap()[0]["conversationId"],
+        "default "
+    );
+}
+
+#[test]
+fn a_threaded_send_cut_off_after_delivery_recovers_its_own_receipt() {
+    check_thread_recovery(false);
+}
+
+#[test]
+fn a_pending_thread_receipt_survives_an_interrupted_a2a_send() {
+    check_thread_recovery(true);
+}
+
+fn block_receipt_save(w: &World) {
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini"))).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_receipt BEFORE UPDATE ON side_effect_journal
+         WHEN NEW.action = 'sense.outbound' AND NEW.status = 'receipt'
+         BEGIN SELECT RAISE(ABORT, 'receipt store unavailable'); END;",
+    )
+    .unwrap();
+}
+
+fn check_thread_recovery(pending: bool) {
+    let w = World::new();
+    let a = w.start("mini");
+    let reach = w.reach(&[&a]);
+    if pending {
+        block_receipt_save(&w);
+    }
+    let session = format!("a2a:{}#orders", reach.peer.key.did);
+    let input = json!({"sense":"a2a","conversation_id":session,"text":"Under way."});
+    let mut req = TurnRequest::new("cli:test", &format!("/tool send_message {input}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some("test:orders".into());
+    let run = || {
+        a.daemon
+            .run_turn_unjournaled(&req, &SyntheticModel, CancelToken::new())
+            .unwrap()
+    };
+    let first = run();
+    assert_eq!(first.delivered.len(), 1);
+    cut_off_after_send(&a, &req);
+    let again = run();
+    assert_eq!(again.delivered, first.delivered);
+    assert_eq!(reach.peer().0.len(), 1);
+}
+
+#[test]
+fn a_recovered_thread_fallback_does_not_stream_a_second_answer() {
+    check_fallback_recovery(false);
+}
+
+#[test]
+fn a_pending_thread_receipt_does_not_stream_a_second_answer_after_fallback() {
+    check_fallback_recovery(true);
+}
+
+fn check_fallback_recovery(pending: bool) {
+    let w = World::new();
+    let a = w.start("mini");
+    let teams = w.teams_with_streaming(&a, false, true);
+    if pending {
+        block_receipt_save(&w);
+    }
+    let input = json!({"sense":"teams","conversation_id":"teams:a:chat#topic","text":"Ready."});
+    let mut req = TurnRequest::new("teams:a:chat#topic", &format!("/tool send_message {input}"));
+    req.trust = Trust::Family;
+    req.transport = Some("teams".into());
+    req.inbound_key = Some("teams:retry".into());
+    let first = a
+        .daemon
+        .run_turn_unjournaled(&req, &SyntheticModel, CancelToken::new())
+        .unwrap();
+    assert_eq!(first.delivered.len(), 1);
+    assert_eq!(first.delivered[0].at_ms, Some(1));
+    cut_off_after_send(&a, &req);
+    let mut streamed = String::new();
+    let again = a
+        .daemon
+        .run_turn_unjournaled_streaming(&req, &SyntheticModel, CancelToken::new(), &mut |s| {
+            streamed.push_str(s)
+        })
+        .unwrap();
+    assert_eq!(again.delivered, first.delivered);
+    assert_eq!(*teams.sent.lock().unwrap(), ["Ready."]);
+    assert!(streamed.is_empty(), "{streamed}");
+}
+
+/// Leave the real journal intact and restore the checkpoint before the tool returned.
+fn cut_off_after_send(a: &Copy, req: &TurnRequest) {
+    let saved = a
+        .store
+        .session_history_blob_with_generation(&req.session)
+        .unwrap()
+        .unwrap();
+    let mut history: Vec<ouro_core::Message> = serde_json::from_str(&saved.body).unwrap();
+    let step = history
+        .iter()
+        .rposition(ouro_core::Message::has_tool_use)
+        .unwrap();
+    history.truncate(step + 1);
+    a.store
+        .put_session_history_blob_cas(
+            &req.session,
+            &serde_json::to_string(&history).unwrap(),
+            saved.generation,
+        )
+        .unwrap()
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sense_without_threads_reports_the_main_chat_it_used() {
+    let w = World::new();
+    let a = w.start("mini");
+    let teams = w.teams_on(&a);
+    let input = json!({"sense":"teams", "conversation_id":"teams:a:chat#topic", "text":"Ready."});
+    let receipt = tool_on(&a, "send_message", input).unwrap();
+    assert_eq!(*teams.sent.lock().unwrap(), ["Ready."]);
+    assert_eq!(receipt["conversation_id"], "a:chat");
+    assert_eq!(receipt["session"], "teams:a:chat");
+    assert!(receipt.get("thread_id").is_none());
+    assert!(
+        receipt["thread_fallback"]
+            .as_str()
+            .unwrap()
+            .contains("main chat")
+    );
+    let peek = tool_on(&a, "peek_session", json!({})).unwrap();
+    let sent = peek["newest_first"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["text"] == "Ready.")
+        .unwrap();
+    assert_eq!(sent["session"], "teams:a:chat");
+}
+
+#[test]
+fn a_thread_answer_that_falls_back_to_main_is_not_sent_twice() {
+    assert_eq!(thread_answer("teams:a:chat#topic", false, true), ["Ready."]);
+    assert_eq!(thread_answer("teams: a:chat#topic", true, true), ["Ready."]);
+}
+
+#[test]
+fn a_send_to_a_native_id_with_a_hash_does_not_answer_a_thread() {
+    let sent = thread_answer("a:chat#topic", false, true);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0], "Ready.");
+    assert!(sent[1].contains("synthetic:"), "{sent:?}");
+    assert_eq!(thread_answer("a:chat#topic", true, false), ["Ready."]);
+}
+
+fn thread_answer(chat: &str, streaming_edits: bool, threaded: bool) -> Vec<String> {
+    let w = World::new();
+    let friend = json!({"id":"pat", "name":"Pat", "trustLevel":"friend",
+        "externalIds":[{"provider":"aad","externalId":"aad-pat"}]});
+    std::fs::write(w.root("mini").join("friends/pat.json"), friend.to_string()).unwrap();
+    let a = w.start("mini");
+    let teams = w.teams_with_streaming(&a, false, streaming_edits);
+    let input = json!({"sense":"teams", "conversation_id":chat, "text":"Ready."});
+    *w.tool.lock().unwrap() = Some(("send_message", input));
+    let mut question = w.in_teams();
+    question.sender_external_id = "aad-pat".into();
+    if threaded {
+        question.thread_id = Some("topic".into());
+    } else {
+        question.conversation_id = "a:chat#topic".into();
+    }
+    assert!(teams.sense.send_inbound(&question).unwrap().accepted);
+    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    teams.sent.lock().unwrap().clone()
 }
 
 /// Said once for a kind of work, it holds for a card made later, and for a lesson or a limit about
@@ -4451,6 +4869,15 @@ impl World {
     }
 
     fn teams_that(&self, copy: &Copy, unconfirmed: bool) -> Chatting {
+        self.teams_with_streaming(copy, unconfirmed, false)
+    }
+
+    fn teams_with_streaming(
+        &self,
+        copy: &Copy,
+        unconfirmed: bool,
+        streaming_edits: bool,
+    ) -> Chatting {
         let sent = Arc::default();
         let phone = Phone {
             sent: Arc::clone(&sent),
@@ -4460,6 +4887,7 @@ impl World {
         };
         let capabilities = Capabilities {
             media_upload: true,
+            streaming_edits,
             ..Capabilities::default()
         };
         let sense = self.connect(copy, capabilities, Arc::new(phone));

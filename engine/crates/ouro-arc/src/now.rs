@@ -102,9 +102,21 @@ pub struct Answer {
     pub reaction: Option<String>,
 }
 
-/// Transports where a reply in a thread stays in the chat's one session. Everywhere else a thread
-/// is its own session, `<transport>:<conversation>#<thread>`.
-pub const UNIFIED_THREAD_TRANSPORTS: &[&str] = &["imessage"];
+pub use ouro_core::session::{UNIFIED_THREAD_TRANSPORTS, split_thread};
+
+/// The session named on the board and in the conversation's history.
+pub fn chat_session(transport: &str, conversation: &str, thread: Option<&str>) -> String {
+    with_thread(transport, format!("{transport}:{conversation}"), thread)
+}
+
+/// Append the session's thread to a chat id or its transport-qualified name.
+pub fn with_thread(transport: &str, mut chat: String, thread: Option<&str>) -> String {
+    if let Some(id) = thread.filter(|_| !UNIFIED_THREAD_TRANSPORTS.contains(&transport)) {
+        chat.push('#');
+        chat.push_str(id);
+    }
+    chat
+}
 
 /// Every moment in the span `?1` (session) `?2`-`?5` (since, until) `?6` (own); `?8` is
 /// [`UNIFIED_THREAD_TRANSPORTS`] as JSON. A `cleared` send reached nobody only if its target refused
@@ -549,9 +561,7 @@ impl ArcStore {
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(CHAT_SQL)?;
             // A thread is its own session, in the chat it is part of.
-            let chat = conversation_id
-                .rsplit_once('#')
-                .map_or(conversation_id, |(chat, _)| chat);
+            let (chat, _) = split_thread(transport, conversation_id);
             let mut rows = stmt.query(params![transport, conversation_id, chat])?;
             Ok(match rows.next()? {
                 Some(row) => (row.get(0)?, row.get(1)?, row.get(2)?),
@@ -620,6 +630,15 @@ const PREVIOUS_MESSAGE_SQL: &str = "SELECT received_at_ms, transport,
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hash_in_an_address_or_thread_is_not_a_separator() {
+        assert_eq!(
+            split_thread("mail", "pat#work@example.org#<id#2>"),
+            ("pat#work@example.org", Some("<id#2>"))
+        );
+        assert_eq!(split_thread("imessage", "chat#1"), ("chat#1", None));
+    }
 
     #[test]
     fn a_chats_newest_message_is_found_by_an_index_that_an_older_database_gets_too() {

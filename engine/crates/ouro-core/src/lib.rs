@@ -19,6 +19,7 @@ pub mod panics;
 pub mod policy;
 pub mod private_files;
 pub mod redact;
+pub mod session;
 pub mod subagent;
 pub mod telemetry;
 pub mod tools;

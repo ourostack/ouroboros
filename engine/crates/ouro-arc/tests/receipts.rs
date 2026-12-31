@@ -54,6 +54,12 @@ fn returned_receipts_survive_store_failure_and_reopen_without_retrying_delivery(
     drop(store);
 
     let reopened = ArcStore::open_bundle(dir.path()).unwrap();
+    let pending = reopened.get_side_effect(key).unwrap().unwrap();
+    assert_eq!(
+        reopened.returned_receipt(&pending).unwrap().as_ref(),
+        Some(&receipt)
+    );
+    assert!(reopened.has_saved_receipt(key).unwrap());
     assert!(reopened.retry_saved_receipts().is_err());
     assert!(reopened.retry_planned_attempt(key, 1, 101).is_err());
     db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
@@ -62,6 +68,7 @@ fn returned_receipts_survive_store_failure_and_reopen_without_retrying_delivery(
     assert_eq!(saved.status, SideEffectStatus::Receipt);
     assert_eq!(saved.attempts, 1);
     assert_eq!(saved.receipt, Some(receipt));
+    assert_eq!(reopened.returned_receipt(&pending).unwrap(), saved.receipt);
     assert_eq!(saved.resolved_at_ms, Some(42));
     assert!(!reopened.has_saved_receipt(key).unwrap());
     assert_eq!(reopened.retry_saved_receipts().unwrap(), 0);
@@ -86,8 +93,13 @@ fn stale_delivery_evidence_cannot_settle_a_new_attempt_or_recreate_a_row() {
                 .record_receipt("delivered", &json!({"id": "actual"}), 2)
                 .is_err()
         );
+        let original = store.get_side_effect("delivered").unwrap().unwrap();
         db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
         db.execute_batch(mutation).unwrap();
+        assert!(store.returned_receipt(&original).is_err(), "{mutation}");
+        if let Some(newer) = store.get_side_effect("delivered").unwrap() {
+            assert!(store.returned_receipt(&newer).is_err(), "{mutation}");
+        }
         assert!(store.retry_saved_receipts().is_err(), "{mutation}");
         assert!(store.has_saved_receipt("delivered").unwrap());
         assert!(!store.send_never_left("delivered").unwrap(), "{mutation}");

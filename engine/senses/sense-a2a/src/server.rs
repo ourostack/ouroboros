@@ -264,6 +264,11 @@ pub fn valid_conversation_id(id: &str) -> bool {
     !id.trim().is_empty() && id.encode_utf16().count() <= MAX_CONVERSATION_ID_CHARS
 }
 
+/// Either party's DID names the main chat rather than a separate thread.
+pub(crate) fn is_thread(id: &str, sender: &str, recipient: &str) -> bool {
+    valid_conversation_id(id) && id != sender && id != recipient
+}
+
 /// Verifies a text-only envelope. Use [`Intake::take`] for messages with files.
 /// The conversation is the
 /// signer, so a reply reaches it through the peer directory; the envelope's conversation id
@@ -321,8 +326,7 @@ fn verify_message(
         .envelope
         .get("conversationId")
         .and_then(Value::as_str)
-        .filter(|id| valid_conversation_id(id))
-        .filter(|id| *id != opened.signer_did && *id != identity.did)
+        .filter(|id| is_thread(id, &opened.signer_did, &identity.did))
         .map(str::to_string);
 
     let files = opened.envelope.get_mut("attachments").map(Value::take);

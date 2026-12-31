@@ -9,6 +9,7 @@
 //! is done once it reached the person. While a turn of the asking chat runs, that turn is told
 //! instead ([`InTurn`]) and no other starts.
 
+use crate::hands::tools;
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
 use ouro_arc::{
@@ -339,7 +340,9 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
 /// A message id alone doesn't mean there is a thread. Keep an unknown address (the message
 /// may be on another machine), and a thread started since the request by either side.
 fn answer_to(store: &ArcStore, host: Option<&Host>, input: &Value) -> Result<Value, String> {
-    let to = crate::hands::tools::destination(input).map_err(|e| format!("`answer_to`: {e}"))?;
+    let transport = tools::send_transport(host, input);
+    let to = tools::destination_on(input, transport.as_deref())
+        .map_err(|e| format!("`answer_to`: {e}"))?;
     let Some(id) = to.in_reply_to else {
         return Ok(input.clone());
     };

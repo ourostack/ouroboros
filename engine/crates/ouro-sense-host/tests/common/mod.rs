@@ -380,14 +380,16 @@ pub struct FnRunner {
     pub left_out: Mutex<Vec<LeftOut>>,
     /// Who the host asked to have placed.
     pub unplaced: Mutex<Vec<UnplacedSender>>,
-    /// The conversation and words of each answer the host said arrived.
-    pub arrived: Mutex<Vec<(String, Said)>>,
+    /// The address and words of each answer the host said arrived.
+    pub arrived: Mutex<Vec<(ReplyTo, Said)>>,
     /// What the host said each of those had read.
     pub arrived_read: Mutex<Vec<Option<Vec<String>>>>,
     /// Whether its turns wrote to the chat with `send_message`.
     pub wrote: std::sync::atomic::AtomicBool,
     /// The one turn that did, when it matters which.
     pub wrote_as: Mutex<Option<String>>,
+    /// The session and tool address on its receipt, when the approval came from another place.
+    pub wrote_in: Mutex<Option<(String, String)>>,
 }
 
 impl FnRunner {
@@ -405,6 +407,7 @@ impl FnRunner {
             arrived_read: Mutex::default(),
             wrote: false.into(),
             wrote_as: Mutex::default(),
+            wrote_in: Mutex::default(),
         })
     }
 }
@@ -415,13 +418,17 @@ impl TurnRunner for FnRunner {
     }
     fn already_sent(
         &self,
-        _: &str,
+        session: &str,
         key: &str,
-        _: &ouro_sense_host::runner::ReplyTo,
+        to: &ouro_sense_host::runner::ReplyTo,
     ) -> Result<bool, String> {
         let which = self.wrote_as.lock().unwrap();
         let this = which.as_ref().is_none_or(|which| which == key);
-        Ok(this && self.wrote.load(std::sync::atomic::Ordering::SeqCst))
+        let room = self.wrote_in.lock().unwrap();
+        let here = room
+            .as_ref()
+            .is_none_or(|(name, target)| name == session && target == &to.conversation_id);
+        Ok(this && here && self.wrote.load(std::sync::atomic::Ordering::SeqCst))
     }
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         (self.run)(req, on_delta)
@@ -430,7 +437,7 @@ impl TurnRunner for FnRunner {
         (self.resume)(d)
     }
     fn arrived(&self, to: &ReplyTo, _: Option<&GroupChat>, said: &Said, read: Option<&[String]>) {
-        let told = (to.conversation_id.clone(), said.clone());
+        let told = (to.clone(), said.clone());
         self.arrived.lock().unwrap().push(told);
         let read = read.map(<[String]>::to_vec);
         self.arrived_read.lock().unwrap().push(read);

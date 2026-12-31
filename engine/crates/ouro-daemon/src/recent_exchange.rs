@@ -59,7 +59,14 @@ struct Said {
 /// rendered at `now_ms` and redacted. History that can't be read is said in one line.
 /// `viewer` is whose turn reads it: a guest's is given only what [`heard_by`] lets it hear.
 pub fn recent_exchange(daemon: &Daemon, session: &str, viewer: Trust, now_ms: u64) -> String {
-    exchange(daemon, session, viewer, now_ms, str::to_string)
+    exchange(
+        daemon,
+        session,
+        room_in(session).as_ref(),
+        viewer,
+        now_ms,
+        str::to_string,
+    )
 }
 
 /// [`recent_exchange`] for a turn that runs outside the chat: the keys in its links are hidden.
@@ -69,8 +76,19 @@ pub fn recent_exchange_elsewhere(
     viewer: Trust,
     now_ms: u64,
 ) -> String {
+    exchange_elsewhere(daemon, session, room_in(session).as_ref(), viewer, now_ms)
+}
+
+/// A scheduled task knows whether `#` belongs to a native chat id or names a thread.
+pub(crate) fn exchange_elsewhere(
+    daemon: &Daemon,
+    session: &str,
+    room: Option<&ReplyTo>,
+    viewer: Trust,
+    now_ms: u64,
+) -> String {
     let hide = ouro_core::redact::hide_link_keys;
-    let mut text = exchange(daemon, session, viewer, now_ms, hide);
+    let mut text = exchange(daemon, session, room, viewer, now_ms, hide);
     if viewer >= Trust::Family && text.contains(ouro_core::redact::LINK_KEY) {
         text.push_str(&format!("\n{WHOLE_LINK} `peek_session` gives its id."));
     }
@@ -80,6 +98,7 @@ pub fn recent_exchange_elsewhere(
 fn exchange(
     daemon: &Daemon,
     session: &str,
+    room: Option<&ReplyTo>,
     viewer: Trust,
     now_ms: u64,
     shown: fn(&str) -> String,
@@ -90,10 +109,9 @@ fn exchange(
         .and_then(|arc| chat_history(&arc, daemon.bundle().root(), session));
     let text = match history {
         Ok(messages) => {
-            let room = room_in(session);
             let heard = heard_by(
                 viewer,
-                room.as_ref(),
+                room,
                 &messages,
                 messages.len(),
                 &TakenSends::of(&messages),
@@ -141,7 +159,11 @@ fn room_in(session: &str) -> Option<ReplyTo> {
     let (sense, chat) = session.split_once(':')?;
     Some(ReplyTo {
         sense: sense.into(),
-        conversation_id: chat.into(),
+        conversation_id: if ouro_arc::split_thread(sense, chat).1.is_some() {
+            session.into()
+        } else {
+            chat.into()
+        },
         message_id: None,
         in_reply_to: None,
     })
@@ -246,7 +268,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
         {
             for _ in crate::deliveries(&messages[index - 1..=index])
                 .iter()
-                .filter(|sent| sent.is_to(&room.sense, &room.conversation_id))
+                .filter(|sent| sent.in_room(room))
             {
                 out.push(Said {
                     from_agent: true,
@@ -397,6 +419,8 @@ pub(crate) fn left_in<'h>(
     }
     let start = start.min(history.len());
     let mut heard = Cow::Borrowed(history);
+    // An interrupted turn opens again under the same key, sometimes after unrelated turns.
+    let mut answered = std::collections::HashSet::new();
     let mut from = 0;
     while from < start {
         // A note was left between turns, so it belongs to none of them.
@@ -408,12 +432,17 @@ pub(crate) fn left_in<'h>(
             .unwrap_or(start);
         let of = left.unwrap_or_else(|| turn_context_of(&history[from]).and_then(trust_of));
         if of.is_none_or(|trust| trust > viewer) {
-            keep_said(
+            let key = crate::resume::turn_key(&history[from]);
+            let wrote = keep_said(
                 &mut heard.to_mut()[from..end],
                 room,
                 sends,
                 attempts.contains(&from),
+                key.is_some_and(|k| answered.contains(k)),
             );
+            if let Some(key) = key.filter(|_| wrote) {
+                answered.insert(key);
+            }
         }
         from = end;
     }
@@ -460,14 +489,27 @@ pub(crate) fn trust_of(block: &str) -> Option<Trust> {
 
 /// A retry keeps its own routing and steps, but not private updates appended to them.
 /// Of other turns, leave only what was said in the chat ([`ouro_core::waiting`]).
-fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, retry: bool) {
+fn keep_said(
+    turn: &mut [Message],
+    room: Option<&ReplyTo>,
+    sends: &TakenSends,
+    retry: bool,
+    wrote_before: bool,
+) -> bool {
     let sent: Vec<Vec<String>> = (0..turn.len())
         .map(|i| match room {
             Some(room) => crate::sent_to(&turn[i..turn.len().min(i + 2)], room),
             None => Vec::new(),
         })
         .collect();
-    let wrote = sent.iter().any(|texts| !texts.is_empty());
+    // A main-chat fallback suppresses the final answer, but its words aren't in this thread.
+    let wrote = wrote_before
+        || sent.iter().any(|texts| !texts.is_empty())
+        || room.is_some_and(|room| {
+            crate::deliveries(turn)
+                .iter()
+                .any(|d| d.answers(&room.sense, &room.conversation_id))
+        });
     // Nobody hears how a habit's run ends.
     let unheard = (turn.first().and_then(turn_context_of))
         .is_some_and(|block| block.lines().any(|line| line == "sense: habit"));
@@ -529,6 +571,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, r
         }
         m.content = content;
     }
+    wrote
 }
 
 /// `text` without what a side turn's hand-back says of it ([`HANDED_BACK`]).
@@ -1141,6 +1184,53 @@ mod tests {
             );
             assert!(!sent.contains("ELSEWHERE"), "{sent}");
         }
+    }
+
+    #[test]
+    fn a_guest_never_hears_a_fallback_or_the_final_text_it_suppressed() {
+        let room = room_in("chat:orchard#fruit").unwrap();
+        let mut history = turn("Family (saved)", "Apples?", None);
+        history.truncate(1);
+        let input =
+            json!({"sense":"chat", "conversation_id":"chat:orchard#fruit", "text":"MAIN ONLY"});
+        let receipt = json!({"delivered":true, "sense":"chat", "conversation_id":"orchard",
+            "session":"chat:orchard", "thread_fallback":"sent to main"});
+        history.extend([
+            Message::assistant(vec![ContentBlock::tool_use("m", "send_message", input)]),
+            Message::user(vec![ContentBlock::tool_result(
+                "m",
+                receipt.to_string(),
+                false,
+            )]),
+            Message::assistant_text("NOT SHARED"),
+            Message::user_text(ouro_core::waiting::NOT_SENT),
+            Message::assistant_text("PRIVATE"),
+        ]);
+        let heard = heard_by(
+            Trust::Friend,
+            Some(&room),
+            &history,
+            history.len(),
+            &TakenSends::of(&history),
+        );
+        let words = ouro_core::message::sendable_messages(&heard);
+        assert_eq!(words.len(), 1, "{words:?}");
+        assert!(words[0].text().contains("Apples?"));
+        history[0] = crate::resume::mark(history[0].clone(), "orchard:one");
+        let mut retry = turn("Family (saved)", "Continue", None);
+        retry[0] = crate::resume::mark(retry[0].clone(), "orchard:one");
+        history.extend(retry);
+        history.extend(turn("Family (saved)", "Anything else?", None));
+        let heard = heard_by(
+            Trust::Friend,
+            Some(&room),
+            &history,
+            history.len(),
+            &TakenSends::of(&history),
+        );
+        let visible = format!("{:?}", ouro_core::message::sendable_messages(&heard));
+        assert_eq!(visible.matches("LAST WORDS").count(), 1, "{visible}");
+        assert!(!visible.contains("PRIVATE") && !visible.contains("MAIN ONLY"));
     }
 
     #[test]

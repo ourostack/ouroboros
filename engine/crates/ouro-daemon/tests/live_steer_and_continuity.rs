@@ -1201,6 +1201,7 @@ const TRAIN: &str = "Your train is at 9, from platform 2.";
 /// The reminder hands its message to Sam's chat while the lookup is still running.
 fn busy_reminder(
     reply: &'static str,
+    target: &str,
 ) -> (
     SenseWorld,
     Arc<ManualClock>,
@@ -1229,7 +1230,7 @@ fn busy_reminder(
     let store = w.daemon.arc_store().unwrap();
     let mut task = store.wake_task("train".into(), "Train".into(), TRAIN.into(), "family", NOW);
     task.target_sense = Some("imessage".into());
-    task.target_conversation_id = Some(SAM_CHAT.into());
+    task.target_conversation_id = Some(target.into());
     store.create_scheduled_task(&task).unwrap();
     let model = Arc::new(ScriptedModel::new(Box::new(|_, step| {
         Ok(if step == 0 {
@@ -1256,7 +1257,7 @@ fn busy_reminder(
 
 #[test]
 fn a_handed_reminder_waits_for_its_words_in_the_busy_chats_reply() {
-    let (w, clock, model, scheduler) = busy_reminder(TRAIN);
+    let (w, clock, model, scheduler) = busy_reminder(TRAIN, SAM_CHAT);
     let store = w.daemon.arc_store().unwrap();
     let task = || store.get_scheduled_task("train").unwrap().unwrap().body;
     let receipt = || store.latest_habit_receipt("train").unwrap().unwrap();
@@ -1282,7 +1283,7 @@ fn a_handed_reminder_waits_for_its_words_in_the_busy_chats_reply() {
 
 #[test]
 fn a_handed_reminder_left_out_of_the_reply_is_reported_once() {
-    let (w, _, _, scheduler) = busy_reminder("There's a table at 8.");
+    let (w, _, _, scheduler) = busy_reminder("There's a table at 8.", SAM_SESSION);
     w.gate.release();
     assert!(w.host.wait_idle(WAIT));
     let store = w.daemon.arc_store().unwrap();
@@ -1313,7 +1314,7 @@ fn a_handed_reminder_left_out_of_the_reply_is_reported_once() {
 
 #[test]
 fn a_handed_reminder_outlives_the_daemon_before_its_send() {
-    let (mut w, clock, model, scheduler) = busy_reminder("NO_REPLY");
+    let (mut w, clock, model, scheduler) = busy_reminder("NO_REPLY", SAM_SESSION);
     let store = w.daemon.arc_store().unwrap();
     store.set_flag("paused", true, NOW).unwrap();
     w.gate.release();
