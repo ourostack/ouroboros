@@ -1013,6 +1013,59 @@ mod left_lock {
         }
     }
 
+    /// Left by a git killed while it packed refs. Dropping a note packs them again.
+    #[test]
+    fn what_a_cut_off_pack_leaves_does_not_stop_a_tidy_up() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        w.pass(MINUTE, &[&a, &b]);
+        let repo = w.root("mini").join("state/copies.git");
+        let left = ["packed-refs.lock", "packed-refs.new"].map(|name| repo.join(name));
+        for path in &left {
+            let file = std::fs::File::create(path).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(60 * 60))
+                .unwrap();
+        }
+        assert_eq!(left_lock(&w.root("mini")), None, "notes still come in");
+        w.pass(10 * MINUTE, &[&a, &b]);
+        assert!(left.iter().all(|path| !path.exists()));
+    }
+
+    /// So no lock is taken from a git whose parent the daemon ended.
+    #[test]
+    fn a_command_out_of_time_ends_with_what_it_started() {
+        use ouro_daemon::heart::git::tree_until;
+        let dir = tempfile::tempdir().unwrap();
+        let beats = dir.path().join("beats");
+        // Each writes for as long as it lives, and the inner one outlives the outer's end.
+        #[cfg(unix)]
+        let mut c = std::process::Command::new("sh");
+        #[cfg(unix)]
+        c.args([
+            "-c",
+            "sh -c 'trap \"\" TERM; for i in $(seq 300); do echo x >> beats; sleep 0.1; done' & wait",
+        ]);
+        #[cfg(windows)]
+        let mut c = std::process::Command::new("cmd");
+        #[cfg(windows)]
+        c.args(["/c", "cmd /c beat.cmd"]);
+        #[cfg(windows)]
+        std::fs::write(
+            dir.path().join("beat.cmd"),
+            "@for /l %%i in (1,1,60) do @(echo x>>beats& ping -n 2 127.0.0.1 >nul)\r\n",
+        )
+        .unwrap();
+        c.current_dir(dir.path());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let said = tree_until(c, None, Duration::from_secs(2), &stop).unwrap_err();
+        assert!(said.contains("no answer"), "{said}");
+        let size = || std::fs::metadata(&beats).unwrap().len();
+        let then = size();
+        assert!(then > 0, "it never started");
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(size(), then, "what it started still runs");
+    }
+
     #[cfg(unix)]
     #[test]
     fn none_is_removed_through_a_link_to_another_repository() {

@@ -1,5 +1,6 @@
 //! Git commands for the bundle that end in time and aren't steered by whoever started the daemon.
 
+use ouro_core::hooks::{own_process_group, stop_process_group};
 use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -40,12 +41,35 @@ pub fn run_until(
     bytes_until(command, stdin, limit, stop).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
-/// `run_until`, with stdout as it came. As a string, what isn't UTF-8 in it is replaced.
-pub fn bytes_until(
+/// `run_until`, ending what `command` started along with it, so nothing it leaves is still in use.
+pub fn tree_until(
     mut command: Command,
     stdin: Option<&str>,
     limit: Duration,
     stop: &AtomicBool,
+) -> Result<String, String> {
+    own_process_group(&mut command);
+    output_until(command, stdin, limit, stop, true)
+        .map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// `run_until`, with stdout as it came. As a string, what isn't UTF-8 in it is replaced.
+pub fn bytes_until(
+    command: Command,
+    stdin: Option<&str>,
+    limit: Duration,
+    stop: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    output_until(command, stdin, limit, stop, false)
+}
+
+/// With `tree`, `command` leads its own process group.
+fn output_until(
+    mut command: Command,
+    stdin: Option<&str>,
+    limit: Duration,
+    stop: &AtomicBool,
+    tree: bool,
 ) -> Result<Vec<u8>, String> {
     let name = command.get_program().to_string_lossy().into_owned();
     let io = |e: std::io::Error| format!("{name}: {e}");
@@ -73,15 +97,22 @@ pub fn bytes_until(
         match child.try_wait().map_err(io)? {
             Some(status) => break status,
             None if started.elapsed() > limit || stop.load(Ordering::SeqCst) => {
-                let _ = Command::new("kill").arg(child.id().to_string()).status();
+                let whom = if tree { "-" } else { "" };
+                let _ = Command::new("kill")
+                    .args(["-s", "TERM", "--", &format!("{whom}{}", child.id())])
+                    .status();
                 let asked = Instant::now();
                 while asked.elapsed() < Duration::from_secs(5)
                     && child.try_wait().map_err(io)?.is_none()
                 {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                let _ = child.kill();
-                let _ = child.wait();
+                if tree {
+                    stop_process_group(&mut child);
+                } else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
                 return Err(if stop.load(Ordering::SeqCst) {
                     format!("{name}: stopped")
                 } else {

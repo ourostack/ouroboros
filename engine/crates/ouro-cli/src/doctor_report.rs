@@ -251,9 +251,10 @@ pub(super) fn report_with(
     if !copies_line(&copies).ok {
         data["ok"] = json!(false);
     }
-    if let Some(lock) = ouro_daemon::heart::copies::left_lock(daemon.bundle().root()) {
-        data["ok"] = json!(false);
-        data["copies_lock"] = json!(lock);
+    if ouro_daemon::heart::copies::health(&copies).off.is_none() {
+        data["copies_lock"] = json!(ouro_daemon::heart::copies::left_lock(
+            daemon.bundle().root()
+        ));
     }
     if teams_bot_line(&copies).is_some_and(|line| !line.ok) {
         data["ok"] = json!(false);
@@ -1335,21 +1336,14 @@ fn waiting_line(waiting: &Value) -> Option<Line> {
     })
 }
 
-/// `line`, red and with the fix for it when a lock a git left behind is in the way of the notes.
+/// `line`, naming the lock that keeps a note from being updated here, if it is red. Its fault and
+/// fix stay as they are: the lock may be only part of the cause.
 fn past_lock(mut line: Line, lock: &Value) -> Line {
-    let Some(lock) = lock.as_str() else {
-        return line;
-    };
-    line.ok = false;
-    line.says = format!(
-        "a git that died left `{lock}` in the bundle, so git can't update that note. {}",
-        line.says
-    );
-    line.fix = Some(format!(
-        "delete `{lock}` in the bundle; a running daemon also removes it once a fetch fails on it (`ouro-v2 up` if it isn't running)"
-    ));
-    line.actor = Some("agent-runnable".into());
-    line.problem.get_or_insert_with(|| "copies_lock".into());
+    if let Some(lock) = lock.as_str().filter(|_| !line.ok) {
+        line.says.push_str(&format!(
+            ". A git that was cut off left `{lock}` in the bundle, so that machine's newer notes can't be read here. A running daemon removes it at its next read; if it stays, delete that file"
+        ));
+    }
     line
 }
 
@@ -4780,21 +4774,47 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn a_left_lock_is_named_with_its_fix_on_the_lines_it_breaks() {
-        let mut d = data();
-        d["copies"] = json!([{"name": "mini", "host": "h1", "here": true, "alive": true,
-            "seen_s_ago": 5}, {"name": "studio", "host": "h2", "alive": true, "seen_s_ago": 9}]);
-        d["waiting"] = json!([{"what": "task", "title": "Bins", "home": "studio",
-            "why": "notes_out_of_reach"}]);
+    fn a_left_lock_is_added_to_a_red_line_and_leaves_its_fault_and_fix() {
+        let copy = |name: &str, host: &str, alive: bool| {
+            json!({"name": name, "host": host, "here": name == "mini", "alive": alive,
+                "seen_s_ago": 500})
+        };
+        let mut unreadable = copy("studio", "h2", false);
+        unreadable["unreadable"] = json!(true);
+        let copies = [
+            json!([copy("mini", "h1", true), unreadable]),
+            json!([copy("mini", "h1", false), copy("studio", "h2", true)]),
+            json!([copy("mini", "h1", true), copy("studio", "h2", false)]),
+            json!([copy("mini", "h1", true)]),
+            json!([copy("mini", "h1", true), copy("studio", "h1", true)]),
+            json!([copy("mini", "h1", true), copy("studio", "", true)]),
+        ];
+        let waiting = ["notes_out_of_reach", "copy_unreadable"]
+            .map(|why| json!([{"what": "task", "title": "Bins", "home": "studio", "why": why}]));
+        let red = copies.iter().map(copies_line);
+        let red = red.chain(waiting.iter().filter_map(waiting_line));
         let lock = "state/copies.git/refs/ouro/copies/m.lock";
-        d["copies_lock"] = json!(lock);
-        let all = lines(&d);
-        for area in ["copies", "waiting"] {
-            let line = all.iter().find(|l| l.area == area).unwrap();
-            assert!(!line.ok && line.says.contains(lock), "{}", line.says);
-            let fix = line.fix.as_ref().unwrap();
-            assert!(fix.starts_with(&format!("delete `{lock}`")), "{fix}");
+        let mut problems = std::collections::BTreeSet::new();
+        for before in red {
+            assert!(!before.ok, "{}", before.says);
+            let after = past_lock(before.clone(), &json!(lock));
+            assert!(after.says.starts_with(&before.says) && after.says.contains(lock));
+            assert_eq!(
+                (after.ok, &after.fix, &after.actor, &after.problem),
+                (false, &before.fix, &before.actor, &before.problem)
+            );
+            assert_eq!(past_lock(before.clone(), &Value::Null).says, before.says);
+            problems.insert(before.problem);
         }
+        assert_eq!(problems.len(), 5, "{problems:?}");
+
+        // Notes that still come in are no fault, whatever lies in the repository.
+        let green = copies_line(&json!([
+            copy("mini", "h1", true),
+            copy("studio", "h2", true)
+        ]));
+        let after = past_lock(green.clone(), &json!(lock));
+        assert!(after.ok && after.says == green.says);
     }
 
     #[test]
