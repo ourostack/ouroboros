@@ -1198,11 +1198,11 @@ export async function getOuroV2(effect: string, deps: OuroCliDeps): Promise<bool
 }
 
 /** The error for a command that needs ouro-v2 where it isn't installed. `ouro update` installs it only for an agent here. It is here because the Ouro AX census looks for a card's codes in this file. */
-export function v2Missing(why: string, effect: string, run: string, updateInstalls = canInstallOuroV2()): Error {
+export function v2Missing(why: string, effect: string, updateInstalls = canInstallOuroV2()): Error {
   const message = [
     `${why}, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so ${effect}.`,
     howToGetOuroV2(updateInstalls),
-    `If it is installed somewhere else, add its folder to PATH, or run it from there: <path to ouro-v2> ${run}`,
+    "If it is installed somewhere else, add its folder to PATH instead.",
   ].join("\n")
   return Object.assign(new Error(message), { code: "v2-missing" })
 }
@@ -1224,7 +1224,7 @@ async function openV2Chat(agent: string, deps: OuroCliDeps): Promise<boolean> {
   const bundleRoot = agentBundleRoot(agent, deps)
   const exitCode = await (deps.startV2Chat ?? startV2Chat)(agent, bundleRoot)
   if (exitCode === null) {
-    throw v2Missing(`${agent} runs on ouro-v2`, "the chat can't open", `chat --bundle ${shellArg(bundleRoot)}`)
+    throw v2Missing(`${agent} runs on ouro-v2`, "the chat can't open")
   }
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return true
@@ -1244,7 +1244,7 @@ async function serveFromV2(command: Extract<ResolvedOuroCliCommand, { kind: "mcp
   const friend = command.kind === "mcp-serve" && command.friendId ? ["--friend", command.friendId] : []
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)(kind, [kind, "--bundle", bundleRoot, ...friend])
-  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "it can't be served", `${kind} --bundle ${shellArg(bundleRoot)}`)
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "it can't be served")
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
@@ -1254,7 +1254,7 @@ export async function runOnV2(agent: string, name: string, args: string[], witho
   const line = [name, ...args, "--bundle", agentBundleRoot(agent, deps)]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)(name, line, ...(input === undefined ? [] : [{ input }]))
-  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, withoutIt, line.map(shellArg).join(" "))
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, withoutIt)
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
@@ -1307,7 +1307,7 @@ async function mcpFromV2(agent: string, command: McpCommand, deps: OuroCliDeps):
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)(words.slice(0, 2).join(" "), [...words, ...given, "--bundle", bundleRoot, ...json])
   // The error is logged too, so it leaves the arguments out: they may be private.
-  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "its MCP servers can't be reached", `${words.join(" ")}${given.length > 0 ? " --args '<json>'" : ""} --bundle ${shellArg(bundleRoot)}`)
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "its MCP servers can't be reached")
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
@@ -1395,8 +1395,7 @@ async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" | "v2.
   const exitCode = await (deps.runV2Command ?? runV2Command)(name, args)
   if (exitCode === null) {
     // The error is logged too, so it leaves out what was typed: that may be what someone searched an agent's memory for.
-    const bundle = agent ? ` --bundle ${shellArg(agentBundleRoot(agent, deps))}` : ""
-    throw v2Missing(`ouro-v2 does \`ouro ${name}\``, "it can't run", `${name} <the rest of what you typed, without --agent>${bundle}`, ...(agent ? [] : [false]))
+    throw v2Missing(`ouro-v2 does \`ouro ${name}\``, "it can't run", ...(agent ? [] : [false]))
   }
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
@@ -2702,7 +2701,7 @@ async function handHatchToOuroV2(command: Extract<OuroCliCommand, { kind: "hatch
   }
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = help && await (deps.runV2Command ?? runV2Command)("hatch", args, { aboutAgent: answers.agentName ?? "" })
-  if (exitCode === null) throw v2Missing(`${file} has answers for ouro-v2`, "no agent was made. Nothing was changed", args.map(shellArg).join(" "))
+  if (exitCode === null) throw v2Missing(`${file} has answers for ouro-v2`, "no agent was made. Nothing was changed")
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
@@ -7243,7 +7242,7 @@ async function useOnV2(
   const args = ["models", "--use", model, "--lane", lane, "--provider", provider, "--bundle"]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)("models", [...args, bundleRoot])
-  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "its model wasn't changed", [...args, bundleRoot].map(shellArg).join(" "))
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "its model wasn't changed")
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
@@ -7940,7 +7939,7 @@ async function executeRepair(
       const line = v2RepairLine(bundleRoot)
       /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
       const exitCode = await (deps.runV2Command ?? runV2Command)("doctor", line)
-      if (exitCode === null) throw v2Missing(`${name} runs on ouro-v2`, "it was not checked or repaired", line.map(shellArg).join(" "))
+      if (exitCode === null) throw v2Missing(`${name} runs on ouro-v2`, "it was not checked or repaired")
       if (exitCode !== 0) failed.push(exitCode)
       const stopped = v2StoppedLine(agent)
       if (stopped === null) continue

@@ -284,11 +284,10 @@ describe("ouro update", () => {
     expect(exitCodes).toEqual([])
   })
 
-  it.each([[["update"], "ouro-v2 wasn't updated", "update"], [["update", "--check"], "ouro-v2 wasn't checked", "update --check"]])("says how to install ouro-v2 when an agent needs it: %j", async (args, effect, run) => {
+  it.each([[["update"], "ouro-v2 wasn't updated"], [["update", "--check"], "ouro-v2 wasn't checked"]])("says how to install ouro-v2 when an agent needs it: %j", async (args, effect) => {
     v2Agent()
     const { deps } = machine({ runV2Command: async () => null })
     await expect(runOuroCli(args, deps)).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining(`so ${effect}.\nTo install it`) })
-    await expect(runOuroCli(args, deps)).rejects.toThrow(`run it from there: <path to ouro-v2> ${run}`)
   })
 
   it("installs ouro-v2 when an agent needs it, and only looks with --check", async () => {

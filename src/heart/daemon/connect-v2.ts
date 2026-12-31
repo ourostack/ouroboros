@@ -159,7 +159,7 @@ function v2Asker(agent: string, deps: OuroCliDeps): AskV2 {
   return async (...args) => {
     const line = [...args, "--json", "--bundle", bundleRoot]
     const answer = await v2Runner(deps)(line)
-    if (!answer) throw v2Missing(`${agent} runs on ouro-v2`, "its connections can't be read and nothing was changed", line.map(shellArg).join(" "))
+    if (!answer) throw v2Missing(`${agent} runs on ouro-v2`, "its connections can't be read and nothing was changed")
     try {
       const said = JSON.parse(answer.stdout) as { data?: V2Data | null; error?: { problem?: string; message?: string } | null }
       return { data: said.data ?? {}, problem: said.error?.problem ?? said.error?.message ?? "" }

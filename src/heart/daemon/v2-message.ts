@@ -71,7 +71,7 @@ export async function sendToV2Agent(command: Extract<OuroCliCommand, { kind: "me
   }
   const answer = await run(args, { withinMs: REPLY_WAIT_MS, leaveRunning: true })
   if (!answer) {
-    throw v2Missing(`${agent.name} runs on ouro-v2`, "nothing was sent", `run-turn --bundle ${shellArg(agent.bundleRoot)} --message "<message>"`)
+    throw v2Missing(`${agent.name} runs on ouro-v2`, "nothing was sent")
   }
   emitNervesEvent({
     component: "daemon",

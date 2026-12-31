@@ -474,7 +474,7 @@ describe("coding tools and an agent on ouro-v2", () => {
 
   it.each(["mcp-serve", "acp-serve"])("%s says what to do when ouro-v2 is missing", async (name) => {
     const { deps, run } = cli(home({ slugger: "v2" }), { runV2Command: vi.fn(async () => null) })
-    await expect(run(name, "--agent", "slugger")).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining(`${name} --bundle `) })
+    await expect(run(name, "--agent", "slugger")).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining("it can't be served") })
     expect(deps.writeStdout).not.toHaveBeenCalled()
   })
 
@@ -546,7 +546,7 @@ describe("ouro session list", () => {
     const said = await run("session", "list", "--agent", "slugger").then(() => null, (error: Error & { code?: string }) => error)
 
     expect(said?.code).toBe("v2-missing")
-    expect(said?.message).toContain(`<path to ouro-v2> sessions --bundle ${path.join(bundlesRoot, "slugger.ouro")}`)
+    expect(said?.message).toContain("If it is installed somewhere else, add its folder to PATH instead.")
   })
 })
 
@@ -629,9 +629,9 @@ describe("MCP servers and the desk of an agent on ouro-v2", () => {
   it("says what to do when ouro-v2 is missing, without the arguments", async () => {
     const { run } = cli(home({ slugger: "v2" }), { runV2Command: vi.fn(async () => null) })
     const failure = await run("desk", "recall", "secret plan").catch((error: unknown) => error)
-    expect(failure).toMatchObject({ code: "v2-missing", message: expect.stringContaining("mcp call desk desk_recall --args '<json>' --bundle ") })
+    expect(failure).toMatchObject({ code: "v2-missing", message: expect.stringContaining("its MCP servers can't be reached") })
     expect((failure as Error).message).not.toContain("secret")
-    await expect(run("mcp", "list")).rejects.toMatchObject({ message: expect.stringContaining("> mcp list --bundle ") })
+    await expect(run("mcp", "list")).rejects.toMatchObject({ message: expect.stringContaining("its MCP servers can't be reached") })
   })
 })
 
