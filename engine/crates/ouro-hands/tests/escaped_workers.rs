@@ -2,7 +2,6 @@ use ouro_arc::{ArcStore, JobStatus};
 use ouro_core::{ToolContext, Trust};
 use ouro_hands::JobManager;
 use ouro_sandbox::{Sandbox, SandboxSpec, inspect_process, is_alive};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -54,20 +53,18 @@ fn escaped_workers_job_kill() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let survivors: Vec<_> = pids.iter().copied().filter(|&pid| is_alive(pid)).collect();
-    for (pid, start) in identities {
-        if inspect_process(pid)
-            .unwrap()
-            .is_some_and(|info| info.start_token == start && !info.zombie)
-        {
-            assert!(
-                Command::new("/bin/kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
+    let deadline = Instant::now() + Duration::from_secs(65);
+    let remains = || {
+        identities.iter().any(|&(pid, start)| {
+            inspect_process(pid)
+                .unwrap()
+                .is_some_and(|info| info.start_token == start)
+        })
+    };
+    while remains() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(!remains(), "cleanup_pending: finite job workers remained");
     eprintln!(
         "job status={:?}, killed={killed}, workers={pids:?}, survivors={survivors:?}",
         record.status

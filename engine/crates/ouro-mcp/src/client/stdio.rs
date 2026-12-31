@@ -24,12 +24,11 @@ pub struct StdioTransport {
     child: Arc<Mutex<Child>>,
     stdin: Mutex<Option<ChildStdin>>,
     inbound: Mutex<Option<Receiver<Value>>>,
-    stdout_done: Arc<AtomicBool>,
     stderr_tail: Arc<Mutex<String>>,
     stderr_done: Arc<AtomicBool>,
     /// `close` killed the process because it did not exit by itself.
     killed: AtomicBool,
-    group_stopped: AtomicBool,
+    group_stopped: Arc<AtomicBool>,
 }
 
 impl StdioTransport {
@@ -59,15 +58,14 @@ impl StdioTransport {
         let stderr = child.stderr.take();
         let child = Arc::new(Mutex::new(child));
         let (tx, rx) = channel();
-        let stdout_done = Arc::new(AtomicBool::new(stdout.is_none()));
+        let group_stopped = Arc::new(AtomicBool::new(false));
         if let Some(stdout) = stdout {
             let child = Arc::clone(&child);
-            let done = Arc::clone(&stdout_done);
+            let group_stopped = Arc::clone(&group_stopped);
             std::thread::spawn(move || {
                 pump_stdout(stdout, tx);
-                done.store(true, Ordering::SeqCst);
                 // The server closed its output, which nearly always means it is exiting.
-                wait_for_exit(&child, EXIT_GRACE);
+                wait_for_exit(&child, &group_stopped, EXIT_GRACE);
             });
         }
         let tail = Arc::new(Mutex::new(String::new()));
@@ -98,11 +96,10 @@ impl StdioTransport {
             child,
             stdin: Mutex::new(stdin),
             inbound: Mutex::new(Some(rx)),
-            stdout_done,
             stderr_tail: tail,
             stderr_done,
             killed: AtomicBool::new(false),
-            group_stopped: AtomicBool::new(false),
+            group_stopped,
         })
     }
 
@@ -142,13 +139,8 @@ impl StdioTransport {
             self.killed.store(true, Ordering::SeqCst);
             ouro_core::hooks::stop_process_group(&mut child);
         }
-        if !running
-            && (!self.stdout_done.load(Ordering::SeqCst)
-                || !self.stderr_done.load(Ordering::SeqCst))
-        {
-            ouro_core::hooks::kill_group(child.id());
-        }
         if !running {
+            ouro_core::hooks::kill_group(child.id());
             let _ = child.try_wait();
         }
     }
@@ -159,7 +151,9 @@ impl StdioTransport {
         if self.killed.load(Ordering::SeqCst) {
             return None;
         }
-        reap_if_ended(&mut lock(&self.child)).ok().flatten()
+        reap_if_ended(&mut lock(&self.child), &self.group_stopped)
+            .ok()
+            .flatten()
     }
 }
 
@@ -200,12 +194,12 @@ fn pump_stdout(stdout: ChildStdout, tx: Sender<Value>) {
 
 /// Waits up to `grace` for the process to exit, reaping it if it does. True once it has
 /// exited (or can no longer be checked); false while it is still running.
-fn wait_for_exit(child: &Mutex<Child>, grace: Duration) -> bool {
+fn wait_for_exit(child: &Mutex<Child>, stopped: &AtomicBool, grace: Duration) -> bool {
     let deadline = Instant::now() + grace;
     loop {
         // The lock is held only for each check, so `close` and status reads never queue behind
         // the wait.
-        if !matches!(reap_if_ended(&mut lock(child)), Ok(None)) {
+        if !matches!(reap_if_ended(&mut lock(child), stopped), Ok(None)) {
             return true;
         }
         if Instant::now() >= deadline {
@@ -215,10 +209,22 @@ fn wait_for_exit(child: &Mutex<Child>, grace: Duration) -> bool {
     }
 }
 
-fn reap_if_ended(child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+fn reap_if_ended(child: &mut Child, stopped: &AtomicBool) -> std::io::Result<Option<ExitStatus>> {
+    reap_if_ended_with(child, stopped, ouro_core::hooks::kill_group)
+}
+
+fn reap_if_ended_with(
+    child: &mut Child,
+    stopped: &AtomicBool,
+    _stop: impl FnOnce(u32),
+) -> std::io::Result<Option<ExitStatus>> {
+    if stopped.load(Ordering::SeqCst) {
+        return child.try_wait();
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if ouro_core::hooks::peek_child(child)?.is_some() {
-        ouro_core::hooks::kill_group(child.id());
+        stopped.store(true, Ordering::SeqCst);
+        _stop(child.id());
     } else {
         return Ok(None);
     }
@@ -247,7 +253,7 @@ impl Transport for StdioTransport {
         if self.killed.load(Ordering::SeqCst) {
             return Some("the server process was stopped".into());
         }
-        match reap_if_ended(&mut lock(&self.child)) {
+        match reap_if_ended(&mut lock(&self.child), &self.group_stopped) {
             Ok(None) => None,
             Ok(Some(status)) => Some(format!("the server process exited ({status})")),
             Err(e) => Some(format!("the server process cannot be checked: {e}")),
@@ -260,7 +266,7 @@ impl Transport for StdioTransport {
         lock(&self.stdin).take();
         // The RPC timeout can close the transport before the startup supervisor fires.
         // Even a reaped launcher can leave descendants holding its pipes in that race.
-        wait_for_exit(&self.child, EXIT_GRACE);
+        wait_for_exit(&self.child, &self.group_stopped, EXIT_GRACE);
         self.abort();
     }
 }
@@ -379,6 +385,35 @@ mod tests {
             Some("the server process was stopped")
         );
         assert_eq!(transport.exit_status(), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn escaped_workers_reaped_launcher_is_never_signalled_twice() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .unwrap();
+        let stopped = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if reap_if_ended_with(&mut child, &stopped, |_| {})
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(EXIT_POLL);
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                reap_if_ended_with(&mut child, &stopped, |_| panic!("reopened a reaped PID"))
+                    .unwrap()
+                    .and_then(|status| status.code()),
+                Some(7)
+            );
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

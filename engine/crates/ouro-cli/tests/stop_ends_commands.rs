@@ -706,14 +706,14 @@ fn escaped_workers_daemon_shutdown_and_recovery() {
             std::thread::sleep(Duration::from_millis(10));
         }
         let survivors = remains();
-        for &(pid, start) in &identities {
-            if inspect_process(pid)
-                .unwrap()
-                .is_some_and(|info| info.start_token == start && !info.zombie)
-            {
-                assert!(signal("-KILL", &pid.to_string()));
-            }
+        let deadline = Instant::now() + Duration::from_secs(65);
+        while !remains().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(
+            remains().is_empty(),
+            "cleanup_pending: finite daemon workers remained"
+        );
         if let Some((mut recovered, client)) = next {
             client.shutdown().unwrap();
             recovered.0.wait().unwrap();

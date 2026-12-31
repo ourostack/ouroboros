@@ -56,6 +56,10 @@ jobs:
           git fetch --no-tags --depth=1 origin 4b3bdfde170f6683e485be227b74caf2a3f6a7c4
           git worktree add --detach "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline" 4b3bdfde170f6683e485be227b74caf2a3f6a7c4
           mkdir -p "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline/engine/target"
+          mkdir -p "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline/engine/test-support"
+          # Keep baseline production unchanged; the current harness retires failures by finite expiry only.
+          cp engine/crates/ouro-sandbox/tests/escaped_workers.rs "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline/engine/crates/ouro-sandbox/tests/escaped_workers.rs"
+          cp engine/test-support/escaped_command.rs "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline/engine/test-support/escaped_command.rs"
           if [ "$RUNNER_OS" = macOS ]; then
             cp engine/target/fixture-timeout "$RUNNER_TEMP/bounded-job-cleanup-proof/baseline/engine/target/fixture-timeout"
           fi
@@ -76,6 +80,7 @@ jobs:
           ! grep -q 'separate-group stand-in' "$RUNNER_TEMP/bounded-job-cleanup-proof/fixed.log"
           cargo test --locked -p ouro-sandbox foreground -- --nocapture --test-threads=1
           cargo test --locked -p ouro-core partial_discovery_still_stops_the_known_worker -- --nocapture
+          cargo test --locked -p ouro-core a_refused_saved_identity_leaves_its_process_untouched -- --nocapture
       - name: Check the shared stopper
         working-directory: engine
         run: |

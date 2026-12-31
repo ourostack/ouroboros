@@ -269,8 +269,9 @@ fn inspect(pid: u32) -> io::Result<Option<Info>> {
 
 #[cfg(target_os = "macos")]
 fn inspect(pid: u32) -> io::Result<Option<Info>> {
+    let raw = i32::try_from(pid).map_err(io::Error::other)?;
     let pid = valid_pid(pid)?;
-    match libproc::proc_pid::kproc_info_raw(pid.as_raw()) {
+    match libproc::proc_pid::kproc_info_raw(raw) {
         Ok(info) => Ok(Some(Info {
             start: (info.kp_proc.p_un.tv_sec, info.kp_proc.p_un.tv_usec),
             parent: u32::try_from(info.kp_eproc.e_ppid).map_err(io::Error::other)?,
@@ -504,19 +505,19 @@ mod tests {
         for pid in [0, 1, u32::MAX] {
             assert!(Workers::stop(pid).finish_tree().is_err());
         }
+    }
 
-        #[test]
-        fn a_refused_saved_identity_leaves_its_process_untouched() {
-            let mut cmd = Command::new("/bin/sleep");
-            cmd.arg("12");
-            crate::hooks::own_process_group(&mut cmd);
-            let mut child = cmd.spawn().unwrap();
-            let refused = Workers::stop_if(child.id(), || Ok(false)).finish_tree();
-            let untouched = child.try_wait().unwrap().is_none();
-            child.kill().unwrap();
-            child.wait().unwrap();
-            assert!(refused.is_err() && untouched);
-        }
+    #[test]
+    fn a_refused_saved_identity_leaves_its_process_untouched() {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("12");
+        crate::hooks::own_process_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let refused = Workers::stop_if(child.id(), || Ok(false)).finish_tree();
+        let untouched = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(refused.is_err() && untouched);
     }
 }
 
