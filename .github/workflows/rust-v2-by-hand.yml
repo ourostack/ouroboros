@@ -1,0 +1,27 @@
+name: rust-v2 by hand
+
+# Tests the v2 engine on the system you choose, with rust-v2.yml's own jobs. It's a workflow of its own so its
+# checks are named "by hand / ...": a pass on one system can't stand in for the required `rust-v2`.
+#
+# macOS takes a Mac that the merge queue is waiting for, so ask for it only to find a fault that shows there.
+# gh workflow run rust-v2-by-hand.yml --ref <branch> -f system=macos
+
+on:
+  workflow_dispatch:
+    inputs:
+      system:
+        description: Which system to test. The merge queue tests all three before anything merges.
+        type: choice
+        options: [linux, windows, macos, all]
+        default: linux
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  engine:
+    name: by hand
+    uses: ./.github/workflows/rust-v2.yml
+    with:
+      system: ${{ inputs.system }}

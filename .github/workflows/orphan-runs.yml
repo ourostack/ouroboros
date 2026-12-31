@@ -1,0 +1,14 @@
+name: Cancel orphaned merge-group runs
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  merge_group:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cancel:
+    permissions:
+      actions: write
+      contents: read
+    uses: ourostack/.github/.github/workflows/orphan-runs-reusable.yml@main
