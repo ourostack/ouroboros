@@ -122,6 +122,10 @@ impl LinuxKeyring {
         !self.is_sealed(service, account) && self.held(service, account) == Held::No
     }
 
+    pub(crate) fn out_of_reach(&self, service: &str, account: &str) -> bool {
+        !self.is_sealed(service, account) && matches!(self.held(service, account), Held::Unknown(_))
+    }
+
     /// `lookup` and `clear` say nothing about a locked item, just as for one that isn't there.
     /// `search` lists it, without asking anyone to unlock it.
     fn held(&self, service: &str, account: &str) -> Held {
@@ -253,6 +257,10 @@ mod tests {
 
         fn surely_holds_none(&self, service: &str, account: &str) -> bool {
             self.surely_holds_none(service, account)
+        }
+
+        fn out_of_reach(&self, service: &str, account: &str) -> bool {
+            self.out_of_reach(service, account)
         }
 
         fn is_sealed(&self, service: &str, account: &str) -> bool {
@@ -444,9 +452,19 @@ esac
                 }));
             let take = |replace| manager.store_from_provider_vault("anthropic", replace);
 
-            let refused = take(false).unwrap_err().to_string();
-            assert!(refused.contains("--replace"), "{refused}");
+            if away.ends_with("locked") {
+                let refused = take(false).unwrap_err().to_string();
+                assert!(refused.contains("--replace"), "{refused}");
+            } else {
+                // A host whose keyring never works must still be able to refresh from its vault.
+                let source = take(false).unwrap();
+                assert_eq!(source, crate::credentials::CredentialSource::Vault);
+            }
             assert!(sealed_files(dir.path()).is_empty());
+            std::fs::remove_file(&away).unwrap();
+            let found = kept.get(SERVICE, ACCOUNT, None).unwrap();
+            assert_eq!(found.as_deref(), Some("sk-newer"), "{}", away.display());
+            std::fs::write(&away, "").unwrap();
 
             take(true).unwrap();
             std::fs::remove_file(&away).unwrap();

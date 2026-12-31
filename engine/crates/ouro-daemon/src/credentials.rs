@@ -210,6 +210,10 @@ pub trait KeychainBackend: Send + Sync {
             Ok(held) if held.as_deref().is_none_or(|held| held.trim().is_empty())
         )
     }
+    /// Whether nothing here can say if this item is held, as on a host whose keyring has no D-Bus.
+    fn out_of_reach(&self, _service: &str, _account: &str) -> bool {
+        false
+    }
     fn delete(&self, service: &str, account: &str) -> Result<(), String>;
     /// Whether this item is in a file sealed to the machine because no keyring took it.
     fn is_sealed(&self, _service: &str, _account: &str) -> bool {
@@ -847,6 +851,11 @@ impl KeychainBackend for OsKeychain {
     #[cfg(target_os = "linux")]
     fn surely_holds_none(&self, service: &str, account: &str) -> bool {
         LinuxKeyring::of_this_machine().surely_holds_none(service, account)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn out_of_reach(&self, service: &str, account: &str) -> bool {
+        LinuxKeyring::of_this_machine().out_of_reach(service, account)
     }
 
     #[cfg(target_os = "linux")]
@@ -2007,11 +2016,14 @@ impl CredentialManager {
                         provider: provider.into(),
                     });
                 }
+                // Lookups go on to the vault here. Writing nothing leaves a newer key in place.
+                None if self.keychain.out_of_reach(&service, &item) => {
+                    self.cache_secret(provider, &secret, None);
+                    return Ok(CredentialSource::Vault);
+                }
                 // A locked Linux keyring shows nothing, and may hold a newer key.
                 None if !self.keychain.surely_holds_none(&service, &item) => {
-                    return Err(unread(
-                        "the keyring is locked or didn't answer, so it may hold one".into(),
-                    ));
+                    return Err(unread("the keyring is locked and may hold one".into()));
                 }
                 _ => {}
             }
