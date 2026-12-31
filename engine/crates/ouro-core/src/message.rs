@@ -733,6 +733,27 @@ impl Message {
             })
     }
 
+    /// [`Self::media_handles`] without those a request always leaves out, however few images it
+    /// has. A handle that isn't loaded yet counts.
+    pub(crate) fn sendable_pictures(&self) -> impl Iterator<Item = &str> {
+        self.content
+            .iter()
+            .flat_map(|b| match b {
+                ContentBlock::ToolResult { media, .. } => media.as_slice(),
+                other => std::slice::from_ref(other),
+            })
+            .filter_map(|b| match b {
+                ContentBlock::Media {
+                    handle, mime_type, ..
+                } if media_source(handle, mime_type).is_none()
+                    || unsendable_media(handle, mime_type, MAX_IMAGE_PX).is_none() =>
+                {
+                    Some(handle.as_str())
+                }
+                _ => None,
+            })
+    }
+
     /// The blocks a message's images and files can be in: its own and those a tool returned.
     pub fn media_blocks_mut(&mut self) -> impl Iterator<Item = &mut ContentBlock> {
         self.content.iter_mut().flat_map(|b| match b {

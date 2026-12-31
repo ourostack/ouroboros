@@ -1289,15 +1289,16 @@ pub trait ModelExecutor: Send + Sync {
         None
     }
 
-    /// Pictures that can reach the provider, newest messages first. A filtering wrapper
-    /// leaves hidden or trimmed pictures out so they don't spend the turn's repair attempts.
+    /// Pictures that can reach the provider, newest messages first. One no provider takes is
+    /// left out, as a filtering wrapper leaves out hidden or trimmed ones, so they don't spend
+    /// the turn's repair attempts.
     fn picture_handles(&self, request: &ModelRequest) -> Vec<String> {
         request
             .messages
             .iter()
             .rev()
             .filter(|message| message.removed.is_none())
-            .flat_map(Message::media_handles)
+            .flat_map(Message::sendable_pictures)
             .map(str::to_owned)
             .collect()
     }

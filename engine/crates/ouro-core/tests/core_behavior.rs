@@ -12620,6 +12620,39 @@ fn a_refused_picture_among_many_takes_only_its_neighbours_with_it() {
 }
 
 #[test]
+fn pictures_no_provider_takes_do_not_make_a_good_one_go_with_a_bad_one() {
+    struct Refuse(Mutex<Vec<bool>>);
+    impl ModelExecutor for Refuse {
+        fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            let has = |handle| {
+                (req.messages.iter().flat_map(Message::media_handles)).any(|h| h == handle)
+            };
+            if has("bad") {
+                return Err(ModelError::InvalidRequest("HTTP 400: bad image".into()));
+            }
+            self.0.lock().unwrap().push(has("good"));
+            Ok(Box::new(say("I see it").into_iter().map(Ok)))
+        }
+    }
+    let rig = Rig::new(vec![]);
+    let model = Refuse(Mutex::default());
+    let deps = TurnDeps {
+        model: &model,
+        ..rig.deps()
+    };
+    // Each 8001 px wide, so a request has a note in its place.
+    let mut pictures: Vec<_> = ('A'..='G')
+        .map(|c| format!("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAH0EAAAAKCAYAA{c}A="))
+        .collect();
+    pictures.extend(["good".into(), "bad".into()]);
+    let pictures = (pictures.into_iter())
+        .map(|handle| ContentBlock::media(handle, "image/png", None))
+        .collect();
+    run_turn(&deps, &cfg(), &mut vec![], Message::user(pictures)).unwrap();
+    assert_eq!(*model.0.lock().unwrap(), [true]);
+}
+
+#[test]
 fn two_refused_pictures_stay_out_across_approval() {
     let rig = Rig::new(vec![
         call("pay", "send_money", json!({"amount": 5})),

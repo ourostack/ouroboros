@@ -6098,6 +6098,8 @@ fn drive(
             if deps.cancel.is_cancelled() || timed_out() {
                 return Err(ModelError::Cancelled.into());
             }
+            // A repair can take several slow refusals, none of which streams anything.
+            deps.cancel.beat();
             Ok(deps.model.complete(req, deps.cancel)?)
         };
         deps.cancel.set_ready(true);
