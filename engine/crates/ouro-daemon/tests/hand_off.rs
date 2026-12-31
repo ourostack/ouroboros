@@ -1325,9 +1325,12 @@ fn text_from_nora(sense: &str, trust: Trust, text: &str) -> TurnRequest {
 fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
     let w = world(model(|_, _| Ok(say("Hi."))));
     let holds = |sense: &str, trust: Trust| {
+        // The same chat at the same time would reuse the earlier turn's journal key.
+        w.clock.advance(1_000);
         let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
         let req = text_from_nora(sense, trust, "hello");
-        w.daemon.run_turn_arc(&req, model).unwrap();
+        let report = w.daemon.run_turn_arc(&req, model).unwrap();
+        assert_eq!(report.status, "completed", "{sense} {trust:?}: {report:?}");
         let request = w.model.requests().pop().unwrap();
         let told = newest_prompt(&request).contains("start it with hand_off");
         let tools: Vec<String> = request.tools.into_iter().map(|t| t.name).collect();
@@ -1352,11 +1355,22 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
             assert!(told, "{sense}");
             assert_eq!(tools, everywhere, "{sense}");
             for name in [
+                "recall_memory",
+                "track_promise",
+                "peek_session",
+                "steer_session",
+            ] {
+                assert_eq!(
+                    tools.iter().any(|t| t == name),
+                    trust == Trust::Family,
+                    "{sense} {trust:?}: {name}"
+                );
+            }
+            for name in [
                 "hand_off",
                 "cancel_scheduled_task",
                 "send_message",
                 "rest",
-                "track_promise",
                 "schedule_task",
                 "read_file",
                 "grep",
@@ -1386,7 +1400,8 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
         let (tools, told) = holds(sense, trust);
         assert!(!told, "{sense}");
         for name in work {
-            assert!(tools.iter().any(|t| t == name), "{sense}: {name}");
+            let allowed = name != "voice_call" || trust == Trust::Family;
+            assert_eq!(tools.iter().any(|t| t == name), allowed, "{sense}: {name}");
         }
     }
 }

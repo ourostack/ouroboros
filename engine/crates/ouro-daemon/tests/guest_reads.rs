@@ -28,14 +28,17 @@ struct World {
     daemon: Arc<Daemon>,
 }
 
-/// A tool the owner must approve.
-struct SendMoney;
+/// A tool that needs approval at the given trust level.
+struct SendMoney(Trust);
 
 impl ToolExecutor for SendMoney {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let takes = json!({"type": "object"});
         let tool = ToolDescriptor::new("send_money", "Send money.", takes);
-        vec![tool.with_effect(Effect::Consequential, true)]
+        vec![
+            tool.with_effect(Effect::Consequential, true)
+                .needing(self.0),
+        ]
     }
 
     fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
@@ -51,6 +54,10 @@ fn write(root: &Path, rel: &str, text: &str) -> PathBuf {
 }
 
 fn world() -> World {
+    world_with_payment(Trust::Friend)
+}
+
+fn world_with_payment(minimum: Trust) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap().join("guests.ouro");
     let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
@@ -91,7 +98,7 @@ fn world() -> World {
     );
     let clock = Arc::new(ManualClock::new(1_800_000_000_000));
     let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
-    let daemon = Arc::new(daemon.with_extra_tools(Arc::new(SendMoney)));
+    let daemon = Arc::new(daemon.with_extra_tools(Arc::new(SendMoney(minimum))));
     for (who, dir, text) in [("robin", "r1", &*note), ("sam", "s1", "Here is my list.")] {
         let path = root.join(format!("state/senses/chat-staging/{dir}/list.txt"));
         let payload = json!({"sense_id": "chat", "params": {
@@ -120,6 +127,15 @@ fn world() -> World {
 }
 
 impl World {
+    /// The tools a turn at `trust` is shown.
+    fn offered(&self, trust: Trust) -> Vec<ToolDescriptor> {
+        let mut turn = TurnRequest::new(&format!("chat:{}", trust.as_str()), "hello");
+        turn.trust = trust;
+        let offered = Offered::default();
+        self.daemon.run_turn(&turn, &offered).unwrap();
+        offered.0.into_inner().unwrap()
+    }
+
     /// What `tool` answers in a turn of `session` at `trust`, and whether it was an error.
     fn call(&self, session: &str, trust: Trust, tool: &str, input: Value) -> (String, bool) {
         let mut turn = TurnRequest::new(session, &format!("/tool {tool} {input}"));
@@ -214,11 +230,8 @@ impl ModelExecutor for Offered {
 #[test]
 fn a_guest_turn_answers_from_its_own_chat() {
     let w = world();
-    let offered = Offered::default();
-    w.daemon
-        .run_turn(&TurnRequest::new(SAM, "hello"), &offered)
-        .unwrap();
-    let mut tools = offered.0.into_inner().unwrap();
+    // Every tool there is: a guest's turn could call one it isn't shown.
+    let mut tools = w.offered(Trust::Family);
     // These ask the internet, not the agent.
     tools.retain(|tool| !tool.name.starts_with("web_"));
     let (mut asked, mut told) = (0, BTreeSet::new());
@@ -237,6 +250,59 @@ fn a_guest_turn_answers_from_its_own_chat() {
     }
     assert!(asked > 100, "only {asked} questions");
     assert!(told.is_empty(), "{told:#?}");
+}
+
+#[test]
+fn a_turn_is_shown_only_tools_that_can_answer_it() {
+    use std::io::Write;
+
+    let w = world_with_payment(Trust::Family);
+    let all = w.offered(Trust::Family);
+    let visible = |tools: &[ToolDescriptor], name: &str| tools.iter().any(|t| t.name == name);
+    assert!(visible(&all, "peek_session"));
+    assert!(visible(&all, "voice_call"));
+    // What a tool says when no turn at this trust may use it.
+    let refusals = [
+        "needs Family trust",
+        "a guest's turn can't use it",
+        "only a Family turn can declare",
+    ];
+    for trust in [Trust::Friend, Trust::Own] {
+        let shown = w.offered(trust);
+        assert!(visible(&shown, "family_request"));
+        assert!(!visible(&shown, "peek_session"));
+        assert!(!visible(&shown, "voice_call"));
+        for tool in all.iter().filter(|tool| !tool.confirm) {
+            let (said, _) = w.call(
+                &format!("ask:{}", trust.as_str()),
+                trust,
+                &tool.name,
+                json!({}),
+            );
+            let refused = refusals.iter().any(|r| said.contains(r));
+            let is_shown = shown.iter().any(|t| t.name == tool.name);
+            assert_eq!(is_shown, !refused, "{} at {trust:?}: {said}", tool.name);
+        }
+        // The owner may approve this one, so a Friend can still ask for it.
+        assert!(visible(&shown, "send_money"));
+        writeln!(
+            std::io::stdout().lock(),
+            "Synthetic {trust:?}: family_request={}, peek_session={}, voice_call={}, send_money (approval)={}",
+            visible(&shown, "family_request"),
+            visible(&shown, "peek_session"),
+            visible(&shown, "voice_call"),
+            visible(&shown, "send_money")
+        )
+        .unwrap();
+    }
+    let acquaintance = w.offered(Trust::Acquaintance);
+    assert!(visible(&acquaintance, "read_file"));
+    assert!(!visible(&acquaintance, "send_money"));
+    assert!(!visible(&acquaintance, "peek_session"));
+    // The public prefix is shared. Only a Friend can ask for approval.
+    let mut friend = w.offered(Trust::Friend);
+    friend.retain(|tool| tool.name != "send_money");
+    assert_eq!(acquaintance, friend);
 }
 
 #[test]
@@ -731,7 +797,7 @@ fn a_guests_turn_is_not_handed_the_agents_notes_about_them() {
 
 #[test]
 fn approving_one_call_does_not_open_the_rest_of_the_turn() {
-    let w = world();
+    let w = world_with_payment(Trust::Family);
     let model = Arc::new(ScriptedModel::new(Box::new(|request, _| {
         let said = serde_json::to_string(&request.messages).unwrap();
         let done = |id: &str| said.contains(&format!("\"tool_use_id\":\"{id}\""));
@@ -758,12 +824,24 @@ fn approving_one_call_does_not_open_the_rest_of_the_turn() {
     let mut turn = TurnRequest::new(SAM, "Pay for my order");
     (turn.trust, turn.friend_id) = (Trust::Friend, Some("sam".into()));
     let card = w.daemon.run_turn(&turn, &*model).unwrap().approval.unwrap();
-    let answer = ApprovalAnswer {
+    assert_eq!(card["min_approver_trust"], "family", "{card}");
+    let mut answer = ApprovalAnswer {
         checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
         digest: card["digest"].as_str().unwrap().into(),
         approved: true,
-        actor_trust: Trust::Family,
+        actor_trust: Trust::Own,
     };
+    turn.trust = Trust::Own;
+    let refused = w.daemon.resume(&turn, &answer, model.as_ref());
+    assert!(matches!(
+        refused,
+        Err(ouro_daemon::DaemonError::Turn(
+            ouro_core::turn::TurnError::Approval(
+                ouro_core::policy::ApprovalError::InsufficientTrust(Trust::Own)
+            )
+        ))
+    ));
+    answer.actor_trust = Trust::Family;
     turn.trust = Trust::Family;
     w.daemon
         .resume_with_cancel_arc(&turn, &answer, model.clone(), CancelToken::new())
@@ -774,6 +852,67 @@ fn approving_one_call_does_not_open_the_rest_of_the_turn() {
     let helped = |r: &ModelRequest| !format!("{:?}", r.messages).contains("Pay for");
     assert!(model.requests().iter().any(helped), "{heard}");
     assert!(!heard.contains(PRIVATE), "{heard}");
+    let requests = model.requests();
+    for request in &requests {
+        assert!(!request.tools.iter().any(|t| t.name == "peek_session"));
+    }
+    let receipt = requests
+        .iter()
+        .flat_map(|req| &req.messages)
+        .flat_map(|msg| &msg.content)
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: false,
+                ..
+            } if tool_use_id == "ask" => Some(content),
+            _ => None,
+        })
+        .unwrap();
+    let receipt: Value = serde_json::from_str(receipt).unwrap();
+    let tools = receipt["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|name| name == "read_file"));
+    assert!(!tools.iter().any(|name| name == "peek_session"));
+}
+
+#[test]
+fn a_friend_can_withdraw_a_call_that_needs_family_without_running_it() {
+    let w = world_with_payment(Trust::Family);
+    let mut turn = TurnRequest::new(SAM, "/tool send_money {}");
+    turn.trust = Trust::Friend;
+    let card = w
+        .daemon
+        .run_turn(&turn, &SyntheticModel)
+        .unwrap()
+        .approval
+        .unwrap();
+    assert_eq!(card["min_approver_trust"], "family");
+    let mut answer = ApprovalAnswer {
+        checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+        digest: card["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Friend,
+    };
+    assert!(matches!(
+        w.daemon.resume(&turn, &answer, &SyntheticModel),
+        Err(ouro_daemon::DaemonError::Turn(
+            ouro_core::turn::TurnError::Approval(
+                ouro_core::policy::ApprovalError::InsufficientTrust(Trust::Friend)
+            )
+        ))
+    ));
+    answer.approved = false;
+    let withdrawn = w.daemon.resume(&turn, &answer, &SyntheticModel).unwrap();
+    assert_eq!(withdrawn.status, "completed");
+    let history = w
+        .daemon
+        .arc_store()
+        .unwrap()
+        .session_history_blob(SAM)
+        .unwrap()
+        .unwrap();
+    assert!(!history.contains("sent at "), "{history}");
 }
 
 #[test]
@@ -923,11 +1062,13 @@ fn one_large_measure_cuts_a_chat_with_guests_once_and_growth_cuts_it_again() {
     };
     let long = "The orchard opens at nine. ".repeat(1_500);
     for _ in 0..4 {
-        assert_eq!(group(Trust::Family, &long, 1_000), 0);
+        assert_eq!(group(Trust::Friend, &long, 1_000), 0);
     }
+    assert_eq!(group(Trust::Friend, "And the gate?", 400_000), 0);
+    // The Family turn adds a private step but reports no usage. The last whole measure
+    // still belongs to the Friend catalog that will trim the next request.
     let note = Some("desk/_record/diary/2026-12-09.md");
     in_the_group(&w, Trust::Family, "Is Robin's order in?", note, "It is in.");
-    assert_eq!(group(Trust::Family, "And the gate?", 400_000), 0);
 
     assert!(group(Trust::Friend, "Open?", 20) > 0, "400,000 is too long");
     assert_eq!(group(Trust::Friend, "And today?", 20), 0, "it fits now");
@@ -1095,7 +1236,7 @@ fn check_group_approval(family_only: bool) {
     let daemon = Daemon::open(root)
         .unwrap()
         .with_clock(clock)
-        .with_extra_tools(Arc::new(SendMoney));
+        .with_extra_tools(Arc::new(SendMoney(Trust::Friend)));
     daemon
         .decide_approval(&answer, None, turn.lane, &model)
         .unwrap();

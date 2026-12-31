@@ -7099,12 +7099,11 @@ fn process_calls(
         cp.asker_trust = cfg.trust;
         // Answered by someone with at least the trust of the turn that asked, and enough that the
         // tool won't refuse the call they approved.
-        let refuses_guests = (descriptors.iter()).any(|d| d.name == call.name && d.refuses_guests);
-        let tool_needs = if refuses_guests {
-            Trust::Own
-        } else {
-            Trust::Friend
-        };
+        let tool_needs = descriptors
+            .iter()
+            .find(|d| d.name == call.name)
+            .and_then(|d| d.needs)
+            .unwrap_or(Trust::Friend);
         cp.min_approver_trust = cp.min_approver_trust.max(cfg.trust).max(tool_needs);
         cp.assistant_message = assistant_message.cloned();
         cp.read_notes = deps.cancel.steer_notes().read;

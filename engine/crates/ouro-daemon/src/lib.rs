@@ -2035,6 +2035,13 @@ struct Measure {
     estimated_tokens: usize,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedMeasure {
+    #[serde(flatten)]
+    measure: Measure,
+    catalog_level: Trust,
+}
+
 impl Measure {
     /// How many of the provider's tokens an estimated one is.
     fn scale(&self) -> f64 {
@@ -5541,21 +5548,28 @@ impl Daemon {
         session_history_path(self.bundle().root(), session)
     }
 
-    /// The latest measure of `session`, if it has one. A file from before estimates were kept with
-    /// it has none: its number can't be fitted to the chat as it is now.
-    fn saved_measure(&self, session: &str) -> Option<Measure> {
+    /// A scale from a different or unknown trust level can push out messages that still fit.
+    fn saved_measure(&self, cfg: &TurnConfig) -> Option<Measure> {
         let text =
-            std::fs::read_to_string(session_usage_path(self.bundle().root(), session)).ok()?;
-        serde_json::from_str::<Measure>(&text)
+            std::fs::read_to_string(session_usage_path(self.bundle().root(), &cfg.session_id))
+                .ok()?;
+        serde_json::from_str::<SavedMeasure>(&text)
             .ok()
+            .filter(|saved| saved.catalog_level == cfg.trust)
+            .map(|saved| saved.measure)
             .filter(|m| m.prompt_tokens > 0 && m.estimated_tokens > 0)
     }
 
     /// Keeps the measure of the turn's last request for the next turn's trim. Without one the
     /// earlier measure stays: it is fitted to the chat each time it is read.
-    fn save_measure(&self, session: &str, measure: Option<Measure>) {
+    fn save_measure(&self, cfg: &TurnConfig, measure: Option<Measure>) {
         let Some(measure) = measure else {
             return;
+        };
+        let session = cfg.session_id.as_str();
+        let measure = SavedMeasure {
+            measure,
+            catalog_level: cfg.trust,
         };
         let path = session_usage_path(self.bundle().root(), session);
         if let Some(dir) = path.parent() {
@@ -6085,7 +6099,7 @@ impl Daemon {
         tools: &[ouro_core::ToolDescriptor],
         sent: &[Message],
     ) -> (usize, &'static str, ContextBudget) {
-        let (scale, by) = match self.saved_measure(&cfg.session_id) {
+        let (scale, by) = match self.saved_measure(cfg) {
             Some(m) => (m.scale(), "provider"),
             None => (1.0, "estimate"),
         };
@@ -7569,7 +7583,7 @@ impl Daemon {
         );
         // A retry adds a new opening, and the steps of its earlier attempts are still its own.
         looped.keep_from = mine;
-        looped.earlier_measure = self.saved_measure(&req.session);
+        looped.earlier_measure = self.saved_measure(&cfg);
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -7608,7 +7622,7 @@ impl Daemon {
                 });
                 if !req.clean_context {
                     // At each step, so a turn that dies leaves the latest measure.
-                    self.save_measure(&req.session, looped.measure());
+                    self.save_measure(&cfg, looped.measure());
                 }
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
                 let since = history.get(turn_start..).unwrap_or_default();
@@ -7709,7 +7723,7 @@ impl Daemon {
             .saved(self.clock.now_ms());
         if !req.clean_context {
             // A clean turn's prompt left the stored history out, so it measures none of it.
-            self.save_measure(&req.session, looped.measure());
+            self.save_measure(&cfg, looped.measure());
         }
         self.drain_outbound_records(&req.session);
         // The loop's own history keeps every message of the turn, trimmed or not.
@@ -8249,7 +8263,7 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
-        looped.earlier_measure = self.saved_measure(&req.session);
+        looped.earlier_measure = self.saved_measure(&cfg);
         looped.keep_from = original_key
             .as_deref()
             .and_then(|key| resume::span(&history, key))
@@ -8321,7 +8335,7 @@ impl Daemon {
             match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
                 Ok(new_gen) => {
                     history_gen.set(new_gen);
-                    self.save_measure(&req.session, looped.measure());
+                    self.save_measure(&cfg, looped.measure());
                     view.saved(self.clock.now_ms());
                     Ok(())
                 }
@@ -8474,7 +8488,7 @@ impl Daemon {
                 };
             }
         };
-        self.save_measure(&req.session, looped.measure());
+        self.save_measure(&cfg, looped.measure());
         self.drain_outbound_records(&req.session);
         self.after_turn();
         let delivered = delivered_by(

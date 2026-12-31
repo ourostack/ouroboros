@@ -17,6 +17,7 @@ pub(super) fn descriptor() -> ToolDescriptor {
         }),
     )
     .with_effect(Effect::Read, false)
+    .needing(Trust::Family)
 }
 
 pub(super) fn run(

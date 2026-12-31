@@ -588,7 +588,7 @@ impl Copies {
 
     /// Whether people call this machine `on`, or that is its id.
     pub fn is_here(&self, on: &str) -> bool {
-        self.place.machine == on || self.place.name.eq_ignore_ascii_case(on)
+        is_home(on, &self.place.machine, &self.place.name)
     }
 
     /// Whether to consult [`Self::send_through_another`]: the sense isn't connected here,

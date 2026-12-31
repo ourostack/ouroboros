@@ -1,5 +1,6 @@
 //! Provider-native message IR. Nothing here borrows an OpenAI chat-completion shape.
 
+use crate::exec::Trust;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -860,10 +861,9 @@ pub struct ToolDescriptor {
     /// count: a delete is idempotent, and "don't delete it" must still stop it.
     #[serde(default)]
     pub takes_repeatable: bool,
-    /// Refuses a call from a guest's turn that nobody approved. A tool's name can say which services
-    /// the owner uses, so [`crate::exec::offered_tools`] keeps it from the guests it would refuse.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub refuses_guests: bool,
+    /// The tool's own trust floor, if any. Even a name can reveal which services the owner uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<Trust>,
     /// It changes something and is still quick enough for the turn that talks with a person.
     #[serde(default)]
     pub in_chat: bool,
@@ -928,7 +928,7 @@ impl ToolDescriptor {
             confirm: false,
             defer_loading: false,
             takes_repeatable: false,
-            refuses_guests: false,
+            needs: None,
             in_chat: false,
         }
     }
@@ -956,8 +956,8 @@ impl ToolDescriptor {
         self
     }
 
-    pub fn refusing_guests(mut self) -> Self {
-        self.refuses_guests = true;
+    pub fn needing(mut self, trust: Trust) -> Self {
+        self.needs = self.needs.max(Some(trust));
         self
     }
 

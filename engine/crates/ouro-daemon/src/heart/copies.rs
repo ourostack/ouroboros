@@ -702,9 +702,9 @@ fn paused_here(t: &ScheduledTask) -> bool {
     t.status == "active" && !t.enabled
 }
 
-/// Whether `home`, as a habit or task names the machine it belongs to, is the one with this id
-/// and name. A Mac's name may come with `.local` or without.
-fn is_home(home: &str, id: &str, name: &str) -> bool {
+/// Whether `home`, as a habit, a task or the agent names a machine, is the one with this id and
+/// name. A Mac's name may come with `.local` or without.
+pub(crate) fn is_home(home: &str, id: &str, name: &str) -> bool {
     let bare = |name: &str| name.to_lowercase().trim_end_matches(".local").to_string();
     home == id || bare(home) == bare(name)
 }

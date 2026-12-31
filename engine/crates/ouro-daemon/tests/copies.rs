@@ -6646,6 +6646,9 @@ mod reading {
         let out = read(json!("studio"));
         assert!(texts(&out).contains("old on the studio"), "{out}");
         assert!(out.get("also_on").is_none(), "{out}");
+        // A Mac's name may come with `.local` or without.
+        let out = read(json!("Mini.local"));
+        assert!(texts(&out).contains("new on the mini"), "{out}");
 
         // A note is left on neither until one is named.
         let note = |on: Value| json!({"session": lane, "guidance": "skip it", "on": on});

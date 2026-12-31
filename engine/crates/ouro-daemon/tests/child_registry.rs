@@ -8,7 +8,7 @@
 
 use ouro_core::{
     CancelToken, ContentBlock, Effect, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, Role, StopReason, Usage,
+    ModelStream, Role, StopReason, Trust, Usage,
 };
 use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
@@ -499,11 +499,13 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::open(synthetic_bundle(dir.path())).unwrap();
     let (_gate, model) = gated_model();
-    let mut read_only: Vec<String> = daemon
-        .tool_descriptors()
-        .unwrap()
+    let catalog = daemon.tool_descriptors().unwrap();
+    assert!(catalog.iter().any(|d| d.name == "peek_session"));
+    // The parent in `call` is a Friend, not the whole daemon.
+    let mut read_only: Vec<String> = catalog
         .into_iter()
         .filter(|d| d.effect == Effect::Read)
+        .filter(|d| d.needs.is_none_or(|minimum| minimum <= Trust::Friend))
         .map(|d| d.name)
         .collect();
     // Each turn adds this one, for its own model.
@@ -511,6 +513,8 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
     read_only.sort();
     read_only.dedup();
     assert!(read_only.iter().any(|name| name == "sense_status"));
+    assert!(!read_only.iter().any(|name| name == "peek_session"));
+    assert!(!read_only.iter().any(|name| name == "desk_search"));
     assert!(!read_only.iter().any(|name| name == "desk_record_write"));
 
     let spawned = call(

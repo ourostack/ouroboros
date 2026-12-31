@@ -1247,6 +1247,61 @@ impl<'a> SchemaValidator<'a> {
         );
     }
 
+    /// Could an object leave `key` out, or supply null? Other arguments are unknown, so
+    /// a choice can rule this out only if every branch does. Dispatch checks the whole call.
+    fn permits_unset(&mut self, schema: &Value, key: &str, null: bool, depth: usize) -> bool {
+        if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
+            return true;
+        }
+        self.steps += 1;
+        if matches!(schema, Value::Bool(false)) {
+            return false;
+        }
+        if null {
+            let rule = schema["properties"]
+                .get(key)
+                .or_else(|| schema.get("additionalProperties"));
+            if let Some(rule) = rule {
+                let mut problems = Vec::new();
+                self.validate(rule, &Value::Null, key, depth + 1, &mut problems);
+                if !problems.is_empty() {
+                    return false;
+                }
+            }
+        } else if schema["required"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n == key))
+        {
+            return false;
+        }
+
+        if let Some(target) = schema["$ref"]
+            .as_str()
+            .and_then(|r| resolve_local_ref(self.root, r))
+            && !self.permits_unset(target, key, null, depth + 1)
+        {
+            return false;
+        }
+        if let Some(all) = schema["allOf"].as_array()
+            && !all
+                .iter()
+                .all(|s| self.permits_unset(s, key, null, depth + 1))
+        {
+            return false;
+        }
+        for choice in ["anyOf", "oneOf"] {
+            if let Some(branches) = schema[choice].as_array()
+                && !branches.is_empty()
+                && !branches
+                    .iter()
+                    .any(|s| self.permits_unset(s, key, null, depth + 1))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn validate(
         &mut self,
         schema: &Value,
@@ -3022,6 +3077,28 @@ impl McpClientTools {
     }
 }
 
+// A restricted argument can be omitted or null unless the schema rules out both.
+fn minimum_trust(tool: &ToolContract) -> Trust {
+    let names = match &tool.needs_family {
+        Value::Null | Value::Bool(false) => return Trust::Own,
+        Value::Array(names) => names,
+        _ => return Trust::Family,
+    };
+    let schema = &tool.input_schema;
+    let mut validator = SchemaValidator::new(schema);
+    for name in names {
+        let Some(key) = name.as_str() else {
+            return Trust::Family;
+        };
+        if !validator.permits_unset(schema, key, false, 0)
+            && !validator.permits_unset(schema, key, true, 0)
+        {
+            return Trust::Family;
+        }
+    }
+    Trust::Own
+}
+
 impl ToolExecutor for McpClientTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         self.ensure_connected();
@@ -3032,13 +3109,14 @@ impl ToolExecutor for McpClientTools {
             for tool in &slot.tools {
                 let name = exposed_name(&slot.entry.name, &tool.name);
                 let (effect, confirm) = classify_tool_effect(tool, slot.entry.require_approval);
+                let minimum = minimum_trust(&guard.routes[&name].contract);
                 let mut listed = ToolDescriptor::new(
                     name,
                     tool_description(&slot.entry.name, tool),
                     normalize_input_schema(&tool.input_schema),
                 )
                 .with_effect(effect, confirm)
-                .refusing_guests();
+                .needing(minimum);
                 listed.in_chat = tool.only_records();
                 out.push(listed);
             }

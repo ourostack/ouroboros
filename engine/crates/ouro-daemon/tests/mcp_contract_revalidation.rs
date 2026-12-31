@@ -150,12 +150,33 @@ fn v2_tools(change: &str) -> Vec<Value> {
                 ("set_trust", json!(true)),
                 ("onboard", json!(["trustLevel"])),
                 ("misspelled", json!("stranger")),
+                ("invalid_list", json!(["trustLevel", 1])),
                 ("open", json!(false)),
             ] {
                 tools.push(json!({
                     "name": name,
                     "inputSchema": {"type": "object"},
                     "_meta": {"ouro.bot/needs-family": needs},
+                }));
+            }
+            let required = json!({"required": ["trustLevel"]});
+            let composed = json!({"allOf": [required]});
+            let referenced = json!({"$ref": "#/$defs/rule", "$defs": {"rule": composed}});
+            let alternative = json!({"anyOf": [required, {"required": ["id"]}]});
+            let nullable = json!(["string", "null"]);
+            for (name, mut schema, kind) in [
+                ("choose", required.clone(), json!("string")),
+                ("maybe_choose", required, nullable.clone()),
+                ("composed", composed.clone(), json!("string")),
+                ("referenced", referenced, json!("string")),
+                ("nullable", composed, nullable),
+                ("alternative", alternative, json!("string")),
+            ] {
+                schema["type"] = json!("object");
+                schema["properties"] = json!({"trustLevel": {"type": kind}});
+                tools.push(json!({
+                    "name": name, "inputSchema": schema,
+                    "_meta": {"ouro.bot/needs-family": ["trustLevel"]}
                 }));
             }
         }
@@ -1047,7 +1068,20 @@ fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
         refused("mcp__mock__set_trust", json!({"friendId": "me"})),
         "`mcp__mock__set_trust` needs Family trust, and this turn has Own trust, so Ouro did not send it. Someone with Family trust can ask for it in their own chat with you."
     );
+    // Only a tool that refuses every call is kept off the agent's own turns.
+    let offered = ouro_core::offered_tools(&mcp, Trust::Own);
+    assert!(!offered.iter().any(|d| d.name == "mcp__mock__set_trust"));
+    assert!(offered.iter().any(|d| d.name == "mcp__mock__onboard"));
+    assert!(!offered.iter().any(|d| d.name == "mcp__mock__invalid_list"));
+    refused("mcp__mock__invalid_list", json!({}));
     let seat = json!({"trustLevel": "family"});
+    for name in ["choose", "composed", "referenced"] {
+        let tool = format!("mcp__mock__{name}");
+        assert!(!offered.iter().any(|d| d.name == tool), "{tool}");
+        assert!(refused(&tool, json!({})).contains("missing required field"));
+        assert!(refused(&tool, json!({"trustLevel": null})).contains("input schema"));
+        assert!(refused(&tool, seat.clone()).contains("needs Family trust"));
+    }
     assert!(
         refused("mcp__mock__onboard", seat.clone())
             .starts_with("`mcp__mock__onboard` with `trustLevel` needs Family trust")
@@ -1056,7 +1090,8 @@ fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
     refused("mcp__mock__misspelled", json!({}));
     assert!(calls(dir.path()).is_empty());
 
-    for tool in ["onboard", "open", "do_thing"] {
+    assert!(offered.iter().any(|d| d.name == "mcp__mock__alternative"));
+    for tool in ["onboard", "open", "do_thing", "alternative"] {
         let out = call(
             &mcp,
             &format!("mcp__mock__{tool}"),
@@ -1065,12 +1100,24 @@ fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
         );
         assert!(!out.is_error, "{}", out.content);
     }
-    for tool in ["set_trust", "onboard", "misspelled"] {
+    for tool in ["mcp__mock__maybe_choose", "mcp__mock__nullable"] {
+        assert!(offered.iter().any(|d| d.name == tool));
+        let nullable = call(&mcp, tool, json!({"trustLevel": null}), false);
+        assert!(!nullable.is_error, "{}", nullable.content);
+    }
+    for tool in [
+        "set_trust",
+        "onboard",
+        "misspelled",
+        "choose",
+        "composed",
+        "referenced",
+    ] {
         let tool = format!("mcp__mock__{tool}");
         let out = call_as(Trust::Family, &mcp, &tool, seat.clone(), false);
         assert!(!out.is_error, "{}", out.content);
     }
-    assert_eq!(calls(dir.path()).len(), 6);
+    assert_eq!(calls(dir.path()).len(), 12);
     // The field can't lower Ouro's own floor.
     let open = call_as(Trust::Stranger, &mcp, "mcp__mock__open", json!({}), false);
     assert!(open.is_error, "{}", open.content);
@@ -1088,6 +1135,14 @@ fn restricted_browser_calls_need_family_before_dispatch_but_ordinary_calls_still
             let restricted = format!("mcp__{server}__browser_run_code_unsafe");
             let ordinary = format!("mcp__{server}__browser_navigate");
             assert!(tool_names(&mcp).contains(&restricted));
+            let own = ouro_core::offered_tools(&mcp, Trust::Own);
+            assert!(own.iter().any(|d| d.name == ordinary));
+            assert!(!own.iter().any(|d| d.name == restricted));
+            assert!(
+                ouro_core::offered_tools(&mcp, Trust::Family)
+                    .iter()
+                    .any(|d| d.name == restricted)
+            );
             let input = json!({"label": "synthetic"});
 
             for args in [input.clone(), json!({})] {

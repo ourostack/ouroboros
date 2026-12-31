@@ -1355,7 +1355,8 @@ impl ToolExecutor for MemoryTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .needing(Trust::Own),
             ToolDescriptor::new(
                 "track_promise",
                 "Track a promise: `open` with `friend`, `promise` and `due`. For an ask outlasting this turn, give their exact `words` and its `steps`; run any `card_updates` through Desk. Check the result, then finish each `step` by original number; the last closes it. `kept_by`, or `link` later, names a card or task. Delivery closes it only with no steps left. After a card is done, tell them, then `close`. `list` shows all open ones in full. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
@@ -1380,6 +1381,7 @@ impl ToolExecutor for MemoryTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing(Trust::Own)
             .in_chat(),
         ]
     }
