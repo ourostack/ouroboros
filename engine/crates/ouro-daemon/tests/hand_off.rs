@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 const WORDS: &str = "  Compare the two trams —\n\n\t\"really\" compare, fares too 🙂  ";
 const MINUTE: u64 = 60_000;
@@ -1461,4 +1462,148 @@ fn a_habit_a_job_makes_says_who_asked_for_the_job() {
         origin.contains("Nora (friend_id: friend-nora)") && origin.contains("teams:conv-nora"),
         "{origin}"
     );
+}
+
+/// Nora hands off a job that touches a file, and `texts` come in while it is at work. Each has a
+/// turn of its own, which `chat` answers given the file, its session and the job's id, and the job
+/// goes on once all have begun. With `by_helper` a sub-agent of the job touches the file.
+/// Returns the file and what the job was told, its newest words in each request.
+fn texts_during_a_change(
+    sessions: &[&'static str],
+    by_helper: bool,
+    chat: impl Fn(&Path, &str, &str, &ModelRequest) -> Reply + Send + Sync + 'static,
+) -> (World, PathBuf, Vec<String>) {
+    let running = Arc::new(OnceLock::<Arc<Daemon>>::new());
+    let (daemon, chat) = (Arc::clone(&running), Arc::new(chat));
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let command = format!("touch '{}'", ran.display());
+    let (file, sessions) = (ran.clone(), sessions.to_vec());
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (words, begun) = (Arc::clone(&heard), AtomicUsize::new(0));
+    let turns = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let open = Arc::clone(&turns);
+    let w = world(model(move |prompt, request| {
+        let touch = || call("own", "shell", json!({"command": command}));
+        if request
+            .messages
+            .iter()
+            .any(|m| m.text().contains("Helper:"))
+        {
+            return Ok(if has_result(request) {
+                say("Done here.")
+            } else {
+                touch()
+            });
+        }
+        let of_the_job = |m: &Message| m.text().contains("This job was handed to you");
+        if !request.messages.iter().any(of_the_job) {
+            return Ok(if has_result(request) {
+                say("On it.")
+            } else {
+                call("off", "hand_off", comparison())
+            });
+        }
+        words.lock().unwrap().push(prompt);
+        match (begun.fetch_add(1, Ordering::SeqCst), by_helper) {
+            (0, _) => {}
+            (1, true) => {
+                let mut results = request.messages.iter().flat_map(|m| &m.content);
+                let started = results.find_map(|b| match b {
+                    ContentBlock::ToolResult { content, .. } => {
+                        serde_json::from_str::<Value>(content).ok()
+                    }
+                    _ => None,
+                });
+                let id = started.unwrap()["id"].clone();
+                return Ok(call("wait", "subagent_wait", json!({"id": id})));
+            }
+            _ => return Ok(say("Tram A is 2 euros cheaper.")),
+        }
+        let store = daemon.get().unwrap().arc_store().unwrap();
+        let mut jobs = store.list_scheduled_tasks().unwrap().into_iter();
+        let id = jobs.find(|t| t.id.starts_with("handoff-")).unwrap().id;
+        let (started, starts) = std::sync::mpsc::channel();
+        for session in &sessions {
+            let (daemon, chat) = (Arc::clone(daemon.get().unwrap()), Arc::clone(&chat));
+            let (file, id, started) = (file.clone(), id.clone(), started.clone());
+            open.lock().unwrap().push(std::thread::spawn(move || {
+                let mut req = text_from_nora("teams", Trust::Family, "one more thing");
+                req.session = (*session).into();
+                let model = ScriptedModel::new(move |_, request| {
+                    let _ = started.send(());
+                    chat(&file, session, &id, request)
+                });
+                daemon.run_turn_arc(&req, model).unwrap();
+            }));
+        }
+        for _ in &sessions {
+            starts.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        Ok(if by_helper {
+            let task = json!({"task": "Helper: touch the file.", "allowed_tools": ["shell"]});
+            call("start", "subagent_spawn", task)
+        } else {
+            touch()
+        })
+    }));
+    let _ = running.set(Arc::clone(&w.daemon));
+    let req = text_from_nora("teams", Trust::Family, "compare the trams");
+    let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    w.daemon.run_turn_arc(&req, model).unwrap();
+    w.settle();
+    for turn in turns.lock().unwrap().drain(..) {
+        turn.join().unwrap();
+    }
+    let heard = std::mem::take(&mut *heard.lock().unwrap());
+    // The folder goes with the test's process.
+    let _ = dir.keep();
+    (w, ran, heard)
+}
+
+#[test]
+fn a_job_changes_nothing_while_its_chat_has_an_unread_message() {
+    for by_helper in [false, true] {
+        let chat = ["teams:conv-nora"];
+        let (w, ran, heard) = texts_during_a_change(&chat, by_helper, |file, _, id, request| {
+            if has_result(request) {
+                return Ok(say("I told it."));
+            }
+            std::thread::sleep(Duration::from_millis(1_500));
+            assert!(!file.exists(), "it changed something before Nora was read");
+            let words = json!({"id": id, "say": "Don't touch the file."});
+            Ok(call("tell", "hand_off", words))
+        });
+        assert!(!ran.exists(), "it did what Nora had just stopped");
+        let told = heard.iter().any(|h| h.contains("Don't touch the file."));
+        assert!(told, "{heard:#?}");
+        assert_eq!(w.sent().len(), 1);
+    }
+}
+
+#[test]
+fn it_carries_on_once_the_chats_turn_is_over() {
+    let (w, ran, heard) = texts_during_a_change(&["teams:conv-nora"], false, |file, _, _, _| {
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(!file.exists(), "it changed something before Nora was read");
+        Ok(say("At nine."))
+    });
+    assert!(ran.exists(), "it never went on: {heard:#?}");
+    assert_eq!(heard.len(), 2, "{heard:#?}");
+    assert_eq!(w.sent().len(), 1);
+}
+
+#[test]
+fn a_message_in_another_chat_holds_nothing_up() {
+    let others = ["teams:conv-ola", "teams:conv-nora#msg-9"];
+    let (_w, ran, _) = texts_during_a_change(&others, false, |file, session, _, _| {
+        for _ in 0..200 {
+            if file.exists() {
+                return Ok(say("Hi."));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("the job waited for {session}");
+    });
+    assert!(ran.exists());
 }

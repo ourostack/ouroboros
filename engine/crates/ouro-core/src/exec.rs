@@ -5,7 +5,7 @@ use crate::message::{ContentBlock, Effect, Message, SILENT_REPLY, ToolDescriptor
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// The longest one foreground shell command may run. A turn may make no progress for that long and
@@ -321,6 +321,24 @@ impl std::fmt::Debug for ApprovalStop {
     }
 }
 
+/// What a call that changes something does first ([`CancelToken::before_changes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeforeChange {
+    Go,
+    /// Look again in a moment.
+    Wait,
+    /// The turn has words to read first.
+    Reread,
+}
+
+struct ChangeGate(Box<dyn Fn() -> BeforeChange + Send + Sync>);
+
+impl std::fmt::Debug for ChangeGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChangeGate")
+    }
+}
+
 #[derive(Debug, Default)]
 struct TurnSignals {
     cancelled: AtomicBool,
@@ -328,6 +346,7 @@ struct TurnSignals {
     dropped: AtomicBool,
     abandoned: AtomicBool,
     approval_stop: Option<ApprovalStop>,
+    before_change: OnceLock<ChangeGate>,
     steering: Mutex<Steering>,
     /// Whether what its next model request needs has been gathered.
     ready: AtomicBool,
@@ -523,6 +542,39 @@ impl CancelToken {
             record()?;
         }
         Ok(())
+    }
+
+    /// Has the turn, and each sub-agent in it, ask `gate` before every call that changes
+    /// something. The first one set stays.
+    pub fn before_changes(&self, gate: impl Fn() -> BeforeChange + Send + Sync + 'static) {
+        let _ = self.0.root().before_change.set(ChangeGate(Box::new(gate)));
+    }
+
+    /// Waits until the gate lets a change through, or the turn is cancelled. False when the turn
+    /// has to read something first.
+    pub(crate) fn may_change(&self) -> bool {
+        let Some(ChangeGate(gate)) = self.0.root().before_change.get() else {
+            return true;
+        };
+        let mut waits = None;
+        while !self.is_cancelled() {
+            match gate() {
+                BeforeChange::Go => return true,
+                BeforeChange::Reread => return false,
+                BeforeChange::Wait => {
+                    waits.get_or_insert_with(|| {
+                        self.alive_while(Alive::WaitingFor("its chat to answer a new message"))
+                    });
+                }
+            }
+            for _ in 0..10 {
+                if self.is_cancelled() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        true
     }
 
     /// A child can lose ownership independently, but still reads the same mailbox.
