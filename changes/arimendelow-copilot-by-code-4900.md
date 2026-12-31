@@ -1,0 +1,1 @@
+- `ouro-v2 hatch --sign-in` can give a new agent somebody's GitHub Copilot by a code they type on their phone, with no `gh` and no token to copy. It is offered once Ouro's own GitHub app is registered; until then `hatch` asks for a token as before.
