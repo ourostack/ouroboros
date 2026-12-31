@@ -2966,16 +2966,23 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     ] {
         let update = &data[key];
         if update.is_object() {
-            out.push(Line {
-                area: area.into(),
-                ok: update["ok"] != json!(false),
-                says: text(&update["says"]),
-                fix: update["fix"].as_str().map(str::to_string),
-                actor: update["actor"].as_str().map(str::to_string),
-                problem: update["problem"].as_str().map(str::to_string),
-                unread: update["unread"] == true,
-                ..Line::default()
-            });
+            let reports = if area == "events" {
+                ouro_daemon::senses::events::doctor_lines(update)
+            } else {
+                vec![update.clone()]
+            };
+            for update in reports {
+                out.push(Line {
+                    area: area.into(),
+                    ok: update["ok"] != json!(false),
+                    says: text(&update["says"]),
+                    fix: update["fix"].as_str().map(str::to_string),
+                    actor: update["actor"].as_str().map(str::to_string),
+                    problem: update["problem"].as_str().map(str::to_string),
+                    unread: update["unread"] == true,
+                    ..Line::default()
+                });
+            }
         }
     }
     // One copy is normal for somebody's first agent and stops nothing, so what does comes first.

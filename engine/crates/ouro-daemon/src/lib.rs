@@ -7078,7 +7078,7 @@ impl Daemon {
                 // actual answer (including rest) settles a fleet warning for other copies.
                 if req.session == "mcp:local:doctor"
                     && r.status == "completed"
-                    && key.starts_with("doctor:")
+                    && (key.starts_with("doctor:") || key.starts_with("doctor-gap:"))
                     && let Err(error) =
                         senses::peers::fleet_finished(self.bundle().root(), arc, &key)
                 {
