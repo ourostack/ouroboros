@@ -1116,7 +1116,7 @@ impl ModelRequest {
     /// Last resort for a provider that accepts neither thinking nor pictures.
     pub fn repaired(&self) -> ModelRequest {
         let mut repaired = self.without_thinking();
-        repaired.omit_pictures(|_| true);
+        repaired.omit_pictures(|_| Some(PICTURE_REFUSED));
         repaired
     }
 
@@ -1131,24 +1131,24 @@ impl ModelRequest {
         repaired
     }
 
-    pub(crate) fn omit_pictures(&mut self, omit: impl Fn(&str) -> bool) {
+    /// Puts a note in place of each picture `why` gives a reason to leave out.
+    pub(crate) fn omit_pictures(&mut self, why: impl Fn(&str) -> Option<&'static str>) {
         for block in self.messages.iter_mut().flat_map(Message::media_blocks_mut) {
             if let ContentBlock::Media {
                 handle,
                 mime_type,
                 alt_text,
             } = block
-                && omit(handle)
+                && let Some(why) = why(handle)
             {
-                *block = crate::message::media_note(
-                    mime_type,
-                    alt_text.as_deref(),
-                    "the provider refused the request with this picture",
-                );
+                *block = crate::message::media_note(mime_type, alt_text.as_deref(), why);
             }
         }
     }
 }
+
+/// Why a picture the provider wouldn't take is missing from a request.
+pub(crate) const PICTURE_REFUSED: &str = "the provider refused the request with this picture";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelEvent {
@@ -1291,7 +1291,8 @@ pub trait ModelExecutor: Send + Sync {
 
     /// Pictures that can reach the provider, newest messages first. One no provider takes is
     /// left out, as a filtering wrapper leaves out hidden or trimmed ones, so they don't spend
-    /// the turn's repair attempts.
+    /// the turn's repair attempts. Those held back for size are in [`Self::held_back_pictures`]
+    /// too.
     fn picture_handles(&self, request: &ModelRequest) -> Vec<String> {
         request
             .messages
@@ -1301,6 +1302,13 @@ pub trait ModelExecutor: Send + Sync {
             .flat_map(Message::sendable_pictures)
             .map(str::to_owned)
             .collect()
+    }
+
+    /// The [`Self::picture_handles`] that [`Self::complete`] leaves out of `request` to keep it
+    /// small enough. None of them made the provider refuse it, but one can go out once another
+    /// picture is left out.
+    fn held_back_pictures(&self, _request: &ModelRequest) -> Vec<String> {
+        Vec::new()
     }
 
     fn complete(

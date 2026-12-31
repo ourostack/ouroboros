@@ -9,9 +9,9 @@
 use crate::breaker::{BreakReason, LoopBreaker};
 use crate::exec::{
     Alive, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor, ModelRequest,
-    OutputOnceEnded, Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext,
-    ToolExecutor, ToolOutcome, Trust, Usage, collect_response, collect_response_streaming,
-    offered_tools, random_hex,
+    OutputOnceEnded, PICTURE_REFUSED, Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall,
+    ToolContext, ToolExecutor, ToolOutcome, Trust, Usage, collect_response,
+    collect_response_streaming, offered_tools, random_hex,
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
@@ -5952,7 +5952,7 @@ fn picture_omissions(pictures: &[String]) -> Vec<Vec<&str>> {
 /// Only an accepted retry identifies pictures to leave out of later steps.
 fn retry_invalid_request(
     request: &ModelRequest,
-    handles: Vec<String>,
+    model: &dyn ModelExecutor,
     why: &str,
     refused: &mut Vec<String>,
     mut send: impl FnMut(&ModelRequest) -> Result<crate::ModelStream, TurnError>,
@@ -5965,14 +5965,13 @@ fn retry_invalid_request(
         .flat_map(Message::media_handles)
         .map(|handle| (handle, picture_id(handle)))
         .collect();
+    let id = |handle: String| {
+        let known = ids.get(handle.as_str()).cloned();
+        known.unwrap_or_else(|| picture_id(&handle))
+    };
     let mut seen = HashSet::new();
-    let pictures: Vec<_> = handles
-        .into_iter()
-        .map(|handle| {
-            ids.get(handle.as_str())
-                .cloned()
-                .unwrap_or_else(|| picture_id(&handle))
-        })
+    let mut pictures: Vec<_> = (model.picture_handles(request).into_iter())
+        .map(id)
         .filter(|id| seen.insert(id.clone()))
         .collect();
     if pictures.is_empty() || why.contains("does not support image input") {
@@ -5987,9 +5986,28 @@ fn retry_invalid_request(
             other => return other,
         }
     }
+    // One held back for size wasn't in the refused request, so it is no suspect. It stays out of
+    // every try, because it could be damaged too, and may go out in a later step. When only
+    // pictures no provider takes went out, all are tried, so the last try is still words alone.
+    let mut held_back: HashSet<_> = (model.held_back_pictures(request).into_iter())
+        .map(id)
+        .collect();
+    if pictures.iter().all(|id| held_back.contains(id)) {
+        held_back.clear();
+    }
+    pictures.retain(|id| !held_back.contains(id));
     for omitted in picture_omissions(&pictures) {
         let mut candidate = repaired.clone();
-        candidate.omit_pictures(|h| ids.get(h).is_some_and(|id| omitted.contains(&id.as_str())));
+        candidate.omit_pictures(|handle| {
+            let id = ids.get(handle)?;
+            if omitted.contains(&id.as_str()) {
+                Some(PICTURE_REFUSED)
+            } else {
+                held_back
+                    .contains(id)
+                    .then_some("newer pictures needed the room")
+            }
+        });
         match send(&candidate) {
             Ok(stream) => {
                 refused.extend(omitted.into_iter().map(str::to_owned));
@@ -6088,7 +6106,9 @@ fn drive(
         request.effort = cfg.effort;
 
         if !dctx.refused_picture_ids.is_empty() {
-            request.omit_pictures(|handle| dctx.refused_picture_ids.contains(&picture_id(handle)));
+            request.omit_pictures(|handle| {
+                (dctx.refused_picture_ids.contains(&picture_id(handle))).then_some(PICTURE_REFUSED)
+            });
         }
         let timed_out = || cfg.deadline_ms.is_some_and(|d| deps.clock.now_ms() >= d);
         let send = |req: &ModelRequest| -> Result<crate::ModelStream, TurnError> {
@@ -6113,7 +6133,7 @@ fn drive(
                 );
                 retry_invalid_request(
                     &request,
-                    deps.model.picture_handles(&request),
+                    deps.model,
                     &why,
                     &mut dctx.refused_picture_ids,
                     send,

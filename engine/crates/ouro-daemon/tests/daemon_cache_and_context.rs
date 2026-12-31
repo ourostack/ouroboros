@@ -1396,6 +1396,57 @@ fn pictures_in_output_an_overflow_dropped_do_not_hide_a_new_good_one() {
 }
 
 #[test]
+fn pictures_held_back_for_size_do_not_make_a_good_one_go_with_a_bad_one() {
+    const GOOD: usize = 27;
+    const BAD: usize = 28;
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(screenshots(3_000_000));
+    let model = Scripted::new(|_, request| {
+        let look = |n: usize| {
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                format!("picture-{n}"),
+                "screenshot",
+                json!({"n": n}),
+            )))
+        };
+        let looks = |from: usize, to: usize| {
+            let mut events: Vec<_> = (from..=to).map(look).collect();
+            events.push(Ok(ModelEvent::Stop(StopReason::ToolUse)));
+            stream(events)
+        };
+        let asked = request.messages.iter().flat_map(Message::tool_uses).count();
+        if asked == 0 {
+            return looks(20, GOOD - 1);
+        }
+        if asked < 8 {
+            return looks(GOOD, BAD);
+        }
+        let shown: Vec<_> = (request.messages.iter())
+            .flat_map(Message::media_handles)
+            .map(|handle| {
+                let (_, data) = handle.split_once(";base64,").unwrap();
+                usize::from(*STANDARD.decode(data).unwrap().last().unwrap())
+            })
+            .collect();
+        assert!(shown.len() < 9, "size must hold some back");
+        if shown.contains(&BAD) {
+            return Err(ModelError::InvalidRequest("one picture was refused".into()));
+        }
+        assert!(shown.contains(&GOOD), "the good picture must survive");
+        reply("The good picture arrived.", Usage::default())
+    });
+
+    let report = d
+        .run_turn(&turn("house", "And now?", "k1"), model.as_ref())
+        .unwrap();
+
+    assert_completed(&report);
+    assert_eq!(report.text, "The good picture arrived.");
+}
+
+#[test]
 fn a_provider_that_takes_less_costs_a_turn_images_and_never_messages() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));

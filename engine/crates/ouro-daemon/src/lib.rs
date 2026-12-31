@@ -101,7 +101,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
@@ -1981,6 +1981,17 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
         self.inner.picture_handles(&request)
     }
 
+    fn held_back_pictures(&self, request: &ModelRequest) -> Vec<String> {
+        let (request, _) = self.materialized_request(request);
+        let mut pictures = self.inner.picture_handles(&request);
+        let mut messages = request.into_owned().messages;
+        self.fit(&mut messages, self.image_bytes.load(Ordering::SeqCst));
+        // A picture that is in the history twice still goes out while its newer copy does.
+        let sent: HashSet<_> = messages.iter().flat_map(Message::media_handles).collect();
+        pictures.retain(|handle| !sent.contains(handle.as_str()));
+        pictures
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
@@ -2016,7 +2027,9 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
                     };
                 }
                 answer => {
-                    if answer.is_ok() && sent > 0 {
+                    // A request refused for what it holds wasn't too big.
+                    let fits = matches!(answer, Ok(_) | Err(ModelError::InvalidRequest(_)));
+                    if fits && sent > 0 {
                         self.image_bytes.store(limit, Ordering::SeqCst);
                     }
                     return answer;
@@ -2316,6 +2329,16 @@ impl<'a> TrimmingExecutor<'a> {
         kept
     }
 
+    /// `request` with only the messages and outputs its turn still sends.
+    fn visible(&self, request: &ModelRequest) -> ModelRequest {
+        let guarded = self.guard.apply(&request.messages);
+        let heard = self.heard(&guarded);
+        ModelRequest {
+            messages: self.trimmed(&self.state(), &heard),
+            ..request.clone()
+        }
+    }
+
     /// How many of the loop's messages its steps have dropped.
     fn dropped(&self) -> usize {
         self.state().dropped
@@ -2411,13 +2434,11 @@ impl<'a> TrimmingExecutor<'a> {
 
 impl ModelExecutor for TrimmingExecutor<'_> {
     fn picture_handles(&self, request: &ModelRequest) -> Vec<String> {
-        let guarded = self.guard.apply(&request.messages);
-        let heard = self.heard(&guarded);
-        let visible = ModelRequest {
-            messages: self.trimmed(&self.state(), &heard),
-            ..request.clone()
-        };
-        self.inner.picture_handles(&visible)
+        self.inner.picture_handles(&self.visible(request))
+    }
+
+    fn held_back_pictures(&self, request: &ModelRequest) -> Vec<String> {
+        self.inner.held_back_pictures(&self.visible(request))
     }
 
     fn complete(
