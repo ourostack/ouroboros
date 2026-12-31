@@ -43,7 +43,7 @@ export async function updateEverything(command: UpdateCommand, deps: OuroCliDeps
   if (exitCode === null && v2Agent && !elsewhere && !command.check && await getOuroV2(`${v2Agent.name} can't run`, deps)) exitCode = 0
   emitNervesEvent({ component: "daemon", event: "daemon.update_everything_end", message: "updated ouro and ouro-v2", meta: { ouro: ouro.ok, ouroV2: exitCode } })
   if (exitCode === null) {
-    if (v2Agent) throw v2Missing(`${v2Agent.name} runs on ouro-v2`, `ouro-v2 was${command.check ? "n't checked" : "n't updated"}`, `update${command.check ? " --check" : ""}`, ...(elsewhere ? [false] : []))
+    if (v2Agent) throw v2Missing(`${v2Agent.name} runs on ouro-v2`, `ouro-v2 was${command.check ? "n't checked" : "n't updated"}`, ...(elsewhere ? [false] : []))
   } else if (exitCode !== 0) {
     deps.setExitCode?.(exitCode)
   }

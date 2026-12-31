@@ -58,7 +58,7 @@ function namedV2Agent(name: string, v2Agents: V2Agent[], v1Agents: string[], dep
 /** Asks ouro-v2 about one agent, and fails when ouro-v2 isn't installed. */
 async function askV2(verb: V2Verb, agent: V2Agent, deps: OuroCliDeps, json = false): Promise<V2Answer> {
   const answer = await v2Runner(deps)([verb, ...(json ? ["--json"] : []), "--bundle", agent.bundleRoot])
-  if (!answer) throw v2Missing(`${agent.name} runs on ouro-v2`, `\`ouro\` can't reach it`, `${verb} --bundle ${shellArg(agent.bundleRoot)}`)
+  if (!answer) throw v2Missing(`${agent.name} runs on ouro-v2`, `\`ouro\` can't reach it`)
   return answer
 }
 

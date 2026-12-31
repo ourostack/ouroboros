@@ -93,7 +93,7 @@ export async function showVersions(deps: OuroCliDeps): Promise<string> {
   emitNervesEvent({ component: "daemon", event: "daemon.versions_shown", message: "said which ouro and ouro-v2 are installed", meta: { ouroV2: v2 !== null } })
   deps.writeStdout(text)
   const [agent] = v2 ? [] : v2AgentsHere(deps)
-  if (agent) throw v2Missing(`${agent.name} runs on ouro-v2`, "its version can't be read", "--version")
+  if (agent) throw v2Missing(`${agent.name} runs on ouro-v2`, "its version can't be read")
   return text
 }
 
@@ -136,7 +136,7 @@ export async function rollBack(command: RollbackCommand, deps: OuroCliDeps): Pro
     const args = version ? ["update", "--version", version] : ["rollback"]
     /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
     const exitCode = await (deps.runV2Command ?? runV2Command)(args[0], args)
-    if (exitCode === null) missing = v2Missing(`${args.at(-1)} needs ouro-v2`, "ouro-v2 wasn't rolled back", args.join(" "))
+    if (exitCode === null) missing = v2Missing(`${args.at(-1)} needs ouro-v2`, "ouro-v2 wasn't rolled back")
     else if (exitCode !== 0) {
       if (target) say({ ok: false, text: "ouro-v2: not rolled back. To try it again, run ouro-v2 rollback. A plain ouro rollback would act on ouro too." })
       deps.setExitCode?.(exitCode)
@@ -147,7 +147,7 @@ export async function rollBack(command: RollbackCommand, deps: OuroCliDeps): Pro
   } else if (!version) {
     const [agent] = v2AgentsHere(deps)
     if (agent) {
-      say({ ok: false, text: `ouro-v2: not rolled back: ${agent.name} runs on ouro-v2, and it isn't on this terminal's PATH or in ~/.local/bin.\n${howToGetOuroV2()}\nIf it is installed somewhere else, run it from there: <path to ouro-v2> rollback` })
+      say({ ok: false, text: `ouro-v2: not rolled back: ${agent.name} runs on ouro-v2, and it isn't on this terminal's PATH or in ~/.local/bin.\n${howToGetOuroV2()}\nIf it is installed somewhere else, add its folder to PATH instead.` })
     }
   }
   // Stopping v1's daemon stops its agents, and one of them may be what runs this, so everything else is done and said by now.
