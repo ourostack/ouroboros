@@ -19,6 +19,7 @@ import { heldCallsNotRun, heldCallsReminder, listHeldCalls, neverRan, NEVER_RAN_
 import { createKeepInTouch, isHeldWork, offersMidTurnSpeech, type KeepInTouch } from "./keep-in-touch";
 import { buildToolImagesMessage, canModelSeeToolImages, toolImagesNote, type ToolCallImages } from "./tool-images";
 import { digestJson, validateAdvertisedToolArguments } from "../repertoire/tool-arguments";
+import { shellCommandOnlyReads } from "../repertoire/guardrails";
 import type { ApprovalContinuationClaim, ApprovalRecord, JsonObject } from "./approval-store";
 import { APPROVAL_TERMINAL_TEXT, DIRECT_REPLY_DELIVERED, materializeApprovalTerminal } from "./session-events";
 import { digestApprovalToolDefinition, NO_ACTION_TAKEN } from "./tool-approval";
