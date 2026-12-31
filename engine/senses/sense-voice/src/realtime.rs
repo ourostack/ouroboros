@@ -195,8 +195,8 @@ pub fn handle_realtime_event(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            handler.on_caller_transcript(call_id, item_id);
             if transcript.is_empty() {
+                handler.on_caller_transcript(call_id, item_id);
                 return RealtimeEventOutcome::Noop;
             }
             if let Some(c) = client
@@ -223,6 +223,8 @@ pub fn handle_realtime_event(
                     },
                 );
             }
+            // Freed only once the words are queued: a line may end as soon as nobody is talking.
+            handler.on_caller_transcript(call_id, item_id);
             RealtimeEventOutcome::TranscriptForwarded(transcript)
         }
         "conversation.item.input_audio_transcription.failed" => handler
