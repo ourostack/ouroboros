@@ -127,6 +127,46 @@ fn attempted(rig: &Rig) -> usize {
 }
 
 #[test]
+fn non_imessage_uncertainty_is_not_reported_as_a_refusal() {
+    let rig = rig_with(FnRunner::new(|_, _| TurnReply::Silent), |_| {});
+    let sense = Scripted::new(|p, _| {
+        let mut error = RpcError::new(code::RETRYABLE, "synthetic peer response");
+        match p.text.as_str() {
+            "unknown" => error.code = code::UNCONFIRMED,
+            "late" => error.data = Some(serde_json::json!({"may_have_arrived":true})),
+            _ => error.data = Some(serde_json::json!({"verdict":"refused"})),
+        }
+        Err(error)
+    });
+    let client = connect_scripted(&rig, sense.clone());
+    for (key, uncertain) in [("unknown", true), ("late", true), ("refused", false)] {
+        let error = rig.host.send_proactive("chat", "c1", key, key).unwrap_err();
+        assert_eq!(error.contains("delivery unconfirmed"), uncertain, "{error}");
+        assert_eq!(error.contains("failed to deliver"), !uncertain, "{error}");
+        let again = rig.host.send_proactive("chat", "c1", key, key).unwrap_err();
+        assert_eq!(again.contains("failed to deliver"), !uncertain, "{again}");
+        assert_eq!(
+            again.contains("may already have arrived"),
+            uncertain,
+            "{again}"
+        );
+        if uncertain {
+            assert!(error.contains("may already have arrived"), "{error}");
+            assert!(error.contains("Do not resend before checking"), "{error}");
+            assert!(
+                again.contains("unconfirmed") && again.contains("may already have arrived"),
+                "{again}"
+            );
+        }
+        eprintln!("{key}: {error}");
+    }
+    assert_eq!(sense.seen.lock().unwrap().len(), 3);
+    assert_eq!(rig.store.checked_sends("chat-dm:c1").unwrap().len(), 2);
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
 fn a_network_error_mid_stream_and_on_the_final_is_retried_until_the_whole_answer_lands_once() {
     let (rig, turns) = rig_and_turns();
     // An edit mid-stream fails, then the final fails twice before the network comes back.
@@ -1319,7 +1359,7 @@ fn an_imessage_check_leaves_a_late_refusal_for_the_next_budget_and_retires_old_c
         clock.advance(1);
     }
     let client = connect_as(&rig, "imessage", phone.clone());
-    let check = || rig.host.check_imessage_sends("imessage:c1").unwrap();
+    let check = || rig.host.check_sends("imessage:c1").unwrap();
     let checks = || phone.checks.lock().unwrap().clone();
     let first = check();
     assert_eq!(checks(), ["slow"], "only a second remained for the refusal");
@@ -1437,16 +1477,13 @@ fn a_late_word_that_nothing_was_sent_is_kept_and_lets_the_words_go_again() {
         if by_the_same_call {
             assert!(send(key).contains("nothing was sent"));
         }
-        let sends = rig.host.check_imessage_sends("imessage:room").unwrap();
+        let sends = rig.host.check_sends("imessage:room").unwrap();
         assert_eq!(sends.len(), 1);
         assert_eq!(sends[0].kind, ouro_arc::MomentKind::NotSent);
 
         // The sense says it once, then knows of no such send.
         *phone.verdict.lock().unwrap() = RpcError::new(code::UNCONFIRMED, "no pending post");
-        assert_eq!(
-            rig.host.check_imessage_sends("imessage:room").unwrap(),
-            sends
-        );
+        assert_eq!(rig.host.check_sends("imessage:room").unwrap(), sends);
         assert!(send(key).contains("nothing was sent"));
         assert_eq!(*phone.posts.lock().unwrap(), 1);
         assert!(!send("tool:send_message:trip:2:d").contains("identical"));
@@ -1638,7 +1675,7 @@ fn a_definitive_imessage_recovery_refusal_releases_the_words_but_not_the_key() {
         }
         assert_eq!(row.status, SideEffectStatus::Cleared);
         assert_eq!(
-            rig.host.check_imessage_sends("imessage:c1").unwrap()[0].kind,
+            rig.host.check_sends("imessage:c1").unwrap()[0].kind,
             ouro_arc::MomentKind::NotSent
         );
         assert!(rig.store.flag(&format!("refused:{key}")).unwrap());

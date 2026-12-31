@@ -121,8 +121,10 @@ WITH moments AS (
          NULL AS sender,
          CASE WHEN check_note.key IS NOT NULL THEN
               iif(j.status = 'unknown' OR j.status = 'cleared' AND refused.name IS NULL, json_extract(check_note.body, '$.detail') || char(10), '') ||
-              coalesce((SELECT group_concat('[' || json_extract(a.value, '$.name') || ']', char(10))
-                        FROM json_each(p.payload, '$.attachments') a) || char(10), '') ||
+              CASE WHEN json_extract(j.receipt, '$.external_message_id') LIKE 'a2a-text-only:%'
+                   THEN '[Only the text arrived; files were not delivered]' || char(10)
+                   ELSE coalesce((SELECT group_concat('[' || json_extract(a.value, '$.name') || ']', char(10))
+                                  FROM json_each(p.payload, '$.attachments') a) || char(10), '') END ||
               coalesce(json_extract(p.payload, '$.text'), '')
               WHEN j.action = 'steer' AND EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name = 'steer-read:' || j.idempotency_key)
