@@ -1495,6 +1495,8 @@ fn a_refusal_keeps_the_category_the_provider_gave() {
         ),
         (json!(null), json!("policy"), "policy"),
         (json!(null), json!(null), "no_category"),
+        // It gave a reason nobody here can read, which isn't the same as giving none.
+        (json!(null), json!("PRIVATE new one"), "refusal"),
     ] {
         let event = json!({"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":
             {"type":"refusal","category":category,"explanation":"PRIVATE"},"reason":other}});
@@ -1539,8 +1541,16 @@ fn a_blocked_request_is_asked_again_of_the_older_model_with_only_the_model_chang
     assert_eq!(asked.len(), 2);
     assert_eq!(asked[0]["model"], "claude-opus-5.6");
     assert_eq!(asked[1]["model"], "claude-opus-5");
-    assert_eq!(asked[0]["messages"], asked[1]["messages"]);
-    assert_eq!(asked[0]["system"], asked[1]["system"]);
+    for part in ["messages", "system", "tools"] {
+        assert_eq!(asked[0][part], asked[1][part], "{part}");
+    }
+    // Another model never answers under this one's name.
+    request.model = "gpt-5".into();
+    let (_, error) = drain(&p, &request);
+    assert!(
+        matches!(error, Some(ModelError::UnsupportedModel(_))),
+        "{error:?}"
+    );
 }
 
 #[test]
