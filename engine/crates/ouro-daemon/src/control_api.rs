@@ -1721,7 +1721,10 @@ fn let_go(state: &ServerState, within: Duration, ends_in: Duration) -> Value {
     let running = || {
         let listed = state.daemon.active_turns(state.sense_host.as_ref());
         let sessions = listed.into_iter().map(|turn| turn.session_id);
-        sessions.chain(state.turns.sessions()).collect::<BTreeSet<_>>().len()
+        sessions
+            .chain(state.turns.sessions())
+            .collect::<BTreeSet<_>>()
+            .len()
     };
     let ran = running();
     let _ = state.ends_at.set(asked + ends_in);
@@ -2934,7 +2937,9 @@ impl ControlClient {
     /// daemon asked this takes no work any more and ends by itself if nobody stops it.
     pub fn let_go(&self, within: Duration) -> std::result::Result<Value, String> {
         let within_ms = u64::try_from(within.as_millis()).unwrap_or(u64::MAX);
-        let patient = self.clone().with_read_timeout(within + Self::DEFAULT_READ_TIMEOUT);
+        let patient = self
+            .clone()
+            .with_read_timeout(within + Self::DEFAULT_READ_TIMEOUT);
         expect_200(patient.post("/v1/actions/let_go", &json!({"within_ms": within_ms})))
     }
 }

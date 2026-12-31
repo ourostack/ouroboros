@@ -6516,7 +6516,13 @@ pub(crate) fn mid_reply(mut history: &[Message]) -> (Option<String>, &[Message])
                 reply = Some(cut.text() + &reply.unwrap_or_default());
                 before
             }
-            _ if last.proactive_outbound || asks(THOUGHT_ONLY_PROMPT) || asks(GO_ON) || asks(LET_GO) => before,
+            _ if last.proactive_outbound
+                || asks(THOUGHT_ONLY_PROMPT)
+                || asks(GO_ON)
+                || asks(LET_GO) =>
+            {
+                before
+            }
             _ => break,
         };
     }

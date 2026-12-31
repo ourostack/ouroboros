@@ -1001,14 +1001,17 @@ mod tests {
         assert_eq!(said(&result).0, "done");
         let calls = mac.launchctl();
         assert!(
-            !calls.iter().any(|c| c.starts_with("bootout gui/501/bot.ouro.v2.slugger")),
+            !calls
+                .iter()
+                .any(|c| c.starts_with("bootout gui/501/bot.ouro.v2.slugger")),
             "{calls:?}"
         );
     }
 
     #[test]
     fn the_log_says_how_many_steps_a_restart_cut_off() {
-        let said = |ran, still| steps_ended(&json!({"ran": ran, "still": still, "waited_ms": 4100}));
+        let said =
+            |ran, still| steps_ended(&json!({"ran": ran, "still": still, "waited_ms": 4100}));
         assert_eq!(said(0, 0), None);
         let line = said(25, 3).unwrap();
         assert!(line.starts_with("Of 25 running turns, 3 were still in a step after 5 s"));

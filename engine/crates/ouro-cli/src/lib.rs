@@ -2895,7 +2895,9 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
             if server.is_left_over() {
-                eprintln!("{TOOL_NAME}: a restart let the turns go and never came back; ending so launchd starts the next daemon");
+                eprintln!(
+                    "{TOOL_NAME}: a restart let the turns go and never came back; ending so launchd starts the next daemon"
+                );
                 ouro_daemon::stop_self();
             }
             ouro_daemon::stop_if_told(|| {

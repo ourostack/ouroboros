@@ -82,7 +82,10 @@ impl ApiTurns {
 
     /// The conversation of each turn listed.
     pub(super) fn sessions(&self) -> Vec<String> {
-        self.running().iter().map(|run| run.session.clone()).collect()
+        self.running()
+            .iter()
+            .map(|run| run.session.clone())
+            .collect()
     }
 
     #[cfg(test)]

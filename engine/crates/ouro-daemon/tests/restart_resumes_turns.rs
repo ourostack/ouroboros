@@ -455,8 +455,15 @@ fn a_daemon_that_lets_go_finishes_steps_and_the_next_one_goes_on_from_them() {
     let store = ArcStore::open_bundle(&root).unwrap();
     let turn = |key| store.poll_turn_attempt(key).unwrap().unwrap();
     assert_eq!(turn(AFTER_CALL).status, TurnStatus::Pending);
-    assert_eq!(turn(IN_CALL).status, TurnStatus::Running, "still in its call");
-    assert_eq!((turn(LATE).status, turn(LATE).attempts), (TurnStatus::Pending, 0));
+    assert_eq!(
+        turn(IN_CALL).status,
+        TurnStatus::Running,
+        "still in its call"
+    );
+    assert_eq!(
+        (turn(LATE).status, turn(LATE).attempts),
+        (TurnStatus::Pending, 0)
+    );
 
     let (_daemon, model, _server) = start(&root, Arc::new(Stuck(None)));
     let give_up = Instant::now() + PATIENCE;
@@ -529,7 +536,9 @@ fn a_chat_turn_that_was_let_go_is_answered_once_by_the_next_daemon() {
     let (host, sense, outbox, _) = chatting(&root, alive, model, NOON + 2 * MIN);
     let store = ArcStore::open_bundle(&root).unwrap();
     let done = |id: &str| {
-        let turn = store.turn_attempt(&format!("imessage:imessage:{id}")).unwrap();
+        let turn = store
+            .turn_attempt(&format!("imessage:imessage:{id}"))
+            .unwrap();
         turn.is_some_and(|t| t.status == TurnStatus::Completed)
     };
     let give_up = Instant::now() + PATIENCE;
