@@ -475,10 +475,8 @@ pub(crate) fn reconcile_board(
         if state.uncertain {
             board.uncertain_reports.insert(id.clone());
         }
-        if ask.body["status"] != ASKED
-            && !report_needed(&ask.body)
-            && (ouro_arc::lifecycle_open(KIND_OBLIGATIONS, &ask.body) == Some(true)
-                || state.report_version > report_version(&ask))
+        if (ask.body["status"] == "pending"
+            || (report_ended(&ask.body) && state.report_version > report_version(&ask)))
             && !state.closed
             && let Some(report) = &state.report
         {
@@ -545,9 +543,7 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
         if let Some(record) = arc.get_record(KIND, &stem(&ask.id, 0))? {
             let report: Carry =
                 serde_json::from_value(record.body).map_err(ouro_arc::ArcError::from)?;
-            if ouro_arc::lifecycle_open(KIND_OBLIGATIONS, &ask.body) == Some(true)
-                || report_version(ask) < report.report_version
-            {
+            if awaiting_outcome(&ask.body) || report_version(ask) < report.report_version {
                 if report.closed {
                     ask.body["status"] = Value::String("moot".into());
                 } else if let Some(body) = report.report {
@@ -1087,6 +1083,11 @@ fn report_needed(body: &Value) -> bool {
     body["status"] == "kept" && body["told"] == false
 }
 
+// `unknown` ends a promise even though the general record lifecycle can still call it open.
+fn awaiting_outcome(body: &Value) -> bool {
+    matches!(body["status"].as_str(), Some(ASKED | "pending"))
+}
+
 // Neither a machine's clock nor its local database generation orders peer outcomes.
 fn report_version(ask: &ouro_arc::Record) -> u64 {
     ask.body["outcomeRevision"].as_u64().unwrap_or(0)
@@ -1115,10 +1116,7 @@ pub(crate) fn inherit_report_revision(
                 detail: "This report was superseded. Check the current result with `track_promise` before reporting it. Do not repeat the earlier send.".into(),
             });
         }
-        if state.report_version > local
-            || (ouro_arc::lifecycle_open(KIND_OBLIGATIONS, body) == Some(true)
-                && state.report.is_some())
-        {
+        if state.report_version > local || (awaiting_outcome(body) && state.report.is_some()) {
             body["outcomeRevision"] = Value::from(state.report_version);
         }
         return Ok(reporting.map(|_| state.report_version));
