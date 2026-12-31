@@ -440,18 +440,8 @@ struct Outside {
 }
 
 impl Conversations {
-    /// Whether people have every place. What the agent's own sessions hand to a chat takes none
-    /// from them, so a person never waits for that to end.
     fn full(&self, limit: usize) -> bool {
-        (self.running.values().filter(|conv| !conv.is_own()).count()) >= limit
-    }
-
-    /// Whether `conv` may start now. What is the agent's own starts only while there is room in all.
-    fn has_room_for(&self, conv: &Conv, limit: usize) -> bool {
-        match conv.is_own() {
-            true => self.running.len() < limit,
-            false => !self.full(limit),
-        }
+        self.running.len() >= limit
     }
 
     fn occupied(&mut self, limit: usize, now: u64) {
@@ -471,20 +461,9 @@ impl Conversations {
         self.waiting.insert(ck, conv);
     }
 
-    /// The chat that takes a slot just given back, if there is room for one that waits: one whose
-    /// turn isn't over, then people, oldest first, then what the agent's own sessions handed over.
-    fn next(&mut self, limit: usize, now: u64) -> Option<(String, Job)> {
-        let first = |pick: &dyn Fn(&Conv) -> bool| {
-            let mut order = self.order.iter();
-            order.position(|ck| self.waiting.get(ck).is_some_and(pick))
-        };
-        let at = first(&|conv| conv.turn.carries_on)
-            .or_else(|| first(&|conv| !conv.is_own() && self.has_room_for(conv, limit)))
-            .or_else(|| first(&|conv| conv.is_own() && self.has_room_for(conv, limit)));
-        let Some(ck) = at.map(|at| self.order[at].clone()) else {
-            if self.full(limit) {
-                return None;
-            }
+    /// The chat that takes a slot just given back.
+    fn next(&mut self, now: u64) -> Option<(String, Job)> {
+        let Some(ck) = self.order.pop_front() else {
             self.full_since_ms = None;
             self.refused.retain(|(_, chat), refused| {
                 refused.also_busy = 0;
@@ -492,17 +471,11 @@ impl Conversations {
             });
             return None;
         };
-        self.begin(&ck, now).map(|first| (ck, first))
-    }
-
-    /// Gives a waiting chat its place, and returns the message it opens with.
-    fn begin(&mut self, ck: &str, now: u64) -> Option<Job> {
-        self.order.retain(|waits| waits != ck);
-        let mut conv = self.waiting.remove(ck)?;
+        let mut conv = self.waiting.remove(&ck)?;
         conv.turn.started_ms = now;
         let first = conv.turn.opening.clone();
-        self.running.insert(ck.to_string(), conv);
-        Some(first)
+        self.running.insert(ck.clone(), conv);
+        Some((ck, first))
     }
 
     /// How many messages from people the agent doesn't know no turn has read in this chat.
@@ -740,11 +713,6 @@ impl Conv {
             queue: VecDeque::new(),
             left_out: Vec::new(),
         }
-    }
-
-    /// Whether all it has to say was handed to it by the agent's other sessions.
-    fn is_own(&self) -> bool {
-        (std::iter::once(&self.turn.opening).chain(&self.queue)).all(Job::is_handed)
     }
 
     /// Its opening message and those behind it, in order.
@@ -3163,17 +3131,13 @@ impl Host {
                 (None, conv.admit(job, &ck), true)
             } else if let Some(conv) = waiting.get_mut(&ck) {
                 self.let_go([&mut job]);
-                let joined = conv.admit(job, &ck);
-                // It may have waited only as the agent's own. Someone who writes there doesn't.
-                let limit = self.inner.config.max_queued_turns;
-                let starts = !conv.is_own() && !convs.full(limit);
-                let start = starts.then(|| convs.begin(&ck, now)).flatten();
-                convs.occupied(limit, now);
-                (start, joined, true)
+                (None, conv.admit(job, &ck), true)
             } else {
-                let mut conv = Conv::new(&job, &ck, now);
-                if !convs.has_room_for(&conv, self.inner.config.max_queued_turns) {
-                    self.let_go(conv.jobs());
+                if convs.full(self.inner.config.max_queued_turns) {
+                    self.let_go([&mut job]);
+                }
+                let conv = Conv::new(&job, &ck, now);
+                if convs.full(self.inner.config.max_queued_turns) {
                     convs.wait(ck.clone(), conv);
                     (None, 0, false)
                 } else {
@@ -3184,13 +3148,14 @@ impl Host {
             }
         };
         self.emit_steered(&transport, joined);
-        // It joins once its files are read; if the turn ends first, its own turn uses them.
-        if let Some(job) = unread.filter(|_| follow_up) {
-            self.read_behind(ck.clone(), job);
-        }
-        if let Some(job) = start {
-            self.work(ck, job);
-        }
+        let Some(job) = start else {
+            // It joins once its files are read; if the turn ends first, its own turn uses them.
+            if let Some(job) = unread.filter(|_| follow_up) {
+                self.read_behind(ck, job);
+            }
+            return;
+        };
+        self.work(ck, job);
     }
 
     /// Reads the files of a message that came behind a turn, then lets the turn take it in. No
@@ -3467,7 +3432,7 @@ impl Host {
                     convs.wait(ck.to_string(), conv);
                 }
             }
-            let following = convs.next(self.inner.config.max_queued_turns, now);
+            let following = convs.next(now);
             if let Some(conv) = convs.waiting.get_mut(ck) {
                 self.let_go(conv.jobs());
             }
