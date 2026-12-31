@@ -2289,7 +2289,7 @@ pub(super) fn tell_refused(
     redactor: &SecretRedactor,
     task: &ScheduledTask,
     answered: Option<&Ask>,
-    (key, refusal): (&str, &Refusal),
+    (key, refusal, may_have_run): (&str, &Refusal, bool),
     now_ms: u64,
 ) -> Result<bool, String> {
     let trust = resolve_task_trust(task);
@@ -2350,9 +2350,14 @@ pub(super) fn tell_refused(
         Some(_) => ", when it runs next, that you won't tell them each time it is blocked,",
         None => "",
     };
+    let ran = if may_have_run {
+        " What you approved may already have run."
+    } else {
+        ""
+    };
     let text = format!(
         "{what} This was so at {}.\n\
-         {} Such a refusal can be a mistake.\n\
+         {} Such a refusal can be a mistake.{ran}\n\
          What it was for isn't repeated here, since that may be what was refused. \
          `list_scheduled_tasks` shows it when you give it the id `{}`, if this chat may see it.\n\
          {told} them here, in your own words, that it was blocked{also} and what you do instead. \
