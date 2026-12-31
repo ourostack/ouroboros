@@ -5718,7 +5718,21 @@ fn dies_waiting(
     done: impl Fn() -> bool,
 ) {
     let hook = refusing(w, "answers");
-    let left = until_left(w);
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let left = loop {
+        let left = calls_left(w);
+        if !left.is_empty() {
+            break left;
+        }
+        if send.is_finished() {
+            panic!("the call was never left: {:?}", send.join().unwrap());
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the call still isn't left"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
     let until = std::time::Instant::now() + Duration::from_secs(60);
     while !done() {
         assert!(std::time::Instant::now() < until, "it was never done");
@@ -6923,7 +6937,10 @@ mod phone {
             let (w, first, second, phone) = phone_on_the_first();
             let phoning = |from: &Copy, turn: &'static str| {
                 let daemon = Arc::clone(&from.daemon);
-                let input = json!({"to": "+15550142", "purpose": "to say it's ready"});
+                let opening = format!("Hi from {turn}!");
+                let input = json!({
+                    "to": "+15550142", "purpose": "to say it's ready", "opening": opening,
+                });
                 std::thread::spawn(move || {
                     tool_in(&daemon, (THEIR_CHAT, turn), "voice_call", &input)
                 })
