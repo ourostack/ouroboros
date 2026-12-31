@@ -615,7 +615,7 @@ public struct OuroCompanionView: View {
                     switch tab {
                     case .obligations:
                         if state.obligations.isEmpty {
-                            OuroEmptyState("No open obligations", systemImage: "checkmark.circle", description: "Promises Ouro makes, to people and to itself, appear here.")
+                            OuroEmptyState("No older promises", systemImage: "checkmark.circle", description: "Promises kept by older versions of Ouro appear here. What people ask for now is on Ouro's desk cards.")
                         } else {
                             OuroTable("Tracked obligations", columns: [
                                 OuroTableColumn("Obligation", key: "title") { $0.title },
