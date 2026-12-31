@@ -6942,6 +6942,17 @@ impl Daemon {
         payload["inbound_key"] = json!(key);
         payload["owner"] = owner.clone();
         payload["command"] = json!(!self.serves.load(Ordering::SeqCst));
+        // A scheduled turn that finds the store locked before it starts hasn't run: it's put off.
+        let not_started = |error: ouro_arc::ArcError| {
+            if error.is_busy() && heart::scheduler::is_occurrence(&key) {
+                DaemonError::HistoryBusy {
+                    path: ouro_arc::bundle_db_path(self.bundle().root()),
+                    detail: error.to_string(),
+                }
+            } else {
+                error.into()
+            }
+        };
         arc.record_inbound(
             &InboundEvent {
                 transport: turn_sense(req),
@@ -6949,7 +6960,8 @@ impl Daemon {
                 payload: &payload,
             },
             now,
-        )?;
+        )
+        .map_err(not_started)?;
         // The scheduler looks before it claims, so that another copy of the agent can run it.
         if held.is_none() && !self.wait_for_model(req.lane, model) {
             return Ok(report(&key, "in_progress", ""));
@@ -6975,7 +6987,10 @@ impl Daemon {
             ended.delivered = resume::delivered(&history, &key);
             Ok(ended)
         };
-        let attempt = match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
+        let attempt = match arc
+            .begin_turn(&key, MAX_TURN_ATTEMPTS, now)
+            .map_err(not_started)?
+        {
             TurnStart::Started { attempt } => attempt,
             TurnStart::AlreadyRunning => return Ok(report(&key, "in_progress", "")),
             TurnStart::AlreadyCompleted => {
@@ -7097,7 +7112,13 @@ impl Daemon {
                 // The scheduler tries again as another occurrence, never under this key.
                 let once = heart::scheduler::is_occurrence(&key);
                 let attempts = if once { 0 } else { MAX_TURN_ATTEMPTS };
-                arc.fail_turn(&key, &e.to_string(), attempts)?;
+                match arc.fail_turn(&key, &e.to_string(), attempts) {
+                    // The scheduler closes it with the run's other last writes.
+                    Err(busy) if once && busy.is_busy() => {}
+                    failed => {
+                        failed?;
+                    }
+                }
                 Err(e)
             }
         }
@@ -7872,6 +7893,10 @@ impl Daemon {
                     && (rest.decision(&hooks).is_some()
                         // The answer is kept for the session's next turn instead.
                         || matches!(&error, DaemonError::HistorySaveBusy { .. })
+                            && shared
+                                .arc
+                                .session_history_generation(&req.session)
+                                .is_ok_and(|now| now == history_gen.get())
                         || checkpointed.borrow().as_ref() == Some(&saved)
                             && !matches!(&error, DaemonError::History { detail, .. }
                                 if detail.starts_with("stale session history generation "))) =>
