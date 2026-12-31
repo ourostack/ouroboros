@@ -475,10 +475,12 @@ pub(crate) fn reconcile_board(
         if state.uncertain {
             board.uncertain_reports.insert(id.clone());
         }
-        if state.report_version > report_version(&ask)
-            && report_ended(&ask.body)
+        if ask.body["status"] != ASKED
+            && !report_needed(&ask.body)
+            && (ouro_arc::lifecycle_open(KIND_OBLIGATIONS, &ask.body) == Some(true)
+                || state.report_version > report_version(&ask))
             && !state.closed
-            && state.report.is_some()
+            && let Some(report) = &state.report
         {
             board.untold.push(ouro_mind::now::Untold {
                 id: id.clone(),
@@ -489,7 +491,7 @@ pub(crate) fn reconcile_board(
                     .or_else(|| title(&ask.body))
                     .unwrap_or_default()
                     .into(),
-                left: Vec::new(),
+                left: super::steps_left(report),
             });
         }
         reports.insert(id.clone(), state);
@@ -543,7 +545,9 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
         if let Some(record) = arc.get_record(KIND, &stem(&ask.id, 0))? {
             let report: Carry =
                 serde_json::from_value(record.body).map_err(ouro_arc::ArcError::from)?;
-            if ask.body["status"] == ASKED || report_version(ask) < report.report_version {
+            if ouro_arc::lifecycle_open(KIND_OBLIGATIONS, &ask.body) == Some(true)
+                || report_version(ask) < report.report_version
+            {
                 if report.closed {
                     ask.body["status"] = Value::String("moot".into());
                 } else if let Some(body) = report.report {
@@ -1111,7 +1115,10 @@ pub(crate) fn inherit_report_revision(
                 detail: "This report was superseded. Check the current result with `track_promise` before reporting it. Do not repeat the earlier send.".into(),
             });
         }
-        if state.report_version > local || (body["status"] == ASKED && state.report.is_some()) {
+        if state.report_version > local
+            || (ouro_arc::lifecycle_open(KIND_OBLIGATIONS, body) == Some(true)
+                && state.report.is_some())
+        {
             body["outcomeRevision"] = Value::from(state.report_version);
         }
         return Ok(reporting.map(|_| state.report_version));
@@ -2372,6 +2379,74 @@ mod tests {
         assert_eq!(scan(&other.daemon).unwrap(), 1);
         assert_eq!(other.wakes().len(), 1);
         assert_eq!(scan(&other.daemon).unwrap(), 0);
+    }
+
+    #[test]
+    fn an_ordinary_promise_shows_one_peer_report_until_the_person_is_told() {
+        let source = World::new();
+        let peer = World::new();
+        for (world, finished) in [(&source, true), (&peer, false)] {
+            let record = world
+                .arc
+                .get_record(KIND_OBLIGATIONS, "proof")
+                .unwrap()
+                .unwrap();
+            let mut body = json!({
+                "status":"pending", "content":"Send the proofs",
+                "origin":{"friendId":"synthetic-person", "key":"imessage:synthetic-chat"}
+            });
+            if finished {
+                body["status"] = json!("kept");
+                body["told"] = json!(false);
+            }
+            world
+                .arc
+                .cas_update(KIND_OBLIGATIONS, "proof", record.generation, &body)
+                .unwrap();
+        }
+        let mut req = crate::TurnRequest::new("cli:reader", "What is left?");
+        req.trust = Trust::Family;
+        let view = peer.daemon.view(&req, &peer.arc, &req.session);
+        for told in [false, true] {
+            if told {
+                let mut record = source
+                    .arc
+                    .get_record(KIND_OBLIGATIONS, "proof")
+                    .unwrap()
+                    .unwrap();
+                record.body["told"] = json!("synthetic-receipt");
+                source
+                    .arc
+                    .cas_update(KIND_OBLIGATIONS, "proof", record.generation, &record.body)
+                    .unwrap();
+            }
+            scan(&source.daemon).unwrap();
+            peer.take_from(&source);
+            scan(&peer.daemon).unwrap();
+            for text in [
+                view.board(NOW, None).render().unwrap_or_default(),
+                view.every_promise(None, NOW).unwrap(),
+                view.every_promise(Some("synthetic-person"), NOW).unwrap(),
+            ] {
+                assert_eq!(
+                    text.matches("[proof]").count(),
+                    usize::from(!told),
+                    "{text}"
+                );
+                assert_eq!(text.contains("done, not told"), !told, "{text}");
+                assert_eq!(text.contains("Send the proofs"), !told, "{text}");
+            }
+            assert!(
+                !view
+                    .every_promise(Some("someone-else"), NOW)
+                    .unwrap()
+                    .contains("[proof]")
+            );
+            assert_eq!(
+                peer.wakes().iter().filter(|t| t.enabled).count(),
+                usize::from(!told)
+            );
+        }
     }
 
     #[test]

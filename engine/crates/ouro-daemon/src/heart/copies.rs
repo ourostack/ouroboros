@@ -2640,9 +2640,18 @@ fn a_job_waiting_for_an_answer_is_covered_only_while_its_home_is_live() {
     );
     job.status = ouro_arc::TASK_WATCHING.into();
     peer.store.create_scheduled_task(&job).unwrap();
+    let card = here.place.bundle.join("desk/print/leaflet");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
     here.store.put_record(ouro_arc::KIND_OBLIGATIONS, "paper", &json!({
-        "status":"asked","words":"Print it","origin":{"friendId":"pat"},"steps":[{"step":"print"}]
+        "status":"asked","words":"Print it","origin":{"friendId":"pat"},"keptBy":"print/leaflet",
+        "steps":[{"step":"print"},{"step":"deliver"}]
     })).unwrap();
+    for n in 0..8 {
+        here.store.put_record(ouro_arc::KIND_OBLIGATIONS, &format!("other-{n}"), &json!({
+            "status":"asked","words":"Other work","origin":{"friendId":"pat"},"steps":[{"step":"other"}]
+        })).unwrap();
+    }
     peer.store
         .put_record(
             ouro_arc::KIND_HAND_OFFS,
@@ -2653,9 +2662,14 @@ fn a_job_waiting_for_an_answer_is_covered_only_while_its_home_is_live() {
     let hearing = |stopped| {
         let note = peer.note(now, stopped).unwrap();
         assert!(note.tasks.iter().all(|task| task.id != job.id));
-        lock(&here.state)
-            .peers
-            .insert("studio".into(), Peer::new(note, now, None));
+        {
+            let mut state = lock(&here.state);
+            state.read_ms = now;
+            state.settle_until = now;
+            state
+                .peers
+                .insert("studio".into(), Peer::new(note, now, None));
+        }
         let steering =
             crate::proprioception::steering::Steering::new(Default::default(), Default::default());
         let view = crate::proprioception::now_board::View {
@@ -2669,10 +2683,23 @@ fn a_job_waiting_for_an_answer_is_covered_only_while_its_home_is_live() {
             hours: 3,
         };
         let board = view.board(now, None);
-        let linked = board.asked[0].left[0]
-            .by
-            .iter()
-            .any(|by| by == "job on studio");
+        let paper = board.asked.iter().find(|ask| ask.id == "paper").unwrap();
+        assert!(paper.left[1].by.is_empty());
+        let linked = paper.left[0].by.iter().any(|by| by == "job on studio");
+        let card = board.work.iter().find(|w| w.id == "print/leaflet").unwrap();
+        assert_eq!(card.idle(), !linked);
+        for text in [
+            board.render().unwrap(),
+            view.every_promise(None, now).unwrap(),
+        ] {
+            assert!(text.contains("#2 deliver"), "{text}");
+            assert_eq!(text.contains("- on print/leaflet ("), linked, "{text}");
+            assert_eq!(
+                text.contains("nothing I can see is set to wake me"),
+                !linked,
+                "{text}"
+            );
+        }
         assert_eq!(
             linked,
             here.handoffs()

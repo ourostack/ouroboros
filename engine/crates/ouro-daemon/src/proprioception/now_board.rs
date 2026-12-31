@@ -34,7 +34,7 @@ use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::steer::ActiveTurn;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 /// How far back a running turn's message is looked for.
@@ -496,9 +496,13 @@ impl View<'_> {
                 }
             }
         }
+        let mut remote_jobs = BTreeMap::<_, BTreeSet<_>>::new();
         if let Some(copies) = self.copies {
             for (on, key) in copies.handoffs() {
-                mark(&key, format!("job on {on}"));
+                let job = format!("job on {on}");
+                if let Some(id) = mark(&key, job.clone()) {
+                    remote_jobs.entry(id).or_default().insert(job);
+                }
             }
         }
         let desks = CardDesks::read(self.bundle_root);
@@ -584,6 +588,10 @@ impl View<'_> {
                 }
                 for (on, w) in there.iter().filter(|(_, w)| w.cards.contains(id)) {
                     work.wakes.push((place(on, &w.what), None));
+                }
+                if let Some(jobs) = remote_jobs.get(id) {
+                    work.wakes
+                        .extend(jobs.iter().map(|job| (job.clone(), None)));
                 }
                 for s in on {
                     if s.running {
