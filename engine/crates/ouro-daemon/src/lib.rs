@@ -4830,12 +4830,11 @@ impl Daemon {
                     ));
                 };
                 self.set_sense_paused(sense_id, paused)?;
-                if !paused && let Some(h) = sense_host.cloned().or_else(|| self.sense_host()) {
-                    // Owed messages held by the pause get their turn now.
+                if let Some(h) = sense_host.cloned().or_else(|| self.sense_host()) {
                     if matches!(sense_id.trim(), "" | "*") {
-                        h.notify_pause(false);
+                        h.notify_pause(paused);
                     } else {
-                        h.replay_owed(sense_id);
+                        h.notify_sense_pause(sense_id, paused);
                     }
                 }
                 let view = self.composed_ui_view("senses", sense_host).ok();

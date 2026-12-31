@@ -218,6 +218,13 @@ impl TelegramHandler {
         r
     }
 
+    fn refuse_while_paused(&self) -> Result<(), RpcError> {
+        if self.paused.load(Ordering::SeqCst) {
+            return Err(RpcError::paused("sense is paused"));
+        }
+        Ok(())
+    }
+
     fn send_message(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         if p.attachments.is_empty() {
             self.send_words(p)
@@ -428,6 +435,8 @@ impl TelegramHandler {
         if parts.iter().all(|s| s.trim().is_empty()) {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
+        // Here, so the close of a stream that never opened waits too.
+        self.refuse_while_paused()?;
         let mut ids = Vec::new();
         for (idx, part) in parts.iter().enumerate() {
             let kb = if idx + 1 == parts.len() {
@@ -659,13 +668,12 @@ impl SenseHandler for TelegramHandler {
         if let Some(r) = lock(&self.receipts).get(&p.idempotency_key).cloned() {
             return Ok(r);
         }
-        let opens_new = matches!(p.kind, OutboundKind::Message | OutboundKind::StreamStart);
-        if opens_new && self.paused.load(Ordering::SeqCst) {
-            return Err(RpcError::paused("sense is paused"));
-        }
         match p.kind {
             OutboundKind::Message => self.send_message(&p),
-            OutboundKind::StreamStart => self.stream_start(&p),
+            OutboundKind::StreamStart => {
+                self.refuse_while_paused()?;
+                self.stream_start(&p)
+            }
             OutboundKind::StreamUpdate => self.stream_update(&p),
             OutboundKind::StreamFinal => self.stream_final(&p),
         }
@@ -1161,6 +1169,34 @@ mod tests {
             assert_eq!(error.code, code::TERMINAL, "{kind:?}");
             assert_eq!(error.data, Some(json!({"nothing_sent": true})), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_reply_with_nothing_on_screen_waits_for_the_resume_and_a_started_one_finishes() {
+        let api = MockApi::start();
+        let (h, _) = handler(&api);
+        stalled(&h, "started");
+        h.pause(true);
+        h.outbound(params(
+            OutboundKind::StreamFinal,
+            "f0",
+            "started",
+            "All of it",
+        ))
+        .unwrap();
+        assert_eq!(api.last("editMessageText").as_deref(), Some("All of it"));
+
+        let start = params(OutboundKind::StreamStart, "n0", "new", "The");
+        assert!(h.outbound(start).unwrap_err().is_paused());
+        let fin = params(OutboundKind::StreamFinal, "n1", "new", "The answer");
+        assert!(h.outbound(fin.clone()).unwrap_err().is_paused());
+        assert_eq!(api.count("sendMessage"), 1, "only the started one");
+
+        h.pause(false);
+        h.outbound(fin.clone()).unwrap();
+        h.outbound(fin).unwrap();
+        assert_eq!(api.count("sendMessage"), 2);
+        assert_eq!(api.last("sendMessage").as_deref(), Some("The answer"));
     }
 
     #[test]

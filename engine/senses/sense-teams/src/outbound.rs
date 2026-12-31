@@ -270,6 +270,10 @@ impl TeamsHandler {
         if ui.is_none() && parts.iter().all(|t| t.trim().is_empty()) {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
+        // Here, so the close of a stream that never showed anything waits too.
+        if self.hub.is_paused() {
+            return Err(RpcError::paused("sense is paused"));
+        }
         let receipt = self.post_parts(p, conv, &parts, ui)?;
         self.stop_typing(&p.conversation_id);
         if let Some(ui) = &p.composed_ui {
@@ -410,6 +414,10 @@ impl TeamsHandler {
     /// Streams what there is to add, if Teams can take it now.
     fn show(&self, s: &mut Stream, now: u64) {
         if s.closed || s.refused || s.uncertain_open.is_some() || now < s.next_ms {
+            return;
+        }
+        // A pause holds a stream with nothing on screen yet.
+        if s.message_id.is_none() && self.hub.is_paused() {
             return;
         }
         let text = self.render_streamed(steady(&s.latest)).swap_remove(0);
@@ -801,9 +809,6 @@ impl SenseHandler for TeamsHandler {
                 "no known service url for this conversation; the user must message first",
             )
         })?;
-        if p.kind == OutboundKind::Message && self.hub.is_paused() {
-            return Err(RpcError::paused("sense is paused"));
-        }
         match p.kind {
             OutboundKind::Message => self.send_message(&p, &conv),
             OutboundKind::StreamStart | OutboundKind::StreamUpdate => self.stream_text(&p, &conv),

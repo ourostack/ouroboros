@@ -126,9 +126,10 @@ impl SenseLink {
         }
     }
 
-    /// Tells the plugin that sends are paused or resumed.
-    pub(crate) fn tell_pause(&self, paused: bool) {
+    /// Tells the plugin that sends are paused or resumed, as `now` reads under the lock.
+    pub(crate) fn tell_pause(&self, now: impl FnOnce() -> bool) {
         let mut told = lock(&self.told_paused);
+        let paused = now();
         *told = paused;
         self.notify_pause(paused);
     }
