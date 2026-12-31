@@ -499,7 +499,7 @@ impl TurnRunner for DaemonTurnRunner {
         let asker = match at.in_group {
             false => None,
             // There, people also say it to each other, and about what one of them asked for.
-            true if wait_word(text, "").is_some() => return,
+            true if !at.to_me && wait_word(text, "").is_some() => return,
             true => match from.friend_id.as_deref() {
                 Some(friend) => Some(friend),
                 None => return,

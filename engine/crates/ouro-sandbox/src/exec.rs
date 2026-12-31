@@ -224,6 +224,20 @@ pub fn run(
     overflow_dir: Option<&Path>,
 ) -> Result<RunOutput, SandboxError> {
     let mut launch = launch;
+    let Some(stops) = cancel.may_start_command() else {
+        return Ok(RunOutput {
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            timed_out: false,
+            cancelled: true,
+            backend: launch.backend.name(),
+            fell_back,
+            overflow_artifact: None,
+        });
+    };
     #[cfg(not(windows))]
     launch
         .command
@@ -254,9 +268,14 @@ pub fn run(
     let _within = cancel.within(limit, Alive::Command);
     #[cfg(not(windows))]
     let deadline = Instant::now() + limit;
-    let (mut timed_out, mut cancelled, mut frozen) = (false, false, false);
-    let paused_before = cancel.paused_for();
-    let stops = cancel.command_stops();
+    let (mut timed_out, mut cancelled) = (false, false);
+    // Only the time it really stood still for doesn't count.
+    let (mut still_since, mut stood_still) = (None::<Instant>, Duration::ZERO);
+    let mut frozen = false;
+    let (mut try_again, mut look_again) = (Instant::now(), Instant::now());
+    // A second: slugger-mini-ouroboros-3854, 2026-12-31, an estimate, soon enough for whoever
+    // waits and seldom enough for a container that can't be paused.
+    let second = Duration::from_secs(1);
     loop {
         #[cfg(unix)]
         let ended = procinfo::exited(&mut child);
@@ -265,19 +284,30 @@ pub fn run(
         if !matches!(ended, Ok(false)) {
             break;
         }
-        let stopped = cancel.is_cancelled() || cancel.command_stops() != stops;
+        let mut stopped = cancel.is_cancelled() || cancel.command_stops() != stops;
         let pause = cancel.is_paused();
-        if pause != frozen && !stopped {
-            foreground.freeze(pause);
-            frozen = pause;
+        let now = Instant::now();
+        if !pause && let Some(since) = still_since.take() {
+            stood_still += since.elapsed();
         }
-        if frozen {
+        if !stopped && pause != frozen && now >= try_again {
+            if foreground.freeze(pause) {
+                frozen = pause;
+                still_since = pause.then(Instant::now);
+            } else {
+                try_again = now + second;
+            }
+        }
+        if pause && now >= look_again {
+            stopped |= cancel.must_stop();
+            look_again = now + second;
+        }
+        if pause {
             cancel.beat();
         }
-        let paused = cancel.paused_for().saturating_sub(paused_before);
         if stopped {
             cancelled = true;
-        } else if !frozen && Instant::now() >= deadline + paused {
+        } else if still_since.is_none() && Instant::now() >= deadline + stood_still {
             timed_out = true;
         }
         if cancelled || timed_out {
@@ -536,6 +566,62 @@ mod tests {
             said.contains(&"cleaned") && said.contains(&"told"),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn a_command_they_stop_before_it_starts_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let script = format!("touch '{}'", marker.display());
+        for paused in [false, true] {
+            let turn = CancelToken::new();
+            let pause = Arc::new(Pause::default());
+            turn.heed_pause(&pause);
+            if paused {
+                pause.pause();
+            } else {
+                pause.stop_commands();
+            }
+            let out = std::thread::scope(|scope| {
+                let command = scope.spawn(|| worker(&script, &turn, 10_000));
+                if paused {
+                    std::thread::sleep(Duration::from_millis(500));
+                    pause.stop_commands();
+                    pause.carry_on();
+                }
+                command.join().unwrap()
+            });
+            assert!(out.cancelled, "{out:?}");
+            assert!(!marker.exists(), "paused: {paused}");
+        }
+    }
+
+    #[test]
+    fn a_paused_command_ends_when_the_daemon_stops() {
+        let turn = CancelToken::new();
+        let pause = Arc::new(Pause::default());
+        turn.heed_pause(&pause);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stops = Arc::clone(&stopping);
+        turn.before_changes(move || match stops.load(Ordering::SeqCst) {
+            true => ouro_core::BeforeChange::Stop,
+            false => ouro_core::BeforeChange::Wait,
+        });
+        let cancel = turn.clone();
+        let thread = std::thread::spawn(move || worker("sleep 30", &turn, 40_000));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cancel.beats() < 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pause.pause();
+        std::thread::sleep(Duration::from_millis(1_500));
+        let early = thread.is_finished();
+        stopping.store(true, Ordering::SeqCst);
+        let told = Instant::now();
+        let out = thread.join().unwrap();
+        assert!(!early, "{out:?}");
+        assert!(out.cancelled, "{out:?}");
+        assert!(told.elapsed() < Duration::from_secs(15), "{out:?}");
     }
 
     #[test]
