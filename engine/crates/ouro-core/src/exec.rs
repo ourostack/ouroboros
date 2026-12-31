@@ -907,6 +907,11 @@ impl Drop for Waits {
 
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
+
+    /// Monotonic time for elapsed intervals, independent of the wall clock.
+    fn instant(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 pub struct SystemClock;
