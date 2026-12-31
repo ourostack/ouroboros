@@ -5,7 +5,7 @@
 
 use ouro_arc::{ArcStore, InboundEvent, ScheduledTask, TurnStatus};
 use ouro_core::exec::Alive;
-use ouro_core::policy::ApprovalStore;
+use ouro_core::policy::{ApprovalStage, ApprovalStore};
 use ouro_core::telemetry::MemorySink;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, Effort, ManualClock, Message, ModelError, ModelEvent,
@@ -3472,51 +3472,75 @@ fn an_approved_turn_that_goes_on_after_another_answers_for_its_own_sends_only() 
     }
 }
 
-/// The approved call ran, but saving its result failed and another message was answered since. The
-/// turn still goes on from that result, also when a full chat has dropped the step that asked.
+/// Saving what became of the call failed, and another message was answered since. The turn still
+/// goes on from the call's result, also when a full chat has dropped the step that asked, and still
+/// has it when the model is down at the first try.
 #[test]
 fn an_approved_call_whose_result_was_not_saved_still_gets_its_answer() {
     let long = "dinner ".repeat(9_000);
-    for (note, other) in [
-        ("", vec![Act::Say("Jo is.")]),
-        ("", vec![quiet_after(vec![sends("sam", "Jo is.")])]),
-        (long.as_str(), vec![Act::TooLong, Act::Say("Jo is.")]),
+    let (ran, denied) = ("noted by call_0", "denied by the approver");
+    for (note, answer, result, other) in [
+        ("", "approve", ran, vec![Act::Say("Jo is.")]),
+        (
+            "",
+            "approve",
+            ran,
+            vec![quiet_after(vec![sends("sam", "Jo is.")])],
+        ),
+        (
+            long.as_str(),
+            "approve",
+            ran,
+            vec![Act::TooLong, Act::Say("Jo is.")],
+        ),
+        ("", "deny", denied, vec![Act::Say("Jo is.")]),
     ] {
-        println!("long: {}, other: {other:?}", !note.is_empty());
+        println!("{answer}, long: {}, other: {other:?}", !note.is_empty());
         let dir = tempfile::tempdir().unwrap();
         let root = chat_bundle(dir.path());
         let retry = 1 + other.len();
         let mut acts = vec![Act::Call("sign", json!({"note": note}))];
         acts.extend(other);
-        acts.push(Act::Say(REPLY));
+        acts.extend([Act::Down, Act::Say(REPLY)]);
         let model = Scene::new(acts);
         let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
         let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
         let (_daemon, host, sense, outbox, clock) = connected_with(&root, hands, brain, NOON, None);
-        let notes = || std::fs::read_to_string(root.join("notes.txt")).unwrap_or_default();
-        fail_saves_of(&root, "noted by call_0");
+        fail_saves_of(&root, result);
         say(&sense, "m1", "When is dinner?", clock.now_ms());
         until("the call to sign", &root, || model.asked().len() == 1);
         assert!(host.wait_idle(PATIENCE));
-        say(&sense, "m2", "approve", clock.now_ms());
-        until("the approved call", &root, || !notes().is_empty());
+        say(&sense, "m2", answer, clock.now_ms());
+        let store = ArcStore::open_bundle(&root).unwrap();
+        until("the call's result", &root, || {
+            let waiting = store.list_approvals(None).unwrap();
+            (waiting.iter()).any(|cp| matches!(cp.stage, ApprovalStage::Executed { .. }))
+        });
         assert!(host.wait_idle(PATIENCE));
         say(&sense, "m3", "Who is coming?", clock.now_ms());
         until("the other answer", &root, || model.asked().len() >= retry);
         assert!(host.wait_idle(PATIENCE));
-        assert_eq!(model.asked().len(), retry, "the approved turn waits");
+        assert_eq!(model.asked().len(), retry, "the first turn waits");
         let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
         db.execute_batch("DROP TRIGGER unsaved;").unwrap();
-        replay(&host, &clock, &root, || model.asked().len() > retry);
+        replay(&host, &clock, &root, || model.asked().len() > retry + 1);
         let asked = model.asked();
-        assert_eq!(asked.len(), retry + 1);
-        assert!(asked[retry].contains("noted by call_0"), "{}", asked[retry]);
+        assert_eq!(asked.len(), retry + 2);
+        for request in &asked[retry..] {
+            assert!(request.contains(result), "{request}");
+            assert!(
+                !request.contains("may or may not have finished"),
+                "{request}"
+            );
+        }
         let went = outbox.0.lock().unwrap().clone();
         for text in [REPLY, "Jo is."] {
             let times = went.iter().filter(|sent| *sent == text).count();
             assert_eq!(times, 1, "{text}: {went:?}");
         }
-        assert_eq!(notes().lines().count(), 1, "what they approved ran once");
+        let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap_or_default();
+        let runs = usize::from(answer == "approve");
+        assert_eq!(notes.lines().count(), runs, "an approved call runs once");
         sense.shutdown();
         host.shutdown();
     }
