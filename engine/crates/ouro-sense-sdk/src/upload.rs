@@ -22,11 +22,12 @@ pub struct UploadTimes {
 impl Default for UploadTimes {
     fn default() -> Self {
         // #5533 2026-12-30: these are guesses, not measured. They have to cover a 20 MB file at
-        // 2 Mbps, and stay short enough that a stalled send is reported within a few minutes.
+        // 2 Mbps, and stay short enough that a stalled send is reported within a few minutes. The
+        // answer's time also covers what the system still holds of a file it has taken from us.
         Self {
             connect: Duration::from_secs(10),
             bytes_per_second: 100_000,
-            answer: Duration::from_secs(30),
+            answer: Duration::from_secs(60),
             words: Duration::from_secs(30),
             spare: Duration::from_secs(20),
         }
@@ -39,13 +40,17 @@ impl UploadTimes {
         self.connect + Duration::from_millis(bytes * 1_000 / self.bytes_per_second.max(1))
     }
 
-    /// How long the host waits for a message with files of these sizes. Each may be tried twice:
-    /// as a picture, then as a document.
-    pub fn whole_message(&self, files: impl IntoIterator<Item = u64>) -> Duration {
-        let files: Duration = (files.into_iter())
+    /// How long files of these sizes may take. Each may be tried twice: as a picture, then as a
+    /// document.
+    pub fn files(&self, sizes: impl IntoIterator<Item = u64>) -> Duration {
+        (sizes.into_iter())
             .map(|bytes| (self.hand_over(bytes) + self.answer) * 2)
-            .sum();
+            .sum()
+    }
+
+    /// How long the host waits for a message with files of these sizes.
+    pub fn whole_message(&self, sizes: impl IntoIterator<Item = u64>) -> Duration {
         // The last part of the text may start just before its time is up, and wait as long again.
-        self.words * 2 + files + self.spare
+        self.words * 2 + self.files(sizes) + self.spare
     }
 }

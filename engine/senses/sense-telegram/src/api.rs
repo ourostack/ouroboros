@@ -303,10 +303,7 @@ impl TelegramApi {
                         code::RETRYABLE,
                         "the connection was lost before all of it was sent".into(),
                     ),
-                    Handed::All => (
-                        code::UNCONFIRMED,
-                        "all of it was sent, but Telegram's answer didn't come".into(),
-                    ),
+                    Handed::All => (code::UNCONFIRMED, "Telegram's answer didn't come".into()),
                 },
             },
         };

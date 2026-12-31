@@ -7,7 +7,7 @@ mod sent;
 pub mod update;
 pub mod webhook;
 
-use ouro_sense_sdk::telemetry::TelemetrySink;
+use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{Capabilities, ClientConfig, HealthPublisher, OffsetFile, SenseClient};
 use std::net::SocketAddr;
@@ -123,14 +123,30 @@ impl TelegramSense {
         {
             outbound.sent_file = Some(sent::beside(offset_file));
         }
+        if outbound.sent_file.is_none() {
+            telemetry.emit(
+                TelemetryEvent::new(
+                    "sense_telegram",
+                    "sent_not_kept",
+                    Level::Warn,
+                    ouro_sense_sdk::now_ms(),
+                )
+                .attr(
+                    "fix",
+                    "pass --sent-file, or a restart can send a file twice",
+                ),
+            );
+        }
         let handler = Arc::new(TelegramHandler::new(
             Arc::clone(&api),
             outbound,
             Arc::clone(&telemetry),
             Arc::clone(&shutdown),
         ));
+        let mut client_cfg = ClientConfig::new(SENSE_ID, sense_token, capabilities());
+        client_cfg.files_beside = true;
         let client = Arc::new(SenseClient::start(
-            ClientConfig::new(SENSE_ID, sense_token, capabilities()),
+            client_cfg,
             host,
             Arc::clone(&handler) as Arc<dyn ouro_sense_sdk::SenseHandler>,
             Arc::clone(&telemetry),
