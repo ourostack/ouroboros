@@ -1,13 +1,13 @@
 //! Notes that are true only for a while: `until owner/repo#12 lands`, `when #12 merges` on a card,
 //! `not before 2027-01-04`.
 //!
-//! Each heartbeat reads the psyche, the next step of every live card and the open promises for
-//! those words, asks GitHub and the calendar whether the wait is over, and hears of each note
+//! Each heartbeat reads the psyche and the next step of every live card for those
+//! words, asks GitHub and the calendar whether the wait is over, and hears of each note
 //! that is past it. A psyche line that says `Drop this line once owner/repo#12 merges` is deleted
 //! when it has, with a diary line. Nothing is stored: the note is the record.
 
-use super::obligations::{PROMISE_KINDS, card_field};
-use ouro_arc::{ArcStore, day_from_ms, format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms};
+use super::cards::card_field;
+use ouro_arc::{day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms};
 use ouro_mind::now::ago;
 use ouro_mind::{DeskKind, DeskRecord};
 use regex::Regex;
@@ -69,7 +69,7 @@ pub(crate) type Ended = Result<Option<(String, u64)>, String>;
 /// One note past what it waited for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Past {
-    /// Where it is: `psyche/TACIT.md:52`, `card track/slug` or `promise [id]`.
+    /// Where it is: `psyche/TACIT.md:52` or `card track/slug`.
     pub place: String,
     /// The words it waits in and what became of that, the same for as long as it stays so.
     pub what: String,
@@ -91,11 +91,9 @@ struct Note {
     repos: BTreeSet<String>,
     /// It is a line of this psyche file, which the agent may have said to drop.
     file: Option<std::path::PathBuf>,
-    /// Its days are its to keep. A promise's due date is told already.
-    dated: bool,
 }
 
-fn notes(arc: &ArcStore, root: &Path) -> Vec<Note> {
+fn notes(root: &Path) -> Vec<Note> {
     let mut notes = Vec::new();
     let entries = |dir: &Path| {
         let mut paths: Vec<_> = std::fs::read_dir(dir)
@@ -123,7 +121,6 @@ fn notes(arc: &ArcStore, root: &Path) -> Vec<Note> {
             text: line.into(),
             repos: BTreeSet::new(),
             file: Some(path.clone()),
-            dated: true,
         }));
     }
     for (_, desk) in ouro_mind::bundle::desk_roots(root) {
@@ -146,21 +143,7 @@ fn notes(arc: &ArcStore, root: &Path) -> Vec<Note> {
                 text: line.into(),
                 repos: repos.clone(),
                 file: None,
-                dated: true,
             }));
-        }
-    }
-    for kind in PROMISE_KINDS {
-        for r in arc.list(kind).unwrap_or_default() {
-            if lifecycle_open(kind, &r.body) == Some(true) {
-                notes.push(Note {
-                    place: format!("promise [{}]", r.id),
-                    text: r.body["content"].as_str().unwrap_or_default().into(),
-                    repos: BTreeSet::new(),
-                    file: None,
-                    dated: false,
-                });
-            }
         }
     }
     notes
@@ -249,12 +232,11 @@ fn bare_number<'a>(
 /// The notes past what they waited for, as of `now_ms`, once the lines that said to drop them
 /// are gone. `get` reads a GitHub REST path.
 pub(crate) fn past(
-    arc: &ArcStore,
     root: &Path,
     now_ms: u64,
     get: &(dyn Fn(&str) -> Result<String, String> + Sync),
 ) -> Vec<Past> {
-    let notes = notes(arc, root);
+    let notes = notes(root);
     let mut known: BTreeSet<String> = notes.iter().flat_map(|n| n.repos.clone()).collect();
     for c in notes.iter().flat_map(|n| ONE_REF.captures_iter(&n.text)) {
         if let Some(owner) = c.name("owner") {
@@ -372,7 +354,7 @@ pub(crate) fn past(
                 says(format!("\"{words}\", but {how}"), Some(at));
             }
         }
-        for c in ON_DAY.captures_iter(&note.text).filter(|_| note.dated) {
+        for c in ON_DAY.captures_iter(&note.text) {
             waits |= says_when(&c);
             let Ok(day) = parse_iso8601_utc_ms(&format!("{}T00:00:00Z", &c["day"])) else {
                 continue;
@@ -525,8 +507,7 @@ mod tests {
     }
 
     fn read(dir: &tempfile::TempDir) -> Vec<String> {
-        let arc = ArcStore::open_bundle(dir.path()).unwrap();
-        let past = past(&arc, dir.path(), NOW, &github);
+        let past = past(dir.path(), NOW, &github);
         past.iter().map(Past::to_string).collect()
     }
 
@@ -551,9 +532,8 @@ mod tests {
                 ),
             ],
         );
-        let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let calls = std::sync::Mutex::new(Vec::new());
-        let past = past(&arc, dir.path(), NOW, &|path| {
+        let past = past(dir.path(), NOW, &|path| {
             calls.lock().unwrap().push(path.to_string());
             github(path)
         });
@@ -597,9 +577,8 @@ mod tests {
     #[test]
     fn a_bare_number_on_a_card_with_one_repository_is_that_ones_even_when_github_fails() {
         let dir = agent("", &[("go", "processing", "When #1 merges")]);
-        let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let says = |why: &str| {
-            let past = past(&arc, dir.path(), NOW, &|_| Err(why.to_string()));
+            let past = past(dir.path(), NOW, &|_| Err(why.to_string()));
             past.iter().map(Past::to_string).collect::<Vec<_>>()
         };
         assert!(says("gh: no answer in 20 s").is_empty());
@@ -615,12 +594,11 @@ mod tests {
             "- Wait. Drop this line once a/tool#1 merges.\n",
             &[("go", "processing", "When #1 merges")],
         );
-        let arc = ArcStore::open_bundle(dir.path()).unwrap();
         for why in [
             "gh: Too many open files (os error 24)",
             "gh: Too many open files in system (os error 23)",
         ] {
-            assert!(past(&arc, dir.path(), NOW, &|_| Err(why.into())).is_empty());
+            assert!(past(dir.path(), NOW, &|_| Err(why.into())).is_empty());
             assert!(
                 fs::read_to_string(dir.path().join("psyche/TACIT.md"))
                     .unwrap()
@@ -633,10 +611,10 @@ mod tests {
             "gh: Not Found (HTTP 404)",
             "gh: Bad credentials (HTTP 401)",
         ] {
-            let findings = past(&arc, dir.path(), NOW, &|_| Err(why.into()));
+            let findings = past(dir.path(), NOW, &|_| Err(why.into()));
             assert!(findings.iter().any(|p| p.what.contains(why)), "{why}");
         }
-        assert!(!past(&arc, dir.path(), NOW, &github).is_empty());
+        assert!(!past(dir.path(), NOW, &github).is_empty());
         assert!(
             !fs::read_to_string(dir.path().join("psyche/TACIT.md"))
                 .unwrap()
@@ -662,7 +640,6 @@ mod tests {
             "---\nstatus: processing\nrepos:\n  - name: a/tool\n  - name: a/docs\n  - name: a/other\n---\n**Next step:** When #1 merges\n",
         )
         .unwrap();
-        let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let missing = Err("gh: Not Found (HTTP 404)");
         let check = |tool: bool, issue: Result<&str, &str>, list: Result<&str, &str>| {
             let get = |path: &str| {
@@ -678,7 +655,7 @@ mod tests {
                 .map(str::to_owned)
                 .map_err(str::to_owned)
             };
-            past(&arc, dir.path(), NOW, &get)
+            past(dir.path(), NOW, &get)
                 .iter()
                 .map(Past::to_string)
                 .collect::<Vec<_>>()
@@ -723,9 +700,8 @@ mod tests {
             card.join("task.md"),
             "---\nstatus: processing\nrepos:\n  - name: a/tool\n  - name: a/docs\n---\n**Next step:** When #1 and a/tool#2 merge\n",
         ).unwrap();
-        let arc = ArcStore::open_bundle(dir.path()).unwrap();
         for access in [false, true] {
-            let found = past(&arc, dir.path(), NOW, &|path| match path {
+            let found = past(dir.path(), NOW, &|path| match path {
                 "repos/a/docs/issues/1" if access => Err("gh: Not Found (HTTP 404)".into()),
                 "repos/a/docs/issues/1" | "repos/a/docs/issues?state=all&per_page=1" => {
                     Err("gh: Too many open files (os error 24)".into())
@@ -740,7 +716,7 @@ mod tests {
             card.join("task.md"),
             "---\nstatus: processing\nrepos:\n  - name: a/tool\n  - name: a/docs\n---\n**Next step:** When #1 merges\n",
         ).unwrap();
-        let recovered = past(&arc, dir.path(), NOW, &|path| match path {
+        let recovered = past(dir.path(), NOW, &|path| match path {
             "repos/a/docs/issues/1" => Err("gh: Not Found (HTTP 404)".into()),
             "repos/a/docs/issues?state=all&per_page=1" => Ok("[]".into()),
             _ => github(path),
@@ -749,7 +725,7 @@ mod tests {
             recovered.iter().any(|p| p.what.contains("a/tool#1 merged")),
             "{recovered:?}"
         );
-        let ambiguous = past(&arc, dir.path(), NOW, &|path| match path {
+        let ambiguous = past(dir.path(), NOW, &|path| match path {
             "repos/a/docs/issues/1" => Ok(r#"{"number":1,"state":"open"}"#.into()),
             _ => github(path),
         });
@@ -820,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn a_live_cards_next_step_and_an_open_promise_are_read_too() {
+    fn only_a_live_cards_next_step_is_read() {
         let dir = agent(
             "",
             &[
@@ -830,17 +806,9 @@ mod tests {
                 ("over", "done", "When #1 merges: install it."),
             ],
         );
-        let arc = ArcStore::open_bundle(dir.path()).unwrap();
-        for (id, status) in [("p1", "pending"), ("p2", "kept")] {
-            let body = serde_json::json!({"content": "Tell Pat by 2026-12-20 once a/tool#1 merges", "status": status});
-            arc.put_record(PROMISE_KINDS[0], id, &body).unwrap();
-        }
         assert_eq!(
             read(&dir),
-            [
-                "card work/go: \"When #1\", but a/tool#1 merged 3h ago",
-                "promise [p1]: \"once a/tool#1\", but a/tool#1 merged 3h ago",
-            ]
+            ["card work/go: \"When #1\", but a/tool#1 merged 3h ago"]
         );
     }
 }

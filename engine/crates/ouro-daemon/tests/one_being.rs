@@ -667,73 +667,7 @@ fn a_sent_message_says_what_is_known_since() {
 }
 
 #[test]
-fn a_promise_shows_on_the_day_it_was_promised_for_in_its_own_zone() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    let clock = Arc::new(ManualClock::new(T1430));
-    let d = Daemon::open(&root)
-        .unwrap()
-        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
-    let arc = d.arc_store().unwrap();
-    let la = "America/Los_Angeles";
-    let mut expected = Vec::new();
-    for (id, due, zone, day) in [
-        ("day", "2027-03-14", Some(la), "2027-03-14"),
-        ("evening", "2027-03-14T18:00", Some(la), "2027-03-14"),
-        (
-            "ahead",
-            "2027-03-14T08:00",
-            Some("Asia/Tokyo"),
-            "2027-03-14",
-        ),
-        ("plain", "2027-03-14", None, "2027-03-14"),
-        ("utc", "2027-03-15T01:00:00Z", None, "2027-03-15"),
-    ] {
-        clock.advance(1_000);
-        let mut input =
-            json!({"action": "open", "friend": "friend-sam", "promise": id, "due": due});
-        if let Some(zone) = zone {
-            input["time_zone"] = json!(zone);
-        }
-        let mut req = TurnRequest::new("work", &format!("/tool track_promise {input}"));
-        req.trust = Trust::Family;
-        d.run_turn(&req, &SyntheticModel).unwrap();
-        expected.push((format!("{day}, nothing is set to keep it: {id} ["), "due "));
-    }
-    // What a person asked for shows its day too.
-    arc.put_record(
-        ouro_arc::KIND_OBLIGATIONS,
-        "ask",
-        &json!({"words": "book the boat", "status": "asked", "dueAt": "2027-03-15T06:59:00Z",
-                "dueZone": la, "origin": {"friendId": "friend-sam"}}),
-    )
-    .unwrap();
-
-    let model = Recording(Mutex::new(Vec::new()));
-    let board = || {
-        let mut req = TurnRequest::new(&format!("imessage:{OWNER_CHAT}"), "hi");
-        req.transport = Some("imessage".into());
-        req.friend_id = Some("friend-owner".into());
-        req.trust = Trust::Family;
-        d.run_turn(&req, &model).unwrap();
-        turn_context(&model.0.lock().unwrap().pop().unwrap())
-    };
-    let seen = board();
-    for (line, when) in &expected {
-        assert!(seen.contains(&format!("{when}{line}")), "{line}: {seen}");
-    }
-    let ask = seen.lines().find(|l| l.contains("[ask]")).unwrap();
-    assert!(ask.contains("due 2027-03-14"), "{ask}");
-
-    clock.advance(200 * 86_400_000);
-    let late = board();
-    for (line, _) in &expected {
-        assert!(late.contains(&format!("overdue since {line}")), "{late}");
-    }
-}
-
-#[test]
-fn a_chat_turn_leaves_its_own_chat_off_the_board_and_promises_show_once() {
+fn a_chat_turn_leaves_its_own_chat_off_the_board() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let clock = Arc::new(ManualClock::new(T1430));
@@ -742,37 +676,14 @@ fn a_chat_turn_leaves_its_own_chat_off_the_board_and_promises_show_once() {
         .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
     inbound(&d, "E1", GROUP, SAM, Some("Book club"), "hi");
     delivered(&d, "out:imessage:imessage:bb:msg:E1:1", GROUP, "hey sam");
-    let arc = d.arc_store().unwrap();
-    for (id, friend, due) in [
-        ("p-ari", "friend-owner", "2026-12-21T00:00:00Z"),
-        ("p-sam", "friend-sam", "2026-12-19T00:00:00Z"),
-        ("p-later", "friend-sam", "2027-02-01T00:00:00Z"),
-    ] {
-        arc.put_record(
-            ouro_arc::KIND_OBLIGATIONS,
-            id,
-            &json!({"content": format!("promise {id}"), "status": "pending", "dueAt": due,
-                    "origin": {"friendId": friend}}),
-        )
-        .unwrap();
-    }
-
     let model = Recording(Mutex::new(Vec::new()));
     let mut req = TurnRequest::new(&format!("imessage:{GROUP}"), "hi again");
     req.transport = Some("imessage".into());
     req.friend_id = Some("friend-sam".into());
     d.run_turn(&req, &model).unwrap();
     let seen = turn_context(&model.0.lock().unwrap()[0]);
-    // Its own chat's send is in its history. Sam sees every promise to her that nothing is
-    // keeping, whenever it is due, and none made to anyone else.
+    // Its own chat's send is in its history.
     assert!(!seen.contains("hey sam"), "{seen}");
-    for line in [
-        "- promise overdue since 2026-12-19, nothing is set to keep it: promise p-sam [p-sam]",
-        "- promise due 2027-02-01, nothing is set to keep it: promise p-later [p-later]",
-    ] {
-        assert_eq!(seen.matches(line).count(), 1, "{seen}");
-    }
-    assert!(!seen.contains("p-ari"), "{seen}");
 
     // In the owner's chat, the group's last send is on the board, from the group's own turn.
     let mut req = TurnRequest::new(&format!("imessage:{OWNER_CHAT}"), "what's up");
@@ -786,497 +697,73 @@ fn a_chat_turn_leaves_its_own_chat_off_the_board_and_promises_show_once() {
         )),
         "{seen}"
     );
-    assert!(
-        seen.contains("p-sam") && seen.contains("p-ari") && seen.contains("p-later"),
-        "{seen}"
-    );
 }
 
-/// The site article Slugger meant to write in April 2026 was closed as `lapsed`, with no outcome
-/// and nobody keeping it, and was found eight months later. Neither that record nor one left open
-/// can leave the board until something keeps it or the agent says how it ended.
+/// Asks and promises an older version kept are history: no turn lists them, and the hourly sweep
+/// neither closes nor deletes one.
 #[test]
-fn an_intention_from_april_is_on_every_turn_until_it_is_kept_or_said_to_have_ended() {
+fn what_an_older_version_kept_is_on_no_turn_and_stays_as_it_was() {
+    use ouro_daemon::{BackgroundScheduler, SchedulerConfig};
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
-    std::fs::create_dir_all(root.join("arc/intentions")).unwrap();
-    for (id, status) in [("int-article", "lapsed"), ("int-left-open", "open")] {
-        let body = json!({"id": id, "status": status, "latestNote": "lapsed: nobody looked", "salience": "medium", "source": "tool",
-            "content": format!("Carve out space on the site for an article ({id})"),
-            "createdAt": "2026-04-25T05:59:57.199Z", "updatedAt": "2026-04-25T05:59:57.199Z"});
-        std::fs::write(
-            root.join(format!("arc/intentions/{id}.json")),
-            body.to_string(),
-        )
-        .unwrap();
-    }
     let clock = Arc::new(ManualClock::new(T1430));
     let d = Daemon::open(&root)
         .unwrap()
         .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
-    let arc = Arc::new(d.arc_store().unwrap());
-    ouro_arc::rebuild_from_snapshots(&root, &arc).unwrap();
-    let model = Recording(Mutex::new(Vec::new()));
-    let board = || {
-        clock.advance(60_000);
-        ouro_daemon::heart::obligations::sweep(&arc, &root, clock.now_ms());
-        let mut req = TurnRequest::new(&format!("imessage:{OWNER_CHAT}"), "hi");
-        req.transport = Some("imessage".into());
-        req.friend_id = Some("friend-owner".into());
-        req.trust = Trust::Family;
-        d.run_turn(&req, &model).unwrap();
-        turn_context(&model.0.lock().unwrap().pop().unwrap())
-    };
-    for _month in 0..12 {
-        clock.advance(30 * 86_400_000);
-        let seen = board();
-        for id in ["int-article", "int-left-open"] {
-            let line = format!(
-                "- promise overdue since 2026-05-09, nothing is set to keep it: Carve out space on the site for an article ({id}) [{id}]"
-            );
-            assert_eq!(seen.matches(&line).count(), 1, "{seen}");
-        }
-    }
-
-    let track = |input: serde_json::Value| {
-        let tools = ouro_daemon::MemoryTools::new(
-            root.clone(),
-            Arc::clone(&arc),
-            Arc::clone(&clock) as Arc<dyn Clock>,
-            Arc::new(ouro_core::redact::SecretRedactor::new()),
-        );
-        let call = ouro_core::ToolCall {
-            id: "c".into(),
-            name: "track_promise".into(),
-            input,
-        };
-        let ctx = ouro_core::ToolContext {
-            bundle_id: "agent".into(),
-            session_id: "imessage:x".into(),
-            trust: ouro_core::Trust::Family,
-            approved: false,
-            subagent_depth: 0,
-            action_key: None,
-        };
-        ouro_core::ToolExecutor::execute(&tools, &call, &ctx)
-    };
-    // A card takes it off the board only while it can still keep it.
-    let card = |status: &str| {
-        let dir = root.join("desk/site/article");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("task.md"), format!("---\nstatus: {status}\n---\n")).unwrap();
-    };
-    card("processing");
-    let linked = track(json!({"action": "link", "id": "int-article", "kept_by": "site/article"}));
-    assert!(!linked.is_error, "{}", linked.content);
-    assert!(!board().contains("int-article"));
-    card("cancelled");
-    let seen = board();
-    assert!(
-        seen.contains("nothing is set to keep it now: site/article was cancelled"),
-        "{seen}"
-    );
-
-    // Nor does a finished card end it.
-    card("done");
-    let seen = board();
-    assert!(
-        seen.contains("card site/article done") && seen.contains("`close` it with how it ended"),
-        "{seen}"
-    );
-
-    // Ending it takes no reason, and the reply shows the older note that still stands. Closing it
-    // again adds one.
-    let silent = track(json!({"action": "close", "id": "int-article", "outcome": "moot"}));
-    assert!(
-        !silent.is_error && silent.content.contains("older `lapsed: nobody looked`"),
-        "{}",
-        silent.content
-    );
-    assert!(!board().contains("int-article"));
-    let said = track(
-        json!({"action": "close", "id": "int-article", "outcome": "not_kept",
-                            "note": "the site moved on"}),
-    );
-    assert!(!said.is_error, "{}", said.content);
-    let seen = board();
-    assert!(
-        !seen.contains("int-article") && seen.contains("int-left-open"),
-        "{seen}"
-    );
-    let inner = arc
-        .get_record(ouro_arc::KIND_OBLIGATIONS_INNER, "int-article")
-        .unwrap()
-        .unwrap()
-        .body;
-    assert_eq!(inner["status"], "not_kept");
-    assert_eq!(inner["latestNote"], "the site moved on");
-}
-
-/// What a person asked for stays on the board in their own words, step by step, until it is done.
-#[test]
-fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    write(
-        &root,
-        "friends/friend-bot.json",
-        &json!({"id": "friend-bot", "name": "Bot", "kind": "agent", "trustLevel": "family"})
-            .to_string(),
-    );
-    let clock = Arc::new(ManualClock::new(T1430));
-    let d = Daemon::open(&root)
-        .unwrap()
-        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
-    inbound(
-        &d,
-        "E1",
-        OWNER_CHAT,
-        OWNER,
-        None,
-        "Book the boat, then tell Sam. Don't call her!",
-    );
-    inbound(&d, "E2", OWNER_CHAT, OWNER, None, "thanks");
-    let arc = Arc::new(d.arc_store().unwrap());
-    let tools = ouro_daemon::MemoryTools::new(
-        root.clone(),
-        Arc::clone(&arc),
-        Arc::clone(&clock) as Arc<dyn Clock>,
-        Arc::new(ouro_core::redact::SecretRedactor::new()),
-    );
-    let track = |input: serde_json::Value| {
-        let call = ouro_core::ToolCall {
-            id: "c".into(),
-            name: "track_promise".into(),
-            input,
-        };
-        let ctx = ouro_core::ToolContext {
-            bundle_id: "agent".into(),
-            session_id: "imessage:x".into(),
-            trust: ouro_core::Trust::Family,
-            approved: false,
-            subagent_depth: 0,
-            action_key: None,
-        };
-        let out = ouro_core::ToolExecutor::execute(&tools, &call, &ctx);
-        if out.is_error {
-            Err(out.content)
-        } else {
-            Ok(serde_json::from_str::<serde_json::Value>(&out.content).unwrap())
-        }
-    };
-    let words = "book the boat, then tell Sam";
-    let open = |friend: &str, words: &str| {
-        track(json!({"action": "open", "friend": friend, "words": words,
-                     "steps": ["book the boat", " ", "tell Sam"]}))
-    };
-    // Only their own words count: not a paraphrase, part of a word, someone else's message,
-    // nothing at all, or an agent's.
-    for (friend, words, why) in [
-        ("Pat", "book a boat", "no message from Pat says"),
-        ("Pat", "ook the boat", "no message from Pat says"),
-        ("Sam", words, "no message from Sam says"),
-        ("Pat", "!!", "no message from Pat says"),
-        ("Bot", words, "Bot is an agent"),
-    ] {
-        let refused = open(friend, words).unwrap_err();
-        assert!(refused.contains(why), "{refused}");
-    }
-    for (input, why) in [
-        (json!({"promise": "p", "steps": ["a"]}), "go with `words`"),
-        (json!({"words": words, "steps": "a"}), "a list of strings"),
-        (json!({"words": words, "steps": [7]}), "a few words"),
-    ] {
-        let mut input = input;
-        input["action"] = json!("open");
-        input["friend"] = json!("Pat");
-        let refused = track(input).unwrap_err();
-        assert!(refused.contains(why), "{refused}");
-    }
-    let id = open("Pat", words).unwrap()["id"].clone();
-
-    let model = Recording(Mutex::new(Vec::new()));
-    let board = |chat: &str, friend: &str| {
-        clock.advance(60_000);
-        let mut req = TurnRequest::new(&format!("imessage:{chat}"), "hi");
-        req.transport = Some("imessage".into());
-        req.friend_id = Some(friend.into());
-        d.run_turn(&req, &model).unwrap();
-        turn_context(&model.0.lock().unwrap().pop().unwrap())
-    };
-    let line = "- Pat asked: \"book the boat, then tell Sam\"";
-    // Weeks on it is still there for the requester, with no date and no lapse.
-    clock.advance(40 * 86_400_000);
-    ouro_daemon::heart::obligations::sweep(&arc, &root, clock.now_ms());
-    let seen = board(OWNER_CHAT, "friend-owner");
-    let whole =
-        format!("{line}; 0 done, left: book the boat; tell Sam; nothing is set to keep it [");
-    assert!(seen.contains(&whole), "{seen}");
-    assert!(!seen.contains("nobody linked"), "{seen}");
-    assert_eq!(seen.matches("tell Sam").count(), 2, "{seen}");
-    assert!(!board("chat-sam", "friend-sam").contains(line));
-
-    let step = |id: &serde_json::Value, step: &str| {
-        track(json!({"action": "step", "id": id, "step": step, "note": "done it"}))
-    };
-    let refused = step(&id, "call Sam").unwrap_err();
-    assert!(
-        refused.contains("left: book the boat; tell Sam"),
-        "{refused}"
-    );
-    assert_eq!(step(&id, "book the boat").unwrap()["left"], 1);
-    let seen = board(OWNER_CHAT, "friend-owner");
-    assert!(
-        seen.contains(&format!(
-            "{line}; 1 done, left: tell Sam; nothing is set to keep it ["
-        )),
-        "{seen}"
-    );
-    let full = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
-    assert!(
-        full.contains("1 done, nobody linked: #2 tell Sam;") && !full.contains("#1 book the boat"),
-        "{full}"
-    );
-    let last = step(&id, "tell Sam").unwrap();
-    assert_eq!(
-        (&last["left"], &last["status"]),
-        (&json!(0), &json!("kept"))
-    );
-    assert!(!board(OWNER_CHAT, "friend-owner").contains(line));
-    let refused = step(&id, "tell Sam").unwrap_err();
-    assert!(refused.contains("has no steps"), "{refused}");
-}
-
-#[test]
-fn lf_and_crlf_cards_show_the_same_watch_rows_and_unassigned_parts_without_ticking() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    let clock = Arc::new(ManualClock::new(T1430));
-    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let d = Arc::new(d);
     let arc = d.arc_store().unwrap();
-    let ask = json!({"status":"asked", "origin":{"friendId":"friend-owner"},
-        "words":"book the boat and tell Sam", "keptBy":"trips/boat",
-        "steps":[{"step":"book"}, {"step":"tell"}, {"step":"missing"},
-            {"step":"past"}, {"step":"future"}, {"step":"colour"}]});
-    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
-        .unwrap();
-    arc.put_record(
-        ouro_arc::KIND_SCHEDULED_TASKS,
-        "crew",
-        &json!({"id":"crew", "title":"Check crew", "prompt":"Check trips/boat#tell-crew",
-            "schedule":"once", "status":ouro_arc::TASK_WATCHING, "enabled":true, "one_shot":true}),
-    )
-    .unwrap();
-    arc.put_record(
-        ouro_arc::KIND_JOB_MONITORS,
-        "crew",
-        &json!({"job_id":"crew-job", "command":"wait", "cwd":"/", "wake_on":"exit",
-            "expires_at_ms":T1430 + 60 * MIN, "max_wakes":1, "done":false}),
-    )
-    .unwrap();
-    let mut boards = Vec::new();
-    for ending in ["\n", "\r\n", "\n"] {
-        let raw = "---\nstatus: processing\n---\n## Steps\n\n\
-            | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
-            | book | - | - | delivered | receipt-42 |\n\
-            | tell | book | - | pending | - |\n\
-            | past | - | - | in progress | waits for 2026-01-01 |\n\
-            | future | - | - | in progress | waits for 2030-01-01 |\n\
-            | colour | - | - | in progress | Waiting for Nora to like the colour |\n\
-            | tell-crew | - | - | pending | - |\n"
-            .replace('\n', ending);
-        write(&root, "desk/trips/boat/task.md", &raw);
-        clock.advance(1);
-        let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
-        for expected in [
-            "trips/boat#book: delivered",
-            "receipt-42",
-            "check the result, then tick",
-            "trips/boat#tell: pending; nobody linked",
-            "0 done, nobody linked: #3 missing;",
-            "Check trips/boat#tell-crew",
-            "what this waited for has happened",
-            "waits for 2030-01-01",
-            "only you can tell whether its wait is over",
-        ] {
-            assert!(
-                seen.contains(expected),
-                "{ending:?}: missing {expected}: {seen}"
-            );
-        }
-        assert!(!seen.contains("coverage unknown"), "{seen}");
-        assert!(!seen.contains("some cards are unknown"), "{seen}");
-        ouro_daemon::heart::obligations::sweep(&arc, &root, T1430);
-        assert_eq!(
-            arc.get_record(ouro_arc::KIND_OBLIGATIONS, "boat")
-                .unwrap()
-                .unwrap()
-                .body,
-            ask
-        );
-        assert_eq!(
-            std::fs::read(root.join("desk/trips/boat/task.md")).unwrap(),
-            raw.as_bytes()
-        );
-        boards.push(
-            seen.lines()
-                .filter(|line| line.contains("trips/boat"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
+    write(&root, "desk/trips/boat/task.md", "---\nstatus: done\n---\n");
+    let kind = ouro_arc::KIND_OBLIGATIONS;
+    let owner = json!({"friendId": "friend-owner"});
+    let records = [
+        (
+            "asked",
+            json!({"status": "asked", "words": "book the boat", "keptBy": "trips/boat",
+                "steps": [{"step": "book", "done": null}], "origin": owner}),
+        ),
+        (
+            "overdue",
+            json!({"status": "pending", "content": "send the boat plan",
+                "dueAt": "2026-12-19T00:00:00Z", "origin": owner}),
+        ),
+        (
+            "told",
+            json!({"status": "pending", "content": "send the boat menu", "keptBy": "menu",
+                "origin": owner}),
+        ),
+        (
+            "closed",
+            json!({"status": "kept", "content": "send the boat photos",
+                "closedAt": "2026-04-01T00:00:00Z", "origin": owner}),
+        ),
+    ];
+    for (id, body) in &records {
+        arc.put_record(kind, id, body).unwrap();
     }
-    assert_eq!(boards[0], boards[1]);
-    assert_eq!(boards[1], boards[2]);
-    println!(
-        "Synthetic now board (identical for LF, CRLF, and LF again):\n{}",
-        boards[1]
-    );
-}
+    let delivered = json!({"id": "menu", "title": "Send menu", "prompt": "Send it.",
+        "schedule": "once", "one_shot": true, "enabled": false, "status": "completed"});
+    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "menu", &delivered)
+        .unwrap();
+    let april = json!({"status": "pending", "content": "write the boat article",
+        "createdAt": "2026-04-25T05:59:57Z"});
+    let inner = ouro_arc::KIND_OBLIGATIONS_INNER;
+    arc.put_record(inner, "april", &april).unwrap();
 
-#[test]
-fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    let clock = Arc::new(ManualClock::new(T1430));
-    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
-    let arc = d.arc_store().unwrap();
-    let card = |state: &str| {
-        write(
-            &root,
-            "desk/trips/boat/task.md",
-            &format!(
-                "---\nstatus: processing\n---\n## Steps\n\n\
-                 | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
-                 | book | - | - | {state} | receipt-42 |\n\
-                 | tell | book | - | pending | - |\n\
-                 | tell-crew | - | - | pending | - |\n\
-                 ## Other\n| missing | - | - | delivered | unrelated |\n"
-            ),
-        );
-    };
-    card("delivered");
-    let ask = json!({"status":"asked", "origin":{"friendId":"friend-owner"},
-        "words":"book the boat and tell Sam", "keptBy":"trips/boat",
-        "steps":[{"step":"book"}, {"step":"tell"}, {"step":"missing"}]});
-    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
-        .unwrap();
-    let mut watch = json!({"id":"crew", "title":"Check crew", "prompt":"Check trips/boat#tell-crew",
-        "schedule":"once", "status":ouro_arc::TASK_WATCHING, "enabled":true, "one_shot":true});
-    let generation = arc
-        .put_record(ouro_arc::KIND_SCHEDULED_TASKS, "crew", &watch)
-        .unwrap();
-    arc.put_record(
-        ouro_arc::KIND_JOB_MONITORS,
-        "crew",
-        &json!({
-            "job_id":"crew-job", "command":"wait", "cwd":"/", "wake_on":"exit",
-            "expires_at_ms":T1430 + 60 * MIN, "max_wakes":1, "done":false
-        }),
-    )
-    .unwrap();
-    let board = || {
-        clock.advance(1);
-        turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0])
-    };
-    let seen = board();
-    for expected in [
-        "trips/boat#book: delivered",
-        "receipt-42",
-        "check the result, then tick",
-        "trips/boat#tell: pending; nobody",
-        "0 done, nobody linked: #3 missing;",
-        "Check trips/boat#tell-crew",
-    ] {
-        assert!(seen.contains(expected), "missing {expected}: {seen}");
+    let model = Arc::new(Recording(Mutex::default()));
+    BackgroundScheduler::new(Arc::clone(&d), model, SchedulerConfig::default()).tick();
+    for (id, body) in &records {
+        let now = arc.get_record(kind, id).unwrap().unwrap().body;
+        assert_eq!(&now, body, "{id}");
     }
-    ouro_daemon::heart::obligations::sweep(&arc, &root, T1430);
-    let saved = arc
-        .get_record(ouro_arc::KIND_OBLIGATIONS, "boat")
-        .unwrap()
-        .unwrap();
-    assert_eq!(saved.body, ask);
+    let kept = arc.get_record(inner, "april").unwrap().unwrap().body;
+    assert_eq!(kept, april);
 
-    // The next turn reads the card again. Only a prompt naming this step covers it.
-    card("merged");
-    let task = json!({"id":"sam", "title":"Call Sam", "prompt":"Call Sam\nPromise-Step: boat#2",
-        "schedule":"once", "status":"active", "enabled":true, "one_shot":true,
-        "next_run_ms": T1430 + MIN});
-    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "sam", &task)
-        .unwrap();
-    let seen = board();
-    assert!(seen.contains("trips/boat#book: merged"), "{seen}");
-    assert!(!seen.contains("then tick"), "{seen}");
-    assert!(
-        seen.contains("trips/boat#tell: pending; task sam"),
-        "{seen}"
-    );
-    assert!(!seen.contains("trips/boat#tell: pending; nobody"), "{seen}");
-
-    // Pausing the card suppresses its idle warning, not the watch on this row.
-    write(
-        &root,
-        "desk/trips/boat/task.md",
-        "---\nstatus: paused\n---\n## Steps\n| Step | Depends on | Repo | State | Evidence |\n\
-         |---|---|---|---|---|\n| tell | - | - | pending | - |\n",
-    );
-    watch["prompt"] = json!("Call Sam\nPromise-Step: boat#2");
-    arc.cas_update(ouro_arc::KIND_SCHEDULED_TASKS, "crew", generation, &watch)
-        .unwrap();
-    let seen = board();
-    assert!(
-        seen.lines()
-            .any(|line| line.contains("trips/boat#tell: pending") && line.contains("watch crew")),
-        "{seen}"
-    );
-    assert!(!seen.contains("- on trips/boat"), "{seen}");
-
-    // A step on another card goes by that card, whichever of the two is paused.
-    let table = "## Steps\n| Step | Depends on | Repo | State | Evidence |\n\
-                 |---|---|---|---|---|\n| hire | - | - | pending | - |\n";
-    write(
-        &root,
-        "desk/trips/crew/task.md",
-        &format!("---\nstatus: processing\n---\n{table}"),
-    );
-    let ask = |on: &str, step: &str| {
-        json!({"status":"asked", "origin":{"friendId":"friend-owner"},
-            "words":"hire a crew", "keptBy":on,
-            "steps":[{"step":"hire", "keptBy":format!("{step}#hire")}]})
-    };
-    arc.put_record(
-        ouro_arc::KIND_OBLIGATIONS,
-        "hire",
-        &ask("trips/boat", "trips/crew"),
-    )
-    .unwrap();
-    write(
-        &root,
-        "desk/trips/rest/task.md",
-        &format!("---\nstatus: paused\n---\n{table}"),
-    );
-    arc.put_record(
-        ouro_arc::KIND_OBLIGATIONS,
-        "rest",
-        &ask("trips/crew", "trips/rest"),
-    )
-    .unwrap();
-    let seen = board();
-    assert!(
-        seen.contains("trips/crew#hire: pending; nobody linked"),
-        "{seen}"
-    );
-    assert!(seen.contains("trips/rest#hire: pending"), "{seen}");
-    assert!(
-        !seen.contains("trips/rest#hire: pending; nobody linked"),
-        "{seen}"
-    );
-    for (card, status) in [("crew", "processing"), ("rest", "paused")] {
-        let empty = format!("---\nstatus: {status}\n---\n");
-        write(&root, &format!("desk/trips/{card}/task.md"), &empty);
+    for (chat, trust) in [("cli:board", Trust::Family), ("chat-sam", Trust::Friend)] {
+        let seen = turn_context(&asked(&d, chat, trust, "hi")[0]);
+        assert!(!seen.contains("boat"), "{seen}");
     }
-    let seen = board();
-    assert!(seen.contains("paused; nobody linked: #1 hire;"), "{seen}");
-    assert!(seen.contains("0 done, paused: #1 hire;"), "{seen}");
+    let habit = habit_turn(&d, &Recording(Mutex::default()));
+    assert!(!habit.contains("boat"), "{habit}");
 }
 
 #[test]
@@ -1286,7 +773,7 @@ fn a_standing_watch_is_said_to_name_no_card_only_when_it_names_none() {
         ("Call Sam about trips/paused", true),
         ("Call Sam about trips/done.", true),
         ("Call Sam about trips/archived", true),
-        ("Call Sam\nPromise-Step: boat#1", true),
+        ("Call Sam\nPromise-Step: boat#1", false),
         ("Read desk/trips/_archive/open/task.md", true),
         ("Run cat \"${D:-~/desk}/trips/open/log\"", true),
         ("Keep an eye on trips/open… then rest", true),
@@ -1312,10 +799,6 @@ fn a_standing_watch_is_said_to_name_no_card_only_when_it_names_none() {
             let card = format!("desk/trips/{card}/task.md");
             write(&root, &card, &format!("---\nstatus: {status}\n---\n"));
         }
-        let ask = json!({"status":"asked", "origin":{"friendId":"friend-owner"},
-            "words":"tell Sam", "keptBy":"trips/paused", "steps":[{"step":"tell"}]});
-        arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
-            .unwrap();
         let watch = json!({"id":"crew", "title":"Crew", "prompt":prompt, "schedule":"once",
             "status":ouro_arc::TASK_WATCHING, "enabled":true, "one_shot":true});
         arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "crew", &watch)
@@ -1339,263 +822,8 @@ fn a_standing_watch_is_said_to_name_no_card_only_when_it_names_none() {
     }
 }
 
-/// On 2026-12-27, 13 of one agent's 30 open promises had a part whose wait was already over. Each
-/// still had something set, so none was listed as having nobody (#4074).
 #[test]
-fn a_part_whose_wait_is_over_says_so_while_a_watch_or_task_is_still_set() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    let clock = Arc::new(ManualClock::new(T1430));
-    let d = Daemon::open(&root).unwrap().with_clock(clock);
-    let arc = d.arc_store().unwrap();
-    let parts = [
-        (
-            "fix",
-            "tell them once a/tool#2 is out; waits for a/tool#2 to be released",
-        ),
-        ("resume", "waits for 2026-12-01"),
-        ("answer", "waits for a/tool#3"),
-        ("ship", "merged; waits for a/tool#6 to be released"),
-        ("ask-sam", "waits for Sam's answer about a/tool#3"),
-        ("paint", "waits for a/tool#3"),
-        ("sand", "waits for a/tool#3"),
-    ];
-    let row =
-        |(id, evidence): &(&str, &str)| format!("| {id} | - | - | in progress | {evidence} |\n");
-    write(
-        &root,
-        "desk/trips/boat/task.md",
-        &format!(
-            "---\nstatus: processing\n---\n## Steps\n\n\
-             | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n{}",
-            parts.iter().map(row).collect::<String>()
-        ),
-    );
-    let steps: Vec<_> = parts.iter().map(|(id, _)| json!({"step": id})).collect();
-    let ask = json!({"status":"asked", "origin":{"friendId":"friend-owner"},
-        "words":"fix the boat tool", "keptBy":"trips/boat", "steps":steps});
-    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
-        .unwrap();
-    for (id, step, status) in [
-        ("fix", 1, "active"),
-        ("answer", 3, "running"),
-        ("ship", 4, "active"),
-    ] {
-        let task = json!({"id":format!("see-{id}"), "title":"Look again",
-            "prompt":format!("Look\nPromise-Step: boat#{step}"), "schedule":"once", "status":status,
-            "enabled":true, "one_shot":true, "next_run_ms": T1430 + 1440 * MIN});
-        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, &format!("see-{id}"), &task)
-            .unwrap();
-    }
-    // Jobs handed off: one waits for an answer, one hasn't started.
-    for (id, step, status) in [
-        ("handoff-1", 6, ouro_arc::TASK_WATCHING),
-        ("handoff-2", 7, "active"),
-    ] {
-        let task = json!({"id":id, "title":"Paint", "status":status, "schedule":"once",
-            "prompt":format!("Paint it\nPromise-Step: boat#{step}"), "enabled":true,
-            "one_shot":true, "next_run_ms": T1430 + MIN});
-        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, id, &task)
-            .unwrap();
-    }
-    // What the hourly sweep last heard from GitHub.
-    let happened = |what: &str, ago: u64| json!({"Ok": {"what": what, "at_ms": T1430 - ago * MIN}});
-    let heard = json!({
-        "a/tool#2 to be released": happened("a/tool#2 was released in v3", 2 * 1440),
-        "a/tool#3 to close": happened("a/tool#3 closed", 60),
-        "a/tool#6 to be released": {"Ok": null},
-    });
-    write(&root, "state/waits.json", &heard.to_string());
-
-    let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
-    let part = |id: &str| {
-        let line = seen
-            .lines()
-            .find(|l| l.contains(&format!("trips/boat#{id}: ")));
-        line.unwrap_or_else(|| panic!("no {id}: {seen}"))
-            .to_string()
-    };
-    let over = "in progress; what this waited for has happened: ";
-    let fix = part("fix");
-    assert!(
-        fix.contains(&format!("{over}a/tool#2 was released in v3 2d ago")),
-        "{fix}"
-    );
-    assert!(fix.contains("; still set: task see-fix"), "{fix}");
-    let resume = part("resume");
-    assert!(
-        resume.contains(&format!("{over}2026-12-01 has begun")),
-        "{resume}"
-    );
-    let answer = part("answer");
-    assert!(
-        answer.contains(&format!("{over}a/tool#3 closed 1h ago")),
-        "{answer}"
-    );
-    // Its task is already at work, so the board doesn't ask for the same work again.
-    assert!(
-        answer.contains(". On it: task see-answer. Check"),
-        "{answer}"
-    );
-    assert!(!answer.contains("still set"), "{answer}");
-    for (id, job) in [("paint", "handoff-1"), ("sand", "handoff-2")] {
-        let line = part(id);
-        assert!(
-            line.contains(&format!(". On it: job {job}. Check")),
-            "{line}"
-        );
-        assert!(!line.contains("update the row"), "{line}");
-    }
-    // Merged, but the release that holds it isn't out.
-    let ship = part("ship");
-    assert!(!ship.contains("has happened"), "{ship}");
-    assert!(!ship.contains("not checked yet"), "{ship}");
-    assert!(
-        ship.contains("; waits for a/tool#6 to be released"),
-        "{ship}"
-    );
-    assert!(ship.contains("in progress; task see-ship"), "{ship}");
-    // Only the agent can judge this one.
-    let sam = part("ask-sam");
-    assert!(sam.contains("in progress; nobody linked"), "{sam}");
-    assert!(
-        sam.contains("; only you can tell whether its wait is over"),
-        "{sam}"
-    );
-    // It only shows.
-    let saved = arc.get_record(ouro_arc::KIND_OBLIGATIONS, "boat");
-    assert_eq!(saved.unwrap().unwrap().body, ask);
-}
-
-/// Finished work was closed as kept while the person had never heard. A close names the message that
-/// told them; without one it still closes, and the board says so.
-#[test]
-fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    let clock = Arc::new(ManualClock::new(T1430));
-    let d = Daemon::open(&root)
-        .unwrap()
-        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
-    inbound(&d, "E1", OWNER_CHAT, OWNER, None, "look into gateways too");
-    inbound(&d, "E2", "chat-sam", SAM, None, "hi");
-    let arc = Arc::new(d.arc_store().unwrap());
-    let tools = ouro_daemon::MemoryTools::new(
-        root.clone(),
-        Arc::clone(&arc),
-        Arc::clone(&clock) as Arc<dyn Clock>,
-        Arc::new(ouro_core::redact::SecretRedactor::new()),
-    );
-    let track = |input: serde_json::Value| {
-        let call = ouro_core::ToolCall {
-            id: "c".into(),
-            name: "track_promise".into(),
-            input,
-        };
-        let ctx = ouro_core::ToolContext {
-            bundle_id: "agent".into(),
-            session_id: "imessage:x".into(),
-            trust: ouro_core::Trust::Family,
-            approved: false,
-            subagent_depth: 0,
-            action_key: None,
-        };
-        let out = ouro_core::ToolExecutor::execute(&tools, &call, &ctx);
-        assert!(!out.is_error, "{}", out.content);
-        serde_json::from_str::<serde_json::Value>(&out.content).unwrap()
-    };
-    let model = Recording(Mutex::new(Vec::new()));
-    let board = |chat: &str, friend: &str| {
-        clock.advance(60_000);
-        let mut req = TurnRequest::new(&format!("imessage:{chat}"), "hi");
-        req.transport = Some("imessage".into());
-        req.friend_id = Some(friend.into());
-        d.run_turn(&req, &model).unwrap();
-        turn_context(&model.0.lock().unwrap().pop().unwrap())
-    };
-    let send = |key: &str, chat: &str, text: &str| {
-        clock.advance(60_000);
-        delivered(&d, key, chat, text);
-    };
-    send("early", OWNER_CHAT, "on it");
-    clock.advance(60_000);
-    let open = || {
-        track(
-            json!({"action": "open", "friend": "Pat", "words": "look into gateways too",
-                     "steps": ["research gateways"]}),
-        )["id"]
-            .clone()
-    };
-    let close = |id: &serde_json::Value, told: serde_json::Value| {
-        track(json!({"action": "close", "id": id, "outcome": "kept", "told": told}))["told"].clone()
-    };
-    let id = open();
-    let nothing = close(&id, json!(null));
-    assert!(
-        nothing["next"]
-            .as_str()
-            .unwrap()
-            .contains("nothing was sent to Pat since"),
-        "{nothing}"
-    );
-    let line = format!(
-        "- done, not told: Pat, \"look into gateways too\"; closed with steps left: research \
-         gateways; tell them, then `close` it with `told` [{}]",
-        id.as_str().unwrap()
-    );
-    let seen = board(OWNER_CHAT, "friend-owner");
-    assert_eq!(seen.matches(&line).count(), 1, "{seen}");
-    assert!(!board("chat-sam", "friend-sam").contains("not told"));
-
-    // Too early, to someone else, or nothing at all: it stays closed, and says why.
-    send("film", OWNER_CHAT, "here's the film");
-    send("sams", "chat-sam", "gateways are done");
-    for key in ["early", "sams", "nope"] {
-        let refused = close(&id, json!(key));
-        assert!(
-            refused["next"].as_str().unwrap().starts_with(&format!(
-                "`{key}` is not a message sent to Pat since this promise"
-            )),
-            "{refused}"
-        );
-        assert_eq!(
-            refused["last_sent"],
-            json!({"id": "film", "text": "here's the film"})
-        );
-    }
-    assert!(board(OWNER_CHAT, "friend-owner").contains(&line));
-
-    // Naming one puts it beside their words, and takes it off the board for good.
-    let named = close(&id, json!("film"));
-    assert_eq!(
-        (
-            &named["they_asked"],
-            &named["you_sent"],
-            &named["steps_left"]
-        ),
-        (
-            &json!("look into gateways too"),
-            &json!("here's the film"),
-            &json!(["research gateways"])
-        )
-    );
-    assert_eq!(close(&id, json!(null)), json!(null));
-    assert!(!board(OWNER_CHAT, "friend-owner").contains("not told"));
-
-    // The last step closes the same way, and none may be needed.
-    let id = open();
-    let last = track(
-        json!({"action": "step", "id": id, "step": "research gateways",
-                            "note": "read four"}),
-    );
-    assert_eq!(last["status"], "kept", "{last}");
-    assert!(board(OWNER_CHAT, "friend-owner").contains("not told"));
-    close(&id, json!("not needed"));
-    assert!(!board(OWNER_CHAT, "friend-owner").contains("not told"));
-}
-
-#[test]
-fn the_full_board_finds_idle_cards_without_asks_and_skips_paused_and_live_work() {
+fn the_full_board_finds_idle_cards_and_skips_paused_and_live_work() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     for (slug, status) in [
@@ -1696,69 +924,24 @@ fn idle_cards_are_oldest_first_with_one_count_for_the_rest() {
     let d = Daemon::open(&root)
         .unwrap()
         .with_clock(Arc::new(ManualClock::new(T1430)));
-    let arc = d.arc_store().unwrap();
     write(
         &root,
         "desk/site/held/task.md",
         "---\nstatus: paused\n---\n",
     );
-    for slug in ["held", "page-5"] {
-        let ask = json!({"status": "asked", "words": "draw it", "keptBy": format!("site/{slug}"),
-            "steps": [{"step": "draw"}],
-            "createdAt": "2026-12-20T10:00:00Z", "origin": {"friendId": "friend-owner"}});
-        arc.put_record(ouro_arc::KIND_OBLIGATIONS, slug, &ask)
-            .unwrap();
-    }
     let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    assert!(!seen.contains("site/held"), "{seen}");
     assert!(
-        seen.contains("paused; left: #1 draw; on site/held [held]"),
+        seen.contains("site/page-6 (updated 13h ago); site/page-5 (updated 12h ago); site/page-4 (updated 11h ago); site/page-3 (updated 10h ago); 2 more"),
         "{seen}"
     );
-    assert_eq!(seen.matches("site/held").count(), 1, "{seen}");
-    assert_eq!(seen.matches("site/page-5").count(), 2, "{seen}");
-    assert!(
-        seen.contains("site/page-6 (updated 13h ago); site/page-5 (updated 12h ago); site/page-4 (updated 11h ago); site/page-3 (updated 10h ago); site/page-2 (updated 9h ago); 1 more"),
-        "{seen}"
-    );
-    assert!(!seen.contains("site/page-1"));
+    assert!(!seen.contains("site/page-2"));
 }
 
+/// Every way work shows on a card, and each way it stops: a session's lookups or brief, the task or
+/// watch that names the card or its session, and the turn running on it.
 #[test]
-fn a_task_from_before_the_only_ask_still_wakes_its_card() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    write(
-        &root,
-        "desk/site/poster/task.md",
-        "---\nstatus: processing\n---\n",
-    );
-    let clock = Arc::new(ManualClock::new(T1430));
-    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
-    asked(&d, "artist", Trust::Family, "Draw site/poster.");
-    let arc = d.arc_store().unwrap();
-    let task = json!({"id": "later", "title": "Check the print", "prompt": "Is it ready?",
-        "schedule": "once", "status": "active", "enabled": true, "one_shot": true,
-        "created_at_ms": T1430, "created_by_session": "artist", "next_run_ms": T1430 + 90 * MIN});
-    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "later", &task)
-        .unwrap();
-    clock.advance(30 * MIN);
-    let ask = json!({"status": "asked", "words": "print it", "keptBy": "site/poster",
-        "createdAt": "2026-12-20T15:00:00Z", "origin": {"friendId": "friend-owner"}});
-    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "print", &ask)
-        .unwrap();
-    let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
-    assert!(
-        seen.contains("- on site/poster (\"Check the print\" wakes me in 1h)"),
-        "{seen}"
-    );
-    assert!(!seen.contains("nothing I can see"), "{seen}");
-}
-
-/// A film's pictures were stopped and nothing was going to start them again. The board said the
-/// film's card "is doing it", because one session of three was still being watched, and the person
-/// had to ask. A card now says what is live on it, and which sessions ended with nobody waiting.
-#[test]
-fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
+fn a_card_is_idle_only_while_nothing_live_is_on_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let clock = Arc::new(ManualClock::new(T1430));
@@ -1766,601 +949,63 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
         .unwrap()
         .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
     let arc = d.arc_store().unwrap();
-    for (id, card) in [("film", "site/film"), ("launch", "site/launch")] {
+    for card in ["site/film", "site/launch"] {
         write(
             &root,
             &format!("desk/{card}/task.md"),
             "---\nstatus: processing\n---\n",
         );
-        let ask = json!({"status": "asked", "words": format!("do the {id}"), "keptBy": card,
-            "steps": [{"step": "finish", "done": null}], "createdAt": "2026-12-20T10:00:00Z",
-            "origin": {"friendId": "friend-owner"}});
-        arc.put_record(ouro_arc::KIND_OBLIGATIONS, id, &ask)
-            .unwrap();
     }
-    // Two sessions worked on a card their lookups found, and one on the card its brief named.
-    let lookup =
-        |card: &str| format!("[harness: now] your open card {card} (Film) already says this");
-    for (session, shown) in [
-        ("look", lookup("site/film")),
-        ("other", lookup("site/elsewhere")),
-        (
-            "posters",
-            "You are the lane for card site/launch.".to_string(),
-        ),
-    ] {
-        let key = format!("{session}-1");
-        let payload = json!({"session": session, "message": "carry on"});
-        let event = InboundEvent {
-            transport: "cli",
-            idempotency_key: &key,
-            payload: &payload,
-        };
-        arc.record_inbound(&event, clock.now_ms()).unwrap();
-        arc.begin_turn(&key, 3, clock.now_ms()).unwrap();
-        arc.complete_turn(&key).unwrap();
-        write(
-            &root,
-            &format!("state/sessions/{session}.history.json"),
-            &json!([
-                {"role": "user", "content": [{"type": "text", "text": shown}]},
-                {"role": "assistant", "content": [{"type": "text", "text": "NO_REPLY"}]},
-            ])
-            .to_string(),
-        );
-    }
+    asked(&d, "look", Trust::Family, "Card site/film: cut it.");
     let put = |kind: &str, id: &str, body: serde_json::Value| match arc.get_record(kind, id) {
         Ok(Some(was)) => drop(arc.cas_update(kind, id, was.generation, &body).unwrap()),
         _ => drop(arc.put_record(kind, id, &body).unwrap()),
     };
-    let task = |id: &str, title: &str, prompt: &str, status: &str, next: Option<u64>| {
-        let task = json!({"id": id, "title": title, "prompt": prompt, "schedule": "once",
-            "next_run_ms": next, "last_run_ms": null, "enabled": true, "one_shot": true,
-            "status": status});
+    let task = |id: &str, prompt: &str, status: &str| {
+        let task = json!({"id": id, "title": "Look again", "prompt": prompt, "schedule": "once",
+            "next_run_ms": u64::MAX / 4, "enabled": true, "one_shot": true, "status": status});
         put("scheduled_tasks", id, task);
     };
-    let watch = |id: &str, prompt: &str, done: bool| {
-        task(id, "Monitor job-1", prompt, ouro_arc::TASK_WATCHING, None);
+    let watch = |prompt: &str, done: bool| {
+        task("w-1", prompt, ouro_arc::TASK_WATCHING);
         let monitor = json!({"job_id": "job-1", "command": "wait", "cwd": "/", "wake_on": "exit",
             "expires_at_ms": u64::MAX / 4, "max_wakes": 1, "done": done});
-        put(ouro_arc::KIND_JOB_MONITORS, id, monitor);
+        put(ouro_arc::KIND_JOB_MONITORS, "w-1", monitor);
     };
-    let model = Recording(Mutex::new(Vec::new()));
-    let board = |trust: Trust| {
-        clock.advance(60 * MIN);
-        let mut req = TurnRequest::new(&format!("imessage:{OWNER_CHAT}"), "hi");
-        req.transport = Some("imessage".into());
-        req.friend_id = Some("friend-owner".into());
-        req.trust = trust;
-        d.run_turn(&req, &model).unwrap();
-        turn_context(&model.0.lock().unwrap().pop().unwrap())
+    let idle = || {
+        clock.advance(MIN);
+        let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+        ["site/film", "site/launch"].map(|card| seen.contains(&format!("{card} (last update")))
     };
-    let idle = "- nothing I can see is set to wake me for these, and no session or task on this machine is running on them (a lane elsewhere shows only once a watch names its card, so look before starting one): ";
 
-    // A card's name inside a longer one, and a watch that is over, are not work on it.
-    task(
-        "t-2",
-        "Later",
-        "Card site/film-2.",
-        "active",
-        Some(T1430 + 600 * MIN),
-    );
-    let seen = board(Trust::Family);
-    assert!(
-        seen.contains("0 done, nobody linked: #1 finish; on site/film [film]"),
-        "{seen}"
-    );
-    let line = format!(
-        "{idle}site/film (last update unknown; ended, and no watch or task names them: look 1h ago, without a word); site/launch (last update unknown; ended, and no watch or task names them: posters 1h ago, without a word)"
-    );
-    assert!(seen.contains(&line), "{seen}");
+    // A card's name inside a longer one is not work on it, nor is a session that has ended.
+    task("t-1", "Card site/film-2.", "active");
+    assert_eq!(idle(), [true, true]);
+    task("t-1", "Card site/launch.", "active");
+    assert_eq!(idle(), [true, false]);
+    task("t-1", "Card site/launch.", "completed");
+    watch("The script is out. Read card site/film.", false);
+    assert_eq!(idle(), [false, true]);
+    watch("The script is out. Read card site/film.", true);
+    assert_eq!(idle(), [true, true]);
+    // A task that names the session counts for the session's card.
+    task("t-1", "Is look done?", "active");
+    assert_eq!(idle(), [false, true]);
+    task("t-1", "Is look done?", "completed");
 
-    // The script is watched, and the pictures still wait on nobody.
-    watch(
-        "w-1",
-        "The script session ended. Read card site/film.",
-        false,
-    );
-    task(
-        "t-1",
-        "Ring the venue",
-        "Card site/launch.",
-        "active",
-        Some(T1430 + 300 * MIN),
-    );
-    let seen = board(Trust::Family);
-    for line in [
-        "- on site/film (\"The script session ended. Read card site/film.\" wakes me; ended, and no watch or task names them: look 2h ago, without a word)",
-        "- on site/launch (\"Ring the venue\" wakes me in 3h; ended, and no watch or task names them: posters 2h ago, without a word)",
-    ] {
-        assert!(seen.contains(line), "{seen}");
-    }
-    assert!(!seen.contains(idle), "{seen}");
-
-    // Once something waits on them, only that shows; what runs, runs.
-    watch("w-1", "Session look ended. Read card site/film.", false);
-    task(
-        "t-1",
-        "Ring the venue",
-        "Card site/launch.",
-        "running",
-        None,
-    );
-    let seen = board(Trust::Family);
-    assert!(!seen.contains("look 3h ago"), "{seen}");
-    assert!(
-        seen.contains("- on site/launch (Ring the venue is running; ended"),
-        "{seen}"
-    );
-
-    // Someone below Family hears what they asked, not what the other sessions are.
-    let seen = board(Trust::Friend);
-    assert!(
-        seen.contains("on site/film [film]") && !seen.contains("- on site/"),
-        "{seen}"
-    );
-    watch("w-1", "Session look ended. Read card site/film.", true);
-    assert!(board(Trust::Family).contains(&format!("{idle}site/film (last update unknown; ended")));
-
-    // A session's own watch counts for its card though it names neither.
-    let mut own = json!({"id": "t-1", "title": "Check the render", "prompt": "Is it done?",
-        "schedule": "once", "next_run_ms": u64::MAX / 4, "last_run_ms": null, "enabled": true,
-        "one_shot": true, "status": "active", "created_by_session": "look"});
-    put("scheduled_tasks", "t-1", own.clone());
-    let seen = board(Trust::Family);
-    assert!(
-        seen.contains("- on site/film (\"Check the render\" wakes me in "),
-        "{seen}"
-    );
-    assert!(!seen.contains("them: look"), "{seen}");
-    own["enabled"] = json!(false);
-    put("scheduled_tasks", "t-1", own);
-
-    // One that sent its answer and rested did say something.
-    let sent = json!([
-        {"role": "user", "content": [{"type": "text", "text": lookup("site/film")}]},
-        {"role": "user", "content": [{"type": "text", "text": "carry on"}]},
-        {"role": "assistant", "content": [
-            {"type": "tool_use", "id": "1", "name": "send_message", "input": {"text": "Done"}}]},
-        {"role": "assistant", "content": [
-            {"type": "tool_use", "id": "2", "name": "rest", "input": {"reason": "sent it"}}]},
-    ]);
-    write(&root, "state/sessions/look.history.json", &sent.to_string());
-    assert!(board(Trust::Family).contains("names them: look 7h ago)"));
-
-    // One that runs shows from its first step, though it began before the ask and has no history.
     let (model, started, release) = drafting();
     std::thread::scope(|s| {
         let turn = s.spawn(|| {
-            let mut req = TurnRequest::new(
-                "props",
-                "Card site/launch: make the props.\nPromise-Step: launch#1",
-            );
+            let mut req = TurnRequest::new("props", "Card site/launch: make the props.");
             req.trust = Trust::Family;
             d.run_turn(&req, &model)
         });
         started.recv_timeout(Duration::from_secs(30)).unwrap();
-        // A request journaled behind the same session lock hasn't started.
-        let payload =
-            json!({"session":"props", "trust":"family", "message":"Promise-Step: film#1"});
-        let queued = InboundEvent {
-            transport: "cli",
-            idempotency_key: "queued",
-            payload: &payload,
-        };
-        arc.record_inbound(&queued, clock.now_ms()).unwrap();
-        arc.begin_turn("queued", 3, clock.now_ms()).unwrap();
-        let seen = board(Trust::Family);
-        arc.complete_turn("queued").unwrap();
+        assert_eq!(idle(), [true, false]);
         release.send(()).unwrap();
         turn.join().unwrap().unwrap();
-        let own = turn_context(&model.seen.lock().unwrap()[0]);
-        println!("WORKER\n{own}\nOBSERVER\n{seen}");
-        assert!(
-            own.contains("session props: #1 finish; on site/launch [launch]"),
-            "{own}"
-        );
-        assert!(
-            seen.contains("- on site/launch (props is running"),
-            "{seen}"
-        );
-        assert!(
-            seen.contains("session props: #1 finish; on site/launch [launch]"),
-            "{seen}"
-        );
-        assert!(
-            seen.contains("nobody linked: #1 finish; on site/film [film]"),
-            "{seen}"
-        );
     });
-    assert!(board(Trust::Family).contains("nobody linked: #1 finish; on site/launch [launch]"));
-}
-
-/// A person should not have to ask which part of their request fell through.
-#[test]
-fn the_first_turn_names_the_step_nobody_has_even_on_a_busy_card() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    write(
-        &root,
-        "desk/show/open-day/task.md",
-        "---\nstatus: processing\n---\n",
-    );
-    let clock = Arc::new(ManualClock::new(T1430));
-    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
-    let arc = d.arc_store().unwrap();
-    for (id, words, steps) in [
-        (
-            "prints",
-            "Check the front and back proofs",
-            ["check proof", "check proof"],
-        ),
-        (
-            "doors",
-            "Check the poster proof and book the hall",
-            ["check proof", "book the hall"],
-        ),
-    ] {
-        let steps: Vec<_> = steps
-            .iter()
-            .map(|s| json!({"step": s, "done": null}))
-            .collect();
-        let ask = json!({"status": "asked", "words": words, "keptBy": "show/open-day",
-            "steps": steps, "createdAt": "2026-12-20T10:00:00Z",
-            "origin": {"friendId": "friend-owner"}});
-        arc.put_record(ouro_arc::KIND_OBLIGATIONS, id, &ask)
-            .unwrap();
-    }
-    let watch = json!({"id": "back", "title": "Monitor print", "schedule": "once",
-        "prompt": "Check the back proof on show/open-day.\nPromise-Step: prints#2",
-        "enabled": true, "one_shot": true, "status": ouro_arc::TASK_WATCHING});
-    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "back", &watch)
-        .unwrap();
-    let monitor = json!({"job_id": "print", "command": "wait", "cwd": "/", "wake_on": "exit",
-        "expires_at_ms": T1430 + MIN, "max_wakes": 1});
-    arc.put_record(ouro_arc::KIND_JOB_MONITORS, "back", &monitor)
-        .unwrap();
-    let task = json!({"id": "lights", "title": "Check the lights", "schedule": "once",
-        "prompt": "Read show/open-day. Don't do Promise-Step: doors#1\nPromise-Step: doors#20",
-        "enabled": true, "one_shot": true, "status": "running"});
-    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "lights", &task)
-        .unwrap();
-    let board =
-        |session| turn_context(&asked(&d, session, Trust::Family, "What still needs doing?")[0]);
-    let restricted = || {
-        let mut req = TurnRequest::new("imessage:chat-owner", "hi");
-        req.friend_id = Some("friend-owner".into());
-        req.transport = Some("imessage".into());
-        req.trust = Trust::Friend;
-        let model = Recording(Mutex::default());
-        d.run_turn(&req, &model).unwrap();
-        turn_context(&model.0.lock().unwrap()[0])
-    };
-    let first = board("cli:reader");
-    let direct = restricted();
-    clock.advance(MIN);
-    let expired = board("cli:later");
-    println!("FIRST\n{first}\nDIRECT\n{direct}\nEXPIRED\n{expired}");
-    let finish = |fields: serde_json::Value| {
-        let mut input = json!({"action": "step", "id": "prints", "note": "Back approved"});
-        input
-            .as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        call(&d, "finisher", "track_promise", input)
-    };
-    let ambiguous = finish(json!({"step":"check proof"}));
-    let left = arc
-        .get_record(ouro_arc::KIND_OBLIGATIONS, "prints")
-        .unwrap()
-        .unwrap();
-    println!("LABEL ONLY\n{ambiguous}\n{}", left.body["steps"]);
-    assert!(
-        first.contains("nobody linked: #1 check proof; watch back: #2 check proof"),
-        "{first}"
-    );
-    assert!(
-        first.contains("nobody linked: #1 check proof; #2 book the hall"),
-        "{first}"
-    );
-    assert!(
-        first.contains("track_promise") && first.contains("step_number"),
-        "{first}"
-    );
-    assert!(first.contains("Check the lights is running"), "{first}");
-    assert!(
-        direct.contains("left: check proof; check proof"),
-        "{direct}"
-    );
-    assert!(
-        !direct.contains("Promise-Step")
-            && !direct.contains("watch back")
-            && !direct.contains("nobody linked"),
-        "{direct}"
-    );
-    assert!(
-        expired
-            .contains("nobody linked: #1 check proof; #2 check proof; on show/open-day [prints]"),
-        "{expired}"
-    );
-    assert!(!expired.contains("watch back"), "{expired}");
-    assert!(
-        ambiguous.as_str().unwrap().contains("step_number"),
-        "{ambiguous}"
-    );
-    assert!(
-        left.body["steps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|s| s["done"].is_null())
-    );
-    for invalid in [
-        json!({"step_number": 0}),
-        json!({"step_number": 3}),
-        json!({"step_number": 2, "step": "book the hall"}),
-    ] {
-        assert!(finish(invalid).is_string());
-    }
-    let proof = first
-        .lines()
-        .find(|line| line.contains("watch back:"))
-        .unwrap();
-    let (text, id) = proof.rsplit_once(" [").unwrap();
-    let number: usize = text
-        .rsplit_once('#')
-        .unwrap()
-        .1
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let tick = finish(json!({"id":id.trim_end_matches(']'), "step_number":number}));
-    let after = board("cli:after");
-    println!("FINISHED\n{tick}\nAFTER\n{after}");
-    assert_eq!(tick["step_number"], 2);
-    assert_eq!(tick["left"], 1);
-    assert!(
-        after.contains("1 done, nobody linked: #1 check proof (no row show/open-day#check-proof); on show/open-day [prints]"),
-        "{after}"
-    );
-    assert!(finish(json!({"step_number":2})).is_string());
-    assert!(finish(json!({"step":"check proof"})).is_string());
-    assert_eq!(finish(json!({"step_number":1}))["status"], "kept");
-}
-
-#[test]
-fn a_reminder_can_cover_one_step_but_delivery_does_not_finish_the_ask() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    let clock = Arc::new(ManualClock::new(T1430));
-    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
-    let arc = d.arc_store().unwrap();
-    let words = "Send the menu and order lunch";
-    inbound(&d, "lunch", OWNER_CHAT, OWNER, None, words);
-    let track = |input| call(&d, "planner", "track_promise", input);
-    let opened = track(
-        json!({"action":"open", "friend":"Pat", "words":words, "steps":["send menu","order lunch"]}),
-    );
-    let id = opened["id"].as_str().unwrap();
-    let board = || {
-        clock.advance(1);
-        turn_context(&asked(&d, "cli:reader", Trust::Family, "hi")[0])
-    };
-    let task = json!({"id":"menu", "title":"Send menu", "prompt":format!("Send menu.\nPromise-Step: {id}#1"),
-        "schedule":"once", "one_shot":true, "enabled":true, "status":"active", "next_run_ms":T1430+MIN,
-        "target_sense":"imessage", "target_conversation_id":OWNER_CHAT});
-    let kind = ouro_arc::KIND_SCHEDULED_TASKS;
-    arc.put_record(kind, "menu", &task).unwrap();
-    assert!(board().contains(
-        "nobody linked: #2 order lunch; task menu: #1 send menu; no card or task for the whole ask"
-    ));
-    let link = || track(json!({"action":"link","id":id,"kept_by":"menu"}));
-    assert_eq!(link()["linked"], id);
-    let update = |enabled, status: &str| {
-        let mut row = arc.get_record(kind, "menu").unwrap().unwrap();
-        row.body["enabled"] = json!(enabled);
-        row.body["status"] = json!(status);
-        arc.cas_update(kind, "menu", row.generation, &row.body)
-            .unwrap();
-    };
-    update(false, "active");
-    assert!(board().contains("paused; left: #1 send menu; #2 order lunch"));
-    update(false, "completed");
-    ouro_daemon::heart::obligations::sweep(&arc, &root, T1430);
-    assert_eq!(link()["linked"], id);
-    let delivered = board();
-    assert!(
-        delivered
-            .contains("nobody linked: #1 send menu; #2 order lunch; scheduled task menu delivered"),
-        "{delivered}"
-    );
-    let mut direct = TurnRequest::new("imessage:chat-owner", "hi");
-    direct.friend_id = Some("friend-owner".into());
-    direct.transport = Some("imessage".into());
-    direct.trust = Trust::Friend;
-    let model = Recording(Mutex::default());
-    d.run_turn(&direct, &model).unwrap();
-    let personal = turn_context(&model.0.lock().unwrap()[0]);
-    assert!(
-        personal.contains("left: send menu; order lunch; on menu")
-            && !personal.contains("delivered"),
-        "{personal}"
-    );
-    let first = track(json!({"action":"step", "id":id, "step_number":1, "note":"Menu sent"}));
-    assert_eq!(first["left"], 1);
-    assert!(board().contains("1 done, nobody linked: #2 order lunch"));
-    arc.put_record(ouro_arc::KIND_JOB_MONITORS, "broken", &json!({}))
-        .unwrap();
-    let unknown = board();
-    assert!(
-        unknown.contains("coverage unknown: #2 order lunch") && !unknown.contains("nobody linked"),
-        "{unknown}"
-    );
-}
-
-/// A step's words were met with less than the person had since been told to expect (#4693).
-#[test]
-fn a_step_they_were_told_about_stays_open_until_that_is_compared() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    let clock = Arc::new(ManualClock::new(T1430));
-    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
-    let words = "find a way to share photos and tidy the garage";
-    inbound(&d, "ask", OWNER_CHAT, OWNER, None, words);
-    inbound(&d, "sam", "chat-sam", SAM, None, "hi");
-    let send = |key: &str, chat: &str, text: &str| {
-        clock.advance(MIN);
-        delivered(&d, key, chat, text);
-    };
-    send("before", OWNER_CHAT, "photos are fun");
-    clock.advance(MIN);
-    let track = |input| call(&d, "planner", "track_promise", input);
-    let opened = track(json!({"action":"open", "friend":"Pat", "words":words,
-        "steps":["a way to share photos","tidy the garage","tell Pat"]}));
-    let id = opened["id"].as_str().unwrap();
-    let promised = "you'll get your own Photos album on the new screen";
-    send("album", OWNER_CHAT, promised);
-    send("other", OWNER_CHAT, "bins go out on tuesday");
-    send("sams", "chat-sam", "photos of the fair are in");
-    let step_in = |session: &str, n: u8| {
-        let input = json!({"action":"step", "id":id, "step_number":n, "note":"I can email them"});
-        call(&d, session, "track_promise", input)
-    };
-    let step = |n: u8| step_in("planner", n);
-
-    let held = step(1);
-    assert_eq!(held["still_open"], "a way to share photos", "{held}");
-    let told = held["you_told_them"].as_array().unwrap();
-    assert_eq!(told.len(), 1, "{held}");
-    assert_eq!(told[0]["text"], promised);
-    assert!(held["next"].as_str().unwrap().contains("told Pat"));
-
-    // What was said after that comparison, and another session's note, haven't been compared.
-    let texts = |held: &serde_json::Value| -> Vec<String> {
-        let told = held["you_told_them"].as_array().unwrap().iter();
-        told.map(|m| m["text"].as_str().unwrap().into()).collect()
-    };
-    let less = "i can email you a photo for now, the album is still coming";
-    send("less", OWNER_CHAT, less);
-    assert_eq!(texts(&step(1)), [promised, less]);
-    assert_eq!(texts(&step_in("later", 1)), [promised, less]);
-    // Older messages closer to the step's words don't hide the new ones.
-    for n in 1..=5 {
-        send(&format!("near-{n}"), OWNER_CHAT, "a way to share photos");
-    }
-    step_in("later", 1);
-    send("frame", OWNER_CHAT, "a frame for your photos too");
-    send("newest", OWNER_CHAT, "photos next week");
-    let held = texts(&step_in("later", 1));
-    assert_eq!(held.len(), 5);
-    assert_eq!(
-        held[3..],
-        ["a frame for your photos too", "photos next week"]
-    );
-    assert_eq!(step_in("later", 1)["left"], 2);
-    assert_eq!(step(2)["left"], 1, "nothing was said about the garage");
-
-    // The last step closes the promise, so it is compared too.
-    let told_all = "i'll tell you when it's all done";
-    send("all", OWNER_CHAT, told_all);
-    assert_eq!(texts(&step(3)), [told_all]);
-    assert_eq!(step(3)["status"], "kept");
-}
-
-/// The agent may leave a held step open for good, so that reply has to give the rows too.
-#[test]
-fn a_step_left_open_to_compare_still_gets_its_asks_parts_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    write(
-        &root,
-        "desk/site/launch/task.md",
-        "---\nstatus: processing\n---\n\n## Steps\n\n\
-         | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
-         | book-room | - | - | pending | - |\n",
-    );
-    let clock = Arc::new(ManualClock::new(T1430));
-    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
-    inbound(&d, "ask", OWNER_CHAT, OWNER, None, "hi");
-    let kind = ouro_arc::KIND_OBLIGATIONS;
-    let ask = json!({"status":"asked", "words":"share photos and tidy up", "keptBy":"site/launch",
-        "steps":[{"step":"share photos"}, {"step":"tidy the garage"}],
-        "createdAt":"2026-07-01T10:00:00Z", "origin":{"friendId":"friend-owner"}});
-    let arc = d.arc_store().unwrap();
-    arc.put_record(kind, "older", &ask).unwrap();
-    clock.advance(MIN);
-    delivered(&d, "album", OWNER_CHAT, "you'll get your own Photos album");
-
-    let input = json!({"action":"step", "id":"older", "step_number":1, "note":"I can email them"});
-    let held = call(&d, "planner", "track_promise", input);
-    assert_eq!(held["still_open"], "share photos", "{held}");
-    assert_eq!(held["card_updates"].as_array().unwrap().len(), 2, "{held}");
-    let next = held["next"].as_str().unwrap();
-    assert!(next.starts_with("not ticked yet"), "{next}");
-    let saved = arc.get_record(kind, "older").unwrap().unwrap().body;
-    assert_eq!(saved["steps"][0]["keptBy"], "site/launch#share-photos");
-    assert_eq!(saved["steps"][1]["keptBy"], "site/launch#tidy-the-garage");
-}
-
-#[test]
-fn a_busy_board_keeps_every_gap_on_its_asks_line() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    write(
-        &root,
-        "desk/show/open-day/task.md",
-        "---\nstatus: processing\n---\n",
-    );
-    let clock = Arc::new(ManualClock::new(T1430));
-    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
-    let arc = d.arc_store().unwrap();
-    let mut prompt = String::from("Read show/open-day.");
-    for n in 1..=24 {
-        let ask = json!({"status": "asked", "words": format!("Prepare room {n}"), "keptBy": "show/open-day",
-            "steps": [{"step":"paint"}, {"step":"clean"}, {"step":"inspect"}],
-            "createdAt": "2026-12-20T10:00:00Z", "origin": {"friendId": "friend-owner"}});
-        arc.put_record(ouro_arc::KIND_OBLIGATIONS, &format!("room-{n}"), &ask)
-            .unwrap();
-        prompt.push_str(&format!(
-            "\nPromise-Step: room-{n}#1\nPromise-Step: room-{n}#3"
-        ));
-    }
-    let task = json!({"id":"crew", "title":"Painting and inspection", "prompt":prompt,
-        "schedule":"once", "enabled":true, "one_shot":true, "status":"active", "next_run_ms":T1430+MIN});
-    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "crew", &task)
-        .unwrap();
-    let seen = turn_context(&asked(&d, "cli:reader", Trust::Family, "hi")[0]);
-    println!("BUSY\n{seen}");
-    assert_eq!(
-        seen.matches("nobody linked: #2 clean").count(),
-        24,
-        "{seen}"
-    );
-    // The steps with work on them are counted, and one call says what that work is.
-    assert_eq!(seen.matches(", 2 covered; on ").count(), 24, "{seen}");
-    clock.advance(1);
-    let all = asked(
-        &d,
-        "cli:reader",
-        Trust::Family,
-        r#"/tool track_promise {"action":"list"}"#,
-    );
-    let all = serde_json::to_string(&all.last().unwrap().messages).unwrap();
-    assert_eq!(
-        all.matches("task crew: #1 paint; #3 inspect").count(),
-        24,
-        "{all}"
-    );
-    // One line per ask, one for their card, one for what is counted and a shared hint, not a line
-    // per step.
-    let now = seen.split_once("now (your other sessions").unwrap().1;
-    assert_eq!(
-        now.lines().filter(|l| l.starts_with("- ")).count(),
-        27,
-        "{seen}"
-    );
+    assert_eq!(idle(), [true, true]);
 }
 
 /// The group's model: says when the turn has started, then drafts (calls a tool) only once
@@ -4235,22 +2880,6 @@ fn a_chat_a_friend_reads_does_not_get_an_unlinked_send() {
     let secret = format!("{} the end", "x".repeat(300));
     delivered(&d, "notice:1", "chat-elsewhere", &secret);
     let arc = d.arc_store().unwrap();
-    for (id, status) in [
-        ("ASK41", "asked"),
-        ("DUE42", "pending"),
-        ("CLOSED43", "kept"),
-    ] {
-        arc.put_record(
-            ouro_arc::KIND_OBLIGATIONS,
-            id,
-            &json!({
-                "status":status, "origin":{"friendId":"friend-owner"}, "told":false,
-                "words":format!("words-{id}"), "content":format!("title-{id}"),
-                "steps":[{"step":format!("step-{id}"), "done":null}]
-            }),
-        )
-        .unwrap();
-    }
     let who = |handle: &str, id: &str| Participant {
         saved: None,
         handle: handle.into(),
@@ -4324,16 +2953,7 @@ fn a_chat_a_friend_reads_does_not_get_an_unlinked_send() {
     for board in &restricted {
         assert!(!board.contains("home/private"), "{board}");
     }
-    for marker in [
-        "xxx",
-        "the end",
-        "words-ASK41",
-        "step-ASK41",
-        "title-DUE42",
-        "words-CLOSED43",
-        "step-CLOSED43",
-        "keep my job private",
-    ] {
+    for marker in ["xxx", "the end", "keep my job private"] {
         assert!(family.contains(marker), "missing Family control: {marker}");
         for board in &restricted {
             assert!(!board.contains(marker), "sender-only grant: {marker}");
@@ -4374,19 +2994,6 @@ fn the_heartbeat_feels_its_body_and_counts_what_it_caught() {
     // The heartbeat runs on the inner lane when the agent has one.
     assert_eq!(ouro_daemon::scheduler_lane(&d), ouro_mind::LaneName::Inner);
     let arc = d.arc_store().unwrap();
-    for (id, due) in [
-        ("p-soon", "2026-12-20T16:30:00Z"),
-        ("p-later", "2026-12-23T00:00:00Z"),
-    ] {
-        arc.put_record(
-            ouro_arc::KIND_OBLIGATIONS,
-            id,
-            &json!({"content": format!("promise {id}"), "status": "pending", "dueAt": due,
-                    "origin": {"friendId": "friend-sam"}}),
-        )
-        .unwrap();
-    }
-
     let model = Recording(Mutex::new(Vec::new()));
     let body = habit_turn(&d, &model);
     assert!(body.contains("body: stretched"), "{body}");
@@ -4397,31 +3004,12 @@ fn the_heartbeat_feels_its_body_and_counts_what_it_caught() {
     );
     assert!(!body.contains("blank-text-400 again"), "{body}");
     assert!(!body.contains("one-off"), "{body}");
-    assert!(
-        body.contains("coming due: promise [p-soon] in 2h, nothing is set to keep it")
-            && body.contains("track_promise"),
-        "{body}"
-    );
-    assert!(!body.contains("p-later\" is due"), "{body}");
     assert_eq!(arc.counter("inner.noticed.friction").unwrap(), 1);
-    assert_eq!(arc.counter("inner.noticed.promise").unwrap(), 1);
 
     clock.advance(MIN);
     let same = habit_turn(&d, &model);
-    assert!(
-        !same.contains("3 reports") && !same.contains("coming due:"),
-        "{same}"
-    );
-    assert!(
-        same.contains("promise p-soon") && !same.contains("call rest"),
-        "{same}"
-    );
+    assert!(!same.contains("3 reports"), "{same}");
     assert_eq!(arc.counter("inner.noticed.friction").unwrap(), 1);
-    assert_eq!(arc.counter("inner.noticed.promise").unwrap(), 1);
-    clock.advance(120 * MIN);
-    let late = habit_turn(&d, &model);
-    assert!(late.contains("promise [p-soon] overdue"), "{late}");
-    assert_eq!(arc.counter("inner.noticed.promise").unwrap(), 2);
 
     // A chat turn doesn't get the body sense.
     let mut req = TurnRequest::new(&format!("imessage:{GROUP}"), "hi");

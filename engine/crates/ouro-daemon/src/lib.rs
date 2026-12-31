@@ -123,7 +123,7 @@ pub use credentials::{
 };
 pub use friend_context::build_friend_context;
 pub use hands::mcp_client::{McpClientTools, McpServerEntry, load_bundle_mcp_entries};
-pub use hands::memory_tools::{MemoryTools, parse_promise_ref};
+pub use hands::memory_tools::{MemoryTools, PROMISE_KINDS, parse_promise_ref};
 pub use hands::tools::{DaemonTools, RuntimeIntrospection};
 pub use heart::schedule_tools::{
     HabitRunOutcome as ScheduledHabitRunOutcome, HabitRunner as DaemonHabitRunnerTrait,
@@ -193,7 +193,10 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Before you explain an app, site, repository, service or tool, or say what you think of an idea for it, yours or theirs, look at it as it is now, from the side of everyone who uses it: notes and memory hold what people said, not how it works today. \
     Keep a note of where to look, not of how it works. \
     That goes for you too: before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up, look in sense_status and answer from that; say what it doesn't know instead of guessing, and give no private details. \
-    When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked; in a guest's chat, schedule_task a check on it instead. \
+    When someone asks for something that outlasts this turn, put it on a desk card in their own words; a yes to something you suggested counts like an ask. \
+    Give it a step for each thing they asked: something you can finish and tell them about by itself, so two things that could finish on different days are two steps. \
+    When it's asked again, go back to that card. \
+    Use the desk in the asker's name if you have access to it, otherwise the desk of whoever they're asking through; in a guest's chat, schedule_task a check on it instead. \
     Move a job of more than a few minutes out of the chat with hand_off, and tell them you're on it. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
     Before you say you couldn't see, read or get something, pass on only part of it, or go round a tool that failed, ask whether one of your own tools should have given it to you: if so, report that with report_friction, since nobody else may know, and then answer. \
@@ -1097,8 +1100,6 @@ pub(crate) struct OwnTurn {
     transport: String,
     attempt: Option<u32>,
     started_ms: u64,
-    /// Only the turn holding the session lock, not its queued requests.
-    promise_steps: Vec<String>,
 }
 
 /// Keeps a daemon-run turn listed for steering until it is settled or dropped.
@@ -5614,7 +5615,6 @@ impl Daemon {
         &self,
         req: &TurnRequest,
         inbound_key: Option<&str>,
-        brief: &str,
         mailbox: TurnMailbox,
     ) -> (CancelToken, Option<OwnTurnListing<'_>>) {
         let session = req.session.as_str();
@@ -5636,13 +5636,6 @@ impl Daemon {
                         transport,
                         attempt,
                         started_ms: self.clock.now_ms(),
-                        promise_steps: if req.trust.is_guest() || session.contains(':') {
-                            Vec::new()
-                        } else {
-                            heart::obligations::step_refs(brief)
-                                .map(str::to_owned)
-                                .collect()
-                        },
                     },
                 );
                 if let Some(copies) = self.copies() {
@@ -7559,9 +7552,8 @@ impl Daemon {
         mailbox.beat();
         preparation.next(Phase::Board);
         let view = view.for_board(req);
-        // List the turn before it reads the board, so a named lane sees the
-        // steps it has taken on its very first call.
-        let (cancel, mut listing) = self.open_mailbox(req, Some(key), &req.message, mailbox);
+        // List the turn before it reads the board.
+        let (cancel, mut listing) = self.open_mailbox(req, Some(key), mailbox);
         let inner_model =
             (!private_notice && req.inner_habit() && !req.trust.is_guest()).then_some(model);
         if !private_notice && inner_model.is_none() {
@@ -8538,8 +8530,7 @@ impl Daemon {
             .and_then(|key| resume::span(&history, key))
             .map_or(opened, |(first, _, _)| first);
         let rng = OsRng;
-        let brief = history.get(opened).map(spoken_text).unwrap_or_default();
-        let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
+        let (cancel, mut listing) = self.open_mailbox(req, None, mailbox);
         let note_ran = |history: &[Message]| {
             let (before, new) = history.split_at(turn_start.min(history.len()));
             let earlier = original_key.iter().flat_map(|key| resume::own(before, key));

@@ -259,28 +259,6 @@ pub(crate) fn local_time_ms(
     }
 }
 
-/// The last minute of `date` in `tz` as UTC milliseconds, however long that day is there.
-pub(crate) fn end_of_day_ms(tz: &TimeZone, date: jiff::civil::Date) -> Result<u64, String> {
-    let next = date.tomorrow().map_err(|e| e.to_string())?;
-    let next = next
-        .to_zoned_datetime(tz.clone())
-        .map_err(|e| e.to_string())?
-        .timestamp()
-        .as_millisecond();
-    u64::try_from(next - 60_000).map_err(|e| e.to_string())
-}
-
-/// The day `at_ms` falls on, `YYYY-MM-DD`: in the IANA `zone` when one is given, else in UTC.
-pub(crate) fn day_in(zone: Option<&str>, at_ms: u64) -> String {
-    let tz = zone.and_then(|z| TimeZone::get(z).ok());
-    let at = i64::try_from(at_ms).ok();
-    let at = at.and_then(|ms| Timestamp::from_millisecond(ms).ok());
-    match (tz, at) {
-        (Some(tz), Some(at)) => at.to_zoned_datetime(tz).date().to_string(),
-        _ => ouro_arc::day_from_ms(at_ms),
-    }
-}
-
 /// `at_ms` as a wall-clock time in `tz`, for a tool's reply: `Mon 21 Dec 9:00am (Sam's time)`.
 pub(crate) fn local_label(tz: &TimeZone, at_ms: u64, whose: &str) -> String {
     let Ok(ts) = Timestamp::from_millisecond(i64::try_from(at_ms).unwrap_or(i64::MAX)) else {
