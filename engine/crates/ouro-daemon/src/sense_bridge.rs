@@ -401,7 +401,9 @@ impl DaemonTurnRunner {
             Some((opened, reads)) => (opened, Some(reads)),
             None => (opened, None),
         };
+        let began = std::time::Instant::now();
         self.daemon.observe_said(turn, &opened);
+        cancel.set_told_friends(began.elapsed());
         let mut last_read = opened.last().and_then(|said| said.message_id.clone());
         std::thread::scope(|scope| {
             let telling = scope.spawn(move || {

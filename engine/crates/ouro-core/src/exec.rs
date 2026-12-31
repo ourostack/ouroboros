@@ -323,6 +323,10 @@ impl std::fmt::Debug for ApprovalStop {
 
 #[derive(Debug, Default)]
 struct TurnSignals {
+    /// When its host took the turn up, where one said so.
+    taken_at: std::sync::OnceLock<Instant>,
+    /// How long of the time since then went on telling the `friends` server.
+    told_friends: std::sync::OnceLock<Duration>,
     cancelled: AtomicBool,
     /// Cancelled while the turn itself went on. Cancelling the turn later doesn't undo it.
     dropped: AtomicBool,
@@ -553,6 +557,24 @@ impl CancelToken {
     #[cfg(windows)]
     pub fn foreground_scope(&self) -> Option<&ForegroundScope> {
         self.1.as_deref()
+    }
+
+    /// Says when its host took the turn up, before the engine had it.
+    pub fn set_taken_at(&self, at: Instant) {
+        let _ = self.0.root().taken_at.set(at);
+    }
+
+    pub fn taken_at(&self) -> Option<Instant> {
+        self.0.root().taken_at.get().copied()
+    }
+
+    /// Says how long its host waited for the `friends` server before the engine had the turn.
+    pub fn set_told_friends(&self, took: Duration) {
+        let _ = self.0.root().told_friends.set(took);
+    }
+
+    pub fn told_friends(&self) -> Option<Duration> {
+        self.0.root().told_friends.get().copied()
     }
 
     pub fn cancel(&self) {

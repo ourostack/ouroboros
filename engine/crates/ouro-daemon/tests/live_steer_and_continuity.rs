@@ -567,6 +567,45 @@ fn a_steer_reaches_a_sense_turn_before_its_next_step() {
     );
 }
 
+/// The agent can see how long a chat's turn took to get ready, from when the sense host took it up.
+#[test]
+fn how_long_a_chats_turn_took_to_get_ready_is_recorded() {
+    let w = SenseWorld::new();
+    w.sam_writes("k1", "find a table for tonight and book it");
+    w.gate.wait_reached(1);
+    w.gate.release();
+    w.outbox.wait_for(1);
+    assert!(w.host.wait_idle(WAIT));
+    let started = events(&w.daemon, "engine", "turn_start");
+    let ready = events(&w.daemon, "daemon", "turn_preparation");
+    assert_eq!((started.len(), ready.len()), (1, 1));
+    assert_eq!(ready[0].attrs["turn_id"], started[0].attrs["turn_id"]);
+    assert_eq!(ready[0].attrs["finished"], true, "{ready:?}");
+    assert!(ready[0].attrs["phases_ms"]["host"].is_u64(), "{ready:?}");
+}
+
+/// A stall before the engine has the turn is counted, and named.
+#[test]
+fn time_the_host_took_before_the_engine_had_the_turn_is_counted() {
+    let w = SenseWorld::with(Arc::new(quick_model()), Arc::new(ManualClock::new(NOW)));
+    let cancel = CancelToken::new();
+    let took = Duration::from_secs(5);
+    cancel.set_taken_at(Instant::now().checked_sub(took).unwrap());
+    let model: Arc<dyn ModelExecutor> = Arc::new(quick_model());
+    let turn = TurnRequest::new("terminal", "hello");
+    (w.daemon
+        .run_turn_unjournaled_arc_streaming(&turn, model, cancel, &mut |_| {}))
+    .unwrap();
+    let ready = events(&w.daemon, "daemon", "turn_preparation");
+    assert_eq!(ready.len(), 1);
+    assert!(ready[0].attrs["phases_ms"]["host"].as_u64().unwrap() >= 5_000);
+    assert!(ready[0].attrs["elapsed_ms"].as_u64().unwrap() >= 5_000);
+}
+
+fn quick_model() -> ScriptedModel {
+    ScriptedModel::new(Box::new(|_, _| Ok(says("Hello."))))
+}
+
 /// Steers Sam's turn, which is about to book, with `note` from a background session.
 fn booking_while_tapped(mut note: Value) -> (Vec<String>, String, String) {
     note["session"] = json!(SAM_SESSION);

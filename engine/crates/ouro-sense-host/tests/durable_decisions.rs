@@ -521,6 +521,7 @@ impl CoreRunner {
             on_delta: None,
             on_step_complete: Some(&mut checkpoint),
             news: None,
+            turn_id: None,
         };
         match step(&deps, &cfg, &mut history, observer) {
             Ok(outcome) => {
@@ -1570,6 +1571,7 @@ impl DiskCoreRunner {
             on_delta: None,
             on_step_complete: Some(&mut checkpoint),
             news: None,
+            turn_id: None,
         };
         match step(&deps, &cfg, &mut history, observer) {
             Ok(outcome) => {
@@ -2549,6 +2551,7 @@ impl TurnRunner for ChainDiskRunner {
             on_delta: None,
             on_step_complete: Some(&mut checkpoint),
             news: None,
+            turn_id: None,
         };
         match run_turn_observed(
             &deps,

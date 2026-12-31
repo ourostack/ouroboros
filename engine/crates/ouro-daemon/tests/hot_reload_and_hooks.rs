@@ -66,6 +66,56 @@ fn events(d: &Daemon) -> Vec<String> {
     d.telemetry().into_iter().map(|e| e.name).collect()
 }
 
+#[cfg(unix)]
+#[test]
+fn preparation_names_the_delayed_startup_hook_without_recording_contents() {
+    for phase in ["control", "sessionStart", "turnStart"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        if phase != "control" {
+            write(
+                &root,
+                "hooks.json",
+                &json!({"hooks": [{
+                    "event": phase,
+                    "action": {"command": "sh", "args": ["-c", "sleep 0.15"]}
+                }]})
+                .to_string(),
+            );
+        }
+        let d = Daemon::open(&root).unwrap();
+        // Use the durable sink, not the test probe that keeps original attributes.
+        d.run_turn(
+            &TurnRequest::new("private-session", "private-message"),
+            &SyntheticModel,
+        )
+        .unwrap();
+        let measured = d
+            .telemetry()
+            .into_iter()
+            .find(|e| e.name == "turn_preparation")
+            .unwrap();
+        let started = d.telemetry().into_iter().find(|e| e.name == "turn_start");
+        assert_eq!(measured.attrs["turn_id"], started.unwrap().attrs["turn_id"]);
+        let phases = &measured.attrs["phases_ms"];
+        for name in ["desk", "board", "session_start_hooks", "turn_start_hooks"] {
+            assert!(phases[name].is_u64(), "{measured:?}");
+        }
+        if phase != "control" {
+            let delayed = if phase == "sessionStart" {
+                "session_start_hooks"
+            } else {
+                "turn_start_hooks"
+            };
+            // The fixture holds this hook for 150 ms; a much smaller measure names the wrong work.
+            assert!(phases[delayed].as_u64().unwrap() >= 100, "{measured:?}");
+        }
+        let stored = serde_json::to_string(&measured).unwrap();
+        assert!(!stored.contains("private-session") && !stored.contains("private-message"));
+        println!("startup control={phase}: {stored}");
+    }
+}
+
 #[test]
 fn psyche_edits_reach_the_next_turn_without_a_restart() {
     let dir = tempfile::tempdir().unwrap();
