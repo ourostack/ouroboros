@@ -65,3 +65,33 @@ fn an_agent_is_made_from_an_answers_file() {
     assert_eq!(again["data"]["already_here"], true, "{again}");
     assert_eq!(std::fs::read_to_string(&tacit).unwrap(), before);
 }
+
+#[test]
+fn a_code_asked_for_with_a_key_in_the_answers_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("answers.json");
+    let answers = json!({
+        "agentName": "Juniper", "humanName": "Nora", "helpWith": "school emails",
+        "computer": ouro_core::turn::local_host_id(), "provider": "synthetic",
+    });
+    std::fs::write(&file, answers.to_string()).unwrap();
+    // A file named from the folder it is in, and a fix that works from any other.
+    let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["hatch", "--answers", "answers.json", "--sign-in", "--json"])
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env_remove("OURO_AGENT_HOME")
+        .output()
+        .unwrap();
+    let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    let said: Value = serde_json::from_str(said.trim()).unwrap_or_else(|e| panic!("{e}: {said}"));
+    let error = &said["error"];
+    assert!(
+        error["problem"].as_str().unwrap().contains("--sign-in"),
+        "{said}"
+    );
+    let folder = home.path().file_name().unwrap().to_str().unwrap();
+    assert!(error["fix"].as_str().unwrap().contains(folder), "{said}");
+    assert!(!home.path().join("AgentBundles").exists());
+}

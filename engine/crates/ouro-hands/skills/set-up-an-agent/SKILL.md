@@ -49,8 +49,9 @@ Talk, don't hand over a form. Use what you already know, and ask for the rest:
      doesn't come with one.
    - OpenAI: an API key from platform.openai.com. A ChatGPT subscription
      doesn't come with one.
-   - GitHub Copilot: a GitHub account that has Copilot. `gh auth token` gives
-     the token on a computer where they are signed in with `gh auth login`.
+   - GitHub Copilot: a GitHub account that has Copilot, and the token that
+     `gh auth token` prints on a computer where they have signed in with
+     `gh auth login`. That takes a terminal, so say so before they choose it.
    - MiniMax: an API key from platform.minimax.io.
 
    Each sells several models, at very different prices. If you talk about what
@@ -113,8 +114,14 @@ it writes anything, tests the account, starts the agent and connects Telegram.
   name another one, do what it says once they've said yes to that model in
   this chat. Otherwise ask them: they may have changed it since.
 - If the shell doesn't find `ouro-v2`, use `~/.local/bin/ouro-v2`.
-- Read `state`, not the exit code: `needs-human` means they still have to get
-  an account. Tell them which ones do, and pick up here when they have it.
+- Read `state`, not the exit code: `needs-human` means they still have
+  something to do, and the reply says what.
+- Whenever a reply has `data.watch`, make that `shell` call as it is: it wakes
+  you with a code for them to type on their phone, and again when the agent is
+  made. Send the code only to them. If the code ran out or they said no, the
+  reply has the call again: make it once they tell you they're ready. If you
+  reached that computer over ssh, put `ssh -tt` and its name in front of the
+  call's `command`, and quote it for that shell.
 - `other_computer` means this isn't the computer in the answers. Don't change
   the answer to get past it. Ask them.
 

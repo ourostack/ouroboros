@@ -483,7 +483,7 @@ ouro hatch --answers ./hatch.json --secret-file /dev/fd/3 --no-chat 3< ./unlock-
 
 On a machine with ouro-v2 installed and no agent on v1, the same commands hatch an agent for ouro-v2, with these differences:
 
-- Its providers are `anthropic`, `openai-codex` and `minimax`, each with `{"apiKey"}`, and `github-copilot` with `{"githubToken"}`. A Claude or ChatGPT sign-in token is refused before anything is written. Interactive hatch offers all four, and the guide's own chat runs on whichever one the person picks.
+- Its providers are `anthropic`, `openai-codex` and `minimax`, each with `{"apiKey"}`, and `github-copilot` with `{"githubToken"}`. `ouro-v2 hatch` is built to take `github-copilot` with no token too: `--sign-in` prints a code the person types on their phone and stores the token GitHub answers with. It offers this once Ouro's own GitHub app is registered ([#4900](https://github.com/ourostack/ouroboros/issues/4900)); it never uses another program's app, `gh` or its token. A Claude or ChatGPT sign-in token is refused before anything is written. Interactive hatch offers all four, and the guide's own chat runs on whichever one the person picks.
 - ouro-v2 keeps the credential on this machine, so a direct hatch creates a vault only with `--secret-file`. `ouro vault create --agent <name>` adds one later.
 - It starts the agent on ouro-v2 and never starts v1's daemon.
 
