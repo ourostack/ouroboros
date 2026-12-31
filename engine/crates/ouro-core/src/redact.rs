@@ -411,9 +411,6 @@ impl Reading {
     /// Where `at` in the text as it is read is in the text as it was written.
     fn written_at(&self, at: usize) -> usize {
         let before = self.parts.partition_point(|part| part.read.end <= at);
-        if let Some(inside) = self.parts.get(before).filter(|part| part.read.start < at) {
-            return inside.written.end;
-        }
         match self.parts[..before].last() {
             Some(last) => last.written.end + at - last.read.end,
             None => at,
@@ -425,9 +422,25 @@ impl Reading {
         if keys.is_empty() {
             return;
         }
-        let written = keys.iter().map(|key| Part {
-            read: key.clone(),
+        // A key that holds one end of a marker takes all of it, or what is left of the marker would
+        // stand for nothing in the text as it was written.
+        let mut whole: Vec<Range<usize>> = Vec::with_capacity(keys.len());
+        for key in keys {
+            let mut key = key.clone();
+            for at in [key.start, key.end] {
+                let around = self.parts.partition_point(|part| part.read.end <= at);
+                if let Some(part) = self.parts.get(around).filter(|part| part.read.start < at) {
+                    key = key.start.min(part.read.start)..key.end.max(part.read.end);
+                }
+            }
+            match whole.last_mut().filter(|last| key.start < last.end) {
+                Some(last) => last.end = last.end.max(key.end),
+                None => whole.push(key),
+            }
+        }
+        let written = whole.into_iter().map(|key| Part {
             written: self.written_at(key.start)..self.written_at(key.end),
+            read: key,
             key: true,
         });
         let new: Vec<Part> = written.collect();
@@ -1096,6 +1109,41 @@ mod link_key_tests {
                     let place = link.split_once("example").unwrap().1;
                     assert!(shown.ends_with(&format!("{place}{LINK_KEY}")), "{shown}");
                     assert_eq!(hide_link_keys(&shown), shown);
+                }
+            }
+        }
+    }
+
+    /// The first link's key ends with a link whose own key was hidden before it.
+    #[test]
+    fn a_key_around_a_hidden_one_never_moves_the_ones_after_it() {
+        let inside = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V";
+        let last = "Zx8Wv7Ut6Sr5Qp4On3Ml2Kj1Ih0Gf9Ed8Cb7Az6Yx5W";
+        let link = format!("https%3A%2F%2Fplans.example%2Fs%2F{inside}");
+        let first = format!("https://go.example/?a=1#{KEY},{link}");
+        for first in [
+            format!("https://go.example/cb?a=1#state={KEY}%3D&next={link}"),
+            format!("{first} {first}"),
+            first,
+        ] {
+            for between in [" ", "\n", "、"] {
+                for after in ["", "/week", "。", "\n", " 。 ok"] {
+                    let text = format!("{first}{between}https://plans.example/s/{last}{after}");
+                    let shown = hide_link_keys(&text);
+                    if between != "、" {
+                        let end = format!("{between}https://plans.example/s/{LINK_KEY}{after}");
+                        assert!(shown.ends_with(&end), "{shown}");
+                    }
+                    assert_eq!(hide_link_keys(&shown), shown);
+                    for text in [text.clone(), escaped(&text, "/&=", 1, false)] {
+                        for cut in (0..text.len()).step_by(7).chain([text.len()]) {
+                            let shown = hide_link_keys(&format!("{}…", cut_before_key(&text, cut)));
+                            for key in [KEY, inside, last] {
+                                assert!(!shown.contains(&key[..6]), "{cut}: {shown}");
+                                assert!(!shown.contains(&key[key.len() - 6..]), "{cut}: {shown}");
+                            }
+                        }
+                    }
                 }
             }
         }
