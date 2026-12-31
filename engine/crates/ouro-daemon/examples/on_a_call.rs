@@ -376,7 +376,7 @@ fn play(moment: &Moment, provider: &str, model: &str, then: Model) -> Result<Pla
 
 fn main() -> ExitCode {
     moments::run("on_a_call", || {
-        let flags = flags(true)?;
+        let flags = flags()?;
         let columns = ["the line", "wanted", "said aloud", "the model's own calls"];
         let mut table = Table::new("On a phone call", &columns, &flags)?;
         for moment in &MOMENTS {

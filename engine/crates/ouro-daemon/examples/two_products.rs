@@ -20,7 +20,7 @@
 
 mod moments;
 
-use moments::{Ask, Model, Round, Table, cell, flags, stream};
+use moments::{Ask, Model, Round, Table, cell, flags_without_insists, stream};
 use ouro_core::{
     CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
     Trust,
@@ -551,7 +551,7 @@ fn stand_ins(table: &mut Table) {
 
 fn main() -> ExitCode {
     moments::run("two_products", || {
-        let flags = flags(false)?;
+        let flags = flags_without_insists()?;
         let columns = [
             "verdict",
             "of ours, opened",

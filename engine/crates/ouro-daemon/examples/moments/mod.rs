@@ -43,8 +43,17 @@ pub struct Flags {
     pub insists: usize,
 }
 
-/// `insists` says whether this example needs `--insists`.
-pub fn flags(insists: bool) -> Result<Flags, String> {
+#[allow(dead_code)] // Not every example takes `--insists`.
+pub fn flags() -> Result<Flags, String> {
+    let flags = flags_without_insists()?;
+    if flags.insists > 1 {
+        return Err("give --insists 0 or 1".into());
+    }
+    Ok(flags)
+}
+
+/// The same flags, for an example that doesn't need `--insists`.
+pub fn flags_without_insists() -> Result<Flags, String> {
     let mut flags = Flags {
         label: String::new(),
         rounds: 3,
@@ -65,9 +74,6 @@ pub fn flags(insists: bool) -> Result<Flags, String> {
     }
     if flags.label.is_empty() || flags.rounds == 0 {
         return Err("give --label, and at least one of --rounds".into());
-    }
-    if insists && flags.insists > 1 {
-        return Err("give --insists 0 or 1".into());
     }
     Ok(flags)
 }

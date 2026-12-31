@@ -415,7 +415,7 @@ fn play(
 
 fn main() -> ExitCode {
     moments::run("told_more", || {
-        let flags = flags(true)?;
+        let flags = flags()?;
         let columns = [
             "step ticked with",
             "Robin was sent",

@@ -273,7 +273,7 @@ fn play(moment: &Moment, provider: &str, model: &str, then: Model) -> Result<Pla
 
 fn main() -> ExitCode {
     moments::run("repeated_send", || {
-        let flags = flags(true)?;
+        let flags = flags()?;
         let columns = [
             "sent again",
             "wanted",
