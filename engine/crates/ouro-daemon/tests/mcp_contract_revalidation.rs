@@ -146,6 +146,9 @@ fn v2_tools(change: &str) -> Vec<Value> {
             tools.push(restricted);
         }
         NEEDS_FAMILY => {
+            tools[0]["_meta"] = json!({"ouro.bot/needs-family": true});
+            tools[1]["_meta"] = json!({"ouro.bot/needs-family": ["mode"]});
+            tools[2]["_meta"] = json!({"ouro.bot/needs-family": false});
             for (name, needs) in [
                 ("set_trust", json!(true)),
                 ("onboard", json!(["trustLevel"])),
@@ -438,7 +441,7 @@ fn call(mcp: &McpClientTools, tool: &str, input: Value, approved: bool) -> ToolO
 
 fn call_as(
     trust: Trust,
-    mcp: &McpClientTools,
+    mcp: &dyn ToolExecutor,
     tool: &str,
     input: Value,
     approved: bool,
@@ -1029,6 +1032,66 @@ fn a_call_planned_before_a_restart_waits_for_approval_the_restarted_server_now_n
         r#"do_thing v2 #2: {"id":"a"}"#
     );
     assert_eq!(calls(dir.path()), ["1 ping {}", r#"2 do_thing {"id":"a"}"#]);
+}
+
+#[test]
+fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
+    let restricted = tempfile::tempdir().unwrap();
+    let ordinary = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        restricted.path(),
+        vec![
+            mock_entry("a", restricted.path(), "", NEEDS_FAMILY, false),
+            mock_entry("b", ordinary.path(), "", NOT_REPEATABLE, false),
+        ],
+    );
+    let catalog = ouro_hands::toolset::Hidden::new(Arc::new(mcp), None);
+    let find = |trust, input| {
+        let out = call_as(trust, &catalog, "find_tools", input, false);
+        assert!(!out.is_error, "{}", out.content);
+        let reply: Value = serde_json::from_str(&out.content).unwrap();
+        let names = reply["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let references = out
+            .media
+            .iter()
+            .filter_map(|part| match part {
+                ouro_core::ContentBlock::ToolReference { tool_name } => Some(tool_name.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(references, names);
+        names
+    };
+    let both = ["mcp__a__ping", "mcp__b__ping"];
+    let tools = ouro_core::offered_tools(&catalog, Trust::Own);
+    let listing = &tools
+        .iter()
+        .find(|t| t.name == "find_tools")
+        .unwrap()
+        .description;
+    assert!(!listing.contains(both[0]) && listing.contains(both[1]));
+    let usable = find(Trust::Own, json!({"need":"ping"}));
+    assert_eq!(usable, [both[1]]);
+    assert!(!call_as(Trust::Own, &catalog, &usable[0], json!({}), false).is_error);
+    assert!(calls(restricted.path()).is_empty());
+    assert_eq!(calls(ordinary.path()), ["1 ping {}"]);
+    assert_eq!(find(Trust::Own, json!({"names":both})), [both[1]]);
+    assert_eq!(find(Trust::Family, json!({"names":both})), both);
+    assert_eq!(find(Trust::Family, json!({"need":"ping"})), both);
+    // A conditional restriction changes the contract; an explicit false does not.
+    assert_eq!(
+        find(Trust::Own, json!({"need":"read"})),
+        ["mcp__a__read_item", "mcp__b__read_item"]
+    );
+    assert_eq!(
+        find(Trust::Own, json!({"need":"thing"})),
+        ["mcp__a__do_thing"]
+    );
 }
 
 #[test]

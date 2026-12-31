@@ -1634,6 +1634,9 @@ pub trait ToolExecutor: Send + Sync {
 pub fn offered_tools(tools: &dyn ToolExecutor, trust: Trust) -> Vec<ToolDescriptor> {
     let mut offered = tools.descriptors();
     offered.retain(|d| {
+        if trust < Trust::Family && d.family_requirement == crate::FamilyRequirement::Always {
+            return false;
+        }
         let owner_can_approve =
             trust >= Trust::Friend && d.effect == Effect::Consequential && d.confirm;
         !d.refuses_guests || !trust.is_guest() || owner_can_approve

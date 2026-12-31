@@ -231,6 +231,7 @@ impl Hidden {
                                 && previous.input_schema == d.input_schema
                                 && previous.effect == d.effect
                                 && previous.confirm == d.confirm
+                                && previous.family_requirement == d.family_requirement
                                 && description(previous) == description(d)
                         })
                     {

@@ -37,8 +37,8 @@ use crate::credentials::CredentialManager;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
-    CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome, Trust,
+    CancelToken, Clock, Effect, FamilyRequirement, SystemClock, ToolCall, ToolContext,
+    ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_mcp::{
     Client, ClientHandler, ClientOptions, DefaultHandler, HttpTransport, HttpTransportOptions,
@@ -550,6 +550,27 @@ impl ToolContract {
                     .cloned()
                     .unwrap_or_default()
             },
+        }
+    }
+
+    /// Apply the dispatch rule with no arguments: if even that needs Family,
+    /// approval cannot make this a usable match for a lower-trust turn.
+    fn family_requirement(&self) -> FamilyRequirement {
+        if self
+            .below_family(&self.name, &Value::Null, Trust::Own)
+            .is_some()
+        {
+            return FamilyRequirement::Always;
+        }
+        match &self.needs_family {
+            Value::Array(names) if !names.is_empty() => FamilyRequirement::Arguments(
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+            _ => FamilyRequirement::None,
         }
     }
 
@@ -3039,6 +3060,8 @@ impl ToolExecutor for McpClientTools {
                 )
                 .with_effect(effect, confirm)
                 .refusing_guests();
+                listed.family_requirement =
+                    guard.routes[&listed.name].contract.family_requirement();
                 listed.mcp_origin = Some((sanitize_ident(&slot.entry.name), tool.name.clone()));
                 listed.in_chat = tool.only_records();
                 out.push(listed);

@@ -842,6 +842,16 @@ pub enum Effect {
     Consequential,
 }
 
+/// Which calls need Family trust. A conditional tool is still usable without
+/// the named arguments; its executor checks the actual input.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum FamilyRequirement {
+    #[default]
+    None,
+    Always,
+    Arguments(std::collections::BTreeSet<String>),
+}
+
 /// Ouro AX tool descriptor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDescriptor {
@@ -849,6 +859,8 @@ pub struct ToolDescriptor {
     /// Unshortened server and local name for comparing MCP tools before wire encoding.
     #[serde(skip)]
     pub mcp_origin: Option<(String, String)>,
+    #[serde(skip)]
+    pub family_requirement: FamilyRequirement,
     pub description: String,
     pub input_schema: Value,
     #[serde(default)]
@@ -926,6 +938,7 @@ impl ToolDescriptor {
         Self {
             name: name.into(),
             mcp_origin: None,
+            family_requirement: FamilyRequirement::None,
             description: description.into(),
             input_schema: schema,
             effect: Effect::Read,
