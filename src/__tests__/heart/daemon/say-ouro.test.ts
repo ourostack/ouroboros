@@ -64,6 +64,7 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     "ouro-v2 up --foreground",
     "ouro-v2 chat --session pay",
     "ouro-v2 hatch",
+    "ouro-v2 hatch --answers '/a b/hatch.json' --sign-in",
     "ouro-v2 rollback",
     "ouro-v2 restart --bundle",
     "ouro-v2 restart --bundle /b/bo.ouro",
