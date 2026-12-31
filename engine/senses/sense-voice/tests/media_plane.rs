@@ -2883,6 +2883,7 @@ fn an_answer_that_could_not_be_made_out_is_the_agents_to_ask_for_again() {
 #[test]
 fn someone_who_phones_in_a_pause_hears_that_and_the_agent_hears_of_the_call() {
     let (cloud, host, sense, _audio) = phone_line();
+    // The greeting, made ready before anyone calls.
     cloud.has_read(1);
     let pause = json!({"meta": host.meta(), "paused": true});
     assert!(host.push(method::PAUSE, &pause, None));
@@ -2895,11 +2896,17 @@ fn someone_who_phones_in_a_pause_hears_that_and_the_agent_hears_of_the_call() {
         })
     };
     assert!(caller.hear_until(line_played), "{:?}", caller.heard);
+    let opened = of_event(&caller.heard, "mark").iter().any(|m| {
+        let name = m["mark"]["name"].as_str().unwrap_or_default();
+        name.starts_with("open:")
+    });
+    assert!(!opened, "{:?}", caller.heard);
     let read: Vec<String> = cloud
         .speech
         .lock()
         .unwrap()
         .iter()
+        .skip(1)
         .map(|asked| asked["input"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(read.join(" "), sense_voice::PAUSED_LINE);
