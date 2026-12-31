@@ -1027,35 +1027,39 @@ fn where_text_shows_as_it_is_written_the_word_in_a_slow_call_is_plain_text() {
 /// It was written before the word was, so it may say the same again, or be the answer.
 #[test]
 fn a_message_behind_a_slow_call_is_handed_back_once_they_have_had_a_word() {
-    for streams in [false, true] {
-        let behind = word("w2", false);
+    let pay = ("p1", "pay", json!({"amount": 5}));
+    for (streams, between) in [
+        (false, None),
+        (true, None),
+        (false, Some(&pay)),
+        (true, Some(&pay)),
+    ] {
+        let mut step = vec![slow("begun")];
+        step.extend(between.cloned());
+        step.extend([word("w2", false), ("r1", "rest", json!({}))]);
         let ran = speak(
             ari(streams),
             DURING,
             vec![Says(says("Searching the timetable."))],
-            vec![
-                Says(calls(
-                    "",
-                    &[slow("begun"), behind, ("r1", "rest", json!({}))],
-                )),
-                Says(rest()),
-            ],
+            vec![Says(calls("", &step)), Says(rest())],
         );
         let sent: Vec<_> = (ran.calls.iter())
             .filter(|(name, _)| name == "send_message")
             .map(|(_, input)| input["text"].clone())
             .collect();
-        let word: &[&str] = if streams {
+        let first: &[&str] = if streams {
             &[]
         } else {
             &["Searching the timetable."]
         };
-        assert_eq!(sent, word);
+        assert_eq!(sent, first);
+        assert_eq!(names(&ran).contains(&"pay"), between.is_some());
         // The turn goes on, so an answer that was handed back can still be sent.
         assert_eq!(ran.answered, [STEP, WORD, STEP]);
-        let told = ran.history[2].content.iter().any(
-            |b| matches!(b, ContentBlock::ToolResult { tool_use_id, content, is_error: true, .. } if tool_use_id == "w2" && content.contains("not sent")),
-        );
+        let told = ran.history[2].content.iter().any(|b| {
+            matches!(b, ContentBlock::ToolResult { tool_use_id, content, is_error: true, .. }
+                if tool_use_id == "w2" && content.contains("not sent"))
+        });
         assert!(told);
     }
 }

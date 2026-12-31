@@ -6461,7 +6461,6 @@ fn drive(
                     live,
                     wrote: &mut wrote,
                     emitted: &mut emitted_prior_step,
-                    said: false,
                 })
             }
             _ => None,
@@ -6699,8 +6698,6 @@ struct Meanwhile<'a, 'd, 'b, 'c> {
     wrote: &'a mut bool,
     /// Whether the turn has shown text already, which the next is set apart from.
     emitted: &'a mut bool,
-    /// Whether they got their word while this step's calls ran.
-    said: bool,
 }
 
 impl Meanwhile<'_, '_, '_, '_> {
@@ -6750,7 +6747,6 @@ impl Meanwhile<'_, '_, '_, '_> {
             // No receipt shows it after a restart.
             message.wait = Some(*self.wait);
             self.save(message)?;
-            self.said = true;
             if let Some(cb) = self.dctx.observer.on_delta.as_deref_mut() {
                 if std::mem::replace(self.emitted, true) {
                     cb("\n\n");
@@ -6783,7 +6779,8 @@ impl Meanwhile<'_, '_, '_, '_> {
         if !sent.is_error {
             self.wait.wrote(deps.clock.now_ms());
             *self.wrote = true;
-            self.said = true;
+            message.wait = Some(*self.wait);
+            self.save(message)?;
         }
         let [prepared] = &group;
         settle(deps, cfg, &prepared.call, sent, &prepared.context, results);
@@ -7525,9 +7522,12 @@ fn process_calls(
             skipped(&calls, i, &mut results, why);
             break;
         }
-        let said =
-            (meanwhile.as_deref()).is_some_and(|m| m.said && m.waiting.reaches_them(&calls[i]));
-        if said {
+        // Kept with the message, so it holds after a pause for an approval too.
+        let said = (assistant_message.as_ref())
+            .and_then(|m| m.wait)
+            .is_some_and(|wait| wait.replied);
+        let to_them = |w: &Waiting| w.reaches_them(&calls[i]);
+        if said && forced.is_none() && cfg.waiting.as_ref().is_some_and(to_them) {
             results.push(skip(&calls[i], SAID_MEANWHILE));
             i += 1;
             continue;
