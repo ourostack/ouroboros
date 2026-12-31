@@ -988,6 +988,7 @@ fn a_running_turn_keeps_its_thinking_when_the_harness_adds_text() {
                 thread: None,
                 streams: false,
                 wrote: false,
+                tried: false,
             });
         }
         let mut news = |_: &[Message]| match added {

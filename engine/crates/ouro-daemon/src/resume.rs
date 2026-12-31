@@ -173,8 +173,14 @@ pub(crate) fn interrupted_sends(
 
 /// What turn `key` delivered with `send_message`, read from the saved history (a turn that
 /// failed keeps every step it finished).
-pub(crate) fn delivered(mut history: &[Message], key: &str) -> Vec<Delivered> {
-    let mut sent = Vec::new();
+pub(crate) fn delivered(history: &[Message], key: &str) -> Vec<Delivered> {
+    let steps = steps_of(history, key);
+    steps.into_iter().flat_map(deliveries).collect()
+}
+
+/// What each attempt of turn `key` added to the saved history, the oldest first.
+pub(crate) fn steps_of<'a>(mut history: &'a [Message], key: &str) -> Vec<&'a [Message]> {
+    let mut steps = Vec::new();
     while let Some(start) = history.iter().position(|m| turn_key(m) == Some(key)) {
         let this = &history[start..];
         let end = this
@@ -182,10 +188,10 @@ pub(crate) fn delivered(mut history: &[Message], key: &str) -> Vec<Delivered> {
             .skip(1)
             .position(|m| turn_key(m).is_some())
             .map_or(this.len(), |i| i + 1);
-        sent.extend(deliveries(&this[..end]));
+        steps.push(&this[..end]);
         history = &this[end..];
     }
-    sent
+    steps
 }
 
 /// `history` with what the step `waiting` stopped had finished by then, which only the checkpoint
