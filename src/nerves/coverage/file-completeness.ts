@@ -73,6 +73,8 @@ const DISPATCH_EXEMPT_PATTERNS = [
   "repertoire/github-client",
   // The suffix that ends a tool's coded error; each tool module that uses it owns its own observability.
   "repertoire/tool-error-code",
+  // The product's notes on one tool call: pure text joining. product/active.ts, which asks the product, logs one that fails.
+  "repertoire/result-notes",
   "repertoire/tool-candidates",
   "mind/embedding-provider",
   // Commerce utility module: error classes and pure helpers (no independent side effects).

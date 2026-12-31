@@ -3332,16 +3332,13 @@ async function runCountedTurn(
           let terminalSucceeded = false
           let terminalRefused = false
           const terminalNotes = collectResultNotes()
-          const withNoteSink = (context: ToolContext | undefined): ToolContext | undefined => context
-            ? { ...context, attachResultNote: terminalNotes.attach }
-            : context
           try {
             if (options?.execTool && !relationship) {
               await callbacks.onToolDispatch?.(soleTerminalCall.name)
-              terminalResult = await options.execTool(soleTerminalCall.name, terminalArgs, withNoteSink(trustedToolContext))
+              terminalResult = await options.execTool(soleTerminalCall.name, terminalArgs, terminalNotes.into(trustedToolContext))
               terminalSucceeded = true
             } else {
-              const execution = await executeTool(soleTerminalCall.name, terminalArgs, withNoteSink(withDispatchNotice(augmentedToolContext, soleTerminalCall.name)), options?.execTool)
+              const execution = await executeTool(soleTerminalCall.name, terminalArgs, terminalNotes.into(withDispatchNotice(augmentedToolContext, soleTerminalCall.name)), options?.execTool)
               terminalResult = "error" in execution
                 ? `error: ${execution.error instanceof Error ? execution.error.message : String(execution.error)}`
                 : execution.text

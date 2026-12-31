@@ -17,6 +17,8 @@ export function splitResultNotes(message: string): { result: string; notes: stri
 export interface ResultNotes {
   /** Goes into the call's `ToolContext` as `attachResultNote`. */
   attach: (note: string) => void
+  /** The call's context with `attach` in it. A call made without a context stays without one, and gets no notes. */
+  into<C extends object | undefined>(context: C): C
   /** The result as the agent reads it: the notes come after it, and a result without notes stays exactly as it is. */
   after(result: string): string
 }
@@ -27,8 +29,10 @@ export interface ResultNotes {
  */
 export function collectResultNotes(): ResultNotes {
   const notes: string[] = []
+  const attach = (note: string): void => { notes.push(note.length > LONGEST_NOTE ? `${note.slice(0, LONGEST_NOTE).replace(HALF_A_CHARACTER, "")}…` : note) }
   return {
-    attach: (note) => { notes.push(note.length > LONGEST_NOTE ? `${note.slice(0, LONGEST_NOTE).replace(HALF_A_CHARACTER, "")}…` : note) },
+    attach,
+    into: (context) => context ? { ...context, attachResultNote: attach } : context,
     after: (result) => notes.length === 0 ? result : `${result.trim() ? result : "(no output)"}${NOTES_START}${notes.join("\n\n")}`,
   }
 }

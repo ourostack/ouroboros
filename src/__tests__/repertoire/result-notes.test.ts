@@ -14,6 +14,17 @@ describe("notes on a tool's result", () => {
     expect(notes.after("ok")).toBe("ok\n\n[about this call] The release owns it.\n\nIt is old.")
   })
 
+  it("are collected through the call's context, and a call made without one stays without one", () => {
+    const notes = collectResultNotes()
+    expect(notes.into(undefined)).toBeUndefined()
+    const context: { agentName: string; attachResultNote?: (note: string) => void } = { agentName: "helper" }
+    const given = notes.into(context)
+    expect(given.agentName).toBe("helper")
+    given.attachResultNote!("The release owns it.")
+    expect(notes.after("ok")).toBe("ok\n\n[about this call] The release owns it.")
+    expect(context).toEqual({ agentName: "helper" })
+  })
+
   it("are cut at a thousand characters each", () => {
     const notes = collectResultNotes()
     notes.attach("n".repeat(1_001))
