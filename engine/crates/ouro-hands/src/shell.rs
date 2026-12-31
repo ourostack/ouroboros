@@ -44,6 +44,13 @@ fn size(bytes: usize) -> String {
 /// What a sandboxed turn is told when its command fails. A refusal reads differently in every program
 /// (or not at all), so this states the limits instead of guessing from the output.
 fn if_blocked(guest: bool, editors: bool) -> Value {
+    if cfg!(windows) {
+        return json!({
+            "by": "the Windows shell sandbox",
+            "why": "AppContainer commands can run system programs but cannot open bundle files or use the network",
+            "fix": "use read_file or write_file for files this turn can reach; run commands in the foreground at the bundle root",
+        });
+    }
     let mut told = json!({
         "by": "the shell sandbox",
         "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, of the agent's bundle only `skills` and the files sent in that chat), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), can't remove or rename a folder it was given, only change what is in it, and has no network or keychain; a guest's makes no symbolic links or named pipes",
@@ -284,14 +291,21 @@ impl ShellTools {
             body["if_blocked"] = if_blocked(spec.guest, self.place.is_editors());
         }
         if out.timed_out {
+            let more = if out.backend == "windows" {
+                ""
+            } else {
+                " or run it with background: true"
+            };
             body["note"] = json!(format!(
-                "stopped at the {} ms time limit; raise timeout_ms (up to {MAX_SHELL_TIMEOUT_MS}) or run it with background: true",
+                "stopped at the {} ms time limit; raise timeout_ms (up to {MAX_SHELL_TIMEOUT_MS}){more}",
                 spec.limits.timeout_ms
             ));
         } else if out.cancelled {
             body["note"] = json!("stopped because the turn was cancelled");
         }
-        if ctx.trust.is_guest() && body["output_truncated"] == true {
+        if out.backend == "windows" && body["output_truncated"] == true {
+            body["full_output_note"] = json!("the rest wasn't kept; narrow the command's output");
+        } else if ctx.trust.is_guest() && body["output_truncated"] == true {
             body["full_output_note"] = json!(
                 "the rest wasn't kept; send long output to a file in $TMPDIR and read it in parts"
             );
@@ -423,9 +437,13 @@ impl ToolExecutor for ShellTools {
         } else {
             " in sh"
         };
+        let confinement = if cfg!(windows) {
+            "otherwise run foreground commands at the bundle root without bundle files or network. Use file tools for permitted files. background and wake_on require Family trust on Windows."
+        } else {
+            "else a sandbox keeps it to the workspace (read-only in editor sessions) and $TMPDIR, with no network. For guests it reads only `skills` and their chat's files in the bundle and, on a Mac, only everyday commands (no Python or Git)."
+        };
         let shell_description = format!(
-            "Run a shell command{}. Unsandboxed in a Family turn (owner and family); else a sandbox keeps it to the workspace (read-only in editor sessions) and $TMPDIR, with no network. For guests it reads only `skills` and their chat's files in the bundle and, on a Mac, only everyday commands (no Python or Git). `sandbox` in the result says which. Output past {} per stream is in `full_output`'s file, except for guests. background true returns a job_id valid after a daemon restart. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
-            in_shell,
+            "Run a shell command{in_shell}. Unsandboxed in a Family turn (owner and family); {confinement} `sandbox` in the result says which. Output past {} per stream is in `full_output`'s file, except for guests. background true returns a job_id valid after a daemon restart. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
             size(self.spec.limits.max_capture_bytes)
         );
         vec![
