@@ -33,7 +33,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 /// Where the relay cursor is kept in `ouro.db`.
-const KIND_EVENT_RELAY: &str = "event_relay";
+pub(crate) const KIND_EVENT_RELAY: &str = "event_relay";
 /// The events log is moved aside to `events.log.1` once it is this long.
 const ROTATE_BYTES: u64 = 8 * 1024 * 1024;
 /// How long one pull waits for an event before it asks again.
