@@ -135,7 +135,11 @@ fn start_noted(
                 return None;
             }
             let path = note(pid, container.as_ref());
-            let command = Arc::new(Running { pid, container });
+            let command = Arc::new(Running {
+                pid,
+                container,
+                frozen: Mutex::default(),
+            });
             // [`stop_foreground`] keeps this lock until the process ends, and then nothing is let go.
             let mut running = running();
             running.push(Arc::clone(&command));
