@@ -19,14 +19,18 @@ pub fn try_wait(child: &mut std::process::Child) -> io::Result<Option<std::proce
         Err(rustix::io::Errno::CHILD) => return child.try_wait(),
         Err(error) => return Err(error.into()),
     };
-    Ok(status.map(|status| {
-        std::process::ExitStatus::from_raw(match status.exit_status() {
-            Some(code) => code << 8,
-            None => {
-                status.terminating_signal().unwrap_or(0) | if status.dumped() { 128 } else { 0 }
-            }
+    status
+        .map(|status| {
+            let raw = if let Some(code) = status.exit_status() {
+                code << 8
+            } else if let Some(signal) = status.terminating_signal() {
+                signal | if status.dumped() { 128 } else { 0 }
+            } else {
+                return Err(io::ErrorKind::InvalidData.into());
+            };
+            Ok(std::process::ExitStatus::from_raw(raw))
         })
-    }))
+        .transpose()
 }
 
 /// How long one search may take. 2 s: slugger-mini-ouroboros-3740, 2026-12-30, an estimate: a
@@ -39,6 +43,7 @@ pub struct Workers {
     /// Everything found so far, a parent before what it started.
     known: Vec<Worker>,
     result: io::Result<()>,
+    signalled: bool,
 }
 
 impl Workers {
@@ -47,11 +52,25 @@ impl Workers {
     }
 
     fn stop_with(root: u32, mut list: impl FnMut(u32, Instant) -> io::Result<Vec<u32>>) -> Self {
+        Self::stop_checked(root, || Ok(true), &mut list)
+    }
+
+    /// Checks a saved identity after pinning the root, before signalling or following anything.
+    pub fn stop_if(root: u32, same: impl FnOnce() -> io::Result<bool>) -> Self {
+        Self::stop_checked(root, same, children)
+    }
+
+    fn stop_checked(
+        root: u32,
+        same: impl FnOnce() -> io::Result<bool>,
+        mut list: impl FnMut(u32, Instant) -> io::Result<Vec<u32>>,
+    ) -> Self {
         let mut workers = Self {
             root,
             identity: None,
             known: Vec::new(),
             result: Ok(()),
+            signalled: false,
         };
         match Worker::open(root) {
             Ok(identity) => workers.identity = identity,
@@ -60,9 +79,25 @@ impl Workers {
         if workers.identity.is_none() {
             return workers;
         }
+        match same().and_then(|same| {
+            if same {
+                workers.root_current()
+            } else {
+                Ok(false)
+            }
+        }) {
+            Ok(true) => {}
+            other => {
+                workers.identity = None;
+                workers.failed(other.err().unwrap_or_else(|| {
+                    io::Error::other("command identity changed before cleanup")
+                }));
+                return workers;
+            }
+        }
         for worker in workers.find(Instant::now() + SEARCH, &mut list) {
             // As for the shell, a refusal matters if the final kill is refused too.
-            let _ = workers.known[worker].signal(Signal::TERM);
+            workers.signalled |= workers.known[worker].signal(Signal::TERM).unwrap_or(false);
         }
         workers
     }
@@ -138,7 +173,7 @@ impl Workers {
     /// parent no longer leads to what it started.
     pub fn finish(mut self) -> io::Result<()> {
         self.catch_up();
-        self.kill()
+        self.kill().map(|_| ())
     }
 
     fn root_current(&self) -> io::Result<bool> {
@@ -148,9 +183,7 @@ impl Workers {
     /// Ends the original root and group as well as its discovered workers.
     pub fn finish_tree(mut self) -> io::Result<bool> {
         self.catch_up();
-        let had_workers = !self.known.is_empty();
         let current = self.root_current();
-        let alive = current.as_ref().is_ok_and(|current| *current);
         let group = match current {
             Ok(true) => signal_group(self.root, Signal::KILL),
             Ok(false) => Ok(false),
@@ -159,11 +192,9 @@ impl Workers {
         let root = self
             .identity
             .as_ref()
-            .map_or(Ok(()), |worker| worker.signal(Signal::KILL));
+            .map_or(Ok(false), |worker| worker.signal(Signal::KILL));
         self.kill()
-            .and(root)
-            .and(group)
-            .map(|signalled| signalled || alive || had_workers)
+            .and_then(|workers| root.and_then(|root| group.map(|group| workers || root || group)))
     }
 }
 
@@ -278,18 +309,19 @@ impl Workers {
         }
     }
 
-    fn kill(mut self) -> io::Result<()> {
+    fn kill(mut self) -> io::Result<bool> {
         // A parent before what it started, so no shell sees its child killed and writes about it.
         for worker in std::mem::take(&mut self.known) {
-            if let Err(e) = worker.signal(Signal::KILL)
+            match worker.signal(Signal::KILL) {
+                Ok(sent) => self.signalled |= sent,
                 // Linux also refuses to signal another user's process that has already ended.
-                && !inspect(worker.pid())
-                    .is_ok_and(|found| found.is_none_or(|info| info.zombie))
-            {
-                self.failed(e);
+                Err(_)
+                    if inspect(worker.pid())
+                        .is_ok_and(|found| found.is_none_or(|info| info.zombie)) => {}
+                Err(error) => self.failed(error),
             }
         }
-        self.result
+        self.result.map(|_| self.signalled)
     }
 }
 
@@ -472,14 +504,28 @@ mod tests {
         for pid in [0, 1, u32::MAX] {
             assert!(Workers::stop(pid).finish_tree().is_err());
         }
+
+        #[test]
+        fn a_refused_saved_identity_leaves_its_process_untouched() {
+            let mut cmd = Command::new("/bin/sleep");
+            cmd.arg("12");
+            crate::hooks::own_process_group(&mut cmd);
+            let mut child = cmd.spawn().unwrap();
+            let refused = Workers::stop_if(child.id(), || Ok(false)).finish_tree();
+            let untouched = child.try_wait().unwrap().is_none();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(refused.is_err() && untouched);
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Worker {
-    fn signal(&self, signal: Signal) -> io::Result<()> {
+    fn signal(&self, signal: Signal) -> io::Result<bool> {
         match rustix::process::pidfd_send_signal(&self.fd, signal) {
-            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::SRCH) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
@@ -527,11 +573,11 @@ impl Worker {
         Ok(inspect(self.pid)?.is_some_and(|info| info.start == self.start))
     }
 
-    fn signal(&self, signal: Signal) -> io::Result<()> {
+    fn signal(&self, signal: Signal) -> io::Result<bool> {
         if self.current()? {
-            send(self.pid, signal)?;
+            return send(self.pid, signal);
         }
-        Ok(())
+        Ok(false)
     }
 }
 

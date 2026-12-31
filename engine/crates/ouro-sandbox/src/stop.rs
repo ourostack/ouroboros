@@ -184,7 +184,11 @@ pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> usize {
                 continue;
             };
             if found.is_some_and(|p| p.start_token != 0 && command["start"] == p.start_token) {
-                if crate::exec::try_kill_tree(pid, None).is_err() {
+                if crate::exec::try_kill_tree_if(pid, None, |info| {
+                    command["start"] == info.start_token
+                })
+                .is_err()
+                {
                     continue;
                 }
                 stopped += 1;
