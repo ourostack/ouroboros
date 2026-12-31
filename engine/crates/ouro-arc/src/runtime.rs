@@ -594,6 +594,17 @@ impl ArcStore {
         })
     }
 
+    /// Drops the note `key`, which is no longer true.
+    pub fn forget_chat_note(&self, key: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "DELETE FROM runtime_blobs WHERE key = ?1",
+                params![format!("{CHAT_NOTE_PREFIX}{key}")],
+            )?;
+            Ok(())
+        })
+    }
+
     /// The notes `turn` reads in `chat`, oldest first. A note goes once a turn that read it has
     /// completed, so one that stops first leaves it for the next. A turn run `again` gets only
     /// what it read before: it may go on from its saved steps and never see a newer note.

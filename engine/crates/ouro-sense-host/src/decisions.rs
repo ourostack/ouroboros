@@ -10,7 +10,7 @@
 
 use super::PendingApproval;
 use crate::runner::ApprovalPrompt;
-use ouro_arc::{ArcStore, Result, StoredSideEffectPayload};
+use ouro_arc::{ArcStore, Result, SideEffectStatus, StoredSideEffectPayload};
 use ouro_core::exec::Trust;
 use ouro_core::turn::ApprovalDisposition;
 use ouro_sense_sdk::{ComposedUi, OutboundParams};
@@ -349,6 +349,20 @@ impl Decisions<'_> {
         Ok(ct_eq_str(&rec.digest, &expected_payload_digest))
     }
 
+    /// When card `id` was to expire as it was first written.
+    pub fn first_expiry(&self, id: u64) -> Option<u64> {
+        let raw = self.0.side_effect_payload(&fact("card", id)).ok()??;
+        let Card::Approval { expires_at_ms, .. } = serde_json::from_value(raw).ok()?;
+        Some(expires_at_ms)
+    }
+
+    /// Whether the card sent as `out_key` still waits to be sent again, so nobody is known to
+    /// have seen it. Its time starts once it goes out.
+    pub fn unseen(&self, out_key: &str) -> bool {
+        let sent = self.0.get_side_effect_and_payload(out_key);
+        matches!(sent, Ok((Some(rec), _)) if rec.status == SideEffectStatus::Attempted)
+    }
+
     /// Records what the turn `turn_key` decided. The first record stands, so every replay of
     /// the turn reads the same.
     pub fn decide(&self, turn_key: &str, decided: &Decided) -> Result<()> {
@@ -458,8 +472,21 @@ impl Decisions<'_> {
                     min_trust,
                     expires_at_ms,
                     ui,
-                }) if expires_at_ms > now_ms => {
+                }) => {
+                    // Its clock may have been restarted since the card was written.
+                    let asked = self.0.get_approval_with_generation(&checkpoint_id);
+                    let asked = asked.ok().flatten().map(|stored| stored.checkpoint);
+                    let expires_at_ms = asked
+                        .as_ref()
+                        .map_or(expires_at_ms, |cp| cp.expires_at_ms.max(expires_at_ms));
                     let delivered = self.is_delivered(id, &checkpoint_id, &digest, &out_key)?;
+                    let waits = asked.is_some_and(|cp| cp.stage.is_pending())
+                        && !delivered
+                        && self.unseen(&out_key);
+                    if expires_at_ms <= now_ms && !waits {
+                        stale.push((id, "expired"));
+                        continue;
+                    }
                     let pending = PendingApproval {
                         id,
                         session_id,
@@ -479,7 +506,6 @@ impl Decisions<'_> {
                         stale.push((older.id, "replaced"));
                     }
                 }
-                Ok(_) => stale.push((id, "expired")),
                 Err(_) => stale.push((id, "unreadable")),
             }
         }

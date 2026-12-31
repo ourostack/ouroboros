@@ -910,6 +910,42 @@ fn a_stream_needs_its_id_and_waits_while_paused() {
 }
 
 #[test]
+fn a_reply_with_nothing_on_screen_waits_for_the_resume_and_a_started_one_finishes() {
+    let r = rig(4000);
+    r.feed(OutboundKind::StreamStart, "a0", "started", "All of");
+    // Teams turns away the words that would open this one, so it is known but not shown.
+    r.fake.fail_next(429, None);
+    r.feed(OutboundKind::StreamStart, "b0", "unshown", "The other");
+    r.handler.pause(true);
+    r.handler.tick(now_ms() + 5_000);
+    r.feed(OutboundKind::StreamFinal, "a1", "started", "All of it");
+    let started = ("All of it".to_string(), false);
+    assert_eq!(r.chat(), std::slice::from_ref(&started));
+
+    let finals = [("b1", "unshown", "The other one"), ("c1", "new", "A third")];
+    let fin = |(key, sid, text)| params(OutboundKind::StreamFinal, key, Some(sid), text);
+    for held in finals {
+        // The host tries again while the pause lasts.
+        for _ in 0..2 {
+            assert!(err_of(r.handler.outbound(fin(held))).is_paused());
+        }
+    }
+    r.handler.tick(now_ms() + 5_000);
+    assert_eq!(r.chat(), std::slice::from_ref(&started));
+
+    r.handler.pause(false);
+    for held in finals {
+        r.handler.outbound(fin(held)).unwrap();
+        r.handler.outbound(fin(held)).unwrap();
+    }
+    let whole = |text: &str| (text.to_string(), false);
+    assert_eq!(
+        r.chat(),
+        [started, whole("The other one"), whole("A third")]
+    );
+}
+
+#[test]
 fn typing_sends_keepalives_until_stopped_and_not_while_paused() {
     let r = rig(4000);
     let typing = |state| TypingParams {
