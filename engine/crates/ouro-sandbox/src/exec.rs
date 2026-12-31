@@ -26,6 +26,8 @@ pub struct Launch {
     pub command: Command,
     pub backend: BackendKind,
     pub container: Option<ContainerHandle>,
+    #[cfg(windows)]
+    pub(crate) windows_shell_source: Option<String>,
 }
 
 /// The code a shell gives: 128 plus the signal for a command a signal ended.
@@ -63,19 +65,25 @@ pub struct Detached {
 
 /// `cmd` with no confinement, in the daemon's own environment.
 pub(crate) fn unsandboxed(cmd: &CommandSpec) -> Launch {
+    #[cfg(not(windows))]
     let mut command = Command::new(&cmd.program);
+    #[cfg(not(windows))]
+    command.args(&cmd.args);
+    #[cfg(windows)]
+    let mut command = crate::windows::unconfined_command(cmd);
     // With the folders of tools it may lack: a `ffmpeg` this computer has is one the agent can run.
     let path = std::env::var_os("PATH")
         .map_or_else(|| SYSTEM_PATH.into(), |_| ouro_core::exec::tool_path());
     command
         .env("PATH", timeout::on_path(path))
-        .args(&cmd.args)
         .current_dir(&cmd.cwd)
         .envs(cmd.env.iter().map(|(k, v)| (k, v)));
     Launch {
         command,
         backend: BackendKind::Unsandboxed,
         container: None,
+        #[cfg(windows)]
+        windows_shell_source: cmd.windows_shell_source.clone(),
     }
 }
 

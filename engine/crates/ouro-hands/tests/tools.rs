@@ -513,6 +513,136 @@ fn a_shell_passes_on_its_turns_trust_until_its_time_limit() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_shell_preserves_quoted_source_in_background_and_foreground() {
+    let work = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let sandbox = Arc::new(Sandbox::detect());
+    let jobs = manager(state.path(), sandbox.clone());
+    let shell = ShellTools::new(work.path(), spec(), sandbox, jobs.clone());
+    std::fs::write(
+        work.path().join("program.py"),
+        "import time; print(5355, flush=True); time.sleep(0.1)\n",
+    )
+    .unwrap();
+    std::fs::write(work.path().join("quoted program.py"), "print(5355)\n").unwrap();
+    let bin = work.path().join("program files");
+    std::fs::create_dir(&bin).unwrap();
+    let cmd = bin.join("cmd.exe");
+    std::fs::copy(
+        Path::new(&std::env::var("SystemRoot").unwrap()).join("System32/cmd.exe"),
+        &cmd,
+    )
+    .unwrap();
+    let executable = format!("\"{}\" /D /C echo 5355", cmd.display());
+    for (command, expected, code) in [
+        (
+            r#"python -c "import time; print(5355, flush=True); time.sleep(0.1)""#,
+            "5355",
+            0,
+        ),
+        ("python program.py", "5355", 0),
+        (r#"python "quoted program.py""#, "5355", 0),
+        (executable.as_str(), "5355", 0),
+        (
+            r#"python -c "import sys; print(5355); print('stderr', file=sys.stderr); sys.exit(7)""#,
+            "5355",
+            7,
+        ),
+        (
+            r#"echo one> "a file.txt" & type "a file.txt" | findstr one"#,
+            "one",
+            0,
+        ),
+    ] {
+        for background in [true, false] {
+            let out = shell.execute(
+                &ToolCall {
+                    id: "c".into(),
+                    name: "shell".into(),
+                    input: json!({"command": command, "background": background}),
+                },
+                &ToolContext {
+                    trust: Trust::Family,
+                    ..ctx()
+                },
+            );
+            let body: Value = serde_json::from_str(&out.content).unwrap();
+            if background {
+                assert!(!out.is_error, "{body}");
+                let id = body["job_id"].as_str().unwrap();
+                let job = || jobs.store().get_job(id).unwrap().unwrap();
+                assert!(wait_for(|| job().status == JobStatus::Exited), "{body}");
+                let job = job();
+                assert_eq!(job.exit_code, Some(code), "{command}: {job:?}");
+                assert_eq!(job.command, command);
+                let saved = std::fs::read_to_string(&job.log_path).unwrap();
+                let tail = jobs.log_tail(&job, 4000);
+                assert_eq!(saved, tail);
+                assert!(saved.lines().any(|line| line.trim() == expected), "{saved}");
+                assert_eq!(saved.contains("stderr"), code == 7, "{saved}");
+            } else {
+                assert_eq!(out.is_error, code != 0, "{body}");
+                assert_eq!(body["exit_code"], code, "{command}: {body}");
+                assert_eq!(body["stdout"].as_str().unwrap().trim(), expected, "{body}");
+                assert_eq!(
+                    body["stderr"].as_str().unwrap().trim(),
+                    if code == 7 { "stderr" } else { "" },
+                    "{body}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_generic_arguments_are_not_reinterpreted_as_shell_source() {
+    use ouro_sandbox::CommandSpec;
+
+    let work = tempfile::tempdir().unwrap();
+    let sandbox = Sandbox::detect();
+    let spec = SandboxSpec::unsandboxed("owner");
+    for args in [
+        vec!["/C", r#"python -c print("kept")"#],
+        vec!["/S", "/C", r#"python -c print("kept")"#],
+    ] {
+        let command = CommandSpec::new("cmd", &args, work.path());
+        let out = sandbox
+            .run(&spec, &command, &CancelToken::new(), None)
+            .unwrap();
+        assert_eq!(out.exit_code, Some(0), "{args:?}: {out:?}");
+        assert_eq!(out.stdout.trim(), "kept", "{args:?}: {out:?}");
+        let log = work.path().join("log");
+        std::fs::write(&log, "").unwrap();
+        let mut detached = sandbox.spawn_detached(&spec, &command, &log).unwrap();
+        assert!(detached.child.wait().unwrap().success(), "{args:?}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "kept");
+    }
+
+    let arguments = ["two words", "", r"trail\", r#"a"b"#, "&|<>^()%!"];
+    let mut args = vec!["-c", "import json,sys; print(json.dumps(sys.argv[1:]))"];
+    args.extend(arguments);
+    let command = CommandSpec::new("python", &args, work.path());
+    let out = sandbox
+        .run(&spec, &command, &CancelToken::new(), None)
+        .unwrap();
+    assert_eq!(out.exit_code, Some(0), "{out:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(out.stdout.trim()).unwrap(),
+        json!(arguments)
+    );
+    let log = work.path().join("argv.log");
+    let mut detached = sandbox.spawn_detached(&spec, &command, &log).unwrap();
+    assert!(detached.child.wait().unwrap().success());
+    let saved = std::fs::read_to_string(log).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(saved.trim()).unwrap(),
+        json!(arguments)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn shell_commands_get_normal_modes_but_state_stays_private() {
