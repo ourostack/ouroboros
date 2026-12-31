@@ -5244,6 +5244,71 @@ impl Daemon {
         self.delegate_scoped(parent_session, task, lane, trust, model, None)
     }
 
+    /// Starts stopped owners' checkpointed children even when their original parent turn ended.
+    pub fn resume_subagents(&self) -> Result<()> {
+        let shared = self.ensure_state()?;
+        let records =
+            DaemonSubagentSpawner::resumable(&shared.arc).map_err(DaemonError::ControlApi)?;
+        let lanes = self
+            .lanes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                DaemonError::ControlApi("child recovery needs the daemon's lane executors".into())
+            })?;
+        let hooks = Arc::new(self.hooks()?);
+        let mut seen = std::collections::HashSet::new();
+        for record in records {
+            let parent = record.body["parent_session"].as_str().ok_or_else(|| {
+                DaemonError::ControlApi("a resumable child has no parent conversation".into())
+            })?;
+            let lane = if record.body["checkpoint"]["config"]["lane"] == "inner" {
+                LaneName::Inner
+            } else {
+                LaneName::Outward
+            };
+            if !seen.insert((parent.to_string(), lane.as_str())) {
+                continue;
+            }
+            let mut req = TurnRequest::new(parent, "");
+            req.lane = lane;
+            req.trust = Trust::Family;
+            let selected = self
+                .bundle()
+                .agent
+                .lane(lane)
+                .model
+                .clone()
+                .ok_or_else(|| {
+                    DaemonError::ControlApi("child recovery needs a configured lane model".into())
+                })?;
+            let cfg = self.subagent_turn_config(&req, &selected, "");
+            let _tools =
+                self.tools_with_subagents(None, shared, &hooks, cfg, Some(lanes.executor(lane)));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_subagents_in_doubt(&self) -> bool {
+        self.ensure_state()
+            .and_then(|shared| {
+                DaemonSubagentSpawner::in_doubt(&shared.arc).map_err(DaemonError::ControlApi)
+            })
+            .unwrap_or_else(|error| {
+                self.sink.emit(
+                    TelemetryEvent::new(
+                        "subagents",
+                        "subagent_recovery_error",
+                        Level::Error,
+                        self.clock.now_ms(),
+                    )
+                    .attr("error", error.to_string()),
+                );
+                true
+            })
+    }
+
     fn delegate_scoped(
         &self,
         parent_session: &str,
