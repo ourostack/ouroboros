@@ -314,6 +314,27 @@ final class OuroDaemonClientTests: XCTestCase {
 
     // MARK: - Overview
 
+    func testCountsOuroCouldNotReadAreUnknownNotZero() async throws {
+        let transport = routed([
+            "/v1/status": #"{"status":"partial","message":"Partly read.","agent":"companion","ready":false,"paused":null,"pending_approvals":null,"running_jobs":null,"state":{"db_present":null,"records":null,"read_error":"too slow","unread":["records"]}}"#,
+            "/v1/obligations": #"{"outward":[{"id":"o1","title":"Reply to Ari","status":"open"}],"inner":[],"total":1}"#,
+        ])
+        let state = await MainActor.run { OuroCompanionState(client: try! makeClient(transport)) }
+        await MainActor.run {
+            XCTAssertNil(state.obligationsCount, "nothing has answered yet")
+            XCTAssertNil(state.continuityTotalCount)
+        }
+        await state.refresh()
+
+        await MainActor.run {
+            XCTAssertEqual(state.status?.status, "partial")
+            XCTAssertEqual(state.obligationsCount, 1)
+            XCTAssertNil(state.habitsCount)
+            XCTAssertNil(state.episodesCount)
+            XCTAssertNil(state.continuityTotalCount)
+        }
+    }
+
     func testRefreshDecodesLiveStatusRuntimeAndContinuity() async throws {
         let transport = routed([
             "/v1/status": #"""

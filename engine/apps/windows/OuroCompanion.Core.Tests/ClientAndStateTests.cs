@@ -491,6 +491,25 @@ public sealed class ClientAndStateTests
     // Overview
 
     [Fact]
+    public async Task Counts_Ouro_could_not_read_are_unknown_not_zero()
+    {
+        var ouro = new FakeOuro(new()
+        {
+            ["/v1/status"] = """{"status":"partial","message":"Partly read.","agent":"companion","ready":false,"paused":null,"pending_approvals":null,"running_jobs":null,"state":{"db_present":null,"records":null,"read_error":"too slow","unread":["records"]}}""",
+            ["/v1/obligations"] = """{"outward":[{"id":"o1","title":"Reply to Ari","status":"open"}],"inner":[],"total":1}""",
+        });
+        var viewModel = new OuroCompanionViewModel(CreateClient(ouro));
+
+        await viewModel.RefreshAsync();
+
+        Assert.Equal("partial", viewModel.Status!.Status);
+        Assert.Equal(1, viewModel.ObligationsCount);
+        Assert.Null(viewModel.HabitsCount);
+        Assert.Null(viewModel.EpisodesCount);
+        Assert.Null(viewModel.ContinuityTotalCount);
+    }
+
+    [Fact]
     public async Task Refresh_decodes_live_status_runtime_and_continuity()
     {
         var ouro = new FakeOuro(new()
