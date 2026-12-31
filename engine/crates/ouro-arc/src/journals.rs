@@ -1148,7 +1148,8 @@ impl ArcStore {
                     continue;
                 };
                 set_turn(tx, &key, TurnStatus::Completed, turn.attempts, None, None)?;
-                crate::owed::join(tx, reader, &key, now_ms)?;
+                set_flag(tx, &joined_flag(reader, &key), true, now_ms)?;
+                crate::owed::pass_over(tx, reader, &key, now_ms)?;
             }
             Ok(())
         })
