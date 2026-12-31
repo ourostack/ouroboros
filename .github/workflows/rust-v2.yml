@@ -2,7 +2,7 @@ name: rust-v2
 
 # Ouroboros v2 engine (engine/): format, lint and test on every OS before a change to it merges. Pull requests
 # run Linux and Windows; the merge queue adds macOS.
-# Uses a fast path-detection job (`changes`) and a summary gate (`rust-v2`) that always reports,
+# Uses a fast path-detection job (`changes`) and a closing job (`rust-v2`),
 # so the check can be required on main without stalling non-engine PRs or merge-queue builds.
 
 on:
@@ -496,8 +496,7 @@ jobs:
           echo "::error::The audit couldn't fetch what it needs in 3 tries. Run this job again."
           exit 1
 
-  # Always-reporting summary gate for required branch/merge-queue status checks.
-  # Passes when `changes` reports nothing to test; otherwise
+  # The required check for pull requests and the merge queue. Passes when `changes` reports nothing to test; otherwise
   # requires the cross-OS `rust` matrix, `install` and `audit` to succeed.
   gate:
     # Skipped when everything passed: a merge queue takes a skipped required check as a pass, and there a machine for this job
