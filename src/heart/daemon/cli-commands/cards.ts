@@ -63,7 +63,7 @@ export function runsOnV2(name: string, run?: string): CliErrorCard {
 
 /** ouro-v2 does this for the agent, and isn't installed. */
 export function v2Missing(name: string): CliErrorCard {
-  return { code: "v2-missing", means: `ouro ${name} is done by the ouro-v2 program, which isn't on PATH or in ~/.local/bin.`, fix: "Install ouro-v2 from the address in the text, then run the command again." }
+  return { code: "v2-missing", means: `ouro ${name} is done by the ouro-v2 program, which isn't on PATH or in ~/.local/bin.`, fix: "Run ouro update, which installs it, or follow the address in the text. Then run the command again." }
 }
 
 /** Reaching an agent's MCP servers: which agent wasn't clear, or it is on ouro-v2 and that isn't installed. */

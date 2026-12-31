@@ -406,7 +406,7 @@ describe("chat with an agent that runs on ouro-v2", () => {
 
     expect(refusal).toMatchObject({ code: "v2-missing" })
     expect((refusal as Error).message).toContain(`<path to ouro-v2> chat --bundle ${bundleRoot}`)
-    expect((refusal as Error).message).toContain("engine/README.md#install-a-shared-binary")
+    expect((refusal as Error).message).toMatch(/run: ouro update|install-a-release/)
   })
 })
 

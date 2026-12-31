@@ -88,6 +88,7 @@ import {
 import { getDefaultModelForProvider, getProviderModelMismatchMessage } from "../provider-models"
 import { getOuroCliHome, buildChangelogCommand, compareCliVersions } from "../versioning/ouro-version-manager"
 import type { VersionIntent } from "../versioning/version-intent"
+import { howToGetOuroV2, INSTALL_OURO_V2 } from "../versioning/install-ouro-v2"
 import { SELF_UPDATE_FAILURE_OUTCOMES } from "../versioning/update-state"
 import { isTarballNotServedYet, ReleaseInstallError } from "../versioning/release-sources"
 import { CLI_UPDATE_CHECK_TIMEOUT_MS, type CheckForUpdateResult } from "../versioning/update-checker"
@@ -1182,12 +1183,24 @@ async function messageV2Agent(command: Extract<OuroCliCommand, { kind: "message.
   return sent.text
 }
 
+/** Installs ouro-v2 when this computer has none and can. False when it can't, and the caller says what that means. */
+export async function getOuroV2(effect: string, deps: OuroCliDeps): Promise<boolean> {
+  if (!deps.installOuroV2) return false
+  deps.writeStdout("Installing what runs agents here (ouro-v2). This can take a minute.")
+  try {
+    await deps.installOuroV2()
+  } catch (error) {
+    throw Object.assign(new Error(`ouro-v2, which runs agents here, couldn't be installed, so ${effect}: ${error instanceof Error ? error.message : String(error)}.\nTry again, or install it yourself: ${INSTALL_OURO_V2}`), { code: "v2-missing" })
+  }
+  return true
+}
+
 /** The error for a command that needs ouro-v2 where it isn't installed. It is here because the Ouro AX census looks for a card's codes in this file. */
 export function v2Missing(why: string, effect: string, run: string): Error {
   const message = [
     `${why}, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so ${effect}.`,
-    `If it is installed somewhere else, run it from there: <path to ouro-v2> ${run}`,
-    "If it isn't installed, install it, then run this again: https://github.com/ourostack/ouroboros/blob/main/engine/README.md#install-a-shared-binary",
+    howToGetOuroV2(),
+    `If it is installed somewhere else, add its folder to PATH, or run it from there: <path to ouro-v2> ${run}`,
   ].join("\n")
   return Object.assign(new Error(message), { code: "v2-missing" })
 }
@@ -2626,8 +2639,11 @@ async function resolveHatchInput(command: Extract<OuroCliCommand, { kind: "hatch
 
 // ── Hatch on ouro-v2 ──
 
-/** Whether a new agent belongs on ouro-v2: it is installed, and v1's daemon runs no agent here (by the rule `ouro up` follows), or there are no agents yet. */
-async function hatchesOnV2(deps: OuroCliDeps): Promise<boolean> {
+/**
+ * Whether a new agent belongs on ouro-v2: v1's daemon runs no agent here (by the rule `ouro up` follows), or there are no
+ * agents yet. With `install`, ouro-v2 is there afterwards.
+ */
+async function hatchesOnV2(deps: OuroCliDeps, install = true): Promise<boolean> {
   // The switch keeps a test that gives no stand-in away from the agents of the machine that runs it.
   if (!deps.findOuroV2 && (globalThis as Record<symbol, unknown>)[Symbol.for("ouro.test.noRealOuroV2")]) return false
   const bundlesRoot = (await import("./v2-lifecycle")).bundlesRootOf(deps)
@@ -2635,10 +2651,11 @@ async function hatchesOnV2(deps: OuroCliDeps): Promise<boolean> {
   if (!v2Only && anyAgentIn(bundlesRoot)) return false
   /* v8 ignore next -- production default: tests stand in for the installed program @preserve */
   if ((deps.findOuroV2 ?? findOuroV2Binary)()) return true
+  if (install ? await getOuroV2("no agent was made", deps) : deps.installOuroV2) return true
   if (!v2Only) return false
   throw Object.assign(new Error([
     "The agents on this machine run on ouro-v2, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so a new agent can't be hatched. Nothing was changed.",
-    "Install it, or add the folder it is in to PATH, then run this again: https://github.com/ourostack/ouroboros/blob/main/engine/README.md#install-a-shared-binary",
+    `${howToGetOuroV2()}\nIf it is installed somewhere else, add its folder to PATH. Then run this again.`,
   ].join("\n")), { code: "v2-missing" })
 }
 
@@ -2674,7 +2691,9 @@ async function handHatchToOuroV2(command: Extract<OuroCliCommand, { kind: "hatch
   }
   const args = ["hatch", "--answers", file]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
-  const help = await (deps.captureV2Command ?? captureV2Command)(["help", "--json"])
+  const askHelp = () => (deps.captureV2Command ?? captureV2Command)(["help", "--json"])
+  let help = await askHelp()
+  if (!help && await getOuroV2("no agent was made", deps)) help = await askHelp()
   if (help?.exitCode === 0 && !help.stdout.includes('"hatch"')) {
     throw Object.assign(new Error(`${file} has answers for ouro-v2, and the ouro-v2 here is too old to make an agent from them. Nothing was changed. Run ${ouroCommand(deps)} update, then run this again.`), { code: "v2-too-old" })
   }
@@ -2846,7 +2865,7 @@ async function hatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" 
 
 /** Has the guide hatch a new agent, then starts it where it runs and opens its chat. */
 async function hatchWithGuide(deps: OuroCliDeps): Promise<string> {
-  const onV2 = await hatchesOnV2(deps)
+  const onV2 = await hatchesOnV2(deps, canAskPerson(deps))
   if (onV2 && !canAskPerson(deps)) {
     throw needsTerminal(`Hatching an agent asks questions, and there is no terminal to ask them in. Nothing was changed. Run ${ouroCommand(deps)} hatch in a terminal, or answer in a file: ${hatchAnswersHelp(deps)}`)
   }
@@ -8951,7 +8970,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       }
     /* v8 ignore stop */
     } else if (discovered.length === 0 && deps.runSerpentGuide) {
-      if (!canAskPerson(deps) && await hatchesOnV2(deps)) {
+      if (!canAskPerson(deps) && await hatchesOnV2(deps, false)) {
         throw needsTerminal(`There are no agents here yet, and no terminal to ask what to do about it. Bring one over with ${ouroCommand(deps)} clone <git remote>, or make a new one with ${hatchAnswersHelp(deps)}`)
       }
       // Hatch-or-clone choice when promptInput is available

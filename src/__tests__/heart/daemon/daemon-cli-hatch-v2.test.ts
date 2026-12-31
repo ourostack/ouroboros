@@ -386,6 +386,43 @@ describe("which engine a new agent gets", () => {
 
   it("is v1 where ouro-v2 isn't installed", () => onV1({ findOuroV2: () => null }))
 
+  it("is ouro-v2 on a new computer, which `ouro` installs first", async () => {
+    let installed = false
+    const installOuroV2 = vi.fn(async () => { installed = true })
+    const { done, root, out } = run(["hatch", "--answers", answersFile(ANSWERS), "--no-chat"], { findOuroV2: () => installed ? "/bin/ouro-v2" : null, installOuroV2 })
+    await done
+    expect(installOuroV2).toHaveBeenCalledOnce()
+    expect(out.join("\n")).toContain("Installing what runs agents here")
+    expect(read(root, "bundle-meta.json")).toMatchObject({ engine: "rust-v2" })
+  })
+
+  it("makes no agent when ouro-v2 can't be installed, and says why", async () => {
+    const { done } = run(["hatch", "--answers", answersFile(ANSWERS)], { findOuroV2: () => null, installOuroV2: async () => { throw new Error("HTTP 503 from github.com") } })
+    await expect(done).rejects.toMatchObject({ code: "v2-missing", message: expect.stringMatching(/so no agent was made: HTTP 503 from github\.com\.\nTry again, or .*#install-a-release/) })
+    expect(fs.readdirSync(bundlesRoot)).toEqual([])
+  })
+
+  it("installs ouro-v2 for a file with answers only it understands", async () => {
+    let installed = false
+    const captureV2Command = vi.fn(async () => installed ? { exitCode: 0, stdout: '"hatch"', stderr: "" } : null)
+    const { done, deps } = run(["hatch", "--answers", answersFile({ ...ANSWERS, helpWith: "travel" })], { captureV2Command, installOuroV2: async () => { installed = true } })
+    await done
+    expect(deps.runV2Command).toHaveBeenCalledWith("hatch", expect.anything(), { aboutAgent: "Ada" })
+  })
+
+  it("stays v1 beside an agent on v1, and installs nothing", async () => {
+    agentHere("bob", {})
+    const installOuroV2 = vi.fn()
+    await onV1({ findOuroV2: () => null, installOuroV2 })
+    expect(installOuroV2).not.toHaveBeenCalled()
+  })
+
+  it("installs nothing when nobody can answer the guide", async () => {
+    const installOuroV2 = vi.fn()
+    await expect(run(["hatch"], { runSerpentGuide: vi.fn(), findOuroV2: () => null, installOuroV2 }).done).rejects.toMatchObject({ code: "needs-terminal" })
+    expect(installOuroV2).not.toHaveBeenCalled()
+  })
+
   it("is v1 beside an agent on v1", async () => {
     agentHere("bob", {})
     await onV1({})
