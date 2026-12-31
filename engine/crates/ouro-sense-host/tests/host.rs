@@ -195,7 +195,7 @@ fn on_the_phone(
     records.push(shut_out);
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("staging")).unwrap();
-    let tweak = |c: &mut ouro_sense_host::HostConfig| {
+    let tweak = |c: &mut ouro_sense_host::config::HostConfig| {
         let voice = c.senses.iter_mut().find(|s| s.sense_id == "voice");
         voice.unwrap().transports.push(TransportBinding {
             transport: "voice_pstn".into(),
@@ -359,6 +359,8 @@ fn a_strangers_call_is_noted_once_with_how_often_that_number_rang() {
         "464",
         "+464",
         "anonymous",
+        "unknown",
+        "",
         "sip:anonymous@anonymous.invalid",
     ]
     .iter()
@@ -368,6 +370,8 @@ fn a_strangers_call_is_noted_once_with_how_often_that_number_rang() {
             let call = format!("CA-{n}-{time}");
             client.send_inbound(&ring(&call, from)).unwrap();
             assert!(rig.host.wait_idle(T));
+            let from_field = &held(&rig, &format!("call:{call}")).unwrap()["from"];
+            assert!(from_field.is_null(), "{from_field}");
             let note = note(&call);
             assert!(
                 note.contains("a stranger whose number doesn't show rang. ")
