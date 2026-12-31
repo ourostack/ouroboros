@@ -169,6 +169,8 @@ chat AS NOT MATERIALIZED (
          i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts, t.machine_id,
          EXISTS (SELECT 1 FROM control_flags f
                  WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
+         EXISTS (SELECT 1 FROM control_flags f
+                 WHERE f.name = 'unanswered:' || i.idempotency_key AND f.value = 1) AS unanswered,
          t.lost,
          EXISTS (SELECT 1 FROM side_effect_journal j
                  WHERE j.idempotency_key > 'out:' || t.answerer || ':'
@@ -191,7 +193,8 @@ chat AS NOT MATERIALIZED (
 owed AS MATERIALIZED (
   SELECT c.seq, c.k, c.tr, c.conv, c.at, c.lost, c.last_error, c.machine_id
   FROM failed CROSS JOIN chat c ON c.seq = failed.seq
-  WHERE c.words AND c.conv IS NOT NULL AND NOT c.settled AND (c.lost OR NOT c.replied)
+  WHERE c.words AND c.conv IS NOT NULL
+  AND (c.unanswered OR (NOT c.settled AND (c.lost OR NOT c.replied)))
 ),
 -- The newest message answered in each chat that has one of those. One before all of them settles
 -- none, so the search ends there: the chat may be long.
@@ -200,6 +203,7 @@ answered AS MATERIALIZED (
     coalesce((
       SELECT c.seq FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.oldest
       AND substr(c.k, 1, 5) <> 'owed:'
+      AND c.attempts > 0 AND NOT c.unanswered
       AND (c.settled OR (NOT c.lost AND (c.replied
          OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
              AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)
@@ -212,6 +216,7 @@ answered AS MATERIALIZED (
                   WHERE m.idempotency_key = substr(c.k, 6 + instr(substr(c.k, 6), ':'))))
       FROM chat c WHERE c.k > 'owed:' AND c.k < 'owed;' AND +c.tr = o.tr AND +c.conv = o.conv
       AND +c.seq > o.oldest
+      AND c.attempts > 0 AND NOT c.unanswered
       AND (c.settled OR (NOT c.lost AND (c.replied
          OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
              AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)))))
@@ -411,6 +416,17 @@ impl ArcStore {
     /// A silent turn completed successfully, but did not answer earlier messages.
     pub fn mark_unanswered(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&format!("unanswered:{inbound_key}"), true, now_ms)
+    }
+
+    /// Clears [`Self::mark_unanswered`] when a later turn answers the message.
+    pub fn clear_unanswered(&self, inbound_key: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "DELETE FROM control_flags WHERE name = ?1",
+                [format!("unanswered:{inbound_key}")],
+            )?;
+            Ok(())
+        })
     }
 
     /// Marks the failed turn `inbound_key` as settled by its recovery turn's answer.
@@ -655,6 +671,69 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_from_a_joined_message_does_not_clear_an_older_unanswered_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        heard(&store, "alice", "group", 1, None);
+        heard(&store, "bob", "group", 2, Some("failed"));
+        heard(&store, "alice again", "group", 3, Some("failed"));
+
+        let conn = store.lock_conn();
+        conn.execute(
+            "UPDATE turn_attempts SET attempts = 0 WHERE inbound_key = 'alice again'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, 1)",
+            [joined_flag("alice", "alice again")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO side_effect_journal (idempotency_key, action, digest, \
+             supports_idempotency, can_reconcile, status, attempts, receipt, attempted_at_ms, \
+             generation) VALUES ('out:alice:1', 'send', '', 1, 1, 'attempted', 1, '{}', 1, 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let owed = || {
+            store
+                .owed_inbound(0)
+                .unwrap()
+                .into_iter()
+                .flat_map(|chat| chat.messages)
+                .map(|message| message.inbound_key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(owed(), ["bob"]);
+        store.mark_unanswered("alice again", 4).unwrap();
+        assert_eq!(owed(), ["bob", "alice again"]);
+        store.clear_unanswered("alice again").unwrap();
+        assert_eq!(owed(), ["bob"]);
+
+        let conn = store.lock_conn();
+        conn.execute(
+            "UPDATE turn_attempts SET attempts = 1, last_error = NULL WHERE inbound_key = 'alice again'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO side_effect_journal (idempotency_key, action, digest, \
+             supports_idempotency, can_reconcile, status, attempts, receipt, attempted_at_ms, \
+             generation) VALUES ('out:alice again:1', 'send', '', 1, 1, 'attempted', 1, '{}', 1, 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(
+            owed().is_empty(),
+            "a turn that started and answered settles Bob"
+        );
+    }
+
+    #[test]
     fn only_a_turn_an_outage_ended_is_reopened_and_once_for_each_outage() {
         let dir = tempfile::tempdir().unwrap();
         let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
@@ -765,6 +844,8 @@ chat AS (
          i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts, t.machine_id,
          EXISTS (SELECT 1 FROM control_flags f
                  WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
+         EXISTS (SELECT 1 FROM control_flags f
+                 WHERE f.name = 'unanswered:' || i.idempotency_key AND f.value = 1) AS unanswered,
          EXISTS (SELECT 1 FROM side_effect_journal j
                  WHERE j.idempotency_key > 'out:' || t.answerer || ':'
                  AND j.idempotency_key < 'out:' || t.answerer || ';'
@@ -796,10 +877,10 @@ answered AS (
       SELECT m.seq FROM inbound_journal m
       WHERE m.idempotency_key = substr(k, 6 + instr(substr(k, 6), ':'))) ELSE seq END) AS s
   FROM chat
-  WHERE settled OR (NOT lost AND (replied
+  WHERE attempts > 0 AND NOT unanswered AND (settled OR (NOT lost AND (replied
      OR (status = 'completed' AND last_error IS NULL AND attempts > 0
          AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1)
-         AND (words OR substr(k, 1, 5) = 'owed:'))))
+         AND (words OR substr(k, 1, 5) = 'owed:')))))
   GROUP BY tr, conv
 )
 SELECT c.k, c.tr, c.conv, c.payload, c.at, CASE WHEN c.lost THEN ?2 ELSE c.last_error END, c.machine_id
@@ -807,7 +888,7 @@ FROM chat c
 LEFT JOIN answered a ON a.tr = c.tr AND a.conv IS c.conv
 WHERE substr(c.k, 1, 5) <> 'owed:' AND c.words AND c.conv IS NOT NULL
   AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.last_error IS NOT NULL)))
-  AND NOT c.settled AND (c.lost OR NOT c.replied)
+  AND (c.unanswered OR (NOT c.settled AND (c.lost OR NOT c.replied)))
   AND c.seq > coalesce(a.s, 0)
 ORDER BY c.seq";
 

@@ -441,6 +441,73 @@ fn a_later_turn_in_the_chat_is_shown_its_owed_messages_and_answers_them() {
 }
 
 #[test]
+fn recovery_does_not_settle_a_follow_up_whose_question_was_cut_off() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
+    let continue_rx = Arc::new(Mutex::new(continue_rx));
+    let (runner, seen) = model(move |req| {
+        if req.clean_context {
+            return TurnReply::Text("I answered the paste.".into());
+        }
+        started_tx.send(()).unwrap();
+        continue_rx.lock().unwrap().recv_timeout(T).unwrap();
+        req.cancel.take_steering();
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    client
+        .send_inbound(&in_group("paste", "juno-ext", "A long paste"))
+        .unwrap();
+    started_rx.recv_timeout(T).unwrap();
+
+    let question = format!("{} What was the answer?", "paste ".repeat(500));
+    client
+        .send_inbound(&in_group("question", "juno-ext", &question))
+        .unwrap();
+    client
+        .send_inbound(&in_group("short-question", "juno-ext", "Which day works?"))
+        .unwrap();
+    continue_tx.send(()).unwrap();
+    assert!(d.rig.host.wait_idle(T));
+
+    let brief = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|request| request.clean_context)
+        .unwrap()
+        .text
+        .clone();
+    assert!(brief.contains("That turn had also read this"));
+    assert!(brief.contains("Which day works?"));
+    assert!(!brief.contains("What was the answer?"));
+    assert_eq!(
+        d.rig
+            .store
+            .owed_in_chat("chat-dm", GROUP, 0)
+            .unwrap()
+            .iter()
+            .map(|message| message.inbound_key.as_str())
+            .collect::<Vec<_>>(),
+        ["chat:chat-dm:question"],
+        "a recovery answer to the visible prefix must not settle the cut-off question"
+    );
+    assert!(
+        d.rig
+            .store
+            .flag("unanswered:chat:chat-dm:question")
+            .unwrap()
+    );
+    assert_eq!(sent_to(&rec, GROUP), ["I answered the paste."]);
+    stop(d, client);
+}
+
+#[test]
 fn a_stale_owed_message_is_left_to_the_agents_judgment() {
     let (runner, _) = poisoned_build();
     let d = start(None, "v1", runner, T15);

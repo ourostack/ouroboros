@@ -321,6 +321,20 @@ impl Job {
         })
     }
 
+    /// What a running turn read of it: its words and the lines about its files.
+    fn as_read(&self) -> Option<String> {
+        if self.is_handed() || owed::is_owed_replay(&self.key) {
+            return None;
+        }
+        let lines: Vec<_> = self
+            .steer
+            .iter()
+            .cloned()
+            .chain(self.file_notes())
+            .collect();
+        Some(lines.join("\n")).filter(|read| !read.trim().is_empty())
+    }
+
     /// The lines about its files, then about those its sense received but could not stage, so
     /// none is ever silently lost.
     fn file_notes(&self) -> Vec<String> {
@@ -846,6 +860,11 @@ fn clip(text: &str, max: usize) -> String {
     format!("{}\u{2026}", cut.trim_end())
 }
 
+fn recovery_quote_is_whole(text: &str) -> bool {
+    let text = text.trim();
+    text.is_empty() || text.chars().count() <= RECOVERY_QUOTE_CHARS
+}
+
 /// What the person may have heard from the turn that failed.
 #[derive(Clone, Copy, PartialEq)]
 enum Heard {
@@ -859,16 +878,17 @@ enum Heard {
 }
 
 /// The message a recovery turn starts from: what failed, where in the request the provider
-/// pointed if it said, what the failed turn was asked and what the agent last sent in the chat.
+/// pointed if it said, what the failed turn was asked and read later, and what the agent last sent.
 fn recovery_brief(
     detail: &str,
     streak: u32,
-    asked: &str,
+    messages: (&str, &[(String, bool, String)]),
     earlier: Option<&str>,
     recent: &[(u64, String)],
     now_ms: u64,
     (heard, beside): (Heard, &str),
 ) -> String {
+    let (asked, later) = messages;
     let mut brief = if heard == Heard::Unsure {
         format!(
             "[harness: recovery] This turn failed while checking earlier replies. An iMessage may not have arrived, or it may already be there. {}\n\n",
@@ -917,6 +937,15 @@ fn recovery_brief(
             for line in clip(asked, RECOVERY_QUOTE_CHARS).lines() {
                 brief.push_str(&format!("> {line}\n"));
             }
+        }
+    }
+    for (_, apart, read) in later {
+        brief.push_str("That turn had also read this, which they wrote while it worked:\n");
+        if *apart {
+            brief.push_str(&format!("{JOINED_APART}\n"));
+        }
+        for line in clip(read, RECOVERY_QUOTE_CHARS).lines() {
+            brief.push_str(&format!("> {line}\n"));
         }
     }
     if let Some(earlier) = earlier {
@@ -2770,14 +2799,11 @@ impl Host {
                 }
                 Ok(false) => {}
             }
-            // A turn that failed without an answer leaves what it took in owed with it, unless
-            // its recovery turn settled the chat.
             let failed = store
                 .turn_attempt(turn_key)
                 .ok()
                 .flatten()
                 .and_then(|t| t.last_error);
-            let recovered = store.owed_settled(turn_key).unwrap_or(false);
             let silent = store
                 .flag(&format!("unanswered:{turn_key}"))
                 .unwrap_or(false);
@@ -2787,9 +2813,6 @@ impl Host {
                 }
                 if let Some(error) = &failed {
                     let _ = store.note_turn_error(&steer.key, error);
-                    if recovered {
-                        let _ = store.settle_owed(&steer.key, self.now());
-                    }
                 }
                 let _ = store.complete_turn(&steer.key);
             }
@@ -3062,6 +3085,15 @@ impl Host {
             || (finished && store.complete_turn(&job.key).is_ok())
             || (job.sense_id == "voice"
                 && matches!(store.turn_attempt(&job.key), Ok(Some(t)) if t.status == TurnStatus::Completed));
+        let answered =
+            ctx.wrote || (ctx.sent > 0 && !self.in_doubt(&answer_key(&job.key, ctx.sent)));
+        if finished
+            && !ctx.recovering
+            && answered
+            && let Err(e) = store.clear_unanswered(ouro_arc::answers(&job.key))
+        {
+            self.alert("owed_replay_failed", &job.key, &e.to_string());
+        }
         if owed::is_owed_replay(&job.key) {
             // Whatever came of it, an older message it leaves owed has its own try to come.
             self.look_for_owed(
@@ -3982,6 +4014,40 @@ impl Host {
     /// caused the failure) and its message says what failed, what was asked and what the agent
     /// last sent there. The agent decides: answer in its own words (delivered as the turn's
     /// answer), stay quiet with NO_REPLY, tell its owner or record friction with its tools.
+    fn recovery_messages(
+        &self,
+        ctx: &Ctx<'_>,
+        ck: &str,
+        asked: String,
+    ) -> (String, Vec<(String, bool, String)>) {
+        let convs = lock(&self.inner.convs);
+        let Some(conv) = convs.get(ck) else {
+            return (asked, Vec::new());
+        };
+        let opened = conv.turn.answers();
+        let has_burst = conv
+            .turn
+            .absorbed
+            .iter()
+            .any(|job| job.burst.as_deref() == Some(ctx.job.key.as_str()));
+        let later: Vec<_> = conv
+            .turn
+            .absorbed
+            .iter()
+            .filter_map(|job| {
+                let read = job.as_read()?;
+                let apart = reply_target(&job.params) != opened && gives_address(&read);
+                Some((job.key.clone(), apart, read))
+            })
+            .collect();
+        let asked = if !owed::is_owed_replay(&ctx.job.key) && has_burst {
+            conv.turn.opening.as_read().unwrap_or(asked)
+        } else {
+            asked
+        };
+        (asked, later)
+    }
+
     fn recover(&self, ctx: &mut Ctx<'_>, detail: &str, streak: u32) {
         let p = &ctx.job.params;
         let ck = conv_key(&p.transport, &p.conversation_id);
@@ -3990,6 +4056,7 @@ impl Host {
         let mut shown: Vec<String> = earlier.iter().map(|m| m.inbound_key.clone()).collect();
         shown.push(ctx.job.key.clone());
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
+        let (asked, later) = self.recovery_messages(ctx, &ck, asked);
         // The brief quotes only the first of the messages the turn took in, so side words about that
         // one say nothing of the rest.
         let joined = self.inner.store.joined_to(&ctx.job.key).unwrap_or_default();
@@ -4006,7 +4073,7 @@ impl Host {
         let brief = recovery_brief(
             detail,
             streak,
-            &asked,
+            (&asked, &later),
             earlier.as_deref(),
             &recent,
             self.now(),
@@ -4024,14 +4091,43 @@ impl Host {
             && ctx.sent > 0
             && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent));
         if finished && (ctx.wrote || answered) {
-            self.settle_owed(&ctx.job.key);
+            if recovery_quote_is_whole(&asked) {
+                self.settle_owed(&ctx.job.key);
+            } else if let Err(e) = self
+                .inner
+                .store
+                .mark_unanswered(ouro_arc::answers(&ctx.job.key), self.now())
+            {
+                self.alert("owed_replay_failed", &ctx.job.key, &e.to_string());
+            }
+            for (key, _, read) in &later {
+                if recovery_quote_is_whole(read) {
+                    self.settle_owed(key);
+                } else if let Err(e) = self.inner.store.mark_unanswered(key, self.now()) {
+                    self.alert("owed_replay_failed", key, &e.to_string());
+                }
+            }
         } else if finished && !ctx.recovery_failed && ctx.sent == 0 && ctx.rested {
-            shown.iter().for_each(|key| self.note_left_unanswered(key));
+            shown
+                .iter()
+                .filter(|key| *key != &ctx.job.key || recovery_quote_is_whole(&asked))
+                .for_each(|key| self.note_left_unanswered(key));
+            for (key, _, read) in &later {
+                if recovery_quote_is_whole(read) {
+                    self.note_left_unanswered(key);
+                }
+            }
         }
     }
 
     fn settle_owed(&self, key: &str) {
         if let Err(e) = self.inner.store.settle_owed(key, self.now()) {
+            self.emit(
+                "owed_settle_failed",
+                Level::Warn,
+                &[("key", json!(key)), ("error", json!(e.to_string()))],
+            );
+        } else if let Err(e) = self.inner.store.clear_unanswered(ouro_arc::answers(key)) {
             self.emit(
                 "owed_settle_failed",
                 Level::Warn,
