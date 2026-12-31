@@ -1,0 +1,1 @@
+In ouro-v2, a friend whose job asks for a yes can now stop it with "deny" and the request's number, or with "deny" alone when it's the only request waiting, even when only someone trusted more can approve it. A request on a card already worked this way.

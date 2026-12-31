@@ -973,6 +973,12 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// The trust a "no" needs, for a call `asker` began whose "yes" needs `approver`: whoever could
+/// have asked for the call can take it back.
+pub fn trust_to_deny(approver: Trust, asker: Trust) -> Trust {
+    approver.min(asker.max(Trust::Friend))
+}
+
 /// Validates exact digest and approver trust against `checkpoint` without touching the store.
 pub fn validate_answer_against_checkpoint(
     answer: &ApprovalAnswer,
@@ -987,8 +993,7 @@ pub fn validate_answer_against_checkpoint(
     let needed = if answer.approved {
         checkpoint.min_approver_trust
     } else {
-        // Whoever could have asked for the call can take it back.
-        (checkpoint.min_approver_trust).min(checkpoint.asker_trust.max(Trust::Friend))
+        trust_to_deny(checkpoint.min_approver_trust, checkpoint.asker_trust)
     };
     if answer.actor_trust < needed {
         return Err(ApprovalError::InsufficientTrust(answer.actor_trust));

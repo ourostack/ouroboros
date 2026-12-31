@@ -21,7 +21,7 @@ use ouro_core::turn::{
     HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps, TurnError, TurnObserver,
     TurnOutcome, resume_turn_durable, resume_turn_observed, run_turn_observed,
 };
-use ouro_sense_host::friends::StaticFriends;
+use ouro_sense_host::friends::{FriendRecord, StaticFriends};
 use ouro_sense_host::host::{Host, HostParts, Said, ask_send_key};
 use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::runner::{
@@ -45,6 +45,16 @@ const OUTAGE_NOTICE: &str = "My answer couldn't reach my model (model unreachabl
 /// A host on the bundle in `dir`, as a daemon starts one: a fresh store handle on the same
 /// database, a manual clock, and replays only when the test polls.
 fn host_on(dir: &Path, clock: &Arc<ManualClock>, runner: Arc<dyn TurnRunner>) -> Rig {
+    let alice = owner_friend("alice", Trust::Family, "chat-dm", "alice-ext");
+    host_among(dir, clock, runner, vec![alice])
+}
+
+fn host_among(
+    dir: &Path,
+    clock: &Arc<ManualClock>,
+    runner: Arc<dyn TurnRunner>,
+    friends: Vec<FriendRecord>,
+) -> Rig {
     std::fs::create_dir_all(dir.join("staging")).unwrap();
     let store = ArcStore::open_bundle(dir).unwrap();
     let mut cfg = config(dir);
@@ -54,12 +64,7 @@ fn host_on(dir: &Path, clock: &Arc<ManualClock>, runner: Arc<dyn TurnRunner>) ->
     let host = Host::new(HostParts {
         config: cfg,
         store: store.clone(),
-        friends: Arc::new(StaticFriends(vec![owner_friend(
-            "alice",
-            Trust::Family,
-            "chat-dm",
-            "alice-ext",
-        )])),
+        friends: Arc::new(StaticFriends(friends)),
         runner: probed(runner, &probe),
         clock: clock.clone(),
         telemetry: sink.clone(),
@@ -1185,6 +1190,17 @@ fn an_approve_sent_again_between_two_attempts_never_answers_the_other_request() 
 /// A scheduled job's call `id`, which waits for a yes and was asked about in Alice's chat, as
 /// request 101 and up.
 fn job_asks(rig: &Rig, clock: &Arc<ManualClock>, id: &str) -> String {
+    job_asks_for(rig, clock, id, Trust::Friend, Trust::Friend)
+}
+
+/// As [`job_asks`], for a job begun by someone trusted as `asker`, whose yes takes `approver`.
+fn job_asks_for(
+    rig: &Rig,
+    clock: &Arc<ManualClock>,
+    id: &str,
+    asker: Trust,
+    approver: Trust,
+) -> String {
     let call = ToolCall {
         id: "call-1".into(),
         name: id.into(),
@@ -1195,6 +1211,8 @@ fn job_asks(rig: &Rig, clock: &Arc<ManualClock>, id: &str) -> String {
     let mut cp =
         ApprovalCheckpoint::new(&rng, "bundle", &job, &call, clock.now_ms(), ttl, 0, vec![]);
     cp.id = format!("job-{id}");
+    cp.asker_trust = asker;
+    cp.min_approver_trust = approver;
     ApprovalStore::put(&rig.store, &cp).unwrap();
     let chat = dm("unused", "").conversation_id;
     let ask = rig.host.put_question(&cp, id, "chat", &chat).unwrap();
@@ -1241,6 +1259,55 @@ fn a_job_and_two_cards_waiting_in_one_chat_are_each_answered_by_their_own_number
     assert_eq!(job_approved(&rig, &job), Some(false));
     // With only the one card left, the word can only mean that.
     assert_eq!(said("m6", "approve"), "cp-deploy approved=true");
+    stop(rig, client);
+}
+
+/// As a card has it: whoever could have asked for the call can take it back.
+#[test]
+fn whoever_a_job_works_for_can_deny_a_request_only_someone_trusted_more_can_approve() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let person = |id: &str, trust| friend(id, trust, "chat-dm", &format!("{id}-ext"));
+    let people = vec![
+        person("robin", Trust::Friend),
+        person("kit", Trust::Acquaintance),
+    ];
+    let rig = host_among(dir.path(), &clock, asking_runner(&clock), people);
+    let (client, rec) = connected(&rig);
+    let mut sent = 0;
+    let mut said = |who: &str, text: &str| {
+        sent += 1;
+        let key = format!("m{sent}");
+        let message = inbound("chat-dm", "c1", &format!("{who}-ext"), &key, text);
+        client.send_inbound(&message).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        rec.texts().last().unwrap().clone()
+    };
+    for (number, deny) in [(101, "deny 101"), (102, "deny")] {
+        let id = format!("book-{number}");
+        let job = job_asks_for(&rig, &clock, &id, Trust::Friend, Trust::Family);
+        said("kit", &format!("approve {number}"));
+        said("kit", deny);
+        assert_eq!(job_approved(&rig, &job), None);
+        let told = said("robin", &format!("approve {number}"));
+        assert!(
+            told.contains("only someone with Family trust or higher can"),
+            "{told}"
+        );
+        assert_eq!(job_approved(&rig, &job), None);
+        let told = said("robin", deny);
+        let denied = format!("[This denied request {number}");
+        assert!(told.contains(&denied), "{told}");
+        assert_eq!(job_approved(&rig, &job), Some(false));
+    }
+    // A job of someone trusted more isn't a friend's to stop.
+    let job = job_asks_for(&rig, &clock, "pay", Trust::Family, Trust::Family);
+    let told = said("robin", "deny 103");
+    assert!(
+        told.contains("only someone with Family trust or higher can deny it"),
+        "{told}"
+    );
+    assert_eq!(job_approved(&rig, &job), None);
     stop(rig, client);
 }
 

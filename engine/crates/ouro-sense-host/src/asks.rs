@@ -11,7 +11,7 @@ use crate::runner::ApprovalPrompt;
 use crate::{compose, identity};
 use ouro_arc::{SideEffectStatus, TurnStatus};
 use ouro_core::exec::Trust;
-use ouro_core::policy::ApprovalCheckpoint;
+use ouro_core::policy::{ApprovalCheckpoint, trust_to_deny};
 use ouro_sense_sdk::{ContentBlock, InboundParams};
 use serde::{Deserialize, Serialize};
 
@@ -559,11 +559,14 @@ impl Host {
     fn answer_to(&self, sense: &str, p: &InboundParams, ask: &Ask, approved: bool) -> AskReading {
         let (number, summary) = (ask.number, &ask.summary);
         let trust = self.trust_of(sense, p);
-        if trust < ask.min_trust {
+        let (needed, act) = match approved {
+            true => (ask.min_trust, "approve"),
+            false => (trust_to_deny(ask.min_trust, ask.asker_trust), "deny"),
+        };
+        if trust < needed {
             return AskReading::nothing(format!(
                 "[This didn't answer request {number} ({summary}), which still waits: only \
-                 someone with {:?} trust or higher can.]",
-                ask.min_trust
+                 someone with {needed:?} trust or higher can {act} it.]"
             ));
         }
         let did = match approved {

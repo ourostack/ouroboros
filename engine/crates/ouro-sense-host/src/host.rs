@@ -40,7 +40,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
 use ouro_core::message::{request_pointer, stored_item};
-use ouro_core::policy::ApprovalStage;
+use ouro_core::policy::{ApprovalStage, trust_to_deny};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
@@ -5050,11 +5050,8 @@ impl Host {
             self.let_go(ck, pending.id, "expired");
             return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_EXPIRED, None);
         }
-        // As `validate_answer_against_checkpoint` has it: a "no" needs only the asker's trust.
         let needed = match (&pending.origin, decision) {
-            (Some(asker), Decision::Denied) => {
-                (pending.prompt.min_trust).min(asker.trust.max(Trust::Friend))
-            }
+            (Some(asker), Decision::Denied) => trust_to_deny(pending.prompt.min_trust, asker.trust),
             _ => pending.prompt.min_trust,
         };
         if ctx.sender.effective < needed {
