@@ -1265,6 +1265,29 @@ fn a_job_that_ticks_its_steps_goes_on_and_tells_its_result_once() {
 }
 
 #[test]
+fn a_combined_reminder_reports_the_result_of_either_try_once() {
+    for finisher in [1, 2] {
+        let w = world(model(move |prompt, request| {
+            assert!(!prompt.contains("nobody has been told"), "{prompt}");
+            if prompt.contains(&format!("This is try {finisher} of 2")) && !has_result(request) {
+                tick(1)
+            } else {
+                Ok(say("Tram A is cheaper."))
+            }
+        }));
+        w.asked(&["compare fares"]);
+        let mut job = comparison();
+        job["job"] = json!("Promise-Step: trams#1\nCompare fares.");
+        job["tries"] = json!(2);
+        w.hand_off(&job);
+        w.settle();
+        w.settle();
+        assert_eq!(w.sent().len(), 1);
+        assert!(w.ask()["told"].is_string(), "try {finisher}: {}", w.ask());
+    }
+}
+
+#[test]
 fn a_job_reports_to_the_transport_behind_the_sense() {
     let w = world_with_transport(
         model(|_, request| {

@@ -843,6 +843,11 @@ pub(crate) fn scan(
             }
             rows[i].job.group = None;
             if i != at {
+                // One wake carries all the tries, including the one that closed the ask.
+                for (ask, version) in std::mem::take(&mut rows[i].job.reports) {
+                    let kept = rows[at].job.reports.entry(ask).or_default();
+                    *kept = (*kept).max(version);
+                }
                 rows[i].job.done = true;
                 rows[i].job.ended = None;
             }

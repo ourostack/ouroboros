@@ -579,8 +579,19 @@ impl ArcStore {
 
     /// A file in the same report as a relayed message goes directly to the chat.
     /// Keep its send key before dispatch, so recovery checks both receipts.
-    pub fn bind_direct_reminder(&self, run: &str, send: &str) -> Result<()> {
-        self.transaction(|tx| bind_relay(tx, run, &json!({"direct":true,"send":send})))
+    pub fn bind_direct_reminder(
+        &self,
+        run: &str,
+        send: &str,
+        text_only_prefix: Option<&str>,
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            bind_relay(
+                tx,
+                run,
+                &json!({"direct":true,"send":send,"text_only_prefix":text_only_prefix}),
+            )
+        })
     }
 
     /// Only a request without an answer has a last possible start. A confirmed
@@ -695,6 +706,7 @@ impl ArcStore {
             let sql = "SELECT t.status, coalesce(f.value, 0) OR (j.receipt IS NOT NULL \
                  AND coalesce(json_extract(j.receipt, '$.delivered_at'), 1) != 0 \
                  AND coalesce(json_extract(j.receipt, '$.confirmed'), 1) != 0 \
+                 AND coalesce(instr(json_extract(j.receipt, '$.external_message_id'), json_extract(r.value, '$.text_only_prefix')), 0) != 1 \
                  AND json_extract(j.receipt, '$.attachment_error') IS NULL), \
                  json_extract(r.value, '$.machine'), json_extract(r.value, '$.send'), a.body, \
                  json_extract(r.value, '$.start_before'), coalesce(json_extract(c.body, '$'), json_extract(r.value, '$.session'), \

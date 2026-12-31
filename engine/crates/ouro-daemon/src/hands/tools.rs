@@ -1313,7 +1313,11 @@ impl DaemonTools {
             && let Some(due) = record.body.next_run_ms
         {
             store
-                .bind_direct_reminder(&crate::heart::copies::task_run(id, due), &idempotency_key)
+                .bind_direct_reminder(
+                    &crate::heart::copies::task_run(id, due),
+                    &idempotency_key,
+                    (sense == receipts::PEERS).then_some(ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX),
+                )
                 .map_err(|e| e.to_string())?;
         }
         if let Some(copies) = self.copies.get().filter(|_| made_here) {

@@ -3383,51 +3383,71 @@ mod tests {
 
     #[test]
     fn an_unconfirmed_file_outlives_the_confirmed_relay_after_restart() {
-        for file_first in [true, false] {
-            let w = World::new();
-            let file = || {
-                w.arc.bind_direct_reminder("run", "file").unwrap();
+        for (message, at, expected) in [
+            ("accepted", NOW, ouro_arc::ReminderRelay::Delivered),
+            ("unconfirmed", 0, ouro_arc::ReminderRelay::Unconfirmed),
+            (
+                "a2a-text-only:caption",
+                NOW,
+                ouro_arc::ReminderRelay::Unconfirmed,
+            ),
+        ] {
+            for file_first in [true, false] {
+                let w = World::new();
+                let file = || {
+                    w.arc
+                        .bind_direct_reminder(
+                            "run",
+                            "file",
+                            Some(ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX),
+                        )
+                        .unwrap();
+                    w.arc
+                        .begin_side_effect_with_payload(
+                            &SideEffectAttempt {
+                                idempotency_key: "file",
+                                action: "sense.outbound",
+                                digest: "proof",
+                                supports_idempotency: true,
+                                can_reconcile: false,
+                            },
+                            &json!({}),
+                            None,
+                            NOW,
+                        )
+                        .unwrap();
+                    w.arc
+                        .record_receipt(
+                            "file",
+                            &json!({"delivered_at":at,"external_message_id":message}),
+                            NOW,
+                        )
+                        .unwrap();
+                };
+                if file_first {
+                    file();
+                }
                 w.arc
-                    .begin_side_effect_with_payload(
-                        &SideEffectAttempt {
-                            idempotency_key: "file",
-                            action: "sense.outbound",
-                            digest: "proof",
-                            supports_idempotency: true,
-                            can_reconcile: false,
+                    .record_inbound_for_reminder(
+                        &InboundEvent {
+                            transport: "imessage",
+                            idempotency_key: "relay",
+                            payload: &json!({}),
                         },
-                        &json!({}),
-                        None,
                         NOW,
+                        Some(("run", "intro")),
                     )
                     .unwrap();
-                w.arc
-                    .record_receipt("file", &json!({"delivered_at":0}), NOW)
-                    .unwrap();
-            };
-            if file_first {
-                file();
+                w.arc.confirm_relay("relay", NOW).unwrap();
+                if !file_first {
+                    file();
+                }
+                let reopened = ArcStore::open_bundle(w.dir.path()).unwrap();
+                assert_eq!(
+                    reopened.reminder_handoffs("run").unwrap().outcome,
+                    Some(expected)
+                );
             }
-            w.arc
-                .record_inbound_for_reminder(
-                    &InboundEvent {
-                        transport: "imessage",
-                        idempotency_key: "relay",
-                        payload: &json!({}),
-                    },
-                    NOW,
-                    Some(("run", "intro")),
-                )
-                .unwrap();
-            w.arc.confirm_relay("relay", NOW).unwrap();
-            if !file_first {
-                file();
-            }
-            let reopened = ArcStore::open_bundle(w.dir.path()).unwrap();
-            assert_eq!(
-                reopened.reminder_handoffs("run").unwrap().outcome,
-                Some(ouro_arc::ReminderRelay::Unconfirmed)
-            );
         }
     }
 
