@@ -21,6 +21,7 @@ pub mod sync_now;
 mod untold;
 pub mod upkeep;
 
+pub(crate) mod coding_tools;
 pub(crate) mod hand_off;
 pub(crate) mod looks;
 
