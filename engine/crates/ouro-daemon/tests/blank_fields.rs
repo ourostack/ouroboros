@@ -30,8 +30,8 @@ fn calls() -> Vec<(&'static str, Value)> {
             "mail_sender",
             json!({"sender": "pat@example.com", "decision": "let_in"}),
         ),
-        ("recall_memory", json!({})),
-        ("recall_memory", json!({"query": "boat", "kinds": [""]})),
+        ("look_up", json!({})),
+        ("look_up", json!({"query": "boat", "kinds": [""]})),
         (
             "report_friction",
             json!({"component": "shell", "severity": "low", "symptom": "slow"}),

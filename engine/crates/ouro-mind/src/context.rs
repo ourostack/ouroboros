@@ -6,7 +6,8 @@
 
 use crate::budget::ContextBudget;
 use ouro_core::message::media_note;
-use ouro_core::{ContentBlock, Message, Role, estimate_tokens};
+use ouro_core::{ContentBlock, Message, Role, ToolDescriptor, estimate_tokens};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Saved session history names each image by a `session-media:<sha256 hex>` handle for a
@@ -47,6 +48,100 @@ pub fn estimate_sent_tokens(messages: &[Message]) -> usize {
     messages.iter().map(sent_size).sum()
 }
 
+#[derive(Clone, Default)]
+struct SchemaCost {
+    outputs: HashMap<String, usize>,
+    call: usize,
+}
+
+impl SchemaCost {
+    fn tokens(&self) -> usize {
+        self.call + self.outputs.values().sum::<usize>()
+    }
+}
+
+/// A portable request repeats the schema at each search result. A native request
+/// can still need one copy after all the results leave, until the last call goes.
+/// Budget for either wire without charging twice for a search followed by a call.
+fn schema_costs(sent: &[Message], tools: &[ToolDescriptor], keep_from: usize) -> Vec<SchemaCost> {
+    let mut costs = vec![SchemaCost::default(); sent.len()];
+    if !tools.iter().any(|tool| tool.defer_loading) {
+        return costs;
+    }
+    let mut calls = HashMap::new();
+    let mut references = HashMap::<String, Vec<(usize, String)>>::new();
+    // The wire pairs results and rewrites duplicate IDs. Orphan results are
+    // plain text, so their saved references load nothing.
+    let mut original = HashMap::new();
+    for (source, message) in ouro_core::message::sendable_with_sources(sent) {
+        let Some(at) = source else { continue };
+        let mut ids = sent[at].tool_uses().into_iter();
+        for block in message.content {
+            match block {
+                ContentBlock::ToolUse { id, name, .. } => {
+                    if let Some((stored, ..)) = ids.next() {
+                        original.insert(id, stored);
+                    }
+                    calls.insert(name, at);
+                }
+                ContentBlock::ToolReference { tool_name } => {
+                    calls.insert(tool_name, at);
+                }
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    media,
+                    is_error: false,
+                    ..
+                } => {
+                    let Some(&stored) = original.get(&tool_use_id) else {
+                        continue;
+                    };
+                    for part in media {
+                        if let ContentBlock::ToolReference { tool_name } = part {
+                            references
+                                .entry(tool_name)
+                                .or_default()
+                                .push((at, stored.to_owned()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for tool in tools.iter().filter(|tool| tool.defer_loading) {
+        let call = calls.get(tool.name.as_str());
+        let mut results = references.remove(tool.name.as_str()).unwrap_or_default();
+        if call.is_none() && results.is_empty() {
+            continue;
+        }
+        let schema = tool.input_schema.to_string().len().div_ceil(4);
+        // Reserve the shared copy on the last thing to leave: protected
+        // calls, protected search results, older calls, then older results.
+        if let Some(&at) = call {
+            costs[at].call += tool.description.len().div_ceil(4);
+            if at >= keep_from || results.last().is_none_or(|(i, _)| *i < keep_from) {
+                costs[at].call += schema;
+                results.pop();
+            }
+        }
+        for (at, id) in results {
+            *costs[at].outputs.entry(id).or_default() += schema;
+        }
+    }
+    costs
+}
+
+pub fn replayed_schema_tokens(sent: &[Message], tools: &[ToolDescriptor]) -> usize {
+    if !tools.iter().any(|tool| tool.defer_loading) {
+        return 0;
+    }
+    schema_costs(sent, tools, sent.len())
+        .iter()
+        .map(SchemaCost::tokens)
+        .sum()
+}
+
 /// What stands in a call's result once its output has left. The agent decides whether the call
 /// is safe to repeat: only it knows what the call did.
 pub const OUTPUT_LEFT: &str = "[This output left the chat to make room. To see it again, repeat \
@@ -67,6 +162,41 @@ pub struct TrimReport {
     pub outputs_dropped: usize,
     /// One past the last message whose tool results do, counted before any message goes.
     pub outputs_before: usize,
+    /// The particular results that free space in the request this caller sees.
+    pub outputs: OutputCuts,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutputCuts(Vec<(usize, String)>);
+
+impl OutputCuts {
+    pub fn extend(&mut self, next: Self, offset: usize) {
+        self.0
+            .extend(next.0.into_iter().map(|(at, id)| (at + offset, id)));
+    }
+
+    pub fn apply(&self, messages: &mut [Message], offset: usize, bundle_root: &Path) {
+        for (at, id) in &self.0 {
+            let Some(message) = at.checked_sub(offset).and_then(|i| messages.get_mut(i)) else {
+                continue;
+            };
+            for block in &mut message.content {
+                if let ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    media,
+                    ..
+                } = block
+                    && tool_use_id == id
+                    && !content.starts_with(OUTPUT_LEFT)
+                {
+                    *content = what_is_left(content, media, bundle_root);
+                    media.clear();
+                    break;
+                }
+            }
+        }
+    }
 }
 
 impl TrimReport {
@@ -91,7 +221,7 @@ pub fn trim_messages(
         keep_from,
         keep_from,
     );
-    drop_tool_outputs(messages, report.outputs_before, Path::new(""));
+    report.outputs.apply(messages, 0, Path::new(""));
     messages.drain(..report.messages_dropped);
     report
 }
@@ -118,6 +248,27 @@ pub fn trim_report(
     keep_from: usize,
     own_before: usize,
 ) -> TrimReport {
+    trim_report_with_tools(
+        messages,
+        sent,
+        budget,
+        measured_tokens,
+        keep_from,
+        own_before,
+        &[],
+    )
+}
+
+/// As [`trim_report`], counting deferred schemas where the chat brings them back.
+pub fn trim_report_with_tools(
+    messages: &[Message],
+    sent: &[Message],
+    budget: &ContextBudget,
+    measured_tokens: usize,
+    keep_from: usize,
+    own_before: usize,
+    tools: &[ToolDescriptor],
+) -> TrimReport {
     let mut report = TrimReport {
         target_tokens: budget.target_tokens(),
         measured_tokens,
@@ -131,29 +282,28 @@ pub fn trim_report(
     let own_before = own_before.clamp(keep_from, sent.len());
     let mut remaining = measured_tokens as f64;
 
-    let estimated = estimate_sent_tokens(sent);
+    let schemas = schema_costs(sent, tools, keep_from);
+    let size = |at: usize| sent_size(&sent[at]) + schemas[at].tokens();
+    let estimated = (0..sent.len()).map(size).sum::<usize>();
     // The fixed part stays whatever leaves, so nothing that leaves is credited with any of it.
     let fixed = budget.fixed_tokens as f64;
     let share = (remaining - fixed).max(0.0) / estimated.max(1) as f64;
-    let outputs_size = |at: usize| -> usize {
-        let outputs = old_outputs(sent, at);
-        outputs.iter().map(|(_, tokens)| tokens).sum()
-    };
+    let outputs = |at: usize| old_outputs(sent, at, &schemas[at]);
     // What a message still takes once its output has left.
-    let size_left = |at: usize| match sent_size(&sent[at]) {
+    let size_left = |at: usize| match size(at) {
         0 => 0,
-        size => size.saturating_sub(outputs_size(at)),
+        size => size.saturating_sub(outputs(at).iter().map(|(_, tokens)| tokens).sum::<usize>()),
     };
     // What of the current turn has to stay is as fixed as the instructions are. Older messages
     // share the room beside it, or one long message would push out all of them.
     // Its earlier output only counts as staying while all of the turn fits.
     let with_turn = |own: usize| budget.fixed_tokens + (share * own as f64) as usize;
-    let whole = with_turn(estimate_sent_tokens(&sent[keep_from..]));
+    let whole = with_turn((keep_from..sent.len()).map(size).sum());
     let beside = budget.clone().with_fixed(if whole < budget.trims_past() {
         whole
     } else {
         let own = (keep_from..own_before).map(size_left).sum::<usize>();
-        with_turn(own + estimate_sent_tokens(&sent[own_before..]))
+        with_turn(own + (own_before..sent.len()).map(size).sum::<usize>())
     });
     let target = beside.target_tokens();
     report.target_tokens = target;
@@ -166,10 +316,10 @@ pub fn trim_report(
                 if sent[at].removed.is_some() {
                     continue;
                 }
-                let outputs = old_outputs(sent, at);
-                if !outputs.is_empty() {
-                    *remaining -= share * outputs_size(at) as f64;
-                    report.outputs_dropped += outputs.len();
+                for (id, freed) in outputs(at) {
+                    *remaining -= share * freed as f64;
+                    report.outputs.0.push((at, id.to_owned()));
+                    report.outputs_dropped += 1;
                     report.outputs_before = at + 1;
                 }
             }
@@ -196,24 +346,25 @@ pub fn trim_report(
 /// the path of anything saved of it and the id of any job it is about. Each call stays and keeps
 /// its result, since providers refuse a call without one. Doing it again changes nothing.
 pub fn drop_tool_outputs(messages: &mut [Message], before: usize, bundle_root: &Path) {
+    let mut cuts = OutputCuts::default();
     for at in 0..before.min(messages.len()) {
-        for (block, _) in old_outputs(messages, at) {
-            if let ContentBlock::ToolResult { content, media, .. } =
-                &mut messages[at].content[block]
-            {
-                *content = what_is_left(content, media, bundle_root);
-                media.clear();
-            }
+        for (id, _) in old_outputs(messages, at, &SchemaCost::default()) {
+            cuts.0.push((at, id.to_owned()));
         }
     }
+    cuts.apply(messages, 0, bundle_root);
 }
 
-/// The tool results in `messages[at]` that are longer than the note that would replace them:
-/// where each is in the message, and about how many tokens replacing it frees.
-fn old_outputs(messages: &[Message], at: usize) -> Vec<(usize, usize)> {
-    let results = messages[at].content.iter().enumerate();
+/// Outputs worth dropping, including short results that load schemas. The schema
+/// cost is accounted for separately because a later call may still need it.
+fn old_outputs<'a>(
+    messages: &'a [Message],
+    at: usize,
+    schemas: &SchemaCost,
+) -> Vec<(&'a str, usize)> {
+    let results = messages[at].content.iter();
     results
-        .filter_map(|(i, block)| match block {
+        .filter_map(|block| match block {
             ContentBlock::ToolResult {
                 tool_use_id,
                 content,
@@ -224,9 +375,14 @@ fn old_outputs(messages: &[Message], at: usize) -> Vec<(usize, usize)> {
                     .iter()
                     .filter(|b| matches!(b, ContentBlock::Media { .. }))
                     .count();
-                let bytes = content.len() + images * INLINE_MEDIA_ESTIMATE_BYTES;
+                let schema = schemas
+                    .outputs
+                    .get(tool_use_id)
+                    .copied()
+                    .unwrap_or_default();
+                let bytes = content.len() + images * INLINE_MEDIA_ESTIMATE_BYTES + schema * 4;
                 let freed = bytes.saturating_sub(OUTPUT_LEFT.len()) / 4;
-                (freed > 0).then_some((i, freed))
+                (freed > 0).then_some((tool_use_id.as_str(), freed))
             }
             _ => None,
         })

@@ -72,7 +72,7 @@ fn tool_catalog_breakpoint_orders_core_before_deferred_and_digests_the_prefix() 
     let names: Vec<_> = p.tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, vec!["alpha", "beta", "zeta"]);
     let bp = &p.breakpoints.tools;
-    assert_eq!((bp.tool_count, bp.last_tool.as_deref()), (3, Some("zeta")));
+    assert_eq!((bp.tool_count, bp.last_tool.as_deref()), (2, Some("beta")));
     assert_eq!(bp.cache_control, Some(CacheControl::ephemeral()));
 
     let same = assemble(&PromptInput::new(
@@ -83,6 +83,15 @@ fn tool_catalog_breakpoint_orders_core_before_deferred_and_digests_the_prefix() 
         budget(),
     ));
     assert_eq!(same.breakpoints.tools.digest, bp.digest);
+    let visible = assemble(&PromptInput::new(
+        &b,
+        "",
+        vec![tool("alpha"), tool("beta")],
+        &msgs,
+        budget(),
+    ));
+    assert_eq!(visible.breakpoints.tools, *bp);
+    assert_eq!(visible.budget, p.budget);
     let more = assemble(&PromptInput::new(
         &b,
         "",

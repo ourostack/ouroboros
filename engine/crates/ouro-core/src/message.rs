@@ -846,6 +846,9 @@ pub enum Effect {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDescriptor {
     pub name: String,
+    /// Unshortened server and local name for comparing MCP tools before wire encoding.
+    #[serde(skip)]
+    pub mcp_origin: Option<(String, String)>,
     pub description: String,
     pub input_schema: Value,
     #[serde(default)]
@@ -922,6 +925,7 @@ impl ToolDescriptor {
     pub fn new(name: impl Into<String>, description: impl Into<String>, schema: Value) -> Self {
         Self {
             name: name.into(),
+            mcp_origin: None,
             description: description.into(),
             input_schema: schema,
             effect: Effect::Read,

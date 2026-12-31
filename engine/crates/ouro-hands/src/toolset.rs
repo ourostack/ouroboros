@@ -11,6 +11,9 @@ use ouro_core::{
 };
 use std::sync::Arc;
 
+mod discovery;
+pub use discovery::Hidden;
+
 /// Routes each call to the first member that declares the tool.
 pub struct CompositeTools {
     members: Vec<Arc<dyn ToolExecutor>>,

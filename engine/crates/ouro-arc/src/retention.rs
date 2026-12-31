@@ -528,7 +528,7 @@ fn settled(
 // The agent's own working. Anything else, such as a sense, an MCP server or a shell command, may
 // answer with the receipt of something it sent, so its result always stays. A shell command marked
 // `repeatable` is no exception: a send whose key makes a repeat harmless is marked so too.
-const WORKING_TOOLS: [&str; 16] = [
+const WORKING_TOOLS: &[&str] = &[
     "append_file",
     "apply_patch",
     "arc_query",
@@ -540,9 +540,10 @@ const WORKING_TOOLS: [&str; 16] = [
     "list_scheduled_tasks",
     "list_skills",
     "load_skill",
+    "look_up",
     "peek_session",
     "read_file",
-    "recall_memory",
+    "recall_memory", // Older histories keep the name used when the call ran.
     "web_search",
     "write_file",
 ];

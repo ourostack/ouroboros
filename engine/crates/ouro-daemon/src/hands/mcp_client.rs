@@ -1665,18 +1665,18 @@ fn argument_problems(schema: &Value, args: &Value) -> Vec<String> {
     problems
 }
 
-fn own_description(server: &str, tool: &Tool) -> String {
+fn own_description(tool: &Tool) -> String {
     if !tool.description.trim().is_empty() {
         tool.description.trim().to_string()
     } else if let Some(title) = tool.title.as_deref().filter(|t| !t.trim().is_empty()) {
         title.trim().to_string()
     } else {
-        format!("Invoke `{}` on MCP server `{server}`.", tool.name)
+        format!("Invoke `{}`.", tool.name)
     }
 }
 
 fn tool_description(server: &str, tool: &Tool) -> String {
-    let base = own_description(server, tool);
+    let base = own_description(tool);
     let ended = if base.ends_with(['.', '!', '?']) {
         base
     } else {
@@ -2939,7 +2939,7 @@ impl McpClientTools {
                     server: entry.name.clone(),
                     name: tool.name.clone(),
                     exposed: exposed_name(&entry.name, &tool.name),
-                    description: own_description(&entry.name, tool),
+                    description: own_description(tool),
                     input_schema: normalize_input_schema(&tool.input_schema),
                     needs_approval: classify_tool_effect(tool, entry.require_approval).1,
                 })
@@ -3039,6 +3039,7 @@ impl ToolExecutor for McpClientTools {
                 )
                 .with_effect(effect, confirm)
                 .refusing_guests();
+                listed.mcp_origin = Some((sanitize_ident(&slot.entry.name), tool.name.clone()));
                 listed.in_chat = tool.only_records();
                 out.push(listed);
             }
