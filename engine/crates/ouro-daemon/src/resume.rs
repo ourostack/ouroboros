@@ -6,7 +6,7 @@
 //! after its last step. A call cut off while it ran is never run again here. It is answered from
 //! its receipt when it left one, and otherwise the agent is told its outcome is unknown.
 
-use crate::{Delivered, TurnRequest, deliveries, hands::tools};
+use crate::{TurnRequest, hands::tools};
 use ouro_arc::ArcStore;
 use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
@@ -172,27 +172,13 @@ pub(crate) fn interrupted_sends(
     Ok(pending)
 }
 
-/// What turn `key` delivered with `send_message`, read from the saved history (a turn that
-/// failed keeps every step it finished).
-pub(crate) fn delivered(history: &[Message], key: &str) -> Vec<Delivered> {
-    let steps = steps_of(history, key);
-    steps.into_iter().flat_map(deliveries).collect()
-}
-
-/// What each attempt of turn `key` added to the saved history, the oldest first.
-pub(crate) fn steps_of<'a>(mut history: &'a [Message], key: &str) -> Vec<&'a [Message]> {
-    let mut steps = Vec::new();
-    while let Some(start) = history.iter().position(|m| turn_key(m) == Some(key)) {
-        let this = &history[start..];
-        let end = this
-            .iter()
-            .skip(1)
-            .position(|m| turn_key(m).is_some())
-            .map_or(this.len(), |i| i + 1);
-        steps.push(&this[..end]);
-        history = &this[end..];
-    }
-    steps
+/// What every attempt of the turns `keys` added to the saved history, the oldest first.
+pub(crate) fn steps_of(history: &[Message], keys: &[impl AsRef<str>]) -> Vec<Message> {
+    let own = |owner: &str| keys.iter().any(|key| key.as_ref() == owner);
+    (history.iter().zip(owners(history)))
+        .filter(|(_, owner)| owner.is_some_and(own))
+        .map(|(message, _)| message.clone())
+        .collect()
 }
 
 /// The turn each message in `history` is the work of. A step that went on after an approval says so
@@ -426,9 +412,15 @@ pub(crate) fn find(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::{Delivered, deliveries};
     use ouro_arc::SideEffectAttempt;
     use ouro_core::policy::ApprovalStore;
     use serde_json::{Value, json};
+
+    /// What turn `k` delivered.
+    fn delivered(history: &[Message]) -> Vec<Delivered> {
+        deliveries(&steps_of(history, &["k"]))
+    }
 
     fn opening(text: &str, key: &str) -> Message {
         mark(Message::user_text(text), key)
@@ -615,7 +607,7 @@ mod tests {
                 found(&store, &mut history),
                 Found::Steps { start: 0, .. }
             ));
-            let went = delivered(&history, "k");
+            let went = delivered(&history);
             assert_eq!(went.len(), usize::from(sent));
             if sent {
                 let first = (went[0].text.as_str(), went[0].at_ms);
@@ -625,7 +617,7 @@ mod tests {
             assert_eq!(result.contains("m9"), sent, "{result}");
             assert_eq!(result.contains(OUTCOME_UNKNOWN), !sent, "{result}");
         }
-        assert!(delivered(&[], "k").is_empty());
+        assert!(delivered(&[]).is_empty());
     }
 
     #[test]
@@ -641,7 +633,7 @@ mod tests {
             call("call_0", "send_message", send),
         ];
         assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
-        assert!(delivered(&history, "k").is_empty(), "{:?}", history[2]);
+        assert!(delivered(&history).is_empty(), "{:?}", history[2]);
         let result = serde_json::to_string(&history[2].content[0]).unwrap();
         assert!(result.contains("handed"), "{result}");
     }
@@ -671,7 +663,7 @@ mod tests {
             call("call_0", "send_message", send).with_id("step_new"),
         ];
         assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
-        assert!(delivered(&history, "k").is_empty());
+        assert!(delivered(&history).is_empty());
         assert_eq!(
             history[2].content,
             [ContentBlock::tool_result("call_0", OUTCOME_UNKNOWN, true)]

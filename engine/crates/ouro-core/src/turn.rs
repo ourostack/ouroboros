@@ -903,6 +903,7 @@ pub fn run_turn_observed(
     let mut dctx = DriveContext {
         turn_start,
         prior_tool_effect: false,
+        ends_in_approved_step: false,
         observer: &mut observer,
         commit_history: &mut no_commit,
         predecessor_id: None,
@@ -3314,6 +3315,7 @@ fn run_fenced_executed_turn(
         lease_ms: cfg.execution_lease_ms,
         caller_cancel: deps.cancel,
     };
+    let answers_now = initial_commit.is_some();
     with_checkpoint_heartbeat(hcfg, |fence| {
         if let Some(init) = initial_commit {
             fence.verify_still_owner()?;
@@ -3358,6 +3360,9 @@ fn run_fenced_executed_turn(
         let mut dctx = DriveContext {
             turn_start: current_turn_start(history),
             prior_tool_effect: true,
+            ends_in_approved_step: answers_now
+                || originating_assistant_index(history, checkpoint)
+                    .is_some_and(|asked| asked + 2 == history.len()),
             observer,
             commit_history,
             predecessor_id: Some(checkpoint.id.as_str()),
@@ -5899,6 +5904,9 @@ struct DriveContext<'a, 'b, 'c> {
     /// Where this turn began in the history: requests leave out the thinking before it.
     turn_start: usize,
     prior_tool_effect: bool,
+    /// Whether the history ends in the results of the step an approval resumed. Otherwise its last
+    /// batch may be another turn's.
+    ends_in_approved_step: bool,
     observer: &'a mut TurnObserver<'b>,
     commit_history: &'a mut Option<OnHistoryCommit<'c>>,
     predecessor_id: Option<&'a str>,
@@ -5923,11 +5931,16 @@ fn drive(
     let mut labelled_step = false;
     // How long the person this turn answers (`cfg.waiting`) has waited.
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
+    let approved_step = if dctx.ends_in_approved_step {
+        &history[history.len().saturating_sub(2)..]
+    } else {
+        &[]
+    };
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
-    let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
+    let mut wrote =
+        (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, approved_step));
     // Whether it tried to, even if that failed: the words may have arrived all the same.
-    let mut tried = (cfg.waiting.as_ref())
-        .is_some_and(|w| w.tried || w.tried_in(&history[history.len().saturating_sub(2)..]));
+    let mut tried = (cfg.waiting.as_ref()).is_some_and(|w| w.tried || w.tried_in(approved_step));
     // An earlier attempt's word that its steps don't time.
     if let Some(wait) = wait.as_mut().filter(|_| wrote) {
         wait.replied |= wait.last_word_ms.is_none();
