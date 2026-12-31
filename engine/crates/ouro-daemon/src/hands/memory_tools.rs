@@ -9,6 +9,7 @@
 use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
+use crate::hands::memory_reader::{Chosen, MemoryReader, Picked};
 use crate::hands::tools::CopiesSlot;
 use crate::heart::obligations::{
     ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, rows, steps_left, title,
@@ -23,7 +24,8 @@ use ouro_arc::{
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    CancelToken, Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+    Trust,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::{Map, Value, json};
@@ -32,6 +34,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Upper bound on a summary, reason, promise or note written by these tools.
 const MAX_MEMORY_TEXT_CHARS: usize = 2_000;
@@ -53,6 +56,7 @@ pub struct MemoryTools {
     /// What else is running, here and on the agent's other machines, to say who has a step.
     steering: Option<Arc<Steering>>,
     copies: CopiesSlot,
+    reader: Option<Arc<MemoryReader>>,
 }
 
 fn optional_str<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
@@ -149,6 +153,11 @@ fn parse_kinds(input: &Value) -> Result<Vec<String>, String> {
     }
 }
 
+/// How long a search waits for the model that reads the closest memories. Chosen 28 December 2026
+/// by the agent building #4118: five reads of up to 1,000 lines took Claude Opus 5.6 between 5 and
+/// 11 seconds, so this leaves room for a slower model. Few were timed, and none through a daemon.
+const READING: Duration = Duration::from_secs(60);
+
 /// Said when a search had only the caller's own words to go by.
 const LESSER_SEARCH: &str = "only the words of `query`, which misses what was written in others; for a \
      fuller search, call again with `also`";
@@ -234,6 +243,7 @@ impl MemoryTools {
             sequence: AtomicU64::new(0),
             steering: None,
             copies: CopiesSlot::default(),
+            reader: None,
         }
     }
 
@@ -244,6 +254,14 @@ impl MemoryTools {
     ) -> Self {
         self.steering = steering;
         self.copies = copies;
+        self
+    }
+
+    /// Has `reader` pick what matters from the closest few hundred memories, wherever a search
+    /// finds more than it may return. Without it, or when it can't answer, word matching decides.
+    #[must_use]
+    pub fn with_reader(mut self, reader: Option<Arc<MemoryReader>>) -> Self {
+        self.reader = reader;
         self
     }
 
@@ -316,7 +334,12 @@ impl MemoryTools {
         Value::Object(obj)
     }
 
-    fn recall_memory(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn recall_memory(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         ctx.needs_own("recall_memory")?;
         let query = optional_str(input, "query")?;
         let also = parse_also(input)?;
@@ -352,19 +375,38 @@ impl MemoryTools {
                 && since.is_none_or(|from| hit.updated_at_ms >= from)
                 && until.is_none_or(|to| hit.updated_at_ms > 0 && hit.updated_at_ms <= to)
         };
-        let hits = self
-            .store
-            .recall_memory_worded(
-                query,
-                &also,
-                &MemorySearchOptions {
-                    kinds: kinds.clone(),
-                    limit,
-                    now_ms,
-                },
-                &keep,
-            )
-            .map_err(|e| e.to_string())?;
+        let options = MemorySearchOptions {
+            kinds: kinds.clone(),
+            limit,
+            now_ms,
+        };
+        // Before gathering a thousand memories nobody will read.
+        let resting = self.reader.as_ref().and_then(|reader| reader.resting());
+        let (read, mut unread) = match (query, &self.reader) {
+            (Some(query), Some(reader)) if resting.is_none() => {
+                match self.read_and_pick(reader, query, &also, &options, &keep, cancel)? {
+                    Ok(picked) => (Some(picked), None),
+                    Err(why) => (None, Some(why)),
+                }
+            }
+            _ => (None, None),
+        };
+        let warnings_left_out = read.as_ref().is_some_and(|picked| picked.warnings_left_out);
+        let (hits, chosen, more) = match (read, query) {
+            (Some(picked), _) => (picked.hits, Some(picked.chosen), false),
+            (None, Some(query)) => {
+                let found = self.store.recall_closest(query, &also, &options, &keep);
+                let found = found.map_err(|e| e.to_string())?;
+                (found.hits, None, found.more)
+            }
+            (None, None) => {
+                let listed = self.store.recall_memory(None, &options, &keep);
+                (listed.map_err(|e| e.to_string())?, None, false)
+            }
+        };
+        if more && let (Some(reader), Some(why)) = (&self.reader, &resting) {
+            unread = Some(reader.skipped(why, now_ms));
+        }
 
         let mut filters = Map::new();
         if !kinds.is_empty() {
@@ -390,7 +432,11 @@ impl MemoryTools {
         if !filters.is_empty() {
             payload.insert("filters".into(), Value::Object(filters));
         }
-        let order = if hits.iter().all(|hit| hit.found_as.is_none()) {
+        let order = if chosen == Some(Chosen::ByReading) {
+            "what matters most first, picked by reading the closest memories"
+        } else if chosen == Some(Chosen::NoneMatters) {
+            "the newest entry where every word matches, if one does, then warnings, then the rest"
+        } else if hits.iter().all(|hit| hit.found_as.is_none()) {
             "newest first"
         } else {
             "newest first where every word matches, then warnings and close ones"
@@ -401,8 +447,41 @@ impl MemoryTools {
             "hits".into(),
             Value::Array(hits.iter().map(|h| self.hit_json(h)).collect()),
         );
+        let mut lesser = Vec::new();
+        match chosen {
+            Some(Chosen::NoneMatters) => lesser.push(
+                "the model that read the closest memories found none that matters, so these are \
+                 only the nearest by their words"
+                    .to_string(),
+            ),
+            Some(Chosen::OnePlace) => lesser.push(
+                "by matching words alone, since the one place goes to the newest entry with every \
+                 word; with a higher `limit` I read the closest and pick"
+                    .to_string(),
+            ),
+            _ => {}
+        }
+        if warnings_left_out {
+            lesser.push(
+                "every place is taken, and lines that may be warnings were left out; a \
+                 higher `limit` leaves room for them"
+                    .to_string(),
+            );
+        }
+        // A model would have had nothing to choose if all that matched is here.
+        if let Some(why) = unread.filter(|_| more) {
+            lesser.push(format!(
+                "by matching words alone, since the model that reads the closest memories and \
+                 picks what matters didn't answer ({}); what was written in other words may be \
+                 missing",
+                self.redactor.redact(&why)
+            ));
+        }
         if query.is_some() && also.is_empty() {
-            payload.insert("searched".into(), json!(LESSER_SEARCH));
+            lesser.push(LESSER_SEARCH.to_string());
+        }
+        if !lesser.is_empty() {
+            payload.insert("searched".into(), json!(lesser.join("; ")));
         }
         if hits.is_empty() {
             payload.insert(
@@ -413,6 +492,37 @@ impl MemoryTools {
             );
         }
         Ok(self.redacted_json(&Value::Object(payload)))
+    }
+
+    /// The memories a model picked from the closest few hundred, or why it couldn't. When they all
+    /// fit there is nothing to pick, so no model is asked.
+    fn read_and_pick(
+        &self,
+        reader: &MemoryReader,
+        query: &str,
+        also: &[String],
+        options: &MemorySearchOptions,
+        keep: &dyn Fn(&MemoryHit) -> bool,
+        cancel: &CancelToken,
+    ) -> Result<Result<Picked, String>, String> {
+        let mut found = self
+            .store
+            .recall_candidates(query, also, options, keep)
+            .map_err(|e| e.to_string())?;
+        for hit in &mut found.hits {
+            hit.title = self.redactor.redact(&hit.title);
+            hit.snippet = self.redactor.redact(&hit.snippet);
+            for said in [&mut hit.status, &mut hit.due].into_iter().flatten() {
+                *said = self.redactor.redact(said);
+            }
+        }
+        Ok(reader.pick(
+            &self.redactor.redact(query),
+            found,
+            options,
+            READING,
+            cancel,
+        ))
     }
 
     fn track_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -1312,7 +1422,7 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "recall_memory",
-                "Search what I remember: continuity records, diary, friend notes and profiles. This is history: for how something stands now, check its live source, such as App Store Connect, `gh` or CI. Hits with every word of `query` come newest first, cited like `[obligation:<id> status=pending]`; `newer_entry: <date>` marks one that may be out of date. The closest others follow. `found_as` marks a `warning`, which could keep somebody from harm, so read it whatever you were asked, and a `close` hit, which may be about something else. Read-only, redacts secrets, and needs Own or Family trust.",
+                "Search what I remember: continuity records, diary, friend notes and profiles. This is history: for how something stands now, check its live source, such as App Store Connect, `gh` or CI. With many hits, I read the closest and put what matters first, in up to a minute. Hits are cited like `[obligation:<id> status=pending]`; `newer_entry: <date>` marks one that may be out of date. `found_as` marks a `warning`, which could keep somebody from harm, so read it whatever you were asked, and a `close` hit, which may be about something else. Read-only, redacts secrets, and needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1385,8 +1495,17 @@ impl ToolExecutor for MemoryTools {
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
         let result = match call.name.as_str() {
-            "recall_memory" => self.recall_memory(&call.input, ctx),
+            "recall_memory" => self.recall_memory(&call.input, ctx, cancel),
             "track_promise" => self.track_promise(&call.input, ctx),
             other => Err(format!("unknown tool `{other}`")),
         };

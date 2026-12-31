@@ -992,7 +992,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "memory search",
         aliases: &[],
-        summary: "Search what the agent remembers as its recall_memory tool does: every word newest first, then warnings and close matches, cited, secrets redacted",
+        summary: "Search what the agent remembers by its words, as its recall_memory tool does before a model reads the closest: every word newest first, then warnings and close matches, cited, secrets redacted",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
