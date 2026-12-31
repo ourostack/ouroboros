@@ -1112,6 +1112,10 @@ describe("rest tool in runAgent", () => {
     ["plain text", "I haven't started the private pass. I can pick it up later if you ask."],
     ["settle", "I ran out of steps before starting the private pass."],
     ["plain text", "I ran out of steps before I could start the private pass."],
+    ["settle", "The private pass never got started."],
+    ["plain text", "There isn't any private work queued."],
+    ["settle", "I scheduled the call with Sam for Tuesday at 3."],
+    ["plain text", "No private work was started. I restarted the server and it's running."],
   ])("out of steps, lets the person hear by %s that no private work is coming: %s", async (how, answer) => {
     const { result, execTool } = await outOfSteps([toSelf(), how === "settle" ? makeStream(settleChunks(answer)) : plain(answer)])
 
@@ -1132,13 +1136,24 @@ describe("rest tool in runAgent", () => {
     ["settle", "The private pass isn't finished yet."],
     ["settle", "I haven't started writing the answer, but the private pass is running."],
     ["plain text", "Before I queued the private pass I checked the folder."],
-    ["settle", "I'll come back to you with it."],
+    ["settle", "With no steps left the private pass is queued."],
+    ["plain text", "I couldn't start the private pass at first, but it's going now."],
+    ["settle", "I haven't started the private pass yet, but I'll bring back the answer tonight."],
   ])("out of steps, still turns down by %s a claim that private work is queued, without asking for ponder", async (how, claim) => {
     const { result } = await outOfSteps([toSelf(), how === "settle" ? makeStream(settleChunks(claim)) : plain(claim), makeStream(settleChunks("No private work was started."))])
 
     expect(requestAt(-1)).toContain("Say plainly that no private work was started")
     expect(requestAt(-1)).not.toMatch(/Call ponder|Emit the ponder/)
     expect(result).toMatchObject({ outcome: "settled", completion: { answer: "No private work was started." } })
+  })
+
+  it.each(["settle", "plain text"])("out of steps, delivers by %s an answer that still sounds as if private work is coming, with the truth beside it", async (how) => {
+    const claim = "Sam's call is booked for Tuesday at 3, and the private pass is queued."
+    const say = () => how === "settle" ? makeStream(settleChunks(claim)) : plain(claim)
+    const { result } = await outOfSteps([toSelf(), say(), say()])
+
+    expect(result.outcome).toBe("settled")
+    expect(result.completion?.answer).toMatch(/^Sam's call is booked for Tuesday at 3.*\n\nTo be clear: I didn't set this aside/s)
   })
 
   const lapsedApprovals = ["expired", "drifted", "abandoned_before_attempt"] as const

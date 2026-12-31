@@ -1320,51 +1320,50 @@ function claimsPrivateReturnQueued(answer: string): boolean {
  * Only small words may stand between, so "I don't have the answer from the pass I started" isn't one, and neither is "isn't done yet".
  */
 const NEVER_STARTED = (() => {
-  const small = "(?:\\s+(?:yet|even|actually|ever|been|be|being|able|to|have|has|had|was|were|is|a|the|this|that|it|i|we|you|of|for|chance|time|steps|left|private|inner|work|pass|thinking|review|research|could))*\\s+"
+  const between = (words: string): string => `(?:\\s+(?:yet|actually|ever|been|being|have|has|had|was|were|is|this|that|it|private|inner|work|pass|thinking|${words}))*\\s+`
   const starting = "(?:starting|beginning|queuing|queueing|launching|scheduling|creating|running)"
   const started = `(?:${starting}|start|started|begin|begun|began|queue|queued|launch|launched|schedule|scheduled|create|created|run)`
   return new RegExp(`(?:${[
-    `(?:n't|\\b(?:not|never|cannot|unable))${small}(?:${started}|get to|got to)`,
-    `\\b(?:no|nothing|none)${small}(?:${started}|done|happened)`,
-    `\\b(?:before|without)${small}(?:${starting}|could ${started})`,
+    `(?:n't|\\b(?:not|never|cannot|unable))${between("even|be|able|to|a|any|the|got|time|chance")}(?:${started}|get to|got to)`,
+    `\\b(?:no|nothing|none)${between("of")}(?:${started}|done|happened)`,
+    `\\b(?:before|without)${between("a|any|the|i|we|even")}(?:${starting}|could ${started})`,
   ].join("|")})\\b(?:\\s+n?or\\s+${started}\\b)*`, "g")
 })()
 
-/** Whether some clause says, or lets the person expect, that private work is queued, running or coming back. */
-function assertsPrivateWork(answer: string): boolean {
-  return answer.toLowerCase().replaceAll("\u2019", "'").split(/[.!?;\n]/).some((sentence) => {
+/**
+ * Whether the answer says outright that no private work was started, and nothing beside that sounds as if some is queued, running or coming back.
+ * A guess from the wording: one that is unsure costs a try, and never the answer (see `PRIVATE_RETURN_CORRECTION`).
+ */
+function saysNoPrivateWork(answer: string): boolean {
+  const text = answer.toLowerCase().replaceAll("\u2019", "'")
+  return text.search(NEVER_STARTED) >= 0 && !text.split(/[.!?;\n]/).some((sentence) => {
     const offered = /\b(?:if you|ask me|when you|once you|say so|tell me)\b/.test(sentence)
     return sentence.split(/[,:\u2013\u2014]|\b(?:and|but|so|because|since|while|though|although)\b/).some((clause) => {
       const said = clause.replace(NEVER_STARTED, "")
-      return /\b(?:queued|scheduled)\b|\bin the queue\b/.test(said)
-        || (/\b(?:private|inner|pass|it)\b/.test(said) && /\b(?:started|begun|began|launched|running|under ?way|in progress)\b/.test(said))
+      return /\bqueued?\b/.test(said)
+        || (/\b(?:private|inner|pass|it)\b/.test(said) && /\b(?:started|begun|began|launched|scheduled|running|going(?! to)|under ?way|in progress)\b/.test(said))
         || /\b(?:when|once|as soon as|after)\s+(?!you\b|i\b).*\b(?:completed?|completes|done|finish(?:es|ed)|ready)\b/.test(said)
-        || (!offered && /(?:\bwill|'ll|\bgoing to)\b.*\b(?:return|come back|get back|report back|follow up|later)\b/.test(said))
+        || (!offered && /(?:(?<!\bnothing )\bwill|'ll|\bgoing to)\b.*\b(?:return|back|follow up|let you know|tell you|later|tonight|tomorrow)\b/.test(said))
     })
   })
 }
 
-/** Whether the answer says outright that the private work was never started. "It isn't finished yet" doesn't. */
-function deniesPrivateWork(answer: string): boolean {
-  return answer.toLowerCase().replaceAll("\u2019", "'").search(NEVER_STARTED) >= 0
-}
-
 const PRIVATE_RETURN_NOT_QUEUED = "nothing was queued in this turn, and ponder is closed for the rest of it. Say plainly that no private work was started, and what you can tell them now."
+/** Added to an answer that still sounds as if private work is coming after one refusal: the person gets all of it, and the truth. */
+const PRIVATE_RETURN_CORRECTION = "To be clear: I didn't set this aside to think about later, so ask me again if you still want that."
 
 function privateReturnMissingPonderError(input: {
   latestUserRequest: string
   answer: string | undefined
   sawPonder: boolean
   guestTurn: boolean
-  /** Whether ponder is closed from this step on. Asked only about an answer that speaks of private work, because asking may extend the step budget. */
+  /** Whether ponder is closed from this step on. Asked only about a claim, because asking may extend the step budget. */
   ponderClosed: () => boolean
 }): string | null {
   if (input.sawPonder) return null
   if (!looksLikePrivateReturnRequest(input.latestUserRequest)) return null
-  if (!input.answer) return null
-  const asserted = assertsPrivateWork(input.answer)
-  if (!claimsPrivateReturnQueued(input.answer) && !(asserted && input.ponderClosed())) return null
-  if (input.ponderClosed()) return asserted || !deniesPrivateWork(input.answer) ? PRIVATE_RETURN_NOT_QUEUED : null
+  if (!input.answer || !claimsPrivateReturnQueued(input.answer)) return null
+  if (input.ponderClosed()) return saysNoPrivateWork(input.answer) ? null : PRIVATE_RETURN_NOT_QUEUED
   if (input.guestTurn) return "this turn can't queue private work, so nothing was queued. say what you can do for them now, or file await_condition if something has to happen first; then settle without saying it is queued."
   return "private-return acknowledgement claimed work was queued, but no ponder packet was created this turn. Call ponder(action=create, ...) first so the return has a packet, return obligation, and private-runtime wake; then settle with only a queued acknowledgement. If you cannot create the packet, ask a blocking clarification without saying it is queued."
 }
@@ -2213,6 +2212,8 @@ async function runCountedTurn(
   let groundingRejections = 0; let brevityRejections = 0;
   let lastRealDraft: string | null = null;
   const privateReturnHeldTokens = new Set<string>();
+  /** Whether an answer was already turned down because no private work is queued and none can be. */
+  let toldNothingQueued = false
   // Once-per-turn flag for the fresh-work rest gate. Without this, an agent
   // that called rest, was told "fresh work arrived", processed the items,
   // and called rest again would get the same message forever — the gate
@@ -3122,6 +3123,18 @@ async function runCountedTurn(
         if (privateReturnTextAckRetryError) {
           streamCallbackBuffer?.discard();
           callbacks.onClearText?.();
+          const nothingQueued = privateReturnTextAckRetryError === PRIVATE_RETURN_NOT_QUEUED
+          if (nothingQueued && (toldNothingQueued || noToolCallRetries >= NO_TOOL_CALL_MAX_RETRIES)) {
+            const answer = `${stripThinkBlocksForViolationCheck(result.content)}\n\n${PRIVATE_RETURN_CORRECTION}`
+            emitNervesEvent({ level: "warn", component: "engine", event: "engine.private_return_corrected", message: "text answer still spoke of private work that isn't queued; delivered with a correction", meta: { answerLength: answer.length } })
+            pushGenerated({ role: "assistant", content: answer })
+            callbacks.onTextChunk(answer)
+            completion = { answer, intent: "complete" }
+            outcome = "settled"
+            done = true
+            continue
+          }
+          if (nothingQueued) toldNothingQueued = true
           if (noToolCallRetries < NO_TOOL_CALL_MAX_RETRIES) {
             noToolCallRetries++;
             emitNervesEvent({
@@ -3140,7 +3153,7 @@ async function runCountedTurn(
             });
             rejectAttempt(msg, [{
               role: "user",
-              content: privateReturnTextAckRetryError === PRIVATE_RETURN_NOT_QUEUED
+              content: nothingQueued
                 ? privateReturnTextAckRetryError
                 : `${privateReturnTextAckRetryError} Emit the ponder(action=create, ...) tool call now, or ask a blocking clarification without saying the private work is queued.`,
             }]);
@@ -3479,17 +3492,23 @@ async function runCountedTurn(
           // report_failure on offer and unused is asked once, and only while there are iterations left to file it: a reply beats none.
           // A settle straight after a tool search that led to nothing is the same gap, even when it calls the polite no complete.
           const blockedWithoutReport = contentMismatch ? null : unfiledReportNudge(deliveredAnswer, intent, scopedOrdinaryActiveTools)
-          const retryError = contentMismatch
+          const earlierError = contentMismatch
             ?? blockedWithoutReport
             ?? answerGateError
             ?? privateReturnAckLeakError(deliveredAnswer, privateReturnHeldTokens)
-            ?? privateReturnMissingPonderError({
+          const privateReturnError = earlierError === null
+            ? privateReturnMissingPonderError({
               latestUserRequest: latestUserMessageText(messages),
               answer: deliveredAnswer,
               sawPonder,
               guestTurn,
               ponderClosed,
             })
+            : null
+          const nothingQueued = privateReturnError === PRIVATE_RETURN_NOT_QUEUED
+          const corrected = nothingQueued && toldNothingQueued ? `${replacement ?? deliveredAnswer}\n\n${PRIVATE_RETURN_CORRECTION}` : replacement
+          const retryError = earlierError
+            ?? (nothingQueued && toldNothingQueued ? null : privateReturnError)
             ?? getSettleRetryError(
               mustResolveBeforeHandoffActive,
               intent,
@@ -3504,6 +3523,7 @@ async function runCountedTurn(
               guestTurn || stepReportIteration !== null ? undefined : options?.activeWorkFrame?.inner?.job,
               sawExternalStateQuery,
             )
+          if (nothingQueued) toldNothingQueued = true
           const validDirectReply = mustResolveBeforeHandoffActive && intent === "direct_reply" && sawSteeringFollowUp;
 
           // A check-back is filed only once every gate has passed, through await_condition itself, so it is bound and
@@ -3547,8 +3567,8 @@ async function runCountedTurn(
           }
 
           if (retryError === null && checkBackError === null) {
-            const finalAnswer = replacement ?? deliveredAnswer
-            const rewritten = replacement !== null
+            const finalAnswer = corrected ?? deliveredAnswer
+            const rewritten = corrected !== null
             try {
               if (rewritten && result.settleStreamed) callbacks.onClearText?.()
               if (rewritten || !result.settleStreamed) {
