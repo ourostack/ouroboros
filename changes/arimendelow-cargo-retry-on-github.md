@@ -1,0 +1,1 @@
+When a GitHub runner stops before `cargo` finishes, or its output can't be read, the off-host launcher now gives the command that sends the run to GitHub again, instead of one that runs it on the shared Mac.
