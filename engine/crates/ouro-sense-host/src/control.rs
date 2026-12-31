@@ -288,7 +288,8 @@ fn unstretched(word: &str) -> String {
 /// what the agent is called.
 pub fn wait_word(text: &str, me: &str) -> Option<WaitWord> {
     // Quoted, somebody else said it.
-    if text.lines().any(|line| line.trim_start().starts_with('>')) {
+    let quotes = ['"', '“', '”', '„', '«', '»', '`'];
+    if text.contains(quotes) || text.lines().any(|line| line.trim_start().starts_with('>')) {
         return None;
     }
     let words = |text: &str| -> Vec<String> {
@@ -349,7 +350,7 @@ mod tests {
         ] {
             assert_eq!(wait_word(text, "pip"), Some(WaitWord::Wait), "{text}");
         }
-        for text in ["> stop", "> go on", "Ann wrote:\n> wait"] {
+        for text in ["> stop", "Ann wrote:\n> wait", "`go on`", "“go on”"] {
             assert_eq!(wait_word(text, "pip"), None, "{text}");
         }
         for text in ["carry on", "ok, go ahead", "Continúa", "תמשיך", "继续"] {

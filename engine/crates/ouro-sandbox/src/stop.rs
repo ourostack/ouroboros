@@ -214,7 +214,9 @@ fn groups_left(command: &Value) -> std::io::Result<Vec<u32>> {
         };
         let group = number(&process["group"]).unwrap_or(pid);
         let found = procinfo::inspect(pid)?;
+        // One that has moved on says nothing about who has its old group's number now.
         if found.is_some_and(|p| p.start_token != 0 && process["start"] == p.start_token)
+            && (group == pid || procinfo::is_in_group(pid, group))
             && !groups.contains(&group)
         {
             groups.push(group);
