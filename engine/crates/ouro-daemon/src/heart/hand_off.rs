@@ -19,12 +19,13 @@ use ouro_arc::{
 use ouro_core::redact::SecretRedactor;
 use ouro_core::turn::TurnOutcome;
 use ouro_core::{
-    BeforeChange, CancelToken, ContentBlock, Message, OsRng, Role, ToolCall, ToolContext,
+    BeforeChange, CancelToken, ContentBlock, Message, OsRng, Pause, Role, ToolCall, ToolContext,
     ToolDescriptor, ToolExecutor, ToolOutcome, Trust, deed, random_hex, telling_arg,
 };
 use ouro_hands::CompositeTools;
 use ouro_hands::alarms::brief;
 use ouro_mind::now::{NEWS_PREFIX, gist};
+use ouro_sense_host::control::{WaitWord, wait_word};
 use ouro_sense_host::host::Host;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -91,6 +92,12 @@ pub(crate) struct HandOff {
     news: Option<News>,
     /// The number of the newest piece of news.
     news_n: u32,
+    /// What they wrote that has it stand still where it is, until it may go on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) held: Option<String>,
+    /// How often they had it stand still or go on, and up to where its chat has been told.
+    holds: u32,
+    holds_told: u32,
     /// Nothing is left to do or tell, unless it is told to go on.
     pub(crate) done: bool,
 }
@@ -164,6 +171,48 @@ impl HandOff {
             "{NEWS_PREFIX} a job you handed off has news (`{id}`, news {}).",
             self.news_n
         )
+    }
+
+    /// How word that it stands still, or goes on again, begins.
+    fn hold_head(&self, id: &str) -> String {
+        let what = match self.held {
+            Some(_) => "stands still",
+            None => "goes on again",
+        };
+        format!(
+            "{NEWS_PREFIX} a job you handed off {what} (`{id}`, hold {}).",
+            self.holds
+        )
+    }
+
+    /// What its chat reads after [`Self::hold_head`].
+    fn hold_body(&self, id: &str) -> String {
+        let job = &self.job;
+        let Some(words) = &self.held else {
+            return format!("They said to go on, so it does, from where it was. The job: {job}");
+        };
+        let command = if cfg!(windows) {
+            "A command or a call to a service that it had begun"
+        } else {
+            "A command it was running is frozen. A call to a service that it had begun, or a \
+             command it left running in the background,"
+        };
+        format!(
+            "They wrote: {words}\nSo it starts nothing more, and what it has done is kept. \
+             {command} still ends by itself.\nThe job: {job}\nTell them in a few words that it \
+             waits, and ask what they want if they haven't said. `hand_off` {} lets it go on from \
+             where it is. Any other `say` ends its frozen command, and it reads that before it \
+             goes on. `cancel_scheduled_task` ends the job.",
+            json!({"id": id, "say": "go on"})
+        )
+    }
+
+    /// Whether the friend with id `friend` asked for it.
+    fn asked_for_by(&self, friend: &str) -> bool {
+        let Some(HabitOrigin::Requested { by, .. }) = &self.origin else {
+            return false;
+        };
+        by == friend || by.ends_with(&format!("(friend_id: {friend})"))
     }
 
     /// The news as the asker reads it: what happened, what was asked, and what to do now.
@@ -586,6 +635,8 @@ fn say(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Resul
     let elsewhere = store.elsewhere();
     let chat = ouro_hands::chat_of(Some(store), ctx);
     let waits_for = asks::waits_for(store, id, now_ms).unwrap_or_default();
+    let word = wait_word(words, "");
+    let was_held = stands_still(store, id);
     let (next, result) = update(store, id, |job, task| {
         if ctx.trust.is_guest() && job.asker != chat {
             return Err(format!("no job `{id}` was handed off in this chat"));
@@ -605,7 +656,25 @@ fn say(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Resul
                 "job `{id}` was cancelled; hand it off again with `job`"
             ));
         }
+        // To one that asked something, or is over, the same words are an answer or more to do.
+        let works = job.question.is_none() && job.ended.is_none() && !job.done;
+        if works && word == Some(WaitWord::Wait) {
+            job.held.get_or_insert_with(|| words.into());
+            return Ok((
+                "It stands still where it is, and what it has done is kept. `say` with \"go on\" \
+                 lets it go on from there.",
+                None,
+            ));
+        }
+        job.held = None;
+        job.moved_ms = if was_held { now_ms } else { job.moved_ms };
+        if works && was_held && word == Some(WaitWord::GoOn) {
+            return Ok(("It goes on from where it was.", None));
+        }
         let next = match (&job.question, task.status.as_str()) {
+            _ if was_held && waits_for.is_none() => {
+                "It stood still. A command it was in is ended, and it reads this before it goes on."
+            }
             (Some(_), _) => "It has its answer and goes on.",
             (None, "active") if job.stuck.is_some() => {
                 "Its last try failed; it reads this when it is tried again."
@@ -643,6 +712,10 @@ fn say(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Resul
         (job.done, job.ended) = (false, None);
         Ok((next, result.map(|n| n.text)))
     })?;
+    if was_held && word != Some(WaitWord::GoOn) && word != Some(WaitWord::Wait) {
+        end_commands(store, id);
+    }
+    keep_pace(store, id);
     let mut told = json!({
         "told": id,
         "next": format!("{next} You are woken again when it has news."),
@@ -1068,7 +1141,12 @@ fn step(
         job.said.clear();
         job.ended = None;
         job.done = true;
-        return save_step(arc, row, None);
+        let was_held = job.held.take().is_some();
+        save_step(arc, row, None)?;
+        if was_held {
+            let_go_ended(arc, &row.id);
+        }
+        return Ok(());
     };
     let before = rec.body.clone();
     let task = &mut rec.body;
@@ -1098,7 +1176,7 @@ fn step(
             // One that waits for its turn stands still only if its last try failed. A restart
             // claims it afresh, so the time the machine was off doesn't count.
             let since = job.moved_ms.max(task.claimed_at_ms.unwrap_or_default());
-            let works = task.status == "running" || job.stuck.is_some();
+            let works = job.held.is_none() && (task.status == "running" || job.stuck.is_some());
             let still = works && now_ms.saturating_sub(since) >= quiet_after_ms;
             if still && !job.quiet && job.question.is_none() {
                 job.quiet = true;
@@ -1296,6 +1374,8 @@ struct RunningTurn {
     goes_on: bool,
     /// What one that [heeds its chat](InTurn::heeds_its_chat) has read.
     heeds: Option<Heeds>,
+    /// Stands it still where it is, with its sub-agents.
+    pause: Arc<Pause>,
 }
 
 type Running = HashMap<(PathBuf, String), Vec<RunningTurn>>;
@@ -1323,6 +1403,123 @@ fn runs(arc: &ArcStore, session: &str, like: impl Fn(&RunningTurn) -> bool) -> b
     running_turns()
         .get(&turn_key(arc, session))
         .is_some_and(|turns| turns.iter().any(|t| like(t) && !t.turn.is_abandoned()))
+}
+
+/// Those of all turns that run in `session`. One left behind for dead may still have a command.
+fn pauses_of(arc: &ArcStore, session: &str) -> Vec<Arc<Pause>> {
+    let running = running_turns();
+    let turns = running.get(&turn_key(arc, session)).into_iter().flatten();
+    turns.map(|turn| Arc::clone(&turn.pause)).collect()
+}
+
+/// Has the running turn of job `id` stand still or go on, whichever its record says.
+fn keep_pace(arc: &ArcStore, id: &str) {
+    let pauses = pauses_of(arc, &format!("scheduled:{id}"));
+    if pauses.is_empty() {
+        return;
+    }
+    let held = || -> Option<bool> {
+        let rec = arc.get_record(KIND_HAND_OFFS, id).ok()??;
+        let job: HandOff = serde_json::from_value(rec.body).ok()?;
+        Some(job.held.is_some())
+    };
+    // Another word can be saved between the look and what is done about it.
+    let mut now = held();
+    while let Some(still) = now {
+        for pause in &pauses {
+            match still {
+                true => pause.pause(),
+                false => pause.carry_on(),
+            }
+        }
+        now = held().filter(|again| *again != still);
+    }
+}
+
+/// Ends the command job `id` is in.
+fn end_commands(arc: &ArcStore, id: &str) {
+    for pause in pauses_of(arc, &format!("scheduled:{id}")) {
+        pause.stop_commands();
+    }
+}
+
+/// Ends the frozen command of job `id`, which is over, so that its turn can end.
+fn let_go_ended(arc: &ArcStore, id: &str) {
+    end_commands(arc, id);
+    keep_pace(arc, id);
+}
+
+/// Job `id` was cancelled: one that stood still ends now, without its command going on.
+pub(crate) fn cancelled(arc: &ArcStore, id: &str) {
+    if stands_still(arc, id) {
+        let _ = update(arc, id, |job, _| Ok(job.held = None));
+        let_go_ended(arc, id);
+    }
+}
+
+fn stands_still(arc: &ArcStore, id: &str) -> bool {
+    of(arc, id).is_some_and(|job| job.held.is_some())
+        || (pauses_of(arc, &format!("scheduled:{id}")).iter()).any(|pause| pause.is_paused())
+}
+
+/// They said yes to what the job in `session` asks to do, which is newer than any word to wait.
+pub(crate) fn may_go_on(arc: &ArcStore, session: &str) {
+    let Some(id) = session.strip_prefix("scheduled:") else {
+        return;
+    };
+    if of(arc, id).is_some_and(|job| job.held.is_some()) {
+        let _ = update(arc, id, |job, _| {
+            job.held = None;
+            job.holds += 1;
+            Ok(())
+        });
+        keep_pace(arc, id);
+    }
+}
+
+/// A message in `session` said nothing but `word`, in `words`, and nobody has read it yet: the
+/// jobs its chat handed off stand still or go on at once. In a group, only those `asker` asked
+/// for. Returns how many did.
+pub(crate) fn heard_word(
+    arc: &ArcStore,
+    (session, trust): (&str, Trust),
+    asker: Option<&str>,
+    (word, words): (WaitWord, &str),
+    now_ms: u64,
+) -> usize {
+    let wait = word == WaitWord::Wait;
+    // The chat's own turn is the one that answers, so it can't stand still.
+    if wait && asker.is_none() {
+        for turn in pauses_of(arc, session) {
+            turn.stop_commands();
+        }
+    }
+    let jobs = asked_here(arc, session, trust).into_iter();
+    let jobs = jobs.filter(|(_, job)| asker.is_none_or(|friend| job.asked_for_by(friend)));
+    // One that asked something does nothing until it has its answer.
+    let jobs = jobs.filter(|(_, job)| job.ended.is_none() && (!wait || job.question.is_none()));
+    jobs.filter(|(id, _)| {
+        if wait {
+            for turn in pauses_of(arc, &format!("scheduled:{id}")) {
+                turn.pause();
+            }
+        }
+        let changed = update(arc, id, |job, _| {
+            let changed = job.held.is_some() != wait;
+            if changed {
+                job.held = wait.then(|| words.into());
+                job.holds += 1;
+                job.moved_ms = now_ms;
+            }
+            Ok(changed)
+        });
+        // One that couldn't be saved stands still all the same, until its turn ends.
+        if changed.is_ok() {
+            keep_pace(arc, id);
+        }
+        changed.unwrap_or(wait)
+    })
+    .count()
 }
 
 /// A running turn's hold on the news of the jobs its chat handed off, and on what its own job is
@@ -1356,11 +1553,16 @@ impl<'a> InTurn<'a> {
             trust,
             goes_on,
             heeds: None,
+            pause: Arc::default(),
         };
         running_turns()
             .entry(key.clone())
             .or_default()
             .push(running);
+        // Only now, so that no word that comes meanwhile is missed.
+        if let Some(id) = session.strip_prefix("scheduled:") {
+            keep_pace(arc, id);
+        }
         Self {
             arc,
             redactor,
@@ -1376,7 +1578,13 @@ impl<'a> InTurn<'a> {
     /// Has a job's turn change nothing while its chat has a message the chat's own turn isn't done
     /// with: what the person just wrote may be about this job. Words the chat then passes on are
     /// read before the next change. Nor does it change anything once the daemon is `stopping`.
+    /// Any turn ends its commands, and a job's stands still, when they say so.
     pub(crate) fn heeds_its_chat(&self, cancel: &CancelToken, stopping: &CancelToken) {
+        if let Some(turn) = (running_turns().get(&self.key))
+            .and_then(|turns| turns.iter().find(|t| t.turn.shares_mailbox(&self.turn)))
+        {
+            cancel.heed_pause(&turn.pause);
+        }
         if let Some(id) = self.key.1.strip_prefix("scheduled:") {
             if let Some(turn) = (running_turns().get_mut(&self.key))
                 .and_then(|turns| turns.iter_mut().find(|t| t.turn.shares_mailbox(&self.turn)))
@@ -1465,6 +1673,16 @@ fn told(job: &HandOff, task: &ScheduledTask) -> u64 {
 /// Has a sub-agent started from `session` heed the job's chat as the job's own turn does. It never
 /// sees what the job is told from then on, so after that it changes nothing more.
 pub(crate) fn sub_agent_heeds(arc: &ArcStore, session: &str, cancel: &CancelToken) {
+    let whose = session.split("/sub-").next().unwrap_or(session);
+    let its_turn = running_turns()
+        .get(&turn_key(arc, whose))
+        .and_then(|turns| {
+            let mut live = turns.iter().rev().filter(|t| !t.turn.is_abandoned());
+            live.next().map(|t| Arc::clone(&t.pause))
+        });
+    if let Some(pause) = its_turn {
+        cancel.heed_pause(&pause);
+    }
     let Some(id) = job_in(session) else { return };
     let key = turn_key(arc, &format!("scheduled:{id}"));
     let its_job = running_turns().get(&key).and_then(|turns| {
@@ -1499,7 +1717,7 @@ fn heeds(arc: &ArcStore, id: &str, (read, stopping): Heeds, cancel: &CancelToken
             return BeforeChange::Reread;
         }
         // A journal that can't be read now may hold the word that stops this.
-        if unfinished.unwrap_or(true) {
+        if unfinished.unwrap_or(true) || job.held.is_some() {
             BeforeChange::Wait
         } else {
             BeforeChange::Go
@@ -1531,6 +1749,11 @@ fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec
         }
     }
     for (id, job) in asked_here(arc, session, trust) {
+        let head = job.hold_head(&id);
+        let tells = job.holds != job.holds_told && job.ended.is_none();
+        if tells && answered(history, &head).is_none() {
+            news.push(format!("{head}\n{}", job.hold_body(&id)));
+        }
         let head = job.head(&id);
         if answered(history, &head).is_some() {
             continue;
@@ -1572,6 +1795,13 @@ fn settle_own(arc: &ArcStore, id: &str, history: &[Message], ended: Option<Ended
 fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
     // Unsaved, it is told again: twice rather than never.
     for (id, job) in asked_here(arc, session, trust) {
+        let hold = job.holds;
+        if hold != job.holds_told && answered(history, &job.hold_head(&id)) == Some(true) {
+            let _ = update(arc, &id, |job, _| {
+                job.holds_told = hold;
+                Ok(())
+            });
+        }
         let head = job.head(&id);
         if job.news.is_some() && answered(history, &head) == Some(true) {
             let _ = update(arc, &id, |job, _| {

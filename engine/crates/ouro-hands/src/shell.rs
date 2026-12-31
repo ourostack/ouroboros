@@ -289,7 +289,11 @@ impl ShellTools {
                 spec.limits.timeout_ms
             ));
         } else if out.cancelled {
-            body["note"] = json!("stopped because the turn was cancelled");
+            body["note"] = json!(if cancel.is_cancelled() {
+                "stopped because the turn was cancelled"
+            } else {
+                "stopped before it was done, because of what they just wrote; part of it may have happened"
+            });
         }
         if ctx.trust.is_guest() && body["output_truncated"] == true {
             body["full_output_note"] = json!(

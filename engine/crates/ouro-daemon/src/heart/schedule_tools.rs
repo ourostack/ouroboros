@@ -257,6 +257,7 @@ impl ScheduleTools {
             "target_conversation_id": task.target_conversation_id,
             "machine": machine,
             "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
+            "stands_still": hand_off::of(&self.store, &task.id).and_then(|job| job.held),
             "watch": watch.map(|m| said(json!({
                 "wake_on": m.wake_on,
                 "job_id": (m.wake_on != WakeOn::Event).then_some(&m.job_id),
@@ -643,6 +644,7 @@ impl ScheduleTools {
                 "job": unconfirmed,
                 "last_receipt": last_receipt,
                 "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
+                "stands_still": hand_off::of(&self.store, &task.id).and_then(|job| job.held),
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
                     if let Some((_, runs, _)) = theirs {
@@ -1036,6 +1038,7 @@ impl ScheduleTools {
             .store
             .cancel_scheduled_task(id)
             .map_err(|e| e.to_string())?;
+        hand_off::cancelled(&self.store, id);
         let noted = asks::note_cancel(&self.store, id, ctx.starting_session());
         if let Some(hook) = &self.on_arc_write {
             hook();
@@ -1502,7 +1505,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "hand_off",
-                "Move a job out of this chat so you can keep answering here. It runs on its own with your tools and this turn's trust, and survives a restart. You are woken once each when it ends, asks something or goes quiet, with the person's words and where to answer, so never wait for it. For a part you need before you reply, use a sub-agent instead if you have one. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on; `ask` is for inside a job that can't go on without an answer. `cancel_scheduled_task` stops one.",
+                "Move a job out of this chat so you can keep answering here. It runs on its own with your tools and this turn's trust, and survives a restart. You are woken once each when it ends, asks something or goes quiet, with the person's words and where to answer, so never wait for it. For a part you need before you reply, use a sub-agent instead if you have one. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on, `say` \"wait\" has one stand still where it is until you `say` \"go on\"; `ask` is for inside a job that can't go on without an answer. `cancel_scheduled_task` stops one.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1513,7 +1516,7 @@ impl ToolExecutor for ScheduleTools {
                         "answer_to": {"type": "object", "description": "With job: your turn context's `reply_to`, copied as it is, so the answer reaches the chat and thread they asked in. Leave it out only when there is none.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
                         "by": {"type": "string", "description": "With job: when they want it, if they said."},
                         "tries": {"type": "integer", "minimum": 1, "description": "With job: how many copies do the same job side by side, each its own way. You are woken once, with all the results together. Default 1."},
-                        "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on, and `wrote` is what you were shown of its words with a link's key hidden, whole."},
+                        "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on, `stands_still` is what they wrote that has one wait, and `wrote` is what you were shown of its words with a link's key hidden, whole."},
                         "say": {"type": "string", "description": "With id: what to tell the job. Pass on a person's answer in their words."},
                         "ask": {"type": "string", "description": "From inside a job: the one question it needs answered, with the choices if there are any. End your turn after it."}
                     }

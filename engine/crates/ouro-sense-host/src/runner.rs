@@ -295,6 +295,14 @@ pub trait OmissionBatcher {
     ) -> Result<(), String>;
 }
 
+/// Where a new message was written, for [`TurnRunner::hears`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hears {
+    pub in_group: bool,
+    /// It answers something the host asked there.
+    pub answers: bool,
+}
+
 /// Runs a turn for the host. The host steers and cancels a running turn through the
 /// [`CancelToken`] it passes (`TurnRequest::cancel`, or `cancel` on resume): a runner that hands
 /// that token to the turn loop gets live steering and barge-in with nothing more to do. Guidance
@@ -304,6 +312,10 @@ pub trait TurnRunner: Send + Sync {
     /// Runs on the expired heartbeat watch, never on ordinary disconnect. A successful
     /// handshake for this sense, or shutdown, disconnects `cancel` even during backoff.
     fn recover_silent(&self, _host: &Host, _sense: &str, _cancel: std::sync::mpsc::Receiver<()>) {}
+
+    /// `text` is all that a new message in `session` says. Called before any turn can read it, so
+    /// it mustn't wait on one.
+    fn hears(&self, _session: &str, _text: &str, _from: &BoundSender, _at: Hears) {}
 
     /// The same for a sense that hasn't connected since this host started, from
     /// [`Host::expect`].

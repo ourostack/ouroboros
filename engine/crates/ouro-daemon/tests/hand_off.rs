@@ -2298,3 +2298,243 @@ fn a_message_in_another_chat_holds_nothing_up() {
     });
     assert!(ran.exists());
 }
+
+/// Nora and Ola, family, write from Teams.
+fn with_friends(w: &mut World) {
+    for name in ["nora", "ola"] {
+        let friend = json!({
+            "id": format!("friend-{name}"),
+            "name": name,
+            "trustLevel": "family",
+            "externalIds": [{"provider": "teams", "externalId": format!("aad-{name}")}],
+        });
+        let path = w.root.join(format!("friends/friend-{name}.json"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, friend.to_string()).unwrap();
+    }
+    w.reopen();
+}
+
+/// A job's model that, once let go, looks something up and then is done.
+struct TwoSteps {
+    asked: Arc<AtomicUsize>,
+    began: std::sync::mpsc::Receiver<()>,
+    go: std::sync::mpsc::Sender<()>,
+}
+
+fn two_steps() -> (Arc<ScriptedModel>, TwoSteps) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (begins, began) = std::sync::mpsc::channel();
+    let (go, goes) = std::sync::mpsc::channel::<()>();
+    let (times, goes) = (Arc::clone(&asked), std::sync::Mutex::new(goes));
+    let model = model(move |_, _| {
+        if times.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(say("Tram A is 2 euros cheaper."));
+        }
+        let _ = begins.send(());
+        let _ = goes.lock().unwrap().recv_timeout(Duration::from_secs(60));
+        Ok(call("look", "list_scheduled_tasks", json!({})))
+    });
+    (model, TwoSteps { asked, began, go })
+}
+
+fn eventually(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..600 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("{what} never happened");
+}
+
+impl World {
+    fn reopen(&mut self) {
+        self.teams.take().unwrap().close(&self.daemon);
+        (self.daemon, self.scheduler) = open(&self.root, &self.clock, &self.model);
+        self.teams = Some(TeamsSense::connect(&self.daemon, &self.root));
+    }
+
+    fn writes(&self, who: &str, chat: &str, text: &str, meta: Value) {
+        let teams = self.teams.as_ref().unwrap();
+        teams.writes(&format!("aad-{who}"), chat, text, meta);
+    }
+
+    /// Has Nora hand a job off from her chat, and returns its id.
+    fn nora_hands_off(&self, meta: &Value) -> String {
+        let input = comparison();
+        self.writes(
+            "nora",
+            "conv-nora",
+            &format!("/tool hand_off {input}"),
+            meta.clone(),
+        );
+        let handed = || {
+            let tasks = self.arc().list_scheduled_tasks().unwrap();
+            tasks.into_iter().find(|t| t.id.starts_with("handoff-"))
+        };
+        eventually("the hand-off", || {
+            handed().is_some() && !self.teams.as_ref().unwrap().sent().is_empty()
+        });
+        handed().unwrap().id
+    }
+
+    /// The words that have job `id` stand still, as the agent sees them.
+    fn stands_still(&self, id: &str) -> Value {
+        let (text, _) = self.tool(Trust::Family, "list_scheduled_tasks", &json!({"id": id}));
+        let found: Value = serde_json::from_str(&text).unwrap();
+        found["scheduled_tasks"][0]["stands_still"].clone()
+    }
+
+    /// Runs `meanwhile` while the scheduler does all that is due.
+    fn while_settling<T>(&self, meanwhile: impl FnOnce() -> T) -> T {
+        let (scheduler, clock) = (&self.scheduler, &self.clock);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for _ in 0..6 {
+                    clock.advance(1_000);
+                    scheduler.tick();
+                }
+            });
+            meanwhile()
+        })
+    }
+}
+
+#[test]
+fn a_bare_wait_stands_the_chats_job_still_until_they_say_go_on() {
+    let (model, job) = two_steps();
+    let mut w = world(model);
+    with_friends(&mut w);
+    let id = w.nora_hands_off(&Value::Null);
+    let (held, other, asked, after) = w.while_settling(|| {
+        job.began.recv_timeout(Duration::from_secs(60)).unwrap();
+        w.writes("nora", "conv-nora", "Wait!", Value::Null);
+        let held = w.stands_still(&id);
+        job.go.send(()).unwrap();
+        w.writes("nora", "conv-other", "go on", Value::Null);
+        std::thread::sleep(Duration::from_millis(1_500));
+        let (other, asked) = (w.stands_still(&id), job.asked.load(Ordering::SeqCst));
+        w.writes("nora", "conv-nora", "ok, go on", Value::Null);
+        (held, other, asked, w.stands_still(&id))
+    });
+    assert_eq!(held, "Wait!");
+    assert_eq!(other, "Wait!", "another chat let it go on");
+    assert_eq!(asked, 1, "it went on while it was to wait");
+    assert_eq!(after, Value::Null);
+    assert_eq!(job.asked.load(Ordering::SeqCst), 2);
+    let told = || {
+        let history = w.arc().session_history_blob("teams:conv-nora");
+        history.unwrap().unwrap_or_default()
+    };
+    eventually("word that it goes on", || told().contains("hold 2"));
+    let told = told();
+    assert!(told.contains("stands still"), "{told}");
+    assert!(told.contains("They wrote: Wait!"), "{told}");
+}
+
+#[test]
+fn in_a_group_only_a_wait_meant_for_the_agent_holds_what_that_person_asked_for() {
+    let (model, _job) = two_steps();
+    let mut w = world(model);
+    with_friends(&mut w);
+    let group = json!({"is_group": true});
+    let id = w.nora_hands_off(&group);
+    w.writes("nora", "conv-nora", "wait", group.clone());
+    assert_eq!(
+        w.stands_still(&id),
+        Value::Null,
+        "she said it to somebody else"
+    );
+    w.writes("ola", "conv-nora", "handy, wait", group.clone());
+    assert_eq!(w.stands_still(&id), Value::Null, "Ola asked for nothing");
+    w.writes("nora", "conv-nora", "handy, wait", group.clone());
+    assert_eq!(w.stands_still(&id), "handy, wait");
+    w.writes("ola", "conv-nora", "handy, go on", group);
+    assert_eq!(w.stands_still(&id), "handy, wait");
+}
+
+#[test]
+fn a_job_that_stands_still_does_so_after_a_restart_too() {
+    let (model, job) = two_steps();
+    let mut w = world(model);
+    let id = w.hand_off(&comparison()).remove(0);
+    w.say(&id, "wait");
+    w.reopen();
+    job.go.send(()).unwrap();
+    let asked = w.while_settling(|| {
+        std::thread::sleep(Duration::from_millis(1_500));
+        let asked = job.asked.load(Ordering::SeqCst);
+        w.say(&id, "go on");
+        asked
+    });
+    assert_eq!(asked, 0, "it began while it was to wait");
+    assert_eq!(job.asked.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_job_cancelled_while_it_stands_still_ends() {
+    let (model, job) = two_steps();
+    let w = world(model);
+    let id = w.hand_off(&comparison()).remove(0);
+    let (text, is_error) = w.while_settling(|| {
+        job.began.recv_timeout(Duration::from_secs(60)).unwrap();
+        w.say(&id, "wait");
+        job.go.send(()).unwrap();
+        w.tool(Trust::Family, "cancel_scheduled_task", &json!({"id": id}))
+    });
+    assert!(!is_error, "{text}");
+    assert_eq!(w.status(&id), "cancelled");
+    assert!(w.sent().is_empty(), "{:#?}", w.sent());
+}
+
+#[test]
+fn a_yes_lets_a_job_go_on_that_was_told_to_wait_before() {
+    let w = approval_world(model(|_, request| {
+        if has_result(request) {
+            Ok(say("The table is booked."))
+        } else {
+            Ok(call("reserve", "reserve", json!({})))
+        }
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    w.say(&id, "wait");
+    assert_eq!(w.stands_still(&id), "wait");
+    assert_eq!(decide(&w, &id, true).text, "The table is booked.");
+    assert_eq!(w.stands_still(&id), Value::Null);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_correction_ends_the_frozen_command_and_is_read_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (began, ran) = (dir.path().join("began"), dir.path().join("ran"));
+    let command = format!(
+        "touch '{}'; sleep 5; touch '{}'",
+        began.display(),
+        ran.display()
+    );
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let words = Arc::clone(&heard);
+    let w = world(model(move |prompt, request| {
+        if !has_result(request) && words.lock().unwrap().is_empty() {
+            words.lock().unwrap().push(String::new());
+            return Ok(call("own", "shell", json!({"command": command})));
+        }
+        words.lock().unwrap().push(prompt.to_string());
+        Ok(say("Only tram B, then."))
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.while_settling(|| {
+        eventually("the command", || began.exists());
+        w.say(&id, "hold on");
+        std::thread::sleep(Duration::from_millis(6_000));
+        assert!(!ran.exists(), "it went on while it was to wait");
+        w.say(&id, "Only look at tram B.");
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!ran.exists(), "the command went on after they changed it");
+    let heard = heard.lock().unwrap();
+    assert!(heard[1].contains("Only look at tram B."), "{heard:#?}");
+}

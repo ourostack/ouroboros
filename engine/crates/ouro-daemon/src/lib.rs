@@ -8442,6 +8442,9 @@ impl Daemon {
         cancel.beat();
         let desk = Desk::seen_by(&view, self.clock.now_ms(), &self.shelf);
         cancel.beat();
+        if answer.approved {
+            heart::hand_off::may_go_on(&shared.arc, &req.session);
+        }
         let handed_off = InTurn::begin(
             &shared.arc,
             &self.redactor,
