@@ -19,7 +19,7 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tungstenite::protocol::{Role, WebSocketConfig};
 use tungstenite::{Error, Message, WebSocket};
 
@@ -106,6 +106,10 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
     let (to_caller, outbox) = mpsc::channel::<Value>();
     let mut active: Option<String> = None;
     let mut attached: Option<String> = None;
+    // A network that goes away without a word closes nothing, and the call would stay on for good.
+    // Any live socket answers a ping, so that is what decides.
+    let mut heard = Instant::now();
+    let mut pinged = false;
     loop {
         if let Some(call_id) = &attached {
             st.handler.open_when_due(&st.client, call_id);
@@ -114,12 +118,35 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
         if !drain(&mut ws, &outbox) {
             break;
         }
-        let text = match ws.read() {
-            Ok(Message::Text(text)) => text,
-            Ok(Message::Close(_)) => break,
-            Ok(_) => continue,
-            Err(e) if would_block(&e) => continue,
+        let frame = match ws.read() {
+            Ok(frame) => frame,
+            Err(e) if would_block(&e) => {
+                let quiet = heard.elapsed();
+                if !pinged && quiet > st.cfg.line_wait {
+                    pinged = true;
+                    if ws.send(Message::Ping(Default::default())).is_err() {
+                        break;
+                    }
+                } else if quiet > 2 * st.cfg.line_wait {
+                    if let Some(call_id) = &active {
+                        st.telemetry.emit(
+                            TelemetryEvent::new("sense_voice", "line_lost", Level::Warn, now_ms())
+                                .attr("call_id", call_id.as_str()),
+                        );
+                        st.handler.talk_lost(call_id);
+                    }
+                    break;
+                }
+                continue;
+            }
             Err(_) => break,
+        };
+        heard = Instant::now();
+        pinged = false;
+        let text = match frame {
+            Message::Text(text) => text,
+            Message::Close(_) => break,
+            _ => continue,
         };
         let Ok(frame) = serde_json::from_str::<Value>(text.as_str()) else {
             continue;

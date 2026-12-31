@@ -81,6 +81,10 @@ pub(crate) fn capabilities_of(control: &dyn CallControlSink) -> Capabilities {
     can
 }
 
+/// Twilio sends sound all through a call, so this long without any is unusual. Chosen by the agent
+/// on issue 5606 on 2026-12-31; a guess: long enough for a network to recover.
+const LINE_WAIT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone)]
 pub struct VoiceConfig {
     pub agent_id: String,
@@ -92,6 +96,9 @@ pub struct VoiceConfig {
     pub reconnect: ReconnectConfig,
     /// What a call to the agent is answered with, before any turn. Without it, a turn answers.
     pub greeting: Option<String>,
+    /// How long a call's stream can bring nothing before it is asked whether it is still there,
+    /// and then how long it has to answer.
+    pub line_wait: Duration,
 }
 
 impl VoiceConfig {
@@ -111,6 +118,7 @@ impl VoiceConfig {
             max_audio_bytes: 10 * 1024 * 1024,
             reconnect: ReconnectConfig::default(),
             greeting: None,
+            line_wait: LINE_WAIT,
         }
     }
 }

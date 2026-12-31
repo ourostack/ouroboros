@@ -2575,6 +2575,13 @@ fn phone_line() -> (Arc<FakeCloud>, MockHost, VoiceSense, tempfile::TempDir) {
 fn phone_line_with(
     change: impl FnOnce(&mut BridgeConfig),
 ) -> (Arc<FakeCloud>, MockHost, VoiceSense, tempfile::TempDir) {
+    phone_line_that_waits(None, change)
+}
+
+fn phone_line_that_waits(
+    line_wait: Option<Duration>,
+    change: impl FnOnce(&mut BridgeConfig),
+) -> (Arc<FakeCloud>, MockHost, VoiceSense, tempfile::TempDir) {
     let (cloud, addr) = FakeCloud::start();
     let telemetry = Arc::new(MemorySink::default());
     let mut bridge = bridge_config(addr);
@@ -2595,6 +2602,7 @@ fn phone_line_with(
         audio.path().to_path_buf(),
     );
     cfg.greeting = Some(greeting(&cfg.agent_id));
+    cfg.line_wait = line_wait.unwrap_or(cfg.line_wait);
     let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
     let sense =
         VoiceSense::start(cfg, "tok-voice", Arc::new(connector), bridge, telemetry).unwrap();
@@ -3595,4 +3603,33 @@ fn a_call_nobody_follows_or_a_voice_that_may_not_talk_is_the_agents_turn_by_turn
         assert!(cloud.frames_of("conversation.item.create").is_empty());
         sense.stop();
     }
+}
+
+/// A network that goes away closes nothing, so a silent line is asked whether it is still there.
+#[test]
+fn a_line_that_is_gone_ends_the_call_and_a_silent_one_does_not() {
+    let wait = Duration::from_millis(400);
+    let (_cloud, host, sense, _audio) =
+        phone_line_that_waits(Some(wait), |bridge| bridge.talks = true);
+    let asked = json!({"to": "+15550142", "purpose": "to book dinner", "opening": OPENING,
+        "follow": true});
+    let (mut callee, placed) = they_pick_up_when_asked(&host, &sense, asked);
+    assert_eq!(placed["talks"], true);
+    // Reading is what answers the pings. It sends nothing else.
+    assert!(!callee.hear_within(5 * wait, |_| false));
+    assert_eq!(
+        sense.handler().active_calls(),
+        1,
+        "a silent line is still a call"
+    );
+
+    // Its socket stays open, and nobody is behind it any more.
+    assert!(wait_until(WAIT, || sense.handler().active_calls() == 0));
+    let over = follow(&host, json!({"call_id": FOLLOWED}));
+    assert_eq!(
+        (&over["news"], &over["ended_by"]),
+        (&json!("over"), &json!("a lost connection"))
+    );
+    drop(callee);
+    sense.stop();
 }
