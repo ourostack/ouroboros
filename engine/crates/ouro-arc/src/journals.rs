@@ -1126,7 +1126,7 @@ impl ArcStore {
             let asked = |row: &str| {
                 format!(
                     "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
-                     '$.stepped', '$.alive_ms')"
+                     '$.stepped', '$.alive_ms', '$.let_go')"
                 )
             };
             let sql = format!(
