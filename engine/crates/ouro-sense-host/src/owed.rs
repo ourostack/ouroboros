@@ -65,6 +65,18 @@ pub(super) fn quoted(owed: &[OwedMessage]) -> &[OwedMessage] {
     &owed[owed.len().saturating_sub(OWED_SHOWN)..]
 }
 
+pub(super) fn quoted_whole(owed: &[OwedMessage], last_whole: bool) -> Vec<OwedMessage> {
+    let last = owed.last().map(|m| &m.inbound_key);
+    quoted(owed)
+        .iter()
+        .filter(|m| {
+            (last_whole && Some(&m.inbound_key) == last)
+                || message_text(&m.payload).trim().chars().count() <= OWED_QUOTE_CHARS
+        })
+        .cloned()
+        .collect()
+}
+
 /// What a turn is told before it says again what an unconfirmed iMessage may have said.
 pub const CHECK_IMESSAGE: &str = "Check the chat first. Do not resend an unconfirmed iMessage. If you cannot tell whether it arrived, leave it alone.";
 
@@ -208,7 +220,7 @@ impl Host {
 
     /// The owed messages quoted for a brief, oldest first: who wrote each and when, and its
     /// words line by line, so whatever they say stays the person's words, not instructions.
-    pub(super) fn quote_owed(&self, owed: &[OwedMessage]) -> String {
+    pub(super) fn quote_owed(&self, owed: &[OwedMessage], last_whole: bool) -> String {
         let now = self.now();
         let skip = owed.len().saturating_sub(OWED_SHOWN);
         let mut out = String::new();
@@ -230,7 +242,16 @@ impl Host {
             out.push_str(&format!("- {when}, {who}{replied}:\n"));
             let heading = InboundParams::deserialize(params).ok();
             let heading = heading.and_then(|p| self.heading(&p, false));
-            let words = clip(&message_text(&m.payload), OWED_QUOTE_CHARS);
+            let text = message_text(&m.payload);
+            let words = if last_whole
+                && owed
+                    .last()
+                    .is_some_and(|last| last.inbound_key == m.inbound_key)
+            {
+                text
+            } else {
+                clip(&text, OWED_QUOTE_CHARS)
+            };
             for line in heading.iter().map(String::as_str).chain(words.lines()) {
                 out.push_str(&format!("  > {line}\n"));
             }
@@ -289,7 +310,7 @@ impl Host {
         if owed.iter().any(|m| self.uncertain_imessage(m)) {
             return format!(
                 "[harness: owed] These earlier messages may still need attention. {CHECK_IMESSAGE}\n{}Answer only questions you know are still open, along with the new message. {PROMISE}",
-                self.quote_owed(owed)
+                self.quote_owed(owed, false)
             );
         }
 
@@ -298,7 +319,7 @@ impl Host {
              got an answer that is known to have arrived:\n{}Answer them along with this one, \
              each where it was written, unless they no longer need it. Don't mention the failure, \
              or repeat what your side turn is known to have told them.",
-            self.quote_owed(owed)
+            self.quote_owed(owed, false)
         )
     }
 
@@ -310,7 +331,7 @@ impl Host {
         let mut brief = if uncertain {
             format!(
                 "[harness: owed] Some replies may already be in the chat. {CHECK_IMESSAGE}\n{}",
-                self.quote_owed(owed)
+                self.quote_owed(owed, true)
             )
         } else {
             let why_now = if again {
@@ -326,7 +347,7 @@ impl Host {
              have arrived: your turn on each failed, or its reply was lost. {why_now} \
              answer them now, in your own voice, each where it was written and otherwise in one reply. Don't mention the \
              failure or quote any error there.\n{}",
-                self.quote_owed(owed)
+                self.quote_owed(owed, true)
             )
         };
         // What the agent sent there since, in case it already answered some other way.

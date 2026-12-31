@@ -3352,7 +3352,7 @@ impl Host {
                 return true;
             }
             if ctx.afresh {
-                self.note_shown(&ctx.job.key, &owed);
+                self.note_shown(&ctx.job.key, &owed::quoted_whole(&owed, true));
             }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
             let brief = self.take_notes(ctx, &ck, &owed)
@@ -3363,7 +3363,7 @@ impl Host {
                 // Shown them, it chose silence. One that goes on from saved steps may have been
                 // shown only its own.
                 let shown = if ctx.attempt == 1 {
-                    owed::quoted(&owed)
+                    &owed::quoted_whole(&owed, true)
                 } else {
                     &owed[owed.len() - 1..]
                 };
@@ -3528,7 +3528,7 @@ impl Host {
         text.insert_str(0, &self.take_notes(ctx, &ck, &owed));
         if !owed.is_empty() {
             if ctx.afresh {
-                self.note_shown(&ctx.job.key, &owed);
+                self.note_shown(&ctx.job.key, &owed::quoted_whole(&owed, false));
             }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
             ctx.preface = Some(self.owed_preface(&owed));
@@ -4192,14 +4192,33 @@ impl Host {
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
-        let mut shown: Vec<String> = owed::quoted(&earlier)
+        let mut shown: Vec<String> = owed::quoted_whole(&earlier, false)
             .iter()
             .map(|m| m.inbound_key.clone())
             .collect();
-        shown.push(ctx.job.key.clone());
-        self.note_shown(&ctx.job.key, &earlier);
-        let earlier_quote = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
+        self.note_shown(&ctx.job.key, &owed::quoted_whole(&earlier, false));
+        let earlier_quote = (!earlier.is_empty()).then(|| self.quote_owed(&earlier, false));
         let (asked, later) = self.recovery_messages(ctx, &ck, asked);
+        let own_whole = recovery_quote_is_whole(&asked) || owed::is_owed_replay(&ctx.job.key);
+        if own_whole {
+            shown.push(ctx.job.key.clone());
+        }
+        let mut unshown: Vec<&str> = later
+            .iter()
+            .filter(|(_, _, read)| !recovery_quote_is_whole(read))
+            .map(|(key, _, _)| key.as_str())
+            .collect();
+        if !own_whole {
+            unshown.push(ouro_arc::answers(&ctx.job.key));
+        }
+        if let Err(e) = self
+            .inner
+            .store
+            .note_unshown_keys(&ctx.job.key, &unshown, self.now())
+        {
+            self.alert("unshown_not_noted", &ctx.job.key, &e.to_string());
+            return;
+        }
         // Side words about the first of the messages the turn took in say nothing of the rest.
         let joined = self.inner.store.joined_to(&ctx.job.key).unwrap_or_default();
         let alone = joined.is_empty() && later.is_empty();
@@ -4231,6 +4250,14 @@ impl Host {
         let session_id = ctx.session_id.clone();
         let wrote_before = std::mem::take(&mut ctx.wrote);
         let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
+        if let Err(e) = self
+            .inner
+            .store
+            .note_unshown_keys(&ctx.job.key, &unshown, self.now())
+        {
+            self.alert("unshown_not_noted", &ctx.job.key, &e.to_string());
+            return;
+        }
         let answered = !ctx.recovery_failed
             && ctx.sent > 0
             && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent));
@@ -4245,7 +4272,7 @@ impl Host {
                 self.settle_read(&ck, &ctx.job.key, false);
                 return;
             }
-            if recovery_quote_is_whole(&asked) {
+            if own_whole {
                 self.settle_owed(&ctx.job.key);
             }
             for (key, _, read) in &later {
@@ -4254,10 +4281,7 @@ impl Host {
                 }
             }
         } else if finished && !ctx.recovery_failed && ctx.sent == 0 && ctx.rested {
-            shown
-                .iter()
-                .filter(|key| *key != &ctx.job.key || recovery_quote_is_whole(&asked))
-                .for_each(|key| self.note_left_unanswered(key));
+            shown.iter().for_each(|key| self.note_left_unanswered(key));
             for (key, _, read) in &later {
                 if recovery_quote_is_whole(read) {
                     self.note_left_unanswered(key);

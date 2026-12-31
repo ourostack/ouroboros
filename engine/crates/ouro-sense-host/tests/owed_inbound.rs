@@ -449,6 +449,9 @@ fn recovery_does_not_settle_a_follow_up_whose_question_was_cut_off() {
         if req.clean_context {
             return TurnReply::Text("I answered the paste.".into());
         }
+        if req.text.contains("[harness: owed]") {
+            return TurnReply::Text("Here is the answer.".into());
+        }
         started_tx.send(()).unwrap();
         continue_rx.lock().unwrap().recv_timeout(T).unwrap();
         req.cancel.take_steering();
@@ -497,13 +500,183 @@ fn recovery_does_not_settle_a_follow_up_whose_question_was_cut_off() {
         ["chat:chat-dm:question"],
         "a recovery answer to the visible prefix must not settle the cut-off question"
     );
+    assert_eq!(sent_to(&rec, GROUP), ["I answered the paste."]);
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
     assert!(
+        owed_turns(&seen)
+            .last()
+            .unwrap()
+            .contains("What was the answer?"),
+        "the retry must see the question, not only the paste"
+    );
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
+fn an_older_long_owed_message_waits_until_its_own_complete_retry() {
+    let (runner, seen) = model(|_| TurnReply::Text("Here are the answers.".into()));
+    let d = start(None, "v1", runner, T15);
+    for (n, text) in [
+        format!("{} Hidden question?", "paste ".repeat(500)),
+        "A short question?".into(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("chat:chat-dm:long-{n}");
+        let params = in_group(&format!("long-{n}"), "juno-ext", &text);
+        let payload = json!({"sense_id": "chat", "key": key, "params": params});
+        let event = InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        d.rig.store.record_inbound(&event, T15 + n as u64).unwrap();
+        d.rig.store.begin_turn(&key, 1, T15 + n as u64).unwrap();
+        d.rig.store.fail_turn(&key, "failed", 1).unwrap();
+    }
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    let turns = owed_turns(&seen);
+    assert_eq!(turns.len(), 1);
+    assert!(!turns[0].contains("Hidden question?"));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    let turns = owed_turns(&seen);
+    assert_eq!(turns.len(), 2);
+    assert!(turns[1].contains("Hidden question?"));
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
+fn a_long_opening_question_is_retried_whole_after_recovery() {
+    let (runner, seen) = model(|req| {
+        if req.clean_context {
+            TurnReply::Text("I saw the paste.".into())
+        } else if req.text.contains("[harness: owed]") {
+            TurnReply::Text("Here is the answer.".into())
+        } else {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    let text = format!("{} Opening question?", "paste ".repeat(500));
+    send(&d, &client, &in_group("opening", "juno-ext", &text));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    assert!(
+        owed_turns(&seen)
+            .last()
+            .unwrap()
+            .contains("Opening question?")
+    );
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
+fn a_quick_burst_quotes_the_question_apart_from_the_paste() {
+    let (runner, seen) = model(|req| {
+        if req.clean_context {
+            TurnReply::Text("I answered the question.".into())
+        } else if req.text.contains("[harness: owed]") {
+            TurnReply::Text("I read the paste.".into())
+        } else {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        }
+    });
+    let d = start_with(None, "v1", runner, T15, |cfg| cfg.settle_ms = 3_000);
+    let caps = Capabilities {
+        typing: true,
+        ..text_caps()
+    };
+    let (client, _) = connect(&d.rig.host, "chat", "tok-chat", caps);
+    assert!(client.wait_connected(T));
+    client
+        .send_inbound(&in_group("burst-paste", "juno-ext", &"paste ".repeat(500)))
+        .unwrap();
+    client
+        .send_inbound(&in_group("burst-question", "juno-ext", "Burst question?"))
+        .unwrap();
+    assert!(d.rig.host.wait_idle(T));
+    let recovery = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.clean_context)
+        .unwrap()
+        .text
+        .clone();
+    assert!(recovery.contains("Burst question?"));
+    assert_eq!(
         d.rig
             .store
-            .flag("unanswered:chat:chat-dm:question")
+            .owed_in_chat("chat-dm", GROUP, 0)
             .unwrap()
+            .iter()
+            .map(|m| m.inbound_key.as_str())
+            .collect::<Vec<_>>(),
+        ["chat:chat-dm:burst-paste"]
     );
-    assert_eq!(sent_to(&rec, GROUP), ["I answered the paste."]);
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
+fn recovery_of_a_failed_full_retry_does_not_repeat_the_answer() {
+    let (runner, seen) = model(|req| {
+        if req.clean_context {
+            TurnReply::Text("Answer from recovery.".into())
+        } else {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let key = "chat:chat-dm:retry-long";
+    let text = format!("{} Retry question?", "paste ".repeat(500));
+    let params = in_group("retry-long", "juno-ext", &text);
+    let payload = json!({"sense_id": "chat", "key": key, "params": params});
+    let event = InboundEvent {
+        transport: "chat-dm",
+        idempotency_key: key,
+        payload: &payload,
+    };
+    d.rig.store.record_inbound(&event, T15).unwrap();
+    d.rig.store.begin_turn(key, 1, T15).unwrap();
+    d.rig.store.fail_turn(key, "failed", 1).unwrap();
+    let (client, rec) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert!(owed_turns(&seen)[0].contains("Retry question?"));
+    assert_eq!(sent_to(&rec, GROUP), ["Answer from recovery."]);
+    assert!(owed(&d).is_empty());
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(sent_to(&rec, GROUP).len(), 1);
     stop(d, client);
 }
 
