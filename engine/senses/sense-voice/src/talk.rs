@@ -255,12 +255,15 @@ pub(crate) struct Talk {
     playing: Vec<Playing>,
     /// What waits to go to the model.
     tell: VecDeque<Value>,
-    /// What came while a response was about to begin. That won't have it, so it goes after the
-    /// response has begun and ended, and is spoken about then.
-    for_them: VecDeque<Value>,
+    /// How many things the model was given to speak about, and the last of them, until the model says
+    /// it has it. A response that begins before that doesn't know it.
+    handed: usize,
+    on_its_way: Option<String>,
     /// The question whose outcome they haven't heard, as far as anyone can tell. Told of an answer
     /// just before "I'll hang on", the model took that as being asked to wait, and never gave it.
     unsaid: Option<String>,
+    /// The model was held to it once since they last spoke.
+    held: bool,
     /// The response under way began once the model knew it.
     knows: bool,
     /// What the model says since it knows.
@@ -318,8 +321,10 @@ impl Talk {
             taken: vec![],
             playing: vec![],
             tell: VecDeque::new(),
-            for_them: VecDeque::new(),
+            handed: 0,
+            on_its_way: None,
             unsaid: None,
+            held: false,
             knows: false,
             said_in: None,
             they_stopped: None,
@@ -436,13 +441,12 @@ impl Talk {
     }
 
     /// Gives the model something to speak about.
-    fn hand(&mut self, item: Value, now: Instant) {
-        let begins = self.is_answering(now) || self.is_asked(now);
-        // In the order it came.
-        match begins || !self.for_them.is_empty() {
-            true => self.for_them.push_back(item),
-            false => self.tell.push_back(item),
-        }
+    fn hand(&mut self, mut frame: Value, now: Instant) {
+        self.handed += 1;
+        let id = format!("told_{}", self.handed);
+        frame["item"]["id"] = json!(id);
+        self.on_its_way = Some(id);
+        self.tell.push_back(frame);
         self.wanted = Some(now);
     }
 
@@ -494,6 +498,7 @@ impl Talk {
             line.cut = true;
             line.gone = heard == 0;
         }
+        self.held = false;
         self.line(Who::Them, item);
         self.stays("They started talking, so the line is still open. Answer them.");
     }
@@ -545,10 +550,14 @@ impl Talk {
                 self.running = event["response"]["id"].as_str().map(str::to_string);
                 self.asked_for = None;
                 self.they_stopped = None;
-                self.knows = self.for_them.is_empty();
+                self.knows = self.on_its_way.is_none();
                 if self.knows {
                     self.wanted = None;
                 }
+            }
+            "conversation.item.added" => {
+                let id = event["item"]["id"].as_str();
+                self.on_its_way.take_if(|ours| Some(&**ours) == id);
             }
             "response.output_audio.delta" => {
                 let item = named("item_id");
@@ -595,7 +604,8 @@ impl Talk {
         // They have heard that it is being looked into, and nothing yet of what came of it.
         let asks = self.open_question().filter(|q| q.noted.is_none());
         let asks = asks.map(|q| q.text.clone());
-        let unsaid = self.unsaid.clone().filter(|_| self.said_in.is_none());
+        let unsaid = self.unsaid.clone();
+        let unsaid = unsaid.filter(|_| self.said_in.is_none() && !self.held);
         let rang_us = self.caller.is_some();
         match name {
             "ask" => {
@@ -635,7 +645,7 @@ impl Talk {
             // then it's the model's to decide: people who answer every goodbye would never be let go.
             // On a call the agent makes, what it is told can be for the model alone.
             "hang_up" if rang_us && let Some(asked) = &unsaid => {
-                self.unsaid = None;
+                self.held = true;
                 self.output(
                     call,
                     &format!(
@@ -678,7 +688,7 @@ impl Talk {
                 }
             }
             "stay_quiet" if let Some(asked) = &unsaid => {
-                self.unsaid = None;
+                self.held = true;
                 let why = match rang_us {
                     true => format!(
                         "They're still waiting to hear what came of \"{asked}\". Say it now. Only if they've heard it already, call stay_quiet again."
@@ -714,6 +724,7 @@ impl Talk {
     fn owe(&mut self, asked: String) {
         self.unsaid = Some(asked);
         self.said_in = None;
+        self.held = false;
         // The response under way began without it.
         self.knows = false;
     }
@@ -1026,8 +1037,7 @@ impl Talk {
     pub fn restored(&mut self, now: Instant) -> Vec<Value> {
         self.away = false;
         self.tell.clear();
-        // What was learned has it.
-        self.for_them.clear();
+        self.on_its_way = None;
         self.they_stopped = None;
         // Its session was asked for before the opening ended, if that happened meanwhile.
         self.tell.push_back(self.listening());
@@ -1099,9 +1109,6 @@ impl Talk {
             return self.press.pop_front().map(Act::Press);
         }
         self.look_at_the_time(now);
-        if self.running.is_none() && !self.is_asked(now) && !self.is_answering(now) {
-            self.tell.append(&mut self.for_them);
-        }
         if let Some(frame) = self.tell.pop_front() {
             return Some(Act::Tell(frame));
         }
@@ -1292,8 +1299,20 @@ mod tests {
         (talk, now)
     }
 
+    /// What there is to do at `now`. The model says at once that it has what it is told.
     fn all(talk: &mut Talk, now: Instant) -> Vec<Act> {
-        std::iter::from_fn(|| talk.due(now)).collect()
+        let acts: Vec<Act> = std::iter::from_fn(|| talk.due(now)).collect();
+        for act in &acts {
+            if let Act::Tell(frame) = act {
+                has(talk, frame, now);
+            }
+        }
+        acts
+    }
+
+    fn has(talk: &mut Talk, frame: &Value, now: Instant) {
+        let added = json!({"type": "conversation.item.added", "item": frame["item"]});
+        talk.model(&added, now);
     }
 
     /// The words the model is told and whether it is to answer, at `now`.
@@ -1755,12 +1774,17 @@ mod tests {
             let (said, answers) = told(&mut talk, now);
             assert!(said.contains("\"When?\"") && answers, "{tool}: {said}");
             assert!(!talk.is_leaving());
-            // Once: they may have put it on hold, or want to go.
+            // Once, till they speak: they may have put it on hold, or want to go.
             begins(&mut talk, "r2", now);
             calls(&mut talk, tool, "{}", now);
             talk.model(&json!({"type": "response.done"}), now);
             let again = all_told(&mut talk, now);
             assert!(!again.contains("When?"), "{tool}: {again}");
+            talk.they_start("wait", 0, now);
+            talk.they_stop(now);
+            begins(&mut talk, "r3", now);
+            calls(&mut talk, tool, "{}", now);
+            assert!(told(&mut talk, now).0.contains("\"When?\""));
         }
         // Heard, or as good as, it isn't said again.
         for unplayed in [0, 200] {
@@ -1823,8 +1847,8 @@ mod tests {
         let now = start + 11 * SECOND;
         assert!(told(&mut talk, now).1);
         assert_eq!(talk.reply(Some("q1"), "a", "At eight.", now), Some(true));
-        assert_eq!(all(&mut talk, now), []);
         begins(&mut talk, "r1", now);
+        let _ = all(&mut talk, now);
         sounds(&mut talk, now);
         quiet(&mut talk, now);
     }
@@ -1855,25 +1879,27 @@ mod tests {
 
     /// The model may already be answering what they just said, without having it.
     #[test]
-    fn an_answer_that_comes_as_they_stop_waits_for_the_model() {
-        let (mut talk, now) = rang();
-        asks(&mut talk, "When?", now);
-        for begun in [true, false] {
+    fn an_answer_still_on_its_way_as_a_response_begins_is_asked_for_after_it() {
+        for arrives_first in [true, false] {
+            let (mut talk, now) = rang();
+            asks(&mut talk, "When?", now);
             talk.they_start("hm", 0, now);
+            assert_eq!(talk.reply(Some("q1"), "a", "At eight.", now), Some(true));
+            let Some(Act::Tell(frame)) = talk.due(now) else {
+                panic!("it isn't told")
+            };
             talk.they_stop(now);
-            let note = AnswerTo::Nothing;
-            assert!(says(&mut talk, note, None, "Sam is here.", now));
-            assert_eq!(all(&mut talk, now), []);
-            let later = now + SECOND;
-            if begun {
-                begins(&mut talk, "r1", now);
-                assert_eq!(all(&mut talk, later), []);
-                talk.model(&json!({"type": "response.done"}), later);
+            assert_eq!(talk.due(now), None);
+            if arrives_first {
+                has(&mut talk, &frame, now);
             }
-            let (said, answers) = told(&mut talk, later);
-            assert!(said.contains("Sam is here.") && answers, "{said}");
-            begins(&mut talk, "r2", later);
-            talk.model(&json!({"type": "response.done"}), later);
+            begins(&mut talk, "r1", now);
+            if !arrives_first {
+                has(&mut talk, &frame, now);
+            }
+            replies_unheard(&mut talk, "r1", now);
+            talk.heard(&own_id("r1"), true, now);
+            assert_eq!(told(&mut talk, now).1, !arrives_first);
         }
     }
 

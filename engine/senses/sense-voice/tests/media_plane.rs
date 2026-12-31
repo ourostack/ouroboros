@@ -355,6 +355,9 @@ impl FakeCloud {
 
     /// The model's answer to a `response.create`: created, one audio delta, and done.
     fn answer(&self, frame: &Value) -> Vec<Value> {
+        if frame["type"] == "conversation.item.create" {
+            return vec![json!({"type": "conversation.item.added", "item": frame["item"]})];
+        }
         if frame["type"] == "session.update" {
             let ears = &frame["session"]["audio"]["input"]["transcription"]["model"];
             return vec![match ears.as_str() {
