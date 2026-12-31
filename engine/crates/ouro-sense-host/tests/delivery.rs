@@ -4,6 +4,8 @@
 
 use crate::common::*;
 use ouro_arc::{ArcStore, SideEffectAttempt, SideEffectStatus, TurnStatus};
+use ouro_core::exec::{SeqRng, ToolCall};
+use ouro_core::policy::{ApprovalCheckpoint, ApprovalStore};
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
@@ -2122,31 +2124,35 @@ fn words_held_after_the_answer_are_noted_at_once_and_owe_nothing() {
     client.shutdown();
 }
 
-/// A card whose approval ran out during the pause could only be answered with "that expired", so
-/// the agent is asked again instead.
+/// Nobody could answer a card a pause held, so its time starts when it is shown, a restart in
+/// between or not.
 #[test]
-fn a_card_that_expired_during_a_pause_is_asked_anew_at_the_resume() {
+fn an_approval_held_past_its_time_can_still_be_answered_once_shown() {
     let slot: Arc<OnceLock<ArcStore>> = Arc::default();
-    let heard = Arc::new(Mutex::new(Vec::new()));
-    let (store, texts) = (slot.clone(), heard.clone());
-    let runner = FnRunner::new(move |req, _| {
-        let mut texts = texts.lock().unwrap();
-        texts.push(req.text.clone());
-        let asked = texts.len();
-        if asked == 1 {
-            let store = store.get().unwrap();
-            store.set_flag("paused:chat", true, 100).unwrap();
-        }
+    let store = slot.clone();
+    let asks = FnRunner::new(move |req, _| {
+        let store = store.get().unwrap();
+        store.set_flag("paused:chat", true, 100).unwrap();
+        let call = ToolCall {
+            id: "call1".into(),
+            name: "deploy".into(),
+            input: serde_json::json!({}),
+        };
+        let rng = SeqRng::default();
+        let session = &req.session_id;
+        let cp =
+            ApprovalCheckpoint::new(&rng, "b", session, &call, 1_000_000, 900_000, 0, Vec::new());
+        store.put(&cp).unwrap();
         TurnReply::NeedsApproval(ouro_sense_host::runner::ApprovalPrompt {
-            checkpoint_id: format!("cp{asked}"),
-            digest: format!("dig{asked}"),
-            summary: format!("Run `deploy {asked}`"),
+            checkpoint_id: cp.id,
+            digest: cp.digest,
+            summary: "Run `deploy`".into(),
             min_trust: ouro_core::exec::Trust::Friend,
-            expires_at_ms: 1_000_000 + asked as u64 * 900_000,
+            expires_at_ms: cp.expires_at_ms,
         })
     });
     let clock = Arc::new(ouro_core::ManualClock::new(1_000_000));
-    let rig = rig_on(clock.clone(), runner, |_| {});
+    let rig = rig_on(clock.clone(), asks, |_| {});
     slot.set(rig.store.clone()).ok().unwrap();
     let sense = Arc::new(HoldsWhilePaused {
         paused: AtomicBool::new(false),
@@ -2157,24 +2163,33 @@ fn a_card_that_expired_during_a_pause_is_asked_anew_at_the_resume() {
     let client = connect_as(&rig, "chat", sense.clone());
     client.send_inbound(&dm("t1", "ship it")).unwrap();
     assert!(rig.host.wait_idle(T));
+    client.shutdown();
+
     clock.advance(1_200_000);
-    rig.host.sweep_stuck_outbound();
+    let approved = Arc::new(AtomicUsize::new(0));
+    let mut runner = echo_runner();
+    let count = approved.clone();
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        TurnReply::Text("shipped".into())
+    });
+    let rig = reopen_on(clock.clone(), rig, runner);
+    let client = connect_as(&rig, "chat", sense.clone());
+    assert!(rig.host.wait_idle(T));
     assert_eq!(attempted(&rig), 1);
 
     rig.store.set_flag("paused:chat", false, 200).unwrap();
     rig.host.notify_sense_pause("chat", false);
-    rig.host.sweep_stuck_outbound();
-    wait_for("the new card", || {
-        let sent = sense.sent.lock().unwrap();
-        sent.iter().any(|text| text.contains("deploy 2"))
+    wait_for("the card", || {
+        rig.host.sweep_stuck_outbound();
+        attempted(&rig) == 0
     });
+    clock.advance(600_000);
+    client.send_inbound(&dm("t2", "1")).unwrap();
     assert!(rig.host.wait_idle(T));
     let sent = sense.sent.lock().unwrap();
-    assert!(!sent.iter().any(|t| t.contains("deploy 1")), "{sent:?}");
-    let heard = heard.lock().unwrap();
-    assert!(
-        heard.len() == 2 && heard[1].contains("ship it"),
-        "{heard:?}"
-    );
+    assert_eq!(approved.load(Ordering::SeqCst), 1, "{sent:?}");
+    let cards = sent.iter().filter(|t| t.contains("deploy")).count();
+    assert_eq!(cards, 1, "{sent:?}");
     client.shutdown();
 }

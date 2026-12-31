@@ -3430,7 +3430,9 @@ impl Host {
                 );
             }
             if let Some((pending, _)) = approval_match {
-                if pending.prompt.expires_at_ms <= self.now() {
+                if pending.prompt.expires_at_ms <= self.now()
+                    && !self.decisions().unseen(&pending.out_key)
+                {
                     let mut approvals = lock(&self.inner.approvals);
                     if approvals.get(&ck).is_some_and(|p| p.id == pending.id) {
                         approvals.remove(&ck);
@@ -7232,47 +7234,44 @@ impl Host {
         !self.plain_answer(key) && self.holds_replays(sense_id)
     }
 
-    /// Whether `key` is the card of an approval that expired before anyone could answer it.
-    fn card_expired(&self, key: &str) -> bool {
-        let open = lock(&self.inner.approvals)
+    /// Gives the approval on card `key` its full time to be answered again, because the card is
+    /// about to be sent and nobody is known to have seen it. Any other send is left alone.
+    fn restart_card_clock(&self, key: &str) {
+        let store = &self.inner.store;
+        let card = lock(&self.inner.approvals)
             .values()
-            .find(|p| p.out_key == key)
-            .map(|p| p.prompt.expires_at_ms);
-        // One that expired before a restart isn't opened again, so its request says.
-        let asked = || {
-            let store = &self.inner.store;
-            let (_, stored) = store.get_side_effect_and_payload(key).ok()?;
-            let id = stored?.approval()?.checkpoint_id.clone();
-            let asked = store.get_approval_with_generation(&id).ok()??;
-            Some(asked.checkpoint.expires_at_ms)
+            .find(|p| p.out_key == key && !p.delivered)
+            .map(|p| (p.id, p.prompt.checkpoint_id.clone()));
+        let Some((id, checkpoint_id)) = card else {
+            return;
         };
-        open.or_else(asked).is_some_and(|at| at <= self.now())
-    }
-
-    /// Gives up a card nobody can answer any more. Its message is owed again, so the agent asks
-    /// anew. Returns whether `attempt` was still the card's last.
-    fn retire_card(&self, params: &OutboundParams, attempt: u32) -> bool {
-        const WHY: &str = "the approval expired before its card could be shown";
-        let (store, key) = (&self.inner.store, params.idempotency_key.as_str());
-        if !matches!(store.expire_attempt(key, attempt, self.now()), Ok(true)) {
-            return false;
+        let Ok(Some(asked)) = store.get_approval_with_generation(&checkpoint_id) else {
+            return;
+        };
+        let mut checkpoint = asked.checkpoint;
+        if !checkpoint.stage.is_pending() || checkpoint.pending_hold.is_some() {
+            return;
         }
-        let mut settled = Vec::new();
-        lock(&self.inner.approvals).retain(|_, p| {
-            let gone = p.out_key == key;
-            settled.extend(gone.then_some(p.id));
-            !gone
-        });
-        self.settle_cards(&settled, "expired");
-        self.tell_agent(params, WHY);
-        let turn = key.strip_prefix("out:").and_then(|k| k.rsplit_once(':'));
-        if let Some((turn, _)) = turn
-            && matches!(store.turn_attempt(turn), Ok(Some(t)) if t.status == TurnStatus::Running)
-            && let Err(e) = store.fail_turn(turn, WHY, 0)
-        {
-            self.alert("turn_not_settled", turn, &e.to_string());
+        // The card keeps its first expiry, so the time allowed is the same however often it is
+        // sent again.
+        let (Some(first), Some(created)) =
+            (self.decisions().first_expiry(id), checkpoint.created_at_ms)
+        else {
+            return;
+        };
+        let allowed = first.saturating_sub(created);
+        checkpoint.expires_at_ms = self.now().saturating_add(allowed);
+        if !matches!(
+            store.compare_and_swap_approval(asked.generation, &checkpoint),
+            Ok(true)
+        ) {
+            return;
         }
-        true
+        for pending in lock(&self.inner.approvals).values_mut() {
+            if pending.id == id {
+                pending.prompt.expires_at_ms = checkpoint.expires_at_ms;
+            }
+        }
     }
 
     /// Why an unconfirmed send must not go out again on its own, if it must not: it kept
@@ -7449,14 +7448,7 @@ impl Host {
                 waiting = true;
                 continue;
             }
-            if self.card_expired(key) {
-                if self.retire_card(&params, rec.attempts) {
-                    handled += 1;
-                } else {
-                    waiting = true;
-                }
-                continue;
-            }
+            self.restart_card_clock(key);
             if link.sense_id == "imessage" {
                 handled += 1;
                 waiting |= !self.recover_imessage(link, key, rec.attempts, &rec.digest);
@@ -7571,12 +7563,7 @@ impl Host {
                         self.start_replay_thread();
                         continue;
                     }
-                    if let Some(rec) = &journal
-                        && self.card_expired(&eff.idempotency_key)
-                    {
-                        self.retire_card(&params, rec.attempts);
-                        continue;
-                    }
+                    self.restart_card_clock(&eff.idempotency_key);
                 }
                 if sense_id == "imessage" && matches!(eff.decision, RecoveryDecision::RetrySameKey)
                 {
