@@ -1,0 +1,23 @@
+name: probe-5670
+on:
+  push:
+    branches: [probe/5670-settled]
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults: { run: { working-directory: engine, shell: bash } }
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --all -- --check
+        if: runner.os == 'Linux'
+      - run: cargo clippy -p ouro-daemon -p ouro-hands -p ouro-sandbox -p ouro-core --all-targets -- -D warnings
+      - run: cargo test --no-fail-fast -p ouro-hands -p ouro-sandbox -p ouro-core
+        if: always()
+      - run: cargo test --no-fail-fast -p ouro-daemon -- monitor watch job shell schedule
+        if: always()
