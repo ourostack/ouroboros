@@ -27,7 +27,7 @@ use ouro_arc::{ArcStore, parse_iso8601_utc_ms};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{Alive, CancelToken, Clock, Effect, ToolCall, ToolContext, ToolDescriptor};
 use ouro_core::{OsRng, random_hex};
-use ouro_core::{ToolExecutor, ToolOutcome, Trust};
+use ouro_core::{ToolExecutor, ToolOutcome, Trust, given};
 use ouro_sense_host::transcribe::{Transcriber, set_up_soon, voice_note_line};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -753,7 +753,7 @@ impl MessagesTools {
     /// files and whose `head` goes above them.
     fn read_from(&self, reader: &Reader, input: &Value) -> Result<Page, Why> {
         // 50: Claude 12-22, imsg's own default page, and `before` pages on; judgment
-        let count = input["limit"].as_u64().unwrap_or(50).max(1);
+        let count = given(input, "limit").and_then(Value::as_u64).unwrap_or(50);
         let wanted = wanted_chat(input);
         let listing = wanted.is_empty();
         if let Some(login) = reader.login.as_ref()
@@ -2306,7 +2306,7 @@ mod tests {
         let chat = mac.call(json!({"chat": 7, "limit": 2})).unwrap();
         let blank = json!({"chat": 7, "limit": 2, "files": "", "before": ""});
         assert_eq!(mac.call(blank).unwrap(), chat);
-        let blank = json!({"chat": "", "files": "", "before": ""});
+        let blank = json!({"chat": "", "limit": 0, "files": "", "before": ""});
         assert_eq!(mac.call(blank).unwrap(), mac.call(json!({})).unwrap());
     }
 

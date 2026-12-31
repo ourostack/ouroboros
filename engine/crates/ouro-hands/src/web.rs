@@ -16,7 +16,7 @@
 use crate::vision::{MAX_IMAGE_BYTES, detect_image_mime, encode_base64};
 use crate::{amazon, github};
 use ouro_core::{
-    ContentBlock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    ContentBlock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, given,
 };
 use serde_json::{Value, json};
 use std::io::Read;
@@ -134,15 +134,12 @@ impl WebTools {
                 .try_into()
                 .unwrap_or(usize::MAX),
         };
-        let max_chars = match input.get("max_chars") {
-            None | Some(Value::Null) => DEFAULT_MAX_CHARS,
+        let max_chars = match given(input, "max_chars") {
+            None => DEFAULT_MAX_CHARS,
             Some(v) => {
                 let raw = v
                     .as_u64()
                     .ok_or_else(|| "`max_chars` must be a positive integer".to_string())?;
-                if raw == 0 {
-                    return Err("`max_chars` must be at least 1".into());
-                }
                 usize::try_from(raw)
                     .unwrap_or(MAX_CHARS_CAP)
                     .min(MAX_CHARS_CAP)

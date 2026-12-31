@@ -350,7 +350,7 @@ impl ShellTools {
             }
         };
         let mut spec = self.effective_spec(ctx);
-        if let Some(ms) = a.get("timeout_ms").and_then(Value::as_u64) {
+        if let Some(ms) = ouro_core::given(a, "timeout_ms").and_then(Value::as_u64) {
             spec = spec.timeout_ms(ms.clamp(1, cap_ms(self.spec.limits.timeout_ms)));
         }
         if let Some(monitor) = monitor {

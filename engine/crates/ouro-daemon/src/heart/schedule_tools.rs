@@ -18,6 +18,7 @@ use ouro_arc::{
     ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
     parse_interval_ms, parse_iso8601_utc_ms, sync_bundle_habits_dir,
 };
+use ouro_core::given;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, Effect, OsRng, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
@@ -163,16 +164,6 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-}
-
-/// A timing field, unless it is empty: some models fill every field, with `""` or 0 in the ones
-/// they don't use, and neither is a time.
-fn given<'a>(input: &'a Value, key: &str) -> Option<&'a Value> {
-    input.get(key).filter(|v| match v {
-        Value::Null => false,
-        Value::String(s) => !s.trim().is_empty(),
-        v => v.as_u64() != Some(0),
-    })
 }
 
 impl ScheduleTools {
