@@ -1010,6 +1010,8 @@ pub fn run_habit_now_on_daemon(
 
 const TASKS: usize = 0;
 const HABITS: usize = 1;
+/// The jobs that go on because nobody answered them in time.
+const UNANSWERED: usize = 2;
 
 /// Starts a claimed task's turn beside the loop that claimed it, given the pass's time.
 type StartRun<'a> = &'a dyn Fn(&ArcStore, &ClaimedScheduledTask, u64) -> std::io::Result<()>;
@@ -1070,14 +1072,16 @@ pub struct BackgroundScheduler {
     config: SchedulerConfig,
     events: Option<Arc<EventBus>>,
     reconciled: AtomicBool,
-    /// The due tasks and the due habits that wait for a credential.
-    waiting: [Mutex<Option<CredentialWait>>; 2],
+    /// The due tasks, the due habits and the unanswered jobs that wait for a credential.
+    waiting: [Mutex<Option<CredentialWait>>; 3],
     /// When the last `state/` sweep ran ([`crate::heart::upkeep`]), in ms; 0 before the first.
     swept_at_ms: AtomicU64,
     /// A due task let a person's turn get ready first, and is looked at again once that is over.
     held_back: AtomicBool,
-    /// How long the due tasks and the due habits have been held back for people.
-    holds: [Mutex<Option<Hold>>; 2],
+    /// How long the due tasks, the due habits and the unanswered jobs have been held back for people.
+    holds: [Mutex<Option<Hold>>; 3],
+    /// When the last few unanswered jobs began to go on, and how many have since.
+    unanswered_ran: Mutex<(u64, usize)>,
     /// When this last saw to the update job, in ms; 0 before the first.
     update_job_at_ms: AtomicU64,
     /// The jobs that wait for a yes.
@@ -1116,6 +1120,7 @@ impl BackgroundScheduler {
             swept_at_ms: AtomicU64::new(0),
             held_back: AtomicBool::new(false),
             holds: Default::default(),
+            unanswered_ran: Default::default(),
             update_job_at_ms: AtomicU64::new(0),
             asks: Default::default(),
             github: crate::heart::notes::on_github,
@@ -1162,6 +1167,9 @@ impl BackgroundScheduler {
     }
 
     /// The jobs that wait for a yes and have something to do now. None while the agent is paused.
+    /// Those nobody answered are overdue work like any other: they wait until their model can be
+    /// asked, let a person's turn get ready first, and no more of them start in a tick's time than
+    /// tasks do.
     fn asks_due(&self) -> Vec<(ArcStore, crate::heart::asks::Due)> {
         if self.daemon.is_paused() || !bundle_db_path(self.daemon.bundle().root()).exists() {
             return Vec::new();
@@ -1170,7 +1178,43 @@ impl BackgroundScheduler {
             return Vec::new();
         };
         let due = self.asks.due(&self.daemon, &arc);
+        let (unanswered, mut due): (Vec<_>, Vec<_>) =
+            (due.into_iter()).partition(|due| due.unanswered(&self.daemon, &arc));
+        let room = self.room_for_unanswered(unanswered.len());
+        for (n, job) in unanswered.into_iter().enumerate() {
+            if n < room {
+                due.push(job);
+            } else {
+                self.asks.hold(&self.daemon, &arc, &job);
+            }
+        }
         due.into_iter().map(|due| (arc.clone(), due)).collect()
+    }
+
+    /// How many of `jobs` nobody answered may go on now.
+    fn room_for_unanswered(&self, jobs: usize) -> usize {
+        let now_ms = self.daemon.clock().now_ms();
+        let waiting = self.held_up(jobs, now_ms);
+        let held_up = waiting.is_some();
+        self.waits(UNANSWERED, waiting);
+        if jobs == 0 || held_up {
+            self.holds_nothing(UNANSWERED);
+            return 0;
+        }
+        if self.holds(UNANSWERED, now_ms).is_some() {
+            return 0;
+        }
+        let mut ran = (self.unanswered_ran.lock()).unwrap_or_else(PoisonError::into_inner);
+        let tick_ms = self.config.tick_interval.as_millis() as u64;
+        if now_ms
+            .checked_sub(ran.0)
+            .is_none_or(|since| since >= tick_ms)
+        {
+            *ran = (now_ms, 0);
+        }
+        let room = jobs.min((self.config.max_runs_per_tick.max(1)).saturating_sub(ran.1));
+        ran.1 += room;
+        room
     }
 
     /// The half of a tick that keeps the store and runs due scheduled tasks, each with `start`
@@ -1218,7 +1262,7 @@ impl BackgroundScheduler {
         self.waits(HABITS, waiting);
     }
 
-    /// Keeps what the due tasks or habits wait for until the next look, for `doctor`.
+    /// Keeps what the due tasks, habits or unanswered jobs wait for until the next look, for `doctor`.
     fn waits(&self, which: usize, waiting: Option<CredentialWait>) {
         *self.waiting[which]
             .lock()

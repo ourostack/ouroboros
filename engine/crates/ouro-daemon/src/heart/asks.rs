@@ -4,11 +4,13 @@
 use super::scheduler::scheduler_lane;
 use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnRequest};
 use ouro_arc::{ArcStore, ScheduledTask, SideEffectStatus};
-use ouro_core::policy::{ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError};
+use ouro_core::policy::{
+    ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStage,
+};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{TurnError, is_execution_owner_live_default};
 use ouro_sense_host::host::{Host, ask_send_key};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 /// How long a question that couldn't be sent, or a job whose session was busy, is left before it
@@ -31,8 +33,9 @@ const STILL_WANTED_MS: u64 = 24 * 3_600_000;
 const JOB: &str = "scheduled:";
 
 /// Counts the tries at going on with a job whose approval is decided, by checkpoint id. It is
-/// there from before the decision is used until a turn of the job's has ended with it, so neither a
-/// failed model nor a daemon that stops leaves the job halfway.
+/// there from when the job waits its turn, or before the decision is used, until a turn of the
+/// job's has ended with it, so neither a failed model nor a daemon that stops leaves the job
+/// halfway. At 0 the job only waits its turn.
 const OWED: &str = "asks_owed:";
 
 /// Marks a job cancelled from outside its own session, by task id. Without it the question is still
@@ -53,6 +56,19 @@ impl Due {
             Due::Waiting(cp) => &cp.id,
             Due::Owed(id) => id,
         }
+    }
+
+    /// Whether the job goes on because nobody answered in time. A person waits for one they
+    /// answered, and a question still open has to go out.
+    pub(super) fn unanswered(&self, daemon: &Daemon, arc: &ArcStore) -> bool {
+        let over = match self {
+            Due::Waiting(cp) => {
+                cp.expires_at_ms <= daemon.clock().now_ms() && !cancelled(arc, &cp.session_id)
+            }
+            Due::Owed(_) => true,
+        };
+        over && (daemon.sense_host())
+            .is_some_and(|host| matches!(host.ask_answer(self.id()), Ok(None)))
     }
 }
 
@@ -129,17 +145,18 @@ impl Asks {
                 return Vec::new();
             }
         };
-        let owed: Vec<_> = match arc.counters_with_prefix(OWED) {
+        let owed: BTreeMap<_, _> = match arc.counters_with_prefix(OWED) {
             Ok(owed) => (owed.into_iter())
-                .filter_map(|(name, _)| Some(name.strip_prefix(OWED)?.to_string()))
+                .filter_map(|(name, tries)| Some((name.strip_prefix(OWED)?.to_string(), tries)))
                 .collect(),
             Err(e) => {
                 emit(daemon, "asks_unread", "", &e.to_string());
                 return Vec::new();
             }
         };
-        lock(&self.later).retain(|id, _| owed.contains(id) || waiting.iter().any(|c| c.id == *id));
-        let used_up = (owed.iter())
+        lock(&self.later)
+            .retain(|id, _| owed.contains_key(id) || waiting.iter().any(|c| c.id == *id));
+        let used_up = (owed.keys())
             .filter(|id| !waiting.iter().any(|cp| cp.id == **id))
             .map(|id| Due::Owed(id.clone()))
             .collect::<Vec<_>>();
@@ -148,7 +165,8 @@ impl Asks {
             .filter(|cp| cp.session_id.starts_with(JOB))
             .filter(|cp| {
                 if !cp.stage.is_pending() {
-                    return owed.contains(&cp.id)
+                    let expiring = matches!(cp.stage, ApprovalStage::Expiring { .. });
+                    return owed.get(&cp.id).is_some_and(|tries| *tries > 0 || expiring)
                         && !is_execution_owner_live_default(&cp.stage, now);
                 }
                 let expired = cp.expires_at_ms <= now;
@@ -176,6 +194,17 @@ impl Asks {
             })
             .filter(|due| lock(&self.busy).insert(due.id().to_string()))
             .collect()
+    }
+
+    /// Lets a job nobody answered wait its turn. It is written down as owed first, so it goes on
+    /// whatever happens to its approval meanwhile, and however long the wait is.
+    pub(super) fn hold(&self, daemon: &Daemon, arc: &ArcStore, due: &Due) {
+        if let Due::Waiting(cp) = due
+            && let Err(why) = owe(daemon, arc, cp)
+        {
+            emit(daemon, "ask_failed", &cp.id, &why);
+        }
+        self.leave(due.id());
     }
 
     /// Asks the question, or goes on with the job. `due` came from [`Self::due`].
@@ -215,6 +244,23 @@ impl Asks {
     pub(super) fn leave(&self, checkpoint_id: &str) {
         lock(&self.busy).remove(checkpoint_id);
     }
+}
+
+/// Writes down that the job behind `cp` has yet to go on, with the question it goes on from.
+fn owe(daemon: &Daemon, arc: &ArcStore, cp: &ApprovalCheckpoint) -> Result<(), String> {
+    let name = format!("{OWED}{}", cp.id);
+    let owed = arc.counters_with_prefix(&name).map_err(|e| e.to_string())?;
+    if owed.iter().any(|(found, _)| *found == name) {
+        return Ok(());
+    }
+    let host = daemon.sense_host().ok_or("no senses are running")?;
+    if host.asked(&cp.id)?.is_none() {
+        let (title, sense, chat) = question_chat(arc, cp).ok_or("its job is gone")?;
+        host.put_question(cp, &title, &sense, &chat)?;
+    }
+    arc.incr_counter(&name, 0)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Whether the question for `checkpoint_id` reached its chat.
@@ -275,7 +321,18 @@ fn step(
     let host = daemon.sense_host().ok_or("no senses are running")?;
     let cp = match due {
         Due::Waiting(cp) => cp,
-        Due::Owed(id) => return go_on(daemon, arc, lanes, &host, id),
+        Due::Owed(id) => {
+            let tries = arc.counter(&format!("{OWED}{id}"));
+            let how = arc.approval_disposition(id);
+            // While it waited its turn, someone answered in time another way, such as from the
+            // command line, and that turn is the job's.
+            if tries.map_err(|e| e.to_string())? == 0
+                && how.map_err(|e| e.to_string())? != Some(ApprovalDisposition::Expired)
+            {
+                return settled(arc, id);
+            }
+            return go_on(daemon, arc, lanes, &host, id);
+        }
     };
     let answer = host.ask_answer(&cp.id)?;
     let pending = cp.stage.is_pending();

@@ -1,0 +1,1 @@
+After an outage, scheduled jobs whose question to you ran out of time no longer all start at once while your agent is getting ready to answer you. They wait until its model can be asked and for your turn, as other overdue work does, and then start at most eight at a time. A job you have answered still goes on at once.

@@ -20,7 +20,7 @@ use ouro_sense_sdk::{
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -175,6 +175,8 @@ struct SeeingModel {
     requests: Mutex<Vec<ModelRequest>>,
     hold: Mutex<Hold>,
     hold_changed: Condvar,
+    /// While set, it can't be asked yet, so turns stay half ready.
+    out: AtomicBool,
 }
 
 impl SeeingModel {
@@ -211,7 +213,19 @@ impl SeeingModel {
     }
 }
 
+fn signed_out() -> ouro_core::exec::NotYet {
+    ouro_core::exec::NotYet {
+        provider: "test".into(),
+        why: "its sign-in can't be read yet".into(),
+    }
+}
+
 impl ModelExecutor for SeeingModel {
+    fn not_yet(&self) -> Option<ouro_core::exec::NotYet> {
+        let out = self.out.load(Ordering::SeqCst);
+        out.then(signed_out)
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
@@ -2556,6 +2570,23 @@ impl ModelExecutor for Booker {
     }
 }
 
+/// A [`Booker`] that can't be asked while the flag is set.
+struct Away(Booker, AtomicBool);
+
+impl ModelExecutor for Away {
+    fn not_yet(&self) -> Option<ouro_core::exec::NotYet> {
+        self.1.load(Ordering::SeqCst).then(signed_out)
+    }
+
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        self.0.complete(request, cancel)
+    }
+}
+
 /// Ari's chat, where jobs `ids` were made and each now waits to book, asked about there.
 fn waiting_jobs(
     ids: &[&str],
@@ -2616,6 +2647,35 @@ impl World {
     fn job_said(&self, id: &str) -> String {
         let history = self.history(&format!("scheduled:{id}"));
         history.into_iter().map(|(_, text)| text + "\n").collect()
+    }
+
+    /// Ari writes in `chat`, and the turn that answers him stays half ready until
+    /// [`Self::gets_ready`].
+    fn ari_waits_in(&self, chat: &str, text: &str) {
+        self.model.out.store(true, Ordering::SeqCst);
+        assert!(self.deliver_from(FAMILY_PHONE, chat, text));
+        let host = self.daemon.sense_host().unwrap();
+        let began = Instant::now();
+        while !(host.active_turns_snapshot().iter()).any(|turn| turn.conversation_id == chat) {
+            assert!(began.elapsed() < WAIT, "his turn never began");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn gets_ready(&self) {
+        self.model.out.store(false, Ordering::SeqCst);
+        assert!(self.daemon.sense_host().unwrap().wait_idle(WAIT));
+    }
+
+    /// As if the daemon had stopped before it asked.
+    fn never_asked(&self) {
+        rusqlite::Connection::open(ouro_arc::bundle_db_path(&self.root))
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM side_effect_payloads WHERE idempotency_key LIKE '%ask:%'; \
+                 DELETE FROM side_effect_journal WHERE idempotency_key LIKE '%ask:%';",
+            )
+            .unwrap();
     }
 
     fn waiting(&self) -> usize {
@@ -2927,14 +2987,7 @@ fn a_job_whose_daemon_stopped_during_the_approved_call_goes_on() {
 #[test]
 fn a_job_nobody_could_be_asked_about_is_told_so() {
     let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
-    // As if the daemon had stopped before it asked.
-    rusqlite::Connection::open(ouro_arc::bundle_db_path(&world.root))
-        .unwrap()
-        .execute_batch(
-            "DELETE FROM side_effect_payloads WHERE idempotency_key LIKE '%ask:%'; \
-             DELETE FROM side_effect_journal WHERE idempotency_key LIKE '%ask:%';",
-        )
-        .unwrap();
+    world.never_asked();
     clock.advance(16 * 60 * 1000);
     scheduler.tick();
     let job = world.job_said("dinner");
@@ -2960,4 +3013,201 @@ fn an_approval_nobody_answers_tells_its_job() {
             .ari_says("approve 101")
             .contains("approved and denied nothing")
     );
+}
+
+/// Jobs whose time ran out during an outage are overdue work, so whoever writes comes first.
+#[test]
+fn jobs_nobody_answered_let_a_persons_turn_get_ready_first() {
+    let (world, clock, _) = waiting_jobs(&["lunch", "supper"]);
+    clock.advance(10 * 60_000);
+    let scheduler = jobs_made_in("imessage:ari", &["snack"], &world, &clock, Arc::default());
+    world.outbox.wait_for(3);
+    clock.advance(6 * 60_000);
+
+    world.ari_waits_in("ari", "approve 103");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 2, "only the one he answered goes on");
+    assert!(world.job_said("snack").contains("Done with the table."));
+    world.gets_ready();
+    scheduler.tick();
+    for _ in 0..3 {
+        clock.advance(60_000);
+        scheduler.tick();
+    }
+    for id in ["lunch", "supper"] {
+        let job = world.job_said(id);
+        assert_eq!(job.matches("Nobody answered in time").count(), 1, "{job}");
+        assert_eq!(job.matches("Done with the table.").count(), 1, "{job}");
+    }
+}
+
+/// A turn that never gets ready holds them back no longer than other work, and then they start no
+/// more at a time than tasks do.
+#[test]
+fn many_jobs_nobody_answered_start_a_few_at_a_time() {
+    let ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+    let (world, clock) = World::at_send_time();
+    let scheduler = jobs_made_in("imessage:ari", &ids, &world, &clock, Arc::default());
+    scheduler.tick();
+    world.outbox.wait_for(ids.len());
+    clock.advance(16 * 60_000);
+
+    world.ari_waits_in("ari", "Are you there?");
+    let mut left = Vec::new();
+    for after_ms in [0, 60_000, 60_000, 1_000, 29_000] {
+        clock.advance(after_ms);
+        scheduler.tick();
+        left.push(world.waiting());
+    }
+    assert_eq!(left, [10, 10, 2, 2, 0]);
+    world.gets_ready();
+}
+
+#[test]
+fn a_question_goes_out_while_a_persons_turn_gets_ready() {
+    let (world, _, scheduler) = waiting_jobs(&["dinner"]);
+    world.never_asked();
+    world.ari_waits_in("ari", "Are you there?");
+    scheduler.tick();
+    let sent = world.outbox.wait_for(2);
+    assert!(sent[1].1.contains("is waiting for a yes"), "{sent:?}");
+    world.gets_ready();
+}
+
+/// Time when their model can't be asked is no time spent waiting for people, and doesn't gather
+/// the jobs to start all at once.
+#[test]
+fn jobs_nobody_answered_come_after_a_person_once_their_model_is_back() {
+    let ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+    let (world, clock) = World::at_send_time();
+    jobs_made_in("imessage:ari", &ids, &world, &clock, Arc::default()).tick();
+    world.outbox.wait_for(ids.len());
+    let model = Arc::new(Away(Booker(Arc::default()), AtomicBool::new(true)));
+    let scheduler = Arc::new(ouro_daemon::BackgroundScheduler::new(
+        Arc::clone(&world.daemon),
+        model.clone(),
+        ouro_daemon::SchedulerConfig::default(),
+    ));
+    let left_after = |ms: u64| {
+        clock.advance(ms);
+        let (scheduler, (looked, done)) = (Arc::clone(&scheduler), std::sync::mpsc::channel());
+        std::thread::spawn(move || {
+            scheduler.tick();
+            let _ = looked.send(());
+        });
+        done.recv_timeout(WAIT)
+            .expect("a job went on without a model");
+        world.waiting()
+    };
+    assert_eq!(left_after(16 * 60_000), 10);
+    for chat in ["ari", "boat", "shed", "garden"] {
+        world.ari_waits_in(chat, "Are you there?");
+        assert_eq!(left_after(0), 10);
+        assert_eq!(left_after(90_000), 10);
+    }
+    model.1.store(false, Ordering::SeqCst);
+    assert_eq!(left_after(0), 10, "they went on beside his turn");
+    world.gets_ready();
+    assert_eq!(left_after(0), 2);
+    assert_eq!(left_after(30_000), 0);
+    for id in ids {
+        let job = world.job_said(id);
+        assert_eq!(job.matches("Nobody answered in time").count(), 1, "{job}");
+    }
+}
+
+#[test]
+fn a_late_answer_from_the_command_line_leaves_a_waiting_job_to_go_on() {
+    for approved in [true, false] {
+        let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+        let store = world.daemon.arc_store().unwrap();
+        let asked = store.list_approvals(None).unwrap().remove(0);
+        clock.advance(16 * 60_000);
+        world.ari_waits_in("ari", "Are you there?");
+        scheduler.tick();
+        assert_eq!(world.waiting(), 1, "it waits for his turn");
+        let late = world.daemon.decide_approval_arc(
+            &ouro_core::policy::ApprovalAnswer {
+                checkpoint_id: asked.id.clone(),
+                digest: asked.digest.clone(),
+                approved,
+                actor_trust: Trust::Family,
+            },
+            None,
+            LaneName::Inner,
+            Arc::new(Booker(Arc::default())),
+        );
+        assert!(late.is_err(), "{late:?}");
+        assert_eq!(world.waiting(), 0);
+        world.gets_ready();
+        // As after a restart.
+        let scheduler = jobs_made_in("imessage:ari", &[], &world, &clock, Arc::default());
+        clock.advance(60_000);
+        scheduler.tick();
+        let job = world.job_said("dinner");
+        assert_eq!(job.matches("Nobody answered in time").count(), 1, "{job}");
+        assert_eq!(job.matches("Done with the table.").count(), 1, "{job}");
+    }
+}
+
+#[test]
+fn a_job_nobody_was_asked_about_outlasts_its_wait_for_a_person() {
+    const DAY_MS: u64 = 24 * 60 * 60_000;
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    world.never_asked();
+    clock.advance(DAY_MS + 14 * 60_000);
+    let session = world.daemon.session_lock("scheduled:dinner");
+    let busy = session.lock().unwrap();
+    world.ari_waits_in("ari", "Are you there?");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 1, "it waits for his turn");
+    clock.advance(2 * 60_000);
+    drop(busy);
+    world.gets_ready();
+    scheduler.tick();
+    let job = world.job_said("dinner");
+    let told = job.matches("Nobody could be asked in time").count();
+    assert_eq!(told, 1, "{job}");
+    assert_eq!(job.matches("Done with the table.").count(), 1, "{job}");
+
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    world.never_asked();
+    clock.advance(DAY_MS + 16 * 60_000);
+    scheduler.tick();
+    let left = world.daemon.arc_store().unwrap().list_approvals(None);
+    let left: Vec<_> = left.unwrap().into_iter().map(|cp| cp.session_id).collect();
+    let dinners = left.iter().filter(|id| *id == "scheduled:dinner").count();
+    assert_eq!(dinners, 1, "one from before that stays as it was: {left:?}");
+    assert!(!world.job_said("dinner").contains("in time"));
+}
+
+/// An answer from the command line has the job's session as its time runs out, and may still be in
+/// time or not.
+#[test]
+fn a_waiting_job_hears_only_what_came_of_an_answer_at_the_last_moment() {
+    use ouro_core::policy::ApprovalDisposition::{Denied, Executed, Expired};
+    for (how, told) in [(Executed, 0), (Denied, 0), (Expired, 1)] {
+        let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+        let store = world.daemon.arc_store().unwrap();
+        let id = store.list_approvals(None).unwrap().remove(0).id;
+        let session = world.daemon.session_lock("scheduled:dinner");
+        let answering = session.lock().unwrap();
+        clock.advance(16 * 60_000);
+        world.ari_waits_in("ari", "Are you there?");
+        scheduler.tick();
+        let now = store.get_approval_with_generation(&id).unwrap().unwrap();
+        let used = store.retire_approval_if_generation_with_disposition(&id, now.generation, how);
+        assert!(used.unwrap());
+        drop(answering);
+        world.gets_ready();
+        // As after a restart.
+        let scheduler = jobs_made_in("imessage:ari", &[], &world, &clock, Arc::default());
+        clock.advance(60_000);
+        scheduler.tick();
+        let job = world.job_said("dinner");
+        for text in ["Nobody answered in time", "Done with the table."] {
+            assert_eq!(job.matches(text).count(), told, "{how:?}: {job}");
+        }
+        assert!(store.counters_with_prefix("asks_owed:").unwrap().is_empty());
+    }
 }
