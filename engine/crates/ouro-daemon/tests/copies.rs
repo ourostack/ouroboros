@@ -662,6 +662,7 @@ fn check_peer_lines(copy: &Copy, lines: Vec<Value>) {
         &|_| Some(String::new()),
         &|_| false,
         &|_, _| Ok(lines.clone()),
+        &|| Err("local status unavailable in this test".into()),
     )
     .unwrap();
 }
@@ -960,6 +961,7 @@ fn peer_warning_can_be_skipped_before_the_watch_finishes_reading_all_peers() {
                 "area":"mail", "ok":false, "says":"down for 3 h", "problem":"offline"
             })])
         },
+        &|| Err("local status unavailable in this test".into()),
     )
     .unwrap();
     assert_eq!(a.asked("mail: down for 3 h"), 0);
