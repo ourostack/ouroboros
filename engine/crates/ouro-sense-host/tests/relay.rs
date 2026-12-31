@@ -10,8 +10,8 @@ use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Copies, Host, HostParts, REPEAT_WINDOW_MS, Say};
 use ouro_sense_host::relay::{
-    BACK_ONCE, HELD_BACK, HELD_END, Handed, IN_DOUBT, IN_DOUBT_AGAIN, LEFT_OUT_AGAIN, MOVED_ON,
-    Relayed,
+    BACK_ONCE, HELD_BACK, HELD_END, HELD_SAID, Handed, IN_DOUBT, IN_DOUBT_AGAIN, LEFT_OUT_AGAIN,
+    MOVED_ON, Relayed,
 };
 use ouro_sense_host::runner::{ApprovalPrompt, TurnReply, TurnRequest};
 use ouro_sense_sdk::{Capabilities, RpcError, canonical_json, code};
@@ -402,16 +402,17 @@ fn a_hand_off_the_turn_leaves_out_wakes_the_agent() {
     }
 }
 
-fn pending(chat: &Chat) -> bool {
-    let line = chat.rig.store.turn_attempt("chat:chat-dm:relay:h7");
+fn pending(chat: &Chat, key: &str) -> bool {
+    let key = format!("chat:chat-dm:relay:{key}");
+    let line = chat.rig.store.turn_attempt(&key);
     line.unwrap().unwrap().status != TurnStatus::Completed
 }
 
-fn awaiting_retry(chat: &Chat) {
+fn awaiting_retry(chat: &Chat, key: &str) {
     chat.hold.release();
     assert!(chat.rig.host.wait_idle(T));
     assert!(
-        pending(chat),
+        pending(chat, key),
         "it was settled before anyone knew how that ended"
     );
     assert!(chat.runner.left_out.lock().unwrap().is_empty());
@@ -421,14 +422,23 @@ fn awaiting_retry(chat: &Chat) {
 /// Alice's chat after its turn read a line, on a clock each look moves on by `minutes` until the
 /// line is settled. Returns what she got and what the agent was woken with.
 fn settled(chat: Chat, clock: &ManualClock, minutes: u64) -> (Vec<String>, Vec<LeftOut>) {
-    awaiting_retry(&chat);
+    settled_as(chat, clock, minutes, "h7")
+}
+
+fn settled_as(
+    chat: Chat,
+    clock: &ManualClock,
+    minutes: u64,
+    key: &str,
+) -> (Vec<String>, Vec<LeftOut>) {
+    awaiting_retry(&chat, key);
     let host = &chat.rig.host;
     wait_for("the line to be settled", || {
         clock.advance(minutes * 60_000);
         host.sweep_stuck_outbound();
         host.poll_outage_replays();
         assert!(host.wait_idle(T));
-        !pending(&chat)
+        !pending(&chat, key)
     });
     chat.client.shutdown();
     let woken = chat.runner.left_out.lock().unwrap().clone();
@@ -536,7 +546,7 @@ fn overlapping_sweeps(answer: Say, minutes_later: u64) {
     let lost = RpcError::new(code::INTERNAL_ERROR, "the line dropped");
     *chat.rec.refusal.lock().unwrap() = Some(lost);
     assert_eq!(relay(&chat.rig, LINK, "h7"), Relayed::Handed);
-    awaiting_retry(&chat);
+    awaiting_retry(&chat, "h7");
     let store = &chat.rig.store;
     let send = || store.get_side_effect(KEY).unwrap().unwrap();
     let original = send();
@@ -557,7 +567,7 @@ fn overlapping_sweeps(answer: Say, minutes_later: u64) {
     // A tick can poll the hand-off before the retry reaches the sense, deferring it again.
     chat.rig.host.poll_outage_replays();
     assert!(chat.rig.host.wait_idle(T));
-    assert!(pending(&chat));
+    assert!(pending(&chat, "h7"));
     clock.advance(minutes_later * 60_000);
     let host = chat.rig.host.clone();
     let manual = std::thread::spawn(move || host.sweep_stuck_outbound());
@@ -577,7 +587,7 @@ fn overlapping_sweeps(answer: Say, minutes_later: u64) {
         clock.advance(60_000);
         chat.rig.host.poll_outage_replays();
         assert!(chat.rig.host.wait_idle(T));
-        !pending(&chat)
+        !pending(&chat, "h7")
     });
     assert!(!chat.client.counters().contains_key("reconnects"));
     chat.client.shutdown();
@@ -1863,16 +1873,242 @@ fn a_line_that_is_given_up_goes_on_record() {
     chat.client.shutdown();
 }
 
-/// A turn that can't use `drop_message` isn't told of it.
+/// A turn that can't use `drop_message` and `mark_said` isn't told of them.
 #[test]
-fn only_a_turn_that_can_drop_a_line_is_told_how() {
+fn only_a_turn_that_can_drop_or_mark_a_line_is_told_how() {
     let line = handed(LINK, "h28");
-    assert!(line.framed_for(Trust::Friend).contains("drop_message"));
+    let friend = line.framed_for(Trust::Friend);
     let guest = line.framed_for(Trust::Acquaintance);
-    assert!(
-        !guest.contains("drop_message") && guest.ends_with(LINK),
-        "{guest}"
-    );
+    for tool in ["drop_message", "mark_said"] {
+        assert!(friend.contains(tool), "{friend}");
+        assert!(!guest.contains(tool), "{guest}");
+    }
+    assert!(guest.ends_with(LINK), "{guest}");
+}
+
+const GATE: &str = "Your gate moved from B4 to C9. Boarding is at 6:10.";
+const REWORDED: &str = "Go to C9 now, not B4.";
+const BOARDS: &str = "They start boarding at 6:10.";
+
+/// The turn in the chat names `words` as saying [`GATE`].
+fn names(rig: &Rig, words: &[&str]) {
+    let id = handed(GATE, "h30").id();
+    (rig.host.say_handed("chat-dm:c1", &id, words)).unwrap();
+}
+
+fn kept_as_said(rig: &Rig) -> Option<serde_json::Value> {
+    let id = handed(GATE, "h30").id();
+    rig.store.held(&id, HELD_SAID).unwrap()
+}
+
+/// The words a turn names for a line settle it once they have all gone out as named, in whichever
+/// message, and what it named is kept. Otherwise the agent is woken, as when it names nothing.
+#[test]
+fn a_line_said_in_other_words_wakes_nobody_only_when_those_words_went_out() {
+    let whole = "Hi! Go to C9 now, not B4. They start boarding at 6:10. Safe trip!";
+    let both: &[&str] = &[REWORDED, BOARDS];
+    type Named = Vec<&'static [&'static str]>;
+    let cases: [(&str, Named, &str, &str, bool); 12] = [
+        ("one reply", vec![both], "", whole, true),
+        ("two messages", vec![both], REWORDED, BOARDS, true),
+        (
+            "named again",
+            vec![&["Gate C9."], &[REWORDED]],
+            "",
+            whole,
+            true,
+        ),
+        ("never sent", vec![both], "", "Safe trip!", false),
+        ("a part is missing", vec![both], "", REWORDED, false),
+        (
+            "a part named later is missing",
+            vec![&[REWORDED], both],
+            "",
+            REWORDED,
+            false,
+        ),
+        (
+            "short sentences",
+            vec![&["Gate C9.", "Boards 6:10."]],
+            "",
+            "Hi! Gate C9. Boards 6:10. Safe trip!",
+            true,
+        ),
+        (
+            "no spaces",
+            vec![&["搭乗口はC9です。", "搭乗は6時10分から！"]],
+            "",
+            "了解です。搭乗口はC9です。搭乗は6時10分から！よい旅を。",
+            true,
+        ),
+        (
+            "a question",
+            vec![&["搭乗口はC9です。"]],
+            "",
+            "搭乗口はC9です？",
+            false,
+        ),
+        (
+            "a startled question",
+            vec![&["搭乗口はC9です。"]],
+            "",
+            "搭乗口はC9です！？",
+            false,
+        ),
+        (
+            "inside a longer sentence",
+            vec![&["Go to C9 now"]],
+            "",
+            "Don't go to C9 now.",
+            false,
+        ),
+        ("not named", vec![], "", whole, false),
+    ];
+    for (case, named, first, reply, said) in cases {
+        let last = named.last().copied();
+        let then: Then = Box::new(move |rig, _| {
+            for words in &named {
+                names(rig, words);
+            }
+            if !first.is_empty() {
+                writes(rig, first);
+            }
+            TurnReply::Text(reply.into())
+        });
+        let chat = Chat::running(true, then);
+        assert_eq!(relay(&chat.rig, GATE, "h30"), Relayed::Handed, "{case}");
+        let (rig, runner) = (chat.rig.clone(), chat.runner.clone());
+        let sent = chat.end();
+        assert!(!sent.contains(&GATE.to_string()), "{case}: {sent:?}");
+        let woken = runner.left_out.lock().unwrap();
+        assert_eq!(woken.len(), usize::from(!said), "{case}: {woken:?}");
+        let kept = kept_as_said(&rig);
+        assert_eq!(kept.is_some(), said, "{case}");
+        if let Some(kept) = kept {
+            assert_eq!(kept["text"], GATE, "{case}");
+            assert_eq!(kept["words"], json!(last.unwrap()), "{case}");
+        }
+    }
+}
+
+/// The attempt that read the line failed after it wrote something. The next one can still name its
+/// words, though it wasn't handed the line itself.
+#[test]
+fn a_turn_that_is_tried_again_can_name_its_words() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let tried = AtomicBool::new(false);
+    let then: Then = Box::new(move |rig, _| {
+        if tried.swap(true, Ordering::SeqCst) {
+            names(rig, &[REWORDED]);
+            return TurnReply::Text(REWORDED.into());
+        }
+        writes(rig, "not yet");
+        TurnReply::Failed {
+            retryable: true,
+            outage: true,
+            detail: "provider unreachable".into(),
+        }
+    });
+    let chat = Chat::on(clock.clone(), true, then);
+    assert_eq!(relay(&chat.rig, GATE, "h30"), Relayed::Handed);
+    let rig = chat.rig.clone();
+    let (got, woken) = settled_as(chat, &clock, 1, "h30");
+    // Between the two it is told that the model couldn't be reached.
+    assert_eq!(got.last().unwrap(), REWORDED, "{got:?}");
+    assert!(!got.contains(&GATE.to_string()), "{got:?}");
+    assert!(woken.is_empty(), "{woken:?}");
+    assert!(kept_as_said(&rig).is_some());
+}
+
+/// It can drop the line too, and then nobody gets it and nobody is woken.
+#[test]
+fn a_turn_that_is_tried_again_can_drop_the_line() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let tried = AtomicBool::new(false);
+    let then: Then = Box::new(move |rig, _| {
+        if tried.swap(true, Ordering::SeqCst) {
+            let id = handed(GATE, "h30").id();
+            (rig.host.drop_handed("chat-dm:c1", &id, "she knows")).unwrap();
+            return TurnReply::Text("Safe trip!".into());
+        }
+        writes(rig, "not yet");
+        TurnReply::Failed {
+            retryable: true,
+            outage: true,
+            detail: "provider unreachable".into(),
+        }
+    });
+    let chat = Chat::on(clock.clone(), true, then);
+    assert_eq!(relay(&chat.rig, GATE, "h30"), Relayed::Handed);
+    let (got, woken) = settled_as(chat, &clock, 1, "h30");
+    // Between the two it is told that the model couldn't be reached.
+    assert_eq!(got.last().unwrap(), "Safe trip!", "{got:?}");
+    assert!(!got.contains(&GATE.to_string()), "{got:?}");
+    assert!(woken.is_empty(), "{woken:?}");
+}
+
+/// Naming words and sending nothing loses no line: it goes out as written.
+#[test]
+fn a_line_whose_named_words_never_went_goes_out_as_written() {
+    let then: Then = Box::new(|rig, _| {
+        names(rig, &[REWORDED]);
+        TurnReply::Silent
+    });
+    let chat = Chat::running(true, then);
+    assert_eq!(relay(&chat.rig, GATE, "h30"), Relayed::Handed);
+    let rig = chat.rig.clone();
+    assert_eq!(chat.end(), [GATE]);
+    assert!(kept_as_said(&rig).is_none());
+}
+
+/// Named words in a reply that may not have arrived leave the agent to judge.
+#[test]
+fn a_line_whose_named_words_were_lost_comes_back_as_unsure() {
+    let then: Then = Box::new(|rig, _| {
+        names(rig, &[REWORDED]);
+        TurnReply::Text(REWORDED.into())
+    });
+    let chat = Chat::running(true, then);
+    *chat.rec.refusal.lock().unwrap() = Some(RpcError::new(code::UNCONFIRMED, "no word"));
+    assert_eq!(relay(&chat.rig, GATE, "h30"), Relayed::Handed);
+    let (rig, runner) = (chat.rig.clone(), chat.runner.clone());
+    chat.end();
+    let woken = runner.left_out.lock().unwrap();
+    assert_eq!(woken.len(), 1, "{woken:?}");
+    assert!(woken[0].2, "{woken:?}");
+    assert!(kept_as_said(&rig).is_none());
+}
+
+/// The words may name only a line this turn has read, and must be words. Once they went out, the
+/// line can't be dropped.
+#[test]
+fn a_turn_names_words_only_for_a_line_it_has_read() {
+    for reads in [true, false] {
+        let then: Then = Box::new(move |rig, _| {
+            let id = handed(GATE, "h30").id();
+            let host = &rig.host;
+            assert!(host.say_handed("chat-dm:else", &id, &[REWORDED]).is_err());
+            assert!(host.say_handed("chat-dm:c1", "none", &[REWORDED]).is_err());
+            for empty in [&[][..], &[""], &[REWORDED, " ... "]] {
+                assert!(host.say_handed("chat-dm:c1", &id, empty).is_err());
+            }
+            let named = host.say_handed("chat-dm:c1", &id, &[REWORDED]);
+            assert_eq!(named.is_ok(), reads, "{named:?}");
+            writes(rig, REWORDED);
+            assert!(host.drop_handed("chat-dm:c1", &id, "they have it").is_err());
+            TurnReply::Sent
+        });
+        let chat = Chat::running(reads, then);
+        assert_eq!(relay(&chat.rig, GATE, "h30"), Relayed::Handed);
+        let rig = chat.rig.clone();
+        let sent: &[&str] = if reads {
+            &[REWORDED]
+        } else {
+            &[REWORDED, GATE]
+        };
+        assert_eq!(chat.end(), sent);
+        assert_eq!(kept_as_said(&rig).is_some(), reads);
+    }
 }
 
 /// Nobody wrote, or only what says nothing: it goes out once, as it always did. So does what a

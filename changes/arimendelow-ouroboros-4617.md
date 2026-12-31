@@ -1,0 +1,1 @@
+An `ouro-v2` agent is no longer woken to check on a message its chat already passed on in other words. The turn in the chat says which of its words tell the message, with the new tool `mark_said`, and that counts once those words have gone out there. A message it left out still wakes the agent, and what each turn named is kept.

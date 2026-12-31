@@ -4,7 +4,7 @@
 use super::*;
 use ouro_core::policy::ApprovalAnswer;
 use ouro_daemon::{BackgroundScheduler, SchedulerConfig};
-use ouro_sense_host::relay::{HELD_BACK, HELD_END};
+use ouro_sense_host::relay::{HELD_BACK, HELD_END, HELD_SAID};
 use ouro_sense_host::runner::Wrote;
 use std::collections::VecDeque;
 
@@ -608,6 +608,57 @@ fn a_returned_message_shows_what_its_writer_may_see() {
             assert_eq!(lacks, run_in.is_none(), "{}", task.prompt);
         }
     }
+}
+
+/// The turn in his chat says the message in its own words and marks them. He gets it once, nobody
+/// is woken about it, and what was marked is kept. One stretch may come as a plain text.
+#[test]
+fn the_turn_in_the_chat_says_a_message_in_its_own_words_and_nobody_is_woken() {
+    let mine = "And tell me your train so I can meet you.";
+    for words in [json!([mine]), json!(mine)] {
+        says_it_in_its_own_words(mine, words);
+    }
+}
+
+fn says_it_in_its_own_words(mine: &'static str, words: Value) {
+    let model = ScriptedModel::new(Box::new(move |request, call| {
+        let read = serde_json::to_string(&request.messages).unwrap();
+        Ok(match call {
+            0 => uses("t1", "lookup", json!({})),
+            1 => {
+                let id = read.split(", id ").nth(1).expect("its id").to_string();
+                uses("t2", "mark_said", json!({"id": id[..16], "words": words}))
+            }
+            2 => {
+                assert!(read.contains("once those exact words have gone"), "{read}");
+                says(&format!("There's a table at 8. {mine}"))
+            }
+            _ => panic!("woken for nothing"),
+        })
+    }));
+    let w = SenseWorld::with(Arc::new(model), Arc::new(SystemClock));
+    w.sam_writes("k1", "find a table for tonight");
+    w.gate.wait_reached(1);
+    let writer = w.daemon.canonical_session("cli");
+    let handed = Handed {
+        from: &writer,
+        text: TRAIN,
+        in_reply_to: None,
+        key: "train",
+    };
+    let relayed = w.host.relay("imessage", SAM_CHAT, &handed, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let got: Vec<String> = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
+    assert_eq!(got, [format!("There's a table at 8. {mine}")]);
+    let store = w.daemon.arc_store().unwrap();
+    assert!(store.list_scheduled_tasks().unwrap().is_empty());
+    let said = store.held(&handed.id(), HELD_SAID).unwrap().unwrap();
+    assert_eq!(
+        (&said["text"], &said["words"]),
+        (&json!(TRAIN), &json!([mine]))
+    );
 }
 
 /// The turn in his chat reads the message and sees that it is pointless now. It ends it, and the

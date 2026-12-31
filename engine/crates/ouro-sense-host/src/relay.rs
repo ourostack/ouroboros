@@ -18,6 +18,10 @@
 //! comes back once: what that turn sends ([`BACK_ONCE`]) goes out even if they write again. The
 //! chat's own turn can drop one it has read ([`crate::host::Host::drop_handed`]).
 //!
+//! Matching words can't tell a rewording from an omission, but the turn that read the message can.
+//! So it may name the words of its own that say it ([`crate::host::Host::say_handed`]). They count
+//! only once they have gone out there: a turn that names words it never sent has the agent woken.
+//!
 //! With no turn in the chat, relay declines with [`Relayed::NoRunningTurn`] and journals nothing,
 //! and the caller sends the message itself.
 //!
@@ -58,6 +62,10 @@ pub const HELD_BACK: &str = "back";
 pub const HELD_END: &str = "end";
 /// That its writer knows it was dropped.
 pub const HELD_TOLD: &str = "told";
+/// The words its turn named as saying it, once they had gone out: how it was settled.
+pub const HELD_SAID: &str = "said";
+/// What starts the name each claim of such words is kept under, before its number from 1.
+pub(crate) const HELD_NAMED: &str = "named-";
 
 /// [`IN_DOUBT`], for words that had come back once already ([`LEFT_OUT_AGAIN`]).
 pub const IN_DOUBT_AGAIN: &str = "in-doubt-again-";
@@ -172,7 +180,11 @@ impl<'a> Handed<'a> {
              leave it out, it comes back to you later."
         });
         if trust >= Trust::Friend {
-            so.push_str(" If it's wrong or pointless now, end it with `drop_message`.");
+            so.push_str(
+                " If you use other words, first copy the whole sentences that say it into \
+                 `mark_said`, or it comes back to you though you said it. If it's wrong or \
+                 pointless now, end it with `drop_message`.",
+            );
         }
         self.headed(&so)
     }
@@ -191,18 +203,9 @@ impl<'a> Handed<'a> {
     /// 2026-12-26, reviewing ouroboros#3830: a wrong "not said" costs one turn, a wrong "said"
     /// loses the message).
     pub(crate) fn is_said_in(&self, text: &str) -> bool {
-        let (own, text) = (words(self.own()), words(text));
-        let says = |said: &[Word]| {
-            let same = |(own, said): (&Word, &Word)| own.is(said) && own.ends == said.ends;
-            own.len() == said.len() && own.iter().zip(said).all(same)
-        };
-        let opens = |at: usize| at == 0 || text[at - 1].ends.is_some();
-        let joins = |at: usize| {
-            let joint = &text[at - 1];
-            matches!(&*joint.word, "and" | "also") && (at == 1 || (joint.capital && opens(at - 1)))
-        };
-        let sentences = |(at, said): (usize, &[Word])| says(said) && (opens(at) || joins(at));
-        says(&text) || (own.len() > 2 && text.windows(own.len()).enumerate().any(sentences))
+        // One or two words turn up in other answers ("Yes.").
+        let own = self.own();
+        is_whole(own, text) || (words(own).len() > 2 && is_said(own, text))
     }
 
     /// Whether `text` has its words in a row, even inside a sentence that says something else.
@@ -229,6 +232,33 @@ impl<'a> Handed<'a> {
             self.text
         )
     }
+}
+
+/// Whether `said` is `own`, word for word, with its sentences ending where they did.
+fn same(own: &[Word], said: &[Word]) -> bool {
+    let same = |(own, said): (&Word, &Word)| own.is(said) && own.ends == said.ends;
+    own.len() == said.len() && own.iter().zip(said).all(same)
+}
+
+fn is_whole(own: &str, text: &str) -> bool {
+    same(&words(own), &words(text))
+}
+
+/// Whether `text` has `own` in it as whole sentences.
+pub(crate) fn is_said(own: &str, text: &str) -> bool {
+    let (own, text) = (words(own), words(text));
+    let opens = |at: usize| at == 0 || text[at - 1].ends.is_some();
+    let joins = |at: usize| {
+        let joint = &text[at - 1];
+        matches!(&*joint.word, "and" | "also") && (at == 1 || (joint.capital && opens(at - 1)))
+    };
+    let sentences = |(at, said): (usize, &[Word])| same(&own, said) && (opens(at) || joins(at));
+    !own.is_empty() && text.windows(own.len()).enumerate().any(sentences)
+}
+
+/// Whether `text` has a word in it at all.
+pub(crate) fn has_a_word(text: &str) -> bool {
+    !words(text).is_empty()
 }
 
 /// What the agent wrote of `text`, without the tools its harness says it ran.
@@ -274,13 +304,19 @@ fn words(text: &str) -> Vec<Word> {
         '*', '_', '`', '"', '\'', '(', ')', '[', ']', '\u{201c}', '\u{201d}',
     ];
     const LEADS_ON: &[char] = &[',', ';', ':'];
-    const ENDS: &[char] = &['.', '!', '?', '\u{2026}'];
+    const ENDS: &[char] = &[
+        '.', '!', '?', '\u{2026}', '\u{3002}', '\u{ff01}', '\u{ff1f}',
+    ];
+    // Chinese and Japanese put no space after these.
+    const WIDE_ENDS: &[char] = &['\u{3002}', '\u{ff01}', '\u{ff1f}'];
     let trails = |c: char| [AROUND, LEADS_ON, ENDS].iter().any(|set| set.contains(&c));
     let text = text.replace(['\u{2018}', '\u{2019}'], "'");
     let mut all = Vec::new();
     let mut leads_on = false;
     for line in text.lines() {
-        for raw in line.split_whitespace() {
+        let before = all.len();
+        let raws = line.split_whitespace();
+        for raw in raws.flat_map(|raw| raw.split_inclusive(WIDE_ENDS)) {
             let raw = raw.trim_start_matches(AROUND);
             let whole = raw.trim_end_matches(trails);
             let (label, to) = linked(whole).map_or((whole, None), |(label, to)| (label, Some(to)));
@@ -288,14 +324,18 @@ fn words(text: &str) -> Vec<Word> {
             // What follows the word: its label's own marks, then those after the link.
             let after = [&label[word.len()..], &raw[whole.len()..]].concat();
             leads_on = after.contains(LEADS_ON) || (leads_on && word.is_empty());
+            let asks = after.contains(['?', '\u{ff1f}']);
             let ends = after.contains(ENDS).then_some('.');
             if !word.is_empty() {
                 all.push(Word {
                     word: word.to_lowercase(),
                     capital: word.starts_with(char::is_uppercase),
                     to: to.map(str::to_string),
-                    ends: after.contains('?').then_some('?').or(ends),
+                    ends: asks.then_some('?').or(ends),
                 });
+            } else if let Some(last) = all[before..].last_mut().filter(|_| asks) {
+                // A mark on its own belongs to the word before it: "C9 ?".
+                last.ends = Some('?');
             }
         }
         if let Some(last) = all.last_mut().filter(|_| !leads_on) {

@@ -25,7 +25,7 @@ use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, StagedMedia};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
-use crate::relay::{self, HELD_BACK, HELD_END, HELD_TOLD, Handed, Relayed};
+use crate::relay::{self, HELD_BACK, HELD_END, HELD_NAMED, HELD_SAID, HELD_TOLD, Handed, Relayed};
 use crate::runner::{
     ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, ReplyTo, ResumeReply, TurnReply,
     TurnRequest, TurnRunner, Wrote, is_already_claimed_approval_reply,
@@ -1713,9 +1713,10 @@ impl Host {
                 let (lost, landed) = (sent("j.status = 'unknown'")?, sent(LANDED)?);
                 // The turn that wrote something after reading it.
                 let turn = store.joined_turn(&job.key).map_err(|e| e.to_string())?;
-                Ok((own, trying, lost, landed, turn))
+                let named = self.named(&handed.id())?;
+                Ok((own, trying, lost, landed, turn, named))
             });
-        let (own, trying, lost, landed, turn) = match read {
+        let (own, trying, lost, landed, turn, named) = match read {
             Ok(read) => read,
             Err(error) => {
                 self.fail_handed(
@@ -1761,6 +1762,25 @@ impl Host {
             }
             return true;
         }
+        let texts = |sends: &[&[(u64, String)]]| -> Vec<String> {
+            let sends = sends.iter().flat_map(|sends| sends.iter());
+            sends.map(|(_, text)| text.clone()).collect()
+        };
+        // The last is all the turn stands by: an earlier one may have missed a part.
+        let named = named.last();
+        if let Some(named) = named.filter(|named| all_went(named, &texts(&[&landed]))) {
+            let kept = store.record_held(&handed.id(), HELD_SAID, named, self.now());
+            if let Err(error) = kept {
+                self.fail_handed(ctx, &format!("could not keep how it was said: {error}"));
+                return false;
+            }
+            let sense = [("sense_id", json!(job.sense_id))];
+            self.emit("relay_said_in_other_words", Level::Info, &sense);
+            return true;
+        }
+        // Words named for it may be spread over several messages, not all of them there yet.
+        let named_in =
+            |sends: &[&[(u64, String)]]| named.is_some_and(|named| all_went(named, &texts(sends)));
         let tries_again = |turn: &String| {
             let turn = store.turn_attempt(turn).ok().flatten();
             turn.is_some_and(|turn| turn.status == TurnStatus::Pending)
@@ -1769,6 +1789,7 @@ impl Host {
         // steps that still ask it to say them. Judge once that is over, however long it takes.
         if own_is(SideEffectStatus::Attempted)
             || says(&trying)
+            || named_in(&[&landed, &trying])
             || turn.as_ref().is_some_and(tries_again)
         {
             let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
@@ -1777,7 +1798,8 @@ impl Host {
         }
         // Nothing sends an `unknown` one again, and it may have arrived. The person's message can
         // be owed again for it, but no turn for that is sure to come ([`Self::replay_owed`]).
-        let mut unsure = own_is(SideEffectStatus::Unknown) || says(&lost);
+        let mut unsure =
+            own_is(SideEffectStatus::Unknown) || says(&lost) || named_in(&[&landed, &lost]);
         // It may have said it in other words, in a message that may not have arrived.
         let wrote = |turn: &String| !landed.is_empty() || !lost.is_empty() || self.answered(turn);
         if !unsure && !turn.as_ref().is_some_and(wrote) {
@@ -2085,20 +2107,78 @@ impl Host {
         Some(Wrote { who, text })
     }
 
+    /// The handed message `id`, as it was journaled, if the turn running in `session` has read it
+    /// and it isn't settled. An earlier attempt of the turn may have been the one to read it.
+    fn read_handed(&self, session: &str, id: &str) -> Result<Option<InboundParams>, String> {
+        let is_it = |p: &InboundParams| Handed::of(p).is_some_and(|handed| handed.id() == id);
+        let mut turns = Vec::new();
+        for conv in lock(&self.inner.convs).values_mut() {
+            if conv.turn.session_id != session {
+                continue;
+            }
+            if let Some(job) = conv.turn.read().find(|job| is_it(&job.params)) {
+                return Ok(Some(job.params.clone()));
+            }
+            turns.push(conv.turn.key.clone());
+        }
+        let store = &self.inner.store;
+        for turn in turns {
+            for row in store.joined_to(&turn).map_err(|e| e.to_string())? {
+                let Some(params) = self.handed_params(&row)?.filter(is_it) else {
+                    continue;
+                };
+                let attempt = store.turn_attempt(&row).map_err(|e| e.to_string())?;
+                let settled = attempt.is_some_and(|turn| turn.status == TurnStatus::Completed);
+                return Ok((!settled).then_some(params));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Keeps that the turn running in `session` says the handed message `id`, which it has read, in
+    /// `words` of its own. They settle it only if they have gone out there when that turn is over
+    /// ([`Self::send_handed`]). What it names later takes the place of that; each stays on record.
+    /// Returns the message, as it was journaled.
+    pub fn say_handed(
+        &self,
+        session: &str,
+        id: &str,
+        words: &[&str],
+    ) -> Result<InboundParams, String> {
+        if words.is_empty() || !words.iter().all(|words| relay::has_a_word(words)) {
+            return Err("not marked: give the words of yours that say it".into());
+        }
+        let failed = |e: String| format!("not marked: {e}");
+        let params = (self.read_handed(session, id).map_err(failed)?).ok_or(
+            "not marked: this turn has read no message with that id, or it is settled already",
+        )?;
+        let store = &self.inner.store;
+        let nth = self.named(id).map_err(failed)?.len() + 1;
+        let named = json!({
+            "by": session,
+            "conversation_id": params.conversation_id,
+            "text": Handed::of(&params).map(|handed| handed.text),
+            "words": words,
+        });
+        (store.record_held(id, &format!("{HELD_NAMED}{nth}"), &named, self.now()))
+            .map_err(|e| failed(e.to_string()))?;
+        Ok(params)
+    }
+
+    /// What turns named as saying the handed message `id` ([`Self::say_handed`]), oldest first.
+    fn named(&self, id: &str) -> Result<Vec<Value>, String> {
+        (1..)
+            .map(|nth| self.inner.store.held(id, &format!("{HELD_NAMED}{nth}")))
+            .map(|kept| kept.map_err(|e| format!("could not read what was named: {e}")))
+            .map_while(Result::transpose)
+            .collect()
+    }
+
     /// Ends the handed message `id` for the turn running in `session`, which has read it: it never
     /// goes out. Returns it, as it was journaled. `why` is kept with it.
     pub fn drop_handed(&self, session: &str, id: &str, why: &str) -> Result<InboundParams, String> {
-        let read = lock(&self.inner.convs)
-            .values_mut()
-            .filter(|conv| conv.turn.session_id == session)
-            .find_map(|conv| {
-                let is_it = |job: &&mut Job| {
-                    let handed = Handed::of(&job.params);
-                    handed.is_some_and(|handed| handed.id() == id)
-                };
-                conv.turn.read().find(is_it).map(|job| job.params.clone())
-            });
-        let params = read.ok_or(
+        let read = self.read_handed(session, id);
+        let params = read.map_err(|e| format!("not dropped: {e}"))?.ok_or(
             "not dropped: this turn has read no message with that id, or it is settled already",
         )?;
         if let Some(handed) = Handed::of(&params) {
@@ -2121,7 +2201,11 @@ impl Host {
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten();
-            if (sent.filter_map(Value::as_str)).any(|text| handed.is_said_in(text)) {
+            let sent: Vec<_> = sent.filter_map(Value::as_str).collect();
+            let named = self.named(id).map_err(|e| format!("not dropped: {e}"))?;
+            if sent.iter().any(|text| handed.is_said_in(text))
+                || named.iter().any(|named| all_went(named, &sent))
+            {
                 return Err("not dropped: its words went out already, or may have".into());
             }
         }
@@ -8535,6 +8619,18 @@ pub fn snippet(raw: &str) -> Option<String> {
     }
     let cut: String = line.chars().take(QUOTE_SNIPPET_CHARS).collect();
     Some(format!("{}\u{2026}", cut.trim_end()))
+}
+
+/// Whether all the words `named` for a handed message ([`Host::say_handed`]) are in `sent`, each as
+/// whole sentences of one of them.
+fn all_went(named: &Value, sent: &[impl AsRef<str>]) -> bool {
+    let words = named["words"].as_array().map(Vec::as_slice);
+    let words = words.unwrap_or_default();
+    let went = |words: &Value| {
+        let words = words.as_str().unwrap_or_default();
+        relay::has_a_word(words) && sent.iter().any(|text| relay::is_said(words, text.as_ref()))
+    };
+    !words.is_empty() && words.iter().all(went)
 }
 
 /// A SQL string literal: quotes doubled, so any value reads as data.

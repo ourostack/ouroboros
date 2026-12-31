@@ -779,6 +779,30 @@ impl DaemonTools {
         .to_string())
     }
 
+    /// `mark_said`: the turn names the words of its own that say a message it was given to say here.
+    fn mark_said(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        let id = required_str(input, "id")?;
+        // Models often give one stretch as a plain text.
+        let words: Option<Vec<_>> = match &input["words"] {
+            Value::Array(all) => all.iter().map(Value::as_str).collect(),
+            one => one.as_str().map(|one| vec![one]),
+        };
+        let words = words.ok_or("`words` must be a list of texts")?;
+        let host = self.host().ok_or("no message is waiting here")?;
+        ctx.needs_friend("mark_said")?;
+        let params = host.say_handed(&ctx.session_id, id, &words)?;
+        let Some(handed) = Handed::of(&params) else {
+            return Err(harness_gap("the message can't be read"));
+        };
+        Ok(json!({
+            "marked": id,
+            "message": handed.text,
+            "counts": "once those exact words have gone out here; if they haven't when this turn ends, the message comes back to you",
+            "check": "if your words miss anything in `message` that matters to them, say that too, and call this again with all the words that say it: only your last call counts",
+        })
+        .to_string())
+    }
+
     /// Leaves `guidance` in the session that wrote `handed`, on whichever machine that is. The
     /// words are the harness's own, so they need no more trust than the message had.
     fn tell_writer(
@@ -2414,6 +2438,19 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false)
             .in_chat(),
             ToolDescriptor::new(
+                "mark_said",
+                "Say which words of yours tell this chat what another of your sessions gave you to say here, when you put it in other words. Then it doesn't come back to you to check. Call it before the message that says it, or right after a `send_message` that did. Leave it out when you used its own words, and when your words miss something in it that matters to them. Only the last call for a message counts, so name all the words in it.",
+                json!({
+                    "type": "object",
+                    "required": ["id", "words"],
+                    "properties": {
+                        "id": {"type": "string", "description": "Its id, from the line above it."},
+                        "words": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "The whole sentences that say it, exactly as you send them, with any opening such as \"Also:\". One item for each unbroken stretch."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
                 "voice_call",
                 "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. When they answer, the call is its own session (named in the receipt): its first turn says who you called and why, and you speak first, so say who you are. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",
                 json!({
@@ -2552,6 +2589,7 @@ impl ToolExecutor for DaemonTools {
             "resolve_friction" => self.resolve_friction(&call.input, ctx),
             "send_message" => self.send_message(&call.input, &call.id, ctx, cancel),
             "drop_message" => self.drop_message(&call.input, ctx, cancel),
+            "mark_said" => self.mark_said(&call.input, ctx),
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "family_request" => self.family_request(&call.input, ctx),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
