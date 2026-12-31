@@ -1061,10 +1061,12 @@ pub struct BackgroundScheduler {
     checking_waits: Arc<Mutex<()>>,
 }
 
+type Write = Box<dyn Fn(&ArcStore) -> ouro_arc::Result<()> + Send>;
+
 /// A write that ends the run in `session`.
 struct Closing {
     session: String,
-    write: Box<dyn Fn(&ArcStore) -> ouro_arc::Result<()> + Send>,
+    write: Write,
 }
 
 impl BackgroundScheduler {
@@ -3561,6 +3563,7 @@ mod tests {
                 None,
                 "cli",
                 None,
+                crate::startup::Preparation::new(&daemon),
             )
             .unwrap_err();
 
