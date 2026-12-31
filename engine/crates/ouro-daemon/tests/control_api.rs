@@ -1555,7 +1555,14 @@ fn control_client_keeps_replies_when_peer_closes_with_request_unread() {
                     }
                     assert!(head.starts_with(b"POST /v1/turns/desk/cancel "));
                     if unread {
-                        assert_eq!(peer.peek(&mut byte).unwrap(), 1);
+                        // A signal can interrupt `peek`, which `read_exact` would try again.
+                        let waiting = loop {
+                            match peer.peek(&mut byte) {
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                                other => break other.unwrap(),
+                            }
+                        };
+                        assert_eq!(waiting, 1);
                     } else {
                         let mut body = [0; 2];
                         peer.read_exact(&mut body).unwrap();
