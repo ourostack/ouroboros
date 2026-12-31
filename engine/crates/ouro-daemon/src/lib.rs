@@ -8976,6 +8976,9 @@ mod approval_durability_tests {
                     .as_deref(),
                 Some("safety")
             );
+            let turn = store.turn_of_retired_refusal(&answer.checkpoint_id);
+            let turn = turn.unwrap().expect("kept with the refusal");
+            assert!(store.turn_refused(&turn).unwrap(), "{turn}");
             assert!(store.list_scheduled_tasks().unwrap().is_empty());
         } else {
             assert_eq!(

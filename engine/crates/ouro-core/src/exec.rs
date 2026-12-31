@@ -1147,7 +1147,9 @@ impl TriedModel {
             ModelError::NO_CATEGORY => {
                 format!("{name}: blocked, and the provider gave no category")
             }
-            "refusal" => format!("{name}: blocked, category not passed on"),
+            code if ModelError::refusal(code).is_some() => {
+                format!("{name}: blocked, category not passed on")
+            }
             category => format!("{name}: blocked, category {category}"),
         }
     }

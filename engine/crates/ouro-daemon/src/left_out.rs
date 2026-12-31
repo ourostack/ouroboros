@@ -164,8 +164,13 @@ fn without(text: &str, blocked: &[String]) -> String {
 
 /// The last thing a blocked job wrote, for the chat that waits for it.
 pub(crate) fn wrote(store: &ArcStore, key: &str, turn: &[Message]) -> String {
+    unblocked(store, key, &last_words(turn))
+}
+
+/// `text` without what repeats the words of the blocked turn `key`.
+pub(crate) fn unblocked(store: &ArcStore, key: &str, text: &str) -> String {
     // Without the records nobody can tell what in it was blocked.
-    (store.words_of_blocked(key)).map_or_else(|_| String::new(), |b| without(&last_words(turn), &b))
+    (store.words_of_blocked(key)).map_or_else(|_| String::new(), |b| without(text, &b))
 }
 
 /// The category the provider gave for the blocked turn `key`, `refusal` when that isn't known.
@@ -183,7 +188,7 @@ pub(crate) fn tell_chat(
     task: &ScheduledTask,
     key: &str,
     who: (&str, &[TriedModel]),
-    said_yes: bool,
+    asked_first: bool,
 ) -> ouro_arc::Result<()> {
     let session = format!("scheduled:{}", task.id);
     let history = daemon.load_history(&session).unwrap_or_default();
@@ -196,7 +201,7 @@ pub(crate) fn tell_chat(
         key,
         who,
         turn,
-        said_yes,
+        asked_first,
         daemon.clock().now_ms(),
     )?;
     match tells {
@@ -235,7 +240,7 @@ fn tell_of_blocked(
     key: &str,
     (category, tried): (&str, &[TriedModel]),
     turn: &[Message],
-    said_yes: bool,
+    asked_first: bool,
     now_ms: u64,
 ) -> ouro_arc::Result<Option<ScheduledTask>> {
     let trust = resolve_task_trust(task);
@@ -247,10 +252,10 @@ fn tell_of_blocked(
         || "when it was set up isn't known".into(),
         |at| format!("set up at {}", format_iso8601_utc(at)),
     );
-    let (what, which) = match said_yes {
+    let (what, which) = match asked_first {
         true => (
-            "a job they said yes to",
-            "A job of yours the person in this chat was asked about and said yes to",
+            "a job of yours that had stopped to ask for approval",
+            "A job of yours that had stopped to ask for approval",
         ),
         false if crate::heart::hand_off::is_of_one(&task.id) => (
             "news of a job you had handed off for this chat",

@@ -1508,8 +1508,25 @@ fn a_refusal_keeps_the_category_the_provider_gave() {
     }
 }
 
+/// A category that came beside another maker's code and that nobody here knows isn't "gave none".
+#[test]
+fn a_category_nobody_knows_is_kept_apart_from_none_wherever_it_came() {
+    let body = |category: &str| {
+        json!({"error":{"code":"content_policy_violation","category":category}}).to_string()
+    };
+    for (given, kept) in [
+        ("PRIVATE new one", "unlisted_category"),
+        ("general_harms", "general_harms"),
+        (" ", "content_policy_violation"),
+    ] {
+        let got = map_http_error_at(400, &[], &body(given), 0);
+        assert_eq!(got, ModelError::Refused(kept.into()), "{given}");
+    }
+}
+
 /// The whole way over the wire: each block names the next model this sign-in lists, another maker's
-/// too, and only the model changes. When nobody is left, the block stands.
+/// too, and only the model changes. OpenAI's refusal, which never has a category, goes on to xAI.
+/// When nobody is left, the usual model's block stands and everyone asked is named.
 #[test]
 fn a_blocked_request_is_asked_again_of_the_next_models_with_only_the_model_changed() {
     let model = |id: &str, vendor: &str, path: &str| {
@@ -1521,6 +1538,7 @@ fn a_blocked_request_is_asked_again_of_the_next_models_with_only_the_model_chang
         model("claude-opus-5.6", "Anthropic", "/v1/messages"),
         model("claude-opus-5", "Anthropic", "/v1/messages"),
         model("gpt-6.3-astra", "OpenAI", "/responses"),
+        model("grok-4.7", "xAI", "/chat/completions"),
     ]});
     let block = json!({"type":"message_delta","delta":{"stop_reason":"refusal",
         "stop_details":{"type":"refusal","category":"cyber"}}});
@@ -1530,10 +1548,12 @@ fn a_blocked_request_is_asked_again_of_the_next_models_with_only_the_model_chang
         "/v1/messages",
         FakeResponse::sse(&format!("data: {block}\n\n")),
     );
-    let said = json!({"type":"response.output_text.delta","delta":"Fine."});
-    let done = json!({"type":"response.completed","response":{"output":[]}});
-    let answer = format!("data: {said}\n\ndata: {done}\n\n");
-    t.route("/responses", FakeResponse::sse(&answer));
+    let no = json!({"type":"response.refusal.done","refusal":"PRIVATE"});
+    let no = format!("data: {no}\n\n");
+    t.route("/responses", FakeResponse::sse(&no));
+    let said = json!({"choices":[{"delta":{"content":"Fine."},"finish_reason":"stop"}]});
+    let answer = format!("data: {said}\n\ndata: [DONE]\n\n");
+    t.route("/chat/completions", FakeResponse::sse(&answer));
     let clock = Arc::new(ManualClock::new(1_000));
     let p = CopilotProvider::new(CopilotConfig::new("test-key"), t.clone(), clock);
     let mut request = req("claude-opus-5.6");
@@ -1550,7 +1570,7 @@ fn a_blocked_request_is_asked_again_of_the_next_models_with_only_the_model_chang
             other => panic!("{other:?}"),
         }
     };
-    assert_eq!(order, ["claude-opus-5", "gpt-6.3-astra"]);
+    assert_eq!(order, ["claude-opus-5", "gpt-6.3-astra", "grok-4.7"]);
     assert!(
         got.contains(&ModelEvent::TextDelta("Fine.".into())),
         "{got:?}"
