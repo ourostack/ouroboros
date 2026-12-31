@@ -1441,7 +1441,7 @@ fn lists(listing: &str, name: &str) -> bool {
         .unwrap();
     listing.lines().any(|line| {
         line.split_once(": ").is_some_and(|(servers, tools)| {
-            servers.split(", ").any(|s| s == server) && tools.split(", ").any(|t| t == tool)
+            servers.split(", ").any(|s| s == server) && tools.split(' ').any(|t| t == tool)
         })
     })
 }

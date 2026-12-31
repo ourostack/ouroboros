@@ -1253,15 +1253,14 @@ impl ToolExecutor for FsTools {
         vec![
             ToolDescriptor::new(
                 "read_file",
-                "Read a UTF-8 text file in the workspace as numbered lines: by default the first 2000 lines or 64 KiB, with a footer giving the range shown, the total line count and the next start_line. start_line and end_line are inclusive, and negative values count back from the end. Lines over 2000 characters are cut.",
+                "Read a text file as numbered lines: the first 2000 lines or 64 KiB by default.",
                 schema(
                     &["path"],
                     json!({
-                        "path": {"type": "string", "description": "Path of the text file: workspace-relative, `~/...` or absolute. Outside the workspace needs Family trust."},
-                        "start_line": {"type": "integer", "description": "First line to show, 1-based; a negative number counts back from the last line (-1 is the last line). Same as offset."},
-                        "end_line": {"type": "integer", "description": "Last line to show, inclusive; a negative number counts back from the last line. Used instead of limit."},
-                        "offset": {"type": "integer", "minimum": 1, "description": "1-based starting line number (default 1); start_line is the same and also takes negative numbers."},
-                        "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return when end_line is not given (default 2000)."}
+                        "path": {"type": "string", "description": "Workspace-relative, `~/...` or absolute. Outside the workspace needs Family trust."},
+                        "start_line": {"type": "integer", "description": "First line, from 1; negative counts back from the last (-1)."},
+                        "end_line": {"type": "integer", "description": "Last line, inclusive; negative counts back too. Instead of limit."},
+                        "limit": {"type": "integer", "minimum": 1, "description": "Most lines."}
                     }),
                 ),
             ),

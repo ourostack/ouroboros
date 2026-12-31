@@ -17,7 +17,7 @@ use crate::heart::obligations::{
 use crate::proprioception::now_board::View;
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
-    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
+    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, FoundAs, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
     MAX_MEMORY_LIMIT, MEMORY_KINDS, Mark, MemoryHit, MemorySearchOptions, Moment, MomentKind,
     Record, Span, day_from_ms, format_iso8601_utc, hide_secrets, parse_iso8601_utc_ms,
 };
@@ -461,6 +461,21 @@ impl MemoryTools {
             "hits".into(),
             Value::Array(hits.iter().map(|h| self.hit_json(h)).collect()),
         );
+        let found = |as_what| hits.iter().any(|hit| hit.found_as == Some(as_what));
+        let mut marks = Map::new();
+        if found(FoundAs::Warning) {
+            let means = "could keep somebody from harm, so read it whatever you were asked";
+            marks.insert("warning".into(), json!(means));
+        }
+        if found(FoundAs::Close) {
+            marks.insert("close".into(), json!("may be about something else"));
+        }
+        if hits.iter().any(|hit| hit.newer_entry.is_some()) {
+            marks.insert("newer_entry".into(), json!("may be out of date"));
+        }
+        if !marks.is_empty() {
+            payload.insert("marks".into(), Value::Object(marks));
+        }
         let mut lesser = Vec::new();
         match chosen {
             Some(Chosen::NoneMatters) => lesser.push(
@@ -1451,45 +1466,43 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "look_up",
-                "Search what I remember: continuity records, diary, friend notes and profiles. This is history: for how something stands now, check its live source, such as App Store Connect, `gh` or CI. With many hits, I read the closest and put what matters first, in up to a minute. Hits are cited like `[obligation:<id> status=pending]`; `newer_entry: <date>` marks one that may be out of date. `found_as` marks a `warning`, which could keep somebody from harm, so read it whatever you were asked, and a `close` hit, which may be about something else. Read-only, redacts secrets, and needs Own or Family trust.",
+                "Search what I remember: records, diary, friend notes and profiles. It's history, not how things stand now. Can take a minute. Own or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
                         "query": {
                             "type": "string",
-                            "description": "Who, what and when, in a few words, such as `Pip exam 14 June`; leave it out to list everything newest first."
+                            "description": "Who, what and when, such as `Pip exam 14 June`; leave it out to list everything newest first."
                         },
                         "also": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "20 to 40 single words the note itself might use, since it seldom uses mine: picture the different things it could say, and take the telling words of each. Synonyms, objects, places, feelings, reasons, what they'd want or refuse, and what could hurt them (`dizzy`, `inhaler`, `ladder`), in every language they write in. Without it I find only the words of `query`."
+                            "description": "20 to 40 single words the note itself might use, since it seldom uses mine: synonyms, objects, places, feelings, reasons, what they'd refuse, what could hurt them (`dizzy`, `inhaler`), in every language they write in."
                         },
                         "kinds": {
                             "type": "array",
-                            "items": {"type": "string", "enum": MEMORY_KINDS},
-                            "description": "Only these memory kinds."
+                            "items": {"type": "string", "enum": MEMORY_KINDS}
                         },
                         "status": {
                             "type": "string",
-                            "description": "`open` or `closed` promise-like records, or one exact status such as `pending` or `not_kept`."
+                            "description": "`open`, `closed`, or one exact status such as `not_kept`."
                         },
                         "friend": {
                             "type": "string",
-                            "description": "Only memories explicitly linked to this friend: a friend id, a `transport:handle`, or a name only one friend has."
+                            "description": "An id, a `transport:handle`, or a name only one has."
                         },
                         "since": {
                             "type": "string",
-                            "description": "Only memories dated on or after this ISO date (`2026-12-01`) or UTC date-time."
+                            "description": "From this ISO date or UTC date-time."
                         },
                         "until": {
                             "type": "string",
-                            "description": "Only memories dated on or before this ISO date (the whole day counts) or UTC date-time."
+                            "description": "Up to this one; the whole day counts."
                         },
                         "limit": {
                             "type": "integer",
                             "minimum": 1,
-                            "maximum": MAX_MEMORY_LIMIT,
-                            "description": "Most hits to return (default 10, at most 30)."
+                            "maximum": MAX_MEMORY_LIMIT
                         }
                     }
                 }),

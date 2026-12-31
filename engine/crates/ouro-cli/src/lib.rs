@@ -25,6 +25,7 @@ mod doctor_custody;
 mod doctor_fix;
 mod doctor_fleet;
 mod doctor_infra;
+mod doctor_opening;
 mod doctor_report;
 mod doctor_tell;
 mod doctor_tools;
