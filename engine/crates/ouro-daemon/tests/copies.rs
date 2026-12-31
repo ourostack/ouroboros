@@ -7372,19 +7372,22 @@ fn a_copy_keeps_which_parts_the_others_have_and_when_it_last_heard_them() {
     w.pass(MINUTE, &[&mini]);
     assert_eq!(kept(&mini).unwrap(), earlier);
 
-    // This one finishes a task for it.
-    let known = mini.store.get_scheduled_task("bunting").unwrap().unwrap();
-    let mut done = serde_json::to_value(&known.body).unwrap();
-    done["status"] = json!("completed");
-    done["enabled"] = json!(false);
-    mini.store
-        .cas_update("scheduled_tasks", "bunting", known.generation, &done)
-        .unwrap();
-    w.pass(MINUTE, &[&mini]);
-    assert_eq!(
-        kept(&mini).unwrap()["parts"],
-        json!([{"step":"fair#1", "now":false, "next_ms":null}])
-    );
+    // Switched off here, a task may still be going there. Finished here for it, it's over.
+    for (status, left) in [("active", 2), ("completed", 1)] {
+        let known = mini.store.get_scheduled_task("bunting").unwrap().unwrap();
+        let mut off = serde_json::to_value(&known.body).unwrap();
+        off["status"] = json!(status);
+        off["enabled"] = json!(false);
+        mini.store
+            .cas_update("scheduled_tasks", "bunting", known.generation, &off)
+            .unwrap();
+        w.pass(MINUTE, &[&mini]);
+        let parts = kept(&mini).unwrap()["parts"].clone();
+        assert_eq!(
+            parts.as_array().unwrap()[..],
+            body["parts"].as_array().unwrap()[..left]
+        );
+    }
 
     // Back, with nothing left to do. Its newer word is kept, not only the lack of one.
     for id in ["handoff-tents", "bunting"] {
