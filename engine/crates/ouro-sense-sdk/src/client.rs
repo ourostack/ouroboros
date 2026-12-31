@@ -672,8 +672,13 @@ fn connection_ended(shared: &Shared, conn: &Arc<Conn>, beat_stop: &(Mutex<bool>,
 }
 
 fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), interval: Duration) {
-    // The host forgot the last report when this connection began, so the first goes at once.
-    let mut wait = Duration::ZERO;
+    // The host forgot the last report when this connection began, so one with a live call in it
+    // goes at once.
+    let mut wait = if shared.handler.live() > 0 {
+        Duration::ZERO
+    } else {
+        interval
+    };
     loop {
         if !beat_due(stop, wait) {
             return;

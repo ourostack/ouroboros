@@ -14,9 +14,13 @@ struct Recorder {
     outbound: Mutex<Vec<OutboundParams>>,
     paused: Mutex<Vec<bool>>,
     executed: Mutex<Vec<String>>,
+    live: std::sync::atomic::AtomicUsize,
 }
 
 impl SenseHandler for Recorder {
+    fn live(&self) -> usize {
+        self.live.load(std::sync::atomic::Ordering::SeqCst)
+    }
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         self.outbound.lock().unwrap().push(p);
         Ok(DeliveryReceipt {
@@ -165,6 +169,26 @@ fn inbound_is_acked_and_heartbeats_flow() {
     assert!(ack.accepted);
     let hb = host.recv_method(method::HEALTH, T).unwrap();
     assert_eq!(frame_method(&hb), Some(method::HEALTH));
+}
+
+/// The host forgets the last report when a sense reconnects, and an update must not take that for "no call".
+#[test]
+fn a_live_call_is_reported_as_soon_as_the_sense_connects() {
+    let (host, connector) = MockHost::new("secret", Limits::default(), true);
+    let handler = Arc::new(Recorder::default());
+    handler.live.store(1, std::sync::atomic::Ordering::SeqCst);
+    let mut cfg = ClientConfig::new("voice", "secret", caps());
+    cfg.heartbeat_override = Some(Duration::from_secs(3600));
+    let _client = SenseClient::start(
+        cfg,
+        Arc::new(connector_clone(&connector)),
+        handler,
+        Arc::new(MemorySink::default()),
+    );
+    let Some(Frame::Notification { params, .. }) = host.recv_method(method::HEALTH, T) else {
+        panic!("the host must hear of the call before the first heartbeat is due");
+    };
+    assert_eq!(params["live"], 1);
 }
 
 #[test]
