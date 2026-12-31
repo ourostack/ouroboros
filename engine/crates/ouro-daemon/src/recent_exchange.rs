@@ -59,7 +59,17 @@ struct Said {
 /// rendered at `now_ms` and redacted. History that can't be read is said in one line.
 /// `viewer` is whose turn reads it: a guest's is given only what [`heard_by`] lets it hear.
 pub fn recent_exchange(daemon: &Daemon, session: &str, viewer: Trust, now_ms: u64) -> String {
-    exchange(daemon, session, viewer, now_ms, str::to_string)
+    exchange_here(daemon, session, room_in(session).as_ref(), viewer, now_ms)
+}
+
+pub(crate) fn exchange_here(
+    daemon: &Daemon,
+    session: &str,
+    room: Option<&ReplyTo>,
+    viewer: Trust,
+    now_ms: u64,
+) -> String {
+    exchange(daemon, session, room, viewer, now_ms, str::to_string)
 }
 
 /// [`recent_exchange`] for a turn that runs outside the chat: the keys in its links are hidden.
@@ -69,8 +79,19 @@ pub fn recent_exchange_elsewhere(
     viewer: Trust,
     now_ms: u64,
 ) -> String {
+    exchange_elsewhere(daemon, session, room_in(session).as_ref(), viewer, now_ms)
+}
+
+/// A scheduled task knows whether `#` belongs to a native chat id or names a thread.
+pub(crate) fn exchange_elsewhere(
+    daemon: &Daemon,
+    session: &str,
+    room: Option<&ReplyTo>,
+    viewer: Trust,
+    now_ms: u64,
+) -> String {
     let hide = ouro_core::redact::hide_link_keys;
-    let mut text = exchange(daemon, session, viewer, now_ms, hide);
+    let mut text = exchange(daemon, session, room, viewer, now_ms, hide);
     if viewer >= Trust::Family && text.contains(ouro_core::redact::LINK_KEY) {
         text.push_str(&format!("\n{WHOLE_LINK} `peek_session` gives its id."));
     }
@@ -80,6 +101,7 @@ pub fn recent_exchange_elsewhere(
 fn exchange(
     daemon: &Daemon,
     session: &str,
+    room: Option<&ReplyTo>,
     viewer: Trust,
     now_ms: u64,
     shown: fn(&str) -> String,
@@ -90,10 +112,9 @@ fn exchange(
         .and_then(|arc| chat_history(&arc, daemon.bundle().root(), session));
     let text = match history {
         Ok(messages) => {
-            let room = room_in(session);
             let heard = heard_by(
                 viewer,
-                room.as_ref(),
+                room,
                 &messages,
                 messages.len(),
                 &TakenSends::of(&messages),
@@ -113,12 +134,17 @@ fn exchange(
 
 /// The tool the turn running in `session` called last, redacted, when a turn of trust `viewer`
 /// may hear it. Calls are saved before they run.
-pub(crate) fn last_tool(daemon: &Daemon, session: &str, viewer: Trust) -> Option<String> {
+pub(crate) fn last_tool(
+    daemon: &Daemon,
+    session: &str,
+    room: Option<&ReplyTo>,
+    viewer: Trust,
+) -> Option<String> {
     let arc = daemon.arc_store().ok()?;
     let history = chat_history(&arc, daemon.bundle().root(), session).ok()?;
     let heard = heard_by(
         viewer,
-        room_in(session).as_ref(),
+        room,
         &history,
         history.len(),
         &TakenSends::of(&history),
@@ -154,11 +180,15 @@ pub(crate) fn room_of(req: &crate::TurnRequest) -> Option<ReplyTo> {
 }
 
 /// The chat whose turns run in `session`.
-fn room_in(session: &str) -> Option<ReplyTo> {
+pub(crate) fn room_in(session: &str) -> Option<ReplyTo> {
     let (sense, chat) = session.split_once(':')?;
     Some(ReplyTo {
         sense: sense.into(),
-        conversation_id: chat.into(),
+        conversation_id: if ouro_arc::split_thread(sense, chat).1.is_some() {
+            session.into()
+        } else {
+            chat.into()
+        },
         message_id: None,
         in_reply_to: None,
     })
@@ -263,7 +293,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
         {
             for _ in crate::deliveries(&messages[index - 1..=index])
                 .iter()
-                .filter(|sent| sent.is_to(&room.sense, &room.conversation_id))
+                .filter(|sent| sent.in_room(room))
             {
                 out.push(Said {
                     from_agent: true,
