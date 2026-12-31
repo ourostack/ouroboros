@@ -375,7 +375,13 @@ impl MemoryTools {
         body["ask"] = json!(ask);
         body["updatedAt"] = json!(format_iso8601_utc(now_ms));
         // A step can be agreed long after its ask came to a card, so this is when it gets its row.
-        let named = self.name_parts(&record.id, &mut body, &|step| !before(step))?;
+        let mut named = self.name_parts(&record.id, &mut body, &|step| !before(step))?;
+        named.notes.extend(rows::Cards::default().changed(
+            &self.bundle_root,
+            &body,
+            &before,
+            &self.others_rows(&record.id, true)?,
+        ));
         self.store
             .cas_update(kind, &record.id, record.generation, &body)
             .map_err(|e| e.to_string())?;
