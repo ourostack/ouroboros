@@ -153,7 +153,8 @@ fn connect_with_timeout(
         root.join("state/senses/imessage-staging"),
     );
     cfg.outbound.max_chars = 20;
-    cfg.catch_up_every = WAIT;
+    // Longer than any test here: a catch-up asks about every chat, which the stand-ins refuse.
+    cfg.catch_up_every = Duration::from_secs(3600);
     // Use the sense's normal verdict budget for loopback HTTP, below the host's send timeout.
     cfg.request_timeout = timeout.unwrap_or(cfg.outbound.verdict_wait);
     let sense =
