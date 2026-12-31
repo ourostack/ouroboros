@@ -368,6 +368,11 @@ fn a_blank_first_attempt_leaves_the_turn_to_the_second_one() {
         outcome.recv_timeout(Duration::from_millis(200)).is_err(),
         "the turn ended while its second attempt was still at work"
     );
+    clock.advance(40_000);
+    assert!(
+        outcome.recv_timeout(Duration::from_millis(200)).is_err(),
+        "the turn failed while its second attempt could still answer"
+    );
     send(2, Some(ModelEvent::TextDelta("the answer".into())));
     send(2, Some(ModelEvent::Stop(StopReason::EndTurn)));
     send(2, None);

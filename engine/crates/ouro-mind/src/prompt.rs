@@ -150,6 +150,7 @@ impl AssembledPrompt {
             effort: None,
             fallback: None,
             silent_chat: None,
+            blank_fails: false,
         }
     }
 }

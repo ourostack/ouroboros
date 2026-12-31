@@ -270,6 +270,8 @@ pub(crate) struct Tries {
     out: AtomicBool,
     /// Whether nothing came back from the last try, so its silence goes on into the next.
     unheard: AtomicBool,
+    /// Whether a provider refused the last try and the next hasn't begun.
+    put_off: AtomicBool,
 }
 
 impl Tries {
@@ -280,6 +282,7 @@ impl Tries {
         self.heard.store(heard, Ordering::SeqCst);
         self.out.store(true, Ordering::SeqCst);
         self.unheard.store(false, Ordering::SeqCst);
+        self.put_off.store(false, Ordering::SeqCst);
     }
 
     /// `heard` is how often the turn has heard from a provider by now. A connection that opened
@@ -291,6 +294,7 @@ impl Tries {
         );
         let unheard = lost && heard == self.heard.load(Ordering::SeqCst);
         self.unheard.store(unheard, Ordering::SeqCst);
+        self.put_off.store(!unheard, Ordering::SeqCst);
         self.out.store(false, Ordering::SeqCst);
     }
 
@@ -299,6 +303,11 @@ impl Tries {
     pub(crate) fn unanswered_since(&self) -> Option<u64> {
         (self.out.load(Ordering::SeqCst) || self.unheard.load(Ordering::SeqCst))
             .then(|| self.asked_ms.load(Ordering::SeqCst))
+    }
+
+    /// Whether it only waits to try again after a refusal.
+    pub(crate) fn is_put_off(&self) -> bool {
+        self.put_off.load(Ordering::SeqCst)
     }
 }
 

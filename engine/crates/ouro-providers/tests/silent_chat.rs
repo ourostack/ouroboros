@@ -157,6 +157,7 @@ struct Rig {
     discarded: mpsc::Receiver<TelemetryEvent>,
     events: Vec<mpsc::Sender<EventMessage>>,
     cancel: CancelToken,
+    blank_fails: bool,
 }
 
 impl Rig {
@@ -192,13 +193,34 @@ impl Rig {
             discarded: usage,
             events,
             cancel: CancelToken::new(),
+            blank_fails: false,
         }
+    }
+
+    /// The same, with refused requests held in their wait.
+    fn paused() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let mut rig = Self::new(None);
+        let (waits, waiting) = mpsc::channel();
+        let (go_on, over) = mpsc::channel();
+        rig.executor = RetryingExecutor::new(
+            rig.model.clone(),
+            RetryPolicy::default(),
+            rig.clock.clone(),
+            Arc::new(SeqRng::default()),
+            Arc::new(Paused {
+                waits,
+                over: Mutex::new(over),
+            }),
+            rig.sink.clone(),
+        );
+        (rig, waiting, go_on)
     }
 
     fn stream(&self, chat: bool) -> ModelStream {
         let mut request =
             ModelRequest::new("outward", "synthetic", vec![Message::user_text("hello")]);
         request.silent_chat = chat.then(|| "synthetic-chat".into());
+        request.blank_fails = self.blank_fails;
         ask(&self.executor, request, &self.cancel)
     }
 
@@ -698,20 +720,7 @@ fn a_second_that_waits_to_try_again_can_answer_after_the_first_gave_up() {
     };
     for first_fails_first in [false, true] {
         for answers in [true, false] {
-            let mut rig = Rig::new(None);
-            let (waits, waiting) = mpsc::channel();
-            let (go_on, over) = mpsc::channel();
-            rig.executor = RetryingExecutor::new(
-                rig.model.clone(),
-                RetryPolicy::default(),
-                rig.clock.clone(),
-                Arc::new(SeqRng::default()),
-                Arc::new(Paused {
-                    waits,
-                    over: Mutex::new(over),
-                }),
-                rig.sink.clone(),
-            );
+            let (rig, waiting, go_on) = Rig::paused();
             let stream = rig.stream(true);
             rig.start();
             rig.clock.set(30_000);
@@ -835,7 +844,121 @@ fn a_second_at_work_can_answer_after_the_first_came_to_nothing() {
     }
 }
 
-/// The turn asks again itself, which is no slower than waiting for one that says nothing.
+fn sign_in_refused() -> ModelError {
+    ModelError::SignInRefused {
+        provider: None,
+        why: "synthetic".into(),
+    }
+}
+
+/// Dropping the second here would fail the turn, or have a person sign in for nothing.
+#[test]
+fn a_quiet_second_can_still_answer_when_the_turn_cannot_ask_again() {
+    for refused in [false, true] {
+        for thinks in [false, true] {
+            let mut rig = Rig::new(None);
+            rig.blank_fails = true;
+            let stream = rig.stream(true);
+            rig.start();
+            rig.clock.set(30_000);
+            let (_, second) = rig.start();
+            if refused {
+                rig.events[0].send(Some(Err(sign_in_refused()))).unwrap();
+            } else {
+                say_nothing(&rig, 1, &StopReason::EndTurn);
+            }
+            rig.clock.settle();
+            if thinks {
+                rig.clock.set(40_000);
+                rig.send(2, ModelEvent::ThinkingDelta("hm".into()));
+                rig.clock.settle();
+            }
+            rig.clock.set(200_000);
+            assert!(!second.is_cancelled());
+            rig.send(2, ModelEvent::TextDelta("hello".into()));
+            rig.end(2);
+            assert_eq!(collect_response(stream).unwrap().text(), "hello");
+            assert!(rig.started.try_recv().is_err());
+        }
+    }
+}
+
+/// The turn can shorten a request that was too long, whatever became of the other one.
+#[test]
+fn an_end_the_turn_can_mend_is_the_one_it_gets() {
+    let too_long = || ModelError::ContextOverflow("synthetic".into());
+    let gave_up = ModelError::RateLimited {
+        retry_after_ms: Some(600_000),
+    };
+    let policy = ModelError::Refused("synthetic".into());
+    for (first, mends) in [
+        (Some(gave_up), true),
+        (Some(sign_in_refused()), true),
+        (None, true),
+        (Some(policy), false),
+    ] {
+        for second_ends_first in [false, true] {
+            let mut rig = Rig::new(None);
+            rig.blank_fails = true;
+            let stream = rig.stream(true);
+            rig.start();
+            rig.clock.set(30_000);
+            rig.start();
+            let end_second = || rig.events[1].send(Some(Err(too_long()))).unwrap();
+            if second_ends_first {
+                end_second();
+                rig.clock.settle();
+            }
+            match &first {
+                Some(error) => rig.events[0].send(Some(Err(error.clone()))).unwrap(),
+                None => say_nothing(&rig, 1, &StopReason::EndTurn),
+            }
+            if !second_ends_first {
+                rig.clock.settle();
+                end_second();
+            }
+            let expected = if mends {
+                Some(too_long())
+            } else {
+                first.clone()
+            };
+            assert_eq!(collect_response(stream).err(), expected);
+            assert!(rig.started.try_recv().is_err());
+        }
+    }
+}
+
+/// While the second only waits to try again, nobody is working on the answer.
+#[test]
+fn a_second_put_off_is_waited_for_only_when_the_turn_cannot_ask_again() {
+    for blank_fails in [false, true] {
+        let (mut rig, waiting, go_on) = Rig::paused();
+        rig.blank_fails = blank_fails;
+        let stream = rig.stream(true);
+        rig.start();
+        rig.clock.set(30_000);
+        rig.start();
+        let busy = ModelError::RateLimited {
+            retry_after_ms: Some(110_000),
+        };
+        rig.events[1].send(Some(Err(busy))).unwrap();
+        waiting.recv_timeout(WATCHDOG).unwrap();
+        say_nothing(&rig, 1, &StopReason::EndTurn);
+        if blank_fails {
+            rig.clock.settle();
+            go_on.send(()).unwrap();
+            rig.start();
+            rig.send(3, ModelEvent::TextDelta("hello".into()));
+            rig.end(3);
+            assert_eq!(collect_response(stream).unwrap().text(), "hello");
+        } else {
+            assert_eq!(collect_response(stream).unwrap().text(), "");
+            go_on.send(()).unwrap();
+        }
+    }
+}
+
+/// The turn asks again itself, which is sooner than waiting for one that says nothing.
 #[test]
 fn a_silent_second_is_not_waited_for_after_the_first_came_to_nothing() {
     let rig = Rig::new(None);
