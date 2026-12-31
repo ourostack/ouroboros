@@ -42,7 +42,10 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 pub use container::{RealContainerProbe, args as container_args, container_path};
-pub use exec::{ContainerHandle, Detached, Launch, RunOutput, exit_code, kill_tree, try_kill_tree};
+pub use exec::{
+    ContainerHandle, Detached, Launch, RunOutput, container_running, exit_code, kill_tree,
+    try_kill_tree, try_remove_container,
+};
 pub use landlock::{
     MAX_KNOWN_ABI, RulesetPlan, file_only, handled_fs, plan as landlock_plan, read_rights,
     write_rights,
@@ -59,15 +62,17 @@ pub use probe::{
     windows_report,
 };
 pub use procinfo::{
-    ProcInfo, booted_at, holds_lock, inspect as inspect_process, is_alive, kill_group,
-    parse_linux_stat, parse_ps,
+    ProcInfo, boot_session_id, booted_at, holds_lock, inspect as inspect_process, is_alive,
+    job_argument_matches, kill_group, parse_linux_stat, parse_ps,
 };
 pub use seatbelt::{GUEST_PROGRAMS, profile as seatbelt_profile};
 pub use seccomp::{
     FilterSpec, Insn, build as build_seccomp_filter, evaluate as evaluate_seccomp_filter,
 };
 pub use spec::*;
-pub use stop::{note_foreground, stop_foreground, stop_if_told, stop_left_behind, watch_for_stop};
+pub use stop::{
+    LeftBehind, note_foreground, stop_foreground, stop_if_told, stop_left_behind, watch_for_stop,
+};
 #[cfg(windows)]
 pub use winfile::{
     WindowsFile, WindowsProcess, WindowsProcessIdentity, inspect_job_process,

@@ -2165,6 +2165,7 @@ fn peer_board_leaves_job_recovery_to_live_startup() {
             pid: u32::MAX,
             pgid: None,
             start_time_ns: 1,
+            start_unix_us: None,
             command: "exit 7".into(),
             sandbox_profile: "test".into(),
             log_path: "out.log".into(),

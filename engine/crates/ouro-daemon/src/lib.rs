@@ -4230,13 +4230,13 @@ impl Daemon {
         #[cfg(windows)]
         self.recheck_foreground()?;
         let commands = self.bundle().root().join("state/foreground");
-        let stopped =
+        let leftovers =
             ouro_sandbox::stop_left_behind(&commands, hands::tools::child_registry::owner_stopped);
-        if stopped > 0 {
+        if leftovers.stopped > 0 {
             let now = self.clock.now_ms();
             self.sink.emit(
                 TelemetryEvent::new("daemon", "left_commands_stopped", Level::Warn, now)
-                    .attr("count", stopped),
+                    .attr("count", leftovers.stopped),
             );
         }
         ouro_sandbox::note_foreground(commands, hands::tools::child_registry::owner());
@@ -4251,6 +4251,7 @@ impl Daemon {
                     .as_ref()
                     .is_none_or(|turns| turns.contains_key(&t.inbound_key));
             let gone = cut_off
+                && !leftovers.blocks(&t.payload["owner"])
                 && (elsewhere(t.machine_id.as_deref()) || owner_stopped(&t.payload["owner"]));
             #[cfg(windows)]
             let gone = gone
@@ -9121,6 +9122,47 @@ mod approval_durability_tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn process_identity_unresolved_command_blocks_its_turn_until_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let daemon = Daemon::open(&root).unwrap();
+        let store = daemon.arc_store().unwrap();
+        let mut request = TurnRequest::new("desk", "synthetic");
+        request.inbound_key = Some("identity-replay".into());
+        let mut payload = json!(request);
+        let owner = json!({"boot": "synthetic-prior-owner"});
+        payload["owner"] = owner.clone();
+        store
+            .record_inbound(
+                &InboundEvent {
+                    transport: "cli",
+                    idempotency_key: "identity-replay",
+                    payload: &payload,
+                },
+                1,
+            )
+            .unwrap();
+        store.begin_turn("identity-replay", 3, 1).unwrap();
+        let commands = root.join("state/foreground");
+        std::fs::create_dir_all(&commands).unwrap();
+        let command = commands.join("synthetic.json");
+        std::fs::write(
+            &command,
+            json!({
+                "owner": owner, "pid": null, "start": 42, "container": null,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(daemon.recover_turns(|_| true).unwrap().is_empty());
+        assert!(daemon.has_turns_in_doubt());
+        // Only this test's own unresolved record is removed; no process was inspected/signalled.
+        std::fs::remove_file(&command).unwrap();
+        assert_eq!(daemon.recover_turns(|_| true).unwrap().len(), 1);
+        assert!(!daemon.has_turns_in_doubt());
     }
 
     #[cfg(windows)]

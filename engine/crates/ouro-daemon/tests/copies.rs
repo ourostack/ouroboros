@@ -2908,6 +2908,7 @@ mod machine_loss {
                 pid: 2_000_000_000,
                 pgid: None,
                 start_time_ns: 0,
+                start_unix_us: None,
                 command: "read-build".into(),
                 sandbox_profile: "none".into(),
                 log_path: w

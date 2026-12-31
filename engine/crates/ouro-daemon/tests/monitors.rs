@@ -210,6 +210,115 @@ fn wait_for(mut done: impl FnMut() -> bool) -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "subprocess fixture; run by process_identity_watch_does_not_start_twice"]
+fn process_identity_watch_fixture() {
+    let root = PathBuf::from(std::env::var_os("OURO_IDENTITY_WATCH").unwrap());
+    let mode = std::env::var("OURO_IDENTITY_MODE").unwrap();
+    let w = open_world(tempfile::tempdir().unwrap(), root.clone());
+    if mode.starts_with("save") {
+        let id = w
+            .monitor(
+                // 60 s: #4820 fixture, 2026-12-29; a bounded synthetic watch outlasting two scans; guess.
+                "echo started >> starts; sleep 60",
+                json!({"wake_on": "line", "match": "^not-emitted$", "prompt": "Synthetic watch"}),
+            )
+            .unwrap();
+        let job = w.job(&id);
+        if mode == "save-legacy" {
+            let ps = std::process::Command::new("/bin/ps")
+                .args(["-o", "stat=,lstart=", "-p", &job.pid.to_string()])
+                .output()
+                .unwrap();
+            let legacy = ouro_sandbox::parse_ps(&String::from_utf8_lossy(&ps.stdout)).unwrap();
+            rusqlite::Connection::open(w.arc().path())
+                .unwrap()
+                .execute(
+                    "UPDATE jobs SET start_time_ns=?1, start_unix_us=NULL",
+                    [legacy.start_token & i64::MAX as u64],
+                )
+                .unwrap();
+        }
+        std::fs::write(root.join("watch-id"), id).unwrap();
+        assert!(wait_for(
+            || std::fs::read_to_string(root.join("starts")).is_ok_and(|s| s == "started\n")
+        ));
+        std::process::exit(0);
+    }
+    let id = std::fs::read_to_string(root.join("watch-id")).unwrap();
+    let before = w.record(&id).job_id;
+    let now = parse_iso8601_utc_ms("2026-12-21T17:00:05Z").unwrap();
+    for now in [now, now + 1_000] {
+        let scanned = scan(&w.daemon, now);
+        assert!(scanned.errors.is_empty(), "{:?}", scanned.errors);
+        assert!(scanned.fired.is_empty());
+        assert_eq!(
+            w.record(&id).job_id,
+            before,
+            "the running watch started another job"
+        );
+        assert_eq!(w.job(&id).status, JobStatus::Running);
+        assert_eq!(w.arc().list_jobs(None).unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("starts")).unwrap(),
+            "started\n"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn process_identity_watch_does_not_start_twice() {
+    struct OwnedWatches(PathBuf);
+    impl Drop for OwnedWatches {
+        fn drop(&mut self) {
+            let store = ouro_arc::ArcStore::open_bundle(&self.0).unwrap();
+            for job in store.list_jobs(None).unwrap() {
+                let Ok(Some(info)) = ouro_sandbox::inspect_process(job.pid) else {
+                    continue;
+                };
+                let exit = self.0.join("state/jobs").join(&job.job_id).join("exit");
+                if info.matches_start(job.start_time_ns, job.start_unix_us, i64::MAX as u64)
+                    == Some(true)
+                    || ouro_sandbox::job_argument_matches(job.pid, &info, &exit)
+                        .ok()
+                        .flatten()
+                        == Some(true)
+                {
+                    ouro_sandbox::kill_tree(job.pid, None);
+                }
+            }
+        }
+    }
+    for mode in ["save", "save-legacy"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path());
+        let _owned = OwnedWatches(root.clone());
+        for (mode, zone, locale) in [(mode, "UTC", "C"), ("scan", "Asia/Tokyo", "fr_FR.UTF-8")] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "monitors::process_identity_watch_fixture",
+                    "--nocapture",
+                ])
+                .env("OURO_IDENTITY_WATCH", &root)
+                .env("OURO_IDENTITY_MODE", mode)
+                .env("TZ", zone)
+                .env("LC_ALL", locale)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_paused_watch_neither_runs_its_command_nor_wakes_after_restart_and_job_loss() {

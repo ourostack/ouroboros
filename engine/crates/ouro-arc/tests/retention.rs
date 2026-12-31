@@ -295,6 +295,7 @@ fn a_completed_watch_requires_its_final_transition_and_its_own_job_to_end() {
             pid: 1,
             pgid: None,
             start_time_ns: 1,
+            start_unix_us: None,
             command: "fixture".into(),
             sandbox_profile: "default".into(),
             log_path: "fixture".into(),

@@ -6,6 +6,63 @@ pub struct ProcInfo {
     /// Stable for the life of the process; differs for a later process that reuses the pid.
     pub start_token: u64,
     pub zombie: bool,
+    /// macOS kernel start time, in Unix microseconds, not formatted local time.
+    pub start_unix_us: Option<u64>,
+}
+
+/// How close together a process's start and a time written down may be before the clock could have
+/// put them in the wrong order.
+// 60s: agent slugger-mini 2026-12-31, ouroboros#4820, Slugger there: treat a close call as unknown
+// (issuecomment-8176043302); a clock is put right by seconds, a reused pid is hours later; guess
+const CLOSE_CALL_US: u64 = 60_000_000;
+
+impl ProcInfo {
+    /// Whether it clearly started after `written_us`, when something about the process that had its
+    /// pid was written down, so that it is another. That it started before then doesn't show it is
+    /// the same one: the clock may have been put back in between.
+    pub fn started_after(&self, written_us: u64) -> bool {
+        self.started_us()
+            .is_some_and(|start| start.saturating_sub(written_us) > CLOSE_CALL_US)
+    }
+
+    /// When it started, in Unix microseconds, by the machine's clock as it is now.
+    fn started_us(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        if self.start_unix_us.is_none() {
+            // Linux says how many ticks after the machine did.
+            // SAFETY: `sysconf` takes and returns plain integers.
+            #[allow(unsafe_code)]
+            let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+            let after = self
+                .start_token
+                .checked_mul(1_000_000)?
+                .checked_div(ticks)?;
+            return boot_second()?.checked_mul(1_000_000)?.checked_add(after);
+        }
+        self.start_unix_us
+    }
+
+    /// `None` means the saved evidence cannot establish ownership, not that it changed.
+    pub fn matches_start(&self, saved: u64, native: Option<u64>, mask: u64) -> Option<bool> {
+        if let Some(native) = native {
+            return self.start_unix_us.map(|live| native == live);
+        }
+        // A legacy Mac hash lost its time zone and locale. Even equality can hide pid reuse.
+        if cfg!(target_os = "macos") || saved == 0 || self.start_token == 0 {
+            None
+        } else {
+            Some(saved == self.start_token & mask)
+        }
+    }
+
+    /// Legacy tokens are left unknown for old readers too, rather than looking like pid reuse.
+    pub fn saved_token(&self) -> u64 {
+        if self.start_unix_us.is_some() {
+            0
+        } else {
+            self.start_token
+        }
+    }
 }
 
 fn fnv(text: &str) -> u64 {
@@ -62,58 +119,118 @@ pub fn inspect(pid: u32) -> std::io::Result<Option<ProcInfo>> {
     if asked != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    match (len, found.first_chunk()) {
-        (0, _) => Ok(None),
-        (SIZE, Some(seconds)) => Ok(Some(ProcInfo {
-            start_token: fnv(&ps_start(i64::from_ne_bytes(*seconds))?),
-            zombie: u32::from(found[STATE]) == libc::SZOMB,
-        })),
+    match len {
+        0 => Ok(None),
+        SIZE => {
+            let seconds = i64::from_ne_bytes(
+                found[..8]
+                    .try_into()
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?,
+            );
+            let micros = i32::from_ne_bytes(
+                found[8..12]
+                    .try_into()
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?,
+            );
+            let start = u64::try_from(seconds)
+                .ok()
+                .zip(u64::try_from(micros).ok().filter(|us| *us < 1_000_000))
+                .and_then(|(s, us)| s.checked_mul(1_000_000)?.checked_add(us))
+                .ok_or(std::io::ErrorKind::InvalidData)?;
+            Ok(Some(ProcInfo {
+                start_token: start,
+                zombie: u32::from(found[STATE]) == libc::SZOMB,
+                start_unix_us: Some(start),
+            }))
+        }
         _ => Err(std::io::ErrorKind::InvalidData.into()),
     }
 }
 
-/// A start time as `ps -o lstart=` prints it. Saved tokens are hashes of that text, so a job
-/// started before an update is still known after it.
+/// Reads only whether the last argument names this job's exit file. Arguments never leave this
+/// function, and a second native inspection rejects a pid changed during the read.
 #[cfg(target_os = "macos")]
-fn ps_start(seconds: libc::time_t) -> std::io::Result<String> {
-    let locale = ps_locale()?;
-    let mut text = [0u8; 256];
-    // SAFETY: a `tm` may be all zeroes, every pointer is to a live value, `strftime_l` writes at
-    // most the size it is given, and `locale` is null (the C locale) or never freed.
+pub fn job_argument_matches(
+    pid: u32,
+    seen: &ProcInfo,
+    exit: &std::path::Path,
+) -> std::io::Result<Option<bool>> {
+    use std::os::unix::ffi::OsStrExt;
+    let pid_arg = libc::pid_t::try_from(pid).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let mut query = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    let mut argmax: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&argmax);
+    // SAFETY: sysctl writes at most `size` into the live integer, reading the two query integers.
     #[allow(unsafe_code)]
-    let len = unsafe {
-        let mut local: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&seconds, &mut local).is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
-        let buffer = text.as_mut_ptr().cast();
-        libc::strftime_l(buffer, text.len(), c"%c".as_ptr(), &local, locale)
+    let asked = unsafe {
+        libc::sysctl(
+            query.as_mut_ptr(),
+            2,
+            (&mut argmax as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
     };
-    if len == 0 {
+    if asked != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if size != std::mem::size_of_val(&argmax) || argmax <= 0 {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
-    let text = String::from_utf8_lossy(&text[..len]);
-    Ok(text.split_whitespace().collect::<Vec<_>>().join(" "))
+    let mut args = vec![0u8; argmax as usize];
+    let mut size = args.len();
+    let mut query = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid_arg];
+    // SAFETY: the query and buffer are live; sysctl writes no more than the given buffer size.
+    #[allow(unsafe_code)]
+    let asked = unsafe {
+        libc::sysctl(
+            query.as_mut_ptr(),
+            3,
+            args.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if asked != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let matches = last_mac_argument(args.get(..size).ok_or(std::io::ErrorKind::InvalidData)?)
+        .ok_or(std::io::ErrorKind::InvalidData)?
+        == exit.as_os_str().as_bytes();
+    let after = inspect(pid)?;
+    if seen.start_unix_us.is_none() || after.as_ref() != Some(seen) {
+        return Ok(None);
+    }
+    Ok(Some(matches))
 }
 
-/// The locale `ps` prints dates in: the environment's, or C (null) when that one isn't installed.
-#[cfg(target_os = "macos")]
-fn ps_locale() -> std::io::Result<libc::locale_t> {
-    static LOCALE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    if let Some(known) = LOCALE.get() {
-        return Ok(*known as libc::locale_t);
+#[cfg(not(target_os = "macos"))]
+pub fn job_argument_matches(
+    _pid: u32,
+    _seen: &ProcInfo,
+    _exit: &std::path::Path,
+) -> std::io::Result<Option<bool>> {
+    Ok(None)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn last_mac_argument(bytes: &[u8]) -> Option<&[u8]> {
+    let argc = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+    if argc <= 0 {
+        return None;
     }
-    // SAFETY: the name is a C string and there is no base locale to take over.
-    #[allow(unsafe_code)]
-    let locale = unsafe { libc::newlocale(libc::LC_ALL_MASK, c"".as_ptr(), std::ptr::null_mut()) };
-    if locale.is_null() {
-        let e = std::io::Error::last_os_error();
-        // Taking C for a locale that only couldn't be read now would change every token.
-        if let Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EINTR) = e.raw_os_error() {
-            return Err(e);
-        }
+    let mut rest = bytes.get(4..)?;
+    rest = rest.get(rest.iter().position(|b| *b == 0)? + 1..)?;
+    rest = rest.get(rest.iter().position(|b| *b != 0)?..)?;
+    let mut last = None;
+    for _ in 0..argc {
+        let end = rest.iter().position(|b| *b == 0)?;
+        last = Some(&rest[..end]);
+        rest = rest.get(end + 1..)?;
     }
-    Ok(*LOCALE.get_or_init(|| locale as usize) as libc::locale_t)
+    last
 }
 
 /// The process with this pid, or `None` when there is none. An error means the look itself failed,
@@ -139,6 +256,7 @@ pub fn inspect(pid: u32) -> std::io::Result<Option<ProcInfo>> {
         WindowsProcess::Running => Ok(Some(ProcInfo {
             start_token: 0,
             zombie: false,
+            start_unix_us: None,
         })),
         WindowsProcess::Gone => Ok(None),
         WindowsProcess::Unknown => Err(std::io::Error::other("Windows couldn't say")),
@@ -155,6 +273,7 @@ pub fn parse_linux_stat(stat: &str) -> Option<ProcInfo> {
     Some(ProcInfo {
         start_token: start,
         zombie: *state == "Z",
+        start_unix_us: None,
     })
 }
 
@@ -169,6 +288,7 @@ pub fn parse_ps(output: &str) -> Option<ProcInfo> {
     Some(ProcInfo {
         start_token: fnv(&started),
         zombie: stat.starts_with('Z'),
+        start_unix_us: None,
     })
 }
 
@@ -180,6 +300,40 @@ pub fn is_alive(pid: u32) -> bool {
 /// When this machine last started; `None` when this system can't say.
 pub fn booted_at() -> Option<std::time::SystemTime> {
     boot_second().map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
+}
+
+/// Names this start of the machine, which a change of its clock leaves as it is; `None` when this
+/// system can't say.
+#[cfg(target_os = "macos")]
+pub fn boot_session_id() -> Option<String> {
+    let mut bytes = [0u8; 37];
+    let mut len = bytes.len();
+    // SAFETY: the name is NUL-terminated and the kernel writes at most `len` live bytes.
+    #[allow(unsafe_code)]
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 || len != bytes.len() || bytes[36] != 0 {
+        return None;
+    }
+    String::from_utf8(bytes[..36].to_vec()).ok()
+}
+
+#[cfg(target_os = "linux")]
+pub fn boot_session_id() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_string())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn boot_session_id() -> Option<String> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -613,7 +767,7 @@ mod tests {
         std::process::exit(LOOKED);
     }
 
-    /// Jobs saved before macOS was asked without `ps` keep the token `ps` gave them.
+    /// The kernel reports the same liveness as ps, without using ps's local-time identity.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_kernel_says_what_ps_says() {
@@ -621,17 +775,117 @@ mod tests {
         while !exited(&mut ended).unwrap() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        for (pid, zombie) in [(std::process::id(), false), (1, false), (ended.id(), true)] {
+        for (pid, zombie) in [(std::process::id(), false), (ended.id(), true)] {
             let ps = std::process::Command::new("/bin/ps")
                 .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
                 .output()
                 .unwrap();
             let ps = parse_ps(&String::from_utf8_lossy(&ps.stdout)).unwrap();
             assert_eq!(ps.zombie, zombie);
-            assert_eq!(inspect(pid).unwrap(), Some(ps));
+            let native = inspect(pid).unwrap().unwrap();
+            assert_eq!(native.zombie, ps.zombie);
+            assert!(native.start_unix_us.is_some());
+            assert_eq!(inspect(pid).unwrap(), Some(native));
         }
         ended.wait().unwrap();
         assert_eq!(inspect(ended.id()).unwrap(), None);
+    }
+
+    #[test]
+    fn process_identity_requires_native_evidence_for_a_legacy_mac_record() {
+        let process = ProcInfo {
+            start_token: 42,
+            start_unix_us: Some(1_798_500_000_123_456),
+            zombie: false,
+        };
+        assert_eq!(
+            process.matches_start(0, process.start_unix_us, u64::MAX),
+            Some(true)
+        );
+        assert_eq!(process.matches_start(0, Some(1), u64::MAX), Some(false));
+        assert_eq!(process.saved_token(), 0);
+        assert_eq!(process.matches_start(0, None, u64::MAX), None);
+        assert_eq!(
+            process.matches_start(42, None, u64::MAX),
+            if cfg!(target_os = "macos") {
+                None
+            } else {
+                Some(true)
+            },
+        );
+        let unknown = ProcInfo {
+            start_unix_us: None,
+            ..process
+        };
+        assert_eq!(unknown.matches_start(42, Some(42), u64::MAX), None);
+    }
+
+    #[test]
+    fn process_identity_from_when_something_was_written_leaves_a_close_call_open() {
+        let start = 1_798_500_000_000_000;
+        let process = ProcInfo {
+            start_token: 42,
+            start_unix_us: Some(start),
+            zombie: false,
+        };
+        for (written, later) in [
+            (start - CLOSE_CALL_US - 1, true),
+            (start - CLOSE_CALL_US, false),
+            (start, false),
+            (start + 100 * CLOSE_CALL_US, false),
+        ] {
+            assert_eq!(process.started_after(written), later, "{written}");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_identity_knows_when_a_process_started_and_which_start_of_the_machine_this_is() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_micros() as u64;
+        let process = inspect(child.id()).unwrap().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // Linux gives the machine's start in whole seconds.
+        assert!(process.started_us().unwrap().abs_diff(now) < 10_000_000);
+        assert_eq!(boot_session_id().unwrap().len(), 36);
+        assert_eq!(boot_session_id(), boot_session_id());
+    }
+
+    #[test]
+    fn process_identity_reads_only_the_complete_last_mac_argument() {
+        let pack = |argc: i32, text: &[u8]| {
+            let mut bytes = argc.to_ne_bytes().to_vec();
+            bytes.extend_from_slice(text);
+            bytes
+        };
+        let args = pack(3, b"/bin/sh\0\0\0sh\0command\0/job/exit\0PRIVATE=value\0");
+        assert_eq!(last_mac_argument(&args), Some(b"/job/exit".as_slice()));
+        for last in [
+            b"/other/exit".as_slice(),
+            b"/job/exit/suffix",
+            b"prefix/job/exit",
+        ] {
+            let mut text = b"/bin/sh\0sh\0/job/exit\0".to_vec();
+            text.extend_from_slice(last);
+            text.push(0);
+            assert_ne!(
+                last_mac_argument(&pack(3, &text)),
+                Some(b"/job/exit".as_slice())
+            );
+        }
+        for bytes in [
+            vec![],
+            pack(0, b"/bin/sh\0sh\0"),
+            pack(-1, b"/bin/sh\0sh\0"),
+            pack(2, b"/bin/sh\0sh\0truncated"),
+            pack(3, b"/bin/sh\0sh\0last\0"),
+        ] {
+            assert_eq!(last_mac_argument(&bytes), None);
+        }
     }
 
     const SHM: &str = "08:01:131";

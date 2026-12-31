@@ -182,23 +182,95 @@ pub fn try_kill_tree(pid: u32, container: Option<&ContainerHandle>) -> std::io::
     Ok(stopped)
 }
 
+/// How long a container runtime gets to answer.
+// 10s: agent slugger-mini 2026-12-30, ouroboros#4820, an answer takes about a second, and a
+// runtime that is stuck must not hold up the daemon's start; guess
+pub(crate) const RUNTIME_WAIT: Duration = Duration::from_secs(10);
+
+/// Asks the runtime to end the container, without finding out whether it did.
 pub(crate) fn remove_container(c: &ContainerHandle) {
-    let _ = try_remove_container(c);
+    remove_container_by(c, Instant::now() + RUNTIME_WAIT);
 }
 
-fn try_remove_container(c: &ContainerHandle) -> std::io::Result<()> {
-    let status = Command::new(c.runtime.binary())
-        .args(["rm", "-f", &c.name])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if status.success() {
+/// Ends the container, or says that it may still run.
+pub fn try_remove_container(c: &ContainerHandle) -> std::io::Result<()> {
+    let ended = remove_container_by(c, Instant::now() + RUNTIME_WAIT);
+    // Some runtimes call it a failure when there is no such container.
+    if ended.is_some_and(|status| status.success()) || container_running(c) == Some(false) {
         Ok(())
     } else {
-        Err(std::io::Error::other(format!(
-            "container removal returned {status}"
-        )))
+        Err(std::io::Error::other("its container may still be running"))
     }
+}
+
+/// How the runtime's own command ended, or `None` when it didn't start or answer in time.
+pub(crate) fn remove_container_by(
+    c: &ContainerHandle,
+    deadline: Instant,
+) -> Option<std::process::ExitStatus> {
+    let child = Command::new(c.runtime.binary())
+        .args(["rm", "-f", &c.name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    ended_by(child, deadline)
+}
+
+/// How `child` ended, or `None` when it hadn't by `deadline`, and is killed. One stuck in the system
+/// may not end even then, so another thread waits for that.
+fn ended_by(mut child: Child, deadline: Instant) -> Option<std::process::ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    std::thread::spawn(move || child.wait());
+    None
+}
+
+/// Whether the container still runs, or `None` when its runtime can't say: it isn't installed, it
+/// isn't up, or it doesn't answer in time.
+pub fn container_running(c: &ContainerHandle) -> Option<bool> {
+    container_running_by(c, Instant::now() + RUNTIME_WAIT)
+}
+
+pub(crate) fn container_running_by(c: &ContainerHandle, deadline: Instant) -> Option<bool> {
+    let mut list = Command::new(c.runtime.binary());
+    list.args(["ps", "--format", "{{.Names}}"]);
+    listed(&mut list, &c.name, deadline)
+}
+
+fn listed(list: &mut Command, name: &str, deadline: Instant) -> Option<bool> {
+    let mut child = list
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tell, told) = std::sync::mpsc::channel();
+    // Read on its own thread, so neither a long list nor a stuck runtime can block this one.
+    std::thread::spawn(move || {
+        let mut names = String::new();
+        let read = out.read_to_string(&mut names);
+        let _ = tell.send(read.map(|_| names));
+    });
+    let names = told.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    let ended = ended_by(child, deadline)?;
+    let names = names.ok()?.ok()?;
+    ended.success().then(|| {
+        names
+            .lines()
+            .flat_map(|l| l.split(','))
+            .any(|n| n.trim() == name)
+    })
 }
 
 pub(crate) fn start(command: &mut Command) -> std::io::Result<Child> {
@@ -365,6 +437,27 @@ pub fn spawn_detached(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_container_is_gone_only_when_its_runtime_says_so() {
+        let ask = |script: &str, wait| {
+            let mut list = Command::new("/bin/sh");
+            list.args(["-c", script]);
+            let deadline = Instant::now() + Duration::from_millis(wait);
+            listed(&mut list, "ouro-a", deadline)
+        };
+        assert_eq!(ask("printf 'ouro-ab\nouro-a\n'", 60_000), Some(true));
+        assert_eq!(ask("echo ouro-ab", 60_000), Some(false));
+        assert_eq!(ask("true", 60_000), Some(false));
+        assert_eq!(ask("echo ouro-ab; exit 1", 60_000), None);
+        let asked = Instant::now();
+        assert_eq!(ask("exec sleep 60", 50), None);
+        // It has given its whole answer, but never ends.
+        assert_eq!(ask("echo ouro-a; exec sleep 60 >&-", 1_000), None);
+        assert!(asked.elapsed() < Duration::from_secs(30));
+        let mut missing = Command::new("/no/such/runtime");
+        assert_eq!(listed(&mut missing, "ouro-a", Instant::now()), None);
+    }
 
     fn worker(script: &str, turn: &CancelToken, timeout_ms: u64) -> RunOutput {
         #[cfg(target_os = "macos")]
