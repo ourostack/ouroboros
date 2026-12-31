@@ -209,6 +209,26 @@ impl MailReceipts {
         Ok(())
     }
 
+    fn clear_sending(&self, key: &str) -> io::Result<()> {
+        let mut entries = lock(&self.entries);
+        let mut next = entries.clone();
+        let Some(index) = next
+            .iter()
+            .position(|(saved, state)| saved == key && matches!(state, MailReceiptState::Sending))
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "mail send has no in-progress receipt",
+            ));
+        };
+        next.remove(index);
+        if let Some(file) = &self.file {
+            file.save(&SavedMailReceipts(next.clone()))?;
+        }
+        *entries = next;
+        Ok(())
+    }
+
     fn trim(entries: &mut Vec<(String, MailReceiptState)>) {
         while entries
             .iter()
@@ -419,8 +439,20 @@ impl SenseHandler for MailHandler {
                 self.health.record_send_ok(now_ms());
                 id
             }
-            Err(_) => {
+            Err(e) => {
                 self.health.record_send_failure(now_ms());
+                if e.code == code::TERMINAL {
+                    if let Err(clear_error) = self.receipts.clear_sending(&p.idempotency_key) {
+                        return Err(RpcError::new(
+                            code::TERMINAL,
+                            format!(
+                                "{} (could not clear the in-progress receipt: {clear_error})",
+                                e.message
+                            ),
+                        ));
+                    }
+                    return Err(e);
+                }
                 return Err(mail_send_unconfirmed(
                     "the mail command did not confirm whether it sent the email",
                 ));
