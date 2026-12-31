@@ -5908,12 +5908,11 @@ fn picture_id(handle: &str) -> String {
     format!("{:x}", Sha256::digest(handle))
 }
 
-/// Which `pictures` (newest first) to leave out, one set a try, ending with all of them. The
-/// first try the provider accepts is the step's reply, so none is paid for or told and then dropped.
-fn picture_omissions(pictures: &[String]) -> Vec<Vec<&str>> {
-    // 8: tooling drain 2026-12-27, covers every subset of three pictures without an unbounded search; guess.
-    const MAX_PICTURE_RETRIES: usize = 8;
-    let all: Vec<&str> = pictures.iter().map(String::as_str).collect();
+// 8: tooling drain 2026-12-27, covers every subset of three pictures without an unbounded search; guess.
+const MAX_PICTURE_RETRIES: usize = 8;
+
+/// The smallest sets of `all` to leave out, each after every smaller part of it.
+fn small_omissions<'a>(all: &[&'a str]) -> Vec<Vec<&'a str>> {
     // More than eight go out in groups of neighbours.
     let groups: Vec<&[&str]> = all
         .chunks(all.len().div_ceil(MAX_PICTURE_RETRIES).max(1))
@@ -5932,11 +5931,17 @@ fn picture_omissions(pictures: &[String]) -> Vec<Vec<&str>> {
         }
         next += 1;
     }
-    let mut omitted: Vec<Vec<&str>> = sets
-        .into_iter()
+    sets.into_iter()
         .skip(1)
         .map(|set| set.into_iter().flat_map(|i| groups[i].to_vec()).collect())
-        .collect();
+        .collect()
+}
+
+/// Which `pictures` (newest first) to leave out, one set a try, ending with all of them. The
+/// first try the provider accepts is the step's reply, so none is paid for or told and then dropped.
+fn picture_omissions(pictures: &[String]) -> Vec<Vec<&str>> {
+    let all: Vec<&str> = pictures.iter().map(String::as_str).collect();
+    let mut omitted = small_omissions(&all);
     // Several are bad: keep only the newest half, then the newest quarter, down to the words alone.
     let mut kept = all.len();
     while kept > 0 {
@@ -5974,12 +5979,13 @@ fn retry_invalid_request(
         .map(id)
         .filter(|id| seen.insert(id.clone()))
         .collect();
-    // One held back for size wasn't in the refused request, so it is no suspect. It stays out of
-    // every try, because it could be damaged too, and may go out in a later step.
+    // One held back for size wasn't in the refused request, so it is no suspect.
     let held_back: HashSet<_> = (model.held_back_pictures(request).into_iter())
         .map(id)
         .collect();
     let any = !pictures.is_empty();
+    let mut waiting = pictures.clone();
+    waiting.retain(|id| held_back.contains(id));
     pictures.retain(|id| !held_back.contains(id));
     if !any || why.contains("does not support image input") {
         let stream = send(&request.repaired())?;
@@ -5993,16 +5999,35 @@ fn retry_invalid_request(
             other => return other,
         }
     }
-    let mut tries = picture_omissions(&pictures);
-    if tries.is_empty() {
-        tries.push(Vec::new());
+    // Leaving a suspect out can make room for one held back, which could be damaged too. A few are
+    // tried together. Each set follows the same one without its held-back picture, so the provider
+    // has refused that one by the time it is left out.
+    let few = !waiting.is_empty() && pictures.len() + waiting.len() <= MAX_PICTURE_RETRIES;
+    let together: Vec<&str> = (pictures.iter().chain(&waiting))
+        .map(String::as_str)
+        .filter(|_| few)
+        .collect();
+    let mut tries: Vec<_> = small_omissions(&together)
+        .into_iter()
+        .filter(|set| set.iter().any(|id| !held_back.contains(*id)))
+        .map(|set| (set, false))
+        .collect();
+    // Then every one held back stays out, and may go out in a later step.
+    tries.extend(
+        picture_omissions(&pictures)
+            .into_iter()
+            .map(|set| (set, true)),
+    );
+    if pictures.is_empty() {
+        tries.push((Vec::new(), true));
     }
-    for omitted in tries {
-        let last = omitted.len() == pictures.len();
+    let count = tries.len();
+    for (i, (omitted, hold_back)) in tries.into_iter().enumerate() {
+        let last = i + 1 == count;
         let mut candidate = repaired.clone();
         candidate.omit_pictures(|handle| {
             let id = ids.get(handle)?;
-            if held_back.contains(id) {
+            if hold_back && held_back.contains(id) {
                 Some("newer pictures needed the room")
             } else {
                 // The last try is words alone, without even those no provider takes.
