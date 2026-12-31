@@ -1060,8 +1060,41 @@ impl ScheduleTools {
                     .into(),
             );
         }
+        let requested_status = changes
+            .iter()
+            .find(|(key, _)| *key == "status")
+            .map(|(_, status)| status.clone());
         let _habit_write = writing_habits();
-        let text = std::fs::read_to_string(&path)
+        if made_for_another {
+            sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
+            let here = self
+                .store
+                .get_record(KIND_HABITS, id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("no habit `{id}` on this machine"))?;
+            // An older copy doesn't say which habit it means.
+            if let Some(origin) = input.get(HABIT_ORIGIN)
+                && here.body["frontmatter"][HABIT_ORIGIN].as_str() != origin.as_str()
+            {
+                return Err(format!(
+                    "`{id}` is another habit on this machine, made separately, so it was left as it is"
+                ));
+            }
+            if requested_status.as_deref() == Some("cancelled") {
+                let revision = text(input, HABIT_STATUS_REVISION)
+                    .filter(|revision| status_revision_parts(revision).is_some())
+                    .ok_or_else(|| {
+                        format!("forwarded habit status has no valid `{HABIT_STATUS_REVISION}`")
+                    })?;
+                habit_cancels::cancel_record(&self.store, here, revision)
+                    .map_err(|e| e.to_string())?;
+                if let Some(hook) = &self.on_arc_write {
+                    hook();
+                }
+                return Ok(json!({"id": id, "status": "cancelled"}).to_string());
+            }
+        }
+        let file = std::fs::read_to_string(&path)
             .ok()
             .or_else(|| write_out_builtin_habit(&self.store, id, &path))
             .ok_or_else(|| {
@@ -1077,10 +1110,6 @@ impl ScheduleTools {
                     known.join(", ")
                 )
             })?;
-        let requested_status = changes
-            .iter()
-            .find(|(key, _)| *key == "status")
-            .map(|(_, status)| status.clone());
         let mut status_revision_to_send = None;
         if requested_status.is_some() {
             let synced = sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
@@ -1089,21 +1118,10 @@ impl ScheduleTools {
             {
                 hook();
             }
-            let here = self
+            let current_status = self
                 .store
                 .get_record(KIND_HABITS, id)
-                .map_err(|e| e.to_string())?;
-            // An older copy doesn't say which habit it means.
-            if made_for_another
-                && let Some(origin) = input.get(HABIT_ORIGIN)
-                && let Some(here) = &here
-                && here.body["frontmatter"][HABIT_ORIGIN].as_str() != origin.as_str()
-            {
-                return Err(format!(
-                    "`{id}` is another habit on this machine, made separately, so it was left as it is"
-                ));
-            }
-            let current_status = here
+                .map_err(|e| e.to_string())?
                 .as_ref()
                 .map(|rec| extract_habit_status(&rec.body).to_string())
                 .unwrap_or_else(|| "active".into());
@@ -1113,7 +1131,7 @@ impl ScheduleTools {
                     "habit `{id}` is cancelled and cannot be resumed; create a new habit instead"
                 ));
             }
-            let current_revision = habit_status_revision(&text);
+            let current_revision = habit_status_revision(&file);
             if current_revision.is_some_and(|revision| status_revision_parts(revision).is_none()) {
                 return Err(format!(
                     "habits/{id}.md has an invalid `{HABIT_STATUS_REVISION}`; remove that frontmatter field and retry"
@@ -1133,9 +1151,7 @@ impl ScheduleTools {
                         "forwarded habit status has an invalid `{HABIT_STATUS_REVISION}`"
                     ));
                 }
-                let newly_cancelled = requested_status.as_deref() == Some("cancelled")
-                    && !current_status.eq_ignore_ascii_case("cancelled");
-                if !newly_cancelled && !status_revision_is_newer(revision, current_revision) {
+                if !status_revision_is_newer(revision, current_revision) {
                     sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
                     if let Some(hook) = &self.on_arc_write {
                         hook();
@@ -1185,7 +1201,7 @@ impl ScheduleTools {
             changes.push((HABIT_STATUS_REVISION, revision.clone()));
             status_revision_to_send = Some(revision);
         }
-        let updated = set_frontmatter(&text, &changes)
+        let updated = set_frontmatter(&file, &changes)
             .ok_or_else(|| format!("habits/{id}.md has no `---` frontmatter to change"))?;
         std::fs::write(&path, updated).map_err(|e| format!("cannot write habits/{id}.md: {e}"))?;
         sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
@@ -1323,6 +1339,7 @@ impl ScheduleTools {
         // Habit files are read before a turn, so what this turn wrote in one isn't known yet.
         if let Some(root) = &self.bundle_root {
             let read = sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
+            habit_cancels::keep(&self.store).map_err(|e| e.to_string())?;
             if read.inserted + read.updated > 0
                 && let Some(hook) = &self.on_arc_write
             {

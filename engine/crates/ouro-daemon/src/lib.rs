@@ -3070,6 +3070,10 @@ impl Daemon {
             Ok(receipt) => receipt,
             Err(e) => return failed(e),
         };
+        let kept = heart::copies::habit_cancels::keep(store).unwrap_or_else(|e| {
+            failed(e);
+            0
+        });
         let retired = heart::scheduler::retire_removed_habits(store, &habits, &receipt.skipped)
             .unwrap_or_else(|e| {
                 failed(e);
@@ -3083,7 +3087,7 @@ impl Daemon {
                     .attr("reason", habit.reason),
             );
         }
-        if receipt.inserted + receipt.updated > 0 || !retired.is_empty() {
+        if receipt.inserted + receipt.updated + kept > 0 || !retired.is_empty() {
             state.exporter.mark_dirty();
         }
     }

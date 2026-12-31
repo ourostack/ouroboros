@@ -74,6 +74,49 @@ pub(crate) fn know(store: &ArcStore, habit: &Record) -> ouro_arc::Result<()> {
     HabitCancel::of(habit).map_or(Ok(()), |cancel| cancel.know(store))
 }
 
+/// Cancels `habit` as another copy asked, and says whether it still ran. Only this copy's record
+/// changes: its file may be deleted or replaced by now where it was cancelled, and a change here
+/// would then hold up the bundle's sync.
+pub(crate) fn cancel_record(
+    store: &ArcStore,
+    habit: Record,
+    revision: &str,
+) -> ouro_arc::Result<bool> {
+    let ran = !habit_cancelled(extract_habit_status(&habit.body));
+    if ran {
+        let mut body = habit.body;
+        body["status"] = json!("cancelled");
+        body["frontmatter"]["status"] = json!("cancelled");
+        body["frontmatter"][HABIT_STATUS_REVISION] = json!(revision);
+        store.cas_update(KIND_HABITS, &habit.id, habit.generation, &body)?;
+    }
+    if let Some(cancelled) = store.get_record(KIND_HABITS, &habit.id)? {
+        know(store, &cancelled)?;
+    }
+    Ok(ran)
+}
+
+/// Cancels again each habit whose file came back after this copy knew it was cancelled, such as
+/// from a copy that changed the file before it heard. Says how many.
+pub(crate) fn keep(store: &ArcStore) -> ouro_arc::Result<u64> {
+    let _writing = writing_habits();
+    let mut kept = 0;
+    for known in store.list(KIND)? {
+        let Ok(cancel) = serde_json::from_value::<HabitCancel>(known.body) else {
+            continue;
+        };
+        // Without an `id`, what is there now may be a later habit.
+        if cancel.names_one_habit()
+            && let Some(habit) = store.get_record(KIND_HABITS, &cancel.id)?
+            && cancel.is_for(&habit)
+            && cancel_record(store, habit, &cancel.revision)?
+        {
+            kept += 1;
+        }
+    }
+    Ok(kept)
+}
+
 /// The cancels of habits still here, and of those deleted since: for less long when a later habit
 /// could be taken for the one cancelled.
 pub(super) fn said(store: &ArcStore, now_ms: u64) -> ouro_arc::Result<Vec<HabitCancel>> {
@@ -104,9 +147,7 @@ pub(super) fn said(store: &ArcStore, now_ms: u64) -> ouro_arc::Result<Vec<HabitC
 }
 
 impl Copies {
-    /// Cancels here each habit that the other copies' `notes` say was cancelled. Only this copy's
-    /// record changes: its file may be deleted or replaced by now where it was cancelled, and a
-    /// change here would then hold up the bundle's sync.
+    /// Cancels here each habit that the other copies' `notes` say was cancelled.
     pub(super) fn learn_habit_cancels(&self, notes: &[Note]) -> ouro_arc::Result<()> {
         let mut new: Vec<&HabitCancel> = Vec::new();
         for note in notes.iter().filter(|n| n.machine != self.place.machine) {
@@ -138,13 +179,7 @@ impl Copies {
         let Some(habit) = habit.filter(|h| cancel.is_for(h)) else {
             return Ok(());
         };
-        if !habit_cancelled(extract_habit_status(&habit.body)) {
-            let mut body = habit.body;
-            body["status"] = json!("cancelled");
-            body["frontmatter"]["status"] = json!("cancelled");
-            body["frontmatter"][HABIT_STATUS_REVISION] = json!(cancel.revision);
-            self.store
-                .cas_update(KIND_HABITS, &cancel.id, habit.generation, &body)?;
+        if cancel_record(&self.store, habit, &cancel.revision)? {
             self.log.emit(
                 TelemetryEvent::new(
                     "copies",

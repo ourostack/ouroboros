@@ -914,6 +914,35 @@ fn cancelling_a_habit_leaves_another_of_its_name_on_a_connected_copy_alone() {
     assert_eq!(up.map(pulse_status), ["cancelled", "active"]);
 }
 
+/// The file of a cancelled habit can come back from a copy that changed it before it heard.
+#[cfg(unix)]
+#[test]
+fn a_cancelled_habit_stays_cancelled_when_its_file_comes_back() {
+    let w = World::new();
+    let origin = r#"{"kind":"self","id":"0123456789abcdef"}"#;
+    let text =
+        format!("---\ntitle: Pulse\ninterval: 1h\nhabit_origin: {origin}\n---\nTake the pulse.\n");
+    let file = |machine: &str| w.root(machine).join("habits/pulse.md");
+    for machine in ["mini", "studio"] {
+        std::fs::write(file(machine), &text).unwrap();
+    }
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    let done = pulse_becomes("cancelled", &first, &up).unwrap();
+    assert_eq!(done["also_on"], json!(["studio"]), "{done}");
+    // The bundle's sync carries the change; made on both, it could clash with a deletion.
+    assert_eq!(std::fs::read_to_string(file("studio")).unwrap(), text);
+
+    std::fs::remove_file(file("mini")).unwrap();
+    w.pass(2 * MINUTE, &up);
+    std::fs::write(file("mini"), &text).unwrap();
+    let ran = first.asked("Take the pulse");
+    w.pass(2 * 60 * MINUTE, &up);
+    assert_eq!(up.map(pulse_status), ["cancelled", "cancelled"]);
+    assert_eq!(first.asked("Take the pulse"), ran);
+}
+
 /// A run at work when its habit is cancelled finishes, and is the last on any copy.
 #[cfg(unix)]
 #[test]
