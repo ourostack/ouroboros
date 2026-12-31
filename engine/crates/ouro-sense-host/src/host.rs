@@ -1773,8 +1773,7 @@ impl Host {
         let read = (mailbox.steers.len()).saturating_sub(mailbox.token.steering_len());
         for job in mailbox.steers.drain(..read).flatten() {
             if job.is_handed() {
-                let (store, now) = (&self.inner.store, self.now());
-                let _ = store.join_turn(&conv.turn.key, &job.key, now);
+                self.reads(&conv.turn.key, &job.key);
             }
             conv.turn.absorbed.push(job);
         }
@@ -1812,7 +1811,7 @@ impl Host {
             new.collect::<Vec<String>>()
         });
         for key in read.into_iter().flatten() {
-            let _ = self.inner.store.join_turn(turn_key, &key, self.now());
+            self.reads(turn_key, &key);
         }
         self.on_turn(turn_key, Turn::tell_read);
     }
@@ -2899,7 +2898,7 @@ impl Host {
         let mut addressed = false;
         for next in burst {
             // A replay gathers them again, for the turn's saved steps may already hold them all.
-            let _ = self.inner.store.join_turn(&job.key, &next.key, self.now());
+            self.reads(&job.key, &next.key);
             let (into, from) = (&mut job.params, next.params);
             let heading = heading(&from);
             addressed |= heading.as_deref().is_some_and(gives_address);
@@ -3124,6 +3123,13 @@ impl Host {
         if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
             conv.turn.attempt = Some(attempt);
         }
+        // What can't be read counts as unseen: asking about a message twice is better than never.
+        let goes_on = || {
+            let session = session_of(ck, &job.params);
+            self.inner.runner.goes_on(&session, &job.key)
+        };
+        let afresh = attempt == 1 || !goes_on().unwrap_or(true);
+        let owed = self.note_unshown(&job.params, &job.key, afresh);
         #[cfg(not(windows))]
         let Some(link) = lock(&self.inner.links).get(&job.sense_id).cloned() else {
             // The plugin is gone; the turn stays incomplete and replays when it returns.
@@ -3193,6 +3199,8 @@ impl Host {
             session_id: session_of(ck, p),
             sender,
             attempt,
+            afresh,
+            owed,
             sent: 0,
             notices: 0,
             asked: String::new(),
@@ -3227,15 +3235,6 @@ impl Host {
             || (finished && store.complete_turn(&job.key).is_ok())
             || (job.sense_id == "voice"
                 && matches!(store.turn_attempt(&job.key), Ok(Some(t)) if t.status == TurnStatus::Completed));
-        let answered =
-            ctx.wrote || (ctx.sent > 0 && !self.in_doubt(&answer_key(&job.key, ctx.sent)));
-        if finished
-            && !ctx.recovering
-            && answered
-            && let Err(e) = store.clear_unanswered(ouro_arc::answers(&job.key))
-        {
-            self.alert("owed_replay_failed", &job.key, &e.to_string());
-        }
         if owed::is_owed_replay(&job.key) {
             // Whatever came of it, an older message it leaves owed has its own try to come.
             self.look_for_owed(
@@ -3352,21 +3351,14 @@ impl Host {
                 // Answered since it was queued.
                 return true;
             }
-            if !self.protect_unshown(&owed) {
-                return false;
+            if ctx.afresh {
+                self.note_shown(&ctx.job.key, &owed);
             }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
             let brief = self.take_notes(ctx, &ck, &owed)
                 + &self.owed_replay_brief(&owed, self.tried_here(&ctx.job.key));
             let session_id = ctx.session_id.clone();
             let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
-            if finished
-                && !ctx.recovering
-                && (ctx.wrote
-                    || (ctx.sent > 0 && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent))))
-            {
-                self.clear_quoted(&owed);
-            }
             if finished && !ctx.recovering && ctx.rested {
                 // Shown them, it chose silence. One that goes on from saved steps may have been
                 // shown only its own.
@@ -3532,11 +3524,11 @@ impl Host {
             text.push('\n');
             text.push_str(note);
         }
-        let owed = self.owed_here(p, &ctx.job.key);
+        let owed = std::mem::take(&mut ctx.owed);
         text.insert_str(0, &self.take_notes(ctx, &ck, &owed));
         if !owed.is_empty() {
-            if !self.protect_unshown(&owed) {
-                return false;
+            if ctx.afresh {
+                self.note_shown(&ctx.job.key, &owed);
             }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
             ctx.preface = Some(self.owed_preface(&owed));
@@ -3544,14 +3536,7 @@ impl Host {
         let session_id = ctx.session_id.clone();
         let pictures = ctx.job.read().filter_map(|file| file.picture.as_ref());
         let pictures = pictures.map(|(staged, _)| staged.clone()).collect();
-        let finished = self.run_model(ctx, &ck, &session_id, text, pictures);
-        if finished
-            && !ctx.recovering
-            && (ctx.wrote || (ctx.sent > 0 && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent))))
-        {
-            self.clear_quoted(&owed);
-        }
-        finished
+        self.run_model(ctx, &ck, &session_id, text, pictures)
     }
 
     /// The group `job` was sent in, if it was one.
@@ -4203,17 +4188,16 @@ impl Host {
 
     fn recover(&self, ctx: &mut Ctx<'_>, detail: &str, streak: u32) {
         let p = &ctx.job.params;
+        self.note_unshown(p, &ctx.job.key, true);
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
-        if !self.protect_unshown(&earlier) {
-            return;
-        }
         let mut shown: Vec<String> = owed::quoted(&earlier)
             .iter()
             .map(|m| m.inbound_key.clone())
             .collect();
         shown.push(ctx.job.key.clone());
+        self.note_shown(&ctx.job.key, &earlier);
         let earlier_quote = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
         let (asked, later) = self.recovery_messages(ctx, &ck, asked);
         // Side words about the first of the messages the turn took in say nothing of the rest.
@@ -4261,21 +4245,12 @@ impl Host {
                 self.settle_read(&ck, &ctx.job.key, false);
                 return;
             }
-            self.clear_quoted(&earlier);
             if recovery_quote_is_whole(&asked) {
                 self.settle_owed(&ctx.job.key);
-            } else if let Err(e) = self
-                .inner
-                .store
-                .mark_unanswered(ouro_arc::answers(&ctx.job.key), self.now())
-            {
-                self.alert("owed_replay_failed", &ctx.job.key, &e.to_string());
             }
             for (key, _, read) in &later {
                 if recovery_quote_is_whole(read) {
                     self.settle_owed(key);
-                } else if let Err(e) = self.inner.store.mark_unanswered(key, self.now()) {
-                    self.alert("owed_replay_failed", key, &e.to_string());
                 }
             }
         } else if finished && !ctx.recovery_failed && ctx.sent == 0 && ctx.rested {
@@ -4319,12 +4294,6 @@ impl Host {
 
     fn settle_owed(&self, key: &str) {
         if let Err(e) = self.inner.store.settle_owed(key, self.now()) {
-            self.emit(
-                "owed_settle_failed",
-                Level::Warn,
-                &[("key", json!(key)), ("error", json!(e.to_string()))],
-            );
-        } else if let Err(e) = self.inner.store.clear_unanswered(ouro_arc::answers(key)) {
             self.emit(
                 "owed_settle_failed",
                 Level::Warn,
@@ -5478,10 +5447,7 @@ impl Host {
                 let _ = self.inner.store.leave_turn(&unseen.turn_key, key);
             }
             for key in joined.into_iter().filter(|_| !failed) {
-                let _ = self
-                    .inner
-                    .store
-                    .join_turn(&unseen.turn_key, &key, self.now());
+                self.reads(&unseen.turn_key, &key);
             }
             self.report_unseen(&unseen);
         }
@@ -8261,6 +8227,10 @@ struct Ctx<'a> {
     session_id: String,
     sender: BoundSender,
     attempt: u32,
+    /// Whether it starts from its message; otherwise it goes on from steps it saved.
+    afresh: bool,
+    /// What the chat was owed as the turn started, its own message apart.
+    owed: Vec<OwedMessage>,
     /// Answer messages delivered so far (`out:` keys).
     sent: u32,
     /// Notices delivered so far in this attempt (`notice:` keys).

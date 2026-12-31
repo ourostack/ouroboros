@@ -507,6 +507,14 @@ impl TurnRunner for DaemonTurnRunner {
         self.daemon.leave_turn_behind(session);
     }
 
+    fn goes_on(&self, session: &str, key: &str) -> Result<bool, String> {
+        let history = self.daemon.load_history(session);
+        Ok(crate::resume::goes_on(
+            &history.map_err(|e| e.to_string())?,
+            key,
+        ))
+    }
+
     fn already_sent(&self, session: &str, key: &str, to: &ReplyTo) -> Result<bool, String> {
         let history = self
             .daemon

@@ -362,6 +362,8 @@ pub type LeftOut = (String, Vec<String>, bool);
 pub struct FnRunner {
     pub run: Box<RunFn>,
     pub resume: Box<ResumeFn>,
+    /// Whether its retried turns go on from saved steps.
+    pub goes_on: std::sync::atomic::AtomicBool,
     /// What the host recorded as friction.
     pub friction: Mutex<Vec<FrictionNote>>,
     pub left_out: Mutex<Vec<LeftOut>>,
@@ -382,6 +384,7 @@ impl FnRunner {
         Arc::new(Self {
             run: Box::new(run),
             resume: Box::new(|_| TurnReply::Silent),
+            goes_on: false.into(),
             friction: Mutex::default(),
             left_out: Mutex::default(),
             arrived: Mutex::default(),
@@ -393,6 +396,9 @@ impl FnRunner {
 }
 
 impl TurnRunner for FnRunner {
+    fn goes_on(&self, _: &str, _: &str) -> Result<bool, String> {
+        Ok(self.goes_on.load(std::sync::atomic::Ordering::SeqCst))
+    }
     fn already_sent(
         &self,
         _: &str,
