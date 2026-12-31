@@ -1404,6 +1404,8 @@ mod tests {
         let note = format!("imessage:imessage:relay:{sent}");
         came(&note, relayed(), NOW - 30 * MIN);
         arc.begin_turn(&note, 3, NOW - 30 * MIN).unwrap();
+        arc.save_side_effect_payload(sent, &json!({"conversation_id": "any;-;jordan"}))
+            .unwrap();
         reply(&arc, sent, NOW - 29 * MIN, true);
         arc.complete_turn(&note).unwrap();
         assert_eq!(
