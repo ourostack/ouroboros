@@ -808,7 +808,7 @@ mod tests {
         assert_eq!(side.unwrap(), ["m42", "m45"]);
 
         // An earlier one that still waited for its own next try wasn't put to the turn.
-        let unshown = unshown_flag("t1", "earlier");
+        let unshown = unshown_flag("t1", "before");
         store.set_flag(&unshown, true, 1_000).unwrap();
         assert_eq!(read().unwrap(), ["m42", "m44"]);
     }
