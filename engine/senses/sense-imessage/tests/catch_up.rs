@@ -795,14 +795,19 @@ fn serve(
 /// The next heartbeat with this `status` whose detail, if any, contains `says`. None may show the password.
 fn health(host: &MockHost, status: &str, says: &str) -> Value {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut seen: Vec<String> = Vec::new();
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
-        let frame = host
-            .recv_method(method::HEALTH, left)
-            .expect("health heartbeat");
+        let Some(frame) = host.recv_method(method::HEALTH, left) else {
+            panic!("no `{status}` heartbeat in 5 s, only: {seen:#?}");
+        };
         if let Frame::Notification { params, .. } = frame {
             let detail = params["detail"].as_str().unwrap_or_default();
             assert!(!detail.contains("bb-pass"), "{detail}");
+            let saw = format!("{} {detail}", params["status"]);
+            if seen.last() != Some(&saw) {
+                seen.push(saw);
+            }
             if params["status"] == status && detail.contains(says) {
                 return params;
             }

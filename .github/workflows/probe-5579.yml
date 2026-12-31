@@ -1,0 +1,31 @@
+name: probe-5579
+on:
+  push:
+    branches: [probe/5579-which-wait]
+permissions:
+  contents: read
+jobs:
+  often:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v6
+      - working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          BIN=$(cargo test --locked -p sense-imessage --no-run --message-format=json 2>/dev/null | jq -r 'select(.executable != null and (.target.kind|index("test"))) | .executable')
+          echo "$BIN"
+          cd senses/sense-imessage
+          end=$((SECONDS + 1500)); runs=0; bad=0
+          while [ $SECONDS -lt $end ]; do
+            for b in $BIN; do
+              "$b" --list 2>/dev/null | grep -q sense_reports_bluebubbles_down || continue
+              runs=$((runs + 1))
+              RUST_TEST_THREADS=12 "$b" > out.txt 2>&1 || { bad=$((bad + 1)); echo "== run $runs"; grep -A25 "panicked at" out.txt | head -60; }
+            done
+          done
+          echo "runs=$runs bad=$bad"
