@@ -16,6 +16,8 @@ name: rust-v2-release
 #   emits deterministic archives + SHA256SUMS.txt, attests SLSA build provenance, and
 #   publishes a GitHub Release. `release` needs every build, so a failing gate stops it.
 # - A manual run on another branch does all of that except publish.
+# - On a branch, binary_verification_only starts and packages all five targets without
+#   signing, notarization, service startup or publishing.
 # - Pull requests touching release packaging, Dockerfile.v2 or the lived-in gate: run a
 #   Linux packaging + lived-in gate + Dockerfile.v2 dry-run and the Windows startup check.
 
@@ -36,12 +38,17 @@ on:
       - "engine/Dockerfile.v2"
       - "engine/.dockerignore"
       - "engine/tools/package-release.py"
+      - "engine/tools/test_release_binaries.py"
       - "engine/tools/release_mac.py"
       - "engine/tools/Register-OuroStartup.ps1"
       - "engine/tools/lived-in/**"
       - ".github/workflows/rust-v2-release.yml"
   workflow_dispatch:
     inputs:
+      binary_verification_only:
+        description: Build, start and package every shipped program without signing, services or publishing (run on a branch)
+        type: boolean
+        default: false
       windows_startup_only:
         description: Check unattended Windows startup only, without signing, packaging or publishing
         type: boolean
@@ -54,6 +61,7 @@ on:
       - "engine/crates/ouro-core/release-binaries.txt"
       - "engine/.dockerignore"
       - "engine/tools/package-release.py"
+      - "engine/tools/test_release_binaries.py"
       - "engine/tools/release_mac.py"
       - "engine/tools/test_release_mac.py"
       - "engine/tools/Register-OuroStartup.ps1"
@@ -109,6 +117,9 @@ jobs:
       - name: Tests of what a release Mac takes
         run: python3 engine/tools/test_release_mac.py
 
+      - name: Release binary startup gate self-tests
+        run: python3 -B engine/tools/test_release_binaries.py
+
       - name: Lived-in gate self-tests
         run: python3 -m unittest discover -s engine/tools/lived-in
 
@@ -131,11 +142,8 @@ jobs:
             BUILD_ARGS+=(--bin "$b")
           done
           cargo build --release --locked "${BUILD_ARGS[@]}"
-          for b in "${BINS[@]}"; do
-            test -x "./target/release/$b"
-          done
-          ./target/release/ouro-v2 --version | tee "$RUNNER_TEMP/version.txt"
-          grep -qx "ouro-v2 v2-dryrun ($(git rev-parse HEAD))" "$RUNNER_TEMP/version.txt"
+          python3 tools/package-release.py verify-binaries \
+            --bin-dir target/release --version v2-dryrun --commit "$(git rev-parse HEAD)"
           ./target/release/ouro-v2 help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
 
       # A synthetic week in an agent's life against the release binaries just built;
@@ -251,11 +259,18 @@ jobs:
             ~/.cargo/git
             engine/target
           key: rust-v2-release-x86_64-pc-windows-msvc-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
-      - name: Build the Windows daemon and loopback sense
+      - name: Release binary startup gate self-tests
+        run: python -B engine/tools/test_release_binaries.py
+      - name: Build every shipped Windows program
         working-directory: engine
         env:
           OURO_V2_VERSION: v2-dryrun
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin ouro-v2 --bin sense-ahp
+        run: |
+          read -ra BINS < crates/ouro-core/release-binaries.txt
+          cargo build --release --locked --target x86_64-pc-windows-msvc "${BINS[@]/#/--bin=}"
+          python tools/package-release.py verify-binaries \
+            --bin-dir target/x86_64-pc-windows-msvc/release \
+            --version v2-dryrun --commit "$(git rev-parse HEAD)"
       - name: Verify unattended Windows startup
         run: python engine/tools/lived-in/windows_startup.py engine/target/x86_64-pc-windows-msvc/release
 
@@ -278,6 +293,10 @@ jobs:
       - name: Number this commit
         id: resolve
         run: |
+          if [ "${{ inputs.binary_verification_only }}" = true ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+            echo "::error::Binary verification only runs on a branch; it cannot publish main."
+            exit 1
+          fi
           python3 engine/tools/release_mac.py version | tee "$RUNNER_TEMP/version.txt"
           VERSION="$(sed -n 's/^version=//p' "$RUNNER_TEMP/version.txt")" RELEASED="$(sed -n 's/^released=//p' "$RUNNER_TEMP/version.txt")"
           PUBLISH=true
@@ -336,6 +355,9 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustup target add "${{ matrix.target }}"
 
+      - name: Release binary startup gate self-tests
+        run: python -B engine/tools/test_release_binaries.py
+
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -368,7 +390,8 @@ jobs:
           VERSION: ${{ needs.resolve-version.outputs.version }}
           PUBLISH: ${{ needs.resolve-version.outputs.publish }}
         run: |
-          read -ra BINS < crates/ouro-core/release-binaries.txt
+          python tools/package-release.py verify-binaries \
+            --bin-dir "target/$TARGET/release" --version "$VERSION" --commit "$(git rev-parse HEAD)"
           BIN="target/$TARGET/release/ouro-v2${{ matrix.ext }}"
           if [ "$PUBLISH" = true ]; then
             "./$BIN" --version --json | jq -e \
@@ -377,22 +400,16 @@ jobs:
               '.data | if .version == $tag and .commit == $commit and .main == $main and .on_main == true
                        then . else error("release identity or main ancestry mismatch: \(.)") end'
           fi
-          OUT=$("./$BIN" --version | tr -d '\r')
-          echo "Version output: $OUT"
-          test "$OUT" = "ouro-v2 $VERSION ($(git rev-parse HEAD))"
           "./$BIN" help --json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
-          for b in "${BINS[@]}"; do
-            test -f "target/$TARGET/release/${b}${{ matrix.ext }}"
-          done
 
       - name: Verify unattended Windows startup
-        if: matrix.target == 'x86_64-pc-windows-msvc'
+        if: matrix.target == 'x86_64-pc-windows-msvc' && !inputs.binary_verification_only
         run: python engine/tools/lived-in/windows_startup.py engine/target/${{ matrix.target }}/release
 
       # The release gate: a synthetic week in an agent's life against the exact binaries
       # about to be packaged. A failure fails this build, so `release` never publishes.
       - name: Lived-in release gate (strict)
-        if: matrix.lived_in
+        if: matrix.lived_in && !inputs.binary_verification_only
         run: |
           mkdir -p "$RUNNER_TEMP/lived-in"
           python3 engine/tools/lived-in/run_lived_in.py --mode strict \
@@ -436,7 +453,7 @@ jobs:
   # Both Mac builds, on one Mac. It asks for the Mac at once and picks the commit when it has it: see release_mac.py.
   build-macos:
     name: build (macOS)
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !inputs.windows_startup_only
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !inputs.windows_startup_only && (!inputs.binary_verification_only || github.ref != 'refs/heads/main')
     runs-on: macos-15
     # Both builds, signing and the gate took about 21 minutes on 30 December 2026; 60 leaves room for an empty cache.
     timeout-minutes: 60
@@ -504,6 +521,10 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
+      - name: Release binary startup gate self-tests
+        if: steps.take.outputs.commit
+        run: python3 -B engine/tools/test_release_binaries.py
+
       - name: Cache cargo
         if: steps.take.outputs.commit
         uses: actions/cache@v4
@@ -537,7 +558,7 @@ jobs:
       # answers for them, so it gets them, and by Apple's documentation those for location and for
       # controlling other apps, which weren't seen refused.
       - name: Sign with the Developer ID
-        if: steps.take.outputs.commit
+        if: steps.take.outputs.commit && !inputs.binary_verification_only
         working-directory: engine/target
         env:
           CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_BASE64 }}
@@ -578,7 +599,7 @@ jobs:
       # does an Apple that won't sign us in, can't be reached in three tries, or hangs on an upload.
       # Nothing asks again about a release that went on; the next one's own answer should show it.
       - name: Notarize with Apple
-        if: steps.take.outputs.commit
+        if: steps.take.outputs.commit && !inputs.binary_verification_only
         timeout-minutes: 15 # a guess, 2026-12-27, by the same agent as the wait below: 31 s was usual
         working-directory: engine/target
         env:
@@ -624,7 +645,10 @@ jobs:
           VERSION: ${{ steps.take.outputs.version }}
           PUBLISH: ${{ steps.take.outputs.publish }}
         run: |
-          read -ra BINS < ../crates/ouro-core/release-binaries.txt
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            python ../tools/package-release.py verify-binaries \
+              --bin-dir "$t/release" --version "$VERSION" --commit "$(git rev-parse HEAD)"
+          done
           BIN=aarch64-apple-darwin/release/ouro-v2
           if [ "$PUBLISH" = true ]; then
             "./$BIN" --version --json | jq -e \
@@ -633,18 +657,11 @@ jobs:
               '.data | if .version == $tag and .commit == $commit and .main == $main and .on_main == true
                        then . else error("release identity or main ancestry mismatch: \(.)") end'
           fi
-          OUT=$("./$BIN" --version)
-          echo "Version output: $OUT"
-          test "$OUT" = "ouro-v2 $VERSION ($(git rev-parse HEAD))"
           "./$BIN" help --json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
-          # This Mac can't run the Intel ones, so only their kind is checked.
-          for b in "${BINS[@]/#/x86_64-apple-darwin/release/}"; do
-            grep x86_64 <<< "$(file "$b")"
-          done
 
       # The release gate, on the exact binaries about to be packaged: see `build-binaries`.
       - name: Lived-in release gate (strict)
-        if: steps.take.outputs.commit
+        if: steps.take.outputs.commit && !inputs.binary_verification_only
         run: |
           mkdir -p "$RUNNER_TEMP/lived-in"
           python3 engine/tools/lived-in/run_lived_in.py --mode strict \
@@ -690,7 +707,7 @@ jobs:
   build-container:
     name: container (${{ matrix.arch }})
     needs: resolve-version
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !inputs.binary_verification_only
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -728,7 +745,7 @@ jobs:
     name: checksums, provenance & release
     # For the commit the Mac took, which can be another push's.
     needs: build-macos
-    if: needs.build-macos.outputs.commit
+    if: needs.build-macos.outputs.commit && !inputs.binary_verification_only
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
