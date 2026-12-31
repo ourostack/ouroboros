@@ -912,7 +912,8 @@ fn a_result_handed_to_a_chat_that_did_not_ask_shows_no_links_key() {
                 let kept = arc.get_record(KIND_HAND_OFFS, &job.id).unwrap().unwrap();
                 let mut body = kept.body;
                 body["asker"] = json!("cli:other");
-                arc.put_record(KIND_HAND_OFFS, &job.id, &body).unwrap();
+                arc.cas_update(KIND_HAND_OFFS, &job.id, kept.generation, &body)
+                    .unwrap();
                 let more = json!({"id": job.id, "say": "And tram C?"});
                 call("more", "hand_off", more)
             }
