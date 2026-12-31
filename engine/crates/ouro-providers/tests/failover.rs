@@ -233,6 +233,7 @@ fn a_blocked_turns_older_model_is_not_replaced_by_the_next_provider() {
     request.fallback = Some(ouro_core::ModelFallback {
         from: "m1".into(),
         to: "m0".into(),
+        answered: false,
     });
     assert!(matches!(fail(&c, &request), ModelError::QuotaExhausted(_)));
     assert_eq!((a.calls(), b.calls()), (1, 0));

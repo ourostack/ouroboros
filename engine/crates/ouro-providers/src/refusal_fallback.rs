@@ -60,6 +60,7 @@ pub(crate) fn naming_fallback(
                 fallback: ModelFallback {
                     from: from.clone(),
                     to,
+                    answered: false,
                 },
             },
             None => ModelError::Refused(category),
