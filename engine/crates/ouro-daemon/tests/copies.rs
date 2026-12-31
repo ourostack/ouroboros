@@ -3819,7 +3819,7 @@ fn conversation_follows_the_guest_back_and_forth_without_copying_private_context
 }
 
 #[test]
-fn conversation_in_another_thread_is_neither_quoted_nor_called_missing() {
+fn conversation_completed_in_another_thread_is_neither_quoted_nor_called_missing() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
     let (here, there) = (w.teams_on(&a), w.teams_on(&b));
