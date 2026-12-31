@@ -10,7 +10,8 @@
 
 use crate::error::Result;
 use crate::machine::remembered;
-use crate::{ArcStore, KIND_SCHEDULED_TASKS, ScheduledTask, Tx};
+use crate::util::sha256_hex;
+use crate::{ArcStore, KIND_SCHEDULED_TASKS, ScheduledTask, Tx, UNIFIED_THREAD_TRANSPORTS};
 use ouro_core::ToolContext;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -53,6 +54,10 @@ fn known<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
     Ok(serde_json::from_value(Value::deserialize(d)?).unwrap_or_default())
 }
 
+fn text(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| !s.trim().is_empty())
+}
+
 impl Source {
     /// A direct session, before any forwarding. A scheduled session needs its saved parent.
     pub fn session(session: &str, at_ms: Option<u64>) -> Self {
@@ -68,6 +73,47 @@ impl Source {
             ..Self::default()
         }
     }
+
+    /// The journal entry `payload`, whoever wrote it.
+    pub(crate) fn inbound(payload: &Value, at_ms: u64) -> Self {
+        let p = &payload["params"];
+        let meta = &p["transport_meta"];
+        let mut source = match (text(&p["transport"]), text(&p["conversation_id"])) {
+            (Some(transport), Some(chat)) => {
+                let mut session = format!("{transport}:{chat}");
+                if let Some(thread) = text(&p["thread_id"])
+                    && !UNIFIED_THREAD_TRANSPORTS.contains(&transport)
+                {
+                    session.push('#');
+                    session.push_str(thread);
+                }
+                Self::session(&session, Some(at_ms))
+            }
+            _ => Self::session(text(&payload["session"]).unwrap_or_default(), Some(at_ms)),
+        };
+        source.tenant = text(&meta["tenant_id"])
+            .or_else(|| text(&meta["tenantId"]))
+            .map(str::to_owned);
+        source
+    }
+
+    /// Whether both were said in one place, by the same person.
+    fn agrees_with(&self, other: &Self) -> bool {
+        let at_ms = self.at_ms;
+        *self
+            == Self {
+                at_ms,
+                ..other.clone()
+            }
+    }
+}
+
+/// A line of a diary or friend file is known by its words, for the files are plain text that git
+/// merges, people edit and the agent moves lines between: neither file nor position lasts. Each
+/// machine has records of its own, so two that write the same words never disagree over a file.
+fn line_key(machine: &str, line: &str) -> String {
+    let known_by = format!("{machine}\n{}", line.trim());
+    format!("lines/{}", sha256_hex(known_by.as_bytes()))
 }
 
 // Both a kind (obligations/inner) and an id may contain slashes.
@@ -100,7 +146,11 @@ impl Tx<'_> {
     }
 
     fn saved_source(&self, kind: &str, id: &str) -> Result<Source> {
-        let kept = self.get_record(SOURCES, &record_key(kind, id))?;
+        self.source_at(&record_key(kind, id))
+    }
+
+    fn source_at(&self, key: &str) -> Result<Source> {
+        let kept = self.get_record(SOURCES, key)?;
         let read = kept.and_then(|r| serde_json::from_value(r.body).ok());
         Ok(read.unwrap_or_default())
     }
@@ -122,8 +172,10 @@ impl ArcStore {
         self.read_transaction(|tx| tx.session_source(session, at_ms))
     }
 
-    pub fn tool_source(&self, ctx: &ToolContext, at_ms: u64) -> Result<Source> {
+    /// Where what a tool saves for `ctx` comes from. Not knowing it is no reason to refuse the work.
+    pub fn tool_source(&self, ctx: &ToolContext, at_ms: u64) -> Source {
         self.source_for_session(ctx.starting_session(), Some(at_ms))
+            .unwrap_or_default()
     }
 
     pub fn record_source(&self, kind: &str, id: &str) -> Result<Source> {
@@ -141,6 +193,52 @@ impl ArcStore {
                 tx.put_record(SOURCES, &record_key(KIND_SCHEDULED_TASKS, id), &source)?;
             }
             Ok(())
+        })
+    }
+
+    /// Keeps where each line of `text`, about to be written on this machine, comes from. Called
+    /// before the text is saved, so that no line is ever there with its source lost on the way.
+    /// The same words from two places are from neither for certain.
+    pub fn keep_line_sources(&self, text: &str, source: &Source) -> Result<()> {
+        let value = serde_json::to_value(source)?;
+        let unknown = serde_json::to_value(Source::default())?;
+        self.transaction(|tx| {
+            let Some(machine) = remembered(tx)? else {
+                return Ok(());
+            };
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                let key = line_key(&machine, line);
+                match tx.get_record(SOURCES, &key)? {
+                    None => tx.put_record(SOURCES, &key, &value)?,
+                    Some(kept) => {
+                        let known = serde_json::from_value::<Source>(kept.body);
+                        if known.is_ok_and(|known| known.agrees_with(source)) {
+                            continue;
+                        }
+                        tx.cas_update(SOURCES, &key, kept.generation, &unknown)?
+                    }
+                };
+            }
+            Ok(())
+        })
+    }
+
+    /// Where `line` comes from, if this machine wrote it. `lines` is every line now in the diary
+    /// and notes: words there twice may also be from before this was kept, from another machine or
+    /// from somebody's own edit, so nobody can say which of them the kept source is for.
+    pub fn line_source<'a>(
+        &self,
+        line: &str,
+        lines: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Source> {
+        let same = lines.into_iter().filter(|l| l.trim() == line.trim());
+        // unseen: it only counts whether the line is there once, and no text is shortened
+        if same.take(2).count() != 1 {
+            return Ok(Source::default());
+        }
+        self.read_transaction(|tx| match remembered(tx)? {
+            Some(machine) => tx.source_at(&line_key(&machine, line)),
+            None => Ok(Source::default()),
         })
     }
 
@@ -181,8 +279,11 @@ impl ArcStore {
             ])?;
             let mut sources = BTreeMap::new();
             while let Some(row) = rows.next()? {
-                let source = serde_json::from_str(&row.get::<_, String>(1)?)?;
-                sources.insert(row.get(0)?, source);
+                // One that can't be read is unknown to the other copies too, and holds nothing up.
+                let body = row.get_ref(1)?.as_bytes().unwrap_or_default();
+                if let Ok(source) = serde_json::from_slice(body) {
+                    sources.insert(row.get(0)?, source);
+                }
             }
             Ok(sources)
         })

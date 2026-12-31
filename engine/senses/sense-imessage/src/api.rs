@@ -2,7 +2,7 @@
 //! attachments. Never leaks the server password in error strings.
 
 use crate::delivery::hash;
-use crate::event::normalize_handle;
+use crate::event::{is_address, normalize_handle};
 use crate::format::{Bubble, StyleRange};
 use crate::health::{SendHealth, Unanswered, Verdict, sanitize_error_message};
 use crate::outbound::lock;
@@ -41,6 +41,8 @@ pub struct BlueBubblesConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChatInfo {
     pub participants: Vec<String>,
+    /// BlueBubbles listed somebody, and `participants` names every one it listed.
+    pub names_everyone: bool,
     /// Everyone in it is reached over iMessage (a blue-bubble chat), not SMS or RCS.
     pub all_imessage: bool,
     pub name: Option<String>,
@@ -897,6 +899,10 @@ impl BlueBubblesApi {
         Ok(ChatInfo {
             all_imessage: participants.is_some_and(|people| {
                 !people.is_empty() && people.iter().all(|p| p["service"] == "iMessage")
+            }),
+            names_everyone: participants.is_some_and(|people| {
+                let named = |p: &Value| p["address"].as_str().is_some_and(is_address);
+                !people.is_empty() && people.iter().all(named)
             }),
             participants: participants
                 .into_iter()

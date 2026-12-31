@@ -2389,6 +2389,10 @@ fn refusal_notices_keep_the_senders_trust_and_never_take_their_words() {
         let store = d.arc_store().unwrap();
         let attempt = store.turn_attempt(&reply.inbound_key).unwrap().unwrap();
         assert_eq!(attempt.last_error.as_deref(), Some("safety"));
+        let tasks = store.list_scheduled_tasks().unwrap();
+        let source = store.record_source(ouro_arc::KIND_SCHEDULED_TASKS, &tasks[0].id);
+        let from = ouro_arc::Place::Chat(request.session.clone());
+        assert_eq!(source.unwrap().place, from);
         struct Offline;
         impl ModelExecutor for Offline {
             fn not_yet(&self) -> Option<ouro_core::NotYet> {

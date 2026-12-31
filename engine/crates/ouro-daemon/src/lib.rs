@@ -5360,7 +5360,7 @@ impl Daemon {
             return Ok(());
         }
         let list = self.unanswered_list(&self.arc_store()?, turns)?;
-        self.wake_agent("Messages were left unanswered".into(), list)?;
+        self.wake_agent("", "Messages were left unanswered".into(), list)?;
         Ok(())
     }
 

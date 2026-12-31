@@ -501,6 +501,7 @@ mod tests {
             command: "true".into(),
             sandbox_profile: "none".into(),
             log_path: log.to_string_lossy().into_owned(),
+            source: crate::Source::default(),
         })
         .unwrap();
         leave(&arc, "Pay the rent");

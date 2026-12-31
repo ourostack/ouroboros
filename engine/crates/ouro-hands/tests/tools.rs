@@ -1003,6 +1003,7 @@ fn reconcile_finalizes_finished_jobs_and_marks_vanished_ones_dead() {
         command: "x".into(),
         sandbox_profile: "seatbelt:test".into(),
         log_path: state.path().join("none.log").to_string_lossy().into_owned(),
+        source: ouro_arc::Source::default(),
     };
     store.register_job(&new("job-finished")).unwrap();
     store.register_job(&new("job-vanished")).unwrap();
@@ -1422,6 +1423,7 @@ fn a_jobs_files_are_read_only_when_they_are_plain_files() {
             command: "x".into(),
             sandbox_profile: "seatbelt:test".into(),
             log_path: folder.join("out.log").to_string_lossy().into_owned(),
+            source: ouro_arc::Source::default(),
         };
         store.register_job(&job).unwrap();
         let sandbox = Arc::new(Sandbox::detect());

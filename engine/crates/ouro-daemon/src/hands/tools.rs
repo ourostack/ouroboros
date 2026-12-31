@@ -239,6 +239,17 @@ fn still_stands(
     ))
 }
 
+/// Adds who is in the chat a send went to, so one to the wrong chat is seen at once. Below Family
+/// that is private, and a chat that can't name everybody adds nothing.
+fn name_people(receipt: &mut Value, host: &Host, trust: Trust, now_ms: u64) {
+    let to = |key: &str| receipt[key].as_str().unwrap_or_default();
+    if trust >= Trust::Family
+        && let Some(people) = host.named_in(to("sense"), to("conversation_id"), now_ms)
+    {
+        receipt["people"] = json!(people);
+    }
+}
+
 /// What `send_message` says of a message the turn running in that chat was given to say.
 fn handed_over(sense: &str, conversation_id: &str, note: &str) -> Value {
     json!({
@@ -1639,10 +1650,11 @@ impl DaemonTools {
             let handed = host.as_ref().map(|h| h.was_handed(sense, &idempotency_key));
             let handed = handed.transpose();
             if handed.map_err(|e| e.to_string())? == Some(true) {
-                return Ok(send_receipt(
-                    handed_over(sense, conversation_id, ALREADY_HANDED),
-                    None,
-                ));
+                let mut receipt = handed_over(sense, conversation_id, ALREADY_HANDED);
+                if let Some(host) = &host {
+                    name_people(&mut receipt, host, ctx.trust, self.clock.now_ms());
+                }
+                return Ok(send_receipt(receipt, None));
             }
             let here = host.is_some_and(|h| h.is_connected(sense));
             // The files by what they hold, since their paths mean nothing there.
@@ -1834,10 +1846,9 @@ impl DaemonTools {
             }
             handed?;
             let note = "it goes in that chat, and what's said there is decided there";
-            return Ok(send_receipt(
-                handed_over(sense, conversation_id, note),
-                unannounced,
-            ));
+            let mut receipt = handed_over(sense, conversation_id, note);
+            name_people(&mut receipt, &host, ctx.trust, self.clock.now_ms());
+            return Ok(send_receipt(receipt, unannounced));
         }
         if attachments.is_empty() {
             let handed = Handed {
@@ -1863,10 +1874,9 @@ impl DaemonTools {
                 Relayed::AlreadyHanded => Some(ALREADY_HANDED),
             };
             if let Some(note) = note {
-                return Ok(send_receipt(
-                    handed_over(sense, conversation_id, note),
-                    unannounced,
-                ));
+                let mut receipt = handed_over(sense, conversation_id, note);
+                name_people(&mut receipt, &host, ctx.trust, self.clock.now_ms());
+                return Ok(send_receipt(receipt, unannounced));
             }
         }
         let sent =
@@ -1927,6 +1937,7 @@ impl DaemonTools {
             host.turn_wrote(&ctx.session_id);
         }
         let mut receipt = sent.receipt(sense, conversation_id);
+        name_people(&mut receipt, &host, ctx.trust, self.clock.now_ms());
         // From the journal, so a retry says when it first went.
         let journaled = host.store().get_side_effect(&idempotency_key);
         if sent.confirmed
@@ -2821,6 +2832,30 @@ impl DaemonTools {
         .map(|v| v.to_string())
     }
 
+    /// Appends `text` to a diary or friend file, once it is kept which chat it is from. A line
+    /// whose place can't be kept is saved all the same, and has none.
+    fn note_down(
+        &self,
+        ctx: &ToolContext,
+        kind: DeskKind,
+        name: &str,
+        text: &str,
+    ) -> Result<String, String> {
+        // A place is kept only for a line that will be there.
+        DeskRecord::check_name(name).map_err(|e| e.to_string())?;
+        if let Some(store) = &self.store {
+            let source = store.tool_source(ctx, self.clock.now_ms());
+            if store.keep_line_sources(text, &source).is_ok()
+                && let Some(hook) = &self.on_arc_write
+            {
+                hook();
+            }
+        }
+        (self.desk.append(kind, name, text))
+            .map(|p| format!("appended to {}", p.display()))
+            .map_err(|e| e.to_string())
+    }
+
     /// A note that starts with its day, today's unless it names one, so a search can tell its age.
     fn dated(&self, text: &str) -> String {
         let first = text.lines().next().unwrap_or_default();
@@ -3226,26 +3261,15 @@ impl ToolExecutor for DaemonTools {
                 .as_str()
                 .ok_or_else(|| "`text` is required".to_string())
                 .and_then(|text| {
-                    self.desk
-                        .append(
-                            DeskKind::Diary,
-                            &ouro_arc::day_from_ms(self.clock.now_ms()),
-                            text,
-                        )
-                        .map(|p| format!("appended to {}", p.display()))
-                        .map_err(|e| e.to_string())
+                    let today = ouro_arc::day_from_ms(self.clock.now_ms());
+                    self.note_down(ctx, DeskKind::Diary, &today, text)
                 }),
             "friend_note_write" => {
                 match (call.input["friend"].as_str(), call.input["text"].as_str()) {
-                    (Some(friend), Some(text)) => self
-                        .desk
-                        .append(
-                            DeskKind::Notes,
-                            &format!("friend-{friend}"),
-                            &self.dated(text),
-                        )
-                        .map(|p| format!("appended to {}", p.display()))
-                        .map_err(|e| e.to_string()),
+                    (Some(friend), Some(text)) => {
+                        let name = format!("friend-{friend}");
+                        self.note_down(ctx, DeskKind::Notes, &name, &self.dated(text))
+                    }
                     _ => Err("`friend` and `text` are required".into()),
                 }
             }
@@ -4564,6 +4588,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         let cancel = self.scoped(CancelToken::new());
         let turn = self.rt.turn.as_ref();
         let heeds = sub_agent_heeds(&self.rt.store, &parent.session_id, turn, &cancel);
+        let source = self.children.source(parent, now);
         // Held under the id every lookup of this spawner uses, so it reaches what it starts.
         self.children.start(
             &id,
@@ -4576,6 +4601,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
                 "sandbox_profile": spec.sandbox_profile,
                 "started_at_ms": now,
             }),
+            source,
         );
 
         let mut cfg = self.rt.base.clone();

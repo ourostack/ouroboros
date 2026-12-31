@@ -2474,6 +2474,7 @@ fn peer_board_leaves_job_recovery_to_live_startup() {
             command: "exit 7".into(),
             sandbox_profile: "test".into(),
             log_path: "out.log".into(),
+            source: ouro_arc::Source::default(),
         })
         .unwrap();
     write(&root, "state/jobs/job-offline/exit", "7");

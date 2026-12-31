@@ -677,6 +677,12 @@ pub enum ActionName {
     /// as an address in `added_by`, and the host decides what it is worth.
     #[serde(rename = "person.vouch")]
     PersonVouch,
+    /// Everybody in the chat `conversation_id`, as its app has it now:
+    /// `{"people": [{"account": "...", "joined_at_ms": 0}]}`, the date only if it is known. The
+    /// agent's own accounts are left out when the sense knows them. A sense that can't name every
+    /// one of the others answers with an error.
+    #[serde(rename = "place.people")]
+    PlacePeople,
     /// Lets a mail sender in or turns them away: `{"changed": bool}`.
     #[serde(rename = "mail.decide_sender")]
     MailDecideSender,
@@ -697,6 +703,7 @@ impl ActionName {
             ActionName::ChannelPin => "channel.pin",
             ActionName::PersonLocate => "person.locate",
             ActionName::PersonVouch => "person.vouch",
+            ActionName::PlacePeople => "place.people",
             ActionName::MailDecideSender => "mail.decide_sender",
         }
     }

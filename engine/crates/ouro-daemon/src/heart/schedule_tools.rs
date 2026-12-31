@@ -496,10 +496,7 @@ impl ScheduleTools {
             peer_warnings: Default::default(),
         };
 
-        let source = self
-            .store
-            .tool_source(ctx, now_ms)
-            .map_err(|e| e.to_string())?;
+        let source = self.store.tool_source(ctx, now_ms);
         // Before the task exists, so it can't come due unknown to its job.
         hand_off::scheduled(&self.store, &ctx.session_id, &task.id)?;
         self.store

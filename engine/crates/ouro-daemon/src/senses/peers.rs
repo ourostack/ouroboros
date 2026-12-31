@@ -279,6 +279,7 @@ fn local_outage(
         daemon
             .wake_agent_as(
                 id.clone(),
+                "",
                 Trust::Family,
                 "This machine's Tailscale hides peer checks".into(),
                 daemon.redactor().redact(&prompt),
@@ -2277,7 +2278,7 @@ fn wake(
         how,
     );
     let id = daemon
-        .wake_agent(title, prompt)
+        .wake_agent("", title, prompt)
         .map_err(std::io::Error::other)?;
     let now_ms = daemon.clock().now_ms();
     let event = if seen.link_broken {

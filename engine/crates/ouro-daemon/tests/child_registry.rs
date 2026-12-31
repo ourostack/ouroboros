@@ -295,6 +295,33 @@ fn a_later_turn_waits_for_the_child_an_earlier_turn_started_in_one_call() {
     assert_eq!(again["status"], "completed", "{again}");
 }
 
+/// A child works for the chat its parent does: its own, or the one that scheduled the parent's task.
+#[test]
+fn a_child_keeps_the_place_it_was_started_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::open(synthetic_bundle(dir.path())).unwrap();
+    let (gate, model) = gated_model();
+    gate.open();
+    let store = daemon.arc_store().unwrap();
+    let room = ouro_arc::Source::session("teams:room", Some(41));
+    for id in ["pack", "from-before"] {
+        let task = store.wake_task(id.into(), id.into(), "pack".into(), "friend", 41);
+        if id == "pack" {
+            store.create_scheduled_task_from(&task, &room).unwrap();
+        } else {
+            store.create_scheduled_task(&task).unwrap();
+        }
+    }
+    let source = |id: &str| store.record_source(SUBAGENT_ARC_KIND, id).unwrap();
+    let chat = spawn_child(&daemon, &model, "chat-1", "count the open loops");
+    assert_eq!(source(&chat).place, ouro_arc::Place::Chat("chat-1".into()));
+    let packed = spawn_child(&daemon, &model, "scheduled:pack", "count the socks");
+    assert_eq!(source(&packed), room);
+    assert!(!record(&daemon, &packed).to_string().contains("teams:room"));
+    let old = spawn_child(&daemon, &model, "scheduled:from-before", "count the hats");
+    assert_eq!(source(&old), ouro_arc::Source::default());
+}
+
 #[test]
 fn a_later_turn_cancels_the_child_an_earlier_turn_started() {
     let dir = tempfile::tempdir().unwrap();

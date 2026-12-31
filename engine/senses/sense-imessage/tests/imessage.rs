@@ -3940,3 +3940,72 @@ fn who_added_somebody_to_a_group_comes_from_its_newest_add() {
     assert_eq!(by("+15550100007"), None);
     assert_eq!(by("+15550100009"), Some(Value::Null), "not in the group");
 }
+
+/// `place.people` asks BlueBubbles each time, and names nobody unless it can name them all.
+#[test]
+fn who_is_in_a_chat_is_asked_each_time_and_is_everybody_or_nobody() {
+    use ouro_sense_sdk::{ActionName, ActionRequest, SenseHandler};
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let members = Arc::new(Mutex::new(json!([])));
+    let current = Arc::clone(&members);
+    let account = Arc::new(Mutex::new(json!({"active_alias": "+15550100000"})));
+    let signed_in = Arc::clone(&account);
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            let data = json!({"participants": *current.lock().unwrap()});
+            let there = req.url().starts_with("/api/v1/chat/any%3B%2B%3Btrip?");
+            let (status, body) = if req.url().starts_with("/api/v1/icloud/account?") {
+                (
+                    200,
+                    json!({"status": 200, "data": *signed_in.lock().unwrap()}),
+                )
+            } else if there {
+                (200, json!({"status": 200, "data": data}))
+            } else {
+                (404, json!({"status": 404, "error": {"message": "no chat"}}))
+            };
+            let reply = tiny_http::Response::from_string(body.to_string())
+                .with_status_code(tiny_http::StatusCode(status));
+            let _ = req.respond(reply);
+        }
+    });
+    let sense = stream_handler(addr).unwrap();
+    let ask = |chat: &str| {
+        sense.execute_action(&ActionRequest {
+            meta: ouro_sense_sdk::HostMeta {
+                nonce: "n".into(),
+                seq: 1,
+            },
+            request_id: "who".into(),
+            action: ActionName::PlacePeople,
+            deadline: u64::MAX,
+            args: json!({"conversation_id": chat}),
+        })
+    };
+    let trip = "any;+;trip";
+    let (pat, sam) = (
+        json!({"address": "+1 (555) 010-0289"}),
+        json!({"address": "Sam@example.test"}),
+    );
+    assert!(ask(trip).error.is_some(), "nobody listed");
+    let agent = json!({"address": "+1 (555) 010-0000"});
+    *members.lock().unwrap() = json!([pat, agent, sam]);
+    let both = json!({"people": [{"account": "+15550100289"}, {"account": "sam@example.test"}]});
+    assert_eq!(ask(trip).result, Some(both));
+    // Sam left, which the next answer knows.
+    *members.lock().unwrap() = json!([pat]);
+    let one = json!({"people": [{"account": "+15550100289"}]});
+    assert_eq!(ask(trip).result, Some(one));
+    for unnamed in [" ", "BANK24", "urn:biz:0a1b2c3d", "urn:biz:a1@b2"] {
+        *members.lock().unwrap() = json!([pat, {"address": unnamed}]);
+        assert!(ask(trip).error.is_some(), "{unnamed} can't be named");
+    }
+    *members.lock().unwrap() = json!([pat]);
+    *account.lock().unwrap() = json!({"apple_id": null, "active_alias": null});
+    assert!(
+        ask(trip).error.is_some(),
+        "a signed-out Mac hears of no changes"
+    );
+    assert!(ask("any;+;other").error.is_some());
+}

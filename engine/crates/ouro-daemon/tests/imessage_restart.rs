@@ -775,6 +775,9 @@ impl Chat {
                 }
                 (200, row)
             }
+            "/api/v1/chat/iMessage%3B-%3B%2B15550100" => {
+                (200, json!({"participants": [{"address": "+15550100"}]}))
+            }
             "/api/v1/chat/iMessage%3B-%3B%2B15550100/message" => {
                 assert_eq!(req.method(), &Method::Get);
                 if matches!(view, History::Stalled) {

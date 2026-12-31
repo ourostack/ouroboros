@@ -272,6 +272,17 @@ pub fn normalize_handle(raw: &str) -> String {
     }
 }
 
+/// Whether `raw` is an email address or phone number, which [`normalize_handle`] keeps whole. A
+/// business has another kind (`urn:biz:...`, `BANK24`), whose digits would name somebody else.
+pub(crate) fn is_address(raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.contains('@') {
+        return !raw.contains(':');
+    }
+    raw.contains(|c: char| c.is_ascii_digit())
+        && (raw.chars()).all(|c| c.is_ascii_digit() || c.is_whitespace() || "+-().".contains(c))
+}
+
 fn extract_chat_guid(data: &serde_json::Map<String, Value>) -> Option<String> {
     if let Some(g) = data.get("chatGuid").and_then(Value::as_str)
         && !g.trim().is_empty()
