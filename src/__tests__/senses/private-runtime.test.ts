@@ -2684,6 +2684,22 @@ describe("private runtime", () => {
     const watchPath = path.join(agentRoot, "awaiting", "event-wait.md")
     const original = fs.readFileSync(watchPath, "utf8")
     const replacement = original.replace("filed_for_friend_id: owner", "filed_for_friend_id: another")
+    const { awaitingToolDefinitions } = await import("../../repertoire/tools-awaiting")
+    const cancel = awaitingToolDefinitions.find((tool) => tool.tool.function.name === "cancel_await")!
+    const files = await import("../../heart/awaiting/await-files")
+    const read = files.readAwaitDefinition
+    let competing: string | Promise<string> | undefined
+    const race = vi.spyOn(files, "readAwaitDefinition").mockImplementationOnce((root, name) => {
+      const current = read(root, name)
+      competing = cancel.handler({ name, reason: "competing cancellation" })
+      return current
+    })
+    try {
+      await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("resolve_await", { name: "event-wait" })).rejects.toThrow(/binding is missing, stale, or ambiguous/i)
+      expect(JSON.parse(await competing as string).code).toBe("await-not-found")
+    } finally {
+      race.mockRestore()
+    }
     fs.writeFileSync(watchPath, replacement)
     await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("resolve_await", { name: "event-wait" })).rejects.toThrow(/binding is missing, stale, or ambiguous/i)
     expect(fs.readFileSync(watchPath, "utf8")).toBe(replacement)
