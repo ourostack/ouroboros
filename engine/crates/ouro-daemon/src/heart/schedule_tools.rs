@@ -1485,7 +1485,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "hand_off",
-                "Move a job out of this chat so you can keep answering here. It runs on its own with your tools and this turn's trust, and survives a restart. You are woken once each when it ends, asks something or goes quiet, with the person's words and where to answer, so never wait for it. For a part you need before you reply, use a sub-agent instead if you have one. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on, `say` \"wait\" has one stand still where it is until you `say` \"go on\"; `ask` is for inside a job that can't go on without an answer. `cancel_scheduled_task` stops one.",
+                "Move a job out of this chat so you can keep answering here. It runs on its own with your tools and this turn's trust, and survives a restart. You are woken once each when it ends, asks something or goes quiet, with the person's words and where to answer, so never wait for it. For a part you need before you reply, use a sub-agent if you have one. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on, `say` \"wait\" holds one until `say` \"go on\"; `ask` is for inside a job that can't go on without an answer. `cancel_scheduled_task` stops one.",
                 json!({
                     "type": "object",
                     "properties": {
