@@ -486,7 +486,7 @@ impl AgentDriver for AcpDriver {
             Arc::clone(&self.model),
             cancel.clone(),
             &mut |delta: &str| {
-                let step_end = delta == ouro_core::turn::STEP_END;
+                let step_end = ouro_core::turn::is_stream_mark(delta);
                 if !cancel.is_cancelled() && !delta.is_empty() && !step_end {
                     streamed.push_str(delta);
                     emit(DriverEvent::Text(delta.to_string()));

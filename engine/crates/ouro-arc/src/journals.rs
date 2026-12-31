@@ -870,6 +870,32 @@ impl ArcStore {
         })
     }
 
+    /// Whether a `send_message` of `session`'s arrived, over all its turns: `Some(false)` when one
+    /// may have, `None` when none was sent.
+    pub fn session_sent(&self, session: &str) -> Result<Option<bool>> {
+        let from = format!("tool:send_message:{session}:");
+        let to = format!("tool:send_message:{session};");
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT max(status = 'receipt') FROM side_effect_journal \
+                 WHERE idempotency_key >= ?1 AND idempotency_key < ?2 \
+                 AND status IN ('attempted', 'unknown', 'receipt')",
+                [from, to],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    pub fn inbound_received_at(&self, key: &str) -> Result<u64> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = ?1",
+                [key],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// A resumed turn still belongs to its original sender, not the approver.
     pub fn turn_origin(
         &self,

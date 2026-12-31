@@ -134,14 +134,32 @@ pub fn is_refusal_reply(text: &str) -> bool {
     text == REFUSAL_REPLY || text == OLD_REFUSAL_REPLY
 }
 
+/// The chat a blocked message came in, when whoever wrote it waits there for an answer.
+pub struct Waits<'a> {
+    pub to: &'a ReplyTo,
+    pub session: &'a str,
+    /// How many more messages the blocked turn had taken in.
+    pub joined: usize,
+    pub group: bool,
+    /// The category the provider gave, `refusal` when it passed none on.
+    pub reason: &'a str,
+    /// Every model it went to, when that is known.
+    pub tried: &'a [ouro_core::TriedModel],
+}
+
+/// The agent's task after a refusal. With `waits` it tells them, in the agent's own words, which
+/// message that was and where things stand. Without, it is private.
+///
 /// A task's prompt is visible in listings. Only name the local journal sequence and
 /// a safe label from a bound identity, never a session key or provider explanation.
+#[allow(clippy::too_many_arguments)]
 pub fn refusal_notice(
     store: &ouro_arc::ArcStore,
     key: &str,
     transport: &str,
     sender: Option<(&str, &str)>,
     trust: Trust,
+    waits: Option<Waits<'_>>,
     redactor: &SecretRedactor,
     now: u64,
 ) -> ouro_arc::Result<ouro_arc::ScheduledTask> {
@@ -165,13 +183,63 @@ pub fn refusal_notice(
         "an unidentified sender"
     });
     let message = format!("journal #{}", store.inbound_sequence(key)?);
-    Ok(store.wake_task(
+    let mut task = store.wake_task(
         format!("refusal-{digest}"),
         "A model refused a turn".into(),
         format!("The model refused {channel} message `{message}` from {who}. The turn ended before completion. Account for confirmed actions and identify what you still owe the sender. Do not fetch, repeat, reword or retry the request. This is a private notice; do not send another reply automatically."),
         &format!("{trust:?}").to_ascii_lowercase(),
         now,
-    ))
+    );
+    // `send_message` needs Friend.
+    if let Some(waits) = waits.filter(|_| trust >= Trust::Friend) {
+        // A message answered late was written when it first came in.
+        let at = store.inbound_received_at(ouro_arc::answers(key))?;
+        let at = ouro_arc::format_iso8601_utc(at);
+        let more = match waits.joined {
+            0 => String::new(),
+            1 => ", with one more message".into(),
+            n => format!(", with {n} more messages"),
+        };
+        let tried: Vec<_> = (waits.tried.iter())
+            .map(ouro_core::TriedModel::describe)
+            .collect();
+        let tried = match (tried.is_empty(), waits.reason) {
+            (false, _) => format!(
+                "{}. Each was asked once, with nothing changed",
+                tried.join("; ")
+            ),
+            (true, "refusal") => "which model isn't known here, and no reason was passed on".into(),
+            (true, reason) => {
+                format!("which model isn't known here; the reason given was {reason}")
+            }
+        };
+        let under = (waits.to.in_reply_to.as_deref()).map_or_else(String::new, |id| {
+            format!("\n- Where: in a reply thread, so send with `in_reply_to` `{id}`.")
+        });
+        task.title = "Tell them what happened to a blocked message".into();
+        task.prompt = format!(
+            "A message in this chat was blocked, and whoever wrote it is waiting. They know nothing of it yet unless the exchange above shows otherwise.\n\
+             What is known:\n\
+             - Message: from {who}, came in at about {at}{more}. (`{message}` is for you only.)\n\
+             - Blocked by: the model provider's safety check, before your turn was finished. Such a check can be wrong, and it reads the whole chat, so what set it off isn't known.\n\
+             - Asked: {tried}.\n\
+             - Said or done before the block: what the exchange above says of that turn, which still stands. If it says nothing, that isn't known. They may have seen the start of an answer that was never finished.\n\
+             - Next: nothing will answer it by itself. Whatever they write next goes to your usual model as always.{under}\n\
+             Tell them now, in your own words and in a sentence or two, the way you talk to them: which message you mean, that it was blocked and by whom, that the other models were tried if they were, that no answer to it is coming by itself, and where the thing they want stands if you know. \
+             Go only by what is here. Leave out what isn't known, and give a clock time only if you know their time zone. \
+             You can't see the blocked words. Don't look for them, and don't ask for them again or reworded so that they get through. \
+             Rest if they have already been told this about that message, or it has been answered."
+        );
+        task.target_sense = Some(waits.to.sense.clone());
+        task.target_conversation_id = Some(waits.to.conversation_id.clone());
+        task.target_in_reply_to.clone_from(&waits.to.in_reply_to);
+        task.created_by_session = Some(waits.session.into());
+        // Not everybody in a group may hear what the agent tells the one who wrote.
+        if waits.group {
+            task.trust = Some("friend".into());
+        }
+    }
+    Ok(task)
 }
 
 impl TurnReply {

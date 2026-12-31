@@ -234,6 +234,8 @@ fn a_blocked_turns_older_model_is_not_replaced_by_the_next_provider() {
         from: "m1".into(),
         to: "m0".into(),
         answered: false,
+        tried: Vec::new(),
+        then: Vec::new(),
     });
     assert!(matches!(fail(&c, &request), ModelError::QuotaExhausted(_)));
     assert_eq!((a.calls(), b.calls()), (1, 0));
