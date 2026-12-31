@@ -171,7 +171,7 @@ fn add_beta(headers: &mut Vec<(String, String)>, beta: &str) {
 }
 
 /// Sends the request. A refused one comes back as [`ModelError::InvalidRequest`] for the turn
-/// to repair and send once more (see [`ModelRequest::repaired`]).
+/// to repair (see [`ModelRequest::repaired`]).
 pub(crate) fn run(
     transport: &dyn HttpTransport,
     url: &str,

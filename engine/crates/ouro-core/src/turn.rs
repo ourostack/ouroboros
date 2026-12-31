@@ -9,8 +9,8 @@
 use crate::breaker::{BreakReason, LoopBreaker};
 use crate::exec::{
     Alive, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, EndsTurn, ModelError, ModelExecutor,
-    ModelRequest, OutputOnceEnded, Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall,
-    ToolContext, ToolExecutor, ToolOutcome, Trust, Usage, collect_response,
+    ModelRequest, OutputOnceEnded, PICTURE_REFUSED, Rng, StopReason, SystemBlock, ThinkingConfig,
+    ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust, Usage, collect_response,
     collect_response_streaming, offered_tools, random_hex,
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
@@ -28,7 +28,7 @@ use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use crate::waiting::{NOT_SENT, Wait, Waiting};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -914,6 +914,7 @@ pub fn run_turn_observed(
     let mut dctx = DriveContext {
         turn_start,
         prior_tool_effect: false,
+        refused_picture_ids: Vec::new(),
         observer: &mut observer,
         commit_history: &mut no_commit,
         predecessor_id: None,
@@ -1622,6 +1623,7 @@ pub fn resume_turn_durable_with_liveness(
                         .or(checkpoint.assistant_message_id.as_deref());
                     let batch = CallBatch {
                         calls: &calls,
+                        refused_picture_ids: &checkpoint.refused_picture_ids,
                         start: checkpoint.call_index,
                         results: checkpoint.completed.clone(),
                         forced: Some((checkpoint.tool_call.clone(), answer.approved)),
@@ -3372,6 +3374,7 @@ fn run_fenced_executed_turn(
         let mut dctx = DriveContext {
             turn_start: current_turn_start(history),
             prior_tool_effect: true,
+            refused_picture_ids: checkpoint.refused_picture_ids.clone(),
             observer,
             commit_history,
             predecessor_id: Some(checkpoint.id.as_str()),
@@ -5898,12 +5901,180 @@ struct DriveContext<'a, 'b, 'c> {
     /// Where this turn began in the history: requests leave out the thinking before it.
     turn_start: usize,
     prior_tool_effect: bool,
+    refused_picture_ids: Vec<String>,
     observer: &'a mut TurnObserver<'b>,
     commit_history: &'a mut Option<OnHistoryCommit<'c>>,
     predecessor_id: Option<&'a str>,
     predecessor_disposition: Option<ApprovalDisposition>,
     ownership_fence: Option<&'a OwnershipFence<'a>>,
     suspended_successor_generation: Option<u64>,
+}
+
+/// The daemon saves data URLs as `session-media:<sha256 of bytes>` before approval.
+fn picture_id(handle: &str) -> String {
+    use crate::message::{MediaSource, media_source};
+    use base64::Engine as _;
+    if let Some(id) = handle.strip_prefix("session-media:") {
+        return id.to_owned();
+    }
+    if let Some(MediaSource::Base64 { data, .. }) = media_source(handle, "")
+        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data.trim())
+    {
+        return format!("{:x}", Sha256::digest(bytes));
+    }
+    format!("{:x}", Sha256::digest(handle))
+}
+
+// 8: tooling drain 2026-12-27, covers every subset of three pictures without an unbounded search; guess.
+const MAX_PICTURE_RETRIES: usize = 8;
+
+/// The smallest sets of `all` to leave out, each after every smaller part of it.
+fn small_omissions<'a>(all: &[&'a str]) -> Vec<Vec<&'a str>> {
+    // More than eight go out in groups of neighbours.
+    let groups: Vec<&[&str]> = all
+        .chunks(all.len().div_ceil(MAX_PICTURE_RETRIES).max(1))
+        .collect();
+    let mut sets = vec![Vec::new()];
+    let mut next = 0;
+    while next < sets.len() && sets.len() <= MAX_PICTURE_RETRIES {
+        let from = sets[next].last().map_or(0, |last| last + 1);
+        for i in from..groups.len() {
+            let mut set = sets[next].clone();
+            set.push(i);
+            sets.push(set);
+            if sets.len() > MAX_PICTURE_RETRIES {
+                break;
+            }
+        }
+        next += 1;
+    }
+    sets.into_iter()
+        .skip(1)
+        .map(|set| set.into_iter().flat_map(|i| groups[i].to_vec()).collect())
+        .collect()
+}
+
+/// Which `pictures` (newest first) to leave out, one set a try, ending with all of them. The
+/// first try the provider accepts is the step's reply, so none is paid for or told and then dropped.
+fn picture_omissions(pictures: &[String]) -> Vec<Vec<&str>> {
+    let all: Vec<&str> = pictures.iter().map(String::as_str).collect();
+    let mut omitted = small_omissions(&all);
+    // Several are bad: keep only the newest half, then the newest quarter, down to the words alone.
+    let mut kept = all.len();
+    while kept > 0 {
+        kept /= 2;
+        let rest = all[kept..].to_vec();
+        if !omitted.contains(&rest) {
+            omitted.push(rest);
+        }
+    }
+    omitted
+}
+
+/// Whether the provider took the request in, even if it then wouldn't answer it.
+fn took_in<T>(answer: &Result<T, TurnError>) -> bool {
+    matches!(
+        answer,
+        Ok(_) | Err(TurnError::Model(ModelError::RefusedForNow { .. }))
+    )
+}
+
+/// The last request sent, and its answer. Only one the provider took in identifies pictures to
+/// leave out of later steps.
+fn retry_invalid_request(
+    request: &ModelRequest,
+    model: &dyn ModelExecutor,
+    why: &str,
+    refused: &mut Vec<String>,
+    send: impl Fn(&ModelRequest) -> Result<crate::ModelStream, TurnError>,
+) -> (ModelRequest, Result<crate::ModelStream, TurnError>) {
+    // A saved picture and an inline copy reach the provider as the same bytes.
+    // Identify them once, then omit all copies in the same attempt.
+    let ids: HashMap<_, _> = request
+        .messages
+        .iter()
+        .flat_map(Message::media_handles)
+        .map(|handle| (handle, picture_id(handle)))
+        .collect();
+    let id = |handle: String| {
+        let known = ids.get(handle.as_str()).cloned();
+        known.unwrap_or_else(|| picture_id(&handle))
+    };
+    let mut seen = HashSet::new();
+    let mut pictures: Vec<_> = (model.picture_handles(request).into_iter())
+        .map(id)
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+    // One held back for size wasn't in the refused request, so it is no suspect.
+    let held_back: HashSet<_> = (model.held_back_pictures(request).into_iter())
+        .map(id)
+        .collect();
+    let any = !pictures.is_empty();
+    let mut waiting = pictures.clone();
+    waiting.retain(|id| held_back.contains(id));
+    pictures.retain(|id| !held_back.contains(id));
+    if !any || why.contains("does not support image input") {
+        let repaired = request.repaired();
+        let answer = send(&repaired);
+        if took_in(&answer) {
+            refused.extend(pictures);
+        }
+        return (repaired, answer);
+    }
+    let repaired = request.without_thinking();
+    if repaired != *request {
+        match send(&repaired) {
+            Err(TurnError::Model(ModelError::InvalidRequest(_))) => {}
+            other => return (repaired, other),
+        }
+    }
+    // Leaving a suspect out can make room for one held back, which could be damaged too, so a few
+    // are tried together.
+    let few = !waiting.is_empty() && pictures.len() + waiting.len() <= MAX_PICTURE_RETRIES;
+    let together: Vec<&str> = (pictures.iter().chain(&waiting))
+        .map(String::as_str)
+        .filter(|_| few)
+        .collect();
+    let mut tries: Vec<_> = small_omissions(&together)
+        .into_iter()
+        .filter(|set| set.iter().any(|id| !held_back.contains(*id)))
+        .map(|set| (set, false))
+        .collect();
+    // Then every one held back stays out, and may go out in a later step.
+    tries.extend(
+        picture_omissions(&pictures)
+            .into_iter()
+            .map(|set| (set, true)),
+    );
+    if pictures.is_empty() {
+        tries.push((Vec::new(), true));
+    }
+    let count = tries.len();
+    for (i, (omitted, hold_back)) in tries.into_iter().enumerate() {
+        let last = i + 1 == count;
+        let mut candidate = repaired.clone();
+        candidate.omit_pictures(|handle| {
+            let id = ids.get(handle)?;
+            if hold_back && held_back.contains(id) {
+                Some("newer pictures needed the room")
+            } else {
+                // The last try is words alone, without even those no provider takes.
+                (last || omitted.contains(&id.as_str())).then_some(PICTURE_REFUSED)
+            }
+        });
+        match send(&candidate) {
+            Err(TurnError::Model(ModelError::InvalidRequest(_))) if !last => {}
+            answer => {
+                if took_in(&answer) {
+                    // One held back that is bad is a suspect once a later step sends it.
+                    let suspects = omitted.into_iter().filter(|id| !held_back.contains(*id));
+                    refused.extend(suspects.map(str::to_owned));
+                }
+                return (candidate, answer);
+            }
+        }
+    }
+    unreachable!("the last try leaves every picture out, and returns")
 }
 
 fn drive(
@@ -6018,37 +6189,61 @@ fn drive(
             cut_off: !steps_left || breaker.is_last_cut(""),
         };
 
-        if let Some(fence) = dctx.ownership_fence {
-            fence.verify_still_owner()?;
+        if !dctx.refused_picture_ids.is_empty() {
+            request.omit_pictures(|handle| {
+                (dctx.refused_picture_ids.contains(&picture_id(handle))).then_some(PICTURE_REFUSED)
+            });
         }
-        // A request the provider refuses outright fails the same way every time, so a stored
-        // block it no longer accepts would sink every later turn: send it repaired, once.
+        let timed_out = || cfg.deadline_ms.is_some_and(|d| deps.clock.now_ms() >= d);
+        let send = |req: &ModelRequest| -> Result<crate::ModelStream, TurnError> {
+            if let Some(fence) = dctx.ownership_fence {
+                fence.verify_still_owner()?;
+            }
+            if deps.cancel.is_cancelled() || timed_out() {
+                return Err(ModelError::Cancelled.into());
+            }
+            // A repair can take several slow refusals, none of which streams anything.
+            deps.cancel.beat();
+            Ok(deps.model.complete(req, deps.cancel)?)
+        };
         deps.cancel.set_ready(true);
         // A continuation streams straight on from the cut-off text, with no step separator.
         let mut separate = emitted_prior_step && !continuing;
         let mut response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
-            let sent = match deps.model.complete(&request, deps.cancel) {
+            let sent = match send(&request) {
                 // The older model gets the blocked request as it is or not at all.
-                Err(ModelError::InvalidRequest(why)) if !request.is_handed_over() => {
+                Err(TurnError::Model(ModelError::InvalidRequest(why)))
+                    if !request.is_handed_over() =>
+                {
                     deps.telemetry.emit(
                         event(deps, cfg, "invalid_request_repaired", Level::Warn)
                             .attr("step", breaker.steps())
-                            .attr("error", why),
+                            .attr("error", why.as_str()),
                     );
-                    // Blocked next, it is this one the older model gets.
-                    request = request.repaired();
-                    deps.model.complete(&request, deps.cancel)
+                    // Blocked next, it is the last one sent that the older model gets.
+                    let (last_sent, answer) = retry_invalid_request(
+                        &request,
+                        deps.model,
+                        &why,
+                        &mut dctx.refused_picture_ids,
+                        send,
+                    );
+                    request = last_sent;
+                    answer
                 }
                 other => other,
             };
             let stream = match sent {
                 Ok(stream) => stream,
-                Err(err @ ModelError::Refused(_)) => return Err(err.into()),
-                Err(ModelError::RefusedForNow {
+                Err(err @ TurnError::Model(ModelError::Refused(_))) => return Err(err),
+                Err(TurnError::Model(ModelError::Cancelled)) if timed_out() => {
+                    return Ok(TurnOutcome::TimedOut { usage: *usage });
+                }
+                Err(TurnError::Model(ModelError::RefusedForNow {
                     category,
                     fallback: to,
-                }) => {
+                })) => {
                     request.fallback = Some(take_over(deps, cfg, &mut fallback, category, to)?);
                     continue;
                 }
@@ -6063,14 +6258,16 @@ fn drive(
                         && request.is_handed_over()
                         && matches!(
                             err,
-                            ModelError::UnsupportedModel(_)
-                                | ModelError::InvalidRequest(_)
-                                | ModelError::ContextOverflow(_)
+                            TurnError::Model(
+                                ModelError::UnsupportedModel(_)
+                                    | ModelError::InvalidRequest(_)
+                                    | ModelError::ContextOverflow(_)
+                            )
                         )
                     {
                         return Err(ModelError::Refused(category.clone()).into());
                     }
-                    return Err(err.into());
+                    return Err(err);
                 }
             };
             // Alive until the reply's first words: what comes before them (usage, thinking) says
@@ -6335,6 +6532,7 @@ fn drive(
             && steps_left;
         let batch = CallBatch {
             calls: &calls,
+            refused_picture_ids: &dctx.refused_picture_ids,
             start: 0,
             results: Vec::new(),
             forced: None,
@@ -6914,6 +7112,7 @@ fn note_repeat(
 
 struct CallBatch<'a> {
     calls: &'a [ToolCall],
+    refused_picture_ids: &'a [String],
     start: usize,
     results: Vec<ContentBlock>,
     forced: Option<(ToolCall, bool)>,
@@ -6952,6 +7151,7 @@ fn process_calls(
 ) -> CallStep {
     let CallBatch {
         calls,
+        refused_picture_ids,
         start,
         mut results,
         mut forced,
@@ -7207,6 +7407,7 @@ fn process_calls(
         cp.min_approver_trust = cp.min_approver_trust.max(cfg.trust).max(tool_needs);
         cp.assistant_message = assistant_message.cloned();
         cp.read_notes = deps.cancel.steer_notes().read;
+        cp.refused_picture_ids = refused_picture_ids.to_vec();
         cp.assistant_message_id = assistant_message_id
             .map(str::to_string)
             .or_else(|| assistant_message.and_then(|m| m.id.clone()));

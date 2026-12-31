@@ -408,6 +408,9 @@ pub struct ApprovalCheckpoint {
     /// Durable note IDs consumed before suspension. The words stay in the history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_notes: Vec<String>,
+    /// Pictures left out of this turn's requests. Never put inline image data in a checkpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_picture_ids: Vec<String>,
     /// Durable lifecycle stage across crash-restart boundaries.
     #[serde(default, skip_serializing_if = "ApprovalStage::is_pending")]
     pub stage: ApprovalStage,
@@ -477,6 +480,7 @@ impl ApprovalCheckpoint {
             completed,
             words_unsent: false,
             read_notes: Vec::new(),
+            refused_picture_ids: Vec::new(),
             stage: ApprovalStage::Pending,
             assistant_message: None,
             assistant_message_id: None,

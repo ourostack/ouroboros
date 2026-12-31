@@ -1482,6 +1482,35 @@ fn a_repaired_request_that_is_then_blocked_is_the_one_handed_over() {
     assert_eq!(over, seen[1]);
 }
 
+/// A picture left out before the block stays out for the older model, in later steps too.
+#[test]
+fn a_picture_left_out_before_a_block_stays_out_for_the_older_model() {
+    let rig = Rig::new(Scripted::with_replies(vec![
+        Err(ModelError::InvalidRequest("a picture it can't read".into())),
+        blocked(),
+        Ok(calls(&[("t1", "read", json!({"tag": "a"}))])),
+        Ok(say("Fine.")),
+    ]));
+    let picture = |name: &str| ContentBlock::Media {
+        handle: format!("session-media:{name}"),
+        mime_type: "image/png".into(),
+        alt_text: None,
+    };
+    let mut user = Message::user_text("Compare these.");
+    user.content.extend([picture("damaged"), picture("good")]);
+    run_turn(&rig.deps(), &cfg(), &mut Vec::new(), user).unwrap();
+    let seen = rig.model.requests();
+    let has = |i: usize, name: &str| format!("{:?}", seen[i].messages).contains(name);
+    assert!(has(0, "session-media:damaged"));
+    for i in 1..4 {
+        assert!(has(i, "session-media:good"), "request {i}");
+        assert!(!has(i, "session-media:damaged"), "request {i}");
+    }
+    let mut over = seen[2].clone();
+    assert!(over.fallback.take().is_some());
+    assert_eq!(over, seen[1]);
+}
+
 /// Some chats show words before a tool call as a message of their own, and others drop them, so both
 /// those and the last words say who wrote them.
 #[test]

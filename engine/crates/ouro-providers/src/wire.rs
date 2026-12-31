@@ -415,7 +415,7 @@ pub(crate) fn json_refusal(v: &Value) -> Option<ModelError> {
 /// provider may answer and a turn waits for another credential. Other 403s, a request too large for
 /// the context window and any other 4xx are terminal, so no retry or failover is spent on them. A
 /// 400 or 422 that is none of those is `InvalidRequest`: the provider refused what was sent, so
-/// the turn repairs the request once (see [`ouro_core::exec::ModelRequest::repaired`]).
+/// the turn can repair the request (see [`ouro_core::exec::ModelRequest::repaired`]).
 pub fn map_http_error_at(
     status: u16,
     headers: &[(String, String)],

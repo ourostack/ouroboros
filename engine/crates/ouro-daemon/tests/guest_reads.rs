@@ -1039,6 +1039,181 @@ fn what_guests_say_after_a_whole_measure_counts_toward_the_limit() {
 }
 
 #[test]
+fn private_pictures_do_not_exhaust_a_guests_picture_repair() {
+    check_filtered_picture_repair(true);
+}
+
+#[test]
+fn unavailable_saved_pictures_do_not_exhaust_a_guests_picture_repair() {
+    check_filtered_picture_repair(false);
+}
+
+fn check_filtered_picture_repair(private_results: bool) {
+    use base64::Engine as _;
+    let w = world();
+    let picture = |shade| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(1, 1, image::Rgb([shade, 0, 0]))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
+        )
+    };
+    let refused = picture(0);
+    let good = picture(255);
+    let hidden: Vec<_> = (1..=8)
+        .map(|n| {
+            if private_results {
+                picture(n)
+            } else {
+                format!("session-media:{n:064x}")
+            }
+        })
+        .collect();
+    let opening = |trust| {
+        ContentBlock::text(
+            ouro_mind::prompt::render_turn_context(&format!(
+                "time_utc: 2026-12-29T00:00:00Z\nsense: chat\ntrust: {trust}"
+            ))
+            .unwrap(),
+        )
+    };
+    let history = vec![
+        Message::user(vec![
+            opening("Friend"),
+            ContentBlock::media(&refused, "image/png", None),
+        ]),
+        Message::assistant_text("The first picture arrived."),
+        Message::user(vec![
+            opening(if private_results { "Family" } else { "Friend" }),
+            ContentBlock::text("Read these pictures."),
+        ]),
+        Message::assistant(vec![ContentBlock::tool_use(
+            "private",
+            "view_image",
+            json!({}),
+        )]),
+        Message::user(vec![ContentBlock::tool_result_with_media(
+            "private",
+            "earlier pictures",
+            false,
+            hidden
+                .iter()
+                .map(|handle| ContentBlock::media(handle, "image/png", None))
+                .collect(),
+        )]),
+        Message::assistant_text("Read."),
+        Message::user(vec![
+            opening("Friend"),
+            ContentBlock::media(&good, "image/png", None),
+        ]),
+        Message::assistant_text("The next picture arrived."),
+    ];
+    assert!(
+        w.daemon
+            .arc_store()
+            .unwrap()
+            .put_session_history_blob_cas(SAM, &serde_json::to_string(&history).unwrap(), 0)
+            .unwrap()
+            .is_some()
+    );
+    image::RgbImage::from_pixel(1, 1, image::Rgb([0, 255, 0]))
+        .save(w.root.join("skills/orchard/next.png"))
+        .unwrap();
+    let later = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD
+            .encode(std::fs::read(w.root.join("skills/orchard/next.png")).unwrap())
+    );
+    let model = ScriptedModel::new(Box::new(move |request, _| {
+        let handles: Vec<_> = request
+            .messages
+            .iter()
+            .flat_map(Message::media_handles)
+            .collect();
+        assert!(
+            handles
+                .iter()
+                .all(|handle| !hidden.iter().any(|p| p.as_str() == *handle)),
+            "hidden or unavailable pictures reached the provider"
+        );
+        if handles.contains(&refused.as_str()) {
+            return Err(ModelError::InvalidRequest("one picture was refused".into()));
+        }
+        assert!(
+            handles.contains(&good.as_str()),
+            "the good picture was lost"
+        );
+        let results: Vec<_> = request
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                    ..
+                } => {
+                    if tool_use_id == "later" {
+                        assert!(!*is_error, "{content}");
+                    }
+                    Some(tool_use_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        let (block, stop) = if !results.contains(&"approved") {
+            (
+                ContentBlock::tool_use("approved", "send_money", json!({})),
+                StopReason::ToolUse,
+            )
+        } else if !results.contains(&"later") {
+            (
+                ContentBlock::tool_use(
+                    "later",
+                    "view_image",
+                    json!({"path": "skills/orchard/next.png"}),
+                ),
+                StopReason::ToolUse,
+            )
+        } else {
+            assert_eq!(handles.len(), 2, "the later good picture was lost");
+            assert!(
+                handles.contains(&later.as_str()),
+                "the later pixels changed"
+            );
+            (
+                ContentBlock::text("Both good pictures arrived."),
+                StopReason::EndTurn,
+            )
+        };
+        Ok(vec![ModelEvent::Block(block), ModelEvent::Stop(stop)])
+    }));
+    let turn = TurnRequest::new(
+        SAM,
+        "Keep the readable pictures and continue after approval.",
+    );
+    w.clock.advance(10);
+    let report = w.daemon.run_turn(&turn, &model).unwrap();
+    let card = report.approval.unwrap();
+    let answer = ApprovalAnswer {
+        checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+        digest: card["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let report = w
+        .daemon
+        .decide_approval(&answer, None, turn.lane, &model)
+        .unwrap();
+    assert_eq!(report.status, "completed");
+    assert_eq!(report.text, "Both good pictures arrived.");
+}
+
+#[test]
 fn a_chat_is_still_measured_when_a_guests_turn_is_not_told_who_left_a_note() {
     let w = world();
     let recorder = w.daemon.outbound_recorder("steer_session");

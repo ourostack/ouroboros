@@ -1659,9 +1659,12 @@ impl ToolExecutor for ScreenshotTool {
     }
 
     fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         let n = call.input["n"].as_u64().unwrap() as usize;
         let first = n < SCREENSHOTS;
+        let mut png = Vec::new();
+        image::RgbImage::new(1, 1)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
         png.resize(if first { SCREENSHOT_BYTES } else { self.last }, n as u8);
         let url = format!("data:image/png;base64,{}", STANDARD.encode(png));
         ToolOutcome::ok_with_media(
@@ -1760,7 +1763,11 @@ fn screenshots_that_outgrow_a_request_leave_it_oldest_first_and_can_be_seen_agai
         let path = note.split('`').nth(1).unwrap_or_else(|| panic!("{note}"));
         assert!(note.contains("view_image"), "{note}");
         let png = std::fs::read(path).unwrap();
-        assert_eq!(usize::from(png[8]), i, "the oldest screenshots leave first");
+        assert_eq!(
+            usize::from(*png.last().unwrap()),
+            i,
+            "the oldest screenshots leave first"
+        );
         let look = ToolCall {
             id: "look".into(),
             name: "view_image".into(),
@@ -1769,6 +1776,218 @@ fn screenshots_that_outgrow_a_request_leave_it_oldest_first_and_can_be_seen_agai
         let seen = VisionTools::new(root.clone()).execute(&look, &context);
         assert!(!seen.is_error && seen.media.len() == 1, "{}", seen.content);
     }
+}
+
+#[test]
+fn pictures_that_fit_again_after_an_omission_can_also_be_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, _) = daemon(&root);
+    // Four 6.1 MB encoded pictures cross the existing 24 MB request limit.
+    let d = d.with_tools(screenshots(4_575_000));
+    let model = Scripted::new(|_, request| {
+        if !request.messages.iter().any(Message::has_tool_use) {
+            let mut events: Vec<_> = (20..24)
+                .map(|n| {
+                    Ok(ModelEvent::Block(ContentBlock::tool_use(
+                        format!("picture-{n}"),
+                        "screenshot",
+                        json!({"n": n}),
+                    )))
+                })
+                .collect();
+            events.push(Ok(ModelEvent::Stop(StopReason::ToolUse)));
+            return stream(events);
+        }
+        let pictures: Vec<_> = request
+            .messages
+            .iter()
+            .flat_map(Message::media_handles)
+            .map(|handle| {
+                let (_, data) = handle.split_once(";base64,").unwrap();
+                *STANDARD.decode(data).unwrap().last().unwrap()
+            })
+            .collect();
+        if pictures.contains(&20) || pictures.contains(&23) {
+            return Err(ModelError::InvalidRequest("one picture was refused".into()));
+        }
+        assert_eq!(pictures, [21, 22], "both acceptable pictures must survive");
+        reply("Both good pictures arrived.", Usage::default())
+    });
+    let report = d
+        .run_turn(
+            &turn("pictures", "Read the pictures.", "k1"),
+            model.as_ref(),
+        )
+        .unwrap();
+    assert_completed(&report);
+    assert_eq!(report.text, "Both good pictures arrived.");
+}
+
+#[test]
+fn pictures_in_output_an_overflow_dropped_do_not_hide_a_new_good_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let mut earlier = noras_request_and_a_listing();
+    let ContentBlock::ToolResult { media, .. } = &mut earlier[2].content[0] else {
+        panic!("the listing has no result");
+    };
+    *media = (1..=7)
+        .map(|shade| {
+            let mut png = Vec::new();
+            image::RgbImage::from_pixel(1, 1, image::Rgb([shade, 0, 0]))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            let url = format!("data:image/png;base64,{}", STANDARD.encode(png));
+            ContentBlock::media(url, "image/png", None)
+        })
+        .collect();
+    seed_history(&root, "house", &earlier);
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(screenshots(4_000));
+    let model = Scripted::new(|_, request| {
+        let mut results = request.messages.iter().flat_map(|m| &m.content);
+        // Leaving the listing's pictures out isn't enough: its text has to go too.
+        if results.any(|block| {
+            matches!(block, ContentBlock::ToolResult { content, .. } if content.contains("shed/a.txt\nshed"))
+        }) {
+            return Err(overflow());
+        }
+        let look = |n: usize| {
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                format!("picture-{n}"),
+                "screenshot",
+                json!({"n": n}),
+            )))
+        };
+        let looked = |id: &str| id.starts_with("picture-");
+        if !(request.messages.iter()).any(|m| m.tool_uses().iter().any(|(id, ..)| looked(id))) {
+            return stream(vec![
+                look(20),
+                look(21),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]);
+        }
+        let pictures: Vec<_> = request
+            .messages
+            .iter()
+            .flat_map(Message::media_handles)
+            .map(|handle| {
+                let (_, data) = handle.split_once(";base64,").unwrap();
+                *STANDARD.decode(data).unwrap().last().unwrap()
+            })
+            .collect();
+        if pictures.contains(&21) {
+            return Err(ModelError::InvalidRequest("one picture was refused".into()));
+        }
+        assert_eq!(pictures, [20], "the good picture must survive");
+        reply("The good picture arrived.", Usage::default())
+    });
+
+    let report = d
+        .run_turn(&turn("house", "And now?", "k1"), model.as_ref())
+        .unwrap();
+
+    assert_completed(&report);
+    assert_eq!(report.text, "The good picture arrived.");
+}
+
+#[test]
+fn pictures_held_back_for_size_do_not_make_a_good_one_go_with_a_bad_one() {
+    const GOOD: usize = 27;
+    const BAD: usize = 28;
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(screenshots(3_000_000));
+    let model = Scripted::new(|_, request| {
+        let look = |n: usize| {
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                format!("picture-{n}"),
+                "screenshot",
+                json!({"n": n}),
+            )))
+        };
+        let looks = |from: usize, to: usize| {
+            let mut events: Vec<_> = (from..=to).map(look).collect();
+            events.push(Ok(ModelEvent::Stop(StopReason::ToolUse)));
+            stream(events)
+        };
+        let asked = request.messages.iter().flat_map(Message::tool_uses).count();
+        if asked == 0 {
+            return looks(20, GOOD - 1);
+        }
+        if asked < 8 {
+            return looks(GOOD, BAD);
+        }
+        let shown: Vec<_> = (request.messages.iter())
+            .flat_map(Message::media_handles)
+            .map(|handle| {
+                let (_, data) = handle.split_once(";base64,").unwrap();
+                usize::from(*STANDARD.decode(data).unwrap().last().unwrap())
+            })
+            .collect();
+        assert!(shown.len() < 9, "size must hold some back");
+        if shown.contains(&BAD) {
+            return Err(ModelError::InvalidRequest("one picture was refused".into()));
+        }
+        assert!(shown.contains(&GOOD), "the good picture must survive");
+        reply("The good picture arrived.", Usage::default())
+    });
+
+    let report = d
+        .run_turn(&turn("house", "And now?", "k1"), model.as_ref())
+        .unwrap();
+
+    assert_completed(&report);
+    assert_eq!(report.text, "The good picture arrived.");
+}
+
+#[test]
+fn a_bad_picture_sent_after_an_overflow_does_not_take_a_good_one_with_it() {
+    // Refusing these for size leaves the last five. Cutting all of them afresh to the limit that
+    // worked would leave three, and call the bad one held back.
+    const LOOKS: usize = 18;
+    const BAD: usize = 13;
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(screenshots(SCREENSHOT_BYTES));
+    let model = Scripted::new(|_, request| {
+        if !request.messages.iter().any(|m| !m.tool_uses().is_empty()) {
+            let mut events: Vec<_> = (0..LOOKS)
+                .map(|n| {
+                    let id = format!("picture-{n}");
+                    let call = ContentBlock::tool_use(id, "screenshot", json!({"n": n}));
+                    Ok(ModelEvent::Block(call))
+                })
+                .collect();
+            events.push(Ok(ModelEvent::Stop(StopReason::ToolUse)));
+            return stream(events);
+        }
+        let shown: Vec<_> = (request.messages.iter())
+            .flat_map(Message::media_handles)
+            .map(|handle| {
+                let (_, data) = handle.split_once(";base64,").unwrap();
+                usize::from(*STANDARD.decode(data).unwrap().last().unwrap())
+            })
+            .collect();
+        if shown.len() > 8 {
+            return Err(overflow());
+        }
+        if shown.contains(&BAD) {
+            return Err(ModelError::InvalidRequest("one picture was refused".into()));
+        }
+        assert_eq!(shown, [14, 15, 16, 17], "only the bad picture goes");
+        reply("The good pictures arrived.", Usage::default())
+    });
+
+    let report = d
+        .run_turn(&turn("house", "And now?", "k1"), model.as_ref())
+        .unwrap();
+
+    assert_completed(&report);
+    assert_eq!(report.text, "The good pictures arrived.");
 }
 
 #[test]

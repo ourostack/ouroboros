@@ -151,6 +151,7 @@ fn fs_tools_refuse_paths_outside_the_workspace() {
 #[cfg(unix)]
 #[test]
 fn file_tools_stay_in_the_workspace_while_its_folders_change() {
+    use base64::Engine as _;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     let base = tempfile::tempdir().unwrap();
     let base = base.path().canonicalize().unwrap();
@@ -158,11 +159,27 @@ fn file_tools_stay_in_the_workspace_while_its_folders_change() {
     let dir = open.join("dir");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::create_dir(&other).unwrap();
-    let gif = |tail: &str| [b"GIF89a".as_slice(), tail.as_bytes()].concat();
+    let gif = |color| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(1, 1, image::Rgb(color))
+            .write_to(&mut bytes, image::ImageFormat::Gif)
+            .unwrap();
+        bytes.into_inner()
+    };
+    let own_gif = gif([255, 0, 0]);
+    let other_gif = gif([0, 0, 255]);
+    let own_image = format!(
+        "data:image/gif;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&own_gif)
+    );
+    let other_image = format!(
+        "data:image/gif;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&other_gif)
+    );
     std::fs::write(dir.join("a.txt"), "mine\n").unwrap();
-    std::fs::write(dir.join("a.gif"), gif("mine")).unwrap();
+    std::fs::write(dir.join("a.gif"), own_gif).unwrap();
     std::fs::write(other.join("a.txt"), "not yours\n").unwrap();
-    std::fs::write(other.join("a.gif"), gif("not yours")).unwrap();
+    std::fs::write(other.join("a.gif"), other_gif).unwrap();
     std::fs::write(other.join("theirs.txt"), "not yours\n").unwrap();
     let before = std::fs::read_dir(&other).unwrap().count();
 
@@ -236,6 +253,13 @@ fn file_tools_stay_in_the_workspace_while_its_folders_change() {
         };
         let as_expected = said.is_error == fails && said.content.contains(says);
         assert!(as_expected, "{name} {input}: {}", said.content);
+        if *name == "view_image" {
+            let [ContentBlock::Media { handle, .. }] = said.media.as_slice() else {
+                panic!("view_image did not attach one picture: {said:?}");
+            };
+            assert_eq!(handle, &own_image);
+            assert_ne!(handle, &other_image);
+        }
     }
     std::fs::remove_file(dir.join("c.txt")).unwrap();
     std::fs::remove_dir_all(dir.join("new")).unwrap();
@@ -276,10 +300,9 @@ fn file_tools_stay_in_the_workspace_while_its_folders_change() {
             let until = std::time::Instant::now() + std::time::Duration::from_millis(700);
             while std::time::Instant::now() < until {
                 let said = tool.execute(&call, &own);
-                let image = said
-                    .media
-                    .iter()
-                    .any(|m| format!("{m:?}").contains("R0lGODlhbm90"));
+                let image = said.media.iter().any(
+                    |m| matches!(m, ContentBlock::Media { handle, .. } if handle == &other_image),
+                );
                 let intact = std::fs::read(other.join("a.txt")).is_ok_and(|t| t == b"not yours\n")
                     && std::fs::read_dir(&other).unwrap().count() == before;
                 let listed = said.content.contains("theirs.txt") && name == "glob";
@@ -969,6 +992,20 @@ fn subagent_spawner_wires_around_the_base_tools_without_a_cycle() {
 }
 
 #[test]
+fn view_image_rejects_a_damaged_body_without_attaching_it() {
+    let workspace = tempfile::tempdir().unwrap();
+    let vision = ouro_hands::VisionTools::new(workspace.path());
+    let path = workspace.path().join("first.jpg");
+    image::RgbImage::new(32, 32).save(&path).unwrap();
+    let mut damaged = std::fs::read(&path).unwrap();
+    damaged[200..].fill(0x55);
+    std::fs::write(&path, damaged).unwrap();
+    let bad = run(&vision, "view_image", json!({"path": "first.jpg"}));
+    assert!(bad.is_error && bad.media.is_empty(), "{}", bad.content);
+    assert!(bad.content.contains("decode") && bad.content.contains("first.jpg"));
+}
+
+#[test]
 fn view_image_validates_formats_magic_bytes_confinement_and_size_cap() {
     use ouro_hands::VisionTools;
     use ouro_hands::vision::MAX_IMAGE_BYTES;
@@ -977,26 +1014,28 @@ fn view_image_validates_formats_magic_bytes_confinement_and_size_cap() {
     let outside = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(workspace.path().join("shots")).unwrap();
 
-    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
-    let jpg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F'];
-    let gif_bytes = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec();
-    let webp_bytes = b"RIFF\x10\x00\x00\x00WEBPVP8 \x04\x00\x00\x00".to_vec();
-
-    std::fs::write(workspace.path().join("shots/ui.png"), &png_bytes).unwrap();
-    std::fs::write(workspace.path().join("shots/photo.jpg"), &jpg_bytes).unwrap();
-    std::fs::write(workspace.path().join("shots/anim.gif"), &gif_bytes).unwrap();
-    std::fs::write(workspace.path().join("shots/diagram.webp"), &webp_bytes).unwrap();
-    std::fs::write(workspace.path().join("shots/no_ext"), &png_bytes).unwrap();
+    let pixel = image::RgbImage::new(1, 1);
+    for file in ["ui.png", "photo.jpg", "anim.gif", "diagram.webp"] {
+        pixel
+            .save(workspace.path().join("shots").join(file))
+            .unwrap();
+    }
+    let png = workspace.path().join("shots/ui.png");
+    std::fs::copy(&png, workspace.path().join("shots/no_ext")).unwrap();
     std::fs::write(workspace.path().join("shots/empty.png"), b"").unwrap();
     std::fs::write(workspace.path().join("shots/fake.png"), b"not an image").unwrap();
-    std::fs::write(workspace.path().join("shots/mismatch.png"), &jpg_bytes).unwrap();
+    std::fs::copy(
+        workspace.path().join("shots/photo.jpg"),
+        workspace.path().join("shots/mismatch.png"),
+    )
+    .unwrap();
 
     let mut huge = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     huge.resize((MAX_IMAGE_BYTES + 1) as usize, 0);
     std::fs::write(workspace.path().join("shots/huge.png"), &huge).unwrap();
 
     let outside_png = outside.path().join("secret.png");
-    std::fs::write(&outside_png, &png_bytes).unwrap();
+    std::fs::copy(&png, &outside_png).unwrap();
 
     let vision = VisionTools::new(workspace.path());
 

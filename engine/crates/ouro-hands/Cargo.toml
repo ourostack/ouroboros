@@ -11,6 +11,7 @@ autotests = false
 ouro-core.workspace = true
 ouro-arc.workspace = true
 ouro-sandbox.workspace = true
+image.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -23,6 +24,7 @@ url = "2"
 rustix.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 tempfile.workspace = true
 
 [lints]

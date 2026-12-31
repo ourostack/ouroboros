@@ -212,7 +212,7 @@ pub fn media_note(mime_type: &str, alt_text: Option<&str>, reason: &str) -> Cont
 /// base64-encoded, 8000x8000 px, and 3000 px a side on every platform once a request carries
 /// more than 20 images. Anthropic refuses the whole request when one image breaks them.
 const MAX_IMAGE_BASE64_BYTES: usize = 10_000_000;
-const MAX_IMAGE_PX: u32 = 8000;
+pub const MAX_IMAGE_PX: u32 = 8000;
 const MANY_IMAGES: usize = 20;
 const MAX_IMAGE_PX_MANY: u32 = 3000;
 /// How much of an image's base64 is read for its size: enough to pass a JPEG's metadata.
@@ -729,6 +729,27 @@ impl Message {
             })
             .filter_map(|b| match b {
                 ContentBlock::Media { handle, .. } => Some(handle.as_str()),
+                _ => None,
+            })
+    }
+
+    /// [`Self::media_handles`] without those a request always leaves out, however few images it
+    /// has. A handle that isn't loaded yet counts.
+    pub(crate) fn sendable_pictures(&self) -> impl Iterator<Item = &str> {
+        self.content
+            .iter()
+            .flat_map(|b| match b {
+                ContentBlock::ToolResult { media, .. } => media.as_slice(),
+                other => std::slice::from_ref(other),
+            })
+            .filter_map(|b| match b {
+                ContentBlock::Media {
+                    handle, mime_type, ..
+                } if media_source(handle, mime_type).is_none()
+                    || unsendable_media(handle, mime_type, MAX_IMAGE_PX).is_none() =>
+                {
+                    Some(handle.as_str())
+                }
                 _ => None,
             })
     }

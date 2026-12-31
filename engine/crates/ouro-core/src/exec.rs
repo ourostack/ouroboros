@@ -1464,54 +1464,42 @@ impl ModelRequest {
         }
     }
 
-    /// This request with what providers most often refuse taken out, sent once when one refuses
-    /// the request itself ([`ModelError::InvalidRequest`]): no thinking blocks and no thinking
-    /// asked for (a signature from another model or provider, or a tool call it expected
-    /// thinking before), and each image or file as a short note instead.
+    /// Last resort for a provider that accepts neither thinking nor pictures.
     pub fn repaired(&self) -> ModelRequest {
-        let messages = self
-            .messages
-            .iter()
-            .map(|m| Message {
-                content: m.content.iter().filter_map(repaired_block).collect(),
-                ..m.clone()
-            })
-            .collect();
-        ModelRequest {
-            messages,
-            thinking: None,
-            ..self.clone()
+        let mut repaired = self.without_thinking();
+        repaired.omit_pictures(|_| Some(PICTURE_REFUSED));
+        repaired
+    }
+
+    /// Remove thinking a provider may reject (a signature from another model or a tool
+    /// call it expected thinking before). A refusal alone doesn't implicate any picture.
+    pub(crate) fn without_thinking(&self) -> ModelRequest {
+        let mut repaired = self.clone();
+        repaired.thinking = None;
+        for message in &mut repaired.messages {
+            message.content.retain(|b| !b.is_thinking());
+        }
+        repaired
+    }
+
+    /// Puts a note in place of each picture `why` gives a reason to leave out.
+    pub(crate) fn omit_pictures(&mut self, why: impl Fn(&str) -> Option<&'static str>) {
+        for block in self.messages.iter_mut().flat_map(Message::media_blocks_mut) {
+            if let ContentBlock::Media {
+                handle,
+                mime_type,
+                alt_text,
+            } = block
+                && let Some(why) = why(handle)
+            {
+                *block = crate::message::media_note(mime_type, alt_text.as_deref(), why);
+            }
         }
     }
 }
 
-fn repaired_block(block: &ContentBlock) -> Option<ContentBlock> {
-    match block {
-        b if b.is_thinking() => None,
-        ContentBlock::Media {
-            mime_type,
-            alt_text,
-            ..
-        } => Some(crate::message::media_note(
-            mime_type,
-            alt_text.as_deref(),
-            "the request was refused with it; this model may not take pictures",
-        )),
-        ContentBlock::ToolResult {
-            tool_use_id,
-            content,
-            is_error,
-            media,
-            ..
-        } => Some(ContentBlock::tool_result_with_media(
-            tool_use_id,
-            content,
-            *is_error,
-            media.iter().filter_map(repaired_block).collect(),
-        )),
-        other => Some(other.clone()),
-    }
-}
+/// Why a picture the provider wouldn't take is missing from a request.
+pub(crate) const PICTURE_REFUSED: &str = "the provider refused the request with this picture";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelEvent {
@@ -1548,8 +1536,8 @@ pub enum ModelError {
     #[error("context window exceeded: {0}")]
     ContextOverflow(String),
     /// The provider refused this request's content as invalid (HTTP 400 or 422): something in
-    /// what was sent, such as a stored block it no longer accepts. Sending the same request
-    /// again fails the same way; [`ModelRequest::repaired`] is what to send once instead.
+    /// what was sent, such as a stored block it no longer accepts. The turn can repair
+    /// the request before retrying. A policy refusal is a separate, terminal error.
     #[error("provider refused the request: {0}")]
     InvalidRequest(String),
     /// The provider does not offer the requested model (unknown, unsupported or retired): no
@@ -1671,6 +1659,28 @@ pub trait ModelExecutor: Send + Sync {
     /// refresh a session to answer this.
     fn cached_token_expiry_ms(&self) -> Option<u64> {
         None
+    }
+
+    /// Pictures that can reach the provider, newest messages first. One no provider takes is
+    /// left out, as a filtering wrapper leaves out hidden or trimmed ones, so they don't spend
+    /// the turn's repair attempts. Those held back for size are in [`Self::held_back_pictures`]
+    /// too.
+    fn picture_handles(&self, request: &ModelRequest) -> Vec<String> {
+        request
+            .messages
+            .iter()
+            .rev()
+            .filter(|message| message.removed.is_none())
+            .flat_map(Message::sendable_pictures)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The [`Self::picture_handles`] of `request`, just refused, that [`Self::complete`] had left
+    /// out to keep it small enough. None of them made the provider refuse it, but one can go out
+    /// once another picture is left out.
+    fn held_back_pictures(&self, _request: &ModelRequest) -> Vec<String> {
+        Vec::new()
     }
 
     fn complete(

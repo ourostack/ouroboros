@@ -55,6 +55,7 @@ rustix = { workspace = true, features = ["process"] }
 uds_windows.workspace = true
 
 [dev-dependencies]
+image.workspace = true
 ouro-daemon = { path = ".", features = ["test-telemetry"] }
 ouro-vault = { workspace = true, features = ["stand-in"] }
 # The copies' tests build each Teams and A2A message, and seal each A2A reply, with the senses'
@@ -71,3 +72,7 @@ workspace = true
 [[test]]
 name = "ouro-daemon"
 path = "tests/main.rs"
+
+[[example]]
+name = "view_image"
+test = true

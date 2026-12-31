@@ -1971,8 +1971,9 @@ fn view_image_round_trips_real_pixels_through_daemon_turn_and_provider_serializa
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(dir.path(), &agent(json!({})));
     std::fs::create_dir_all(root.join("shots")).unwrap();
-    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
-    std::fs::write(root.join("shots/screen.png"), &png_bytes).unwrap();
+    image::RgbImage::new(1, 1)
+        .save(root.join("shots/screen.png"))
+        .unwrap();
 
     let daemon = Daemon::open(&root).unwrap();
     let model = Arc::new(VisionRoundTripModel {

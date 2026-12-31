@@ -7,7 +7,7 @@ use ouro_core::{
     ContentBlock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
 };
 use serde_json::{Value, json};
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::Path;
 
 /// Maximum local image size accepted by `view_image` (5 MiB).
@@ -108,6 +108,23 @@ impl VisionTools {
                 "`{requested}` claimed `{claimed}`, but magic bytes are `{detected}`"
             ));
         }
+
+        // A file can have the right signature but no readable pixels. Bound the decode
+        // by the same dimensions a provider will accept, even for a tiny compressed file.
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(ouro_core::MAX_IMAGE_PX);
+        limits.max_image_height = Some(ouro_core::MAX_IMAGE_PX);
+        let mut reader = image::ImageReader::new(Cursor::new(&bytes));
+        reader.set_format(
+            image::ImageFormat::from_mime_type(detected)
+                .ok_or_else(|| format!("cannot decode `{requested}` as {detected}"))?,
+        );
+        reader.limits(limits);
+        reader.decode().map_err(|e| {
+            format!(
+                "cannot decode `{requested}` as {detected}: {e}. Try another copy with view_image."
+            )
+        })?;
 
         let rel_path = path
             .strip_prefix(&root)
