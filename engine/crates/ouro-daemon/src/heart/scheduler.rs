@@ -1824,7 +1824,7 @@ impl BackgroundScheduler {
                     .map(|wait_ms| finished_ms.saturating_add(wait_ms));
                 let (id, claim) = (&claimed.task.id, &claimed.claim_token);
                 if let Some(job) = &job {
-                    let stopped = match (failed, waiting_on, outcome_str.as_str()) {
+                    let stopped = match (failed, &waiting_on, outcome_str.as_str()) {
                         (Some(why), ..) => Some(why),
                         (_, Some(_), _) | (_, _, "completed") => None,
                         (_, _, other) => Some(format!("its turn ended `{other}`")),
