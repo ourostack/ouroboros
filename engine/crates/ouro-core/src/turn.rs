@@ -5953,7 +5953,7 @@ fn drive(
             return Ok(TurnOutcome::Cancelled);
         }
         let now_ms = deps.clock.now_ms();
-        let deadline_ms = deadline_ms(cfg, &deps.cancel);
+        let deadline_ms = deadline_ms(cfg, deps.cancel);
         if deadline_ms.is_some_and(|d| now_ms >= d) {
             return Ok(TurnOutcome::TimedOut { usage: *usage });
         }
