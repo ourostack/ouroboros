@@ -2152,10 +2152,8 @@ mod tests {
         assert!(broke.contains("ended before it finished reading the messages"));
         assert!(!broke.contains("connect-messages"), "{broke}");
         let held = mac.held.lock().unwrap();
-        let slow = Reader {
-            wait: Duration::from_millis(50),
-            ..Reader::own(mac.dir.path())
-        };
+        let mut slow = Reader::own(mac.dir.path());
+        slow.wait = Duration::from_millis(50);
         let hung = Chats::read(&slow, || None).err().unwrap();
         assert!(hung.contains("still listing the chats"), "{hung}");
         assert!(!hung.contains("connect-messages"), "{hung}");

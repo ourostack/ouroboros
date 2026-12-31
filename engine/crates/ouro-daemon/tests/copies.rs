@@ -7362,7 +7362,7 @@ mod only_one_has {
             "messages": [message("2026-12-22T09:00:00Z", "newer words")],
         })));
         imsg_in(&person, &near);
-        open_door(&agent, person);
+        let theirs = open_door(&agent, person);
 
         let (mini, studio) = (w.start("mini"), w.start("studio"));
         let up = [&mini, &studio];
