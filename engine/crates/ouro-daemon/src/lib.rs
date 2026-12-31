@@ -7724,6 +7724,7 @@ impl Daemon {
             req.inbound_key.as_deref(),
             heart::asks::goes_on(req.inbound_key.as_deref()),
         );
+        handed_off.heeds_its_chat(&cancel, &self.stopping);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -8450,6 +8451,7 @@ impl Daemon {
             original_key.as_deref(),
             true,
         );
+        handed_off.heeds_its_chat_again(&history, &cancel, &self.stopping);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
