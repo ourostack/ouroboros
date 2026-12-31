@@ -314,7 +314,10 @@ pub(super) fn report_with(
             data["ok"] = json!(false);
         }
     }
-    if let Some(servers) = status.as_ref().map(|s| &s["mcp_servers"]["servers"]) {
+    if let Some(unlisted) = unlisted_servers(status.as_ref(), &daemon.mcp_tools().status_snapshot())
+    {
+        data["mcp"] = unlisted;
+    } else if let Some(servers) = status.as_ref().map(|s| &s["mcp_servers"]["servers"]) {
         let mut servers = servers.clone();
         let kept = daemon.bundle().root().join("state").join("mcp");
         let redactor = daemon.redactor();
@@ -328,9 +331,11 @@ pub(super) fn report_with(
             }
         }
         data["mcp"] = json!({"servers": servers});
-        if probe && let Some((_, client)) = crate::live_client_for(daemon.bundle().root()) {
+        if probe {
             // Null when the daemon couldn't be asked.
-            data["mcp"]["sign_ins"] = client.mcp_sign_ins().unwrap_or_default();
+            data["mcp"]["sign_ins"] = crate::live_client_for(daemon.bundle().root())
+                .and_then(|(_, client)| client.mcp_sign_ins().ok())
+                .unwrap_or_default();
         }
         if mcp_lines(&data["mcp"]).iter().any(|line| !line.ok) {
             data["ok"] = json!(false);
@@ -2312,11 +2317,39 @@ fn package_line(server: &Value) -> Option<Line> {
     Some(line)
 }
 
+/// The names of the tool servers this agent has, from `configured`, when `status` doesn't list how
+/// they are: no daemon answered, as while one starts, or it couldn't read its own status. What
+/// they were red for has not cleared.
+fn unlisted_servers(status: Option<&Value>, configured: &Value) -> Option<Value> {
+    if status.is_some_and(|s| s["mcp_servers"]["servers"].is_array()) {
+        return None;
+    }
+    let servers = configured["servers"].as_array()?.iter();
+    let names: Vec<&Value> = servers
+        .filter(|s| s.get("package").is_some() || !is_desk_server(s))
+        .map(|s| &s["name"])
+        .collect();
+    (!names.is_empty()).then(|| json!({"unlisted": names}))
+}
+
 /// The `mcp` lines for the running daemon's MCP servers other than Desk's, which `desk` covers:
 /// one red line per server that isn't running and won't come back on a call, saying when Ouro
-/// tries again, and per server that says it is signed out, or one green line. None without a
-/// daemon or servers.
+/// tries again, and per server that says it is signed out, or one green line. One unread line when
+/// the daemon didn't list the agent's servers. None without servers.
 fn mcp_lines(mcp: &Value) -> Vec<Line> {
+    if let Some(names) = mcp["unlisted"].as_array() {
+        let names: Vec<String> = names.iter().map(|n| format!("`{}`", text(n))).collect();
+        return vec![Line {
+            unread: true,
+            ..Line::green(
+                "mcp",
+                format!(
+                    "couldn't check {}: the daemon isn't running, or hasn't said how its tool servers are",
+                    names.join(", ")
+                ),
+            )
+        }];
+    }
     let Some(servers) = mcp["servers"].as_array() else {
         return Vec::new();
     };
@@ -3948,6 +3981,20 @@ for line in sys.stdin:
         let answer = broken.mcp_tools().call("friends", "release", json!({}));
         assert_eq!(answer.unwrap().unwrap(), "0.1.0-alpha.63");
         assert_eq!(saved(), good);
+    }
+
+    #[test]
+    fn tool_servers_are_unread_when_the_daemon_answers_without_listing_them() {
+        let has = json!({"servers": [{"name": "web"}, {"name": "desk"}]});
+        // What `/health` says when the daemon can't read its database.
+        let health = json!({"status": "ok", "senses": []});
+        let lines = mcp_lines(&unlisted_servers(Some(&health), &has).unwrap());
+        assert!(lines.len() == 1 && lines[0].unproven(), "{lines:?}");
+        assert!(lines[0].says.starts_with("couldn't check `web`:"));
+        let desk = json!({"servers": [{"name": "desk"}]});
+        assert_eq!(unlisted_servers(None, &desk), None);
+        let listed = json!({"mcp_servers": {"servers": []}});
+        assert_eq!(unlisted_servers(Some(&listed), &has), None);
     }
 
     #[test]
