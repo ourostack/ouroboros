@@ -1507,6 +1507,52 @@ fn a_refused_job_reports_its_real_end_after_the_wait_was_reported() {
 }
 
 #[test]
+fn a_job_nobody_answers_in_time_is_told_of_as_stopped() {
+    let w = approval_world(model(|_, _| Ok(call("reserve", "reserve", json!({})))));
+    w.hand_off(&comparison());
+    w.settle();
+    for part in ["waits for approval to run `reserve`", "ouro-v2 approvals"] {
+        assert!(w.sent()[0].contains(part), "{part}: {}", w.sent()[0]);
+    }
+    w.clock.advance(16 * MINUTE);
+    w.settle();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    for part in ["It stopped early: nobody approved", "in time"] {
+        assert!(sent[1].contains(part), "{part}: {}", sent[1]);
+    }
+}
+
+/// Each thing it needs a yes for is told of, and none of them as its end.
+#[test]
+fn a_job_that_needs_a_second_yes_says_so_and_then_how_it_ends() {
+    let w = approval_world(model(|_, request| {
+        let results = request.messages.iter().flat_map(|m| &m.content);
+        let results = results.filter(|b| matches!(b, ouro_core::ContentBlock::ToolResult { .. }));
+        Ok(match results.count() {
+            0 => call("first", "reserve", json!({"seat": 1})),
+            1 => call("second", "reserve", json!({"seat": 2})),
+            _ => say("Both seats are booked."),
+        })
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    assert_eq!(decide(&w, &id, true).status, "awaiting_approval");
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    for told in &sent {
+        assert!(told.contains("waits for approval"), "{told}");
+    }
+    assert_eq!(decide(&w, &id, true).text, "Both seats are booked.");
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 3, "{sent:#?}");
+    assert!(sent[2].contains("It finished, and says:\nBoth seats are booked."));
+}
+
+#[test]
 fn an_approved_try_keeps_its_result_while_another_try_waits() {
     let w = approval_world(model(|prompt, request| {
         if request

@@ -7721,6 +7721,8 @@ impl Daemon {
             &req.session,
             &cancel,
             req.trust,
+            req.inbound_key.as_deref(),
+            heart::asks::goes_on(req.inbound_key.as_deref()),
         );
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
@@ -7769,7 +7771,7 @@ impl Daemon {
             _ => None,
         };
         own_jobs.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
-        handed_off.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
+        handed_off.end(&history, outcome.as_ref().ok(), self.clock.now_ms());
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         if let Some(result) = refused {
             return result.map(|r| self.finish(&cfg, r));
@@ -8445,6 +8447,8 @@ impl Daemon {
             &req.session,
             &cancel,
             req.trust,
+            original_key.as_deref(),
+            true,
         );
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
@@ -8543,7 +8547,7 @@ impl Daemon {
         };
         let finished = resume.result.as_ref().is_ok_and(answered_or_waits);
         own_jobs.end(&history, finished);
-        handed_off.end(&history, finished);
+        handed_off.end(&history, resume.result.as_ref().ok(), self.clock.now_ms());
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let disposition = resume.disposition;

@@ -9,6 +9,7 @@
 //! is done once it reached the person. While a turn of the asking chat runs, that turn is told
 //! instead ([`InTurn`]) and no other starts.
 
+use crate::heart::asks::{self, WaitsFor};
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
 use ouro_arc::{
@@ -16,6 +17,7 @@ use ouro_arc::{
     TASK_WATCHING,
 };
 use ouro_core::redact::SecretRedactor;
+use ouro_core::turn::TurnOutcome;
 use ouro_core::{
     CancelToken, ContentBlock, Message, OsRng, Role, ToolCall, ToolContext, ToolDescriptor,
     ToolExecutor, ToolOutcome, Trust, deed, random_hex, telling_arg,
@@ -76,7 +78,11 @@ pub(crate) struct HandOff {
     /// it can be looked up, also once the job has written more.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hidden: Vec<String>,
-    /// How its last turn ended, until the asker has been told.
+    /// The approval the asker was last told it waits for, because it has no chat to be asked in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asked: Option<String>,
+    /// How its last turn ended, until the asker has been told. One that waits for a yes has not
+    /// ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     ended: Option<Ended>,
     /// What the asker hasn't been told yet.
@@ -118,6 +124,8 @@ struct News {
 enum Kind {
     Asks,
     Quiet,
+    /// It needs a yes that nobody can be asked for where it was handed off.
+    Waits,
     Ended,
 }
 
@@ -183,6 +191,12 @@ impl HandOff {
                  ask them. Pass it on with `hand_off` {}.",
                 json!({"id": id, "say": "<the answer, in their words>"})
             ),
+            Kind::Waits => {
+                "Tell them it needs their yes: `ouro-v2 approvals` on this machine lists what \
+                 it asks for, and how to approve or deny it. It goes on by itself with the answer, \
+                 and you are woken with how it ends."
+                    .into()
+            }
             Kind::Quiet => {
                 let look = if trust == Trust::Family {
                     format!("See where it stands with `peek_session` on `scheduled:{id}`. ")
@@ -427,7 +441,7 @@ pub(crate) fn call(
     let given = |key: &str| text(input, key).is_some();
     match (given("job"), given("say") || given("id"), given("ask")) {
         (true, false, false) => start(store, host, now_ms, input, ctx),
-        (false, true, false) => say(store, input, ctx),
+        (false, true, false) => say(store, now_ms, input, ctx),
         (false, false, true) => ask(store, redactor, input, ctx),
         _ => Err(
             "pass one of these: `job` with `done_when` to hand a job off, `id` with `say` to tell \
@@ -564,12 +578,13 @@ fn start(
     }))
 }
 
-fn say(store: &ArcStore, input: &Value, ctx: &ToolContext) -> Result<Value, String> {
+fn say(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Result<Value, String> {
     let (Some(id), Some(words)) = (text(input, "id"), text(input, "say")) else {
         return Err("`id` and `say` go together: which job, and what to tell it".into());
     };
     let elsewhere = store.elsewhere();
     let chat = ouro_hands::chat_of(Some(store), ctx);
+    let waits_for = asks::waits_for(store, id, now_ms).unwrap_or_default();
     let (next, result) = update(store, id, |job, task| {
         if ctx.trust.is_guest() && job.asker != chat {
             return Err(format!("no job `{id}` was handed off in this chat"));
@@ -595,19 +610,36 @@ fn say(store: &ArcStore, input: &Value, ctx: &ToolContext) -> Result<Value, Stri
                 "Its last try failed; it reads this when it is tried again."
             }
             (None, "active" | "running" | TASK_WATCHING) => "It reads this at its next step.",
+            _ if waits_for == Some(WaitsFor::Answer) => {
+                "It waits for a yes. What it asks for doesn't reflect this: if this changes it, \
+                 have them deny that request. It reads this once they have answered or the time \
+                 for that is up."
+            }
+            _ if waits_for == Some(WaitsFor::Question) => {
+                "It is about to ask them for a yes to something that doesn't reflect this. It \
+                 reads this once they have answered or the time for that is up."
+            }
+            _ if waits_for == Some(WaitsFor::Call) => {
+                "The call they approved runs as it was asked, before the job reads this."
+            }
+            _ if waits_for == Some(WaitsFor::Turn) => {
+                "It has the answer it asked for, or none in time, and reads this as it goes on."
+            }
             _ => "It had ended, and goes on from where it was.",
         };
         // It goes on, so its question and its silence are overtaken. A result nobody has heard
         // yet, which may be that of every try, is told here instead.
         job.question = None;
-        let result = job.news.take().filter(|n| n.kind == Kind::Ended);
+        let overtaken = job.news.take_if(|n| n.kind != Kind::Waits);
+        let result = overtaken.filter(|n| n.kind == Kind::Ended);
         job.said_n += 1;
         job.said.push(Said {
             n: job.said_n,
             text: words.into(),
             tried: false,
         });
-        job.done = false;
+        // What comes of it now is told afresh.
+        (job.done, job.ended) = (false, None);
         Ok((next, result.map(|n| n.text)))
     })?;
     let mut told = json!({
@@ -709,6 +741,8 @@ pub(crate) struct Went<'a> {
     pub text: Option<&'a str>,
     /// Why it stopped, `None` when it finished.
     pub stopped: Option<String>,
+    /// It needs a yes, and goes on after the answer.
+    pub waits: bool,
     /// It is tried again.
     pub again: bool,
 }
@@ -733,6 +767,10 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         // A turn picked up after a restart may never have shown it what it was told since, so only
         // what its history shows is dropped, and the rest starts it again.
         job.said.retain(|s| heard(&history, id, s.n) != Some(true));
+        if went.waits {
+            // The turn that goes on after the answer reads the rest, and says how it ends.
+            return Ok(());
+        }
         let mut stopped = went.stopped;
         let known = read.said.last().map_or(0, |s| s.n);
         // Words that came later start it again anyway, and these go with them.
@@ -752,6 +790,56 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         }
         job.ended = Some(ending(turn, went.text, stopped));
         Ok(())
+    })
+}
+
+/// Whether the turn with this key did the work of job `id` since `began_ms`, and wasn't started by
+/// somebody who wrote in its session.
+fn is_own(key: &str, id: &str, began_ms: u64) -> bool {
+    asks::goes_on(Some(key)) || is_run(key, id, began_ms)
+}
+
+/// Whether the scheduler started the turn with this key for job `id` since `began_ms`.
+fn is_run(key: &str, id: &str, began_ms: u64) -> bool {
+    let due = key
+        .strip_prefix("scheduled:")
+        .and_then(|key| key.strip_prefix(id)?.strip_prefix(':')?.parse().ok());
+    due.is_some_and(|due: u64| due >= began_ms)
+}
+
+/// The last turn of job `id` in `history` since `began_ms`.
+fn own_turn<'h>(history: &'h [Message], id: &str, began_ms: u64) -> &'h [Message] {
+    let mut keys = history.iter().filter_map(crate::resume::turn_key);
+    let Some(first) = keys.find(|key| is_run(key, id, began_ms)) else {
+        return &[];
+    };
+    let last = keys.rfind(|key| is_own(key, id, began_ms));
+    crate::resume::span(history, last.unwrap_or(first))
+        .map(|(start, _, end)| &history[start..end])
+        .unwrap_or_default()
+}
+
+/// Whether the last turn of handed-off job `id` came to its end.
+pub(super) fn finished(arc: &ArcStore, id: &str) -> bool {
+    let history = saved_history(arc, &format!("scheduled:{id}"));
+    of(arc, id).is_some_and(|job| {
+        ouro_core::turn::finished_reply(own_turn(&history, id, job.began_ms)).is_some()
+    })
+}
+
+/// Keeps that nothing more is tried for job `id` after an answer, and `why`. Whether its asker is
+/// told of that: not for one that wasn't handed off, or that they were told is over.
+pub(super) fn gave_up(arc: &ArcStore, id: &str, why: &str) -> Result<bool, String> {
+    if of(arc, id).is_none() {
+        return Ok(false);
+    }
+    let history = saved_history(arc, &format!("scheduled:{id}"));
+    update(arc, id, |job, _| {
+        if !job.done && job.ended.is_none() {
+            let turn = own_turn(&history, id, job.began_ms);
+            job.ended = Some(ending(turn, None, Some(why.into())));
+        }
+        Ok(!job.done)
     })
 }
 
@@ -799,6 +887,9 @@ impl Row {
                 && self.job.question.is_none()
     }
 }
+
+/// The status of a task whose turn ended to wait for a yes.
+const AWAITING: &str = "awaiting_approval";
 
 /// Starts the jobs that can go on, and wakes the chats that jobs have news for.
 pub(crate) fn scan(
@@ -970,6 +1061,15 @@ fn step(
     let before = rec.body.clone();
     let task = &mut rec.body;
     let mut starts = false;
+    let ended = !matches!(task.status.as_str(), "active" | "running") && job.began_ms > 0;
+    // A turn of its own for what it was told would leave the call it asks about behind, and the yes
+    // would have nothing to run. The turn that goes on after the answer reads it.
+    let asks = ended
+        // One that goes on after an answer says itself how it ends.
+        && (goes_on(arc, &session)
+            // With no word yet of how it ended, it may have gone on after one question to the next.
+            || (!job.said.is_empty() || job.ended.is_none())
+                && asks::waits_for(arc, &row.id, now_ms)?.is_some());
     match task.status.as_str() {
         "active" | "running" => {
             let seen = arc.session_history_generation(&session)?;
@@ -1015,6 +1115,23 @@ fn step(
                 );
             }
         }
+        _ if asks => {
+            let open = asks::unasked(arc, &row.id, now_ms)?;
+            if open.is_none() {
+                // They answered before the asker heard of it.
+                job.news.take_if(|n| n.kind == Kind::Waits);
+            }
+            if let Some(cp) = open.filter(|cp| job.asked.as_ref() != Some(&cp.id)) {
+                let tool = redactor.redact(&cp.tool_call.name);
+                let left = cp.expires_at_ms.saturating_sub(now_ms).div_ceil(60_000);
+                let text = format!(
+                    "It waits for approval to run `{tool}` within {left} min, and nobody can be \
+                     asked for that where it was handed off. Without a yes it stops."
+                );
+                job.asked = Some(cp.id);
+                job.tell(Kind::Waits, text);
+            }
+        }
         _ if job.began_ms == 0 || !job.said.is_empty() => {
             starts = true;
             task.status = "active".into();
@@ -1031,19 +1148,20 @@ fn step(
             task.enabled = true;
         }
         status if job.ended.is_none() => {
-            // A build that doesn't keep how it went ran it.
+            // It waited for a yes and nothing kept how it went on, or a build that doesn't keep
+            // that ran it.
             let history = saved_history(arc, &session);
-            let at = crate::resume::opened(&history);
-            let current = history.get(at).and_then(crate::resume::turn_key);
-            let current = current
-                .and_then(|key| key.rsplit_once(':')?.1.parse::<u64>().ok())
-                .is_some_and(|due| due >= job.began_ms);
-            let turn = if current { &history[at..] } else { &[] };
-            job.ended = Some(ending(
-                turn,
-                None,
-                (status == "failed").then(|| "its turn failed".into()),
-            ));
+            let turn = own_turn(&history, &row.id, job.began_ms);
+            let why = match status {
+                "failed" => Some("its turn failed"),
+                AWAITING if ouro_core::turn::finished_reply(turn).is_some() => None,
+                AWAITING if asks::ran_out(arc, &row.id, job.asked.as_deref())? => {
+                    Some("nobody approved what it asked for in time, so that didn't run")
+                }
+                AWAITING => Some("it went on after they had answered, and that turn failed"),
+                _ => None,
+            };
+            job.ended = Some(ending(turn, None, why.map(Into::into)));
         }
         _ => {}
     }
@@ -1099,6 +1217,7 @@ fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc
     let what = match news.kind {
         Kind::Asks => "A job you handed off asks something",
         Kind::Quiet => "A job you handed off has gone quiet",
+        Kind::Waits => "A job you handed off waits for a yes",
         Kind::Ended => "A job you handed off is over",
     };
     let mut wake = arc.wake_task(
@@ -1148,9 +1267,17 @@ fn heard(history: &[Message], id: &str, n: u32) -> Option<bool> {
     answered_since(history, |text| text.contains(&mark))
 }
 
-type Running = HashMap<(PathBuf, String), Vec<(CancelToken, Trust)>>;
+/// A turn that runs, for the jobs of its chat.
+struct RunningTurn {
+    turn: CancelToken,
+    trust: Trust,
+    /// It goes on after an answer to what it asked, or after the time for one.
+    goes_on: bool,
+}
 
-/// The turns running in this process and their trust, by their bundle's database and session.
+type Running = HashMap<(PathBuf, String), Vec<RunningTurn>>;
+
+/// The turns running in this process, by their bundle's database and session.
 fn running_turns() -> MutexGuard<'static, Running> {
     static RUNNING: OnceLock<Mutex<Running>> = OnceLock::new();
     let running = RUNNING.get_or_init(Mutex::default);
@@ -1160,13 +1287,19 @@ fn running_turns() -> MutexGuard<'static, Running> {
 /// Whether a turn runs in `session` that may hear what a job with `trust` says. One left behind for
 /// dead may never return, so it hears nothing.
 fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust) -> bool {
+    runs(arc, session, |turn| turn.trust >= trust)
+}
+
+/// Whether a turn that goes on after an answer runs in `session`.
+fn goes_on(arc: &ArcStore, session: &str) -> bool {
+    runs(arc, session, |turn| turn.goes_on)
+}
+
+/// Whether a turn like this runs in `session`, leaving out one left behind for dead.
+fn runs(arc: &ArcStore, session: &str, like: impl Fn(&RunningTurn) -> bool) -> bool {
     running_turns()
         .get(&turn_key(arc, session))
-        .is_some_and(|turns| {
-            turns
-                .iter()
-                .any(|(turn, may)| *may >= trust && !turn.is_abandoned())
-        })
+        .is_some_and(|turns| turns.iter().any(|t| like(t) && !t.turn.is_abandoned()))
 }
 
 /// A running turn's hold on the news of the jobs its chat handed off, and on what its own job is
@@ -1177,6 +1310,9 @@ pub(crate) struct InTurn<'a> {
     key: (PathBuf, String),
     turn: CancelToken,
     trust: Trust,
+    /// The key of the message it answers.
+    answers: Option<String>,
+    goes_on: bool,
 }
 
 impl<'a> InTurn<'a> {
@@ -1186,9 +1322,15 @@ impl<'a> InTurn<'a> {
         session: &str,
         turn: &CancelToken,
         trust: Trust,
+        answers: Option<&str>,
+        goes_on: bool,
     ) -> Self {
         let key = turn_key(arc, session);
-        let running = (turn.clone(), trust);
+        let running = RunningTurn {
+            turn: turn.clone(),
+            trust,
+            goes_on,
+        };
         running_turns()
             .entry(key.clone())
             .or_default()
@@ -1199,6 +1341,8 @@ impl<'a> InTurn<'a> {
             key,
             turn: turn.clone(),
             trust,
+            answers: answers.map(Into::into),
+            goes_on,
         }
     }
 
@@ -1208,12 +1352,30 @@ impl<'a> InTurn<'a> {
         news.iter().map(|text| self.redactor.redact(text)).collect()
     }
 
-    /// Ends the hold. When the turn `finished` its work, what the model answered after is told;
-    /// the rest is told by the next scan.
-    pub(crate) fn end(self, history: &[Message], finished: bool) {
-        if finished {
-            settle(self.arc, &self.key.1, self.trust, history);
+    /// Ends the hold. When the turn finished its work, what the model answered after is told; the
+    /// rest is told by the next scan. `outcome` is how the turn ended, if it did.
+    pub(crate) fn end(self, history: &[Message], outcome: Option<&TurnOutcome>, now_ms: u64) {
+        let session = &self.key.1;
+        let Some(outcome) = outcome.filter(|o| crate::answered_or_waits(o)) else {
+            return;
+        };
+        if let Some(id) = session.strip_prefix("scheduled:") {
+            // Any other turn in its session, one somebody wrote there, isn't the job's end.
+            let own =
+                |key: &String| of(self.arc, id).is_some_and(|job| is_own(key, id, job.began_ms));
+            let ended = match outcome {
+                TurnOutcome::Completed { text, .. }
+                    if self.goes_on && self.answers.as_ref().is_some_and(own) =>
+                {
+                    Some(ending(history, Some(&self.redactor.redact(text)), None))
+                }
+                _ => None,
+            };
+            // One it asked in another turn since may still be open.
+            let ended = ended.filter(|_| !asks::is_open(self.arc, id, now_ms));
+            settle_own(self.arc, id, history, ended);
         }
+        settle(self.arc, session, self.trust, history);
     }
 }
 
@@ -1221,7 +1383,7 @@ impl Drop for InTurn<'_> {
     fn drop(&mut self) {
         let mut running = running_turns();
         if let Some(turns) = running.get_mut(&self.key) {
-            turns.retain(|(turn, _)| !turn.shares_mailbox(&self.turn));
+            turns.retain(|t| !t.turn.shares_mailbox(&self.turn));
             if turns.is_empty() {
                 running.remove(&self.key);
             }
@@ -1270,17 +1432,29 @@ fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec
     news
 }
 
+/// Drops what job `id` was told and has answered after, and keeps that a turn which went on after
+/// a yes finished: its task still has the outcome of the turn that stopped to ask. `ended` is how,
+/// `None` when the turn didn't finish.
+fn settle_own(arc: &ArcStore, id: &str, history: &[Message], ended: Option<Ended>) {
+    let Some(job) = of(arc, id) else { return };
+    if job.said.is_empty() && (ended.is_none() || job.done || job.ended.is_some()) {
+        return;
+    }
+    // Unsaved, it is told again: twice rather than never.
+    let _ = update(arc, id, |job, task| {
+        job.said.retain(|s| heard(history, id, s.n) != Some(true));
+        // One that runs as its own task says how it went to `went`.
+        let runs = matches!(task.status.as_str(), "active" | "running");
+        if !runs && !job.done && job.ended.is_none() {
+            job.ended = ended;
+        }
+        Ok(())
+    });
+}
+
 /// Marks what the model of a turn that finished in `session` answered after as told.
 fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
     // Unsaved, it is told again: twice rather than never.
-    if let Some(id) = session.strip_prefix("scheduled:")
-        && of(arc, id).is_some_and(|job| !job.said.is_empty())
-    {
-        let _ = update(arc, id, |job, _| {
-            job.said.retain(|s| heard(history, id, s.n) != Some(true));
-            Ok(())
-        });
-    }
     for (id, job) in asked_here(arc, session, trust) {
         let head = job.head(&id);
         if job.news.is_some() && answered(history, &head) == Some(true) {
@@ -1321,8 +1495,24 @@ mod turn_tests {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let redactor = SecretRedactor::new();
-        let older = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Friend);
-        let newer = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Family);
+        let older = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Friend,
+            None,
+            false,
+        );
+        let newer = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Family,
+            None,
+            false,
+        );
         drop(older);
         assert!(turn_that_may_hear(&arc, "chat", Trust::Family));
         drop(newer);
@@ -1334,9 +1524,33 @@ mod turn_tests {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let redactor = SecretRedactor::new();
-        let older = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Family);
-        let newer = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Friend);
-        let another = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Friend);
+        let older = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Family,
+            None,
+            false,
+        );
+        let newer = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Friend,
+            None,
+            false,
+        );
+        let another = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Friend,
+            None,
+            false,
+        );
         assert!(turn_that_may_hear(&arc, "chat", Trust::Family));
         drop(older);
         assert!(!turn_that_may_hear(&arc, "chat", Trust::Family));
@@ -1353,10 +1567,18 @@ mod turn_tests {
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let redactor = SecretRedactor::new();
         let stuck = CancelToken::new();
-        let older = InTurn::begin(&arc, &redactor, "chat", &stuck, Trust::Family);
+        let older = InTurn::begin(&arc, &redactor, "chat", &stuck, Trust::Family, None, false);
         stuck.abandon();
         assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend));
-        let newer = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Friend);
+        let newer = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Friend,
+            None,
+            false,
+        );
         assert!(turn_that_may_hear(&arc, "chat", Trust::Friend));
         assert!(!turn_that_may_hear(&arc, "chat", Trust::Family));
         drop(newer);
@@ -1393,8 +1615,24 @@ mod turn_tests {
             job,
             task: arc.get_scheduled_task("job").unwrap(),
         };
-        let older = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Family);
-        let newer = InTurn::begin(&arc, &redactor, "chat", &CancelToken::new(), Trust::Family);
+        let older = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Family,
+            None,
+            false,
+        );
+        let newer = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &CancelToken::new(),
+            Trust::Family,
+            None,
+            false,
+        );
         drop(older);
         let mut scan = Scan::default();
         wake(&arc, &mut row, 2, &mut scan).unwrap();
