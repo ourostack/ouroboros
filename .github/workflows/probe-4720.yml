@@ -1,0 +1,44 @@
+name: probe-4720
+on: push
+permissions:
+  contents: read
+jobs:
+  see:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: actions/setup-node@v6
+        with: { node-version: 22, cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - run: |
+          set +e
+          npm run build > /tmp/b.txt 2>&1; echo "RESULT build $?"
+          git worktree add -q /tmp/base 35484d91c0bbbfb2fb658b68b1c6232c5c96c5cc && ln -s "$PWD/node_modules" /tmp/base/node_modules
+          (cd /tmp/base && npm run build > /tmp/b2.txt 2>&1; echo "RESULT build-base $?")
+          for which in fix base; do
+            pkg="$PWD"; [ $which = base ] && pkg=/tmp/base
+            while read -r setup after t; do
+              h=$(mktemp -d); echo "CASE $which $(HOME=$h timeout 90 node case-4720.mjs "$pkg" $setup $after $t 2>/tmp/e.txt </dev/null | grep '^@@' | cut -c1-1500)"
+              [ -s /tmp/e.txt ] && tail -2 /tmp/e.txt
+            done <<'L'
+          telegram-notools-direct same beside-settle
+          telegram-notools-direct same plain-settle
+          telegram-notools-fallback same beside-settle
+          telegram-notools-fallback same plain-settle
+          mcp-notools-direct same beside-settle
+          mcp-notools-direct same plain-settle
+          tui-notools same beside-settle
+          tui-notools same plain-settle
+          tui-tools same beside-settle
+          tui-tools same plain-settle
+          tui-tools corrected beside-settle
+          tui-tools corrected plain-settle
+          L
+          done
+          npx vitest run --coverage --coverage.include=src/senses/cli/tui-store.ts --coverage.include=src/heart/core.ts > /tmp/g.txt 2>&1; echo "RESULT tests $?"; grep -E "FAIL|Tests |AssertionError|tui-store.ts|core.ts|threshold" /tmp/g.txt | head -40
+          npx eslint src/heart/core.ts src/senses/cli/tui-store.ts src/__tests__/heart/core-tool-loop.test.ts src/__tests__/senses/cli/tui-store-edge-cases.test.ts; echo "RESULT eslint $?"; npx tsc --noEmit; echo "RESULT tsc $?"
+          cp /tmp/base/src/heart/core.ts src/heart/core.ts; cp /tmp/base/src/senses/cli/tui-store.ts src/senses/cli/tui-store.ts
+          npx vitest run src/__tests__/heart/core-tool-loop.test.ts src/__tests__/senses/cli/tui-store-edge-cases.test.ts > /tmp/r.txt 2>&1; echo "RESULT new-tests-on-old-code $?"; grep -E "FAIL|Tests |AssertionError" /tmp/r.txt | head -30
+          exit 0
