@@ -1566,7 +1566,7 @@ impl Copies {
                 return false;
             }
             of["session"] == session
-                && of["input"] == *input
+                && asked(&of["input"]) == asked(input)
                 && (of["key"] == key || (moves(session) && of["wake"] == wake))
         });
         kept.into_iter().map(|d| (d.id, d.generation)).collect()
@@ -3249,6 +3249,19 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_call_with_its_first_words_put_another_way_is_the_same_call() {
+        let call = from_studio("there");
+        let (from, now) = ((call.session.as_str(), call.wake.as_deref()), call.at_ms);
+        let mut input = call.input.clone();
+        input["opening"] = json!("Hi!");
+        assert_eq!(call.is_for(from, &call.key, &input, now), Ok(true));
+        assert_eq!(call.is_for(from, "new", &input, now), Ok(true));
+        input["conversation_id"] = json!("other-chat");
+        assert!(call.is_for(from, &call.key, &input, now).is_err());
+        assert_eq!(call.is_for(from, "new", &input, now), Ok(false));
+    }
+
+    #[test]
     fn a_send_in_doubt_stays_so_past_its_turn_and_a_restart_until_the_remote_is_seen() {
         let input = message().input;
         let dir = tempfile::tempdir().unwrap();
@@ -3263,6 +3276,9 @@ mod tests {
         note["turns"][0]["state"] = json!("done");
         hear(&here, note);
         assert!(look(&here, "next", &input).is_err());
+        let mut reworded = input.clone();
+        reworded["opening"] = json!("Hi!");
+        assert!(look(&here, "reworded", &reworded).is_err());
         let mut other = input.clone();
         other["conversation_id"] = json!("other-chat");
         assert_eq!(look(&here, "other", &other), Ok(None));
