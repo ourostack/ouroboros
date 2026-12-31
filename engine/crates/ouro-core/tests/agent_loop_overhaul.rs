@@ -2550,3 +2550,28 @@ fn a_message_has_the_same_key_however_its_lines_are_worded() {
     // The word means nothing special to any other tool.
     assert_ne!(key("write_note", "one"), key("write_note", "two"));
 }
+
+#[test]
+fn only_the_two_lines_are_left_out_of_what_a_message_does() {
+    let deed = |tool: &str, input: serde_json::Value| ouro_core::deed(tool, &input).into_owned();
+    let seen = json!({"as_seen": "none", "path": "/menu.png"});
+    assert_eq!(
+        deed(
+            "send_message",
+            json!({"as_said": "Kit asked.", "attachments": [seen, "/map.png"]})
+        ),
+        json!({"attachments": [{"path": "/menu.png"}, "/map.png"]})
+    );
+    // An older caller's input, a wrong one and another tool's stay as they were.
+    for (tool, input) in [
+        (
+            "send_message",
+            json!({"attachments": [{"path": "/menu.png"}], "text": "hi"}),
+        ),
+        ("send_message", json!({"attachments": {"as_seen": "none"}})),
+        ("send_message", json!("hi")),
+        ("write_note", json!({"attachments": [seen]})),
+    ] {
+        assert_eq!(deed(tool, input.clone()), input);
+    }
+}
