@@ -45,6 +45,7 @@ use ouro_arc::{
     query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
 };
 use ouro_core::hooks::Hooks;
+use ouro_core::outside::mark as mark_outside;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::{NarrowedTools, stopped_short};
@@ -71,6 +72,7 @@ use ouro_sandbox::{Sandbox, SandboxSpec};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
+use ouro_sense_host::outside;
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::steer::ActiveTurn;
 use ouro_sense_sdk::protocol::HealthReport;
@@ -1151,11 +1153,18 @@ impl DaemonTools {
                         }),
                     ),
                 };
+                let text = self.redactor.redact(&m.text);
+                let transport = m.session.split(':').next().unwrap_or_default();
+                let sender = by.as_deref().filter(|_| m.kind == MomentKind::Received);
+                let text = match sender.and_then(|who| outside::source(transport, who)) {
+                    Some(from) => mark_outside(&from, &text),
+                    None => text,
+                };
                 let mut entry = json!({
                     "at": crate::format_utc_iso8601(m.at_ms),
                     "kind": kind,
                     "id": m.message_id.unwrap_or(m.key),
-                    "text": self.redactor.redact(&m.text),
+                    "text": text,
                 });
                 if let Some(by) = by {
                     entry["by"] = json!(by);
@@ -2228,6 +2237,7 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
+            .with_outside("your own records, which quote other people")
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "sense_status",

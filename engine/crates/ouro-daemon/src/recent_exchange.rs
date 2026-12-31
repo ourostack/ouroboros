@@ -766,7 +766,7 @@ fn one_line(text: &str) -> String {
     }
     let mut cut: String = flat.chars().take(RECENT_TEXT_CHARS - 1).collect();
     cut.push('…');
-    cut
+    ouro_core::outside::closed(cut)
 }
 
 #[cfg(test)]

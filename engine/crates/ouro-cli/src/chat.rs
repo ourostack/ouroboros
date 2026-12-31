@@ -587,7 +587,8 @@ impl Watch {
                 };
                 let id = self.asked.remove(at);
                 let end = if *is_error {
-                    let why = content.lines().find(|l| !l.trim().is_empty());
+                    let why = ouro_core::outside::unmarked(content);
+                    let why = why.lines().find(|l| !l.trim().is_empty());
                     ToolEnd::Failed(why.unwrap_or_default().to_string())
                 } else {
                     ToolEnd::Ok

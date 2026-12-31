@@ -6772,12 +6772,14 @@ fn execute_group(
 }
 
 /// Redacts a finished call's output, runs the post-tool hook, records telemetry and appends
-/// the result, with any context the call's hooks added after it.
+/// the result, marked when its words come from `outside` (see [`crate::outside`]), with any
+/// context the call's hooks added after it.
 fn settle(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     call: &ToolCall,
     out: ToolOutcome,
+    outside: Option<&str>,
     pre_context: &[String],
     results: &mut Vec<ContentBlock>,
 ) {
@@ -6785,7 +6787,9 @@ fn settle(
         content,
         mut is_error,
         mut media,
+        words,
     } = out;
+    let mut from = words.source(outside).map(|from| deps.redactor.redact(from));
     let mut content = deps.redactor.redact(&content);
     let mut input =
         serde_json::json!({ "args": call.input, "content": content, "is_error": is_error });
@@ -6797,11 +6801,15 @@ fn settle(
         content = format!("blocked by hook: {reason}");
         is_error = true;
         media.clear();
+        from = None;
     } else if let Some(replaced) = post.content {
         content = deps.redactor.redact(&replaced);
     }
     let mut context = pre_context.to_vec();
     context.extend(post.injected_context);
+    if let Some(from) = from.filter(|_| !content.trim().is_empty()) {
+        content = crate::outside::mark(&from, &content);
+    }
     let content = with_hook_context(content, &context);
     deps.telemetry.emit(
         event(deps, cfg, "tool_call", Level::Debug)
@@ -6896,6 +6904,10 @@ fn process_calls(
             .iter()
             .find(|d| d.name == name)
             .is_none_or(|d| d.effect == Effect::Read)
+    };
+    let outside = |name: &str| {
+        let tool = descriptors.iter().find(|d| d.name == name)?;
+        tool.outside.as_deref()
     };
     let width = cfg.max_parallel_reads.max(1);
     let is_rest = |call: &ToolCall| cfg.rest_enabled && call.name == "rest";
@@ -7030,7 +7042,16 @@ fn process_calls(
             // redact model-visible output and mutate `is_error = true`: a succeeded side effect
             // whose output was redacted by a hook still executed and MUST record `Executed`.
             let raw_executor_failed = out.is_error;
-            settle(deps, cfg, &member.call, out, &member.context, &mut results);
+            let outside = outside(&member.call.name);
+            settle(
+                deps,
+                cfg,
+                &member.call,
+                out,
+                outside,
+                &member.context,
+                &mut results,
+            );
             // Redacting the receipt in a post hook doesn't undo a successful rest or tapback.
             if is_rest(&member.call) && !raw_executor_failed {
                 skipped(calls, i + 1, &mut results, "the turn already rested");
@@ -7126,7 +7147,7 @@ fn process_calls(
         }
         if let Err(e) = deps.approvals.put(&cp) {
             let out = ToolOutcome::error(format!("approval could not be recorded: {e}"));
-            settle(deps, cfg, &call, out, &[], &mut results);
+            settle(deps, cfg, &call, out, None, &[], &mut results);
             i += 1;
             if let Some(reason) = note_repeat(breaker, &call, Duration::ZERO, &mut results) {
                 skipped(calls, i, &mut results, "tool loop broken");

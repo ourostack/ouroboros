@@ -2,6 +2,7 @@
 //! messages, and nothing is ever summarized. Changing that needs Ari's say-so. A trim starts past
 //! `maxTokens` and stops `contextMargin` percent under the chat's room.
 
+use ouro_core::outside::mark;
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_mind::bundle::ContextSettings;
 use ouro_mind::context::{OUTPUT_LEFT, drop_tool_outputs, estimate_sent_tokens, trim_report};
@@ -246,7 +247,11 @@ fn what_was_saved_of_an_output_can_still_be_found() {
         json!({"exit_code": 0, "stdout": "z".repeat(4_000), "full_output": full}).to_string()
     };
     let mut messages = [
-        call("long", "shell", &shell(json!("/tmp/all-of-it.txt"))),
+        call(
+            "long",
+            "shell",
+            &mark("a command's output", &shell(json!("/tmp/all-of-it.txt"))),
+        ),
         call("short", "shell", &shell(json!(null))),
         [
             Message::assistant(vec![ContentBlock::tool_use(

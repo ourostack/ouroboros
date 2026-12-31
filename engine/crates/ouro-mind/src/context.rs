@@ -6,6 +6,7 @@
 
 use crate::budget::ContextBudget;
 use ouro_core::message::media_note;
+use ouro_core::outside::unmarked;
 use ouro_core::{ContentBlock, Message, Role, estimate_tokens};
 use std::path::{Path, PathBuf};
 
@@ -252,7 +253,7 @@ fn what_is_left(content: &str, media: &[ContentBlock], bundle_root: &Path) -> St
         ("watch_id", "Its watch_id is"),
     ];
     if named.iter().any(|(key, _)| content.contains(key))
-        && let Ok(output) = serde_json::from_str::<serde_json::Value>(content)
+        && let Ok(output) = serde_json::from_str::<serde_json::Value>(unmarked(content))
     {
         for (key, says) in named {
             if let Some(value) = output[key].as_str() {

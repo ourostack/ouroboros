@@ -1438,11 +1438,11 @@ fn answered_or_waits(outcome: &TurnOutcome) -> bool {
     )
 }
 
-/// What a message says, without the `<turn_context>` evidence and the news the harness put in a
-/// user turn.
+/// What a message says, without the `<turn_context>` evidence, the news and the marks on outside
+/// words the harness put in a user turn.
 fn spoken_text(message: &Message) -> String {
     let skip = usize::from(turn_context_of(message).is_some());
-    message
+    let said = message
         .content
         .iter()
         .skip(skip)
@@ -1453,7 +1453,11 @@ fn spoken_text(message: &Message) -> String {
         .filter(|text| !text.starts_with(ouro_mind::now::NEWS_PREFIX))
         .collect::<Vec<_>>()
         // Each of a user turn's blocks is a message of its own.
-        .join(if message.role == Role::User { "\n" } else { "" })
+        .join(if message.role == Role::User { "\n" } else { "" });
+    match message.role {
+        Role::User => ouro_core::outside::shown(&said),
+        _ => said,
+    }
 }
 
 fn counts(diagnostics: &[Diagnostic]) -> Value {
@@ -6604,7 +6608,7 @@ impl Daemon {
 
     /// The sections of the system prompt a conversation turn of `trust` gets and their sizes in
     /// bytes, as `ax usage` names them: each psyche file it is shown, the instructions, the skills
-    /// and the turn-context contract.
+    /// and the contracts for outside words and turn context.
     pub fn prompt_sections(&self, trust: Trust) -> Vec<(String, usize)> {
         let mut sections: Vec<(String, usize)> = self
             .bundle()
@@ -6617,6 +6621,10 @@ impl Daemon {
         ));
         let listed = &self.versions.latest().prompt.extensions.skills;
         sections.push(("skills".into(), listed.for_prompt().len()));
+        sections.push((
+            "outside-words".into(),
+            ouro_core::outside::OUTSIDE_CONTRACT.len(),
+        ));
         sections.push((
             "turn-context".into(),
             ouro_mind::prompt::TURN_CONTEXT_CONTRACT.len(),
@@ -10602,7 +10610,13 @@ mod skill_usage_tests {
             .collect();
         assert_eq!(
             names,
-            ["psyche/SOUL.md", "instructions", "skills", "turn-context"]
+            [
+                "psyche/SOUL.md",
+                "instructions",
+                "skills",
+                "outside-words",
+                "turn-context"
+            ]
         );
         std::fs::write(root.join("psyche/TACIT.md"), "Mine alone.").unwrap();
         let daemon = Daemon::open(&root).unwrap();

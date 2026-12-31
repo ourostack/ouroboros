@@ -5526,7 +5526,7 @@ fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, Str
         .flatten()
         .find(|b| b["type"] == "tool_result")
         .unwrap();
-    let text = result["content"].as_str().unwrap();
+    let text = ouro_core::outside::unmarked(result["content"].as_str().unwrap());
     if result["is_error"] == true {
         return Err(text.into());
     }

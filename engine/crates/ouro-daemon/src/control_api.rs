@@ -2210,7 +2210,8 @@ impl Narration {
                     data["took_ms"] = json!(u64::try_from(took.as_millis()).unwrap_or(u64::MAX));
                 }
                 if *is_error {
-                    let why = content.lines().map(str::trim).find(|l| !l.is_empty());
+                    let why = ouro_core::outside::unmarked(content);
+                    let why = why.lines().map(str::trim).find(|l| !l.is_empty());
                     let why: String = why
                         .unwrap_or_default()
                         .chars()

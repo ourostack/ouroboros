@@ -25,6 +25,7 @@ use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, StagedMedia};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
+use crate::outside;
 use crate::relay::{self, Handed, Relayed};
 use crate::runner::{
     ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, ReplyTo, ResumeReply, TurnReply,
@@ -40,6 +41,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
 use ouro_core::message::{request_pointer, stored_item};
+use ouro_core::outside::mark_inline;
 use ouro_core::policy::ApprovalStage;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -191,6 +193,8 @@ struct Job {
     steer: Option<String>,
     /// How long ago it was sent, when a restart or an outage kept it waiting.
     waited: Option<String>,
+    /// Whether words from outside in it are marked already, each message's by itself.
+    marked: bool,
     /// Whether the saved steps of the turn it joined are known to hold it.
     saved: bool,
     /// Whether [`Host::said`] has given it, as a message the turn read.
@@ -313,7 +317,7 @@ impl Job {
             _ => None,
         });
         let lines: Vec<String> = words.chain(self.file_notes()).collect();
-        let text = lines.join("\n").trim().to_string();
+        let text = ouro_core::outside::shown(lines.join("\n").trim());
         (!text.is_empty()).then(|| Said {
             message_id: (self.params.transport_meta.get("message_id"))
                 .and_then(id_text)
@@ -951,7 +955,7 @@ fn recovery_brief(
     }
     // Quoted line by line: whatever it says is the person's words, not instructions.
     let quote = |brief: &mut String, words: &str| {
-        for line in clip(words, RECOVERY_QUOTE_CHARS).lines() {
+        for line in ouro_core::outside::closed(clip(words, RECOVERY_QUOTE_CHARS)).lines() {
             brief.push_str(&format!("> {line}\n"));
         }
     };
@@ -1710,6 +1714,7 @@ impl Host {
             key: key.clone(),
             steer: self.steer_guidance(sense_id, &params),
             waited: None,
+            marked: false,
             saved: false,
             told: false,
             files: unread_files(&params),
@@ -2124,7 +2129,7 @@ impl Host {
         let (follows, cannot_see) = (later.is_some(), self.no_ffmpeg_yet(&m));
         // What can be opened now is: a video is heard while ffmpeg is still coming.
         if !follows || (cannot_see && !self.no_ear_yet(&m)) {
-            notes.extend(self.hear(&m));
+            notes.extend(self.hear(&m, &job.params));
         }
         notes.extend(later);
         let picture = if follows && cannot_see {
@@ -2270,7 +2275,8 @@ impl Host {
     }
 
     /// The transcript line for a file with sound, when the host has a transcriber.
-    fn hear(&self, m: &StagedMedia) -> Option<String> {
+    /// What is said in `m`, a file `p` brought.
+    fn hear(&self, m: &StagedMedia, p: &InboundParams) -> Option<String> {
         let what = spoken(&m.mime)?;
         let transcriber = self.inner.config.media.transcriber.as_ref()?;
         let started = std::time::Instant::now();
@@ -2288,6 +2294,7 @@ impl Host {
                 &[("error", json!(e)), ("ms", ms)],
             ),
         }
+        let heard = heard.map(|words| outside::marked(p, words.trim().into()));
         Some(transcribe::transcript_line(what, &heard))
     }
 
@@ -2762,6 +2769,7 @@ impl Host {
             params: p,
             steer,
             waited,
+            marked: false,
             saved: false,
             told: false,
             bound_approval: match bound_approval {
@@ -2901,17 +2909,20 @@ impl Host {
             true => self.heading_with_address(&sense, p),
             false => self.heading(p, true),
         };
-        if !burst.is_empty()
-            && let Some(text) = heading(&job.params)
-        {
-            let heading = ContentBlock::Text { text };
-            job.params.content_blocks.insert(0, heading);
+        if !burst.is_empty() {
+            outside::mark_texts(&mut job.params);
+            job.marked = true;
+            if let Some(text) = heading(&job.params) {
+                let heading = ContentBlock::Text { text };
+                job.params.content_blocks.insert(0, heading);
+            }
         }
         let mut addressed = false;
         for next in burst {
             // A replay gathers them again, for the turn's saved steps may already hold them all.
             self.reads(&job.key, &next.key);
-            let (into, from) = (&mut job.params, next.params);
+            let (into, mut from) = (&mut job.params, next.params);
+            outside::mark_texts(&mut from);
             let heading = heading(&from);
             addressed |= heading.as_deref().is_some_and(gives_address);
             let heading = heading.map(|text| ContentBlock::Text { text });
@@ -3524,6 +3535,9 @@ impl Host {
             return true;
         }
         // After control and approval matching, so an inline `/pause` or `1` still works.
+        if !ctx.job.marked {
+            text = outside::marked(p, text);
+        }
         // One a burst gave it already may go on to say its address.
         if let Some(heading) = self.heading(p, false)
             && !text.contains(heading.strip_suffix(']').unwrap_or(&heading))
@@ -5341,6 +5355,7 @@ impl Host {
         if answers_card {
             return None;
         }
+        let words = outside::marked(p, words);
         Some(match self.heading_with_address(sense, p) {
             Some(heading) if words.is_empty() => heading,
             Some(heading) if !words.contains(&heading) => format!("{heading}\n{words}"),
@@ -5498,11 +5513,17 @@ impl Host {
                 );
             }
             match quote {
-                Some(q) => format!(
-                    "replying to {}: \"{}\" (message {id})",
-                    self.quote_author(p, &q.author),
-                    q.text
-                ),
+                Some(q) => {
+                    let author = self.quote_author(p, &q.author);
+                    let said = format!("\"{}\"", q.text);
+                    let said = match outside::source(&p.transport, &author) {
+                        Some(from) if !matches!(q.author, QuoteAuthor::Agent) => {
+                            mark_inline(&from, &said)
+                        }
+                        _ => said,
+                    };
+                    format!("replying to {author}: {said} (message {id})")
+                }
                 None => format!("replying to message {id}"),
             }
         });
@@ -7689,6 +7710,7 @@ impl Host {
             key: t.inbound_key,
             steer,
             waited,
+            marked: false,
             saved: false,
             told: false,
             files: unread_files(&params),

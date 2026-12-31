@@ -8,6 +8,7 @@ use crate::fs::{Access, Place, contain, reach};
 use crate::jobs::{JobError, JobManager, mode};
 use ouro_arc::JobRecord;
 use ouro_core::exec::MAX_SHELL_TIMEOUT_MS;
+use ouro_core::outside::Words;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
@@ -213,7 +214,7 @@ impl ShellTools {
             ) {
                 Ok(mut body) => {
                     body["sandbox"] = json!(self.sandbox_now(&id));
-                    Ok(ToolOutcome::ok(body.to_string()))
+                    Ok(ToolOutcome::ok(body.to_string()).with_words(Words::Own))
                 }
                 Err(e) => Err(watch_failure(&id, &e, self.jobs.kill_if_running(&id))),
             };
@@ -233,7 +234,8 @@ impl ShellTools {
                     "note": "running in the background; check it with job_status, stop it with job_kill, or start it with wake_on to be woken instead"
                 })
                 .to_string(),
-            ));
+            )
+            .with_words(Words::Own));
         }
         let limit = Some(spec.limits.timeout_ms);
         let cmd = self
@@ -286,6 +288,7 @@ impl ShellTools {
             content: body.to_string(),
             is_error: out.timed_out || out.cancelled || out.exit_code != Some(0),
             media: Vec::new(),
+            words: Words::Unsaid,
         })
     }
 
@@ -436,19 +439,22 @@ impl ToolExecutor for ShellTools {
                 }),
             )
             .with_effect(Effect::Consequential, false)
-            .with_repeatable(),
+            .with_repeatable()
+            .with_outside("a command's output"),
             ToolDescriptor::new(
                 "job_status",
                 "Show a background shell job: status (`running`, `exited`, `dead` or `killed`), exit code, PID, command and the recent log tail.",
                 id.clone(),
-            ),
+            )
+            .with_outside("a background command's output"),
             ToolDescriptor::new(
                 "job_kill",
                 "Stop a background shell job and its process group. Returns the job and its recent log tail.",
                 id,
             )
             .with_effect(Effect::Write, false)
-            .in_chat(),
+            .in_chat()
+            .with_outside("a background command's output"),
         ]
     }
 

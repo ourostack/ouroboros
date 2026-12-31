@@ -640,7 +640,7 @@ fn a_friend_cannot_use_up_an_approval_that_needs_the_owner() {
     assert_eq!(ran(), 2, "a denied call ran");
 }
 
-fn last_tool_result_from_sessions(root: &Path) -> (String, bool) {
+pub(crate) fn last_tool_result_from_sessions(root: &Path) -> (String, bool) {
     let dir = root.join("state").join("sessions");
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap()
@@ -649,9 +649,10 @@ fn last_tool_result_from_sessions(root: &Path) -> (String, bool) {
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
         .collect();
     files.sort();
-    let history: Vec<Value> =
-        serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
-    for msg in history.iter().rev() {
+    let histories = files.iter().map(|file| -> Vec<Value> {
+        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+    });
+    for msg in histories.flat_map(|history| history.into_iter().rev()) {
         if let Some(blocks) = msg["content"].as_array() {
             for b in blocks.iter().rev() {
                 if b["type"] == "tool_result" {
@@ -771,7 +772,8 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
     d.run_turn(&ask, &SyntheticModel).unwrap();
     let (habits_raw, habits_err) = last_tool_result_from_sessions(&root);
     assert!(!habits_err, "{habits_raw}");
-    let habits_json: Value = serde_json::from_str(&habits_raw).unwrap();
+    let habits_json: Value =
+        serde_json::from_str(ouro_core::outside::unmarked(&habits_raw)).unwrap();
     // The bundle's habit beside the built-in heartbeat and AX review every agent has.
     assert_eq!(habits_json["row_count"], 3, "{habits_json}");
     let ids: Vec<&str> = habits_json["rows"]

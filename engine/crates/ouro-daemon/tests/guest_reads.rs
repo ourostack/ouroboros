@@ -136,7 +136,7 @@ impl World {
             .find(|b| b["type"] == "tool_result")
             .unwrap();
         (
-            result["content"].as_str().unwrap().into(),
+            ouro_core::outside::unmarked(result["content"].as_str().unwrap()).into(),
             result["is_error"].as_bool().unwrap_or(false),
         )
     }
