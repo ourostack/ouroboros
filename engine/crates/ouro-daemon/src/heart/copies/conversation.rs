@@ -34,6 +34,9 @@ pub(super) struct Exchange {
     joined: Vec<String>,
     /// As the note's turns name it.
     chat: String,
+    /// An empty thread is the chat itself; old notes do not identify their thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread: Option<String>,
     /// Who wrote it, in a group.
     from: Option<String>,
     audience: String,
@@ -428,6 +431,7 @@ impl Copies {
             key: t.key,
             joined: joined.into_iter().map(|(id, _)| id).collect(),
             chat: t.chat,
+            thread: Some(thread(&p).unwrap_or_default().to_string()),
             from: is_group(&p).then(|| p.sender_external_id.clone()),
             audience,
             at_ms,
@@ -612,6 +616,13 @@ impl Copies {
             let omitted = words.omitted.iter().filter(|(c, _)| chat_id(c) == chat);
             unseen.extend(omitted.map(|(_, k)| k.as_str()));
             for e in words.exchanges.iter().filter(|e| chat_id(&e.chat) == chat) {
+                if opening.is_some_and(|o| {
+                    e.thread
+                        .as_deref()
+                        .is_some_and(|id| id != thread(&o.first).unwrap_or_default())
+                }) {
+                    continue;
+                }
                 if opening.is_none_or(|o| e.audience != o.audience) {
                     unseen.push(e.key.as_str());
                     continue;
@@ -692,6 +703,22 @@ impl Copies {
 mod tests {
     use super::*;
     use ouro_core::ManualClock;
+
+    #[test]
+    fn an_older_exchange_does_not_claim_to_know_its_thread() {
+        let exchange: Exchange = serde_json::from_value(json!({
+            "key": "one",
+            "joined": [],
+            "chat": "teams:chat",
+            "from": null,
+            "audience": "audience",
+            "at_ms": 1,
+            "person": "hello",
+            "answers": []
+        }))
+        .unwrap();
+        assert!(exchange.thread.is_none());
+    }
 
     #[test]
     fn a_beat_lets_a_waiting_chat_go_first() {

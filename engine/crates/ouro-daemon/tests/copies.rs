@@ -3819,6 +3819,37 @@ fn conversation_follows_the_guest_back_and_forth_without_copying_private_context
 }
 
 #[test]
+fn conversation_in_another_thread_is_neither_quoted_nor_called_missing() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let (here, there) = (w.teams_on(&a), w.teams_on(&b));
+    let ask = |copy: &Copy, teams: &Chatting, thread: &str, text: &str| {
+        w.clock.advance(SECOND);
+        let message = InboundParams {
+            idempotency_key: format!("teams:chat:{thread}:{text}"),
+            thread_id: Some(thread.into()),
+            content_blocks: vec![ContentBlock::Text { text: text.into() }],
+            transport_meta: json!({"conversation_type":"personal"}),
+            ..w.in_teams()
+        };
+        assert!(teams.sense.send_inbound(&message).unwrap().accepted);
+        assert!(copy.host.wait_idle(Duration::from_secs(30)));
+        copy.last_asked()
+    };
+    a.copies.beat();
+    b.copies.beat();
+    ask(&a, &here, "red", "red thread words");
+    a.copies.beat();
+    b.copies.beat();
+    let other = ask(&b, &there, "blue", "blue thread words");
+    assert!(!other.contains("red thread words"), "{other}");
+    assert!(!other.contains("history may be missing"), "{other}");
+    let same = ask(&b, &there, "red", "red question");
+    assert!(same.contains("red thread words"), "{same}");
+    assert!(!same.contains("blue thread words"), "{same}");
+}
+
+#[test]
 fn conversation_checks_both_rosters_and_shares_only_words_not_turn_evidence() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
