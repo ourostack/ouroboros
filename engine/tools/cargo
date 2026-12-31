@@ -460,12 +460,17 @@ id=$run run=
 # know the flag.
 read_log() {
   if [ -z "$remote_only" ]; then
-    job=repos/$repo/actions/jobs/$(gh api "repos/$repo/actions/runs/$id/jobs" --jq '.jobs[0].id')/logs
+    job_id=$(gh api "repos/$repo/actions/runs/$id/jobs" \
+      --jq '[.jobs[] | select(.name == "cargo") | .id] | if length == 1 then .[0] else empty end') || return 1
+    [[ "$job_id" =~ ^[1-9][0-9]*$ ]] || return 1
+    job=repos/$repo/actions/jobs/$job_id/logs
     log=$(gh api --allow-escape-sequences "$job" 2>/dev/null || gh api "$job" 2>/dev/null)
     return
   fi
   if [ -z "$job" ]; then
-    read_api "repos/$repo/actions/runs/$id/jobs" --jq '.jobs[0].id' && [[ "$answer" =~ ^[1-9][0-9]*$ ]] || return 1
+    read_api "repos/$repo/actions/runs/$id/jobs" \
+      --jq '[.jobs[] | select(.name == "cargo") | .id] | if length == 1 then .[0] else empty end' &&
+      [[ "$answer" =~ ^[1-9][0-9]*$ ]] || return 1
     job=repos/$repo/actions/jobs/$answer/logs
   fi
   if ! read_api --allow-escape-sequences "$job"; then
