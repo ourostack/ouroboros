@@ -493,7 +493,7 @@ jobs:
     name: ${{ github.event_name == 'merge_group' && 'rust-v2 on Linux and Windows' || 'rust-v2' }}
     needs: [changes, rust, install, audit]
     if: always()
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 3
     defaults:
       run:
@@ -537,7 +537,7 @@ jobs:
   ask:
     name: rust-v2, ask for a Mac
     if: github.event_name == 'merge_group'
-    runs-on: ubuntu-26.04
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 5
     # A build doesn't fail because this couldn't ask. The next one asks too, and rust-v2-macos.yml looks every 15 minutes.
     continue-on-error: true
@@ -565,7 +565,7 @@ jobs:
     name: rust-v2, both halves
     needs: gate
     if: ${{ always() && github.event_name == 'merge_group' }}
-    runs-on: ubuntu-26.04
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
