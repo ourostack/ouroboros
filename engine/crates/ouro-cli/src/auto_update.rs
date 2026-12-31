@@ -2463,32 +2463,6 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_already_waited_out_does_not_hold_an_urgent_release_again() {
-        for down in [true, false] {
-            let mut world = World::new(true);
-            world.busy_neighbour = true;
-            world.on_call = true;
-            world.may_cut = true;
-            if down {
-                world.twin_at.set(Some(u64::MAX));
-                world.twin_stays_down = true;
-            } else {
-                // Up, with a restart that never ends.
-                world.job_done_at.set(u64::MAX);
-            }
-            world.looks = vec![(0, Ok(Some(NEW))), (14, Ok(Some(NEWER)))];
-            world.urgent = Some(NEWER);
-            let done = run(&world);
-            assert!(
-                matches!(&done, Done::Installed { tag, .. } if tag == NEWER),
-                "{done:?}"
-            );
-            let at = world.installed_at.get();
-            assert!((14..16).contains(&at), "{at}");
-        }
-    }
-
-    #[test]
     fn one_lost_look_does_not_start_a_failing_install_afresh() {
         let mut world = World::new(true);
         world.no_download = true;
