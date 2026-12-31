@@ -78,7 +78,7 @@ use ouro_arc::{
 use ouro_core::exec::Answering;
 use ouro_core::hooks::Hooks;
 use ouro_core::message::{PendingTrim, media_note};
-use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
+use ouro_core::policy::{ApprovalAnswer, ApprovalError, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::NarrowedTools;
 use ouro_core::telemetry::{
@@ -8354,6 +8354,12 @@ impl Daemon {
         let (missed, notes) = listing.close();
         let arc = self.arc_store()?;
         let now = self.clock.now_ms();
+        let unsaved = |e: ouro_arc::ArcError| {
+            TurnError::RefusalRetirement(ApprovalError::Store(e.to_string()))
+        };
+        if !settled_at_retirement && req.session.starts_with("scheduled:") {
+            heart::asks::keep_refusal_notes(&arc, key, &notes).map_err(unsaved)?;
+        }
         if settled_at_retirement {
             // Only guidance that arrived between the retirement snapshot and
             // mailbox closure can still need recording. Never queue a second wake.
@@ -8361,7 +8367,7 @@ impl Daemon {
                 arc.refuse_turn(key, reason, None, &[], &notes, now)?;
             }
             self.mark_snapshots_dirty();
-        } else if let Some(origin) = arc.turn_origin(key)? {
+        } else if let Some(origin) = arc.turn_origin(key).map_err(unsaved)? {
             let mut notice = self.direct_notice(&arc, req, key, origin)?;
             if missed > 0
                 && let Some(task) = &mut notice
@@ -8369,7 +8375,8 @@ impl Daemon {
                 task.prompt
                     .push_str(&format!(" Unread guidance: {missed}."));
             }
-            arc.refuse_turn(key, reason, notice.as_ref(), &[], &notes, now)?;
+            arc.refuse_turn(key, reason, notice.as_ref(), &[], &notes, now)
+                .map_err(unsaved)?;
             self.mark_snapshots_dirty();
         }
         // Only after the journal hides the refused span can the drain tell which
@@ -9257,6 +9264,8 @@ impl Daemon {
         };
         // Before the trim, which may drop the message that carries it.
         let unseen = TrimNotice::unseen(&mut history, history_trust);
+        let needed = heart::asks::still_needed(self, &shared.arc, &req.session, &history)?;
+        let keep_from = needed.unwrap_or(own).min(own);
         let answers = recent_exchange::room_of(req);
         let attempts = if history_trust < req.trust && own < history.len() {
             TurnGuard::attempts(&history, key)
@@ -9277,8 +9286,9 @@ impl Daemon {
             push_line(&mut news, quotes.as_deref().unwrap_or_default());
             sent.push(opening_with(base, &news));
             let (measured, by, budget) = self.measure(&cfg, &offered, &sent);
-            let trim =
-                trim_report_with_tools(&history, &sent, &budget, measured, own, own, &offered);
+            let trim = trim_report_with_tools(
+                &history, &sent, &budget, measured, keep_from, own, &offered,
+            );
             sent.pop();
             (trim, by, budget)
         };
@@ -9379,7 +9389,7 @@ impl Daemon {
         });
         // A retry adds a new opening, and the steps of its earlier attempts are still its own: a
         // refusal covers every attempt of this key.
-        looped.keep_from = mine;
+        looped.keep_from = keep_from - trim.messages_dropped;
         looped.earlier_measure = self.saved_measure(&req.session);
         if let Some(quotes) = quotes {
             looped.only_in_requests(turn_start, quotes);
@@ -10361,6 +10371,11 @@ impl Daemon {
         }
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
+        let needed = heart::asks::still_needed(self, &shared.arc, &req.session, &history);
+        let needed = match needed {
+            Ok(needed) => needed,
+            Err(error) => return early_err(error),
+        };
         let answers = recent_exchange::room_of(req);
         let (_, _, budget) = self.measure(
             &cfg,
@@ -10394,7 +10409,8 @@ impl Daemon {
         looped.keep_from = original_key
             .as_deref()
             .and_then(|key| resume::span(&history, key))
-            .map_or(opened, |(first, _, _)| first);
+            .map_or(opened, |(first, _, _)| first)
+            .min(needed.unwrap_or(usize::MAX));
         // What only the requests carried isn't saved, so the rest of the turn is given it again.
         let asked = TurnRequest {
             inbound_key: original_key.clone(),
@@ -10685,6 +10701,23 @@ impl Daemon {
             self.clock.now_ms(),
         );
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);
+        if matches!(resume.result, Err(TurnError::RefusalRetirement(_)))
+            && req.session.starts_with("scheduled:")
+            && let Some(key) = original_key.as_deref()
+            && let Err(error) =
+                heart::asks::keep_refusal_notes(&shared.arc, key, &cancel.steer_notes())
+        {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "refusal_notes_not_kept",
+                    Level::Error,
+                    self.clock.now_ms(),
+                )
+                .attr("inbound_key", key)
+                .attr("error", error.to_string()),
+            );
+        }
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let disposition = resume.disposition;
         let checkpoint_retired = resume.checkpoint_retired;

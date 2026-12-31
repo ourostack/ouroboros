@@ -1927,8 +1927,16 @@ impl BackgroundScheduler {
             let occurrence_ms = claimed.task.next_run_ms.unwrap_or(now_ms);
             let run_key = crate::heart::copies::task_run(&claimed.task.id, occurrence_ms);
             seen_task_ids.push(claimed.task.id.clone());
+            let waits_for_answer =
+                match crate::heart::asks::waits_for(arc, &claimed.task.id, now_ms) {
+                    Ok(waiting) => waiting.is_some(),
+                    Err(error) => {
+                        report.errors.push(error.to_string());
+                        true
+                    }
+                };
             // The previous daemon can still own the sender while the new one starts.
-            if self.daemon.is_session_taken(&run_session) {
+            if self.daemon.is_session_taken(&run_session) || waits_for_answer {
                 self.leave_busy(arc, &claimed, now_ms, report);
                 continue;
             }
@@ -2613,7 +2621,7 @@ impl BackgroundScheduler {
             let Some(host) = self.daemon.sense_host() else {
                 return false;
             };
-            let (task, why) = (&claimed.task, (key.as_str(), refusal));
+            let (task, why) = (&claimed.task, (key.as_str(), refusal, false));
             let redactor = self.daemon.redactor();
             hand_off::tell_refused(&host, arc, &redactor, task, None, why, finished_ms)
                 .unwrap_or_else(|e| {
