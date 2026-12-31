@@ -8279,6 +8279,7 @@ impl Daemon {
         let desk = Desk::seen_by(&view, self.clock.now_ms(), &self.shelf);
         cancel.beat();
         let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
+        handed_off.heeds_its_chat_again(&history, &cancel);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
