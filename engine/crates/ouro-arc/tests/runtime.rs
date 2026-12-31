@@ -3077,6 +3077,79 @@ fn compare_and_swap_approvals_atomic_races_two_connections_and_rolls_back_partia
 }
 
 #[test]
+fn an_answer_commits_with_its_owned_history_and_survives_a_rejected_writer() {
+    use ouro_core::policy::{ApprovalDisposition, ApprovalStage};
+    let b = bundle();
+    let store = store_in(b.path());
+    let other = store_in(b.path());
+    let mut cp = checkpoint(1_000);
+    cp.stage = ApprovalStage::executed(
+        true,
+        vec![],
+        false,
+        Some(ApprovalDisposition::Executed),
+        101,
+        "owner",
+        "claim",
+        99_999,
+    );
+    store.put(&cp).unwrap();
+    let given = || {
+        let moments = other.timeline(&Default::default()).unwrap();
+        moments.into_iter().map(|m| m.text).collect::<Vec<_>>()
+    };
+    let write = |generation, claim, words: &str| {
+        store.commit_history_with_answer(
+            "s-fenced",
+            "[]",
+            generation,
+            &[(cp.id.as_str(), claim)],
+            Some(("original", words, 2_000)),
+            |_| {
+                assert_eq!(given(), [words]);
+                assert_eq!(
+                    other.session_history_generation("s-fenced").unwrap(),
+                    generation + 1
+                );
+                Ok(())
+            },
+        )
+    };
+    assert_eq!(
+        write(0, "claim", "Saved.").unwrap(),
+        FencedHistoryCommit::Committed { generation: 1 }
+    );
+    assert_eq!(
+        write(1, "stale-claim", "Wrong owner.").unwrap(),
+        FencedHistoryCommit::OwnershipLost
+    );
+    assert_eq!(
+        write(0, "claim", "Wrong generation.").unwrap(),
+        FencedHistoryCommit::StaleGeneration
+    );
+    assert_eq!(given(), ["Saved."]);
+    let conn = rusqlite::Connection::open(store.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_answer BEFORE UPDATE ON runtime_blobs
+         WHEN NEW.key = 'answer:original'
+         BEGIN SELECT RAISE(ABORT, 'answer write failed'); END;",
+    )
+    .unwrap();
+    assert!(
+        write(1, "claim", "Unsaved.")
+            .unwrap_err()
+            .contains("answer write failed")
+    );
+    assert_eq!(other.session_history_generation("s-fenced").unwrap(), 1);
+    assert_eq!(given(), ["Saved."]);
+    conn.execute_batch("DROP TRIGGER fail_answer").unwrap();
+    assert_eq!(
+        write(1, "claim", "Saved. More.").unwrap(),
+        FencedHistoryCommit::Committed { generation: 2 }
+    );
+}
+
+#[test]
 fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_takeover() {
     use ouro_core::policy::{ApprovalDisposition, ApprovalStage, ExecutionOwner};
     use rusqlite::Connection;

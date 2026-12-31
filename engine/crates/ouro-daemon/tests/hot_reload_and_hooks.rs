@@ -433,6 +433,11 @@ fn turn_start_hooks_add_context_or_stop_the_prompt_before_the_model() {
         "blocked by hook: payroll questions go to the payroll agent"
     );
     assert_eq!(model.calls(), calls);
+    // The hook said that, not the agent.
+    let listed = d.arc_store().unwrap().timeline(&Default::default());
+    let newest = &listed.unwrap()[0];
+    assert_eq!(newest.kind, ouro_arc::MomentKind::Received);
+    assert_eq!(newest.text, "what is my salary?");
 }
 
 #[cfg(unix)]

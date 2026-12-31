@@ -1388,6 +1388,7 @@ impl DaemonTools {
                         };
                         (kind, Some(from.to_string()))
                     }
+                    MomentKind::Answered => ("answered", None),
                     MomentKind::Rested => ("rested", None),
                     MomentKind::Handed => (
                         "handed",
@@ -2973,7 +2974,7 @@ impl ToolExecutor for DaemonTools {
             .refusing_guests(),
             ToolDescriptor::new(
                 "arc_query",
-                "Query your memory, `state/ouro.db`, read-only with secrets redacted. Row JSON fields and names like `ts`, `sense` and `session_id` work as columns: `SELECT received_at, sense, conversation_id, text FROM inbound_journal` (what people wrote to you). `read_as` says where each came from. To search by words, use `look_up`. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`. Needs Own or Family trust.",
+                "Query your memory, `state/ouro.db`, read-only with secrets redacted. Row JSON fields and names like `ts`, `sense` and `session_id` work as columns: `SELECT received_at, sense, conversation_id, text, answer FROM inbound_journal` (what people wrote and your terminal/MCP answer). An unrecorded `answer` is null, not proof of no reply; older answers aren't backfilled. `read_as` says where each came from. To search by words, use `look_up`. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -3176,7 +3177,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "peek_session",
-                "Read sessions newest first, with running turns. To pass one on exactly, pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read sessions newest first, with running turns. `answered` is your terminal/MCP reply. To pass one on exactly, pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
