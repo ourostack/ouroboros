@@ -1136,7 +1136,7 @@ mod tests {
             editor.session.clone()
         });
         clock.advance(24 * 60 * 60 * 1_000);
-        let later = at(wired_in(dir.path(), Strict, &ran));
+        let later = at(wired_in(dir.path(), SyntheticModel, &ran));
         let left = || {
             let store = later.daemon.arc_store().unwrap();
             store.list_approvals(None).unwrap().len()
