@@ -3541,6 +3541,55 @@ fn spawn_detached_daemon(
     }
 }
 
+/// How long `down` waits for the stopped daemon's process to be gone before it tells the agent's
+/// other machines. 20 s: worker 3590 2026-12-29, a daemon a signal ends is gone in about one, and
+/// `ouro stop` gives `down` 2 minutes in all; a guess.
+const ENDS_WITHIN: Duration = Duration::from_secs(20);
+
+/// Tells the agent's other machines that it stopped here. The daemon does so itself only when it
+/// is asked to stop: the signal launchd and systemd send ends it at once. Gives what to add to
+/// `down`'s answer, and the same as data: `told`, `not_yet`, `not_told`, or null when
+/// there is nothing to tell.
+fn tell_other_machines(
+    daemon: &Daemon,
+    ending: Option<&ouro_daemon::DaemonDescriptor>,
+) -> (String, Value) {
+    let root = daemon.bundle().root();
+    let end = Instant::now() + ENDS_WITHIN;
+    while let Some(desc) = ending.filter(|desc| !process_exited(desc)) {
+        if Instant::now() >= end {
+            return (
+                format!(
+                    " It is still finishing (pid {}), and leaves word for any other machine of its as it ends.",
+                    desc.pid
+                ),
+                json!("not_yet"),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Someone may start it again meanwhile, and then it hasn't stopped.
+    let gone = || {
+        !Startup::in_progress(root)
+            && read_descriptor(root).is_none_or(|desc| process_exited(&desc))
+    };
+    match ouro_daemon::heart::copies::say_stopped(daemon, &gone) {
+        Ok(true) => (
+            " Any other machine of its can see that it stopped.".into(),
+            json!("told"),
+        ),
+        Ok(false) => (String::new(), Value::Null),
+        Err(why) => (
+            format!(
+                " It couldn't leave word for another machine of its ({}), which would wait for it as if it had gone quiet. Run `{TOOL_NAME} down {}` again to leave it.",
+                daemon.redactor().redact(&why),
+                shortest_name(root)
+            ),
+            json!("not_told"),
+        ),
+    }
+}
+
 /// `sentence` after a line that ends without a full stop.
 fn after(sentence: &str) -> String {
     let stop = if sentence.is_empty() { "" } else { "." };
@@ -3601,12 +3650,14 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         String::new()
     };
     let Some(desc) = read_descriptor(root) else {
+        let (heard, other_machines) = tell_other_machines(daemon, None);
+        let stays = stays + &heard;
         let mut out = OutcomeBuilder::done(
             "down",
             format!("Daemon for `{agent}` is not running.{stays}"),
         );
         out.data = Some(
-            json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent, "systemd_unit": systemd_unit}),
+            json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent, "systemd_unit": systemd_unit, "other_machines": other_machines}),
         );
         out.next = vec![next_step(
             format!("{TOOL_NAME} up --bundle {} --json", root.display()),
@@ -3686,6 +3737,10 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     }
     #[cfg(not(windows))]
     ouro_daemon::remove_descriptor(root, desc.pid);
+    // One that was gone before may have left its process id to another program.
+    let ending = (shut_ok || by_service).then_some(&desc);
+    let (heard, other_machines) = tell_other_machines(daemon, ending);
+    let stays = stays + &heard;
     let mut out = OutcomeBuilder::done(
         "down",
         if was_running {
@@ -3716,6 +3771,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         "was_running": was_running,
         "launch_agent": launch_agent,
         "systemd_unit": systemd_unit,
+        "other_machines": other_machines,
     }));
     out.next = vec![next_step(
         format!("{TOOL_NAME} up --bundle {} --json", root.display()),
