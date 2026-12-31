@@ -5,6 +5,9 @@
 //! error when the bundle's `.gitignore` doesn't keep that folder out. A script that is still being
 //! changed waits (see `sync/unfinished.rs`).
 //!
+//! `ouro-v2 sync` does the same once, at once. The two take turns: a pass holds
+//! `.git/ouro-v2-sync.lock`, which the system lets go of when its process ends.
+//!
 //! What happened last is in `state/bundle-sync.json`, which `ouro-v2 doctor` reads.
 
 use ouro_mind::origins::unowned_limits;
@@ -15,7 +18,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
-use std::{fs, thread};
+use std::{fs, io, thread};
 
 use ouro_arc::not_live_db;
 use ouro_core::{Clock, SystemClock};
@@ -47,10 +50,10 @@ const HOLD: &str = "state/bundle-sync-hold";
 /// A failed checkout can change files without changing the index. Survives daemon restarts.
 const INTERRUPTED: &str = "state/bundle-sync-interrupted";
 
-struct Settings {
+pub(crate) struct Settings {
     agent: String,
-    remote: String,
-    branch: String,
+    pub(crate) remote: String,
+    pub(crate) branch: String,
     /// This machine's id, which names its own ref on the remote.
     machine: Option<String>,
 }
@@ -70,7 +73,7 @@ const UNTOUCHED: [&str; 5] = [
     HELD,
 ];
 
-fn settings(root: &Path) -> Option<Settings> {
+pub(crate) fn settings(root: &Path) -> Option<Settings> {
     let text = fs::read_to_string(root.join("agent.json")).ok()?;
     let sync = serde_json::from_str::<Value>(&text).ok()?["sync"].take();
     let name = |key: &str, default: &str| sync[key].as_str().unwrap_or(default).to_string();
@@ -1353,27 +1356,87 @@ fn last(root: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Runs one try and records it. Returns whether it worked.
-fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
+/// How a pass ended.
+pub(crate) enum Pass {
+    /// It ran and is recorded.
+    Ran {
+        /// What this pass pushed, `null` for nothing.
+        pushed: Value,
+        problem: Option<String>,
+        /// Whether the pass before failed on something else, or worked.
+        news: bool,
+    },
+    /// Another process was still syncing the bundle when the wait ended.
+    Busy,
+    /// Cut short, not failed: the next daemon says how it stands.
+    Stopped,
+}
+
+enum Turn {
+    /// `None` when the bundle has no repository to hold.
+    Ours(Option<fs::File>),
+    Busy,
+    Stopped,
+}
+
+/// Waits until no other process syncs this bundle, for `patience` at most.
+fn take_turn(root: &Path, stopped: &AtomicBool, patience: Option<Duration>) -> io::Result<Turn> {
+    let git = root.join(".git");
+    if !git.is_dir() {
+        return Ok(Turn::Ours(None));
+    }
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(git.join("ouro-v2-sync.lock"))?;
+    let began = Instant::now();
+    loop {
+        if stopped.load(Ordering::SeqCst) {
+            return Ok(Turn::Stopped);
+        }
+        match lock.try_lock() {
+            Ok(()) => return Ok(Turn::Ours(Some(lock))),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+            Err(fs::TryLockError::WouldBlock) => {}
+        }
+        if patience.is_some_and(|patience| began.elapsed() >= patience) {
+            return Ok(Turn::Busy);
+        }
+        thread::park_timeout(Duration::from_millis(200));
+    }
+}
+
+/// Runs one try and records it, once no other process syncs the bundle.
+pub(crate) fn pass(
+    root: &Path,
+    to: &Settings,
+    stopped: &AtomicBool,
+    patience: Option<Duration>,
+) -> Pass {
+    let turn = take_turn(root, stopped, patience);
+    let _ours = match &turn {
+        Ok(Turn::Busy) => return Pass::Busy,
+        Ok(Turn::Stopped) => return Pass::Stopped,
+        Ok(Turn::Ours(lock)) => lock.as_ref(),
+        Err(_) => None,
+    };
     let before = last(root);
     let unfinished =
         RefCell::new(serde_json::from_value(before["unfinished"].clone()).unwrap_or_default());
-    let done = cycle(root, to, stopped, &unfinished, 3);
-    if stopped.load(Ordering::SeqCst) {
-        // Cut short, not failed: the next daemon says how it stands.
-        return false;
-    }
-    let ok = done.is_ok();
-    let mut now = match done {
-        Ok(now) => now,
-        Err(why) => {
-            if before["problem"] != json!(why) {
-                eprintln!("bundle sync: {why}");
-            }
-            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why})
-        }
+    let done = match &turn {
+        Err(e) => Err(format!("could not lock .git/ouro-v2-sync.lock: {e}")),
+        Ok(_) => cycle(root, to, stopped, &unfinished, 3),
     };
-    if now["pushed"].is_null() {
+    if stopped.load(Ordering::SeqCst) {
+        return Pass::Stopped;
+    }
+    let problem = done.as_ref().err().cloned();
+    let mut now = done.unwrap_or_else(|why| {
+        json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why})
+    });
+    let pushed = now["pushed"].clone();
+    if pushed.is_null() {
         now["pushed"] = before["pushed"].clone();
     }
     // Also after a failure: a deletion waits from when it was first seen.
@@ -1385,7 +1448,24 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     {
         eprintln!("bundle sync: could not record what happened: {e}");
     }
-    ok
+    Pass::Ran {
+        pushed,
+        news: before["problem"] != json!(problem),
+        problem,
+    }
+}
+
+/// The daemon's pass. Returns whether it worked.
+fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
+    let Pass::Ran { problem, news, .. } = pass(root, to, stopped, None) else {
+        return false;
+    };
+    if let Some(why) = &problem
+        && news
+    {
+        eprintln!("bundle sync: {why}");
+    }
+    problem.is_none()
 }
 
 /// Keeps the bundle synced until it is told to stop.
@@ -1413,11 +1493,23 @@ pub(crate) fn report(root: &Path, now_ms: u64) -> Option<Value> {
             Some(age) => format!("it last ran {} h ago", age / 3_600_000),
         }, "stopped": true});
     }
-    last["kept"] = json!(fs::read_dir(kept_path(root)).is_ok_and(|mut d| d.next().is_some()));
+    last["kept"] = json!(kept_any(root));
     Some(last)
 }
 
-fn size(bytes: &Value) -> String {
+fn kept_any(root: &Path) -> bool {
+    fs::read_dir(kept_path(root)).is_ok_and(|mut d| d.next().is_some())
+}
+
+/// What to warn about after a pass that worked and pushed `pushed`, and what to do about it.
+pub(crate) fn warnings_now(root: &Path, pushed: &Value) -> (String, Option<String>) {
+    let mut now = last(root);
+    now["pushed"] = pushed.clone();
+    now["kept"] = json!(kept_any(root));
+    warnings(&now)
+}
+
+pub(crate) fn size(bytes: &Value) -> String {
     let mb = bytes.as_f64().unwrap_or(0.0) / (1024.0 * 1024.0);
     if mb < 1.0 {
         format!("{:.0} KB", (mb * 1024.0).ceil())
@@ -1442,7 +1534,7 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
         );
     }
     let pushed = &report["pushed"];
-    let mut said = match pushed["commit"].as_str() {
+    let said = match pushed["commit"].as_str() {
         Some(commit) => format!(
             "the bundle is level with its git remote; last push {} ({}), repository {}",
             size(&pushed["bytes"]),
@@ -1454,8 +1546,18 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
             size(&report["repo_bytes"])
         ),
     };
+    let (warnings, fix) = warnings(report);
+    (true, said + &warnings, fix)
+}
+
+/// What a pass that worked still has to say, each after a full stop, and a fix for the first.
+fn warnings(report: &Value) -> (String, Option<String>) {
+    let mut said = String::new();
     let mut fix = None;
-    if pushed["bytes"].as_u64().is_some_and(|b| b > BIG_PUSH) {
+    if report["pushed"]["bytes"]
+        .as_u64()
+        .is_some_and(|b| b > BIG_PUSH)
+    {
         said.push_str(". Warning: that push was over 200 MB, and GitHub refuses one over 2 GB");
         fix = Some("find what grew and add it to the bundle's `.gitignore` if it needn't be kept off this machine".to_string());
     }
@@ -1487,7 +1589,7 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
             "bring what is missing back into the bundle's own files, then delete state/bundle-sync-kept".to_string()
         });
     }
-    (true, said, fix)
+    (said, fix)
 }
 
 #[cfg(test)]
@@ -3325,6 +3427,34 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
             "repo_bytes": 562 * 1024 * 1024, "left_out": []
         }));
         assert!(ok && said.contains("Warning") && said.contains("562 MB") && fix.is_some());
+    }
+
+    #[test]
+    fn two_processes_take_turns_at_one_bundle() {
+        let w = World::new();
+        fs::write(w.bundle().join("diary.md"), "today\n").unwrap();
+        let to = settings(&w.bundle()).unwrap();
+        let go = AtomicBool::new(false);
+        let Ok(Turn::Ours(Some(other))) = take_turn(&w.bundle(), &go, None) else {
+            panic!("the bundle was free");
+        };
+        let head = w.sh("git -C twin.ouro rev-parse HEAD");
+        let none = Some(Duration::ZERO);
+        assert!(matches!(pass(&w.bundle(), &to, &go, none), Pass::Busy));
+        assert_eq!(w.sh("git -C twin.ouro rev-parse HEAD"), head);
+        assert!(!record_path(&w.bundle()).exists());
+
+        // The daemon waits for the other, and a stop ends the wait.
+        let stop = AtomicBool::new(true);
+        assert!(matches!(pass(&w.bundle(), &to, &stop, None), Pass::Stopped));
+        thread::scope(|s| {
+            let daemon = s.spawn(|| w.sync());
+            thread::sleep(Duration::from_millis(500));
+            assert!(!daemon.is_finished());
+            drop(other);
+            assert!(daemon.join().unwrap(), "{:?}", w.line());
+        });
+        assert_eq!(w.sh("git -C remote.git show main:diary.md"), "today");
     }
 
     #[test]

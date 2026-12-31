@@ -47,6 +47,7 @@ mod serve;
 mod serve_v1;
 mod startup;
 mod sync;
+mod sync_cli;
 mod time_turns;
 mod undo;
 pub mod updater;
@@ -496,6 +497,18 @@ const COMMANDS: &[Command] = &[
         ],
         refusals: &["bundle_unreadable", "turn_not_stopped", "control_api_error"],
         example: "ouro-v2 cancel --agent me --session cli --json",
+    },
+    Command {
+        name: "sync",
+        aliases: &[],
+        summary: "Bring the bundle level with its git remote now: commit, merge and push once, taking turns with the daemon, which does it every 15 minutes",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[BUNDLE, AGENT],
+        refusals: &["bundle_unreadable", "sync_off", "sync_busy", "sync_failed"],
+        example: "ouro-v2 sync --agent me --json",
     },
     Command {
         name: "flight",
@@ -5396,6 +5409,7 @@ fn execute_for_bundle(
         "down" => run_down(&daemon),
         "restart" => restart_cli::run(p, &daemon),
         "cancel" => cancel_cli::run(p, &daemon),
+        "sync" => sync_cli::run(&daemon),
         "flight" => flight_cli::run(p, &daemon, stdout),
         "peer-board" => peer_board_cli::run(&daemon, agent),
         "doctor" if has(p, "fix") => {
