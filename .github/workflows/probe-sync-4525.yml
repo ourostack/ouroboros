@@ -12,8 +12,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        version: [v2-2.0.67]
+        include:
+          - {os: ubuntu-latest, version: v2-2.0.69}
+          - {os: ubuntu-latest, version: v2-2.0.71}
+          - {os: macos-latest, version: v2-2.0.71}
     steps:
       - uses: actions/checkout@v4
       - name: Download the release
