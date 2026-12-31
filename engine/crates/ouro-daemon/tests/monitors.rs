@@ -4088,6 +4088,45 @@ fn a_paused_watch_can_be_started_again_in_one_call() {
     w.call("cancel_scheduled_task", json!({"id": id}));
 }
 
+/// The old command's end was taken for the watch's, so the restart it was told of never came.
+#[test]
+fn a_restart_outlasts_a_pause_and_a_start_that_failed() {
+    for paused in [false, true] {
+        let w = world();
+        let (home, away) = (w.root.join("work"), w.root.join("moved"));
+        std::fs::create_dir(&home).unwrap();
+        let when = json!({"wake_on": "line", "match": "^READY", "max_wakes": 5, "cwd": "work"});
+        let Some(id) = w.monitor("[ -e fixed ] || exit 1; sleep 60", when) else {
+            return;
+        };
+        assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+        let old = w.job(&id).job_id;
+        std::fs::write(home.join("fixed"), "").unwrap();
+        let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
+        assert!(!failed, "{reply}");
+        if paused {
+            w.tune(&id, "paused");
+            w.tune(&id, "watching");
+        }
+
+        std::fs::rename(&home, &away).unwrap();
+        for _ in 0..3 {
+            assert!(w.scheduler.tick().monitors_fired.is_empty());
+        }
+        let waiting = w.record(&id);
+        assert_eq!((waiting.failed_starts, waiting.ended), (1, None));
+
+        std::fs::rename(&away, &home).unwrap();
+        w.clock.advance(START_AGAIN_MS);
+        assert!(w.scheduler.tick().monitors_fired.is_empty());
+        let again = w.record(&id);
+        assert_ne!(again.job_id, old);
+        assert!(!again.start_again, "it starts once");
+        assert_eq!(w.job(&id).status, JobStatus::Running);
+        w.call("cancel_scheduled_task", json!({"id": id}));
+    }
+}
+
 /// Each refusal says what to do, and leaves the watch as it was.
 #[test]
 fn a_watch_with_nothing_to_start_again_says_why() {
