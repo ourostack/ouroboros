@@ -3179,13 +3179,15 @@ fn a_job_that_failed_before_its_daemon_stopped_is_finished_once() {
 
 #[test]
 fn a_job_cancelled_after_a_restart_cut_it_off_never_goes_on() {
-    let (world, clock, scheduler, left, _) = stopped_as_it_went_on(true);
+    let (world, clock, scheduler, left, id) = stopped_as_it_went_on(true);
     left.store(0, Ordering::SeqCst);
     assert!(world.daemon.interrupted_turns().unwrap().is_empty());
     cancel_dinner(&world, &clock);
     scheduler.tick();
-    let resumed = world.daemon.interrupted_turns().unwrap();
-    assert!(resumed.is_empty(), "run at the next start: {resumed:?}");
+    // One left pending would be run by the next daemon.
+    let store = world.daemon.arc_store().unwrap();
+    let turn = store.turn_attempt(&format!("asks_owed:{id}:0")).unwrap();
+    assert_eq!(turn.unwrap().status, ouro_arc::TurnStatus::Completed);
     clock.advance(60 * 60 * 1000);
     scheduler.tick();
     assert!(!world.job_said("dinner").contains("Done with the table."));
