@@ -6000,7 +6000,7 @@ fn drive(
             let sent = if wrote {
                 "send_message reported success for this chat earlier in this turn; that alone does not say whether the question was answered."
             } else {
-                "No send_message has reported success for this chat in this turn."
+                "No send_message has reported success for this chat in this turn, and an answer doesn't need it: what you write as your final text is sent to this chat."
             };
             rest.description = format!("{sent} {}", rest.description);
         }
