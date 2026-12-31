@@ -425,7 +425,7 @@ impl Rest {
                     self.words_failed.store(true, Ordering::SeqCst);
                 }
                 Err(format!(
-                    "{e}. To hear them, rest without hanging up. To try your last words again, give hang_up alone. To hang up without them, pass hang_up_silently: true."
+                    "{e}. To hear them, choose no reply without hanging up. To try your last words again, give hang_up alone. To hang up without them, pass hang_up_silently: true."
                 ))
             }
         }

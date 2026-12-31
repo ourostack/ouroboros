@@ -1355,7 +1355,7 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
                 "hand_off",
                 "cancel_scheduled_task",
                 "send_message",
-                "rest",
+                ouro_core::turn::QUIET_MODEL_TOOL,
                 "track_promise",
                 "schedule_task",
                 "read_file",
