@@ -8273,7 +8273,8 @@ impl Daemon {
             .map_or(opened, |(first, _, _)| first);
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
-        let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
+        let (cancel, mut listing) =
+            self.open_mailbox(req, original_key.as_deref(), &brief, mailbox);
         let approvals = if listing.is_some()
             && let Some(key) = original_key.as_deref()
         {

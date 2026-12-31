@@ -382,7 +382,8 @@ impl ArcStore {
                 |r| r.get(0),
             )?;
             let unknown: i64 = c.query_row(
-                "SELECT count(*) FROM side_effect_journal WHERE status = 'unknown' AND resolved_at_ms >= ?1",
+                "SELECT count(*) FROM side_effect_journal WHERE status = 'unknown' AND resolved_at_ms >= ?1 \
+                 AND NOT EXISTS (SELECT 1 FROM control_flags WHERE name = 'refused:' || idempotency_key AND value = 1)",
                 params![since],
                 |r| r.get(0),
             )?;

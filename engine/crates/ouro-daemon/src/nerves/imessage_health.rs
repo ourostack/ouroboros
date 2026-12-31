@@ -1017,7 +1017,9 @@ fn send_counts_sql(stuck_cutoff_ms: u64, day_ago: u64) -> String {
            MIN(CASE WHEN status = 'attempted' AND receipt IS NULL THEN attempted_at_ms END) \
              AS oldest_ms, \
            COALESCE(SUM(CASE WHEN status = 'unknown' AND resolved_at_ms >= {day_ago} THEN 1 ELSE 0 END), 0) AS unconfirmed \
-         FROM side_effect_journal WHERE status IN ('attempted', 'unknown')"
+         FROM side_effect_journal j WHERE status IN ('attempted', 'unknown') \
+         AND NOT EXISTS (SELECT 1 FROM arc_records WHERE kind = 'busy_peer_sends' AND id = j.digest) \
+         AND NOT EXISTS (SELECT 1 FROM control_flags WHERE name = 'refused:' || j.idempotency_key AND value = 1)"
     )
 }
 

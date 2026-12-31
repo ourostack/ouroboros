@@ -291,7 +291,6 @@
     "MAX_A2A_REQUEST_BYTES": 1
   },
   "engine/senses/sense-a2a/src/server.rs": {
-    "RateLimitConfig.max_requests": 1,
     "MAX_CONVERSATION_ID_CHARS": 1
   },
   "engine/senses/sense-ahp/src/conn.rs": {
