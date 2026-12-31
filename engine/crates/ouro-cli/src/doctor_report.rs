@@ -137,12 +137,20 @@ pub(super) fn report_with(
     add_updates(daemon, home, &launchd::system, &mut data);
     let held = status.as_ref().map(|s| &s["credentials_held"]);
     let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
+    // Areas with a finding only the running daemon can settle.
+    let mut unsettled = Vec::new();
+    let mut unheld = |d: &Diagnostic| {
+        if held.is_none_or(|h| !h.is_array()) {
+            unsettled = vec!["lanes"];
+        }
+        unheld(held, d)
+    };
     let unoffered: Vec<_> = offers(daemon)
         .into_iter()
         .filter(|d| match d.code.as_str() {
-            "lane_credential_not_stored" => probe || unheld(held, d),
+            "lane_credential_not_stored" => probe || unheld(d),
             // An ssh login can't open the login keychain, whatever the daemon can.
-            "lane_credential_unreadable" => !over_ssh || unheld(held, d),
+            "lane_credential_unreadable" => !over_ssh || unheld(d),
             _ => true,
         })
         .collect();
@@ -275,7 +283,6 @@ pub(super) fn report_with(
         let app = Path::new(crate::doctor_bluebubbles::APP);
         add_bluebubbles_fixes(home, app, |log| redactor.redact(log), &mut data);
     }
-    add_unasked(status.as_ref(), &mut data);
     let waiting = status.as_ref().map(|s| s["waiting_for_home"].clone());
     if let Some(waiting) = waiting.filter(|w| waiting_line(w).is_some()) {
         data["ok"] = json!(false);
@@ -363,6 +370,13 @@ pub(super) fn report_with(
     let checked = daemon.check_sign_ins();
     let here = daemon.credentials().sign_ins(daemon.clock().now_ms());
     let running = status.as_ref().map(|s| &s["sign_ins"]);
+    // An ssh login can't tell whether there are two.
+    let copilot = |l: &ouro_mind::Lane| l.provider.as_deref() == Some("github-copilot");
+    let maybe_two = over_ssh && (copilot(&agent_cfg.outward) || copilot(&agent_cfg.inner));
+    if checked.both.is_some() || maybe_two {
+        unsettled.push("copilot");
+    }
+    add_unasked(status.as_ref(), &unsettled, &mut data);
     if let Some(sign_ins) = copilot_sign_ins(checked.both.as_deref(), &here, running, &folder) {
         if copilot_lines(&sign_ins).iter().any(|line| !line.ok) {
             data["ok"] = json!(false);
@@ -764,6 +778,9 @@ impl Line {
         }
         if let Some(ends) = self.ends_ms {
             line["ends_ms"] = json!(ends);
+        }
+        if !self.unasked.is_empty() {
+            line["unasked"] = json!(self.unasked);
         }
         line
     }
@@ -2316,11 +2333,13 @@ fn lists_servers(status: Option<&Value>) -> bool {
 }
 
 /// Names what only a daemon's full status says, when `status` isn't one: `/health` answers without
-/// it when the daemon can't read its own status.
-pub(super) fn add_unasked(status: Option<&Value>, data: &mut Value) {
+/// it when the daemon can't read its own status. `unsettled` are the areas that only sometimes
+/// need it.
+pub(super) fn add_unasked(status: Option<&Value>, unsettled: &[&str], data: &mut Value) {
     if !lists_servers(status) {
         let mac = cfg!(target_os = "macos").then_some("macos");
         let areas = ["waiting", "turns"].into_iter().chain(mac);
+        let areas = areas.chain(["build"]).chain(unsettled.iter().copied());
         data["unasked"] = json!(areas.collect::<Vec<_>>());
     }
 }
@@ -2338,6 +2357,9 @@ fn unasked_line(areas: &Value) -> Option<Line> {
             "waiting" => "messages waiting for an answer",
             "turns" => "running turns",
             "macos" => "macOS access",
+            "build" => "installed senses",
+            "lanes" => "whether turns have the lane credential that isn't stored",
+            "copilot" => "whether models refuse a Copilot sign-in",
             other => other,
         })
         .collect();

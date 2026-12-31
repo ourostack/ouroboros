@@ -1933,6 +1933,13 @@ fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
             .contains("`github-copilot`")
     );
     assert_eq!(call(&["down", "--bundle", degraded_bundle]).exit, EXIT_DONE);
+    let stopped = json_of(&call(&["doctor", "--bundle", degraded_bundle, "--json"]));
+    let lines = stopped["data"]["lines"].as_array().unwrap();
+    let unasked = lines.iter().find_map(|l| l["unasked"].as_array()).unwrap();
+    assert!(
+        unasked.contains(&json!("lanes")),
+        "the credential is still missing: {stopped}"
+    );
 
     // 2. Oversized --credential-stdin (> 64 KiB) is refused cleanly before spawning.
     let oversized = call_with(

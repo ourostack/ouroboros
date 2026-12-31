@@ -501,7 +501,8 @@ pub(crate) fn tell(
                 let missing = lines
                     .iter()
                     .filter(|l| l.unread && (!l.ok || l.problem.is_none()))
-                    .map(|l| l.area.clone());
+                    .map(|l| l.area.clone())
+                    .chain(lines.iter().flat_map(|l| l.unasked.clone()));
                 reads.observe(&m.agent, run.read_ms, red, missing, |k| unread(k, results));
             }
         }
@@ -1621,10 +1622,12 @@ mod tests {
     fn what_only_the_daemon_can_say_stays_told_until_it_answers_in_full() {
         let full = json!({"mcp_servers": {"servers": [{"name": "desk", "connected": true}]}});
         let health = json!({"status": "ok", "senses": []});
-        let areas = ["desk", "macos", "turns", "waiting"];
+        let areas = [
+            "build", "copilot", "desk", "lanes", "macos", "turns", "waiting",
+        ];
         let told: BTreeMap<String, String> = areas
             .into_iter()
-            .chain(["build"])
+            .chain(["work"])
             .map(|area| {
                 (
                     format!("slugger {area}: it was broken"),
@@ -1635,7 +1638,7 @@ mod tests {
         let cleared = |status: Option<Value>| {
             let mut data = json!({"lanes": {}, "desk": {"version": "1", "skills": 1,
                 "servers": status.as_ref().map(|s| &s["mcp_servers"]["servers"])}});
-            crate::doctor_report::add_unasked(status.as_ref(), &mut data);
+            crate::doctor_report::add_unasked(status.as_ref(), &["lanes", "copilot"], &mut data);
             news(
                 &[(member("slugger"), crate::doctor_report::lines(&data))],
                 &told,
@@ -1645,7 +1648,7 @@ mod tests {
         let mac = cfg!(target_os = "macos");
         for partial in [None, Some(health)] {
             let cleared = cleared(partial);
-            assert_eq!(cleared[0], "slugger build: it was broken");
+            assert!(cleared.contains(&"slugger work: it was broken".to_string()));
             assert_eq!(cleared.len(), if mac { 1 } else { 2 }, "{cleared:?}");
         }
         assert_eq!(cleared(Some(full)).len(), told.len());
