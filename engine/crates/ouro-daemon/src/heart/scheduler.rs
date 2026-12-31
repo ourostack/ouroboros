@@ -3938,6 +3938,7 @@ mod tests {
                 created_at_ms: Some(clock.now_ms()),
                 trust: Some("own".into()),
                 machine_id: None,
+                peer_warnings: None,
             })
             .unwrap();
         let model = Arc::new(CountingModel(AtomicUsize::new(0)));
@@ -3999,6 +4000,7 @@ mod tests {
                 created_at_ms: Some(clock.now_ms()),
                 trust: Some("own".into()),
                 machine_id: None,
+                peer_warnings: None,
             })
             .unwrap();
         let model = Arc::new(CountingModel(AtomicUsize::new(0)));
@@ -4129,6 +4131,7 @@ mod tests {
                 created_at_ms: Some(clock.now_ms()),
                 trust: Some("own".into()),
                 machine_id: None,
+                peer_warnings: None,
             })
             .unwrap();
         let model = Arc::new(CountingModel(AtomicUsize::new(0)));
@@ -4278,6 +4281,7 @@ mod tests {
                 created_at_ms: Some(clock.now_ms()),
                 trust: Some("own".into()),
                 machine_id: None,
+                peer_warnings: None,
             })
             .unwrap();
         let store_for_hook = store.clone();
@@ -4452,6 +4456,7 @@ mod tests {
             created_at_ms: Some(now_ms),
             trust: Some("family".into()),
             machine_id: None,
+            peer_warnings: None,
         }
     }
 
