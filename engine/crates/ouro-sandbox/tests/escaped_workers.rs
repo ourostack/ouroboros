@@ -84,26 +84,14 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // On a failing baseline, stop only the exact fixture identities read above.
-        for &(pid, token) in &self.workers {
-            if inspect_process(pid).is_ok_and(|found| {
-                found.is_some_and(|found| found.start_token == token && !found.zombie)
-            }) {
-                let status = Command::new("/bin/kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .status();
-                if !status.is_ok_and(|status| status.success()) {
-                    eprintln!("cleanup_pending: could not retire owned fixture {pid}");
-                }
-            }
-        }
         if let Some(owner) = &mut self.owner {
             let _ = owner.kill();
             if let Err(error) = owner.wait() {
                 eprintln!("cleanup_pending: owned process {}: {error}", owner.id());
             }
         }
-        let deadline = Instant::now() + Duration::from_secs(3);
+        // A failed proof waits for the fixture's 60-second expiry; it never reopens a PID to kill it.
+        let deadline = Instant::now() + Duration::from_secs(65);
         while !self.survivors().is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
