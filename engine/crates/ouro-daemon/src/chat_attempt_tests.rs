@@ -322,6 +322,63 @@ fn one_set_of_tools_without_waiting_for_the_loser(winner: usize) {
     assert_eq!(said, "one answer");
 }
 
+#[test]
+fn a_blank_first_attempt_leaves_the_turn_to_the_second_one() {
+    let (_dir, daemon) = daemon();
+    let clock = Arc::new(ManualClock::new(0));
+    let (events, streams): (Vec<_>, Vec<_>) = (0..3).map(|_| mpsc::channel()).unzip();
+    let (started, requests) = mpsc::channel();
+    let model = RetryingExecutor::new(
+        Arc::new(Model {
+            streams: Mutex::new(streams),
+            started,
+        }),
+        RetryPolicy::default(),
+        clock.clone(),
+        Arc::new(SeqRng::default()),
+        Arc::new(RecordingSleeper::new()),
+        daemon.sink.clone(),
+    );
+    let daemon = daemon.with_clock(clock.clone());
+    let (finished, outcome) = mpsc::channel();
+    let (delta, words) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let mut request = TurnRequest::new("teams:synthetic", "hello");
+        request.transport = Some("teams".into());
+        request.trust = Trust::Family;
+        let result = daemon.run_turn_streaming(&request, &model, &mut |text| {
+            delta.send(text.to_string()).unwrap();
+        });
+        finished.send(result).unwrap();
+    });
+    let send = |id: usize, event| {
+        // The turn can close its stream as soon as Stop arrives.
+        let _ = events[id].send(event);
+    };
+    // The turn asks again after one blank answer, so a second one would fail it.
+    requests.recv_timeout(WATCHDOG).unwrap();
+    send(0, Some(ModelEvent::Stop(StopReason::EndTurn)));
+    send(0, None);
+    requests.recv_timeout(WATCHDOG).unwrap();
+    clock.advance(30_000);
+    requests.recv_timeout(WATCHDOG).unwrap();
+    send(1, Some(ModelEvent::Stop(StopReason::EndTurn)));
+    send(1, None);
+    assert!(
+        outcome.recv_timeout(Duration::from_millis(200)).is_err(),
+        "the turn ended while its second attempt was still at work"
+    );
+    send(2, Some(ModelEvent::TextDelta("the answer".into())));
+    send(2, Some(ModelEvent::Stop(StopReason::EndTurn)));
+    send(2, None);
+    let report = outcome.recv_timeout(WATCHDOG).unwrap().unwrap();
+    worker.join().unwrap();
+    assert_eq!(report.status, "completed");
+    assert_eq!(report.text, "the answer");
+    assert_eq!(words.try_iter().collect::<String>(), "the answer");
+    assert!(requests.try_recv().is_err(), "no further request may start");
+}
+
 /// Asks for approval first, and answers once that is given.
 struct AsksFirst(Mutex<Vec<Option<String>>>);
 
