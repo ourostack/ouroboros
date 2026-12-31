@@ -203,9 +203,10 @@ pub struct Doctor {
     /// Last complete read of each area missing from the latest report.
     #[serde(default)]
     unread: BTreeMap<String, Option<u64>>,
-    /// Those of `red` that were in hand here at the last read, so one that no longer is gets said.
+    /// Those of `red` that are in hand here, and when each was last found so, so one that no
+    /// longer is gets said.
     #[serde(default)]
-    in_hand: BTreeSet<String>,
+    in_hand: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,7 +418,7 @@ fn red_notices(
         })
         .collect();
     let owned = doctor_owners::owners_of(&reds, owners, now_ms);
-    let (mut held, mut loose) = (BTreeSet::new(), BTreeSet::new());
+    let (mut held, mut loose) = (BTreeMap::new(), BTreeSet::new());
     for (line, owner) in failing.into_iter().zip(owned) {
         let text = |key: &str| line[key].as_str();
         let (area, says) = (
@@ -433,13 +434,20 @@ fn red_notices(
         let previous = seen.notices.get(&key);
         let was = seen.red.contains(&key) && previous.is_none_or(|n| n.id == id);
         let in_hand = owner.as_ref().is_some_and(Owner::open);
-        let kept = if in_hand { &mut held } else { &mut loose };
-        kept.insert(key.clone());
+        if in_hand {
+            held.insert(key.clone(), now_ms);
+        } else {
+            loose.insert(key.clone());
+        }
         // A notice still waiting to run will say it. Otherwise only one from after the last read
         // that found it in hand counts, whoever gave it.
-        let lapsed =
-            !in_hand && seen.in_hand.contains(&key) && previous.is_none_or(|n| n.pending.is_none());
-        let after_ms = if was && !lapsed {
+        let last_in_hand = seen.in_hand.get(&key).copied();
+        let last_in_hand =
+            last_in_hand.filter(|_| !in_hand && previous.is_none_or(|n| n.pending.is_none()));
+        let lapsed = last_in_hand.is_some();
+        let after_ms = if lapsed {
+            last_in_hand
+        } else if was {
             previous.and_then(|n| n.after_ms)
         } else {
             seen.unread.get(area).copied().unwrap_or(seen.read_ms)
@@ -485,7 +493,8 @@ fn red_notices(
                 _ => {}
             }
         }
-        if red.insert(key.clone()) && (!was || lapsed || previous.is_none()) {
+        let first = red.insert(key.clone());
+        if lapsed || (first && (!was || previous.is_none())) {
             seen.notices.insert(
                 key,
                 Notice {
@@ -506,14 +515,12 @@ fn red_notices(
             seen.unread.get(area).copied().unwrap_or(seen.read_ms),
         );
         let prefix = format!("{area}:");
-        let kept = |keys: &BTreeSet<String>| -> Vec<String> {
-            keys.iter()
-                .filter(|k| k.starts_with(&prefix))
-                .cloned()
-                .collect()
-        };
-        red.extend(kept(&seen.red));
-        held.extend(kept(&seen.in_hand));
+        red.extend(seen.red.iter().filter(|k| k.starts_with(&prefix)).cloned());
+        for (key, at) in &seen.in_hand {
+            if key.starts_with(&prefix) {
+                held.entry(key.clone()).or_insert(*at);
+            }
+        }
     }
     seen.unread = unread;
     seen.notices.retain(|k, _| red.contains(k));
@@ -524,7 +531,8 @@ fn red_notices(
     }
     seen.red = red;
     // Two lines can share a key; both must be in hand.
-    seen.in_hand = held.difference(&loose).cloned().collect();
+    held.retain(|k, _| !loose.contains(k));
+    seen.in_hand = held;
     seen.read_ms = Some(now_ms);
     fresh
 }
@@ -1473,6 +1481,41 @@ mod tests {
             .map(|at| !turned_red(&mut seen, &lines, &owners, at).is_empty())
             .into();
         assert_eq!(said, [true, false, true, false]);
+    }
+
+    #[test]
+    fn a_line_beside_one_that_could_not_be_read_is_said_when_its_time_is_over() {
+        let ([line], owners, heard) = in_hand_until(100);
+        let lines = [line, json!({"area": "mail", "ok": true, "unread": true})];
+        let mut seen = Doctor::default();
+        let mut say = |lines: &[Value], owners: &Value, now| {
+            red_notices(&mut seen, lines, owners, now, "other", &heard)
+        };
+        assert!(say(&[], &Value::Null, 5_000).is_empty());
+        assert!(say(&lines, &Value::Null, 20_000).is_empty());
+        assert!(say(&lines, &owners, 90_000).is_empty());
+        // This read missed the line, so it doesn't count as finding it in hand.
+        assert!(say(&lines[1..], &owners, 95_000).is_empty());
+        assert_eq!(say(&lines, &owners, 110_000)[0].after_ms, Some(90_000));
+    }
+
+    #[test]
+    fn a_line_whose_time_is_over_starts_afresh_beside_one_still_in_hand() {
+        let line = |host: &str| json!({"area": "mail", "ok": false, "says": format!("{host} off")});
+        let owner = |host: &str, seconds: u64| {
+            json!({"area": "mail", "problem": format!("{host} off"), "ref": "ops/mail",
+                "status": "open", "until": ouro_arc::format_iso8601_utc(seconds * 1000)})
+        };
+        let lines = [line("host1"), line("host2")];
+        let owners = json!([owner("host1", 900), owner("host2", 100)]);
+        let mut seen = Doctor::default();
+        assert_eq!(turned_red(&mut seen, &lines, &Value::Null, 10_000).len(), 1);
+        assert!(turned_red(&mut seen, &lines, &owners, 90_000).is_empty());
+        assert_eq!(
+            turned_red(&mut seen, &lines, &owners, 110_000),
+            ["- mail: still red, host2 off."]
+        );
+        assert_eq!(seen.notices["mail: off"].after_ms, Some(90_000));
     }
 
     /// A red line, who has it in hand and until when, and a warning another copy gave at ten seconds.
