@@ -6,9 +6,11 @@
 //! layer keeps as it observes them (`timeZone` in IANA form). The owner's zone falls back to this
 //! machine's, which is theirs; anyone else's is shown as not known rather than guessed.
 
+use crate::friend_context::FriendRoster;
 use jiff::Timestamp;
+use jiff::fmt::temporal::Pieces;
 use jiff::tz::TimeZone;
-use ouro_arc::ArcStore;
+use ouro_arc::{ArcStore, Calendar};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -37,6 +39,29 @@ pub fn rhythm(bundle_root: &Path, friend_id: &str) -> Rhythm {
             .filter(|z| TimeZone::get(z).is_ok())
             .map(str::to_string),
     }
+}
+
+/// The owner's days, in their zone, or this machine's until it is known.
+pub(crate) fn owner_calendar(bundle_root: &Path) -> Calendar {
+    let owner = BundleFriends::new(bundle_root).owner();
+    let zone = owner.and_then(|owner| rhythm(bundle_root, &owner.id).time_zone);
+    let zone = zone.and_then(|zone| TimeZone::get(&zone).ok());
+    Calendar::new(zone.unwrap_or_else(TimeZone::system))
+}
+
+/// Makes a bundle whose owner is in `zone`.
+#[cfg(test)]
+pub(crate) fn owner_in(bundle_root: &Path, zone: &str) {
+    let friends = bundle_root.join("friends");
+    std::fs::create_dir_all(friends.join("_rhythms")).unwrap();
+    let robin = serde_json::json!({
+        "id": "friend-robin", "name": "Robin", "kind": "human", "trustLevel": "family",
+        "externalIds": [{"provider": "local", "externalId": "robin"}],
+    });
+    std::fs::write(friends.join("friend-robin.json"), robin.to_string()).unwrap();
+    let rhythm = serde_json::json!({"timeZone": zone});
+    let file = friends.join("_rhythms/friend-robin.json");
+    std::fs::write(file, rhythm.to_string()).unwrap();
 }
 
 fn rhythm_path(bundle_root: &Path, friend_id: &str) -> Option<std::path::PathBuf> {
@@ -165,24 +190,24 @@ fn drop_quiet_hours_in(path: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// The zone `name` means: an IANA zone, or a friend (id or name) whose zone is known, so the
-/// agent can say "9am in Sam's time". Returns the zone and whose time it is.
+/// The zone `name` means: an IANA zone, or a friend (id or full name) whose zone is known, so the
+/// agent can say "9am in Sam's time". A name that could mean two friends is refused. Returns the
+/// zone and whose time it is.
 pub(crate) fn zone_named(root: Option<&Path>, name: &str) -> Result<(TimeZone, String), String> {
     if let Ok(tz) = TimeZone::get(name) {
         return Ok((tz, name.to_string()));
     }
-    let friend = root.and_then(|root| {
-        BundleFriends::new(root)
-            .records()
-            .into_iter()
-            .find(|f| f.id == name || f.name.eq_ignore_ascii_case(name))
-    });
-    let Some(friend) = friend else {
-        return Err(format!(
-            "`{name}` is neither an IANA time zone (like `America/Los_Angeles`) nor a friend's id \
-             or name"
-        ));
-    };
+    // A guest's turn can read this error and the name in the reply, so only an exact id or full
+    // name is looked up, and the error names nobody.
+    let friend = root
+        .and_then(|root| FriendRoster::load(root).resolve_reference(name).ok())
+        .filter(|f| f.id == name || f.display_name().eq_ignore_ascii_case(name))
+        .ok_or_else(|| {
+            format!(
+                "`{name}` is neither an IANA time zone (like `America/Los_Angeles`) nor the id or \
+                 full name of just one friend"
+            )
+        })?;
     let zone = root
         .map(|root| rhythm(root, &friend.id))
         .and_then(|r| r.time_zone);
@@ -192,19 +217,24 @@ pub(crate) fn zone_named(root: Option<&Path>, name: &str) -> Result<(TimeZone, S
         .ok_or_else(|| {
             format!(
                 "{}'s time zone isn't known yet: set it with set_time_zone, or pass an IANA zone",
-                friend.name
+                friend.display_name()
             )
         })?;
-    Ok((tz, format!("{}'s time", friend.name)))
+    Ok((tz, format!("{}'s time", friend.display_name())))
 }
 
 /// A local time in `tz` as UTC milliseconds: `HH:MM` (24-hour) or `9am`/`9:30pm` is its next
 /// occurrence after `now_ms`; `YYYY-MM-DDTHH:MM[:SS]` is that wall-clock time. A time skipped
-/// by a daylight-saving jump lands just after it.
-pub(crate) fn local_run_at(tz: &TimeZone, text: &str, now_ms: u64) -> Result<u64, String> {
+/// by a daylight-saving jump lands just after it. `field` is the input an error names.
+pub(crate) fn local_time_ms(
+    tz: &TimeZone,
+    field: &str,
+    text: &str,
+    now_ms: u64,
+) -> Result<u64, String> {
     let bad = || {
         format!(
-            "`run_at` `{text}` with `time_zone`: give a local time like `09:00`, `9am` or \
+            "`{field}` `{text}` with `time_zone`: give a local time like `09:00`, `9am` or \
              `2026-12-21T09:00`"
         )
     };
@@ -212,8 +242,16 @@ pub(crate) fn local_run_at(tz: &TimeZone, text: &str, now_ms: u64) -> Result<u64
         let at = tz.to_zoned_datetime(dt).map_err(|e| e.to_string())?;
         u64::try_from(at.timestamp().as_millisecond()).map_err(|e| e.to_string())
     };
-    if let Ok(dt) = text.parse::<jiff::civil::DateTime>() {
-        return to_ms(dt);
+    if let Ok(pieces) = Pieces::parse(text) {
+        // jiff's civil parser drops these, which would move the time without a word.
+        if pieces.offset().is_some() || pieces.time_zone_annotation().is_some() {
+            return Err(format!(
+                "`{field}` `{text}` names its own zone as well as `time_zone`: give a local time \
+                 like `2026-12-21T09:00`"
+            ));
+        }
+        let time = pieces.time().unwrap_or_else(jiff::civil::Time::midnight);
+        return to_ms(pieces.date().to_datetime(time));
     }
     let lower = text.to_ascii_lowercase();
     let (clock, pm) = match (lower.strip_suffix("am"), lower.strip_suffix("pm")) {
@@ -242,6 +280,17 @@ pub(crate) fn local_run_at(tz: &TimeZone, text: &str, now_ms: u64) -> Result<u64
         }
         day = day.tomorrow().map_err(|e| e.to_string())?;
     }
+}
+
+/// The last minute of `date` in `tz` as UTC milliseconds, however long that day is there.
+pub(crate) fn end_of_day_ms(tz: &TimeZone, date: jiff::civil::Date) -> Result<u64, String> {
+    let next = date.tomorrow().map_err(|e| e.to_string())?;
+    let next = next
+        .to_zoned_datetime(tz.clone())
+        .map_err(|e| e.to_string())?
+        .timestamp()
+        .as_millisecond();
+    u64::try_from(next - 60_000).map_err(|e| e.to_string())
 }
 
 /// `at_ms` as a wall-clock time in `tz`, for a tool's reply: `Mon 21 Dec 9:00am (Sam's time)`.
@@ -428,33 +477,57 @@ pub fn ago(ms: u64) -> String {
 mod tests {
 
     #[test]
+    fn the_owners_days_are_in_their_zone() {
+        let dir = tempfile::tempdir().unwrap();
+        // Wednesday 10 June 2026, 01:00 in UTC.
+        let at = 1_781_053_200_000;
+        for (zone, day) in [
+            ("America/Los_Angeles", "2026-06-09"),
+            ("Asia/Tokyo", "2026-06-10"),
+        ] {
+            owner_in(dir.path(), zone);
+            assert_eq!(owner_calendar(dir.path()).day(at), day, "{zone}");
+        }
+        std::fs::remove_file(dir.path().join("friends/_rhythms/friend-robin.json")).unwrap();
+        let here = Calendar::new(TimeZone::system());
+        assert_eq!(owner_calendar(dir.path()), here);
+    }
+
+    #[test]
     fn local_times_read_as_people_write_them() {
         let la = TimeZone::get("America/Los_Angeles").unwrap();
         let ms = |iso: &str| ouro_arc::parse_iso8601_utc_ms(iso).unwrap();
         // 20:00Z on 7 March is noon in Los Angeles; the next morning is after the jump to PDT.
         let now = ms("2026-03-07T20:00:00Z");
         assert_eq!(
-            local_run_at(&la, "9am", now),
+            local_time_ms(&la, "run_at", "9am", now),
             Ok(ms("2026-03-08T16:00:00Z"))
         );
         assert_eq!(
-            local_run_at(&la, "12:30pm", now),
+            local_time_ms(&la, "run_at", "12:30pm", now),
             Ok(ms("2026-03-07T20:30:00Z"))
         );
         assert_eq!(
-            local_run_at(&la, "12am", now),
+            local_time_ms(&la, "run_at", "12am", now),
             Ok(ms("2026-03-08T08:00:00Z"))
         );
         assert_eq!(
-            local_run_at(&la, "18:45", now),
+            local_time_ms(&la, "run_at", "18:45", now),
             Ok(ms("2026-03-08T02:45:00Z"))
         );
         assert_eq!(
-            local_run_at(&la, "2026-07-01T09:00", now),
+            local_time_ms(&la, "run_at", "2026-07-01T09:00", now),
             Ok(ms("2026-07-01T16:00:00Z"))
         );
         for bad in ["9", "13pm", "25:00", "soon"] {
-            assert!(local_run_at(&la, bad, now).is_err(), "{bad}");
+            assert!(local_time_ms(&la, "run_at", bad, now).is_err(), "{bad}");
+        }
+        for zoned in [
+            "2026-07-01T09:00:00-05",
+            "2026-07-01T09:00[America/New_York]",
+        ] {
+            let err = local_time_ms(&la, "run_at", zoned, now).unwrap_err();
+            assert!(err.contains("names its own zone"), "{err}");
         }
         assert_eq!(
             local_label(&la, ms("2026-07-01T16:00:00Z"), "Sam's time"),

@@ -69,6 +69,27 @@ fn bundle(dir: &Path) -> PathBuf {
     root
 }
 
+/// Makes Pat the agent's owner, whose days are UTC's whatever zone the test machine is in.
+fn owner_on_utc(root: &Path) {
+    write(
+        root,
+        "friends/friend-owner.json",
+        &json!({
+            "id": "friend-owner", "name": "Pat", "kind": "human", "trustLevel": "family",
+            "externalIds": [
+                {"provider": "imessage", "externalId": OWNER},
+                {"provider": "local", "externalId": "pat"},
+            ],
+        })
+        .to_string(),
+    );
+    write(
+        root,
+        "friends/_rhythms/friend-owner.json",
+        r#"{"timeZone":"Etc/UTC"}"#,
+    );
+}
+
 /// An iMessage arriving, journaled as the sense host journals it.
 fn inbound(d: &Daemon, id: &str, conv: &str, from: &str, chat_name: Option<&str>, text: &str) {
     let mut meta = json!({"is_group": chat_name.is_some()});
@@ -666,9 +687,77 @@ fn a_sent_message_says_what_is_known_since() {
 }
 
 #[test]
+fn a_promise_shows_on_the_day_it_was_promised_for_in_its_own_zone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    owner_on_utc(&root);
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    let arc = d.arc_store().unwrap();
+    let la = "America/Los_Angeles";
+    let mut expected = Vec::new();
+    for (id, due, zone, day) in [
+        ("day", "2027-03-14", Some(la), "2027-03-14"),
+        ("evening", "2027-03-14T18:00", Some(la), "2027-03-14"),
+        (
+            "ahead",
+            "2027-03-14T08:00",
+            Some("Asia/Tokyo"),
+            "2027-03-14",
+        ),
+        ("plain", "2027-03-14", None, "2027-03-14"),
+        ("utc", "2027-03-15T01:00:00Z", None, "2027-03-15"),
+    ] {
+        clock.advance(1_000);
+        let mut input =
+            json!({"action": "open", "friend": "friend-sam", "promise": id, "due": due});
+        if let Some(zone) = zone {
+            input["time_zone"] = json!(zone);
+        }
+        let mut req = TurnRequest::new("work", &format!("/tool track_promise {input}"));
+        req.trust = Trust::Family;
+        d.run_turn(&req, &SyntheticModel).unwrap();
+        expected.push((format!("{day}, nothing is set to keep it: {id} ["), "due "));
+    }
+    // What a person asked for shows its day too.
+    arc.put_record(
+        ouro_arc::KIND_OBLIGATIONS,
+        "ask",
+        &json!({"words": "book the boat", "status": "asked", "dueAt": "2027-03-15T06:59:00Z",
+                "dueZone": la, "origin": {"friendId": "friend-sam"}}),
+    )
+    .unwrap();
+
+    let model = Recording(Mutex::new(Vec::new()));
+    let board = || {
+        let mut req = TurnRequest::new(&format!("imessage:{OWNER_CHAT}"), "hi");
+        req.transport = Some("imessage".into());
+        req.friend_id = Some("friend-owner".into());
+        req.trust = Trust::Family;
+        d.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.lock().unwrap().pop().unwrap())
+    };
+    let seen = board();
+    for (line, when) in &expected {
+        assert!(seen.contains(&format!("{when}{line}")), "{line}: {seen}");
+    }
+    let ask = seen.lines().find(|l| l.contains("[ask]")).unwrap();
+    assert!(ask.contains("due 2027-03-14"), "{ask}");
+
+    clock.advance(200 * 86_400_000);
+    let late = board();
+    for (line, _) in &expected {
+        assert!(late.contains(&format!("overdue since {line}")), "{late}");
+    }
+}
+
+#[test]
 fn a_chat_turn_leaves_its_own_chat_off_the_board_and_promises_show_once() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
+    owner_on_utc(&root);
     let clock = Arc::new(ManualClock::new(T1430));
     let d = Daemon::open(&root)
         .unwrap()
@@ -732,6 +821,7 @@ fn a_chat_turn_leaves_its_own_chat_off_the_board_and_promises_show_once() {
 fn an_intention_from_april_is_on_every_turn_until_it_is_kept_or_said_to_have_ended() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
+    owner_on_utc(&root);
     std::fs::create_dir_all(root.join("arc/intentions")).unwrap();
     for (id, status) in [("int-article", "lapsed"), ("int-left-open", "open")] {
         let body = json!({"id": id, "status": status, "latestNote": "lapsed: nobody looked", "salience": "medium", "source": "tool",

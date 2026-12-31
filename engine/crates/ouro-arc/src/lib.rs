@@ -15,6 +15,7 @@
 mod backoff;
 mod backup;
 mod bundle;
+mod calendar;
 mod error;
 mod export;
 mod family_requests;
@@ -49,6 +50,7 @@ pub use backup::{
 pub use bundle::{
     ENGINE_V2, RollbackReceipt, assert_state_ignored, rollback_to_v1, update_bundle_runtime_version,
 };
+pub use calendar::Calendar;
 pub use error::{ArcError, Result};
 pub use export::{
     DebouncedSnapshotExporter, ExportOptions, ExportReceipt, SUMMARY_FILE, export_snapshots,
@@ -58,8 +60,8 @@ pub use family_requests::{FamilyDecision, FamilyRequest, FamilyReview, TargetSes
 pub use fts::{
     DEFAULT_MEMORY_LIMIT, FoundAs, KIND_DIARY, KIND_FRIENDS, KIND_NOTES, MAX_MEMORY_LIMIT,
     MEMORY_INDEXED_SQLITE_KINDS, MEMORY_KINDS, MemoryHit, MemorySearchOptions, MemorySyncReceipt,
-    build_fts_query_candidates, dated_lines, lifecycle_open, record_due_ms, record_file_ms,
-    record_time_ms, without_forgotten,
+    build_fts_query_candidates, dated_lines, lifecycle_open, record_due, record_due_ms,
+    record_file_ms, record_time_ms, without_forgotten,
 };
 pub use habits::{
     HabitInput, HabitOrigin, HabitSyncReceipt, cuts_habit_header, is_operational_habit_file,

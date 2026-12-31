@@ -259,12 +259,14 @@ fn recall(daemon: &Daemon, agent: &str, store: ArcStore, input: Value) -> Result
         .map_err(|e| format!("recall_memory replied with text that is not JSON ({e})"))
 }
 
-/// A recalled memory as text: its citation, title and due time, then the passage that matched.
+/// A recalled memory as text: its citation, title and when it is due, then the passage that matched.
 fn hit_lines(hit: &Value, with_snippet: bool) -> Vec<String> {
     let cite = hit["cite"].as_str().unwrap_or_default();
     let title = clip(hit["title"].as_str().unwrap_or_default(), LINE_CHARS);
-    let due = hit["due"]
+    // Only a promise has a due day.
+    let due = hit["due_day"]
         .as_str()
+        .or(hit["due"].as_str())
         .map(|due| format!(", due {}", clip(due, QUOTE_CHARS)))
         .unwrap_or_default();
     let to = hit["friend_ids"]
@@ -515,7 +517,14 @@ fn promise_lines(shown: &Value) -> Vec<String> {
             _ => key,
         }),
     );
-    say("Due", when(&record["dueAt"]));
+    let due = when(&record["dueAt"]);
+    say(
+        "Due",
+        due.map(|at| match text(&shown["due_day"]) {
+            Some(day) if day != at => format!("{day} ({at})"),
+            _ => at,
+        }),
+    );
     let open = shown["open"] != json!(false);
     say(
         "Kept by",
