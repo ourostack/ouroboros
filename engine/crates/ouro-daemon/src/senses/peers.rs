@@ -37,7 +37,9 @@
 use crate::Daemon;
 use crate::senses::events::{TAILNET, append, remember, remembered};
 use ouro_arc::{PeerDoctorWake, PeerWarning};
+use ouro_core::exec::Trust;
 use ouro_core::telemetry::{Level, TelemetryEvent};
+use ouro_core::{OsRng, random_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,6 +99,152 @@ const MOST_DOUBLINGS: u32 = 2;
 const SENSE_ALONE: &str = "its a2a sense answers there, and its daemon does not";
 /// When this machine's `ouro-v2 doctor --all --tell` last told the agent about each peer, by name.
 const TOLD: &str = "doctor-told";
+const LOCAL_TAILSCALE: &str = "peer-watch-local-tailscale";
+
+/// A local status read, kept separate from peer probes so tests need no network or installed VPN.
+pub type LocalTailscale<'a> = &'a dyn Fn() -> Result<Value, String>;
+
+/// Reads only this machine's Tailscale status, with the same bound as a card probe.
+pub fn local_tailscale() -> Result<Value, String> {
+    let mut command = Command::new("tailscale");
+    command.args(["status", "--json"]);
+    let out = crate::credentials::output_by(&mut command, Some(Instant::now() + PROBE_TIMEOUT))
+        .map_err(|e| format!("local Tailscale status: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("local Tailscale status exited {}", out.status));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("local Tailscale status: {e}"))
+}
+
+/// A recognized backend state; missing or future values establish nothing about local service.
+pub fn tailscale_backend(report: &Value) -> Option<&str> {
+    report["BackendState"].as_str().filter(|state| {
+        matches!(
+            *state,
+            "Running"
+                | "Stopped"
+                | "Starting"
+                | "NeedsLogin"
+                | "NeedsMachineAuth"
+                | "NoState"
+                | "InUseOtherUser"
+        )
+    })
+}
+
+/// Whether the card probe uses a Tailscale destination, not the machine its last card named.
+pub fn tailnet_card(peer: &Peer) -> bool {
+    let Ok(url) = url::Url::parse(&peer.card_url) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            // Funnel's public HTTPS ports (#5082) don't establish a private Tailscale route.
+            let public = url.scheme() == "https"
+                && matches!(url.port_or_known_default(), Some(443 | 8443 | 10000));
+            host.trim_end_matches('.').ends_with(".ts.net") && !public
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            let [a, b, _, _] = ip.octets();
+            a == 100 && (64..128).contains(&b)
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]
+                || ip.to_ipv4_mapped().is_some_and(|ip| {
+                    let [a, b, _, _] = ip.octets();
+                    a == 100 && (64..128).contains(&b)
+                })
+        }
+        None => false,
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct LocalOutage {
+    wake: Option<String>,
+}
+
+fn read_local_outage(root: &Path) -> std::io::Result<LocalOutage> {
+    match std::fs::read_to_string(
+        root.join("state/events")
+            .join(format!("{LOCAL_TAILSCALE}.json")),
+    ) {
+        Ok(text) => serde_json::from_str(&text).map_err(std::io::Error::other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LocalOutage::default()),
+        Err(error) => Err(error),
+    }
+}
+
+fn save_local_outage(root: &Path, outage: &LocalOutage) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = root.join("state/events");
+    ouro_core::private_files::create_dir(&dir)?;
+    let mut pending = tempfile::NamedTempFile::new_in(&dir)?;
+    pending.write_all(&serde_json::to_vec(outage)?)?;
+    pending.as_file().sync_all()?;
+    pending
+        .persist(dir.join(format!("{LOCAL_TAILSCALE}.json")))
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn cancel_wake(daemon: &Daemon, id: &str) -> std::io::Result<()> {
+    let arc = daemon.arc_store().map_err(std::io::Error::other)?;
+    let task = arc.get_scheduled_task(id).map_err(std::io::Error::other)?;
+    if task.is_some_and(|t| t.body.status == "active") {
+        arc.cancel_scheduled_task(id)
+            .map_err(std::io::Error::other)?;
+    }
+    Ok(())
+}
+
+fn local_outage(
+    daemon: &Daemon,
+    outage: &mut LocalOutage,
+    state: &str,
+    affected: &[&Peer],
+    watched: &[Peer],
+) -> std::io::Result<()> {
+    let root = daemon.bundle().root();
+    if outage.wake.is_none() {
+        outage.wake = Some(format!(
+            "task-local-tailscale-{}-{}",
+            daemon.clock().now_ms(),
+            random_hex(&OsRng, 16)
+        ));
+        // Keep the identity before scheduling: retrying after any later error is idempotent.
+        save_local_outage(root, outage)?;
+    }
+    let names = |peers: Vec<&Peer>| {
+        peers
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let hidden = names(affected.to_vec());
+    let routes = names(watched.iter().filter(|p| tailnet_card(p)).collect());
+    let prompt = format!(
+        "This machine's local Tailscale reports `{state}`, not `Running`. \
+         Failed A2A card checks through Tailscale are hidden by this local fault: {hidden}. \
+         Watched Tailscale destinations: {routes}; further failures on those routes belong to \
+         this same local outage. This does not establish whether any peer or its machine is up \
+         or down. Check this machine's `tailscale status` and restore its local connection \
+         before diagnosing peers. Don't restart peers or take over their work on this evidence. \
+         The peer watch checks them again when local Tailscale runs."
+    );
+    if let Some(id) = &outage.wake {
+        daemon
+            .wake_agent_as(
+                id.clone(),
+                Trust::Family,
+                "This machine's Tailscale hides peer checks".into(),
+                daemon.redactor().redact(&prompt),
+            )
+            .map_err(std::io::Error::other)?;
+    }
+    Ok(())
+}
 
 /// A peer the watch can ask: its name for people, its DID, its card URL and the machine it is on,
 /// as its last good card named it or, failing that, as its URL does (which can be a local proxy).
@@ -123,6 +271,9 @@ pub struct Seen {
     /// The agent was told that only the link to it is broken: its daemon runs.
     #[serde(default)]
     pub link_broken: bool,
+    /// An announced peer failure still owes its recovery event after a local connection outage.
+    #[serde(default)]
+    pub recovery_due: bool,
     /// How many checks it had missed when its machine last said its daemon runs.
     #[serde(default)]
     pub ran_at_miss: u32,
@@ -517,10 +668,11 @@ pub fn peers(bundle_root: &Path) -> Vec<Peer> {
         .iter()
         .filter_map(|p| {
             let raw = url_of(p)?;
-            let (scheme, rest) = raw.trim().split_once("://")?;
-            let authority = rest.split(['/', '?', '#']).next()?;
-            let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
-            let host = machine_name(host)?;
+            let mut url = url::Url::parse(raw.trim()).ok()?;
+            let host = machine_name(&url.host()?.to_string())?;
+            url.set_path("/.well-known/agent-card.json");
+            url.set_query(None);
+            url.set_fragment(None);
             let did = ["did", "peerDid", "peer_did"]
                 .iter()
                 .find_map(|k| p.get(*k).and_then(Value::as_str))?
@@ -535,7 +687,7 @@ pub fn peers(bundle_root: &Path) -> Vec<Peer> {
             Some(Peer {
                 name,
                 did: did.to_string(),
-                card_url: format!("{scheme}://{authority}/.well-known/agent-card.json"),
+                card_url: url.to_string(),
                 host: machine.unwrap_or(host),
             })
         })
@@ -554,12 +706,13 @@ pub fn observe(
 ) -> Option<String> {
     let line = |what: &str| Some(format!("a2a {} {what} {}", peer.name, peer.host));
     if answered {
-        let told = seen.dark || seen.link_broken;
+        let told = seen.dark || seen.link_broken || seen.recovery_due;
         (seen.misses, seen.ran_at_miss, seen.ran) = (0, 0, 0);
         (seen.down, seen.flips) = (0, 0);
         (seen.planned, seen.worked) = (0, 0);
         (seen.dark, seen.link_broken, seen.daemon_down) = (false, false, false);
         seen.sense_told = false;
+        seen.recovery_due = false;
         return told.then(|| line("back")).flatten();
     }
     seen.misses = seen.misses.saturating_add(1);
@@ -734,13 +887,14 @@ pub fn recovery(
     }
     let state = match tailnet {
         Some(true) => format!(
-            "{host} is still on the tailnet, so the machine is up: ssh in and run `ouro-v2 status`. \
+            "The tailnet watch last saw {host} online; that may be stale and doesn't prove the \
+             machine is up now. If ssh answers, run `ouro-v2 status`. \
              If an upgrade or restart of the agent is running there, let it finish and check \
              again; restart the agent's daemon only if it isn't running, or runs and stays silent."
         ),
         Some(false) => format!(
-            "{host} is off the tailnet too, so the machine is down or frozen, unless \
-             `tailscale ping {host}` or ssh reaches it now."
+            "The tailnet watch last saw {host} offline; that may be stale and doesn't prove the \
+             machine is down. Check whether `tailscale ping {host}` or ssh reaches it now."
         ),
         None => format!("check whether {host} is up (`tailscale ping {host}`, ssh)."),
     };
@@ -809,6 +963,7 @@ fn plain(name: &str) -> Option<String> {
 /// [`daemon_there`], `commands` as in [`observe`], `kvm` as in [`recovery`]), cancels that wake if
 /// the peer is back, or turns out to have the other fault, before it starts, wakes it for each whose own `doctor`, by its machine and agent, has a line that turned red, and keeps
 /// what it saw. Returns the lines written.
+#[allow(clippy::too_many_arguments)]
 pub fn check(
     daemon: &Daemon,
     probe: &dyn Fn(&Peer) -> Result<Value, String>,
@@ -816,7 +971,12 @@ pub fn check(
     commands: &dyn Fn(&str) -> Option<String>,
     kvm: &dyn Fn(&str) -> bool,
     doctor: ReadDoctor<'_>,
+    local: LocalTailscale<'_>,
 ) -> std::io::Result<Vec<String>> {
+    let lock = daemon.session_lock("sense:a2a-peer-watch");
+    let _guard = lock
+        .lock()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     let root = daemon.bundle().root();
     let told: BTreeMap<String, u64> = remembered(root, TOLD);
     let now_ms = daemon.clock().now_ms();
@@ -824,109 +984,185 @@ pub fn check(
     let tailnet: BTreeMap<String, bool> = remembered(root, TAILNET);
     let before = known.clone();
     let mut lines = Vec::new();
-    for peer in peers(root) {
-        let result = probe(&peer);
-        let seen = known.entry(peer.name.clone()).or_default();
-        if let Ok(card) = &result {
-            let machine = card["metadata"]["ouro"]["machine"].as_str();
-            seen.machine = machine.and_then(machine_name);
-            let agent = card["name"].as_str().filter(|n| plain(n).is_some());
-            seen.agent = agent.map(str::to_string);
-            let due = |at: Option<u64>| {
-                at.is_none_or(|at| now_ms.saturating_sub(at) >= READ_EVERY.as_millis() as u64)
-            };
-            if let Some((host, agent)) = seen.machine.clone().zip(agent)
-                && due(seen.doctor.tried_ms)
-                && due(told.get(&peer.name.to_lowercase()).copied())
-            {
-                seen.doctor.tried_ms = Some(now_ms);
-                let read = doctor(&host, agent);
-                seen.doctor.error = read.as_ref().err().map(|e| daemon.redactor().redact(e));
-                if let Ok(lines) = read {
-                    if seen
-                        .doctor
-                        .notices
-                        .values()
-                        .any(|notice| notice.pending.is_some())
-                    {
-                        let store = daemon.arc_store().map_err(std::io::Error::other)?;
-                        warnings::settle_pending(&store, &mut seen.doctor)
-                            .map_err(std::io::Error::other)?;
-                    }
-                    let heard = warnings::known_warnings(daemon);
-                    let mut fresh = red_notices(&mut seen.doctor, &lines, now_ms, agent, &heard);
-                    seen.doctor.read_ms = Some(now_ms);
-                    if !fresh.is_empty() {
-                        let title = format!("{} on {host} has a red doctor line", peer.name);
-                        for line in &mut fresh {
-                            line.text = daemon.redactor().redact(&line.text);
+    let watched = peers(root);
+    let mut affected = Vec::new();
+    let (mut outage, local_usable) = match read_local_outage(root) {
+        Ok(outage) => (outage, true),
+        Err(error) => {
+            daemon.telemetry_sink().emit(
+                TelemetryEvent::new("senses", "a2a_local_tailscale_unknown", Level::Warn, now_ms)
+                    .attr(
+                        "error",
+                        daemon
+                            .redactor()
+                            .redact(&format!("local outage record: {error}")),
+                    ),
+            );
+            (LocalOutage::default(), false)
+        }
+    };
+    let read_local = || match local() {
+        Ok(report) => {
+            let state = tailscale_backend(&report).map(str::to_string);
+            if state.is_none() {
+                daemon.telemetry_sink().emit(
+                    TelemetryEvent::new(
+                        "senses",
+                        "a2a_local_tailscale_unknown",
+                        Level::Warn,
+                        now_ms,
+                    )
+                    .attr("error", "local status has no recognized BackendState"),
+                );
+            }
+            state
+        }
+        Err(error) => {
+            daemon.telemetry_sink().emit(
+                TelemetryEvent::new("senses", "a2a_local_tailscale_unknown", Level::Warn, now_ms)
+                    .attr("error", daemon.redactor().redact(&error)),
+            );
+            None
+        }
+    };
+    let mut local_read = local_usable && outage.wake.is_some();
+    let mut local_state = local_read.then(read_local).flatten();
+    // Finish each peer before probing the next: a slow peer must not delay a doctor's wake.
+    let checked = (|| -> std::io::Result<()> {
+        for peer in &watched {
+            let result = probe(peer);
+            let hidden = tailnet_card(peer)
+                && result.is_err()
+                && !result.as_ref().is_err_and(|why| why == SENSE_ALONE);
+            if hidden && local_usable && !local_read {
+                local_state = read_local();
+                local_read = true;
+            }
+            let seen = known.entry(peer.name.clone()).or_default();
+            if local_state.as_deref().is_some_and(|s| s != "Running") && hidden {
+                affected.push(peer);
+                if let Some(id) = seen.wake.take() {
+                    cancel_wake(daemon, &id)?;
+                }
+                *seen = Seen {
+                    machine: seen.machine.clone(),
+                    agent: seen.agent.clone(),
+                    doctor: seen.doctor.clone(),
+                    recovery_due: seen.recovery_due || seen.dark || seen.link_broken,
+                    ..Seen::default()
+                };
+                continue;
+            }
+            if let Ok(card) = &result {
+                let machine = card["metadata"]["ouro"]["machine"].as_str();
+                seen.machine = machine.and_then(machine_name);
+                let agent = card["name"].as_str().filter(|n| plain(n).is_some());
+                seen.agent = agent.map(str::to_string);
+                let due = |at: Option<u64>| {
+                    at.is_none_or(|at| now_ms.saturating_sub(at) >= READ_EVERY.as_millis() as u64)
+                };
+                if let Some((host, agent)) = seen.machine.clone().zip(agent)
+                    && due(seen.doctor.tried_ms)
+                    && due(told.get(&peer.name.to_lowercase()).copied())
+                {
+                    seen.doctor.tried_ms = Some(now_ms);
+                    let read = doctor(&host, agent);
+                    seen.doctor.error = read.as_ref().err().map(|e| daemon.redactor().redact(e));
+                    if let Ok(lines) = read {
+                        if seen
+                            .doctor
+                            .notices
+                            .values()
+                            .any(|notice| notice.pending.is_some())
+                        {
+                            let store = daemon.arc_store().map_err(std::io::Error::other)?;
+                            warnings::settle_pending(&store, &mut seen.doctor)
+                                .map_err(std::io::Error::other)?;
                         }
-                        let wake = PeerDoctorWake {
-                            name: daemon.redactor().redact(&peer.name),
-                            host: daemon.redactor().redact(&host),
-                            agent: daemon.redactor().redact(agent),
-                            lines: fresh,
-                        };
-                        let id = format!(
-                            "{}{now_ms}-{}",
-                            warnings::WAKE_PREFIX,
-                            ouro_core::random_hex(&ouro_core::OsRng, 4)
-                        );
-                        for notice in seen.doctor.notices.values_mut() {
-                            if wake.lines.iter().any(|line| line.id == notice.id) {
-                                notice.pending = Some(id.clone());
+                        let heard = warnings::known_warnings(daemon);
+                        let mut fresh =
+                            red_notices(&mut seen.doctor, &lines, now_ms, agent, &heard);
+                        seen.doctor.read_ms = Some(now_ms);
+                        if !fresh.is_empty() {
+                            let title = format!("{} on {host} has a red doctor line", peer.name);
+                            for line in &mut fresh {
+                                line.text = daemon.redactor().redact(&line.text);
                             }
+                            let wake = PeerDoctorWake {
+                                name: daemon.redactor().redact(&peer.name),
+                                host: daemon.redactor().redact(&host),
+                                agent: daemon.redactor().redact(agent),
+                                lines: fresh,
+                            };
+                            let id = format!(
+                                "{}{now_ms}-{}",
+                                warnings::WAKE_PREFIX,
+                                ouro_core::random_hex(&ouro_core::OsRng, 4)
+                            );
+                            for notice in seen.doctor.notices.values_mut() {
+                                if wake.lines.iter().any(|line| line.id == notice.id) {
+                                    notice.pending = Some(id.clone());
+                                }
+                            }
+                            let store = daemon.arc_store().map_err(std::io::Error::other)?;
+                            let mut task = store.wake_task(
+                                id,
+                                title,
+                                red_prompt(&wake),
+                                ouro_core::Trust::Family.as_str(),
+                                now_ms,
+                            );
+                            task.peer_warnings = Some(wake);
+                            store
+                                .create_scheduled_task(&task)
+                                .map_err(std::io::Error::other)?;
+                            daemon.mark_snapshots_dirty();
                         }
-                        let store = daemon.arc_store().map_err(std::io::Error::other)?;
-                        let mut task = store.wake_task(
-                            id,
-                            title,
-                            red_prompt(&wake),
-                            ouro_core::Trust::Family.as_str(),
-                            now_ms,
-                        );
-                        task.peer_warnings = Some(wake);
-                        store
-                            .create_scheduled_task(&task)
-                            .map_err(std::io::Error::other)?;
-                        daemon.mark_snapshots_dirty();
                     }
                 }
             }
-        }
-        seen.sense_alone = result.as_ref().is_err_and(|why| why == SENSE_ALONE);
-        let on = |host: &str| match tailnet.get(host) {
-            Some(false) => Some(String::new()),
-            _ => commands(host),
-        };
-        // Only a machine its own card named: the one in its `url` can be this one, as a proxy.
-        // A record from before the agent was kept has only the name in the peers file, a guess, so
-        // only a daemon that runs by that name counts.
-        let there = seen.machine.clone().zip(seen.agent.clone());
-        let guess = seen.machine.clone().zip(plain(&peer.name));
-        let daemon_runs = || match &there {
-            Some((host, agent)) => runs(host, agent),
-            None => guess
-                .as_ref()
-                .and_then(|(host, name)| runs(host, name).filter(|up| *up)),
-        };
-        let Some(line) = observe(seen, &peer, result.is_ok(), &daemon_runs, &on) else {
-            continue;
-        };
-        if let Some(id) = seen.wake.take() {
-            let arc = daemon.arc_store().map_err(std::io::Error::other)?;
-            let task = arc.get_scheduled_task(&id).map_err(std::io::Error::other)?;
-            if task.is_some_and(|t| t.body.status == "active") {
-                arc.cancel_scheduled_task(&id)
-                    .map_err(std::io::Error::other)?;
+            seen.sense_alone = result.as_ref().is_err_and(|why| why == SENSE_ALONE);
+            let on = |host: &str| match tailnet.get(host) {
+                Some(false) => Some(String::new()),
+                _ => commands(host),
+            };
+            // Only a machine its own card named: the one in its `url` can be this one, as a proxy.
+            // A record from before the agent was kept has only the name in the peers file, a guess, so
+            // only a daemon that runs by that name counts.
+            let there = seen.machine.clone().zip(seen.agent.clone());
+            let guess = seen.machine.clone().zip(plain(&peer.name));
+            let daemon_runs = || match &there {
+                Some((host, agent)) => runs(host, agent),
+                None => guess
+                    .as_ref()
+                    .and_then(|(host, name)| runs(host, name).filter(|up| *up)),
+            };
+            let Some(line) = observe(seen, peer, result.is_ok(), &daemon_runs, &on) else {
+                continue;
+            };
+            if let Some(id) = seen.wake.take() {
+                cancel_wake(daemon, &id)?;
             }
+            if let Err(why) = &result {
+                let how = recovery(peer, seen.fault(), tailnet.get(&peer.host).copied(), kvm);
+                seen.wake = Some(wake(daemon, peer, seen, why, &how)?);
+            }
+            lines.push(line);
         }
-        if let Err(why) = &result {
-            let how = recovery(&peer, seen.fault(), tailnet.get(&peer.host).copied(), kvm);
-            seen.wake = Some(wake(daemon, &peer, seen, why, &how)?);
+        Ok(())
+    })();
+    if local_state.as_deref() == Some("Running") && outage.wake.is_some() {
+        if let Some(id) = &outage.wake {
+            cancel_wake(daemon, id)?;
         }
-        lines.push(line);
+        outage.wake = None;
+        save_local_outage(root, &outage)?;
+    } else if let Some(state) = local_state.as_deref().filter(|s| *s != "Running")
+        && !affected.is_empty()
+    {
+        local_outage(daemon, &mut outage, state, &affected, &watched)?;
     }
+    checked?;
     append(root, &lines)?;
     if known != before {
         remember(root, A2A, &known)?;
@@ -1154,6 +1390,7 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
                     &commands_on,
                     &kvm_here,
                     &read_doctor,
+                    &local_tailscale,
                 ) {
                     let now_ms = daemon.clock().now_ms();
                     daemon.telemetry_sink().emit(
