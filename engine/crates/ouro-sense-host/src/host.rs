@@ -64,7 +64,7 @@ use std::time::{Duration, Instant};
 // The host's own store of approvals and the decisions turns made on them.
 #[path = "copies.rs"]
 mod copies;
-pub use copies::{Copies, Say};
+pub use copies::{Answering, Copies, Say};
 
 #[path = "asks.rs"]
 mod asks;
@@ -3441,6 +3441,11 @@ impl Host {
             reply_to: self.reply_to(job, session_id),
             clean_context: ctx.recovering,
             inbound_key: Some(job.key.clone()),
+            owed: if owed::is_owed_replay(&job.key) {
+                self.shown_owed(job)
+            } else {
+                Vec::new()
+            },
         };
         let mut stream = StreamState::default();
         let link = ctx.link;
@@ -3671,7 +3676,19 @@ impl Host {
         );
         let stopped = matches!(reply, TurnReply::Silent | TurnReply::Sent)
             && self.was_answered(ck, &ctx.job.key);
-        if stopped || answers && self.answered_meanwhile(ctx.job, false) {
+        // A refusal is this machine's only word on what no other one answered.
+        let on_owed = owed::is_owed_replay(&ctx.job.key);
+        let refused = on_owed
+            && matches!(
+                reply,
+                TurnReply::Refused {
+                    already_sent: false,
+                    ..
+                }
+            )
+            && self.answered_meanwhile(ctx.job, false)
+            && self.settled_elsewhere(ouro_arc::answers(&ctx.job.key));
+        if stopped || refused || answers && self.answered_meanwhile(ctx.job, false) {
             if let (Some(id), Some(started)) = (stream_id, stream) {
                 // What the person already saw of this answer stays, finished.
                 let _ = self.send_outbound_unjournaled(
@@ -3753,7 +3770,7 @@ impl Host {
                 let receipt = ctx.job.sense_id == "a2a"
                     && ctx.job.params.attachments.is_empty()
                     && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if text == crate::runner::REFUSAL_REPLY);
-                let elsewhere = self.answered_meanwhile(ctx.job, false);
+                let elsewhere = !on_owed && self.answered_meanwhile(ctx.job, false);
                 let notice = (!receipt && !elsewhere)
                     .then(|| {
                         crate::runner::refusal_notice(

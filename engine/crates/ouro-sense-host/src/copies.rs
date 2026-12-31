@@ -97,6 +97,28 @@ pub trait Copies: Send + Sync {
     fn tell(self: Arc<Self>, _keys: &[String], _cut_off: bool) {}
 }
 
+/// The messages a turn answers. Another machine's answer makes the turn's a second one when it is
+/// to one of `any_of`, if there are any, and to each of `all_of`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Answering {
+    pub any_of: Vec<String>,
+    pub all_of: Vec<String>,
+}
+
+impl Answering {
+    pub fn is_settled(&self, answered: impl Fn(&str) -> bool) -> bool {
+        let answered = |key: &String| answered(key);
+        (self.any_of.is_empty() && !self.all_of.is_empty() || self.any_of.iter().any(answered))
+            && self.all_of.iter().all(answered)
+    }
+}
+
+/// A turn that answers a chat: a side turn, with what it is on, or the chat's own.
+enum TurnIn {
+    Beside(Vec<Job>),
+    Chat(Box<Job>),
+}
+
 impl Host {
     /// Tells this host about the agent's other copies.
     pub fn set_copies(&self, copies: Arc<dyn Copies>) {
@@ -353,7 +375,7 @@ impl Host {
         }
     }
 
-    fn shown_owed(&self, job: &Job) -> Vec<String> {
+    pub(super) fn shown_owed(&self, job: &Job) -> Vec<String> {
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
         let convs = lock(&self.inner.convs);
         let conv = convs.get(&ck).filter(|conv| conv.turn.key == job.key);
@@ -411,13 +433,45 @@ impl Host {
         sense: &str,
         conversation: &str,
     ) -> bool {
+        match self.turn_in(token, sense, conversation) {
+            Some(TurnIn::Beside(jobs)) => self.answered_beside(&jobs),
+            Some(TurnIn::Chat(job)) => self.answered_meanwhile(&job, false),
+            None => false,
+        }
+    }
+
+    /// The messages which the turn that `token` belongs to answers in this chat, for the machine
+    /// that posts for it. `None` when it answers none there that only one machine hears.
+    pub fn turn_answers(
+        &self,
+        token: &CancelToken,
+        sense: &str,
+        conversation: &str,
+    ) -> Option<Answering> {
+        match self.turn_in(token, sense, conversation)? {
+            TurnIn::Beside(jobs) => jobs.iter().all(Self::comes_to_one_copy).then(|| Answering {
+                any_of: Vec::new(),
+                all_of: jobs.iter().map(|job| job.key.clone()).collect(),
+            }),
+            TurnIn::Chat(job) if Self::is_owed_of_one_copy(&job) => Some(Answering {
+                any_of: self.shown_owed(&job),
+                all_of: self.keys_of(&job).split_off(1),
+            }),
+            TurnIn::Chat(job) => Self::comes_to_one_copy(&job).then(|| Answering {
+                any_of: Vec::new(),
+                all_of: self.keys_of(&job),
+            }),
+        }
+    }
+
+    fn turn_in(&self, token: &CancelToken, sense: &str, conversation: &str) -> Option<TurnIn> {
         let beside = lock(&self.inner.besides).iter().find_map(|(stop, jobs)| {
             let first = jobs.first().filter(|_| stop.shares_mailbox(token))?;
             let here = first.sense_id == sense && first.params.conversation_id == conversation;
             here.then(|| jobs.clone())
         });
         if let Some(jobs) = beside {
-            return self.answered_beside(&jobs);
+            return Some(TurnIn::Beside(jobs));
         }
         let job = lock(&self.inner.convs).values().find_map(|conv| {
             let turn = &conv.turn;
@@ -426,7 +480,7 @@ impl Host {
                 && turn.mailbox.as_ref()?.token.shares_mailbox(token);
             here.then(|| turn.opening.clone())
         });
-        job.is_some_and(|job| self.answered_meanwhile(&job, false))
+        job.map(|job| TurnIn::Chat(Box::new(job)))
     }
 
     fn say_answered(&self, key: &str) {

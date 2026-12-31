@@ -143,7 +143,7 @@ const LOCATE_WAIT: Duration = Duration::from_secs(80);
 const MAIL_SENSE: &str = "mail";
 
 /// What a turn is told whose message another of the agent's machines has answered.
-const SECOND_ANSWER: &str = "not sent: you already answered this message from your other machine, \
+pub(crate) const SECOND_ANSWER: &str = "not sent: you already answered this message from your other machine, \
      so this would be a second answer. This turn ends here.";
 /// How long `mail_sender` waits: the mail service gets up to 15 seconds each for a mailbox read
 /// already under way, the decision, and each part of the sender's waiting mail, and the sense
@@ -1309,13 +1309,14 @@ impl DaemonTools {
             if copies.carries(here, &ctx.session_id, &idempotency_key, &input) {
                 // One that was left before only asks what became of it.
                 let is_new = !copies.carries(true, &ctx.session_id, &idempotency_key, &input);
+                let host = host.filter(|_| ctx.subagent_depth == 0);
                 if is_new
-                    && ctx.subagent_depth == 0
-                    && host
+                    && (host.as_ref())
                         .is_some_and(|h| h.turn_answered_elsewhere(cancel, sense, conversation_id))
                 {
                     return Err(SECOND_ANSWER.into());
                 }
+                let answers = host.and_then(|h| h.turn_answers(cancel, sense, conversation_id));
                 return copies
                     .send_through_another(
                         For::SendMessage,
@@ -1324,6 +1325,7 @@ impl DaemonTools {
                         &idempotency_key,
                         &input,
                         &attachments,
+                        answers,
                         cancel,
                     )
                     .map_err(|e| e.why);
@@ -1554,6 +1556,7 @@ impl DaemonTools {
                         &key,
                         &input,
                         &[],
+                        None,
                         cancel,
                     )
                     .map_err(|e| e.why);

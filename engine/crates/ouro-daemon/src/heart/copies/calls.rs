@@ -14,13 +14,13 @@
 
 use super::*;
 use crate::hands::tools::{
-    destination, is_same_message, key_is_of, phone_key, phoned_by, replayed_elsewhere,
-    said_receipt, says_the_same, sent_key,
+    SECOND_ANSWER, destination, is_same_message, key_is_of, phone_key, phoned_by,
+    replayed_elsewhere, said_receipt, says_the_same, sent_key,
 };
 use crate::heart::monitors::ANOTHER_MACHINE;
 use ouro_arc::{SENT_ELSEWHERE, SideEffectRecord, SideEffectStatus};
 use ouro_core::{Alive, CancelToken, OsRng, Trust, random_hex};
-use ouro_sense_host::host::Host;
+use ouro_sense_host::host::{Answering, Host};
 use ouro_sense_host::media::OutboundMedia;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -72,6 +72,9 @@ pub struct Call {
     /// The occurrence asking for this text, before its session is named abroad.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reminder: Option<String>,
+    /// What the turn that sends this answers in the chat it is for. Older builds don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answers: Option<Answering>,
     at_ms: u64,
     /// When it was last left for the other machine.
     left_ms: u64,
@@ -719,6 +722,7 @@ impl Copies {
         key: &str,
         input: &Value,
         files: &[OutboundMedia],
+        answers: Option<Answering>,
         cancel: &CancelToken,
     ) -> Result<String, NoReceipt> {
         let going_up = FILES_LIMIT * u32::from(!files.is_empty());
@@ -758,9 +762,10 @@ impl Copies {
         let mut call = match waiting {
             Some(call) => call,
             None => {
-                let (call, left_before) =
+                let (mut call, left_before) =
                     self.new_call(tool, sense, session, trust, key, input, now, cancel)?;
                 asked = left_before;
+                call.answers = answers;
                 let body = serde_json::to_value(&call).map_err(|e| tool.undone(e))?;
                 self.store
                     .put_record(KIND_CALLS, &call.id, &body)
@@ -1042,6 +1047,7 @@ impl Copies {
             input: input.clone(),
             key: String::new(),
             reminder: None,
+            answers: None,
             at_ms: now,
             left_ms: now,
         };
@@ -1315,6 +1321,7 @@ impl Copies {
             input: input.clone(),
             key: key.into(),
             reminder,
+            answers: None,
             at_ms: now,
             left_ms: now,
         };
@@ -1450,6 +1457,21 @@ impl Copies {
         }
     }
 
+    /// Whether this machine itself answered what `answers` names. Unread, it didn't: a message
+    /// sent twice is better than one lost.
+    fn gave_all(&self, answers: &Answering) -> bool {
+        let since = self.clock.now_ms().saturating_sub(NOTE_WINDOW);
+        let turns = self.store.recent_turns(since, u32::MAX).unwrap_or_default();
+        answers.is_settled(|key| {
+            ouro_arc::settled_in(&turns, key, |t| {
+                t.state == "done"
+                    && t.went_out != Some(false)
+                    && !t.elsewhere
+                    && t.machine.as_ref() == Some(&self.place.machine)
+            })
+        })
+    }
+
     /// Makes `call` and returns its answer, or `None` when it can't be made yet, or has none.
     fn make(&self, daemon: &Arc<Daemon>, mut call: Call) -> Option<Answer> {
         let sense = call.input["sense"].as_str().unwrap_or_default();
@@ -1472,6 +1494,19 @@ impl Copies {
         }
         let too_old = |call: &Call| self.clock.now_ms().saturating_sub(call.left_ms) >= SILENT;
         let made_before = self.made_before(host.as_ref(), sense, &call);
+        if connected
+            && made_before.is_none()
+            && (call.answers.as_ref()).is_some_and(|answers| self.gave_all(answers))
+        {
+            return Some(Answer {
+                id: call.id,
+                left_ms: call.left_ms,
+                said: Err(NoReceipt {
+                    why: SECOND_ANSWER.into(),
+                    never_sent: true,
+                }),
+            });
+        }
         // Kept until the message has gone.
         let mut files = None;
         if connected && made_before.is_none() && has_files(&call.input) && !too_old(&call) {
@@ -1858,6 +1893,7 @@ mod tests {
             trust: Trust::Family,
             key,
             reminder: None,
+            answers: None,
             input,
             at_ms: 10,
             left_ms: 10,
@@ -1899,6 +1935,7 @@ mod tests {
             key,
             input,
             &[],
+            None,
             &CancelToken::new(),
         )
     }

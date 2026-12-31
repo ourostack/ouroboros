@@ -444,6 +444,9 @@ pub struct TurnRequest {
     /// Run without the session's stored history and append the turn's messages to it
     /// (see `ouro_sense_host::runner::TurnRequest::clean_context`).
     pub clean_context: bool,
+    /// The keys of the owed messages `message` shows, when the turn answers those.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed: Vec<String>,
     /// Set for a turn that answers beside a chat's busy one: whether what the messages ask is its
     /// to do (see `ouro_sense_host::runner::Beside::takes`). Otherwise it holds tools that only
     /// read, and never one that needs an approval.
@@ -475,6 +478,7 @@ impl TurnRequest {
             reply_to: None,
             habit_origin: None,
             clean_context: false,
+            owed: Vec::new(),
             beside: None,
         }
     }
@@ -7265,6 +7269,7 @@ impl Daemon {
         push_line(&mut evidence, &changed.unwrap_or_default());
         cancel.beat();
         let mut user_message = resume::mark(user_message, key);
+        user_message.owed.clone_from(&req.owed);
         user_message.group_all_family = req.group.as_ref().map(|_| view.whole);
         let started = ouro_core::turn::turn_start(&opening, &cfg, sense, &user_message);
         if let Some(reason) = started.blocked {

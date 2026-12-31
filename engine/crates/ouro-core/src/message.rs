@@ -483,6 +483,7 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                     content,
                     id: m.id.clone(),
                     read_notes: Vec::new(),
+                    owed: Vec::new(),
                     group_all_family: None,
                     pending_trim: None,
                     wait: None,
@@ -625,6 +626,10 @@ pub struct Message {
     /// Internal note IDs checkpointed with this turn's opening, never sent to a provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_notes: Vec<String>,
+    /// The keys of the owed messages this opening showed, never sent to a provider. Empty on any
+    /// other turn's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed: Vec<String>,
     /// The audience verified at a group turn's opening, for approval resume across restarts.
     /// Absent on direct chats and older messages. Never sent to a provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -654,6 +659,7 @@ impl Message {
             content: vec![ContentBlock::text(text)],
             id: None,
             read_notes: Vec::new(),
+            owed: Vec::new(),
             group_all_family: None,
             pending_trim: None,
             wait: None,
@@ -668,6 +674,7 @@ impl Message {
             content: vec![ContentBlock::text(text)],
             id: None,
             read_notes: Vec::new(),
+            owed: Vec::new(),
             group_all_family: None,
             pending_trim: None,
             wait: None,
@@ -682,6 +689,7 @@ impl Message {
             content,
             id: None,
             read_notes: Vec::new(),
+            owed: Vec::new(),
             group_all_family: None,
             pending_trim: None,
             wait: None,
@@ -696,6 +704,7 @@ impl Message {
             content,
             id: None,
             read_notes: Vec::new(),
+            owed: Vec::new(),
             group_all_family: None,
             pending_trim: None,
             wait: None,
