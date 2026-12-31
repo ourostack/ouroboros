@@ -6,7 +6,7 @@ use crate::support::{RefusingAddress, recv_response, voiced_frames, wait_until};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::polled::PolledStream;
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockConnector, MockHost};
 use ouro_sense_sdk::{
     ActionAuthorize, ActionName, ActionRequest, Decision, Frame, Limits, MemorySink, NullSink,
     OutboundKind, OutboundParams, RpcError, code, method, now_ms,
@@ -2639,6 +2639,18 @@ fn phone_line_to(
     line_wait: Option<Duration>,
     change: impl FnOnce(&mut BridgeConfig),
 ) -> (Arc<FakeCloud>, MockHost, VoiceSense, tempfile::TempDir) {
+    let (line, _) = phone_line_and_connector(acks, line_wait, change);
+    line
+}
+
+type PhoneLine = (Arc<FakeCloud>, MockHost, VoiceSense, tempfile::TempDir);
+
+/// Also gives what the sense connects with, to turn it away.
+fn phone_line_and_connector(
+    acks: bool,
+    line_wait: Option<Duration>,
+    change: impl FnOnce(&mut BridgeConfig),
+) -> (PhoneLine, MockConnector) {
     let (cloud, addr) = FakeCloud::start();
     let telemetry = Arc::new(MemorySink::default());
     let mut bridge = bridge_config(addr);
@@ -2661,10 +2673,10 @@ fn phone_line_to(
     cfg.greeting = Some(greeting(&cfg.agent_id));
     cfg.line_wait = line_wait.unwrap_or(cfg.line_wait);
     let (host, connector) = MockHost::new("tok-voice", Limits::default(), acks);
-    let sense =
-        VoiceSense::start(cfg, "tok-voice", Arc::new(connector), bridge, telemetry).unwrap();
+    let ours = Arc::new(connector.share());
+    let sense = VoiceSense::start(cfg, "tok-voice", ours, bridge, telemetry).unwrap();
     assert!(sense.client().wait_connected(WAIT));
-    (cloud, host, sense, audio)
+    ((cloud, host, sense, audio), connector)
 }
 
 /// The agent calls someone with [`OPENING`], and they pick up.
@@ -4210,6 +4222,9 @@ fn the_model_never_talks_over_the_agents_last_words() {
         cloud.they_say("wait", "Wait!");
     });
     assert_eq!(kept["status"], "error", "{kept}");
+    // What it asked meanwhile went to nobody, and it knows.
+    assert!(wait_until(WAIT, || output_of(&cloud, "r1").len() == 1));
+    assert!(output_of(&cloud, "r1")[0].contains("nobody got it"));
     // The line is open, so the model talks again, and knows what the agent was after.
     let knows = || {
         let told = cloud.told(3);
@@ -4245,6 +4260,45 @@ fn a_voice_that_stops_says_first_what_was_said() {
     let words = format!("You: {GREETING}\nThey: Tell Sam I'm late.\nYou: I will.");
     assert_eq!(said[1..], [words]);
     no_inbound(&host, Duration::from_millis(300));
+}
+
+/// A restart brings the daemon back before it stops the voice, which can still be waiting to try it
+/// again.
+#[test]
+fn a_voice_that_stops_does_not_wait_to_reach_a_host_that_is_back() {
+    let talks = |bridge: &mut BridgeConfig| bridge.talks = true;
+    let ((cloud, host, sense, _audio), connector) = phone_line_and_connector(true, None, talks);
+    let _caller = they_ring(&cloud, &host, &sense);
+    cloud.they_say("late", "Tell Sam I'm late.");
+    MockHost::refuse_next(&connector, 5);
+    host.drop_connection();
+    let tries = || sense.client().counters().get("reconnects").copied();
+    assert!(wait_until(2 * WAIT, || tries() >= Some(6)), "{:?}", tries());
+    // It waits four seconds now, and a voice that stops only three.
+    sense.stop();
+    let (inbound, said) = texts(&host);
+    assert_eq!(inbound["idempotency_key"], "voice:over:CA-IN");
+    assert!(said[1].contains("Tell Sam I'm late."), "{said:?}");
+}
+
+/// The same restart, and the call ended while the host was away.
+#[test]
+fn a_call_that_ended_while_the_host_was_away_is_told_of_before_the_voice_stops() {
+    let talks = |bridge: &mut BridgeConfig| bridge.talks = true;
+    let ((cloud, host, sense, _audio), connector) = phone_line_and_connector(true, None, talks);
+    let mut caller = they_ring(&cloud, &host, &sense);
+    cloud.they_say("late", "Tell Sam I'm late.");
+    // The sense has it.
+    std::thread::sleep(Duration::from_millis(200));
+    MockHost::refuse_next(&connector, 5);
+    host.drop_connection();
+    caller.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    let tries = || sense.client().counters().get("reconnects").copied();
+    assert!(wait_until(2 * WAIT, || tries() >= Some(6)), "{:?}", tries());
+    sense.stop();
+    let (inbound, said) = texts(&host);
+    assert_eq!(inbound["idempotency_key"], "voice:over:CA-IN");
+    assert!(said[1].contains("Tell Sam I'm late."), "{said:?}");
 }
 
 #[test]
@@ -4354,6 +4408,8 @@ fn a_host_that_fails_on_a_question_does_not_turn_the_caller_away() {
     host.answer(id, &json!("it broke"));
     std::thread::sleep(Duration::from_millis(300));
     assert!(answers_by_itself(&cloud), "the model lost the call");
+    assert!(wait_until(WAIT, || output_of(&cloud, "r1").len() == 1));
+    assert!(output_of(&cloud, "r1")[0].contains("didn't get through"));
     let before = played(&caller.heard);
     cloud.says("r2", "I'm still here.", 1);
     cloud.done("r2", "completed");

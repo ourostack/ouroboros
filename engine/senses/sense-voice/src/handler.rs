@@ -534,6 +534,8 @@ impl VoiceHandler {
             let theirs = talks.iter().filter(|(_, talk)| talk.caller().is_some());
             theirs.map(|(id, _)| id.clone()).collect()
         };
+        // A restart brings the host back first, while the sense may still wait to try it again.
+        client.hurry();
         for call_id in &held {
             self.hear_the_rest(call_id);
             self.talk_lost(call_id);
@@ -542,9 +544,8 @@ impl VoiceHandler {
             self.wait_written(call_id);
             self.tell_the_end(client, call_id);
         }
-        if !held.is_empty() {
-            self.outbox.wait_settled_for(LAST_MESSAGE);
-        }
+        // What came of a call that ended while the host was away can still be there too.
+        self.outbox.wait_settled_for(LAST_MESSAGE);
     }
 
     /// The call is over: on a call to the agent, the caller's session gets all that was said.
@@ -824,7 +825,9 @@ impl VoiceHandler {
         let known = || lock(&self.talks).get(call_id).is_some_and(Talk::is_let_in);
         match answer {
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) if known() => {}
+            Err(TryRecvError::Disconnected) if known() => {
+                self.talk(call_id, |talk| talk.never_asked(Instant::now()));
+            }
             Ok(true) => {
                 self.talk(call_id, |talk| talk.let_in(Instant::now()));
             }
@@ -1153,7 +1156,10 @@ impl VoiceHandler {
         if let Some(opening) = &mut call.opening {
             opening.stops();
         }
-        Some(call.link.state())
+        let link = call.link.state();
+        drop(calls);
+        self.talk(call_id, Talk::model_away);
+        Some(link)
     }
 
     /// Everything a new model session has to know of a call it talks on, to send before it hears

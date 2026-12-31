@@ -1353,6 +1353,13 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
     // Neither its words nor the tools it called count.
     let part_of = event["response_id"].as_str();
     if part_of.is_some_and(|id| lock(&leg.replies).called_off.contains(id)) {
+        // The model still remembers the call, and would wait for what comes of it.
+        if ty == "response.function_call_arguments.done" {
+            let _ = leg.send_model(json!({"type": "conversation.item.create", "item": {
+                "type": "function_call_output", "call_id": event["call_id"],
+                "output": "This was called off, so nobody got it and nothing was done.",
+            }}));
+        }
         return;
     }
     match ty {
