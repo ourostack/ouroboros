@@ -1161,6 +1161,33 @@ struct HeyStandIn {
     fail_after_send: bool,
 }
 
+struct TerminalOnceAdapter {
+    calls: Arc<std::sync::Mutex<usize>>,
+}
+
+impl MailAdapter for TerminalOnceAdapter {
+    fn name(&self) -> &'static str {
+        "terminal-once"
+    }
+
+    fn poll_inbound(&self) -> Result<MailPoll, RpcError> {
+        Ok(MailPoll::default())
+    }
+
+    fn send_outbound(&self, req: &MailOutboundRequest) -> Result<String, RpcError> {
+        let mut calls = self.calls.lock().unwrap();
+        *calls += 1;
+        if *calls == 1 {
+            Err(RpcError::new(
+                code::TERMINAL,
+                "recipient refused the message",
+            ))
+        } else {
+            Ok(format!("sent:{}", req.idempotency_key))
+        }
+    }
+}
+
 impl MailAdapter for HeyStandIn {
     fn name(&self) -> &'static str {
         "hey-stand-in"
@@ -1201,7 +1228,7 @@ fn mail_outbound(host: &MockHost, key: &str) -> OutboundParams {
 fn start_mail_with_receipt_path(
     receipt_path: &std::path::Path,
     connector: impl ouro_sense_sdk::transport::Connector + 'static,
-    adapter: Arc<HeyStandIn>,
+    adapter: Arc<dyn MailAdapter>,
 ) -> MailSense {
     let (_, pub_pem, _) = generate_rsa_keypair("receipt-test").unwrap();
     let cfg = MailSenseConfig {
@@ -1300,5 +1327,31 @@ fn an_unconfirmed_hey_send_is_not_retried_after_a_restart() {
     assert_eq!(replay_error.code, code::UNCONFIRMED);
     assert!(replay_error.message.contains("Do not resend"));
     assert_eq!(sent.lock().unwrap().as_slice(), ["uncertain-send"]);
+    second.stop();
+}
+
+#[test]
+fn a_definitive_mail_refusal_does_not_poison_the_idempotency_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let receipt_path = dir.path().join("threads.json");
+    let calls = Arc::new(std::sync::Mutex::new(0));
+    let adapter = Arc::new(TerminalOnceAdapter {
+        calls: calls.clone(),
+    });
+
+    let (first_host, first_connector) = MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let first = start_mail_with_receipt_path(&receipt_path, first_connector, adapter.clone());
+    assert!(first.client().wait_connected(Duration::from_secs(3)));
+    let refused = send_mail(&first_host, 85, "definitive-refusal").unwrap_err();
+    assert_eq!(refused.code, code::TERMINAL);
+    first.stop();
+
+    let (second_host, second_connector) =
+        MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let second = start_mail_with_receipt_path(&receipt_path, second_connector, adapter);
+    assert!(second.client().wait_connected(Duration::from_secs(3)));
+    let receipt = send_mail(&second_host, 86, "definitive-refusal").unwrap();
+    assert_eq!(receipt["external_message_id"], "sent:definitive-refusal");
+    assert_eq!(*calls.lock().unwrap(), 2);
     second.stop();
 }

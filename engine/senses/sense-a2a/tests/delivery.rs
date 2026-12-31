@@ -1098,3 +1098,43 @@ fn an_a2a_receipt_survives_a_restart() {
     );
     assert_eq!(asked.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn a_no_reply_receipt_survives_a_restart_after_a_peer_is_added() {
+    let (url, asked) = peer(vec![(
+        200,
+        r#"{"jsonrpc":"2.0","id":$ID,"result":{"status":{"state":"TASK_STATE_SUBMITTED"}}}"#,
+    )]);
+    let dir = tempfile::tempdir().unwrap();
+    let receipts = dir.path().join("outbound-receipts.json");
+    let identity = A2AIdentity::generate().unwrap();
+    let peer_did = did();
+    let key = "out:t:skip";
+    let params = message(&peer_did, key);
+
+    let mut first = A2AHandler::new(
+        identity.clone(),
+        HashMap::new(),
+        None,
+        Arc::new(ShutdownSignal::default()),
+        Arc::new(MemorySink::default()),
+    );
+    first.open_outbound_receipts(receipts.clone()).unwrap();
+    let skipped = first.outbound(params.clone()).unwrap();
+    assert_eq!(skipped.external_message_id, format!("a2a-no-reply:{key}"));
+    drop(first);
+
+    let mut second = A2AHandler::new(
+        identity,
+        HashMap::from([(peer_did.clone(), endpoint(&peer_did, Some(&url)))]),
+        None,
+        Arc::new(ShutdownSignal::default()),
+        Arc::new(MemorySink::default()),
+    );
+    second.open_outbound_receipts(receipts).unwrap();
+    assert_eq!(second.outbound(params).unwrap(), skipped);
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "the receipt avoids delivery"
+    );
+}

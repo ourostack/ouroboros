@@ -712,11 +712,7 @@ impl SenseHandler for A2AHandler {
             _ => "stream-skip",
         };
         if !skip.is_empty() {
-            return Ok(DeliveryReceipt {
-                external_message_id: format!("a2a-{skip}:{}", p.idempotency_key),
-                delivered_at: now_ms(),
-                other_message_ids: vec![],
-            });
+            return self.settle(&p.idempotency_key, &format!("a2a-{skip}"), false, now_ms());
         }
         let delivered = self.deliver(&p, &to, true);
         match &delivered {
