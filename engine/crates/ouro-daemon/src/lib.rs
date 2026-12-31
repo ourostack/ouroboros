@@ -8088,9 +8088,8 @@ impl Daemon {
             Ok(checkpoint) => checkpoint,
             Err(error) => return early_err(TurnError::Approval(error).into()),
         };
-        if let Some(cp) = &checkpoint {
-            restore_unsaved_results(&mut history, cp);
-        }
+        let results_restored =
+            (checkpoint.as_ref()).is_some_and(|cp| restore_unsaved_results(&mut history, cp));
         // Whoever approved the call, the turn is still the asker's and sees what they may.
         let asker = checkpoint.as_ref().map(|cp| cp.asker_trust);
         let req = &TurnRequest {
@@ -8368,6 +8367,7 @@ impl Daemon {
             None => history[opened..].to_vec(),
         };
         wrote_already(&mut cfg, &earlier);
+        cfg.results_restored = results_restored;
         cfg.own_end = asked_by.and_then(|asked| {
             let keys = self.work_keys(&history, by.unwrap_or(asked), asked_by);
             resume::end_of(&history, &keys)

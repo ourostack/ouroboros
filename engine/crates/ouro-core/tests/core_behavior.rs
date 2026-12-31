@@ -12025,8 +12025,9 @@ fn an_approved_turn_goes_on_after_another_when_its_call_has_no_saved_result() {
             }
             history.push(Message::user_text("Who is coming?"));
             history.push(Message::assistant_text("Jo is.").with_id("step_other"));
-            restore_unsaved_results(&mut history, &waiting);
             let mut cfg = cfg();
+            cfg.results_restored = restore_unsaved_results(&mut history, &waiting);
+            assert_eq!(cfg.results_restored, keeps_step);
             cfg.own_end = Some(if keeps_step { 3 } else { 0 });
             let report = resume_turn_durable_with_liveness(
                 &rig.deps(),

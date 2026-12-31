@@ -92,6 +92,9 @@ pub struct TurnConfig {
     /// Where the approved turn's own steps end in the history it resumes, if known. What comes
     /// after is another turn's work, so it can't be its reply.
     pub own_end: Option<usize>,
+    /// Whether [`restore_unsaved_results`] put results back. The approval holds their only stored
+    /// copy, so they are saved before a model is asked.
+    pub results_restored: bool,
     pub approval_ttl_ms: u64,
     /// Renewable lease duration for an in-flight [`ApprovalStage::Executing`] claim.
     pub execution_lease_ms: u64,
@@ -166,6 +169,7 @@ impl TurnConfig {
             approver: None,
             goes_on: None,
             own_end: None,
+            results_restored: false,
             approval_ttl_ms: 15 * 60 * 1000,
             execution_lease_ms: DEFAULT_EXECUTION_LEASE_MS,
             subagent_depth: 0,
@@ -3345,6 +3349,13 @@ fn run_fenced_executed_turn(
             }
         } else {
             fence.verify_still_owner()?;
+            if cfg.results_restored {
+                // A turn that is retried is told to go on in its own words, so leave these out.
+                let told = history.last() == Some(&told_to_go_on());
+                let saved = &history[..history.len() - usize::from(told)];
+                commit_step(saved, observer, commit_history, Some(fence))?;
+                fence.verify_still_owner()?;
+            }
         }
         let fenced_deps = TurnDeps {
             model: deps.model,
@@ -5666,8 +5677,12 @@ fn go_on_after_another(cfg: &TurnConfig, history: &mut Vec<Message>) {
     let ends_in_reply =
         (history.last()).is_some_and(|m| m.role == Role::Assistant && !m.has_tool_use());
     if ends_in_reply && own_steps(cfg, history).len() < history.len() {
-        history.push(Message::user_text(format!("{GO_ON} {ANSWERED_SINCE}")));
+        history.push(told_to_go_on());
     }
+}
+
+fn told_to_go_on() -> Message {
+    Message::user_text(format!("{GO_ON} {ANSWERED_SINCE}"))
 }
 
 /// The results of a step whose approved or declined call left none before the process stopped.
@@ -5697,30 +5712,36 @@ fn cut_call_results(
 }
 
 /// Puts the results of the step that asked back beside it in `history`, when saving them failed and
-/// other messages came after it. Call it before anything counts positions in `history`.
-pub fn restore_unsaved_results(history: &mut Vec<Message>, checkpoint: &ApprovalCheckpoint) {
+/// other messages came after it. Call it before anything counts positions in `history`, and tell
+/// the turn in [`TurnConfig::results_restored`] whether it did.
+#[must_use]
+pub fn restore_unsaved_results(
+    history: &mut Vec<Message>,
+    checkpoint: &ApprovalCheckpoint,
+) -> bool {
     let Some(asked) = checkpoint.assistant_message_id.as_deref().and_then(|id| {
         history.iter().rposition(|m| {
             m.id.as_deref() == Some(id) && assistant_matches_checkpoint(m, checkpoint)
         })
     }) else {
-        return;
+        return false;
     };
     let saved = contiguous_result_batch(history, asked);
     if asked + 1 == history.len() || batch_has_tool_result(saved, &checkpoint.tool_call.id) {
-        return;
+        return false;
     }
     let results = match &checkpoint.stage {
         ApprovalStage::Executed { results, .. } => results.clone(),
         ApprovalStage::Executing { approved, .. } => {
             let Ok(calls) = message_tool_calls(&history[asked]) else {
-                return;
+                return false;
             };
             cut_call_results(checkpoint, &calls, *approved)
         }
-        _ => return,
+        _ => return false,
     };
     history.insert(asked + 1, Message::user(results));
+    true
 }
 
 fn has_completed_assistant_reply_for(history: &[Message], checkpoint: &ApprovalCheckpoint) -> bool {
