@@ -904,18 +904,34 @@ pub fn run_turn_observed(
     cfg: &TurnConfig,
     history: &mut Vec<Message>,
     user: Message,
+    observer: TurnObserver<'_>,
+) -> Result<TurnOutcome, TurnError> {
+    run_turn_durable(deps, cfg, history, user, observer, None)
+}
+
+/// Runs a turn with a fallible commit before any tool can run and after each saved step.
+pub fn run_turn_durable(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &mut Vec<Message>,
+    user: Message,
     mut observer: TurnObserver<'_>,
+    mut commit_history: Option<OnHistoryCommit<'_>>,
 ) -> Result<TurnOutcome, TurnError> {
     let trace = begin_turn_trace(deps, cfg, observer.turn_id);
     let turn_start = history.len();
     history.push(user);
     let mut usage = Usage::default();
-    let mut no_commit: Option<OnHistoryCommit<'_>> = None;
+    let saved = persist_step(history, &mut commit_history, None);
+    if let Err(error) = saved {
+        end_turn_trace(deps, cfg, trace, true);
+        return Err(error);
+    }
     let mut dctx = DriveContext {
         turn_start,
         prior_tool_effect: false,
         observer: &mut observer,
-        commit_history: &mut no_commit,
+        commit_history: &mut commit_history,
         predecessor_id: None,
         predecessor_disposition: None,
         ownership_fence: None,
@@ -6206,6 +6222,7 @@ fn drive(
                 text.trim().is_empty() && stop != StopReason::MaxTokens && !continuing && !wrote;
             if blank && asks_again {
                 empty_retried = true;
+                persist_step(history, dctx.commit_history, dctx.ownership_fence)?;
                 deps.telemetry.emit(
                     event(deps, cfg, "empty_end_turn_retry", Level::Warn)
                         .attr("step", breaker.steps()),
