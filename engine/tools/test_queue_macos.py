@@ -253,6 +253,19 @@ class Pieces(unittest.TestCase):
                     stay[run] = q.share(nothing, False)[1]
         self.assertEqual([run for run, stays in stay.items() if not stays], [1, 2])
 
+    def test_no_macs_are_kept_for_an_empty_queue(self):
+        self.assertEqual(self.asked(self.queue()), (0, 0))
+
+    def test_a_mac_that_cant_be_made_ready_gives_its_piece_back(self):
+        tried = []
+        def clean(_):
+            tried.append(1)
+            raise OSError("no room")
+        with mock.patch.multiple(q, look=lambda _: ([build(0, "e0", "P"), build(1, "e1")], (1, 0), True), show=lambda _: None, this_job=lambda: 7, post=lambda *_, **__: 1, clean=clean), \
+                mock.patch("time.sleep", lambda _: None), mock.patch("shutil.disk_usage", lambda *_: mock.Mock(free=2**40)), mock.patch.dict(os.environ, RUNNER_TEMP="/tmp"):
+            self.assertRaises(OSError, q.work, 1, ["tests"])
+        self.assertEqual(len(tried), 4)
+
     def test_a_check_written_twice_doesnt_keep_its_piece(self):
         """GitHub made the first and didn't say so, so a second was made, and only that one ended."""
         check = lambda i, status, conclusion: {"databaseId": i, "externalId": f"7:1/{q.PIECES}", "status": status, "conclusion": conclusion, "startedAt": "2", "completedAt": "3" if conclusion else None, "title": ""}
