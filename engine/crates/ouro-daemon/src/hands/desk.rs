@@ -40,6 +40,8 @@ const CARDS: &str = "Track work that outlives a turn as cards on your desk throu
     schedule_task and hand_off get the work done but don't keep the ask, so make the card first and name it in their prompt. \
     Give it a step for each thing they asked: something you can finish and tell them about by itself, so two things that could finish on different days are two steps. \
     When it's asked again, go back to that card. If you've made a second one, `task_create`'s answer shows the first and the `task_update` that folds yours into it. \
+    A question about how something is going is answered by looking; it makes no card and changes none. \
+    When you look into why something failed, put what you found on its card, at the part it's about, before you start work on it; a diary note isn't enough. A job you start for it names that card. \
     Use the desk in the asker's name if you have access to it, otherwise the desk of whoever they're asking through.";
 /// Names the tree a copy holds.
 const STAMP: &str = ".ouro-desk.json";
