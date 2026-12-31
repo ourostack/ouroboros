@@ -862,13 +862,19 @@ fn a_group_turn_that_keeps_stalling_is_told_to_the_owner_alone() {
         }
         TurnReply::Text(format!("echo: {}", req.text))
     });
-    let rig = rig_with(runner, |config| config.stall_ms = 200);
+    // 10 s: Claude 12-29, ouroboros#5098. Healthy turns stood still for up to 6 s on a busy Windows
+    // machine; measured. Its runner asks no model, so to the host its turns are always getting ready.
+    let rig = rig_with(runner, |config| config.ready_stall_ms = 10_000);
     let (client, rec) = connected(&rig);
     owner_writes_first(&rig, &client, &rec);
 
     client
         .send_inbound(&group_message("g1", "please hang", Some("Test Group")))
         .unwrap();
+    wait_for("first stall", || {
+        let events = rig.sink.events();
+        events.iter().any(|e| e.name == "turn_stalled")
+    });
     wait_for("owner told", || sent_to(&rec, OWNER_CHAT).len() == 2);
     assert!(rig.host.wait_idle(T));
     assert!(sent_to(&rec, GROUP).is_empty(), "nothing goes to the group");
