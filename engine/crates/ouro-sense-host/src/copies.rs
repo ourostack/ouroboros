@@ -40,8 +40,14 @@ pub trait Copies: Send + Sync {
     fn alone_for(&self, _sense: &str) -> bool {
         self.alone()
     }
-    /// Whether another copy did the work `key`.
-    fn done(&self, key: &str) -> bool;
+    /// Whether another copy settled the message `key` of `sense`.
+    fn done(&self, key: &str, sense: &str) -> bool;
+    /// Whether another copy itself gave the message `key` of `sense`, which is owed here, its
+    /// answer. This copy's own answer doesn't count, though a database copied from here has it or
+    /// the other copy settled the message because of it.
+    fn answered_there(&self, key: &str, sense: &str) -> bool {
+        self.done(key, sense)
+    }
     /// Whether another copy gave an answer to the message `key`: `Done` when it did, `Wait` while
     /// its note can't be known yet, else `Act`.
     fn given(&self, key: &str) -> Say;
@@ -52,6 +58,33 @@ pub trait Copies: Send + Sync {
     /// Whether every other copy that is up has said since `since_ms` what it is on, and none is
     /// on the work `key`.
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool;
+    /// Whether other copies have answered all the messages `keys` of `sense`. Their notes are read first, for
+    /// a few seconds at most, when this copy has been out of touch with them. They are too when
+    /// another copy may have one of the messages (it was `cut_off` here, a note tells of it, or a
+    /// copy with `sense` fell silent within the hour and may have taken it in unsaid),
+    /// unless this is only about showing `more` of a message the person can already see.
+    fn answered(
+        self: Arc<Self>,
+        _keys: &[String],
+        _sense: &str,
+        _cut_off: bool,
+        _more: bool,
+    ) -> bool {
+        false
+    }
+    /// Which of the messages `keys` of `sense`, which are owed here, other copies have answered.
+    /// Their notes are read first, for a few seconds at most, if those last read don't say it of all.
+    fn answered_of(self: Arc<Self>, _keys: &[String], _sense: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// Whether another copy that is up, with `sense` connected, is on any of the messages `keys`,
+    /// by the notes last read.
+    fn answering(&self, _keys: &[String], _sense: &str) -> bool {
+        false
+    }
+    /// Has the others told now that the messages `keys` are done, if `cut_off` or another copy has
+    /// had one of them too: it may be about to answer it.
+    fn tell(self: Arc<Self>, _keys: &[String], _cut_off: bool) {}
 }
 
 impl Host {
@@ -105,13 +138,18 @@ impl Host {
         loop {
             let round: Vec<Job> = lock(&self.inner.held).clone();
             let mut chats_waiting = HashSet::new();
+            let mut answered = HashSet::new();
             for job in round {
                 let chat = conv_key(&job.params.transport, &job.params.conversation_id);
-                let say = if chats_waiting.contains(&chat) {
+                let mut say = if chats_waiting.contains(&chat) {
                     Say::Wait
                 } else {
                     self.judge(copies, &job, &chat)
                 };
+                // Unsaved, it is asked about again.
+                if say == Say::Done && !self.settle_elsewhere(std::slice::from_ref(&job.key)) {
+                    say = Say::Wait;
+                }
                 if say == Say::Wait {
                     chats_waiting.insert(chat);
                     continue;
@@ -120,16 +158,19 @@ impl Host {
                     self.start(job.clone());
                 } else {
                     let _ = self.inner.store.complete_turn(&job.key);
-                    self.emit(
-                        "answered_by_another_copy",
-                        Level::Info,
-                        &[("key", json!(job.key))],
-                    );
+                    self.say_answered(&job.key);
+                    answered.insert(job.sense_id.clone());
                 }
                 lock(&self.inner.held).retain(|held| held.key != job.key);
             }
             // Checked and left under one lock, so a message held now starts its own round.
-            if lock(&self.inner.held).is_empty() || self.inner.closed.load(Ordering::SeqCst) {
+            let over =
+                lock(&self.inner.held).is_empty() || self.inner.closed.load(Ordering::SeqCst);
+            // What their chats owed waited for a turn on them, and none comes.
+            for sense in answered {
+                self.replay_owed(&sense);
+            }
+            if over {
                 return;
             }
             std::thread::sleep(JUDGE_EVERY);
@@ -146,9 +187,9 @@ impl Host {
             .owed_in_chat(&p.transport, &p.conversation_id, since);
         if let Ok(mut owed) = owed {
             owed.retain(|m| {
-                let done = copies.done(&m.inbound_key);
+                let done = copies.answered_there(&m.inbound_key, &job.sense_id);
                 if done {
-                    let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
+                    self.settle_elsewhere(std::slice::from_ref(&m.inbound_key));
                 }
                 !done
             });
@@ -157,6 +198,189 @@ impl Host {
             }
         }
         copies.say(&job.key, chat, &job.sense_id, job.came_from.as_deref())
+    }
+
+    /// Drops from `owed` what other copies have answered, however its turn ended here, and settles
+    /// it.
+    pub(super) fn drop_answered_elsewhere(&self, owed: &mut Vec<OwedMessage>) {
+        let Some(copies) = self.inner.copies.get() else {
+            return;
+        };
+        let sense_of = |m: &OwedMessage| m.payload["sense_id"].as_str().map(str::to_string);
+        let senses: HashSet<String> = owed.iter().filter_map(sense_of).collect();
+        for sense in senses {
+            let of_it = owed.iter().filter(|m| sense_of(m).as_ref() == Some(&sense));
+            let keys: Vec<String> = of_it.map(|m| m.inbound_key.clone()).collect();
+            let answered = Arc::clone(copies).answered_of(&keys, &sense);
+            if answered.is_empty() {
+                continue;
+            }
+            self.settle_elsewhere(&answered);
+            answered.iter().for_each(|key| self.say_answered(key));
+            owed.retain(|m| !answered.contains(&m.inbound_key));
+        }
+    }
+
+    /// Whether `job` came in through a sense that only one machine has at a time. Another copy can
+    /// still have answered it, while this machine was away.
+    fn comes_to_one_copy(job: &Job) -> bool {
+        !HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
+            && !job.is_handed()
+            && !owed::is_owed_replay(&job.key)
+    }
+
+    /// Whether `job` was cut off here and answered by another copy since. Asked before it runs
+    /// again, and settles it.
+    pub(super) fn answered_while_away(&self, job: &Job) -> bool {
+        let Some(copies) = self.inner.copies.get() else {
+            return false;
+        };
+        let answered = Self::comes_to_one_copy(job)
+            && job.is_cut_off()
+            && Arc::clone(copies).answered(
+                std::slice::from_ref(&job.key),
+                &job.sense_id,
+                true,
+                false,
+            )
+            // Unsaved, it runs, and is asked about again before it shows anything.
+            && self.settle_elsewhere(std::slice::from_ref(&job.key));
+        if answered {
+            let _ = self.inner.store.complete_turn(&job.key);
+            self.say_answered(&job.key);
+        }
+        answered
+    }
+
+    /// Records that another copy answered the messages `keys`, whatever became of them here.
+    /// Earlier ones stay owed: only this copy may have those. Whether it could.
+    pub(super) fn settle_elsewhere(&self, keys: &[String]) -> bool {
+        self.inner.store.settle_elsewhere(keys, self.now()).is_ok()
+    }
+
+    /// Whether [`Self::settle_elsewhere`] recorded the message `key`.
+    pub(super) fn settled_elsewhere(&self, key: &str) -> bool {
+        self.inner.store.settled_elsewhere(key).unwrap_or(false)
+    }
+
+    /// Whether another copy answered all that the turn of `job` answers, asked before each thing
+    /// the turn shows the person: it can have happened while this machine slept, was offline or
+    /// worked on it. `more` is that the person already sees the start of it. A message no other
+    /// copy answered keeps the answer. Once it is so, the turn is stopped.
+    pub(super) fn answered_meanwhile(&self, job: &Job, more: bool) -> bool {
+        let Some(copies) = self.inner.copies.get() else {
+            return false;
+        };
+        if !Self::comes_to_one_copy(job) {
+            return false;
+        }
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        if self.was_answered(&ck, &job.key) {
+            return true;
+        }
+        let keys = self.keys_of(job);
+        if !Arc::clone(copies).answered(&keys, &job.sense_id, job.is_cut_off(), more) {
+            return false;
+        }
+        {
+            let mut convs = lock(&self.inner.convs);
+            let Some(conv) = convs.get_mut(&ck).filter(|conv| conv.turn.key == job.key) else {
+                return false;
+            };
+            if conv.turn.keys() != keys {
+                return false;
+            }
+            conv.turn.answered_elsewhere = true;
+            if let Some(mailbox) = &conv.turn.mailbox {
+                mailbox.token.cancel();
+            }
+        }
+        self.say_answered(&job.key);
+        true
+    }
+
+    /// Whether another copy answered all of `jobs`: asked before the side turn that is on them
+    /// writes to their sender.
+    pub(super) fn answered_beside(&self, jobs: &[Job]) -> bool {
+        let keys: Vec<String> = jobs.iter().map(|job| job.key.clone()).collect();
+        self.inner.copies.get().is_some_and(|copies| {
+            let cut_off = jobs.iter().any(Job::is_cut_off);
+            jobs.iter().all(Self::comes_to_one_copy)
+                && jobs.first().is_some_and(|job| {
+                    Arc::clone(copies).answered(&keys, &job.sense_id, cut_off, false)
+                })
+        })
+    }
+
+    /// The messages that the running turn of `job` answers.
+    pub(super) fn keys_of(&self, job: &Job) -> Vec<String> {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        lock(&self.inner.convs)
+            .get_mut(&ck)
+            .filter(|conv| conv.turn.key == job.key)
+            .map_or_else(|| vec![job.key.clone()], |conv| conv.turn.keys())
+    }
+
+    /// Whether another copy is at work on what the turn of `job` answers too. Then this one shows
+    /// its answer only once it is whole, so the person never sees the start of one that is then
+    /// dropped.
+    pub(super) fn answered_in_parallel(&self, job: &Job) -> bool {
+        Self::comes_to_one_copy(job)
+            && (self.inner.copies.get())
+                .is_some_and(|copies| copies.answering(&self.keys_of(job), &job.sense_id))
+    }
+
+    /// Whether [`Host::answered_meanwhile`] found the running turn `key` answered.
+    pub(super) fn was_answered(&self, ck: &str, key: &str) -> bool {
+        lock(&self.inner.convs)
+            .get(ck)
+            .is_some_and(|conv| conv.turn.key == key && conv.turn.answered_elsewhere)
+    }
+
+    /// Whether the turn that `token` belongs to, a side turn included, answers this chat, and
+    /// another copy has answered it: then what the turn is about to write there would be a second answer.
+    pub fn turn_answered_elsewhere(
+        &self,
+        token: &CancelToken,
+        sense: &str,
+        conversation: &str,
+    ) -> bool {
+        let beside = lock(&self.inner.besides).iter().find_map(|(stop, jobs)| {
+            let first = jobs.first().filter(|_| stop.shares_mailbox(token))?;
+            let here = first.sense_id == sense && first.params.conversation_id == conversation;
+            here.then(|| jobs.clone())
+        });
+        if let Some(jobs) = beside {
+            return self.answered_beside(&jobs);
+        }
+        let job = lock(&self.inner.convs).values().find_map(|conv| {
+            let turn = &conv.turn;
+            let here = turn.sense_id == sense
+                && turn.conversation_id == conversation
+                && turn.mailbox.as_ref()?.token.shares_mailbox(token);
+            here.then(|| turn.opening.clone())
+        });
+        job.is_some_and(|job| self.answered_meanwhile(&job, false))
+    }
+
+    fn say_answered(&self, key: &str) {
+        self.emit(
+            "answered_by_another_copy",
+            Level::Info,
+            &[("key", json!(key))],
+        );
+    }
+
+    /// Tells the other copies that `job` is settled, and what its turn read on the way, if one of
+    /// them may be answering it too.
+    pub(super) fn tell_answered(&self, job: &Job, absorbed: &[Job]) {
+        if let Some(copies) = self.inner.copies.get()
+            && Self::comes_to_one_copy(job)
+        {
+            let all = std::iter::once(job).chain(absorbed);
+            let keys: Vec<String> = all.map(|job| job.key.clone()).collect();
+            Arc::clone(copies).tell(&keys, job.is_cut_off());
+        }
     }
 
     /// Whether the unconfirmed answer `key` may be sent again: not once another copy has answered
@@ -175,6 +399,9 @@ impl Host {
         };
         let say = copies.given(turn);
         if say == Say::Done {
+            if !self.settle_elsewhere(&[turn.to_string()]) {
+                return Say::Wait;
+            }
             let store = &self.inner.store;
             if let Some(attempt) = attempt {
                 if !matches!(store.expire_attempt(key, attempt, self.now()), Ok(true)) {
@@ -183,12 +410,7 @@ impl Host {
             } else {
                 let _ = store.quarantine_side_effect(key, self.now());
             }
-            let _ = store.settle_owed(turn, self.now());
-            self.emit(
-                "answered_by_another_copy",
-                Level::Info,
-                &[("key", json!(turn))],
-            );
+            self.say_answered(turn);
         }
         say
     }
@@ -211,12 +433,10 @@ impl Host {
         let after = p.sent_at.max(own.ok().flatten().unwrap_or(0));
         let began = self.now();
         loop {
-            if copies.done(&job.key) {
-                self.emit(
-                    "answered_by_another_copy",
-                    Level::Info,
-                    &[("key", json!(job.key))],
-                );
+            if copies.done(&job.key, &job.sense_id)
+                && self.settle_elsewhere(std::slice::from_ref(&job.key))
+            {
+                self.say_answered(&job.key);
                 return true;
             }
             if self.now().saturating_sub(began) >= HELD_BACK

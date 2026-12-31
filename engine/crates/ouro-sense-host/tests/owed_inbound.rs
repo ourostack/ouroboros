@@ -305,6 +305,30 @@ fn a_recovery_turn_that_answered_with_send_message_settles_the_chat() {
 }
 
 #[test]
+fn a_failed_turn_that_had_written_settles_the_earlier_messages_it_was_shown() {
+    let (runner, _) = model(|req| {
+        if req.clean_context && req.text.contains("The second") {
+            return TurnReply::Silent;
+        }
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    let d = start(None, "v1", runner.clone(), T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("w1", "juno-ext", "The first"));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    runner
+        .wrote
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    send(&d, &client, &in_group("w2", "juno-ext", "The second"));
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
 fn a_recovery_turn_quotes_the_chats_other_owed_messages_and_answers_by_default() {
     // The recovery turn fails on the first message, then answers on the second.
     let recoveries = Arc::new(Mutex::new(0));
@@ -1276,6 +1300,46 @@ fn a_try_left_unfinished_while_the_sense_stays_connected_is_taken_up_again() {
     *well.lock().unwrap() = true;
     over(&d, HOUR);
     assert_eq!(sent_to(&rec, GROUP), ["Yes, Thursday works."]);
+    stop(d, client);
+}
+
+/// A try at two messages meets an outage, and before it runs again another machine answers the
+/// newer one. That is no answer to the older one, which then gets its own.
+#[test]
+fn an_answer_from_another_machine_between_tries_leaves_the_older_message_owed() {
+    let (runner, _) = poisoned_build();
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    send(&d, &client, &in_group("e2", "juno-ext", "And Friday?"));
+    let newer = d.rig.store.owed_inbound(0).unwrap()[0].messages[1]
+        .inbound_key
+        .clone();
+    let dir = stop(d, client);
+
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let (runner, seen) = model(move |req| {
+        if req.text.contains("And Friday?") {
+            store
+                .settle_elsewhere(&[newer.clone()], T15 + HOUR)
+                .unwrap();
+            return unreachable_model();
+        }
+        TurnReply::Text("Yes, Thursday works.".into())
+    });
+    let d = start(Some(dir), "v2", runner, T15 + HOUR);
+    let (client, rec) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    later(&d, 20_000);
+    assert_eq!(
+        owed(&d),
+        [(GROUP.to_string(), 1)],
+        "the newer one's next try found nothing to answer, and settled only that"
+    );
+    over(&d, 3 * HOUR);
+    assert_eq!(sent_to(&rec, GROUP), ["Yes, Thursday works."]);
+    assert!(owed(&d).is_empty());
+    assert_eq!(owed_turns(&seen).len(), 2, "the newer one is tried once");
     stop(d, client);
 }
 

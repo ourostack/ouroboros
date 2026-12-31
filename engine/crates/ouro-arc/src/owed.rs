@@ -14,7 +14,9 @@
 //! This is the one definition the sense host's replay, its recovery brief and the owner's turn
 //! context all read.
 
+use crate::backoff::set_flag;
 use crate::error::Result;
+use crate::journals::RecentTurn;
 use crate::store::ArcStore;
 use crate::util::to_i64;
 use rusqlite::{OptionalExtension, params};
@@ -37,23 +39,109 @@ pub(crate) fn settled_flag(inbound_key: &str) -> String {
     format!("owed-settled:{inbound_key}")
 }
 
+/// The flag that says another machine answered the message `inbound_key`. Apart from the settled
+/// one: a turn settled here was shown the chat's earlier messages, and so settles them too.
+fn elsewhere_flag(inbound_key: &str) -> String {
+    format!("answered-elsewhere:{inbound_key}")
+}
+
 /// Starts the name of the flag that says an outage ended a turn after its last try.
 const OUTAGE_FLAG: &str = "owed-outage:";
 
+/// The flag that says an outage ended the turn `inbound_key` after its last try.
 fn outage_flag(inbound_key: &str) -> String {
     format!("{OUTAGE_FLAG}{inbound_key}")
 }
 
 /// SQL that says whether the inbound turn whose key is `key` was answered though it may have
-/// failed: its recovery turn settled it, or an answer of its own has a receipt.
+/// failed: its recovery turn settled it, an answer of its own has a receipt, or another machine
+/// answered it.
 pub fn answered_sql(key: &str) -> String {
+    let elsewhere = flagged_sql("answered-elsewhere:", key);
+    format!("({} OR {elsewhere})", answered_here_sql(key))
+}
+
+/// The same, of an answer given here.
+pub(crate) fn answered_here_sql(key: &str) -> String {
+    let (settled, sent) = (flagged_sql("owed-settled:", key), sent_sql(key));
+    format!("({settled} OR {sent})")
+}
+
+/// SQL that says whether the flag named `prefix` and `key` is set.
+pub(crate) fn flagged_sql(prefix: &str, key: &str) -> String {
     format!(
-        "(EXISTS (SELECT 1 FROM control_flags f \
-           WHERE f.name = 'owed-settled:' || {key} AND f.value = 1) \
-         OR EXISTS (SELECT 1 FROM side_effect_journal j \
+        "EXISTS (SELECT 1 FROM control_flags f WHERE f.name = '{prefix}' || {key} AND f.value = 1)"
+    )
+}
+
+/// SQL that says whether an answer of the turn `key`'s own has a receipt.
+fn sent_sql(key: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM side_effect_journal j \
            WHERE j.idempotency_key > 'out:' || {key} || ':' \
            AND j.idempotency_key < 'out:' || {key} || ';' \
-           AND j.receipt IS NOT NULL))"
+           AND j.receipt IS NOT NULL)"
+    )
+}
+
+/// SQL that says whether the failed turn `t` of the inbound row `i`, on a message or on what a side
+/// turn handed back, was answered by a later turn of its chat, whose answer `went_out` doesn't say
+/// stayed here. Other machines settle each message by itself, so they have to hear it of each.
+/// It is the rule of [`OWED_SQL`], but a turn that started before `t` answered nothing of it.
+pub(crate) fn answered_later_sql(went_out: &str) -> String {
+    let later = later_turns_sql(went_out);
+    format!(
+        "(t.status NOT IN ('pending', 'running')
+          AND (i.idempotency_key LIKE '{HANDED_BACK_PREFIX}%'
+            OR ((t.status = 'abandoned' OR t.last_error IS NOT NULL)
+              AND json_type(i.payload, '$.params.transport_meta.relay') IS NULL))
+          AND EXISTS (SELECT 1 {later}))"
+    )
+}
+
+/// SQL for the machine whose later turn answered the turn `t` of the inbound row `i`, newest first,
+/// or NULL. Of what every copy hears, a later turn was shown even a message whose answer another
+/// machine gave and couldn't confirm.
+pub(crate) fn answered_later_by_sql(went_out: &str) -> String {
+    let later = later_turns_sql(went_out);
+    let every = HEARD_BY_EVERY_COPY.join("', '");
+    format!(
+        "(SELECT lt.machine_id {later}
+          AND t.status NOT IN ('pending', 'running')
+          AND (i.idempotency_key LIKE '{HANDED_BACK_PREFIX}%'
+            OR ((t.status = 'abandoned' OR t.last_error IS NOT NULL
+                OR json_extract(i.payload, '$.sense_id') IN ('{every}'))
+              AND json_type(i.payload, '$.params.transport_meta.relay') IS NULL))
+          ORDER BY l.seq DESC LIMIT 1)"
+    )
+}
+
+/// The later turns `lt`, on the rows `l`, that answered what the chat of `i` owed by then.
+fn later_turns_sql(went_out: &str) -> String {
+    let answered = answered_here_sql("l.idempotency_key");
+    let unanswered = flagged_sql("unanswered:", "l.idempotency_key");
+    let elsewhere = flagged_sql("answered-elsewhere:", "l.idempotency_key");
+    format!(
+        "FROM inbound_journal l
+            JOIN turn_attempts lt ON lt.inbound_key = l.idempotency_key
+            WHERE l.seq > i.seq AND l.transport = i.transport
+            AND json_extract(l.payload, '$.params.conversation_id')
+              = json_extract(i.payload, '$.params.conversation_id')
+            AND lt.last_started_ms >= coalesce(t.last_started_ms, i.received_at_ms)
+            AND json_type(l.payload, '$.params.transport_meta.relay') IS NULL
+            AND NOT EXISTS (SELECT 1 FROM control_flags f
+                            WHERE f.name = 'turn-refused:' || l.idempotency_key AND f.value = 1)
+            -- A stopped approval answer settles nothing before it.
+            AND NOT EXISTS (SELECT 1 FROM side_effect_payloads p
+                            WHERE p.idempotency_key = 'decisions:refusal_stop:' || l.idempotency_key)
+            AND ({answered}
+              OR (lt.status = 'completed' AND lt.last_error IS NULL AND lt.attempts > 0
+                AND NOT {unanswered} AND NOT {elsewhere}
+                AND (l.idempotency_key LIKE '{OWED_REPLAY_PREFIX}%'
+                  OR EXISTS (SELECT 1 FROM json_each(l.payload, '$.params.content_blocks') b
+                             WHERE json_extract(b.value, '$.kind') = 'text')
+                  OR coalesce(json_array_length(l.payload, '$.params.attachments'), 0) > 0)))
+            AND coalesce({went_out}, 1)"
     )
 }
 
@@ -92,6 +180,40 @@ pub fn answers(key: &str) -> &str {
     key.strip_prefix(OWED_REPLAY_PREFIX)
         .and_then(|k| k.split_once(':'))
         .map_or(key, |(_build, inbound)| inbound)
+}
+
+/// Starts the key of a message that a side turn took and handed back, followed by the message's
+/// own.
+pub const HANDED_BACK_PREFIX: &str = "back:";
+
+/// The message `key` came in for, whether its turn answers what was owed or what a side turn
+/// handed back.
+pub fn message_of(key: &str) -> &str {
+    let key = answers(key);
+    key.strip_prefix(HANDED_BACK_PREFIX).map_or(key, answers)
+}
+
+/// Whether one machine's `turns` say that it gave the message `key` its answer. An answer that
+/// never left it is still to give, and so is one to what its side turn handed back.
+pub fn answered_in(turns: &[RecentTurn], key: &str) -> bool {
+    settled_in(turns, key, |t| {
+        t.state == "done" && t.went_out != Some(false)
+    })
+}
+
+/// Whether one machine's `turns` settle the message `key`, each judged by `gave`. What its side
+/// turn handed back decides, with any later try at it: the turn that only read the message is done
+/// before that is.
+pub fn settled_in(turns: &[RecentTurn], key: &str, gave: impl Fn(&RecentTurn) -> bool) -> bool {
+    let message = message_of(key);
+    let mut of_it = turns.iter().filter(|t| message_of(&t.key) == message);
+    let mut back = (of_it.clone())
+        .filter(|t| answers(&t.key).starts_with(HANDED_BACK_PREFIX))
+        .peekable();
+    if back.peek().is_some() {
+        return back.any(gave);
+    }
+    of_it.any(gave)
 }
 
 /// A chat's owed messages, oldest first.
@@ -169,6 +291,8 @@ chat AS NOT MATERIALIZED (
          i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts, t.machine_id,
          EXISTS (SELECT 1 FROM control_flags f
                  WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
+         EXISTS (SELECT 1 FROM control_flags f
+                 WHERE f.name = 'answered-elsewhere:' || i.idempotency_key AND f.value = 1) AS elsewhere,
          t.lost,
          EXISTS (SELECT 1 FROM side_effect_journal j
                  WHERE j.idempotency_key > 'out:' || t.answerer || ':'
@@ -191,7 +315,8 @@ chat AS NOT MATERIALIZED (
 owed AS MATERIALIZED (
   SELECT c.seq, c.k, c.tr, c.conv, c.at, c.lost, c.last_error, c.machine_id
   FROM failed CROSS JOIN chat c ON c.seq = failed.seq
-  WHERE c.words AND c.conv IS NOT NULL AND NOT c.settled AND (c.lost OR NOT c.replied)
+  WHERE c.words AND c.conv IS NOT NULL AND NOT c.settled AND NOT c.elsewhere
+  AND (c.lost OR NOT c.replied)
 ),
 -- The newest message answered in each chat that has one of those. One before all of them settles
 -- none, so the search ends there: the chat may be long.
@@ -201,7 +326,7 @@ answered AS MATERIALIZED (
       SELECT c.seq FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.oldest
       AND substr(c.k, 1, 5) <> 'owed:'
       AND (c.settled OR (NOT c.lost AND (c.replied
-         OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
+         OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0 AND NOT c.elsewhere
              AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)
              AND c.words))))
       ORDER BY c.seq DESC LIMIT 1), 0),
@@ -213,7 +338,7 @@ answered AS MATERIALIZED (
       FROM chat c WHERE c.k > 'owed:' AND c.k < 'owed;' AND +c.tr = o.tr AND +c.conv = o.conv
       AND +c.seq > o.oldest
       AND (c.settled OR (NOT c.lost AND (c.replied
-         OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
+         OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0 AND NOT c.elsewhere
              AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)))))
       ), 0)) AS s
   FROM (SELECT tr, conv, min(seq) AS oldest FROM owed GROUP BY tr, conv) o
@@ -223,6 +348,13 @@ FROM owed o JOIN inbound_journal i ON i.seq = o.seq
 JOIN answered a ON a.tr = o.tr AND a.conv = o.conv
 WHERE o.seq > a.s
 ORDER BY o.seq";
+
+/// The keys of the messages received since `since` that are owed, on whichever machine.
+pub(crate) fn owed_keys(conn: &rusqlite::Connection, since: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(OWED_SQL)?;
+    let keys = stmt.query_map(params![since, REPLY_UNCONFIRMED], |r| r.get(0))?;
+    Ok(keys.collect::<std::result::Result<_, _>>()?)
+}
 
 impl ArcStore {
     /// The chats with owed messages among turns received since `since_ms`, in the order their
@@ -418,6 +550,25 @@ impl ArcStore {
         self.set_flag(&settled_flag(inbound_key), true, now_ms)
     }
 
+    /// Records that another machine answered the messages `inbound_keys`: they are owed no more,
+    /// even if their turn here failed or its answer may not have arrived. It says nothing of
+    /// earlier messages, which only this machine may have. A key of a turn that answers what is
+    /// owed stands for its message too.
+    pub fn settle_elsewhere(&self, inbound_keys: &[String], now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            for key in inbound_keys {
+                set_flag(tx, &elsewhere_flag(key), true, now_ms)?;
+                set_flag(tx, &elsewhere_flag(answers(key)), true, now_ms)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether another machine answered the message `inbound_key` ([`Self::settle_elsewhere`]).
+    pub fn settled_elsewhere(&self, inbound_key: &str) -> Result<bool> {
+        self.flag(&elsewhere_flag(inbound_key))
+    }
+
     /// Records whether an outage is what stops the turn `replay_key`, before its try is given up:
     /// however the turn then ends without an answer, a crash or a long absence included,
     /// [`Self::reopen_after_outage`] may run it again.
@@ -565,6 +716,7 @@ impl ArcStore {
                  (name > 'joined:' AND name < 'joined;') \
                  OR (name > 'beside:' AND name < 'beside;') \
                  OR (name > 'owed-settled:' AND name < 'owed-settled;') \
+                 OR (name > 'answered-elsewhere:' AND name < 'answered-elsewhere;') \
                  OR (name > 'owed-outage:' AND name < 'owed-outage;') \
                  OR (name > 'owed-failed-on:' AND name < 'owed-failed-on;') \
                  OR (name > 'owed-left:' AND name < 'owed-left;') \
@@ -741,6 +893,39 @@ mod tests {
         );
     }
 
+    /// The turn that a side turn's message joined counts as done, whatever is left of the message.
+    #[test]
+    fn a_message_handed_back_is_answered_only_once_that_is_done() {
+        let turn = |key: &str, state: &str| RecentTurn {
+            key: key.into(),
+            chat: "teams:a:chat".into(),
+            started_ms: None,
+            state: state.into(),
+            trail: 0,
+            call: 0,
+            limit_ms: 0,
+            went_out: None,
+            machine: None,
+            elsewhere: false,
+        };
+        let joined = turn("teams:two", "done");
+        let left = [joined.clone(), turn("back:teams:two", "queued")];
+        assert!(!answered_in(&left, "teams:two"));
+        let over = [joined.clone(), turn("back:teams:two", "done")];
+        assert!(answered_in(&over, "teams:two"));
+        let again = turn("owed:build:back:teams:two", "done");
+        let failed = turn("back:teams:two", "open");
+        let mut unsent = again.clone();
+        unsent.went_out = Some(false);
+        assert!(answered_in(
+            &[again, joined.clone(), failed.clone()],
+            "teams:two"
+        ));
+        assert!(!answered_in(&[unsent, joined.clone(), failed], "teams:two"));
+        assert!(answered_in(&[joined], "back:teams:two"));
+        assert!(!answered_in(&over, "teams:three"));
+    }
+
     /// Each held message asks this again every two seconds, and it once took seconds, all of them
     /// spent on flags of other messages (ouroboros#3530).
     #[test]
@@ -765,6 +950,8 @@ chat AS (
          i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts, t.machine_id,
          EXISTS (SELECT 1 FROM control_flags f
                  WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
+         EXISTS (SELECT 1 FROM control_flags f
+                 WHERE f.name = 'answered-elsewhere:' || i.idempotency_key AND f.value = 1) AS elsewhere,
          EXISTS (SELECT 1 FROM side_effect_journal j
                  WHERE j.idempotency_key > 'out:' || t.answerer || ':'
                  AND j.idempotency_key < 'out:' || t.answerer || ';'
@@ -797,7 +984,7 @@ answered AS (
       WHERE m.idempotency_key = substr(k, 6 + instr(substr(k, 6), ':'))) ELSE seq END) AS s
   FROM chat
   WHERE settled OR (NOT lost AND (replied
-     OR (status = 'completed' AND last_error IS NULL AND attempts > 0
+     OR (status = 'completed' AND last_error IS NULL AND attempts > 0 AND NOT elsewhere
          AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1)
          AND (words OR substr(k, 1, 5) = 'owed:'))))
   GROUP BY tr, conv
@@ -807,7 +994,7 @@ FROM chat c
 LEFT JOIN answered a ON a.tr = c.tr AND a.conv IS c.conv
 WHERE substr(c.k, 1, 5) <> 'owed:' AND c.words AND c.conv IS NOT NULL
   AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.last_error IS NOT NULL)))
-  AND NOT c.settled AND (c.lost OR NOT c.replied)
+  AND NOT c.settled AND NOT c.elsewhere AND (c.lost OR NOT c.replied)
   AND c.seq > coalesce(a.s, 0)
 ORDER BY c.seq";
 
@@ -887,7 +1074,12 @@ ORDER BY c.seq";
                 )
                 .unwrap();
             }
-            for name in ["owed-settled:", "turn-refused:", "unanswered:"] {
+            for name in [
+                "owed-settled:",
+                "turn-refused:",
+                "unanswered:",
+                "answered-elsewhere:",
+            ] {
                 if roll(10) == 0 {
                     flag(format!("{name}{k}"), roll(3) > 0);
                 }
@@ -1053,5 +1245,42 @@ ORDER BY c.seq";
         assert_eq!(indexed(&store), 0);
         drop(store);
         assert_eq!(indexed(&ArcStore::open(&path).unwrap()), 1);
+    }
+
+    #[test]
+    fn what_another_machine_answered_is_not_owed_and_settles_nothing_earlier() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        heard(&store, "zero", "c", 1, Some("down"));
+        heard(&store, "one", "c", 2, Some("down"));
+        heard(&store, "two", "c", 3, None);
+        store
+            .lock_conn()
+            .execute(
+                "INSERT INTO side_effect_journal (idempotency_key, action, digest, \
+                 supports_idempotency, can_reconcile, status, attempts, attempted_at_ms, \
+                 generation) VALUES ('out:two:0', 'send', '', 1, 1, 'unknown', 1, 0, 1)",
+                [],
+            )
+            .unwrap();
+        let owed = || -> Vec<String> {
+            let chats = store.owed_inbound(0).unwrap();
+            let messages = chats.into_iter().flat_map(|chat| chat.messages);
+            messages.map(|m| m.inbound_key).collect()
+        };
+        assert_eq!(owed(), ["zero", "one", "two"]);
+        store
+            .settle_elsewhere(&["one".into(), "two".into()], 4)
+            .unwrap();
+        assert_eq!(owed(), ["zero"]);
+        // A clean replay of one that another machine answered settles nothing earlier either.
+        store
+            .settle_elsewhere(&["owed:build:three".into()], 5)
+            .unwrap();
+        heard(&store, "three", "c", 5, Some("down"));
+        heard(&store, "owed:build:three", "c", 6, None);
+        assert_eq!(owed(), ["zero"]);
+        store.settle_owed("zero", 7).unwrap();
+        assert!(owed().is_empty());
     }
 }

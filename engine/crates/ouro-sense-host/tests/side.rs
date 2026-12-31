@@ -7,7 +7,7 @@ use crate::common::*;
 use ouro_arc::InboundEvent;
 use ouro_core::exec::{ManualClock, Trust};
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
-use ouro_sense_host::host::Said;
+use ouro_sense_host::host::{Copies, Said, Say};
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::runner::{REFUSAL_REPLY, TurnReply, TurnRequest};
 use ouro_sense_sdk::{Capabilities, InboundParams, RpcError, SenseClient, code};
@@ -634,6 +634,75 @@ fn a_side_answer_is_told_with_every_message_it_answers_and_none_that_came_since(
     let read = chat.runner.arrived_read.lock().unwrap().clone();
     assert_eq!(read, [Some(vec!["m1".to_string(), "m2".to_string()])]);
     chat.beside.release();
+    chat.end(&gate);
+}
+
+/// Another machine that answered nothing, whose notes take as long to read as the test says.
+struct SlowNotes(Arc<Gate>);
+
+impl Copies for SlowNotes {
+    fn alone(&self) -> bool {
+        false
+    }
+    fn done(&self, _: &str, _: &str) -> bool {
+        false
+    }
+    fn given(&self, _: &str) -> Say {
+        Say::Act
+    }
+    fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        Say::Act
+    }
+    fn nobody_on(&self, _: &str, _: u64) -> bool {
+        true
+    }
+    fn answered(self: Arc<Self>, _: &[String], _: &str, _: bool, _: bool) -> bool {
+        self.0.pass();
+        false
+    }
+}
+
+/// The busy turn answers, or doesn't, while its side turn still looks at another machine's notes.
+#[test]
+fn a_side_answer_overtaken_while_it_reads_the_notes_is_dropped() {
+    for speaks in [true, false] {
+        let (gate, notes) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+        let chat = Chat::stuck(&gate);
+        let host = &chat.rig.host;
+        host.set_copies(Arc::new(SlowNotes(notes.clone())));
+        chat.nora("k1", "what time's the van?");
+        gate.wait_reached(1);
+        chat.pass(30);
+        notes.wait_reached(1);
+        if speaks {
+            chat.pass(2);
+            host.send_proactive("chat", "c1", "At two.", "w1").unwrap();
+        }
+        notes.release();
+        let (end, said) = [("said", "side: 1"), ("overtaken", "At two.")][usize::from(speaks)];
+        wait_for("the side turn's end", || ended(&chat.rig) == [end]);
+        assert_eq!(chat.rec.texts(), [said]);
+        chat.end(&gate);
+    }
+}
+
+/// She writes while a side turn that follows up looks at another machine's notes.
+#[test]
+fn a_follow_up_that_reads_the_notes_gives_way_to_whoever_writes() {
+    let (gate, notes) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let chat = following_up(&gate);
+    let host = &chat.rig.host;
+    host.set_copies(Arc::new(SlowNotes(notes.clone())));
+    chat.beside.release();
+    notes.wait_reached(1);
+    chat.nora("k2", "what time's the van?");
+    // The host has taken hers in.
+    assert_eq!(chat.asked().len(), 2);
+    notes.release();
+    wait_for("the side turn's end", || {
+        ended(&chat.rig) == ["said", "gave way"]
+    });
+    assert_eq!(chat.rec.texts(), ["side: 1"]);
     chat.end(&gate);
 }
 
