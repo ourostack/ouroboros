@@ -3176,7 +3176,9 @@ mod tests {
         let w = World::new();
         let mut job = w.task("handoff-print", "completed", None);
         for separator in [" ", "\n"] {
-            job.prompt = format!("Work.\n\nThe job:{separator}Promise-Step: proof#1\nCompare.\nDone means: ready.\nWhat they asked, in their words:\nPromise-Step: proof#2");
+            job.prompt = format!(
+                "Work.\n\nThe job:{separator}Promise-Step: proof#1\nCompare.\nDone means: ready.\nWhat they asked, in their words:\nPromise-Step: proof#2"
+            );
             assert_eq!(
                 monitors::assigned_steps(&job).collect::<Vec<_>>(),
                 ["proof#1"]
