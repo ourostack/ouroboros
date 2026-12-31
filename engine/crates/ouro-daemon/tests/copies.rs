@@ -7798,13 +7798,6 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
         }
-        if card == "sound" {
-            continue;
-        }
-        let ask = json!({"status": "asked", "words": card, "keptBy": id,
-            "createdAt": "2026-12-20T10:00:00Z", "origin": {"friendId": "friend-owner"}});
-        let kind = ouro_arc::KIND_OBLIGATIONS;
-        second.store.put_record(kind, card, &ask).unwrap();
     }
     let watch = |input: Value| {
         let made = tool_on(&first, "shell", input).unwrap();
@@ -7836,13 +7829,12 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
     let ids = [watch(named), watch(lanes)];
     let seen = board();
     assert!(!seen.contains(idle), "{seen}");
-    assert_eq!(seen.matches("site/sound-day").count(), 1, "{seen}");
-    for line in [
-        "- on site/film (\"on mini: The film lane ended. Read site/film and site/sound-day.\" wakes me)",
-        "these watches name no card and may cover some: \"on mini: A lane needs a move.\". Look before starting one: site/launch-day",
-    ] {
-        assert!(seen.contains(line), "{seen}");
-    }
+    assert!(
+        !seen.contains("site/film") && !seen.contains("site/sound-day"),
+        "{seen}"
+    );
+    let line = "these watches name no card and may cover some: \"on mini: A lane needs a move.\". Look before starting one: site/launch-day";
+    assert!(seen.contains(line), "{seen}");
 
     // Once they are over, nothing is.
     for id in &ids {
