@@ -7,6 +7,7 @@ import type { ApprovalRecord } from "./approval-store"
 import type { ApprovalSuspensionCheckpoint } from "./tool-approval"
 import { emitNervesEvent } from "../nerves/runtime"
 import { readInboundOutcome } from "./session-path"
+import type { InboundOutcome } from "../senses/inbound-journal"
 import {
   extractStructuredOutputsFromEvents,
   extractVisibleTextFromAssistantToolCalls,
@@ -80,8 +81,24 @@ export interface SessionEventProvenance {
   sourceMessageIndex: number | null
   /** Present on a message recorded after the agent sent it from outside this conversation's turn. */
   outbound?: SessionEventOutbound
-  /** A transport id, and for A2A, whether the journal confirmed the answer after the turn returned. */
-  inbound?: { messageId: string; answered?: true }
+  /** A transport id, and for A2A, how the journal settled it after the turn returned. */
+  inbound?: SessionEventInbound
+}
+
+export interface SessionEventInbound {
+  messageId: string
+  answered?: true
+  /** The transport sent its failure to the sender. A later answer can close it. */
+  ended?: true
+  /** The sender withdrew this request; it no longer needs an answer. */
+  withdrawn?: true
+}
+
+/** Copy an A2A message's journal outcome onto its saved copy, so the chat outlives the journal's receipt. */
+export function markInboundOutcome(inbound: SessionEventInbound, outcome: InboundOutcome | undefined, failureNotified = false): void {
+  if (outcome === "answered") inbound.answered = true
+  if (outcome === "failed" && failureNotified) inbound.ended = true
+  if (outcome === "canceled") inbound.withdrawn = true
 }
 
 /**
@@ -1409,7 +1426,7 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
   let lastOutboundAt: string | null = null
   let lastReplyAt: string | null = null
   let lastActivityAt: string | null = null
-  let unansweredInboundCount = 0
+  let waiting: SessionEvent[] = []
   let currentInbound: SessionEvent | undefined
   let telegramRequest: string | undefined
   /** Waiting Telegram requests, oldest first, and whether an older version saved each. */
@@ -1424,7 +1441,7 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
       currentInbound = event
       telegramRequest = event.relations.references.find((ref) => ref.startsWith("telegram-inbound:"))
       if (telegramRequest) pendingTelegram.set(telegramRequest, { legacy: !event.provenance.inbound })
-      else unansweredInboundCount++
+      else if (!event.provenance.inbound?.withdrawn) waiting.push(event)
     }
     if (event.role !== "assistant") continue
     // A notice restarts the quiet period without answering a waiting sender.
@@ -1436,7 +1453,7 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
     if (response === "silent") {
       // Silence handles this message only. It cannot answer an earlier request.
       if (telegramRequest) pendingTelegram.delete(telegramRequest)
-      else if (currentInbound) unansweredInboundCount--
+      else waiting = waiting.filter((request) => request !== currentInbound)
       telegramRequest = undefined
       currentInbound = undefined
       continue
@@ -1478,7 +1495,12 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
     }
     lastOutboundAt = at
     lastReplyAt = at
-    unansweredInboundCount = a2a ? unansweredInboundCount - 1 : 0
+    // Only failures the sender heard about can close on a later answer.
+    if (currentInbound) {
+      waiting = waiting.filter((request) => a2a
+        ? request !== currentInbound && !request.provenance.inbound?.ended
+        : request.provenance.inbound?.messageId.startsWith("a2a:"))
+    }
     currentInbound = undefined
   }
 
@@ -1487,7 +1509,7 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
     lastOutboundAt,
     lastReplyAt,
     lastActivityAt,
-    unansweredInboundCount: unansweredInboundCount + pendingTelegram.size,
+    unansweredInboundCount: waiting.length + pendingTelegram.size,
   }
 }
 
@@ -1582,7 +1604,7 @@ function normalizeSessionEvent(event: Record<string, unknown>, index: number, re
       ...(isSessionEventOutbound(provenance?.outbound)
         ? { outbound: { origin: provenance.outbound.origin, deliveryId: provenance.outbound.deliveryId } }
         : {}),
-      ...(inboundMessageId ? { inbound: { messageId: inboundMessageId, ...(inbound?.answered === true ? { answered: true as const } : {}) } } : {}),
+      ...(inboundMessageId ? { inbound: { messageId: inboundMessageId, ...(inbound?.answered === true ? { answered: true as const } : {}), ...(inbound?.ended === true ? { ended: true as const } : {}), ...(inbound?.withdrawn === true ? { withdrawn: true as const } : {}) } } : {}),
     },
   }
 }
@@ -1755,10 +1777,10 @@ export function loadSessionEnvelopeFile(filePath: string): SessionEnvelope | nul
       const root = path.resolve(path.dirname(filePath), "../../../..")
       for (const event of envelope.events) {
         const inbound = event.provenance.inbound
-        if (!inbound?.messageId.startsWith("a2a:") || inbound.answered) continue
+        if (!inbound?.messageId.startsWith("a2a:") || inbound.answered || inbound.withdrawn) continue
         const id = inbound.messageId.slice("a2a:".length)
         const receipt = readInboundOutcome(root, "a2a", id)
-        if (receipt?.id === id && receipt.sense === "a2a" && receipt.outcome === "answered") inbound.answered = true
+        if (receipt?.id === id && receipt.sense === "a2a") markInboundOutcome(inbound, receipt.withdrawn ? "canceled" : receipt.answerRetrieved ? "answered" : receipt.outcome, receipt.failureNotified)
       }
     }
     return envelope

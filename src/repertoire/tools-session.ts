@@ -4,6 +4,8 @@ import { createHash } from "crypto";
 import { canonicalizeTelegramSessionKey, InvalidSessionPathError, isValidSessionCoordinate, resolveSessionPath } from "../heart/config";
 import { getAgentRoot, getAgentName } from "../heart/identity";
 import { productActiveWorkSections } from "../heart/product/active";
+import { formatAwaiting } from "../heart/commitments";
+import { loadPendingAwaitsForCommitments } from "../heart/awaiting/await-loader";
 import { capStructuredRecordString } from "../heart/session-events";
 import { emitNervesEvent } from "../nerves/runtime";
 import { requestPrivateWake } from "../heart/daemon/socket-client";
@@ -480,7 +482,8 @@ export const sessionToolDefinitions: ToolDefinition[] = [
         agentName: getAgentName(), section: args.section,
         offset: numeric(args.offset, 0, 0, 10_000), limit: numeric(args.limit, 10, 1, 20),
       })
-      return sections === null ? activeWork : `${activeWork}\n\n${sections}`
+      const awaiting = formatAwaiting(loadPendingAwaitsForCommitments(getAgentRoot()))
+      return [activeWork, awaiting, sections].filter((section) => section).join("\n\n")
     },
     riskProfile: { mutates: "none", risk: "low" },
     ax: { id: "tool:query_active_work", group: "turn-sessions", when: "Pick this first for any whole-self status question, to see every live session, coding lane and owed return at once.", effect: "read", idempotent: true, errors: [

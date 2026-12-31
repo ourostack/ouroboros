@@ -1,3 +1,4 @@
+import { markInboundOutcome } from "../heart/session-events"
 import { approvalRelaySocketPath, forwardApprovalAnswer, RELAY_REFUSED } from "./approval-relay-forward"
 import { existsSync } from "node:fs"
 import * as http from "node:http"
@@ -10,7 +11,7 @@ import { getSenseSessionPath } from "../heart/session-path"
 import { readSessionTransaction, withSessionTurnLease, writeSessionTransaction } from "../mind/session-transaction"
 import { emitNervesEvent } from "../nerves/runtime"
 import { runSenseTurn } from "../senses/shared-turn"
-import { MAX_INBOUND_ATTEMPTS, openInboundJournal, type PendingInbound } from "../senses/inbound-journal"
+import { MAX_INBOUND_ATTEMPTS, openInboundJournal, type InboundOutcome, type InboundOutcomeRecord, type PendingInbound } from "../senses/inbound-journal"
 import { describeTurnSpokes, type TurnSpoke } from "../senses/turn-attempts"
 import { buildA2AAgentCard } from "./card"
 import { A2A_DEFAULT_CONTEXT, A2A_DEFAULT_HOST, A2A_REPLY_HEARTBEAT_MS, A2A_TURN_TIMEOUT_MS, a2aPeerSessionId, defaultA2APort, normalizeA2APath } from "./config"
@@ -416,7 +417,7 @@ function legacyTaskState(state: A2ATask["status"]["state"]): A2ATask["status"]["
 
 function publicTask(task: A2ATask, accessToken: string, style: A2AResponseStyle, includeAccessToken: boolean): A2ATask {
   const a2a = taskA2AMetadata(task)
-  const { accessTokenHash: _accessTokenHash, taskScopeHash: _taskScopeHash, ...safeA2A } = a2a
+  const { accessTokenHash: _accessTokenHash, taskScopeHash: _taskScopeHash, inboundId: _inboundId, peerAgentId: _peerAgentId, failureReceipt: _failureReceipt, answerReceipt: _answerReceipt, ...safeA2A } = a2a
   const statusMessage = task.status.message ? publicMessage(task.status.message, style) : undefined
   return {
     ...task,
@@ -448,6 +449,16 @@ function publicTask(task: A2ATask, accessToken: string, style: A2AResponseStyle,
 function taskAuthorized(task: A2ATask, accessToken: string): boolean {
   const a2a = taskA2AMetadata(task)
   return a2a.accessTokenHash === accessTokenHash(accessToken)
+}
+
+function taskOutcomeReceipt(task: A2ATask): InboundOutcomeRecord | undefined {
+  const metadata = taskA2AMetadata(task)
+  const receipt = metadata.failureReceipt ?? metadata.answerReceipt
+  if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return undefined
+  const value = receipt as Record<string, unknown>
+  if (typeof value.id !== "string" || value.sense !== "a2a" || (value.outcome !== "failed" && value.outcome !== "answered")
+    || typeof value.receivedAt !== "string" || typeof value.settledAt !== "string" || typeof value.attempts !== "number") return undefined
+  return { id: value.id, sense: value.sense, outcome: value.outcome, receivedAt: value.receivedAt, settledAt: value.settledAt, attempts: value.attempts }
 }
 
 function taskFor(input: {
@@ -528,28 +539,64 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
 
   // The session is saved before the transport knows the outcome. Keep its confirmation with the exact
   // inbound, so a later message stays open and the answer survives expiry of the journal entry.
-  const settleAnswered = async (inboundId: string, record: A2AInboundRecord): Promise<void> => {
+  const recordSessionOutcome = async (inboundId: string, record: Pick<A2AInboundRecord, "peerAgentId" | "contextId">, confirmed?: InboundOutcome): Promise<void> => {
     const file = getSenseSessionPath(options.agentName, a2aPeerSessionId(record.peerAgentId), "a2a", record.contextId, agentRoot)
-    const hasChat = existsSync(file)
-    if (!journal.settle(inboundId, "answered", undefined, hasChat) || !hasChat) return
+    if (!existsSync(file)) return
+    const recorded: string[] = []
     try {
       await withSessionTurnLease(file, async (lease) => {
         const { value, revision } = readSessionTransaction(file, lease)
         if (!value || typeof value !== "object" || !("version" in value) || value.version !== 2
           || !("events" in value) || !Array.isArray(value.events)) throw new Error("expected a saved v2 chat")
         const ingress = value.events.findLast((event) => event?.role === "user" && event.provenance?.inbound?.messageId === `a2a:${inboundId}`)
-        if (!ingress) throw new Error("the saved chat has no matching inbound")
-        ingress.provenance.inbound.answered = true
+        if (!ingress) {
+          const receipt = journal.outcome(inboundId)
+          if (confirmed === "canceled" || confirmed === "failed" || (receipt && receipt.outcome !== "answered")) {
+            if (receipt?.sessionPending) recorded.push(inboundId)
+            return
+          }
+          throw new Error("the saved chat has no matching inbound")
+        }
+        for (const event of value.events.slice(0, value.events.indexOf(ingress) + 1)) {
+          const earlier = event?.provenance?.inbound
+          if (event?.role !== "user" || typeof earlier?.messageId !== "string" || !earlier.messageId.startsWith("a2a:")) continue
+          const id = earlier.messageId.slice("a2a:".length)
+          const receipt = journal.outcome(id)
+          const override = id === inboundId ? confirmed : undefined
+          markInboundOutcome(earlier, receipt?.withdrawn ? "canceled" : receipt?.answerRetrieved ? "answered" : override ?? receipt?.outcome, override === "failed" || receipt?.failureNotified)
+          if (receipt?.sessionPending) recorded.push(id)
+        }
         writeSessionTransaction(file, value, { lease, expectedRevision: revision })
       })
-      journal.recordedInSession(inboundId)
+      for (const id of recorded) journal.recordedInSession(id)
     } catch (error) {
       emitNervesEvent({
         level: "error", component: "channels", event: "channel.a2a_answer_record_error",
-        message: "the A2A answer remains in the journal because the chat could not record it",
+        message: "the A2A outcome remains in the journal because the chat could not record it",
         meta: { inboundId, error: String(error) },
       })
     }
+  }
+
+  const settleAnswered = async (inboundId: string, record: A2AInboundRecord): Promise<void> => {
+    const file = getSenseSessionPath(options.agentName, a2aPeerSessionId(record.peerAgentId), "a2a", record.contextId, agentRoot)
+    if (journal.settle(inboundId, "answered", undefined, existsSync(file))) await recordSessionOutcome(inboundId, record)
+  }
+
+  const notifyFailure = async (inboundId: string, record: Pick<A2AInboundRecord, "peerAgentId" | "contextId">, fallback?: InboundOutcomeRecord): Promise<void> => {
+    const file = getSenseSessionPath(options.agentName, a2aPeerSessionId(record.peerAgentId), "a2a", record.contextId, agentRoot)
+    journal.markFailureNotified(inboundId, existsSync(file), fallback)
+    await recordSessionOutcome(inboundId, record, "failed")
+  }
+
+  const writeConfirmedResponse = async (req: http.IncomingMessage, res: http.ServerResponse, answer: A2AJsonRpcResponse): Promise<boolean> => {
+    if (!res.destroyed && !req.socket.destroyed) {
+      writeJson(res, 200, answer)
+      const ended = new AbortController()
+      await Promise.race([res, req.socket].map((stream) => once(stream, "close", { signal: ended.signal }).catch(() => undefined)))
+      ended.abort()
+    }
+    return res.writableFinished
   }
 
   // The inbound friends-DataPart bridge is available only when the agent has a
@@ -779,22 +826,20 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       } finally {
         clearInterval(heartbeat)
       }
-      if ("error" in answer) return answer
-      // Only the transport can say it finished writing. A local finish is not proof the peer read the reply.
-      if (!res.destroyed && !req.socket.destroyed) {
-        writeJson(res, 200, answer)
-        // The socket too: a response queued behind another on the same connection never closes when that socket dies.
-        const ended = new AbortController()
-        await Promise.race([res, req.socket].map((stream) => once(stream, "close", { signal: ended.signal }).catch(() => undefined)))
-        ended.abort()
+      if ("error" in answer) {
+        if (await writeConfirmedResponse(req, res, answer)) await notifyFailure(inboundId, record)
+        return
       }
+      // Only the transport can say it finished writing. A local finish is not proof the peer read the reply.
+      const confirmed = await writeConfirmedResponse(req, res, answer)
       // The turn is done and its task holds the answer. What failed is telling the sender, so the task stays as it is.
-      if (!res.writableFinished) journal.settle(inboundId, "failed", REPLY_LOST)
+      if (!confirmed) journal.settle(inboundId, "failed", REPLY_LOST)
       else await settleAnswered(inboundId, record)
       return
     }
     // Taken: the sender hears so now, and the turn runs off the request. Its outcome is journaled and on the task.
     const working = taskFor({ taskId, accessTokenHash: record.accessTokenHash, contextId, inbound, state: "TASK_STATE_WORKING", clientTaskId: record.clientTaskId, previousTask: record.previousTask })
+    working.metadata = { ...working.metadata, a2a: { ...taskA2AMetadata(working), inboundId, peerAgentId: record.peerAgentId } }
     taskStore.put(working, accessTokenScope(accessToken))
     /* v8 ignore next -- runInboundTurn records every failure itself and never rejects @preserve */
     void runInboundTurn(null, inboundId, record, { accessToken, friend: verifiedChat?.friend }).catch(() => undefined)
@@ -820,6 +865,13 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       clientTaskId: record.clientTaskId,
       previousTask: record.previousTask,
     })
+    task.metadata = {
+      ...task.metadata,
+      a2a: {
+        ...taskA2AMetadata(task), inboundId, peerAgentId: record.peerAgentId,
+        failureReceipt: { id: inboundId, sense: "a2a", outcome: "failed", receivedAt: pending.receivedAt, settledAt: task.status.timestamp, attempts: pending.attempts },
+      },
+    }
     try {
       taskStore.put(task, tokenHashScope(record.accessTokenHash))
     } catch (error) {
@@ -939,7 +991,8 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       if (stop === "canceled") {
         // CancelTask already wrote the CANCELED task; the turn's end must not overwrite it.
         if (record.dedupe) dedupe.forget(record.dedupe)
-        journal.settle(inboundId, "canceled")
+        const file = getSenseSessionPath(options.agentName, a2aPeerSessionId(record.peerAgentId), "a2a", record.contextId, agentRoot)
+        if (journal.settle(inboundId, "canceled", undefined, existsSync(file))) await recordSessionOutcome(inboundId, record)
         return respondWith(taskStore.get(record.taskId, tokenScope)!)
       }
       const spokeEntry = journal.get(inboundId)
@@ -1008,6 +1061,13 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       }).parts
     }
     const task = taskFor({ taskId: record.taskId, accessTokenHash: record.accessTokenHash, contextId: record.contextId, inbound: record.inbound, state: "TASK_STATE_COMPLETED", response, responseParts, clientTaskId: record.clientTaskId, previousTask: record.previousTask })
+    const pending = journal.get(inboundId)
+    task.metadata = {
+      ...task.metadata, a2a: {
+        ...taskA2AMetadata(task), inboundId, peerAgentId: record.peerAgentId,
+        ...(pending ? { answerReceipt: { id: inboundId, sense: "a2a", outcome: "answered", receivedAt: pending.receivedAt, settledAt: task.status.timestamp, attempts: pending.attempts } } : {}),
+      },
+    }
     taskStore.put(task, tokenScope)
     const recorded = record.origin === "direct" ? undefined : settleAnswered(inboundId, record)
     // A sender that did not wait and serves its own card hears the reply as a message of its own. An empty turn says nothing.
@@ -1031,7 +1091,8 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     const record = entry.payload
     const state = taskStore.get(record.taskId, tokenHashScope(record.accessTokenHash))?.status.state
     if (state === "TASK_STATE_CANCELED") {
-      journal.settle(entry.id, "canceled")
+      const file = getSenseSessionPath(options.agentName, a2aPeerSessionId(record.peerAgentId), "a2a", record.contextId, agentRoot)
+      if (journal.settle(entry.id, "canceled", undefined, existsSync(file))) await recordSessionOutcome(entry.id, record)
       return
     }
     if (state === "TASK_STATE_COMPLETED") {
@@ -1183,9 +1244,23 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
           return
         }
         const task = taskStore.get(taskId, accessTokenScope(accessToken))
-        writeJson(res, 200, task && taskAuthorized(task, accessToken)
-          ? jsonResponse(rpc.id, publicTask(task, accessToken, responseStyle, false))
-          : errorResponse(rpc.id, -32001, "task not found"))
+        if (!task || !taskAuthorized(task, accessToken)) {
+          writeJson(res, 200, errorResponse(rpc.id, -32001, "task not found"))
+          return
+        }
+        const confirmed = await writeConfirmedResponse(req, res, jsonResponse(rpc.id, publicTask(task, accessToken, responseStyle, false)))
+        const metadata = taskA2AMetadata(task)
+        if (confirmed && task.status.state === "TASK_STATE_FAILED"
+          && typeof metadata.inboundId === "string" && typeof metadata.peerAgentId === "string") {
+          await notifyFailure(metadata.inboundId, { peerAgentId: metadata.peerAgentId, contextId: task.contextId }, taskOutcomeReceipt(task))
+        }
+        if (confirmed && task.status.state === "TASK_STATE_COMPLETED" && task.status.message
+          && typeof metadata.inboundId === "string" && typeof metadata.peerAgentId === "string") {
+          const record = { peerAgentId: metadata.peerAgentId, contextId: task.contextId }
+          const file = getSenseSessionPath(options.agentName, a2aPeerSessionId(record.peerAgentId), "a2a", record.contextId, agentRoot)
+          journal.markAnswerRetrieved(metadata.inboundId, existsSync(file), taskOutcomeReceipt(task))
+          await recordSessionOutcome(metadata.inboundId, record, "answered")
+        }
         return
       }
 
@@ -1213,7 +1288,17 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
           ...task,
           status: { state: "TASK_STATE_CANCELED", timestamp: new Date().toISOString() },
         }
+        const metadata = taskA2AMetadata(task)
+        if (typeof metadata.inboundId === "string" && typeof metadata.peerAgentId === "string") {
+          const record = { peerAgentId: metadata.peerAgentId, contextId: task.contextId }
+          const file = getSenseSessionPath(options.agentName, a2aPeerSessionId(record.peerAgentId), "a2a", record.contextId, agentRoot)
+          journal.markWithdrawn(metadata.inboundId, existsSync(file), taskOutcomeReceipt(task))
+        }
         taskStore.put(canceled, tokenScope)
+        if (typeof metadata.inboundId === "string" && typeof metadata.peerAgentId === "string") {
+          const record = { peerAgentId: metadata.peerAgentId, contextId: task.contextId }
+          await recordSessionOutcome(metadata.inboundId, record, "canceled")
+        }
         const canceledKey = activeTaskKey(taskId, tokenScope)
         for (const active of [...activeTurns].filter((turn) => turn.task === canceledKey)) active.controller.abort(new A2ATurnStopped("canceled"))
         writeJson(res, 200, jsonResponse(rpc.id, publicTask(canceled, accessToken, responseStyle, false)))

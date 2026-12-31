@@ -42,6 +42,7 @@ export function loadPendingAwaitsForCommitments(agentRoot: string): AwaitingComm
       out.push({
         name: merged.name,
         condition: merged.condition,
+        ...(merged.wake_at ? { wakeAt: merged.wake_at } : {}),
         checkedCount: typeof merged.checked_count === "number" ? merged.checked_count : 0,
         lastCheckedAt: merged.last_checked ?? null,
         lastObservation: merged.last_observation ?? null,

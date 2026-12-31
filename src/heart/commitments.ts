@@ -6,6 +6,8 @@ import { emitNervesEvent } from "../nerves/runtime"
 export interface AwaitingCommitment {
   name: string
   condition: string
+  /** When it is due, for a follow-up promised for a set time. */
+  wakeAt?: string
   checkedCount: number
   lastCheckedAt: string | null
   lastObservation: string | null
@@ -147,12 +149,19 @@ export function formatCommitments(commitments: CommitmentsFrame, now: () => Date
   sections.push("## what i can let go of")
   sections.push(commitments.safeToIgnore.map((c) => `- ${c}`).join("\n"))
 
-  const awaiting = commitments.awaiting ?? []
+  const awaiting = formatAwaiting(commitments.awaiting ?? [], now)
+  if (awaiting) sections.push("", awaiting)
+
+  return sections.join("\n")
+}
+
+/** The follow-ups i promised and the conditions i'm watching, or "" when there are none. */
+export function formatAwaiting(awaiting: AwaitingCommitment[], now: () => Date = () => new Date()): string {
+  const sections: string[] = []
   if (awaiting.length > 0) {
-    sections.push("")
     sections.push("## what i'm waiting on")
     for (const a of awaiting) {
-      sections.push(`- ${a.name}: ${a.condition}`)
+      sections.push(`- ${a.name}: ${a.condition}${a.wakeAt ? ` (due ${a.wakeAt})` : ""}`)
       const obs = a.lastObservation && a.lastObservation.trim().length > 0
         ? `: "${a.lastObservation.trim()}"`
         : ""
