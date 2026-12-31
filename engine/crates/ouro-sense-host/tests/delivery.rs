@@ -2109,7 +2109,29 @@ fn a_short_note_before_a_tool_call_is_shown_and_a_silent_one_is_not() {
     }
 }
 
-/// Holds replies while it is told that sends are paused, as the iMessage sense does.
+/// The senses hold what the agent starts and let its answers go, except the answer to messages
+/// owed from before an update.
+#[test]
+fn a_pause_holds_what_the_agent_starts_and_not_its_answers() {
+    let owed = format!("out:{}2.0.1:question:1", ouro_arc::OWED_REPLAY_PREFIX);
+    for (key, waits) in [
+        ("out:telegram:telegram:question:1", false),
+        ("notice:telegram:telegram:question:1", false),
+        ("stream:telegram:telegram:question:1", false),
+        (owed.as_str(), true),
+        ("tool:send_message:1", true),
+        ("check-in", true),
+    ] {
+        let p: OutboundParams = serde_json::from_value(serde_json::json!({
+            "agent": "a", "nonce": "n", "seq": 1, "idempotency_key": key,
+            "transport": "telegram", "conversation_id": "1", "kind": "message", "text": "Hi"
+        }))
+        .unwrap();
+        assert_eq!(p.waits_for_resume(), waits, "{key}");
+    }
+}
+
+/// Holds every reply while paused, as a sense from before replies passed a pause does.
 struct HoldsWhilePaused {
     paused: AtomicBool,
     /// Runs at each refusal, given how many there have been.

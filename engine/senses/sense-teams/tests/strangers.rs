@@ -262,3 +262,41 @@ fn people_with_a_record_are_answered_without_a_lookup() {
         }
     }
 }
+
+#[path = "../../paused-tests.rs"]
+mod paused_tests;
+
+#[test]
+fn a_paused_agent_still_answers_on_teams() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::start();
+    let host = paused_tests::host(dir.path(), "teams", "aad", "aad-user-1");
+    let mut cfg = TeamsConfig::new(APP_ID, "127.0.0.1:0", dir.path().join("staging"));
+    cfg.allow_loopback_http = true;
+    cfg.allowed_tenants = vec!["tenant-1".into()];
+    let sense = TeamsSense::start(
+        cfg,
+        paused_tests::TOKEN,
+        Arc::new(paused_tests::connector(&host)),
+        Arc::new(StaticKeySet::new(vec![key().jwk.clone()])),
+        Arc::new(StaticToken("bot-token".into())),
+        Arc::new(ouro_sense_sdk::NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(paused_tests::WAIT));
+    let url = format!("http://{}/api/messages", sense.local_addr().unwrap());
+    let say = |id: &str, text: &str| {
+        ureq::post(&url)
+            .set("Authorization", &bearer(&fake.url))
+            .send_string(&message(&fake.url, id, text).to_string())
+            .unwrap();
+    };
+    let sent = || {
+        let posts = fake.posts();
+        let bodies: Vec<_> = posts.iter().map(|post| post.body.to_string()).collect();
+        bodies.join("\n")
+    };
+    paused_tests::check(&host, "teams", "19:conv-1@thread.v2", say, sent);
+    sense.stop();
+    host.shutdown();
+}

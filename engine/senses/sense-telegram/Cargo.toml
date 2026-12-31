@@ -29,6 +29,10 @@ ureq = { workspace = true }
 url = "2"
 
 [dev-dependencies]
+# What a pause holds is settled between this sense and the real host. Test-only, as in sense-teams.
+ouro-sense-host.workspace = true
+ouro-core.workspace = true
+ouro-arc.workspace = true
 socket2 = "0.6"
 tempfile.workspace = true
 

@@ -17,9 +17,44 @@ use std::time::Duration;
 
 type CallLog = Arc<Mutex<Vec<(String, Value)>>>;
 
+#[path = "../../paused-tests.rs"]
+mod paused_tests;
 mod received;
 #[path = "../../reset-tests.rs"]
 mod reset_tests;
+
+#[test]
+fn a_paused_agent_still_answers_on_telegram() {
+    let (tg, calls) = start_mock_tg().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let host = paused_tests::host(dir.path(), "telegram", "telegram", "4242");
+    let mut cfg = TelegramConfig::webhook("123:BOTTOKEN", "127.0.0.1:0", "hook");
+    cfg.api_root = format!("http://{tg}");
+    cfg.allow_loopback_http = true;
+    let sense = TelegramSense::start(
+        cfg,
+        paused_tests::TOKEN,
+        Arc::new(paused_tests::connector(&host)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(paused_tests::WAIT));
+    let url = format!("http://{}/webhook", sense.local_addr().unwrap());
+    let say = |id: &str, text: &str| {
+        let id: u64 = id.parse().unwrap();
+        let update = json!({"update_id": id, "message": {
+            "message_id": id, "date": 1_700_000_000, "text": text,
+            "from": {"id": 4242, "is_bot": false}, "chat": {"id": 8888, "type": "private"}}});
+        ureq::post(&url)
+            .set("X-Telegram-Bot-Api-Secret-Token", "hook")
+            .send_string(&update.to_string())
+            .unwrap();
+    };
+    let sent = || format!("{:?}", calls.lock().unwrap());
+    paused_tests::check(&host, "telegram", "8888", say, sent);
+    sense.stop();
+    host.shutdown();
+}
 
 #[test]
 fn resets_leave_telegram_answering() {

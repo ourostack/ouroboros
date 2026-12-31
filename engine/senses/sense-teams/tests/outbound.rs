@@ -1120,7 +1120,7 @@ fn a_stream_needs_its_id_and_waits_while_paused() {
 }
 
 #[test]
-fn typing_sends_keepalives_until_stopped_and_not_while_paused() {
+fn typing_sends_keepalives_until_stopped_even_while_paused() {
     let r = rig(4000);
     let typing = |state| TypingParams {
         meta: HostMeta {
@@ -1145,7 +1145,7 @@ fn typing_sends_keepalives_until_stopped_and_not_while_paused() {
     assert_eq!(r.fake.posts().len(), 2);
     r.handler.pause(true);
     r.handler.typing(typing(TypingState::Start));
-    assert_eq!(r.fake.posts().len(), 2);
+    assert_eq!(r.fake.posts().len(), 3);
 }
 
 #[test]

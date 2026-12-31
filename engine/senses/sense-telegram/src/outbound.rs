@@ -256,7 +256,7 @@ impl TelegramHandler {
         }
         while at.unanswered.is_none() && failed.is_none() {
             let left_to_send = at.words.len() < parts.len() || at.files.len() < p.attachments.len();
-            if left_to_send && self.paused.load(Ordering::SeqCst) {
+            if left_to_send && self.holds(p) {
                 failed = Some(RpcError::new(code::RETRYABLE, "sense is paused"));
                 break;
             }
@@ -285,7 +285,7 @@ impl TelegramHandler {
                     failed = Some(no_time());
                     break;
                 }
-                match self.step(key, &mut at, || self.send_file(place, file)) {
+                match self.step(key, &mut at, || self.send_file(p, place, file)) {
                     Ok(id) => at.files.push(Ok(id)),
                     Err(e) if e.code == code::TERMINAL => at.files.push(Err(e.message)),
                     Err(e) => failed = Some(e),
@@ -382,7 +382,17 @@ impl TelegramHandler {
     }
 
     /// One file as a message of its own: a picture as a photo, anything else as a document.
-    fn send_file(&self, place: Place<'_>, a: &AttachmentRef) -> Result<String, RpcError> {
+    /// Whether a pause keeps `p` from going out now.
+    fn holds(&self, p: &OutboundParams) -> bool {
+        p.waits_for_resume() && self.paused.load(Ordering::SeqCst)
+    }
+
+    fn send_file(
+        &self,
+        p: &OutboundParams,
+        place: Place<'_>,
+        a: &AttachmentRef,
+    ) -> Result<String, RpcError> {
         let bytes = staged_bytes(a)
             .ok_or_else(|| RpcError::new(code::TERMINAL, "the file couldn't be read"))?;
         let mime = media::sniff_mime(&bytes).unwrap_or(&a.mime);
@@ -407,7 +417,7 @@ impl TelegramHandler {
                 Err(e) if e.code == code::TERMINAL => {}
                 sent => return sent,
             }
-            if self.paused.load(Ordering::SeqCst) {
+            if self.holds(p) {
                 return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
             }
         }
@@ -660,7 +670,7 @@ impl SenseHandler for TelegramHandler {
             return Ok(r);
         }
         let opens_new = matches!(p.kind, OutboundKind::Message | OutboundKind::StreamStart);
-        if opens_new && self.paused.load(Ordering::SeqCst) {
+        if opens_new && self.holds(p) {
             return Err(RpcError::paused("sense is paused"));
         }
         match p.kind {
@@ -674,9 +684,6 @@ impl SenseHandler for TelegramHandler {
     fn typing(&self, p: TypingParams) {
         match p.state {
             TypingState::Start => {
-                if self.paused.load(Ordering::SeqCst) {
-                    return;
-                }
                 let now = now_ms();
                 let mut keep = TypingKeepalive::new(self.cfg.typing_refresh_ms);
                 keep.tick(now);
@@ -781,9 +788,6 @@ impl SenseHandler for TelegramHandler {
 
     fn pause(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
-        if paused {
-            lock(&self.typing).clear();
-        }
     }
 
     fn shutdown(&self, _reason: &str) {
@@ -1821,6 +1825,31 @@ mod tests {
             "`a.pdf` arrived. `b.pdf` didn't arrive: sense is paused. Don't send again what arrived."
         );
         assert_eq!(lock(&methods).len(), 1);
+    }
+
+    #[test]
+    fn an_answer_with_files_arrives_whole_during_a_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, methods) = raw(move |mut s, head| {
+            use std::io::Write;
+            request_body(&mut s, &head, 1_024, Duration::ZERO);
+            if head.contains("sendPhoto") {
+                let body = r#"{"ok":false,"error_code":400,"description":"PHOTO_INVALID"}"#;
+                let len = body.len();
+                let head = format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {len}\r\n");
+                let _ = write!(s, "{head}Connection: close\r\n\r\n{body}");
+            } else {
+                accept(&mut s, 41);
+            }
+        });
+        let (h, _) = handler_with(&url, OutboundConfig::default());
+        h.pause(true);
+        let png = b"\x89PNG\r\n\x1a\n picture";
+        let files = [("a.pdf", PDF), ("b.png", png.as_slice())];
+        let key = "out:telegram:telegram:question:1";
+        h.outbound(with_files(&dir, key, "", &files)).unwrap();
+        let sent = ["sendDocument", "sendPhoto", "sendDocument"];
+        assert_eq!(*lock(&methods), sent);
     }
 
     #[test]

@@ -197,9 +197,13 @@ impl Rig {
 
     /// Asks the sense to email `to` and returns whether it reported the send done.
     fn reply(&self, id: u64, to: &str) -> bool {
+        self.send(id, to, &format!("mail-out-{id}"))
+    }
+
+    fn send(&self, id: u64, to: &str, key: &str) -> bool {
         let out = OutboundParams {
             meta: self.host.meta(),
-            idempotency_key: format!("mail-out-{id}"),
+            idempotency_key: key.into(),
             transport: "mail".into(),
             conversation_id: to.into(),
             thread_id: None,
@@ -523,6 +527,17 @@ fn failing_reads_or_sends_in_a_row_turn_health_503_without_their_error_text() {
     let report = sent.json();
     assert!(report["consecutive_send_failures"] == 0);
     assert!(report["last_success_ms"].as_u64().is_some());
+    rig.stop();
+}
+
+/// A paused agent still answers whoever mails it, and mail it starts itself waits.
+#[test]
+fn a_paused_agent_answers_mail_and_starts_none() {
+    let rig = start(true);
+    let paused = json!({"paused": true});
+    assert!(rig.host.push(method::PAUSE, &paused, None));
+    assert!(!rig.send(1, FRIEND, "tool:send_message:1"));
+    assert!(rig.send(2, FRIEND, "out:mail:mail:question:1"));
     rig.stop();
 }
 
