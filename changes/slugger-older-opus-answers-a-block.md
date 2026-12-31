@@ -1,0 +1,3 @@
+When a Claude model's safety checks block a turn, an older Claude model now gets the same request once, as Anthropic's docs suggest, and the answer says which model gave it. Before, the turn simply stopped, even when the work was harmless.
+
+Nothing is reworded or left out, tools that already ran don't run again, and the older model finishes that turn. The next message goes to the agent's own model as usual. If the older model is blocked too, or the block is of a kind the docs say another model shouldn't answer, the turn stops and the person is told, as before. It works in chats, jobs and sub-agents, on GitHub Copilot and Anthropic, with nothing to set up.

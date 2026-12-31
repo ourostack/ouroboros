@@ -219,6 +219,7 @@ pub(crate) fn is_about_the_request(error: &ModelError) -> bool {
     matches!(
         error,
         ModelError::Refused(_)
+            | ModelError::RefusedForNow { .. }
             | ModelError::ContextOverflow(_)
             | ModelError::InvalidRequest(_)
             | ModelError::Cancelled

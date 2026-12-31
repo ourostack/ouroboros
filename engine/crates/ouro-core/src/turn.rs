@@ -5900,6 +5900,10 @@ fn drive(
     let mut ran_tool = dctx.prior_tool_effect;
     let mut empty_retried = false;
     let mut emitted_prior_step = false;
+    // Once the model is blocked, who answers the rest of the turn, and where its readers were told.
+    let mut fallback: Option<(crate::exec::ModelFallback, String)> = None;
+    let mut fallback_answered = false;
+    let mut labelled = std::collections::HashSet::new();
     // How long the person this turn answers (`cfg.waiting`) has waited.
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
@@ -5972,6 +5976,7 @@ fn drive(
         request.max_tokens = cfg.max_tokens;
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
+        request.fallback = fallback.as_ref().map(|(to, _)| to.clone());
 
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
@@ -5994,11 +5999,27 @@ fn drive(
         let stream = match sent {
             Ok(stream) => stream,
             Err(err @ ModelError::Refused(_)) => return Err(err.into()),
+            Err(ModelError::RefusedForNow {
+                category,
+                fallback: to,
+            }) => {
+                take_over(deps, cfg, &mut fallback, category, to)?;
+                continue;
+            }
             Err(err) => {
                 if let Some(fence) = dctx.ownership_fence
                     && fence.is_lost()
                 {
                     return Err(fence.lost_error());
+                }
+                // The older model can't be asked after all, so what stands is the block.
+                if let (Some((_, category)), false) = (&fallback, fallback_answered)
+                    && matches!(
+                        err,
+                        ModelError::UnsupportedModel(_) | ModelError::InvalidRequest(_)
+                    )
+                {
+                    return Err(ModelError::Refused(category.clone()).into());
                 }
                 return Err(err.into());
             }
@@ -6046,7 +6067,9 @@ fn drive(
                 if checking && resp.is_ok() && (continuing || !crate::is_silent_reply(&pending)) {
                     emit(without_restart(so_far.as_deref(), &pending));
                 }
-                if resp.is_ok() && emitted_this_step {
+                if emitted_this_step
+                    && matches!(resp, Ok(_) | Err(ModelError::RefusedForNow { .. }))
+                {
                     emitted_prior_step = true;
                 }
                 resp
@@ -6056,6 +6079,14 @@ fn drive(
         let mut response = match response_res {
             Ok(resp) => resp,
             Err(err @ ModelError::Refused(_)) => return Err(err.into()),
+            // Whatever it had begun to say is dropped with it.
+            Err(ModelError::RefusedForNow {
+                category,
+                fallback: to,
+            }) => {
+                take_over(deps, cfg, &mut fallback, category, to)?;
+                continue;
+            }
             Err(err) => {
                 if let Some(fence) = dctx.ownership_fence
                     && fence.is_lost()
@@ -6069,6 +6100,7 @@ fn drive(
             fence.verify_still_owner()?;
         }
         usage.add(&response.usage);
+        fallback_answered = fallback.is_some();
         deps.telemetry.emit(
             event(deps, cfg, "model_step", Level::Debug)
                 .attr("step", breaker.steps())
@@ -6105,6 +6137,9 @@ fn drive(
                 "rest",
                 serde_json::json!({"reason":"NO_REPLY"}),
             ));
+        }
+        if let Some((to, _)) = &fallback {
+            label_sends(&mut message, &to.label(), &mut labelled);
         }
         let calls = message_tool_calls(&message).unwrap_or_default();
         if calls.is_empty() {
@@ -6180,6 +6215,19 @@ fn drive(
                     dctx.ownership_fence,
                 )?;
                 continue;
+            }
+            let mut text = text;
+            if let Some((to, _)) = &fallback
+                && !wrote
+                && !crate::is_silent_reply(&text)
+                && !(so_far.is_none() && text.trim().is_empty())
+            {
+                let label = format!("\n\n{}", to.label());
+                if let Some(cb) = dctx.observer.on_delta.as_deref_mut() {
+                    cb(&label);
+                }
+                message.content.push(ContentBlock::text(label.clone()));
+                text += &label;
             }
             history.push(message);
             commit_step(
@@ -6293,6 +6341,52 @@ fn drive(
                 return Ok(TurnOutcome::Cancelled);
             }
             Step::OwnershipLost(err) => return Err(err),
+        }
+    }
+}
+
+/// Hands the rest of a turn whose model was blocked to `to`, once: a second refusal stands.
+fn take_over(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    fallback: &mut Option<(crate::exec::ModelFallback, String)>,
+    category: String,
+    to: crate::exec::ModelFallback,
+) -> Result<(), TurnError> {
+    if fallback.is_some() {
+        return Err(ModelError::Refused(category).into());
+    }
+    deps.telemetry.emit(
+        event(deps, cfg, "refusal_fallback", Level::Warn)
+            .attr("from", to.from.as_str())
+            .attr("to", to.to.as_str())
+            .attr("category", category.as_str()),
+    );
+    *fallback = Some((to, category));
+    Ok(())
+}
+
+/// Adds `label` to the first message `message` sends to each chat.
+fn label_sends(
+    message: &mut Message,
+    label: &str,
+    labelled: &mut std::collections::HashSet<String>,
+) {
+    for block in &mut message.content {
+        let ContentBlock::ToolUse { name, input, .. } = block else {
+            continue;
+        };
+        let Some(sent) = input.as_object_mut().filter(|_| name == "send_message") else {
+            continue;
+        };
+        let to = format!("{:?}{:?}", sent.get("sense"), sent.get("conversation_id"));
+        if labelled.insert(to) {
+            let said = sent
+                .get("text")
+                .and_then(|t| t.as_str())
+                .unwrap_or_default();
+            let said = format!("{said}\n\n{label}");
+            sent.insert("text".into(), said.trim_start().into());
         }
     }
 }
