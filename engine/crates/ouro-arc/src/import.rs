@@ -540,14 +540,7 @@ pub fn import_v1_arc(bundle_dir: &Path, store: &ArcStore) -> Result<ImportReceip
     };
 
     let body = serde_json::to_value(&receipt)?;
-    store.transaction(|tx| {
-        tx.conn().execute(
-            "INSERT INTO migration_receipts (name, body) VALUES (?1, ?2) \
-             ON CONFLICT(name) DO UPDATE SET body = excluded.body",
-            params![RECEIPT_NAME, serde_json::to_string(&body)?],
-        )?;
-        Ok(())
-    })?;
+    store.put_migration_receipt(RECEIPT_NAME, &body)?;
     write_engine_marker(bundle_dir, &body)?;
     Ok(receipt)
 }
