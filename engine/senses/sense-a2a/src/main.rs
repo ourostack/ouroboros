@@ -1030,6 +1030,9 @@ fn run() -> Result<(), String> {
     }
     let mut cfg = A2AConfig::new(&agent_name, &listen, "");
     cfg.staging_dir = state_dir.as_ref().map(|dir| dir.join("senses/a2a-staging"));
+    cfg.outbound_receipts_file = state_dir
+        .as_ref()
+        .map(|dir| dir.join("senses/a2a/outbound-receipts.json"));
     cfg.public_url = a.public_url;
     cfg.peers = peers;
     // Named even before it exists: `ouro a2a onboard` may write it while this runs.
