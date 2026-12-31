@@ -616,8 +616,13 @@ impl MemoryTools {
         Ok(self.redacted_json(&payload))
     }
 
-    /// The card rows that open asks other than `id` have.
+    /// The card rows that open asks other than `id` have, with or without a go for them.
     fn taken_rows(&self, id: &str) -> Result<HashSet<String>, String> {
+        self.others_rows(id, false)
+    }
+
+    /// The card rows that open asks other than `id` have. `going` keeps only those with a go now.
+    fn others_rows(&self, id: &str, going: bool) -> Result<HashSet<String>, String> {
         let asks = self.store.list(KIND_OBLIGATIONS);
         let mut taken = HashSet::new();
         for ask in asks.map_err(|e| e.to_string())? {
@@ -629,6 +634,9 @@ impl MemoryTools {
             let agreed = ask::agreed(&ask.body);
             let steps = ask.body["steps"].as_array().map_or(&[][..], Vec::as_slice);
             for step in steps.iter().filter(|s| s["done"].is_null()) {
+                if going && !step["step"].as_str().is_some_and(&agreed) {
+                    continue;
+                }
                 taken.extend(match (step["keptBy"].as_str(), step["step"].as_str()) {
                     (Some(row), _) => Some(row.to_string()),
                     // An idea has no row yet, and one word has none until it's linked.

@@ -515,13 +515,14 @@ impl Cards {
 
     /// What to correct on the cards after a decision, when their notice says a person asked for a part
     /// that has no go now, or has one again. Whoever works from the card doesn't see the decision.
-    /// `before` says which parts could be worked on until now.
+    /// `before` says which parts could be worked on until now, and `going` has the rows that another
+    /// open ask has a go for.
     pub(crate) fn changed(
         &mut self,
         root: &Path,
         body: &Value,
         before: &dyn Fn(&str) -> bool,
-        taken: &HashSet<String>,
+        going: &HashSet<String>,
     ) -> Vec<String> {
         let agreed = agreed(body);
         let mut notes = Vec::new();
@@ -546,10 +547,10 @@ impl Cards {
                     "{} has a go. If its card says otherwise, correct that through Desk",
                     row.id
                 )
-            } else if taken.contains(&row.id) {
+            } else if going.contains(&row.id) {
                 format!(
-                    "This ask has no go for {} now, but another open ask has that row too. Say on \
-                     its card, through Desk, which of them it is for",
+                    "This ask has no go for {} now, but another open ask has a go for that \
+                     row. Say on its card, through Desk, which of them it is for",
                     row.id
                 )
             } else {

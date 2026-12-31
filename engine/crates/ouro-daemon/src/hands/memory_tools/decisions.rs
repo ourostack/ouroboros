@@ -380,7 +380,7 @@ impl MemoryTools {
             &self.bundle_root,
             &body,
             &before,
-            &self.taken_rows(&record.id)?,
+            &self.others_rows(&record.id, true)?,
         ));
         self.store
             .cas_update(kind, &record.id, record.generation, &body)

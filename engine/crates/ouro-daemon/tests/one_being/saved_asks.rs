@@ -1692,6 +1692,77 @@ fn a_withdrawn_go_says_its_card_still_shows_one() {
 }
 
 #[test]
+fn a_shared_row_is_on_hold_once_no_open_ask_has_a_go_for_it() {
+    let on_hold = "still says a person asked for trips/boat#publish";
+    let shared = "another open ask has a go for that row";
+    for other in ["stopped", "later", "question", "idea"] {
+        let c = Chat::new();
+        card(&c, "trips/boat", &[("publish", "pending")]);
+        let path = "desk/trips/boat/task.md";
+        let file = c.daemon.bundle().root().join(path);
+        c.nora("go", "Publish it.");
+        let first = c
+            .track(
+                json!({"action":"open","friend":"Nora","words":"Publish it.","state":"go",
+                "owners":["Nora"],"steps":["publish"],"covers":["publish"],"kept_by":"trips/boat"}),
+            )
+            .unwrap();
+        let update = &first["card_updates"][0]["input"]["body_append"];
+        let text = std::fs::read_to_string(&file).unwrap();
+        let text = format!("{text}\n{}\n", update.as_str().unwrap());
+        write(c.daemon.bundle().root(), path, &text);
+
+        c.nora("second", "Put the page up.");
+        let mut open = json!({"action":"open","friend":"Nora","words":"Put the page up.",
+            "owners":["Nora"],"steps":["put the page up"]});
+        if other != "idea" {
+            open["state"] = json!("go");
+            open["covers"] = json!(["put the page up"]);
+        }
+        let second = c.track(open).unwrap();
+        c.track(json!({"action":"link","id":second["id"],"step_number":1,
+            "kept_by":"trips/boat#publish"}))
+            .unwrap();
+        let decide = |ask: &Value, key: &str, words: &str, state: &str| {
+            c.nora(key, words);
+            let mut input = json!({"action":"decide","id":ask["id"],"state":state,"words":words});
+            if state == "go" {
+                input["covers"] = json!(["put the page up"]);
+            }
+            c.track(input).unwrap()
+        };
+        let says = |reply: &Value, wanted: &str, other_one: &str| {
+            let next = reply["next"].as_str().unwrap();
+            assert!(next.contains(wanted), "{other}: {reply}");
+            assert!(!next.contains(other_one), "{other}: {reply}");
+        };
+        if other == "question" {
+            let held = c.track(
+                json!({"action":"decide","id":second["id"],"needs":[{"question":"Which day?",
+                "of":"Nora","by":"2026-12-21","if_no_answer":"wait"}]}),
+            );
+            says(&held.unwrap(), shared, on_hold);
+        } else if other != "idea" {
+            let held = decide(&second, "hold", "Hold the page.", other);
+            says(&held, shared, on_hold);
+        }
+
+        let stopped = decide(&first, "stop", "Stop publishing.", "stopped");
+        says(&stopped, on_hold, shared);
+
+        let again = if other == "question" {
+            c.track(json!({"action":"decide","id":second["id"],"needs":[]}))
+                .unwrap()
+        } else {
+            decide(&second, "again", "Put it up now.", "go")
+        };
+        assert_eq!(again["card_updates"], json!([]), "{other}: {again}");
+        let still = decide(&first, "still", "Still no for the first one.", "stopped");
+        says(&still, shared, on_hold);
+    }
+}
+
+#[test]
 fn an_idle_card_is_shown_while_any_agreed_step_uses_it_and_not_for_parked_ones() {
     let idle = "trips/van (last update unknown)";
     let c = Chat::new();
