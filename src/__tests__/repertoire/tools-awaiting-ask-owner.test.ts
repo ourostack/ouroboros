@@ -96,7 +96,7 @@ describe("resolve_await ask_owner", () => {
   it("declares ask_owner with a question and two to four choices, and says when to use it", () => {
     const fn = resolveAwaitDef.tool.function
     const props = (fn.parameters as any).properties
-    expect(props.verdict.enum).toEqual(["yes", "no", "ask_owner"])
+    expect(props.verdict.enum).toEqual(["yes", "no", "ask_owner", "correction"])
     expect(props.question.type).toBe("string")
     expect(props.choices).toMatchObject({ type: "array", items: { type: "string" }, minItems: 2, maxItems: 4 })
     expect((fn.parameters as any).required).toEqual(["name", "verdict", "observation"])
@@ -436,7 +436,7 @@ describe("resolve_await ask_owner", () => {
     await fileAwaitDef.handler({ name: "chef", condition: "c", cadence: "30m", alert: "telegram" }, ownerCtx)
     expect(parse(await resolveAwaitDef.handler({ name: "chef", verdict: "no", observation: "still stalled" }, ownerCtx))).toEqual({ verdict: "no", recorded: true })
     expect(fs.existsSync(path.join(agentRoot, "awaiting", "chef.md"))).toBe(true)
-    expect(parse(await resolveAwaitDef.handler({ name: "chef", verdict: "maybe", observation: "x" }, ownerCtx)).error).toMatch(/"yes", "no", or "ask_owner"/u)
+    expect(parse(await resolveAwaitDef.handler({ name: "chef", verdict: "maybe", observation: "x" }, ownerCtx)).error).toMatch(/"yes", "no", "ask_owner", or "correction"/u)
     expect(notifyOwner).not.toHaveBeenCalled()
   })
 
