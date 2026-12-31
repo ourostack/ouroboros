@@ -51,8 +51,6 @@ pub(crate) struct KernelInfo {
     /// The start time as the kernel keeps it: seconds, then microseconds.
     pub start: [u8; 16],
     pub zombie: bool,
-    pub parent: u32,
-    pub group: u32,
 }
 
 /// Asks the kernel what `ps` asks it, so it needs no new process and answers for every user's
@@ -62,8 +60,6 @@ pub(crate) fn kernel_info(pid: u32) -> std::io::Result<Option<KernelInfo>> {
     /// `struct kinfo_proc` (<sys/sysctl.h>), which starts with the start time.
     const SIZE: usize = 648;
     const STATE: usize = 36;
-    const PARENT: usize = 560;
-    const GROUP: usize = 564;
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return Ok(None);
     };
@@ -86,14 +82,11 @@ pub(crate) fn kernel_info(pid: u32) -> std::io::Result<Option<KernelInfo>> {
     if asked != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let number = |at: usize| found[at..].first_chunk().map(|b| u32::from_ne_bytes(*b));
-    match (len, found.first_chunk(), number(PARENT), number(GROUP)) {
+    match (len, found.first_chunk()) {
         (0, ..) => Ok(None),
-        (SIZE, Some(start), Some(parent), Some(group)) => Ok(Some(KernelInfo {
+        (SIZE, Some(start)) => Ok(Some(KernelInfo {
             start: *start,
             zombie: u32::from(found[STATE]) == libc::SZOMB,
-            parent,
-            group,
         })),
         _ => Err(std::io::ErrorKind::InvalidData.into()),
     }
