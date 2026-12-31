@@ -591,6 +591,8 @@ mod tests {
         std::fs::remove_file(agent.join(".ouro-cli/imsg/reads-from")).unwrap();
         let offered = read_chat(&agent, &json!([]), true, false).unwrap();
         assert!(offered.line.ok && offered.lacking);
+        let offer = offered.offer.unwrap();
+        assert!(offer.contains("connect-messages --from "), "{offer}");
         let says = offered.line.says;
         assert!(says.contains("connect-messages --from "), "{says}");
         assert!(!says.contains("newest message"), "{says}");
