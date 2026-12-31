@@ -283,8 +283,10 @@ pub(super) fn report_with(
         })).collect::<Vec<_>>()});
         if let Some((_, client)) = crate::live_client_for(daemon.bundle().root()) {
             let word = agent_word(daemon.bundle().root());
-            checking("that each sense answers", &data);
-            probe_senses(&mut data, &word, |id| client.ask_sense(id, "probe"));
+            probe_senses(&mut data, &word, |id, so_far| {
+                checking(&format!("that its {id} sense answers"), so_far);
+                client.ask_sense(id, "probe")
+            });
         }
     }
     let here = ouro_core::turn::read_local_machine_id();
@@ -832,7 +834,7 @@ fn login_line(retained: bool) -> Line {
 /// [`probe_senses`] for one sense alone.
 pub(crate) fn probe_sense(data: &mut Value, bundle_root: &std::path::Path, sense: &str) {
     if let Some((_, client)) = crate::live_client_for(bundle_root) {
-        probe_senses(data, &agent_word(bundle_root), |id| match id == sense {
+        probe_senses(data, &agent_word(bundle_root), |id, _| match id == sense {
             true => client.ask_sense(id, "probe"),
             false => Err("not asked for".into()),
         });
@@ -842,14 +844,22 @@ pub(crate) fn probe_sense(data: &mut Value, bundle_root: &std::path::Path, sense
 /// Asks each green sense for its live round trip (`sense.probe`; a Teams bot credential
 /// refresh, for one) and adds the answer to its line; one that fails turns it red. A sense with
 /// no round trip keeps its line as it was. `word` is the name `ouro --agent` takes for this agent,
-/// which a sense doesn't know: its fix has `--agent <agent>` where the name goes.
-fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Value, String>) {
-    let Some(senses) = data["senses"].as_array_mut() else {
-        return;
-    };
-    let mut failed = false;
+/// which a sense doesn't know: its fix has `--agent <agent>` where the name goes. `probe` also
+/// gets the report so far, the senses asked before it included: it may be the last thing that runs.
+fn probe_senses(
+    data: &mut Value,
+    word: &str,
+    probe: impl Fn(&str, &Value) -> Result<Value, String>,
+) {
+    let count = data["senses"].as_array().map_or(0, Vec::len);
+    // A line shows one problem. Another it was red for before has not cleared until it is green.
+    for i in 0..count {
+        if data["senses"][i]["ok"] == false {
+            data["senses"][i]["unread"] = json!(true);
+        }
+    }
     // One whose replies go missing or come slowly is asked too: what it answers may be why.
-    let asked = |s: &&mut Value| {
+    let asked = |s: &Value| {
         s["ok"] == true
             || matches!(
                 s["code"].as_str(),
@@ -861,12 +871,16 @@ fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Val
                 )
             )
     };
-    let here = |s: &&mut Value| s["runs_on"].is_null();
-    for s in senses.iter_mut().filter(here).filter(asked) {
+    for i in 0..count {
+        let s = &data["senses"][i];
+        if !s["runs_on"].is_null() || !asked(s) {
+            continue;
+        }
         // A daemon too old to know `sense.probe`, or one that stopped, can't be asked.
-        let Ok(answer) = probe(&text(&s["sense"])) else {
+        let Ok(answer) = probe(&text(&s["sense"]), data) else {
             continue;
         };
+        let s = &mut data["senses"][i];
         if let Some(says) = answer["says"].as_str() {
             s["tried"] = json!(true);
             if s["ok"] == false {
@@ -876,7 +890,6 @@ fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Val
         } else if answer["has_none"] == json!(true) {
             s["has_no_test"] = json!(true);
         } else if answer["ok"] == json!(false) {
-            failed = true;
             // A sense that knows the repair ends its error with `Fix: ` and what to do.
             let error = text(&answer["error"]);
             let (error, fix) = error.split_once(" Fix: ").unwrap_or((
@@ -890,15 +903,10 @@ fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Val
             }
             s["actor"] = json!("agent-runnable");
             s["ok"] = json!(false);
+            s["unread"] = json!(true);
             s["incoming"] = Value::Null;
+            data["ok"] = json!(false);
         }
-    }
-    // A line shows one problem. Another it was red for before has not cleared until it is green.
-    for s in senses.iter_mut().filter(|s| s["ok"] == false) {
-        s["unread"] = json!(true);
-    }
-    if failed {
-        data["ok"] = json!(false);
     }
 }
 
@@ -5939,7 +5947,12 @@ for line in sys.stdin:
             {"sense": "sms", "ok": false, "says": "disconnected"},
             {"sense": "phone", "ok": true, "says": "connected"},
         ]);
-        probe_senses(&mut d, &shell_word("my agent"), |id| match id {
+        let failed = |so_far: &Value, i: usize| {
+            so_far["ok"] == false && so_far["senses"][i]["code"] == "sense_probe_failed"
+        };
+        probe_senses(&mut d, &shell_word("my agent"), |id, so_far| match id {
+            // Time can run out while voice is asked, so a2a's failure is in what is said by then.
+            "voice" if !failed(so_far, 2) => panic!("a2a's failure isn't said yet: {so_far}"),
             "teams" => Ok(json!({"ok": true, "says": "bot credential refreshed OK"})),
             "mail" => Ok(json!({"ok": true, "says": null})),
             "voice" => Err("404 from an older daemon".into()),
@@ -5990,7 +6003,7 @@ for line in sys.stdin:
         );
         assert_eq!(report[0].to_json()["unproven"], true);
 
-        probe_senses(&mut d, "sample", |_| {
+        probe_senses(&mut d, "sample", |_, _| {
             Ok(json!({"ok":false,"error":"read failed"}))
         });
         assert!(render("sample", &lines(&d))[1].contains("red    its live round trip failed"));
@@ -6098,7 +6111,7 @@ for line in sys.stdin:
         };
         let mut d = data();
         d["senses"] = json!([red("imessage"), red("teams")]);
-        probe_senses(&mut d, "'my agent'", |id| match id {
+        probe_senses(&mut d, "'my agent'", |id, _| match id {
             "imessage" => Ok(
                 json!({"ok": false, "error": "iMessage is signed out on bot. Fix: sign in there"}),
             ),
