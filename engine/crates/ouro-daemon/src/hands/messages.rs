@@ -17,7 +17,7 @@
 use crate::Daemon;
 use crate::hands::carry_on::{self, Asker, Looked};
 use crate::hands::tools::CopiesSlot;
-use crate::heart::copies::{Copies, For, NO_ANSWER, NO_FILES};
+use crate::heart::copies::{Copies, For, NO_ANSWER, NO_FILES, Unanswered};
 use crate::heart::launchd::{Runner, Service, system};
 use crate::heart::monitors::watch_look;
 use crate::installation::NO_KVM;
@@ -68,7 +68,7 @@ mod door {
         Err(format!("`{login}`'s Messages can only be read on a Mac"))
     }
 }
-use places::{Page, Reader, Short, Why};
+use places::{FromMac, Page, Reader, Short, Sources, Used, Why};
 pub use places::{can_ask_here, offered, unanswered};
 
 const LABEL: &str = "bot.ouro.imsg";
@@ -119,6 +119,10 @@ const HEARING: Duration = Duration::from_secs(540);
 
 /// The field of a call to another Mac that tells one question from the next.
 const QUESTION: &str = "question";
+/// The field of a call to another Mac that asks only whether its answer to [`QUESTION`] may still
+/// be given. [`STILL_LET`] is its yes.
+const MAY_GIVE: &str = "may_give";
+const STILL_LET: &str = "that answer may still be given";
 /// How long to leave a Mac that missed a call before it is asked again.
 // 5 s: Claude 12-28, one known to be quiet is refused at once, so this keeps that from spinning; judgment
 const MISSED: Duration = Duration::from_secs(5);
@@ -996,6 +1000,7 @@ impl MessagesTools {
         input: &Value,
         ctx: &ToolContext,
         cancel: &CancelToken,
+        used: &Used,
     ) -> Result<(String, String), String> {
         let from = &ctx.session_id;
         let open = format!("{from} {}", what_is_asked(&self.home, input, FOR_HERE));
@@ -1014,22 +1019,86 @@ impl MessagesTools {
                 Ok(said) => break Ok(said),
                 Err(there) => there,
             };
-            told.retain(|_, why| who_read(why).is_empty());
+            told.retain(|_, why| !why.contains(&format!(" said: {STILL_READING}")));
             let now_ms = self.clock.now_ms();
             match reading.hear(&there, now_ms) {
                 _ if cancel.is_cancelled() => break Err(there),
                 Next::Ask => {}
                 Next::Wait => std::thread::sleep(MISSED),
-                Next::GiveUp => break Err(reading.with_the_lost(there, now_ms)),
+                Next::GiveUp => break Err(there),
             }
         };
-        if let Err(why) = &there
-            && !why.is_empty()
-            && (!reading.lost.is_empty() || missed(why, ""))
-        {
-            given_up_on().insert(open, question);
+        let now_ms = self.clock.now_ms();
+        let took_from = |id: &str, name: &str| FromMac {
+            id: id.into(),
+            name: name.into(),
+            question: question.clone(),
+            at_ms: now_ms,
+        };
+        let mut used = used.lock().unwrap_or_else(PoisonError::into_inner);
+        match there {
+            Ok(((id, on), said)) => {
+                used.macs.push(took_from(&id, &on));
+                Ok((on, said))
+            }
+            Err(there) => {
+                // One that asks which chat is meant names its chats.
+                for u in there.iter().filter(|u| u.said && u.why.contains(CHOOSE)) {
+                    let from = u.machine.iter().map(|id| took_from(id, &u.name));
+                    used.macs.extend(from);
+                }
+                if !reading.lost.is_empty() || any_missed(&there) {
+                    given_up_on().insert(open, question.clone());
+                }
+                let why: Vec<_> = there.into_iter().map(|u| u.why).collect();
+                Err(reading.with_the_lost(why.join("; "), now_ms))
+            }
         }
-        there
+    }
+
+    /// Why what came from `kept` may not be given now, if so, and whether that may change without
+    /// another read. What another Mac said since `asked_ms`, this ask, was checked as it came.
+    fn may_give(
+        &self,
+        kept: &Sources,
+        asked_ms: u64,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<(), (String, bool)> {
+        for mac in kept.macs.iter().filter(|mac| mac.at_ms < asked_ms) {
+            let Some(copies) = self.copies.get() else {
+                return Err(("this Mac no longer knows your others".into(), false));
+            };
+            let input = json!({QUESTION: mac.question, MAY_GIVE: true});
+            let (to, from) = ((&*mac.id, &*mac.name), &ctx.session_id);
+            match copies.ask_there(For::ReadChat, to, "", from, ctx.trust, &input, cancel) {
+                Ok(said) if said == STILL_LET => {}
+                Ok(_) => {
+                    let why = format!(
+                        "{}'s Ouro is too old to say whether its answer may still be given; update it there",
+                        mac.name
+                    );
+                    return Err((why, false));
+                }
+                Err(e) => return Err((e.why, !e.said)),
+            }
+        }
+        // Last, since the other Macs take a while to answer.
+        let shut = kept.readers.iter().find_map(|r| self.still_lets(r).err());
+        shut.map_or(Ok(()), |why| Err((why, false)))
+    }
+
+    /// Whether the answer this Mac gave another to `question` may still be given there.
+    fn may_still_give(&self, question: &str) -> ToolOutcome {
+        let Some(answer) = carry_on::given_to(question) else {
+            return ToolOutcome::error("its answer is no longer kept");
+        };
+        let kept = Kept::unpacked(answer.unwrap_or_else(|why| why));
+        let mut readers = kept.from.readers.iter();
+        match readers.find_map(|r| self.still_lets(r).err()) {
+            Some(why) => ToolOutcome::error(why),
+            None => ToolOutcome::ok(STILL_LET),
+        }
     }
 
     /// What `on`, another Mac, `said` to `input`, for the agent.
@@ -1092,14 +1161,19 @@ impl ToolExecutor for MessagesTools {
             return ToolOutcome::error(why);
         }
         let far = for_another(call, ctx);
+        if far && call.input[MAY_GIVE] == true {
+            return self.may_still_give(text(&call.input, QUESTION).unwrap_or_default());
+        }
+        let asked_ms = self.clock.now_ms();
         let asker = match text(&call.input, QUESTION) {
             Some(question) if far => Asker::Far(question),
             _ => Asker::Session(&ctx.session_id),
         };
         let whose = if far { "for another Mac" } else { FOR_HERE };
         let (tools, asks, by) = (self.clone(), call.clone(), ctx.clone());
+        let asked = what_is_asked(&self.home, &call.input, whose);
         let looked = carry_on::look(
-            &what_is_asked(&self.home, &call.input, whose),
+            &asked,
             asker,
             (&*self.clock, if far { FAR_WAIT } else { FIRST_WAIT }),
             cancel,
@@ -1118,11 +1192,20 @@ impl ToolExecutor for MessagesTools {
             Looked::Done(answer, age) => {
                 let failed = answer.is_err();
                 let kept = Kept::unpacked(answer.unwrap_or_else(|why| why));
-                // Its answer may have waited here since another login stopped letting this one in.
-                if let Some(why) = (kept.from.iter()).find_map(|r| self.still_lets(r).err()) {
-                    return ToolOutcome::error(format!(
-                        "{why}, so what was read there isn't given. Ask again to read the other places."
-                    ));
+                // It may have waited here since a login, here or there, stopped letting this one in.
+                match self.may_give(&kept.from, asked_ms, ctx, cancel) {
+                    Ok(()) => {}
+                    Err((why, true)) => {
+                        carry_on::keep_for(&asked, &ctx.session_id);
+                        return ToolOutcome::error(format!(
+                            "The read has finished, but {why}, and it has to say that its answer may still be given. The answer is kept for a few minutes: ask again with the same input."
+                        ));
+                    }
+                    Err((why, false)) => {
+                        return ToolOutcome::error(format!(
+                            "{why}, so what was read there isn't given. Ask again to read afresh."
+                        ));
+                    }
                 }
                 let said = aged(kept.said, age);
                 return match failed {
@@ -1161,11 +1244,11 @@ impl ToolExecutor for MessagesTools {
     }
 }
 
-/// What a read came to, kept with the other logins' readers it came from.
+/// What a read came to, kept with whose leave it needs.
 #[derive(Serialize, Deserialize)]
 struct Kept {
     said: String,
-    from: Vec<Reader>,
+    from: Sources,
 }
 
 impl Kept {
@@ -1178,7 +1261,7 @@ impl Kept {
     fn unpacked(kept: String) -> Self {
         serde_json::from_str(&kept).unwrap_or(Self {
             said: kept,
-            from: Vec::new(),
+            from: Sources::default(),
         })
     }
 }
@@ -1218,37 +1301,43 @@ fn question(open: &str) -> String {
     before.unwrap_or_else(|| random_hex(&OsRng, 8))
 }
 
-/// Whether `on`, or with no name any Mac, missed a call, by `there`, why none had an answer.
-/// It may read on meanwhile.
-fn missed(there: &str, on: &str) -> bool {
-    if on.is_empty() {
-        return (there.contains(NO_ANSWER) || !there.contains(" said: "))
-            && !there.contains(NO_FILES);
-    }
-    let answered = [
-        format!("{on} said: "),
-        format!("{on} couldn't be asked ({NO_FILES}"),
-    ];
-    let mut each = there.split("; ");
-    !each.any(|why| answered.iter().any(|a| why.starts_with(a)))
+/// Whether `u` has answered, so asking it again would read all over.
+fn is_done(u: &Unanswered) -> bool {
+    u.said || u.why.contains(NO_FILES)
 }
 
-/// The Macs that say in `there`, why no Mac had an answer, that they still read.
-fn who_read(there: &str) -> Vec<String> {
-    let said = format!(" said: {STILL_READING}");
-    there
-        .match_indices(&said)
-        .filter_map(|(at, _)| there[..at].rsplit("; ").next())
-        .map(String::from)
-        .collect()
+/// Whether the Mac with the id `on` missed a call, by `there`, why none had an answer. It may
+/// read on meanwhile.
+fn missed(there: &[Unanswered], on: &str) -> bool {
+    let mut its = there.iter().filter(|u| u.machine.as_deref() == Some(on));
+    !its.any(is_done)
 }
 
-/// The other Macs that said they still read what was asked, and when each last did.
+/// Whether any Mac did, or none could be asked.
+fn any_missed(there: &[Unanswered]) -> bool {
+    let silent = |u: &Unanswered| !u.said && u.why.contains(NO_ANSWER);
+    !there.is_empty()
+        && !there.iter().any(|u| !u.said && is_done(u))
+        && (there.iter().any(silent) || !there.iter().any(|u| u.said))
+}
+
+/// The Macs that say in `there` that they still read, by id, with their names.
+fn who_read(there: &[Unanswered]) -> BTreeMap<String, String> {
+    let reads = |u: &&Unanswered| {
+        let said = format!("{} said: {STILL_READING}", u.name);
+        u.said && u.why.starts_with(&said)
+    };
+    let of = |u: &Unanswered| Some((u.machine.clone()?, u.name.clone()));
+    there.iter().filter(reads).filter_map(of).collect()
+}
+
+/// The other Macs that said they still read what was asked, by id since two can have one name,
+/// each with its name and when it last said so.
 #[derive(Default)]
 struct Reading {
-    now: BTreeMap<String, u64>,
+    now: BTreeMap<String, (String, u64)>,
     /// Those not heard from for as long as they keep an answer.
-    lost: BTreeMap<String, u64>,
+    lost: BTreeMap<String, (String, u64)>,
 }
 
 /// What to do about the other Macs once each was asked.
@@ -1262,22 +1351,22 @@ enum Next {
 
 impl Reading {
     /// Takes in `there`, why no Mac had an answer. Each is waited for on its own.
-    fn hear(&mut self, there: &str, now_ms: u64) -> Next {
+    fn hear(&mut self, there: &[Unanswered], now_ms: u64) -> Next {
         let read = who_read(there);
-        for on in &read {
-            self.now.insert(on.clone(), now_ms);
+        for (on, name) in &read {
+            self.now.insert(on.clone(), (name.clone(), now_ms));
             self.lost.remove(on);
         }
         self.now
-            .retain(|on, _| read.contains(on) || missed(there, on));
+            .retain(|on, _| read.contains_key(on) || missed(there, on));
         self.lost.retain(|on, _| missed(there, on));
         let kept = |at: u64| Duration::from_millis(now_ms.saturating_sub(at)) < carry_on::KEPT;
-        for (on, at) in &self.now {
-            if !kept(*at) {
-                self.lost.insert(on.clone(), *at);
+        for (on, last) in &self.now {
+            if !kept(last.1) {
+                self.lost.insert(on.clone(), last.clone());
             }
         }
-        self.now.retain(|_, at| kept(*at));
+        self.now.retain(|_, (_, at)| kept(*at));
         match (read.is_empty(), self.now.is_empty()) {
             (false, _) => Next::Ask,
             (true, false) => Next::Wait,
@@ -1286,7 +1375,7 @@ impl Reading {
     }
 
     fn with_the_lost(&self, mut there: String, now_ms: u64) -> String {
-        for (on, at) in &self.lost {
+        for (on, at) in self.lost.values() {
             there += &format!(
                 ". {on} was still reading this when it last answered, {}, so ask again later: it may have the answer",
                 ago(now_ms.saturating_sub(*at))
@@ -1851,49 +1940,63 @@ mod tests {
         assert_ne!(question("a question"), "its id");
     }
 
+    /// Why the Mac `id`, called `name`, had no answer.
+    fn of(id: &str, name: &str, said: bool, why: &str) -> Unanswered {
+        let why = match said {
+            true => format!("{name} said: {why}"),
+            false => format!("{name}{why}"),
+        };
+        Unanswered {
+            machine: Some(id.into()),
+            name: name.into(),
+            why,
+            said,
+        }
+    }
+
     #[test]
     fn only_a_missed_call_is_made_again() {
-        assert!(missed("mini didn't answer", "mini"));
-        assert!(missed("mini didn't answer; studio didn't answer", ""));
-        for on in ["mini", ""] {
-            assert!(!missed("mini said: no such chat", on));
-        }
-        let one = "mini didn't answer; studio said: no such chat";
-        assert!(missed(one, ""), "mini may still read");
-        assert!(!missed(one, "studio"));
-        let files = format!("mini couldn't be asked ({NO_FILES}: too slow)");
-        assert!(!missed(&files, "mini"), "asking again would never end");
-        let two = format!("old mini said: no such chat; {files}");
+        let silent = |id| of(id, id, false, NO_ANSWER);
+        let none = |id| of(id, id, true, "no such chat");
+        assert!(missed(&[silent("mini")], "mini"));
+        assert!(any_missed(&[silent("mini"), silent("studio")]));
+        assert!(!missed(&[none("mini")], "mini"));
+        assert!(!any_missed(&[none("mini")]));
+        let one = [silent("mini"), none("studio")];
+        assert!(any_missed(&one), "mini may still read");
+        assert!(!missed(&one, "studio"));
+        let why = format!(" couldn't be asked ({NO_FILES}: too slow)");
+        let two = [none("old"), of("mini", "mini", false, &why)];
+        assert!(!missed(&two, "mini"), "asking again would never end");
+        assert!(!any_missed(&two));
         assert!(missed(&two, "studio"), "that was mini's");
-        assert!(missed("old mini said: no such chat", "mini"));
+        assert!(!any_missed(&[]), "there is no other Mac");
     }
 
     #[test]
     fn each_mac_that_still_reads_is_waited_for_until_it_answers_or_is_lost() {
-        let reads = |on: &str| format!("{on} said: {STILL_READING}, 60 s so far");
+        // They have the same name.
+        let reads = |id| of(id, "mini", true, &format!("{STILL_READING}, 60 s so far"));
+        let none = |id| of(id, "mini", true, "no such chat");
+        let silent = |id| of(id, "mini", false, NO_ANSWER);
         let kept = u64::try_from(carry_on::KEPT.as_millis()).unwrap();
         let mut reading = Reading::default();
-        let both = format!("{}; {}", reads("mini"), reads("studio"));
-        assert_eq!(reading.hear(&both, 0), Next::Ask);
+        assert_eq!(reading.hear(&[reads("a"), reads("b")], 0), Next::Ask);
         // One is done without an answer and the other misses a call.
-        let one = "mini said: no such chat; studio didn't answer";
-        assert_eq!(reading.hear(one, 1), Next::Wait);
-        let back = format!("mini said: no such chat; {}", reads("studio"));
-        assert_eq!(reading.hear(&back, 2), Next::Ask);
-        assert_eq!(reading.hear(one, kept + 1), Next::Wait, "it said so at 2");
-        assert_eq!(reading.hear(one, kept + 2), Next::GiveUp);
-        let why = reading.with_the_lost(one.into(), kept + 2);
-        assert!(why.contains("studio was still reading"), "{why}");
-        assert!(!why.contains("mini was still reading"), "{why}");
+        let one = [none("a"), silent("b")];
+        assert_eq!(reading.hear(&one, 1), Next::Wait);
+        assert_eq!(reading.hear(&[none("a"), reads("b")], 2), Next::Ask);
+        assert_eq!(reading.hear(&one, kept + 1), Next::Wait, "it said so at 2");
+        assert_eq!(reading.hear(&one, kept + 2), Next::GiveUp);
+        let why = reading.with_the_lost(String::new(), kept + 2);
+        assert_eq!(why.matches("mini was still reading").count(), 1, "{why}");
 
         // One that is lost doesn't end the wait for the other.
         let mut reading = Reading::default();
-        reading.hear(&both, 0);
-        let one = format!("{}; studio didn't answer", reads("mini"));
-        assert_eq!(reading.hear(&one, kept), Next::Ask);
-        let none = "mini said: no such chat; studio didn't answer";
-        assert_eq!(reading.hear(none, kept + 1), Next::GiveUp);
-        assert!(reading.lost.contains_key("studio"));
+        reading.hear(&[reads("a"), reads("b")], 0);
+        assert_eq!(reading.hear(&[reads("a"), silent("b")], kept), Next::Ask);
+        assert_eq!(reading.hear(&one, kept + 1), Next::GiveUp);
+        assert!(reading.lost.contains_key("b"));
     }
 
     #[test]

@@ -19,7 +19,7 @@ const LOOK: Duration = Duration::from_millis(100);
 /// How the job of a look's watch is named, which tells it from a real job's.
 const JOB: &str = "look-";
 
-type Answer = Result<String, String>;
+pub(crate) type Answer = Result<String, String>;
 
 struct Look {
     id: String,
@@ -28,6 +28,8 @@ struct Look {
     ended: Option<(Instant, Answer)>,
     /// The sessions that wait for its answer, each until it has it.
     waits: HashSet<String>,
+    /// Those who had its answer.
+    gave: HashSet<String>,
 }
 
 static LOOKS: Mutex<Vec<Look>> = Mutex::new(Vec::new());
@@ -81,6 +83,7 @@ pub(crate) fn look(
                 began,
                 ended: None,
                 waits: HashSet::new(),
+                gave: HashSet::new(),
             });
             let id = job.clone();
             let started = std::thread::Builder::new().spawn(move || {
@@ -107,6 +110,7 @@ pub(crate) fn look(
         };
         if let Some((at, answer)) = &this.ended {
             let done = Looked::Done(answer.clone(), at.elapsed());
+            this.gave.insert(session.into());
             match asker {
                 Asker::Far(_) if answer.is_ok() => this.waits.insert(session.into()),
                 _ => this.waits.remove(session),
@@ -127,6 +131,23 @@ pub(crate) fn look(
             .wait_timeout(all, LOOK)
             .unwrap_or_else(PoisonError::into_inner)
             .0;
+    }
+}
+
+/// The answer `asker` was last given, while it is kept. This never starts a look.
+pub(crate) fn given_to(asker: &str) -> Option<Answer> {
+    let all = looks();
+    let its = |l: &&Look| l.gave.contains(asker);
+    let (at, answer) = all.iter().rev().find(its)?.ended.as_ref()?;
+    (at.elapsed() < KEPT).then(|| answer.clone())
+}
+
+/// Keeps the answer to `asked` that `session` was just given, for when it asks again.
+pub(crate) fn keep_for(asked: &str, session: &str) {
+    let mut all = looks();
+    let its = |l: &&mut Look| l.asked == asked && l.gave.contains(session);
+    if let Some(this) = all.iter_mut().rev().find(its) {
+        this.waits.insert(session.into());
     }
 }
 

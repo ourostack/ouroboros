@@ -234,8 +234,26 @@ pub(super) struct Short {
     pub(super) left: u64,
 }
 
-/// The other logins' readers an answer came from.
-pub(super) type Used = Mutex<Vec<Reader>>;
+/// Whose leave an answer needs when it is given.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Sources {
+    /// The other logins' readers here it came from.
+    pub(super) readers: Vec<Reader>,
+    pub(super) macs: Vec<FromMac>,
+}
+
+/// An answer of another Mac, which knows whose logins it read there.
+#[derive(Serialize, Deserialize)]
+pub(super) struct FromMac {
+    pub(super) id: String,
+    pub(super) name: String,
+    /// The question it answered.
+    pub(super) question: String,
+    /// When its answer came.
+    pub(super) at_ms: u64,
+}
+
+pub(super) type Used = Mutex<Sources>;
 
 /// The places left to ask, and why those already asked didn't answer.
 struct Rest<'r> {
@@ -305,7 +323,7 @@ impl MessagesTools {
         }
     }
 
-    /// `used` gets the other logins' readers the answer came from.
+    /// `used` gets whose leave the answer needs.
     pub(super) fn read(
         &self,
         call: &ToolCall,
@@ -387,7 +405,7 @@ impl MessagesTools {
         };
         let there = match copies.filter(|_| !cancel.is_cancelled()) {
             None => String::new(),
-            Some(copies) => match self.ask_macs(copies, input, ctx, cancel) {
+            Some(copies) => match self.ask_macs(copies, input, ctx, cancel, used) {
                 Ok((on, said)) => return Ok(self.said_on(&on, &said, input, cancel)),
                 Err(there) => there,
             },
@@ -419,7 +437,7 @@ impl MessagesTools {
         // Why it can't answer can name its chats too. One that shut its door said nothing.
         if reader.login.is_some() && !matches!(&read, Err(Why::Cannot(why)) if why.contains(SHUT)) {
             let mut used = used.lock().unwrap_or_else(PoisonError::into_inner);
-            used.push(reader.clone());
+            used.readers.push(reader.clone());
         }
         let mut page = read?;
         let whose = reader.login.clone().or_else(|| login_of(&self.home));
@@ -490,7 +508,7 @@ impl MessagesTools {
             why.push((self.place(reader), cannot));
         }
         if let Some(copies) = copies.filter(|_| found.is_none() && !cancel.is_cancelled()) {
-            match self.ask_macs(copies, &input, ctx, cancel) {
+            match self.ask_macs(copies, &input, ctx, cancel, used) {
                 Ok((on, there)) => match usable(&there) {
                     Ok(()) => found = Some(self.said_on(&on, &there, &input, cancel)),
                     Err(cannot) => why.push((on, cannot.into())),
