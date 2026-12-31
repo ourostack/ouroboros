@@ -3,7 +3,7 @@
 # Prints what the published CLI does and judges nothing.
 set -uo pipefail
 version="$1"
-work="$(mktemp -d)"; export HOME="$work/home"; mkdir -p "$HOME"; cd "$work"
+work="$(mktemp -d)"; export HOME="$work/home"; mkdir -p "$HOME"; cd "$work"; chmod 755 "$work"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout key.pem -out cert.pem -subj /CN=localhost \
   -addext "subjectAltName=DNS:localhost" -addext "basicConstraints=critical,CA:TRUE" 2>/dev/null
 chmod 644 key.pem
@@ -11,7 +11,8 @@ export NODE_EXTRA_CA_CERTS="$work/cert.pem"
 docker run -d --name vw -p 8443:80 -v "$work:/tls:ro" -e 'ROCKET_TLS={certs="/tls/cert.pem",key="/tls/key.pem"}' \
   -e SIGNUPS_ALLOWED=true -e DOMAIN=https://localhost:8443 vaultwarden/server:latest >/dev/null
 for _ in $(seq 60); do curl -fsS --cacert cert.pem https://localhost:8443/alive >/dev/null 2>&1 && break; sleep 1; done
-curl -fsS --cacert cert.pem https://localhost:8443/alive; echo
+curl -fsS --cacert cert.pem https://localhost:8443/alive || { echo "the vault server never came up"; docker ps -a; docker logs vw; exit 1; }
+echo
 npm install --silent --prefix "$work/cli" "@ouro.bot/cli@$version" 2>&1 | tail -3
 npm install --silent --prefix "$work/bw" @bitwarden/cli 2>&1 | tail -3
 ouro() { "$work/cli/node_modules/.bin/ouro" "$@"; }
@@ -22,7 +23,8 @@ cat > "$HOME/AgentBundles/throwaway.ouro/agent.json" <<'J'
 {"version":2,"enabled":true,"humanFacing":{"provider":"anthropic","model":"claude-opus-4-6"},"agentFacing":{"provider":"anthropic","model":"claude-opus-4-6"},"phrases":{"thinking":["thinking"],"tool":["working"],"followup":["next"]}}
 J
 printf 'Made-up-Unlock-1!' > unlock
-ouro vault create --agent throwaway --email throwaway@example.com --server https://localhost:8443 --store plaintext-file --secret-file "$work/unlock" 2>&1 | tail -20
+ouro vault create --agent throwaway --email throwaway@example.com --server https://localhost:8443 --store plaintext-file --secret-file "$work/unlock"  2>&1 | tail -20
+[ "${PIPESTATUS[0]}" = 0 ] || { echo "vault create failed"; docker logs vw 2>&1 | tail -40; exit 1; }
 
 export BW_PW='Made-up-Unlock-1!'
 bw config server https://localhost:8443; echo
