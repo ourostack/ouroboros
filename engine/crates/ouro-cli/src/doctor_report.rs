@@ -2751,7 +2751,13 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     out.extend(work.iter().map(|d| {
         // The latest failure is the news; its age, and older ones leaving the window, aren't.
         let problem = (d["code"] == "turn_failed_recently" && latest.is_u64())
-            .then(|| format!("turn failed at {latest}"));
+            .then(|| format!("turn failed at {latest}"))
+            // One of its watches expiring isn't news.
+            .or_else(|| {
+                let waiting = d["code"] == "waiting_for_machine";
+                let machine = text(&d["message"]).split(": ").next().map(str::to_string);
+                machine.filter(|_| waiting)
+            });
         Line {
             problem,
             ..Line::red("work", d)
