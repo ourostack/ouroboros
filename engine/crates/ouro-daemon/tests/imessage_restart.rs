@@ -205,9 +205,18 @@ fn send_message_explains_an_ambiguous_reply_before_uploading_the_file() {
     let mut turn = RequestTurn::new("trip", "Reply with the plan.");
     turn.trust = Trust::Family;
     turn.inbound_key = Some("trip:reply".into());
+    // Each heartbeat may read the account's own addresses, which sends nothing.
+    let next = |until: Instant| loop {
+        let wait = until.saturating_duration_since(Instant::now());
+        let request = server.recv_timeout(wait).unwrap()?;
+        if !request.url().starts_with("/api/v1/icloud/account?") {
+            break Some(request);
+        }
+        request.respond(Response::from_string("{}")).unwrap();
+    };
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            let mut request = server.recv_timeout(WAIT).unwrap().unwrap();
+            let mut request = next(Instant::now() + WAIT).unwrap();
             assert!(request.url().starts_with("/api/v1/message/query?"));
             let ask: Value = serde_json::from_reader(request.as_reader()).unwrap();
             assert_eq!(ask["chatGuid"], CHAT);
@@ -245,9 +254,10 @@ fn send_message_explains_an_ambiguous_reply_before_uploading_the_file() {
         assert!(refusal.contains(expected), "{refusal}");
     }
     assert!(!refusal.contains("unconfirmed"), "{refusal}");
+    let extra = next(Instant::now());
     assert!(
-        server.try_recv().unwrap().is_none(),
-        "the service saw another request"
+        extra.is_none(),
+        "the service saw another request: {extra:?}"
     );
     sense.stop();
     host.shutdown();
