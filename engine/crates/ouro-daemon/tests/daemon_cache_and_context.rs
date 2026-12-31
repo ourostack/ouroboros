@@ -593,6 +593,10 @@ fn blocked() -> ModelError {
             from: "claude-opus-5.6".into(),
             to: "claude-opus-5".into(),
             answered: false,
+            tried: vec![ouro_core::TriedModel {
+                model: "claude-opus-5.6".into(),
+                outcome: "cyber".into(),
+            }],
         },
     }
 }
@@ -637,12 +641,7 @@ fn a_turn_the_older_model_took_over_is_cut_to_fit_and_finishes() {
         .run_turn(&turn("ledger", "Which store?", "k1"), model.as_ref())
         .unwrap();
     assert_completed(&report);
-    assert!(report.text.starts_with("Batch 7."), "{}", report.text);
-    assert!(
-        report.text.contains("Answered by Claude Opus 5,"),
-        "{}",
-        report.text
-    );
+    assert_eq!(report.text, "Batch 7.", "nothing is stuck on");
     assert_eq!(report.overflow_retries, 1);
     let calls = model.requests(Call::Loop);
     assert_eq!(calls.len(), 4);
