@@ -261,6 +261,8 @@ fn one_set_of_tools_without_waiting_for_the_loser(winner: usize) {
         first,
         ModelRequest {
             beside_another: false,
+            // Each is told apart, so that only the one that is picked counts as the answer.
+            on_backup: first.on_backup.clone(),
             ..second
         }
     );

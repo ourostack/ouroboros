@@ -1,13 +1,14 @@
 use crate::common::*;
 use ouro_core::exec::{
-    Alive, CancelToken, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StopReason,
+    Alive, AnsweredBy, BackupTeller, CancelToken, ManualClock, ModelError, ModelEvent,
+    ModelExecutor, ModelRequest, ModelStream, OnBackup, Reached, SeqRng, StandIn, StopReason,
 };
+use ouro_core::message::ContentBlock;
 use ouro_core::telemetry::{Level, MemorySink};
 use ouro_providers::{
     AnthropicConfig, AnthropicProvider, CopilotConfig, CopilotProvider, FailoverChain,
     FailoverEntry, FakeResponse, FakeTransport, OpenAiCompatConfig, OpenAiCompatibleProvider,
-    map_http_error,
+    RecordingSleeper, RetryPolicy, RetryingExecutor, map_http_error,
 };
 use serde_json::json;
 use std::collections::VecDeque;
@@ -19,6 +20,8 @@ type Outcome = Result<Vec<Result<ModelEvent, ModelError>>, ModelError>;
 struct Scripted {
     outcomes: Mutex<VecDeque<Outcome>>,
     models: Mutex<Vec<String>>,
+    /// The text of every message of its newest request, in order.
+    heard: Mutex<Vec<String>>,
 }
 
 impl Scripted {
@@ -26,6 +29,7 @@ impl Scripted {
         Arc::new(Self {
             outcomes: Mutex::new(outcomes.into()),
             models: Mutex::new(Vec::new()),
+            heard: Mutex::default(),
         })
     }
 
@@ -44,6 +48,7 @@ impl Scripted {
 impl ModelExecutor for Scripted {
     fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         self.models.lock().unwrap().push(request.model.clone());
+        *self.heard.lock().unwrap() = request.messages.iter().map(|m| m.text()).collect();
         let next = self
             .outcomes
             .lock()
@@ -255,6 +260,271 @@ fn spent_until() -> Result<Vec<Result<ModelEvent, ModelError>>, ModelError> {
     Err(ouro_providers::map_http_error(402, &headers, "{}"))
 }
 
+/// Words the note as who is out, and keeps what it is told of the answers.
+#[derive(Default)]
+struct Teller(Mutex<Vec<(String, AnsweredBy)>>);
+
+impl OnBackup for Teller {
+    fn standing_in(&self, stand_in: &StandIn) -> Option<String> {
+        let out: Vec<&str> = stand_in.out.iter().map(|(name, _)| name.as_str()).collect();
+        Some(format!("<{} for {}>", stand_in.backup, out.join(",")))
+    }
+
+    fn answered(&self, main: &str, by: AnsweredBy) {
+        self.0.lock().unwrap().push((main.to_string(), by));
+    }
+
+    fn answer_ended(&self, _: Reached) {}
+}
+
+/// The main model stops partway, the first backup's account has lost Copilot, the second finishes.
+#[test]
+fn a_backup_that_takes_over_mid_answer_is_told_and_only_a_whole_answer_counts() {
+    let a = Scripted::new(vec![Ok(vec![
+        Ok(ModelEvent::TextDelta("Hel".into())),
+        Err(ModelError::Unavailable("cut".into())),
+    ])]);
+    let no_access = map_http_error(403, &[], "unauthorized: not licensed to use Copilot\n");
+    assert!(matches!(no_access, ModelError::Invalid(_)));
+    let b = Scripted::new(vec![Err(no_access)]);
+    let c = Scripted::new(vec![Scripted::ok("lo")]);
+    let (chain, _) = chain(vec![
+        entry("a", "m1", &a),
+        entry("b", "m2", &b),
+        entry("c", "m3", &c),
+    ]);
+    let teller = Arc::new(Teller::default());
+    let mut request = req("m1");
+    request.on_backup = Some(BackupTeller(teller.clone()));
+    assert_eq!(text_of(&events(&chain, &request)), "Hello");
+
+    let heard = c.heard.lock().unwrap().clone();
+    let [.., asked, partial, go_on] = heard.as_slice() else {
+        panic!("{heard:?}")
+    };
+    assert!(asked.contains("<c/m3 for a/m1,b/m2>"), "{asked}");
+    assert_eq!(partial, "Hel");
+    assert!(go_on.starts_with("Continue seamlessly"), "{go_on}");
+    assert!(!a.heard.lock().unwrap().concat().contains('<'));
+    let answers = teller.0.lock().unwrap().clone();
+    assert_eq!(answers, [("a/m1".to_string(), AnsweredBy::BackupText)]);
+}
+
+/// The turn asks again after a blank answer, so it is neither a mention nor the main model being back.
+#[test]
+fn a_blank_answer_counts_for_neither_model() {
+    let down = || Err(ModelError::Unavailable("down".into()));
+    let a = Scripted::new(vec![Scripted::ok(" \n"), down()]);
+    let b = Scripted::new(vec![Scripted::ok("")]);
+    let (chain, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+    let teller = Arc::new(Teller::default());
+    let mut request = req("m1");
+    request.on_backup = Some(BackupTeller(teller.clone()));
+    events(&chain, &request);
+    events(&chain, &request);
+    assert_eq!((a.calls(), b.calls()), (2, 1));
+    assert!(teller.0.lock().unwrap().is_empty());
+}
+
+/// The main model's cut can be tried again; what stopped its backup can't.
+#[test]
+fn an_answer_cut_off_with_no_backup_left_fails_with_the_error_worth_retrying() {
+    let cut = ModelError::Unavailable("cut".into());
+    let no_access = map_http_error(403, &[], "unauthorized: not licensed to use Copilot\n");
+    let partly = |text: &str, error| Ok(vec![Ok(ModelEvent::TextDelta(text.into())), Err(error)]);
+    for backup in [
+        Err(no_access),
+        partly("l", ModelError::QuotaExhausted("used up".into())),
+    ] {
+        let a = Scripted::new(vec![partly("Hel", cut.clone())]);
+        let b = Scripted::new(vec![backup]);
+        let (chain, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+        let stream = chain.complete(&req("m1"), &CancelToken::new()).unwrap();
+        assert_eq!(stream.last(), Some(Err(cut.clone())));
+        assert_eq!(b.calls(), 1);
+    }
+
+    // The backup had begun, so it is asked to go on before anyone waits for the main sign-in.
+    let refused = Err(ModelError::SignInRefused {
+        provider: None,
+        why: "HTTP 401".into(),
+    });
+    let a = Scripted::new(vec![refused]);
+    let b = Scripted::new(vec![partly("Hel", cut.clone())]);
+    let (chain, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+    let stream = chain.complete(&req("m1"), &CancelToken::new()).unwrap();
+    assert_eq!(stream.last(), Some(Err(cut)));
+}
+
+fn retrying(chain: FailoverChain) -> RetryingExecutor {
+    let clock = Arc::new(ManualClock::new(0));
+    RetryingExecutor::new(
+        Arc::new(chain),
+        RetryPolicy::default(),
+        clock.clone(),
+        Arc::new(SeqRng::default()),
+        Arc::new(RecordingSleeper::advancing(clock)),
+        Arc::new(MemorySink::default()),
+    )
+}
+
+/// The backup fails once more before it goes on. The refused sign-in must not end the answer.
+#[test]
+fn a_cut_answer_is_asked_for_again_while_the_main_sign_in_is_refused() {
+    let refused = || {
+        Err(ModelError::SignInRefused {
+            provider: None,
+            why: "HTTP 401".into(),
+        })
+    };
+    let down = || ModelError::Unavailable("503".into());
+    let a = Scripted::new(vec![refused(), refused(), refused()]);
+    let b = Scripted::new(vec![
+        Ok(vec![Ok(ModelEvent::TextDelta("Hel".into())), Err(down())]),
+        Err(down()),
+        Scripted::ok("lo"),
+    ]);
+    let (failover, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+    assert_eq!(text_of(&events(&retrying(failover), &req("m1"))), "Hello");
+    assert_eq!((a.calls(), b.calls()), (3, 3));
+
+    // The same when it had only thought so far.
+    let a = Scripted::new(vec![refused(), refused(), refused()]);
+    let b = Scripted::new(vec![
+        Ok(vec![
+            Ok(ModelEvent::ThinkingDelta("Hm".into())),
+            Err(down()),
+        ]),
+        Err(down()),
+        Scripted::ok("Hello"),
+    ]);
+    let (failover, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+    assert_eq!(text_of(&events(&retrying(failover), &req("m1"))), "Hello");
+    assert_eq!((a.calls(), b.calls()), (3, 3));
+
+    // Before the answer begins, the turn can wait for the sign-in.
+    let a = Scripted::new(vec![refused()]);
+    let b = Scripted::new(vec![Err(down())]);
+    let (failover, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+    let error = fail(&retrying(failover), &req("m1"));
+    assert!(
+        matches!(&error, ModelError::SignInRefused { provider: Some(p), .. } if p == "a"),
+        "{error:?}"
+    );
+}
+
+/// Status names the sign-in to mend by the error the chain ends with.
+#[test]
+fn with_no_model_to_try_again_a_lost_sign_in_of_the_lanes_own_model_is_what_is_reported() {
+    let lost = || map_http_error(403, &[], "unauthorized: not licensed to use Copilot\n");
+    let spent = || ModelError::QuotaExhausted("none left".into());
+    let down = || ModelError::Unavailable("503".into());
+    let cases = [
+        (lost(), spent(), lost()),
+        // The backup may be back in a moment.
+        (lost(), down(), down()),
+        // Not the lane's own sign-in, so it isn't blamed for it.
+        (spent(), lost(), lost()),
+        (spent(), spent(), spent()),
+    ];
+    for (first, second, reported) in cases {
+        let a = Scripted::new(vec![Err(first)]);
+        let b = Scripted::new(vec![Err(second)]);
+        let (chain, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+        let error = fail(&chain, &req("m1"));
+        assert_eq!(error.to_string(), reported.to_string());
+    }
+}
+
+/// The backup said it all before its stream dropped, so there was nothing left to add.
+#[test]
+fn what_a_backup_wrote_before_it_was_cut_counts() {
+    let down = || ModelError::Unavailable("503".into());
+    let a = Scripted::new(vec![Err(down()), Err(down())]);
+    let b = Scripted::new(vec![
+        Ok(vec![Ok(ModelEvent::TextDelta("Hello".into())), Err(down())]),
+        Scripted::ok(""),
+    ]);
+    let (failover, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+    let teller = Arc::new(Teller::default());
+    let mut request = req("m1");
+    request.on_backup = Some(BackupTeller(teller.clone()));
+    assert_eq!(text_of(&events(&retrying(failover), &request)), "Hello");
+    let answers = teller.0.lock().unwrap().clone();
+    assert_eq!(answers, [("a/m1".to_string(), AnsweredBy::BackupText)]);
+}
+
+/// The backup added nothing to what the main model wrote, or only rested, so it told nobody anything.
+#[test]
+fn a_backup_that_adds_nothing_does_not_count() {
+    let cut = || ModelError::Unavailable("cut".into());
+    let rest = ContentBlock::tool_use("r1", "rest", json!({"reason": "NO_REPLY"}));
+    for (main, backup) in [
+        (
+            Ok(vec![Ok(ModelEvent::TextDelta("Hello".into())), Err(cut())]),
+            Scripted::ok(" "),
+        ),
+        (
+            Err(cut()),
+            Ok(vec![
+                Ok(ModelEvent::Block(rest)),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]),
+        ),
+    ] {
+        let a = Scripted::new(vec![main]);
+        let b = Scripted::new(vec![backup]);
+        let (chain, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+        let teller = Arc::new(Teller::default());
+        let mut request = req("m1");
+        request.on_backup = Some(BackupTeller(teller.clone()));
+        events(&chain, &request);
+        assert_eq!(b.calls(), 1);
+        assert!(teller.0.lock().unwrap().is_empty());
+    }
+}
+
+/// A blocked model's older one takes over, whether that is the lane's own or a backup. The lane's
+/// own model hasn't answered, so nothing says that it is back.
+#[test]
+fn an_older_models_answer_does_not_say_the_main_one_is_back() {
+    for (blocked, asked) in [("m1", (1, 0)), ("m2", (0, 1))] {
+        let a = Scripted::new(vec![Scripted::ok("older")]);
+        let b = Scripted::new(vec![Scripted::ok("older")]);
+        let (chain, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+        let teller = Arc::new(Teller::default());
+        let mut request = req("m1");
+        request.on_backup = Some(BackupTeller(teller.clone()));
+        request.fallback = Some(ouro_core::ModelFallback {
+            from: blocked.into(),
+            to: "m0".into(),
+            answered: false,
+        });
+        assert_eq!(text_of(&events(&chain, &request)), "older");
+        assert_eq!((a.calls(), b.calls()), asked);
+        assert!(teller.0.lock().unwrap().is_empty(), "{blocked}");
+    }
+}
+
+/// With no other model to ask, the turn still hears whose sign-in to wait for.
+#[test]
+fn a_sign_in_refused_partway_names_its_provider() {
+    let a = Scripted::new(vec![Ok(vec![
+        Ok(ModelEvent::TextDelta("Hel".into())),
+        Err(ModelError::SignInRefused {
+            provider: None,
+            why: "HTTP 401".into(),
+        }),
+    ])]);
+    let (chain, _) = chain(vec![entry("a", "m1", &a)]);
+    let stream = chain.complete(&req("m1"), &CancelToken::new()).unwrap();
+    let last = stream.last();
+    assert!(
+        matches!(&last, Some(Err(ModelError::SignInRefused { provider: Some(p), .. })) if p == "a"),
+        "{last:?}"
+    );
+}
+
 #[test]
 fn lane_guard_blocks_cross_lane_requests_and_entries() {
     let a = Scripted::new(vec![Scripted::ok("a")]);
@@ -422,7 +692,6 @@ fn the_next_model_counts_as_alive_while_it_is_asked_midway_through_a_reply() {
 
 #[test]
 fn mid_stream_outage_after_tool_use_does_not_fail_over() {
-    use ouro_core::message::ContentBlock;
     let a = Scripted::new(vec![Ok(vec![
         Ok(ModelEvent::Block(ContentBlock::tool_use(
             "t1",

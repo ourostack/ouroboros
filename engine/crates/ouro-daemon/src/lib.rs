@@ -2430,16 +2430,23 @@ impl<'a> TrimmingExecutor<'a> {
                     notice.attach(&mut messages, can_peek);
                 }
                 apply_conversation_cache_checkpoint(&mut messages, 1);
-                let mut sent = ModelRequest::new(&request.lane, &request.model, messages);
-                sent.system = request.system.clone();
-                sent.tools = request.tools.clone();
-                sent.max_tokens = request.max_tokens;
-                sent.thinking = request.thinking.clone();
-                sent.effort = request.effort;
-                sent.fallback = request.fallback.clone();
-                sent.silent_chat = request.silent_chat.clone();
-                sent.ends_turn = request.ends_turn;
-                sent.beside_another = request.beside_another;
+                // Every field is named, so a new one can't be left behind here.
+                let sent = ModelRequest {
+                    messages,
+                    lane: request.lane.clone(),
+                    model: request.model.clone(),
+                    system: request.system.clone(),
+                    tools: request.tools.clone(),
+                    max_tokens: request.max_tokens,
+                    thinking: request.thinking.clone(),
+                    effort: request.effort,
+                    fallback: request.fallback.clone(),
+                    on_backup: request.on_backup.clone(),
+                    partway: request.partway,
+                    silent_chat: request.silent_chat.clone(),
+                    ends_turn: request.ends_turn,
+                    beside_another: request.beside_another,
+                };
                 self.inner.complete(&sent, cancel)?
             }
         };
@@ -3681,6 +3688,10 @@ impl Daemon {
                 .collect::<Vec<_>>(),
             None => Vec::new(),
         };
+        let shared = providers::backups_on_the_same_sign_in(&self.bundle().agent);
+        let message = shared
+            .iter()
+            .fold(message, |m, s| format!("{m} {}.", s.says()));
         let mut status = json!({
             "status": status_label,
             "message": message,
@@ -3724,6 +3735,9 @@ impl Daemon {
                 &self.redactor,
             ),
         });
+        if !shared.is_empty() {
+            status["backups_share_sign_in"] = json!(shared);
+        }
         if let Some(copies) = self.copies() {
             status["waiting_for_home"] = json!(copies.waiting()?);
             status["habit_copy_waits"] = json!(copies.habit_waits()?);
@@ -6616,6 +6630,14 @@ impl Daemon {
         let mut cfg = self.lane_turn_config(req, model);
         cfg.hedge_silent_model = ASKED_TWICE_IN.contains(&turn_sense(req));
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
+        cfg.on_backup = Some(ouro_core::BackupTeller(Arc::new(
+            heart::backup_model::Notice::new(
+                self.bundle().root(),
+                req.trust == Trust::Family && req.friend_id.is_some() && req.group.is_none(),
+                self.clock.clone(),
+                self.sink.clone(),
+            ),
+        )));
         if req.reply_to.is_some() {
             cfg.waiting = waiting(req, self.asked_at(req));
         }
@@ -10564,6 +10586,7 @@ mod waiting_tests {
         );
         assert!(w.streams);
         assert!(!waiting(&dm("imessage"), 0).unwrap().streams);
+        assert!(waiting(&dm("ahp"), 0).unwrap().streams);
         assert!(waiting(&dm("voice"), 0).is_some());
         assert_eq!(w.thread, None);
         let mut threaded = dm("imessage");
