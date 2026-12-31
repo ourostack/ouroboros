@@ -9,6 +9,8 @@
 //! - Talks to a live `ouro-daemon` over its bearer-authenticated loopback Control API when
 //!   running, or operates directly on the local `.ouro` bundle otherwise.
 
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 mod acp;
 mod auto_update;
 pub mod ax;
@@ -41,6 +43,7 @@ mod no_roster;
 mod ouro_update;
 mod peer_board_cli;
 mod previous;
+pub mod printing;
 mod restart_cli;
 mod sense_connect;
 mod serve;
@@ -2241,7 +2244,7 @@ fn wait_for_daemon(
             return Err(silent);
         }
         if !told {
-            eprintln!("{TOOL_NAME}: {silent}. Waiting for it.");
+            crate::printing::say_err!("{TOOL_NAME}: {silent}. Waiting for it.");
             told = true;
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -2394,7 +2397,7 @@ fn live_turn(
             Ok(Some(end)) => return Ok(end.to_json()),
             Ok(None) if told => {}
             Ok(None) => {
-                eprintln!(
+                crate::printing::say_err!(
                     "run-turn: {lost}. Waiting for the turn to end, here or in the next daemon."
                 );
                 told = true;
@@ -2888,7 +2891,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         // A service can start this process directly, with no `up` waiting for it to answer.
         let minder = minded();
         if !minder.is_empty() {
-            eprintln!("{TOOL_NAME}: {}", minder.trim());
+            crate::printing::say_err!("{TOOL_NAME}: {}", minder.trim());
         }
         drop(starting);
         let syncing = sync::start(daemon.bundle().root());
@@ -6707,7 +6710,7 @@ fn execute_for_bundle(
             } else {
                 if !asked_local {
                     let root = daemon.bundle().root().display();
-                    eprintln!(
+                    crate::printing::say_err!(
                         "{TOOL_NAME}: {agent}'s daemon isn't running, so this command runs the turn itself. To start the daemon: `{TOOL_NAME} up --bundle {root}`"
                     );
                 }

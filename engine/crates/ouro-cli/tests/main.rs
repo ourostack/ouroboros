@@ -9,6 +9,7 @@ mod backup_cli;
 mod cancel_cli;
 mod chat_repl_streaming;
 mod cli;
+mod closed_pipes;
 mod control_plane;
 mod daemon_chat_streaming;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

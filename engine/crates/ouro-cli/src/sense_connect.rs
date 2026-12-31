@@ -1037,9 +1037,10 @@ impl Connect<'_> {
         let hears = || (self.hears)() && !may_return();
         let mut heard = hears();
         if !heard && other().is_none() {
-            eprintln!(
+            crate::printing::say_err!(
                 "Checking whether another machine has `{}` on {}; this can take a few minutes.",
-                self.agent, self.channel.name
+                self.agent,
+                self.channel.name
             );
             wait(self.hears_limit, self.pause, || {
                 hears() || other().is_some()

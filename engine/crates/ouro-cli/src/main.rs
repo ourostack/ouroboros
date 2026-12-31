@@ -1,10 +1,14 @@
-use std::io::{Read, Write};
+use ouro_cli::printing::print;
+use std::io::Read;
 
 fn main() {
     #[cfg(windows)]
     if let Some(result) = ouro_daemon::observe_foreground_exit() {
         if let Err(error) = result {
-            eprintln!("Cannot confirm foreground exit: {error}");
+            print(
+                std::io::stderr(),
+                &format!("Cannot confirm foreground exit: {error}\n"),
+            );
             std::process::exit(1);
         }
         return;
@@ -22,9 +26,8 @@ fn main() {
         &mut std::io::stdin().lock() as &mut dyn Read,
         Some(stdout),
         |out| {
-            print!("{}", out.stdout);
-            let _ = std::io::stdout().flush();
-            eprint!("{}", out.stderr);
+            print(std::io::stdout(), &out.stdout);
+            print(std::io::stderr(), &out.stderr);
         },
     );
     std::process::exit(out.exit);
