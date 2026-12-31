@@ -1,1 +1,0 @@
-- A message that a sense sends just after its connection to the agent has ended now fails at once, so a sense that retries can do so sooner. Before, it could wait out its whole timeout, 30 seconds by default.

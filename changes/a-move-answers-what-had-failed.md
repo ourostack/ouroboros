@@ -1,1 +1,0 @@
-After you move an agent to a new machine with a copy of its database, a message the old machine had failed to answer before the copy now gets its answer from the new one, about 3 minutes after that sense is off on the old machine. Before, nobody answered it.

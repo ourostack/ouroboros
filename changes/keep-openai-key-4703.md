@@ -1,1 +1,0 @@
-Refreshing an agent's ChatGPT sign-in, or signing in to ChatGPT again, now keeps the OpenAI API key saved beside it in the agent's vault. Before, either one removed the key. `ouro vault recover` also keeps both when they come from separate exports.

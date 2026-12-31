@@ -1,1 +1,0 @@
-- `ouro-v2 doctor --tell` no longer sends a problem again when only its age or a commit count changed, such as "64 min ago" becoming "2 h ago". A failed turn is sent again only when another turn fails.

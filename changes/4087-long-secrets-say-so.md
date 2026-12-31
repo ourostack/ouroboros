@@ -1,1 +1,0 @@
-When a secret is too long for Bitwarden, `ouro vault share` now names the field, says how long it is and how much fits, and says what to do instead: the commands that share it in parts, or a secure note when it fits there. Before, it said only "The model state is invalid". Other refusals from Bitwarden give the field and the reason too. No part of a secret is ever printed.

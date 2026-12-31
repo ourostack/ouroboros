@@ -1,1 +1,0 @@
-When a person is waiting for an answer to begin, an agent's own habits, watches and jobs let that answer get ready before they start. Anything more than five minutes late, and a reminder to someone, starts anyway.

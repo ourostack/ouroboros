@@ -1,1 +1,0 @@
-When a Friend turn finds a step that needs Family trust, `family_request` keeps it on the Family board for independent review. The original session can check whether Family marked it done or declined it and why. Leaving a request never runs the step or grants permission.

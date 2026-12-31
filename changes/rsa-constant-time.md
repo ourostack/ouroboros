@@ -1,1 +1,0 @@
-- The mail sense decrypts with rsa 0.10, which fixes a published weakness that could leak a private key through timing (GHSA-c38w-74pg-36hr). The Teams sense moves to it too.

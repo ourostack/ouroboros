@@ -1,1 +1,0 @@
-On Linux, a standard v1 install can now show agents iPhone photos and pictures over 5 MiB. The agent gets the whole picture upright, or an explanation if it could not be converted. Lean installs leave out the converters.

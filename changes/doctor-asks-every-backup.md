@@ -1,2 +1,0 @@
-- An agent now hears when one of its backup models has died, even on a machine that runs `ouro-v2 doctor --tell` on a schedule without `--probe`. Before, those runs could keep its daemon from ever asking the backup.
-- What `doctor --probe` told an agent stays told until another `--probe` run finds it mended. Before, a run without `--probe` that repeated the reminder could then say it had cleared.

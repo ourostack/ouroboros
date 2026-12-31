@@ -1,8 +1,0 @@
-# Only what deploy/eval/Dockerfile copies.
-*
-!package.json
-!npm-shrinkwrap.json
-!dist/
-!deploy/eval/container-runtime.json
-!src/eval/fakes/household.py
-!src/eval/fakes/fixtures.py

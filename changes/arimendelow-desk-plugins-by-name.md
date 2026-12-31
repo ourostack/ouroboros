@@ -1,1 +1,0 @@
-An agent can now take the skills of other plugins in Desk's repository: name them in `agent.json`, such as `"plugins": ["plain-language"]`, and run `ouro-v2 restart`. They stay current the way Desk does.

@@ -1,1 +1,0 @@
-GPT models can now leave out the optional parts of a tool call. Before, OpenAI could make them fill in every one, so asking to be woken at a time also sent a repeat interval, and the tool refused the call. In one test round of 100 messages, GPT-6.1 Sol made 702 such calls, and 4 messages ended with nothing saved.

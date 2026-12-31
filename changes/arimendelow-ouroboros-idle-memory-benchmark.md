@@ -1,1 +1,0 @@
-- The edge benchmark now compares idle memory across three fresh starts of the one-agent stack. One unusual start no longer trips the Linux memory check, and the 5% limit still applies to the median.

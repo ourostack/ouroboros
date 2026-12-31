@@ -1,1 +1,0 @@
-iMessage replies and tapbacks now use the full message ID when a short ID identifies one message in the chat. If the target is missing, ambiguous or cannot be checked, nothing goes out, including attached files. A send timeout now says delivery is unknown and notes when BlueBubbles reports its Messages helper is disconnected.

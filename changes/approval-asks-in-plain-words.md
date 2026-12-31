@@ -1,1 +1,0 @@
-- When an agent needs your OK to run a command, it now asks "Run this command?" with the command as you would type it. Before, it showed the tool's name and the raw JSON. Other tools list each value on its own line, and characters you couldn't see are shown as their codes.

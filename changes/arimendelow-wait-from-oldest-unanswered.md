@@ -1,1 +1,0 @@
-When someone writes again after the agent has already written back, the agent is now told how long they've waited since the new message. Before, the count always ran from the message that opened the turn, so a two-minute wait could read as six, also after a restart.

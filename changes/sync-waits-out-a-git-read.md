@@ -1,1 +1,0 @@
-- An agent's bundle sync no longer fails with "Unable to create .git/index.lock" when the daemon's health check reads the bundle's git status at the same moment. Ouro's own status reads no longer take git's index lock.

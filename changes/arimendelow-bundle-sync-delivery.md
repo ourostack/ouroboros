@@ -1,1 +1,0 @@
-Ouroboros v2 retries bundle sync right away when another local commit interrupts it. If the retry succeeds, `ouro-v2 doctor` stays green. If the changes conflict, sync reports the conflict instead of committing over the other writer's work.

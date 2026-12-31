@@ -1,1 +1,0 @@
-When a handoff gives only part of a session title, `family_request` now shows the requester and Family reviewer which details are missing: the session ID, machine or last activity. Family can read the details the sender supplied without the tool guessing a match or opening another session.

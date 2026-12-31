@@ -1,1 +1,0 @@
-When you write while the agent is busy, it answers from the side, perhaps with "I'll do that next". If the busy work then stays stuck, the agent now checks again and tells you how it stands, without you writing again: after 10 minutes, then 20 more, then 40, until that work is over. If a side answer fails before anything is sent, the agent tries again, less and less often.

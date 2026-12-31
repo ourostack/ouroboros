@@ -1,1 +1,0 @@
-When a provider needs a refused tool call rewritten, the agent can now tell what it actually sent. The refusal distinguishes `functions.probe` from `functions_probe` and a lone `{` from `{}`, without repeating argument values. The saved call stays unchanged.

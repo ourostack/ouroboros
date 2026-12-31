@@ -1,3 +1,0 @@
-- `ouro-v2 move` and `ouro-v2 presence join`, `handoff`, `status` and `failover` now answer the way `ouro` does for an agent on ouro-v2: its copies on several machines need no roster, home or handoff, and `ouro-v2 doctor` lists them and how each is, for that very agent. For an agent on v1 they give the `ouro` command to run instead, when `ouro` would reach that same agent. Before, they said "unknown command".
-- `ouro-v2 presence location` saves nothing and says so, because no agent on ouro-v2 reads a machine's location. `ouro presence location` still saves it, and now says that only agents on v1 in a presence roster read it.
-- `ouro presence location --json` no longer saves `--json` as this machine's place.

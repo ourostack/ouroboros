@@ -1,1 +1,0 @@
-A photo or other file that iMessage hasn't finished downloading now reaches the agent. The message's words go ahead at once, the agent is told the file is on its way, and the file follows by itself when it comes, even after a restart. Only if it still isn't there after 15 minutes is the agent told, so it can ask for the file again.

@@ -1,1 +1,0 @@
-When another of an agent's machines has saved a Friends release that needs a newer Ouro than this machine has, a restart now runs the last Friends release that worked on this machine, and `ouro-v2 doctor` says why. If there is none, or it couldn't read the records the newer one keeps, the saved release still starts and doctor says so. A pinned release is never swapped.

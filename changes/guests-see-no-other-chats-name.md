@@ -1,1 +1,0 @@
-When the agent answers a guest, it no longer sees the name of the other chat a message or note came from, which could be another person's phone number. It still sees that it sent the message, and when. The agent's own turns and family's keep the full name.

@@ -1,1 +1,0 @@
-`ouro update --check` now names npmjs and GitHub and exits 1 when neither can confirm the latest release and your npm mirror shows no newer version. It still offers an update when the mirror has a newer version.

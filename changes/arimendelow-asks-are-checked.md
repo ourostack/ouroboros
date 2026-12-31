@@ -1,1 +1,0 @@
-When an agent hands off a long job, it no longer tells the job to stop and ask you as soon as a site might want a code or a sign-in. The job tries the ways it's allowed first, and asks only for what's really missing. New spending, and any step you kept for yourself, are still passed on as limits.

@@ -1,1 +1,0 @@
-- Tests only: the local audio check waits for the spoken reply after a tone and verifies that its audio reaches playback before the room counts the request as answered.

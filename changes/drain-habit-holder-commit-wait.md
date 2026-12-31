@@ -1,1 +1,0 @@
-- Test-only: the habit lifecycle coordination holder fixture now waits for its COMMIT instead of failing with SQLITE_BUSY while a contender still holds a read lock (#1524). No product change.

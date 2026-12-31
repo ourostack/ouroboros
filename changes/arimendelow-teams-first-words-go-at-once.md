@@ -1,1 +1,0 @@
-- The first words of a Teams reply now always show at once. If the clock moved on by a millisecond while the reply was opening, they waited for the next part or the final text.

@@ -1,1 +1,0 @@
-- On v2, an agent can attach any kind of file to a message, such as a zip, a spreadsheet or a Word document. Only 16 types were allowed, with no reason recorded.

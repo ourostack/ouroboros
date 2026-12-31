@@ -1,1 +1,0 @@
-- On macOS and Linux, a command now waits until the daemon has written it down. Before, if the daemon was killed just after starting a command, the next one didn't know to end it, and the interrupted turn could do the same thing twice.

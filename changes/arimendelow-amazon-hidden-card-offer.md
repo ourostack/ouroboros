@@ -1,1 +1,0 @@
-- An Amazon product page read with `fetch_url` no longer shows the credit card line of an offer that isn't picked, which quoted that offer's price.

@@ -1,0 +1,25 @@
+name: probe-5263-released
+on:
+  push:
+    branches: [probe/5263-released]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {tag: v2-2.0.67, fix: without}
+          - {tag: v2-2.0.71, fix: with}
+    steps:
+      - uses: actions/checkout@v6
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir rel
+          gh release download ${{ matrix.tag }} -R ourostack/ouroboros -p '*x86_64-unknown-linux-gnu*' -D rel
+          tar xzf rel/*.tar.gz -C rel
+          python3 probe/check.py "$(find rel -name ouro-v2 -type f)" ${{ matrix.fix }}

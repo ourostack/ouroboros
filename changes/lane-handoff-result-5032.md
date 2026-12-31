@@ -1,1 +1,0 @@
-Handed-off jobs that end with a blank response are asked once more. If they still give no result, the asking chat hears why they stopped, with any earlier words clearly labelled as progress rather than a finished result. Normal answers and deliberate rest keep their existing behavior.

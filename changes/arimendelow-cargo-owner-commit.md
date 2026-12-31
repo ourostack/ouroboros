@@ -1,1 +1,0 @@
-Off-host Cargo now uses a unique commit instead of an annotated tag for each temporary ref, so a remote that requires commit tips can accept the run. The runner still checks out the exact source you submitted.

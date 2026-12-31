@@ -1,1 +1,0 @@
-A turn begun by someone below Family is shown four of the agent's psyche files: `SOUL.md`, `IDENTITY.md`, `LORE.md` and `ASPIRATIONS.md`. Put private notes in `TACIT.md`. In a chat with both guests and family in it, a guest's turn is sent what was said there, and the agent's own steps stay with the turn that took them. A hook is now told the turn's `trust` and `session_id`.

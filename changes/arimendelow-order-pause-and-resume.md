@@ -1,1 +1,0 @@
-- If the daemon stops answering, a delayed `ouro-v2 senses --pause` or `--resume` can no longer undo a newer choice when the daemon recovers.

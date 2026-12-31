@@ -1,1 +1,0 @@
-- `ouro-v2 doctor` no longer tells you to ask a person to resend a message whose turn failed. Those messages stay owed: a daemon on a new build answers them on its own, and the next turn in the chat answers them too.

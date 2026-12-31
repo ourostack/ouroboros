@@ -1,1 +1,0 @@
-In `arc_query`, `session_id` now works on `side_effect_journal`, as the tool's description says: the session a message was sent in, or the one that rested. On `inbound_journal` it now tells a thread from its chat, as sessions do. `last_run_at` and `next_run_at` work on `scheduled_tasks`.

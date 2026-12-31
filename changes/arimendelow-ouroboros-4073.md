@@ -1,1 +1,0 @@
-An agent that changes part of a lesson it already keeps, or rewords the line where it is, is no longer told that the lesson "was already written down and didn't stick". Writing the same lesson again as a new line, or in another file, still says so.

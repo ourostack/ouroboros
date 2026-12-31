@@ -1,1 +1,0 @@
-A product now says which events its host may leave in the root-only event folder. The core keeps the folder's ownership checks and replay protection and no longer names the Butler's Usenet events. Nothing changes in how the Butler handles them.

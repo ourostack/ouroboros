@@ -1,1 +1,0 @@
-On a Mac where our two BlueBubbles fixes are installed, `ouro-v2 doctor` now says whether they are still there. When an update of BlueBubbles drops them, a red `bluebubbles fixes` line tells the agent, with the last line of the installer's log and how to put them back.

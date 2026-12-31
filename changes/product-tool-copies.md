@@ -1,1 +1,0 @@
-- A product built on Ouroboros can now add to a core tool's description, such as which folders on this machine the shell can read. Before, only the product's own tools could be changed this way.

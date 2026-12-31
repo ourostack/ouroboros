@@ -1,1 +1,0 @@
-The Butler's outbox tool (`scripts/butler-outbox.mjs`) reads which Butler it looks after from `~/.ouro-cli/butler-outbox.json` instead of one household's built-in address and owner. Run it without the file and it says what to put there. The `BUTLER_OUTBOX_*` environment variables are gone.

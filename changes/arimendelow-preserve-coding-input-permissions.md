@@ -1,1 +1,0 @@
-`coding_send_input` checks who is answering before sending text to a coding worker. You can still answer your own worker with the same access. If the worker has no record of who started it, only the agent itself or a family member with unrestricted access can answer.

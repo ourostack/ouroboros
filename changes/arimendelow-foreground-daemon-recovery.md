@@ -1,1 +1,0 @@
-`ouro-v2 up --foreground` now sets up the same freeze checks as `up`. The minder keeps trying if a frozen daemon exits during a second stop attempt. If systemd hits its restart limit, the minder clears the failure and starts that service again. A daemon stopped with `down` stays stopped.

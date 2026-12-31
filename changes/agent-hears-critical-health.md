@@ -1,1 +1,0 @@
-When one of the daemon's health checks stays critical for 15 minutes, the agent is now woken with a private note saying what is wrong and since when, and gets one more note when it clears. Before, only the daemon's log said so.

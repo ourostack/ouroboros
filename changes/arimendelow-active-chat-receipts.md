@@ -1,1 +1,0 @@
-`query_active_work` now leaves out chats the agent answered with `settle` or deliberately left silent with `observe`. A refused answer, an unconfirmed reply to another agent or a promised follow-up still shows.

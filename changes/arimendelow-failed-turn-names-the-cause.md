@@ -1,3 +1,0 @@
-- When an agent can't take a turn, `send_message` and the other MCP conversation tools now say why. Before, every failed turn came back as "(empty response)".
-- An `agent.json` that lacks `humanFacing` or `agentFacing` now gets the `ouro use` command that adds it, in the failed turn and in `ouro doctor`, which reports it as a failure instead of a warning. An old file that Ouro fills in by itself still gets only a warning.
-- An agent on v1 whose `agent.json` names its lanes `outward` and `inner` can now take turns. `ouro doctor` and `ouro up` already accepted those names, but every message failed.

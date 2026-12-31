@@ -1,1 +1,0 @@
-When a message joins a turn that is already running, the agent is now given the exact reply address of that message, so its answer goes to the thread (or the main chat) it was written in, not to where the turn began.

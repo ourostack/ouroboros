@@ -1,1 +1,0 @@
-- Tests only: the AHP sense's mock host no longer throws away messages that arrive while a test waits for a reply's answer. It keeps them for the test's next read, in the order they arrived. This targets a Windows failure of the cancel-and-queue test, where the next queued turn's message can arrive before the answer and be lost. Ouro's behavior hasn't changed.

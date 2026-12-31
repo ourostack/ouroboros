@@ -1,1 +1,0 @@
-- An iMessage that was never confirmed still reads as unconfirmed after a day. It used to turn into "not sent after all: it reached nobody", though it may have arrived, so the agent could send it again. Only an iMessage that was refused says it reached nobody.

@@ -1,1 +1,0 @@
-An agent can now leave a note for a task or watch that hasn't run yet, with `steer_session`, and its first turn on that machine reads it. Before, the note was refused with "no session is called …" and lost. `peek_session` on one now shows that nothing has happened there yet, instead of failing.

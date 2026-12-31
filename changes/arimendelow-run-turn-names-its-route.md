@@ -1,1 +1,0 @@
-- `ouro-v2 run-turn` says so when the agent's daemon isn't running and it runs the turn itself, and gives the command that starts the daemon. With `--json`, `data.mode` is `daemon` or `local`. Before, the reply looked the same either way, so a stopped daemon seemed to be running.

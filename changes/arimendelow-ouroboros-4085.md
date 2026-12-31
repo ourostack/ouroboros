@@ -1,1 +1,0 @@
-When an agent is shown what its open card says, text in a code block, such as a message to send later, is no longer quoted as something the card says. A line from the card's log now comes with its entry's date, heading and first line, and when the card's current next step is about the same thing, the agent sees that instead of an older log line.

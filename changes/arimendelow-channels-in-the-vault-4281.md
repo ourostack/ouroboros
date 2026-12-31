@@ -1,1 +1,0 @@
-An agent's Telegram, iMessage, mail, Teams and Voice can come along to a new Mac. `ouro-v2` now keeps what each working channel needs in the agent's vault, and `ouro-v2 senses --bring --agent <agent>` on the new Mac sets them all up from there, with one restart, and says what works and what still needs you. A channel another of the agent's computers has stays there.

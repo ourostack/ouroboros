@@ -1,1 +1,0 @@
-An agent looking at a chat's stored history no longer removes the chat's first message by accident. Some models fill a number they don't use with 0, and `chat_history` read that as the first item. Items now count from 1, there and in the note a failed turn leaves for its recovery, and 0 means none was given.

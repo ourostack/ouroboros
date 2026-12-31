@@ -1,1 +1,0 @@
-Sending the same voice note or video again over AHP now gives each message its own result. If the tools are ready, the second message gets the result right away. If both messages arrive during setup, each gets one follow-up.

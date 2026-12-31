@@ -1,1 +1,0 @@
-iMessage setup now has the agent install two fixes for BlueBubbles' Messages helper: one for replies lost behind a typing indicator, and one for bold, italic, underline and strikethrough. They live in [ourostack/bluebubbles-helper](https://github.com/ourostack/bluebubbles-helper) until BlueBubbles releases them itself. iMessage still works with BlueBubbles as it comes.

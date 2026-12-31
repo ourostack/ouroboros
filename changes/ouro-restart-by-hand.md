@@ -1,1 +1,0 @@
-`ouro restart` now restarts an agent that `ouro up` or `ouro hatch` started without a launchd job. It used to refuse and say to use whatever starts it. It still won't cut off a turn such an agent is running, and says so.

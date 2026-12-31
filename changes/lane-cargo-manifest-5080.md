@@ -1,1 +1,0 @@
-- Off-host Cargo commands now fail immediately when the current folder and its parents have no Cargo.toml, or an explicit manifest path does not name a file, instead of entering GitHub's queue. The error points to engine/ when its manifest exists; valid explicit manifest paths and local-only commands keep their existing behavior.

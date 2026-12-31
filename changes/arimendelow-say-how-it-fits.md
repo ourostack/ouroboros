@@ -1,1 +1,0 @@
-Before an agent sends a message, it now writes itself one line on how the message fits what people have already said, so it stops asking for something they've answered. In a trial with made-up chats, messages that went against a short earlier answer fell from 19 of 120 to 1. Nobody receives the line, and a message without one still goes out.

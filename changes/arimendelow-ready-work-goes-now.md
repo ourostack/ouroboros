@@ -1,1 +1,0 @@
-Agents no longer put ready work off to a time nobody asked for, such as a deploy at 3am or on the date in an old plan. They start it now, unless a person gave a time or something real has to happen first, and then they go as soon as it has.

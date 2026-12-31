@@ -1,1 +1,0 @@
-When the concurrent database setup test fails, its report now shows which openers acquired the migration write lock, how long they held it and which setup steps took the time. It reports the first write separately, including any lock wait, alongside the original SQLite errors.

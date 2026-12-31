@@ -1,1 +1,0 @@
-- `coding_send_input` no longer says "input sent" to a local coding worker, which reads only the prompt it starts with and never got the answer. It now says nothing was sent, and to start another worker with the answer in its prompt. Workers in Orca and Ouro Workbench can still be answered.

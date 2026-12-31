@@ -1,1 +1,0 @@
-When a busy chat passes on a message from another of the agent's sessions, adding a link to one of its words or opening it with "and" or "also" no longer wakes the agent to ask whether it was said. A link the message came with must still go to the same place.

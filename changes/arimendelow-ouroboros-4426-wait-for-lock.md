@@ -1,1 +1,0 @@
-**An agent's backup no longer stops because another git command was busy for a moment.** When someone commits in the agent's folder just as `ouro-v2` syncs it, sync now waits up to 10 seconds and goes on, with both commits. Before, the doctor's `bundle sync` line went red and the owner could be told about it. A lock that stays is still reported, and left alone.

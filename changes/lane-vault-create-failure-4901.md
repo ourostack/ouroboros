@@ -1,1 +1,0 @@
-`ouro vault create` now marks registration failures with a cross and exits nonzero, stopping shell success chains. Connection and server refusals keep their actionable error guidance and leave the vault configuration and local unlock material unchanged.

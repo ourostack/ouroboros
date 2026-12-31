@@ -1,1 +1,0 @@
-On a Mac, a shell command in a turn begun by someone below Family now starts only everyday system programs, such as `ls`, `grep`, `sed`, `awk` and `jq`. Python, Perl, Node and Git don't run there, and a script runs as `sh script.sh`. When a command fails, the result lists the programs that work.

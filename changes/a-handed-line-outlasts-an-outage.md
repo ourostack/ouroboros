@@ -1,3 +1,0 @@
-- When one session gives a busy chat a line to say and the line is left out, the agent now hears about it even after a long model outage. Its wake-up used to give up after three tries, about six minutes; it now tries again every five minutes until a model answers.
-- A line held by a pause now goes out after the pause, however often the app reconnects meanwhile. It used to be given up on after a few reconnects.
-- A line no longer counts as said when the reply takes it back across a blank line ("Still unconfirmed:", then the line), and a one- or two-word line such as "Yes" is no longer called "most likely" said because the word turned up in another answer.

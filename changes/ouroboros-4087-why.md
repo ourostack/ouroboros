@@ -1,1 +1,0 @@
-When a secret is too long to share, `ouro vault share` now prints a second command that runs as printed; it left out the `--why` that sharing requires. The command it suggests for adding a website, and the example in its help, carry `--why` too.

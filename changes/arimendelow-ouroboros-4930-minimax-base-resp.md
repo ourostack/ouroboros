@@ -1,1 +1,0 @@
-When MiniMax runs out of balance or refuses its key and says so in `base_resp`, a v1 agent now answers with its backup model, or tells the person when there is none, instead of going silent. A reply from MiniMax or GitHub Copilot with nothing in it is treated the same way, and `ouro`'s check of a MiniMax key now notices these refusals too.

@@ -1,2 +1,0 @@
-- A watch whose machine is gone now leaves the task list once its expiry passes, on every machine, instead of staying `unknown` for good.
-- Cancelling a watch whose machine can't be heard now works: it shows as cancelled at once, the answer says its job isn't confirmed stopped, and that machine stops the job if it comes back.

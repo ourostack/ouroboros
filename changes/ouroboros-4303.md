@@ -1,1 +1,0 @@
-When someone replies in a long iMessage thread, the agent now sees the thread's newest message as well as its first. iMessage says only which message started the thread, so "remind me in a while" used to look like an answer to whatever began it, even hours and many messages later.

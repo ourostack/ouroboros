@@ -1,3 +1,0 @@
-When a turn moves between machines, Ouro checks for a previous send under both machines' keys. If it finds an attempt without a receipt, it stops and tells you to check the chat rather than passing the message on again.
-
-A receipt now confirms only the message it was for. If the same key comes back for another chat, other words or other files after a move, Ouro says so and sends nothing. The one case it can't tell apart is a key you chose yourself through the Control API, used again for the same chat after another machine sent the first message: the answer then says it is the first message's receipt, and that different words weren't sent. A turn that resumes no longer calls a message delivered when another machine had only handed it to a running turn.

@@ -1,1 +1,0 @@
-Doctor no longer calls a sense an old build, or says to reinstall, in the first 15 seconds after the sense connects. Until the sense has said what build it runs, the `build` line reads `unproven` and names the sense it's waiting for. A sense that reports its health without a commit is still red.

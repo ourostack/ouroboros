@@ -1,1 +1,0 @@
-The iMessage sense keeps picking up messages BlueBubbles never announced. In v2-alpha.57 its saved place slipped back by up to 50 messages every 10 seconds, so on a Mac with a long message history it soon lost sight of new ones.

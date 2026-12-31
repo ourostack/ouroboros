@@ -1,1 +1,0 @@
-When a turn stops for an approval and then goes on, the agent's friends server now hears the rest of it: the written answer to the approval, each message that joins the turn after it, and what the agent replies.

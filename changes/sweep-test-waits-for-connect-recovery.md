@@ -1,1 +1,0 @@
-- No user-facing change. The stuck-answer sweep test waits for the sense's connect recovery to finish before it writes its stuck answers, so the sweep no longer finds that recovery still running and leaves every answer for the next pass.

@@ -1,1 +1,0 @@
-`ouro-v2 sessions` now lists conversations after you restore `state/ouro.db` alone. It includes histories saved only on disk and shows each conversation once, even when its file is out of date. Listing a session or reading it with `--show` leaves the restored database unchanged.

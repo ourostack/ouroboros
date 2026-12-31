@@ -1,1 +1,0 @@
-`ouro-v2 up` now tells you within seconds when the daemon stops while starting, and gives the daemon's own reason. Before, it waited a minute and said only that nothing answered. An agent in a folder whose path is too long for its socket is refused straight away, with how many bytes too long it is, and `up --check` says so too.

@@ -1,1 +1,0 @@
-`ouro-v2 doctor` leaves habits marked `cancelled` or `canceled` alone. They stay stopped even if asked to run now. Doctor still flags unrecognized statuses, but no longer suggests switching the habit on and says to make the repair in a turn with Family trust. `tune_habit` can now end a habit with `cancelled`, and says so when you change one that has ended.

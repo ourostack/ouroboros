@@ -1,1 +1,0 @@
-If `ouro self-update` runs out of time checking a new release, it keeps the current version active and checks the installed copy again on the next pass. `ouro-v2 doctor` turns red after three such timeouts in a row. When a release fails its checks, doctor says to wait for a newer one.

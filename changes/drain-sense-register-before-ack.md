@@ -1,1 +1,0 @@
-- The v2 sense host now registers a plugin's connection before it answers the handshake, so a sense is no longer refused as "not connected" merely because registration lagged the handshake answer (a legitimate disconnect or replacement can still end a connection). The handshake answer is still the first frame the plugin receives.

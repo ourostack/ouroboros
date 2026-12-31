@@ -1,1 +1,0 @@
-- When your agent goes to finish a step of something you asked for, it is first shown up to five messages it has sent you since that share a word with the step, the newest among them, and the step stays open until it has compared them. Before, it could tick a step off after giving you less than it had said you'd get, without telling you.

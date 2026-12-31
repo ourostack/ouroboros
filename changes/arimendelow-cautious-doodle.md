@@ -1,1 +1,0 @@
-The v2 daemon no longer keeps every event in memory. After a restart, agents can use `arc_query` on `daemon_events` to find recent warnings, errors and turn boundaries without storing private payloads.

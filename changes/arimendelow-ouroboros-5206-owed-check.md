@@ -1,1 +1,0 @@
-Your agent starts answering sooner when it has a long history. Before each turn it looks for messages it still owes a reply, and it used to open every message of the past week to do that. Now it opens only the ones whose turn failed, and those in the same chats.

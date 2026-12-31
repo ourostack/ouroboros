@@ -1,1 +1,0 @@
-The context-loss Sentinel now clears its own old history, which used to grow for good: about 6 MB a day on a small KVM. It keeps the newest days that together hold at least 512 receipts, and clears older ones already on the machine. Its latest receipts read back as before.

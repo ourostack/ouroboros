@@ -1,1 +1,0 @@
-On a Mac, a sense that was already hung when the daemon started now comes back by itself too. The daemon restarts one that hasn't connected two minutes after the daemon started, and tells the agent if three tries didn't bring it back.

@@ -1,1 +1,0 @@
-- v2 agents no longer have a `subagent_status` tool. `subagent_wait` with a short `timeout_ms` checks a child without blocking and returns its result once it has finished.

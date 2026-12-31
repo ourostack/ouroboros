@@ -1,1 +1,0 @@
-When an agent's turn calls a tool whose MCP server never started, the answer now says why it failed, when Ouro tries again, and where what the server printed is. The earlier change that promised this missed calls made during a turn, which were still told only "unknown tool".

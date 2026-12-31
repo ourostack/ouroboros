@@ -1,1 +1,0 @@
-- The npm trust healer keeps one browser profile between runs, so npm's bot check, once passed, doesn't stop the next run. It deletes npm's sign-in cookies from that profile at the end of every run.

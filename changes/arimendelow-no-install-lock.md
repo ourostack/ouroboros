@@ -1,1 +1,0 @@
-`ouro-v2 update` no longer locks the install directory. It checks what is there just before replacing it, so a slow download never puts an older release over a newer one, and `--from-main` leaves a directory that already holds that commit alone.

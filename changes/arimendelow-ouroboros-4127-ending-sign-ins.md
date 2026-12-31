@@ -1,2 +1,0 @@
-- Your agent now hears that a GitHub Copilot sign-in is about to end while it still works. In the last 7 days `ouro-v2 doctor` is red for it, and the agent is told once for each end date, on one of its machines, so you are asked once. If you already signed in again on another machine, the agent takes the newer one from its vault, once GitHub answers it, and asks you nothing.
-- `ouro-v2 doctor` names the sign-ins that have no end date, and the ones it can't tell for, instead of leaving them out.

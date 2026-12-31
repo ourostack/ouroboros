@@ -1,1 +1,0 @@
-Every day, real agents also do everyday jobs with only the `ouro-v2` command line, as a made-up agent. When the same thing trips them in two or more tries in a run, an issue opens here with what they typed and what came back.

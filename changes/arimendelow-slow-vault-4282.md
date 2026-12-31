@@ -1,1 +1,0 @@
-When an agent on ouro-v2 waits for a new sign-in and one is saved on its computer, it goes on within seconds, even while its vault is slow or doesn't answer. Agents that wait together read the vault once a minute between them, and say once that it can't be read. A sign-in that is changed only in the vault can take up to a minute longer to be noticed.

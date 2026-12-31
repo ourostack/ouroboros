@@ -1,2 +1,0 @@
-- Stop retrying source readiness or dispatch during external-event reconciliation for receipts whose agent has no bundle or home on this machine, dead-lettering those receipts once with a clear reason instead.
-- Age out undispatched external-event receipts that sit in `received` with zero attempts for 30 days by dead-lettering them once instead of retrying them indefinitely, even when unchanged duplicates arrive.

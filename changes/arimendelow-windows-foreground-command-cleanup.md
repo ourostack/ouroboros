@@ -1,1 +1,0 @@
-On Windows, if the daemon is killed, Windows stops its foreground commands and their children. The affected conversation or scheduled task waits for confirmation before it resumes. Status lists sessions still waiting. Other conversations and background jobs can continue. A command may already have finished its work before the crash.

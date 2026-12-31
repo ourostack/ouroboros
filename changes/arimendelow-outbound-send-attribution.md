@@ -1,1 +1,0 @@
-When another session sends a message into a chat, the next turn now sees which session sent it and when, just as a running turn does. The recipient still gets only the message. A send without a known session shows the time without naming a sender.

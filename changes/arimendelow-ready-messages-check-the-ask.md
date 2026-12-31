@@ -1,1 +1,0 @@
-Before your agent messages you that something you asked for is ready, `send_message` now asks it to read what you asked for where you said it, and to open the finished thing as you will. If the two differ, it fixes that or tells you plainly in the message.

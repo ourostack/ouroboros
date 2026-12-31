@@ -1,1 +1,0 @@
-- The macOS builds of `ouro-v2` and its senses are now sent to Apple to be notarized, and run with its hardened runtime, so a Mac can check with Apple that they were scanned and come from us. Commands you run through `ouro-v2` can still ask for your calendar, contacts, photos, camera and microphone. When Apple is slow, a release can come out a little before its approval.

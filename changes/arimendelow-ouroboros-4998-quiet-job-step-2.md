@@ -1,1 +1,0 @@
-When a job the agent handed off goes quiet, the message that wakes the agent now names the call the job is in, such as the command it is running, or says it is most likely waiting for the model. If the job made several calls at once, the message lists them. Commands are shortened and secrets hidden.

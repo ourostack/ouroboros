@@ -1,1 +1,0 @@
-When an agent texts someone on iMessage and Messages hasn't said the text arrived, `send_message` now says so instead of giving a delivery time. The text may still be waiting on a very busy Mac, or the person's phone may be off. The agent is told not to send it again. Groups are unchanged, since Messages gives no receipts there.

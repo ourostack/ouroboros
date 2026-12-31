@@ -1,1 +1,0 @@
-- When a message to someone may not have arrived, the agent's note about it now survives a restart. The agent still reads it in that chat's next turn, so it can tell them again if they missed it. The note used to be lost if Ouroboros restarted first, or if the turn that read it stopped before answering.

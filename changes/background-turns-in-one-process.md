@@ -1,1 +1,0 @@
-On a small machine (one set to unload idle workers), an agent's background work now runs inside the daemon instead of in a second Ouro process with its own Desk server. A message from another agent no longer leaves such a machine too short of memory to answer. A chat doesn't wait for a background job.

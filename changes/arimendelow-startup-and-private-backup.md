@@ -1,1 +1,0 @@
-`ouro-v2 up` sets up the daemon at login on a Mac or at boot with systemd on Linux. Run it again to finish an interrupted setup. Before a new v2 agent's first chat, it makes a private copy of the initial files on the GitHub account signed in to `gh`, or says why there is no confirmed backup and how to retry.

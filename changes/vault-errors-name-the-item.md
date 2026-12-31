@@ -1,1 +1,0 @@
-When a vault item that should be JSON isn't, for example because someone pasted a bare API key into it, the error now names the item and shows none of its text. Before, it quoted the first characters, which could be the start of a secret.

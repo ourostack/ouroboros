@@ -1,1 +1,0 @@
-GitHub's security alerts for Ouro now match the packages it installs. Before, they read an outdated list, so fixed problems still showed as open. `npm run worktree:bootstrap` now checks against the same list.

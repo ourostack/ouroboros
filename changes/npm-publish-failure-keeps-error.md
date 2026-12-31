@@ -1,1 +1,0 @@
-When a package publish fails, the release job now reports npm's own error lines, exit status and signal instead of the long list of packed files, and exits through the normal exit code path. A spawn failure keeps its code and any partial output.

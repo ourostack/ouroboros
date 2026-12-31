@@ -1,1 +1,0 @@
-When you talk over your agent on a call, it stops and stays quiet until you've finished. Before, it could carry on if you spoke just as it was about to, or start its next sentence while you were still talking. On Windows, a call no longer cuts out when a sound arrives at the instant the app stops waiting for one.

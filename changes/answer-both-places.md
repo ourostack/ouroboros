@@ -1,1 +1,0 @@
-When someone writes in a reply thread and in the main chat, or in two threads, at about the same time, the agent now answers each message in its own place. Before, Sonnet often answered both in one message, in only one of the two places. The agent is told at that moment that the two messages want separate answers.

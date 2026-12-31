@@ -1,2 +1,0 @@
-- `ouro-v2 time-turns` times the engine's own part of a reply. It sends as many messages as you ask to a throwaway agent with the offline model, says how long they took and deletes the agent, so nothing lands in a real agent's record and no model is paid.
-- After `ouro-v2 run-turn` on a real agent, the output now says which model the turn used, that it is kept in that agent's record, and that `time-turns` is the way to time the engine. `run-turn --help` says that a `--synthetic` turn is kept too.

@@ -1,1 +1,0 @@
-`send_message` can send pictures and files to another agent directly or through a relay. Attach up to 10 files totaling 512 KiB. If an older agent can take only the text, the receipt says which part went through.

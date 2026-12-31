@@ -1,1 +1,0 @@
-Messages that arrived no longer stay stuck when saving their delivery receipt fails once. Receipt saving is retried without sending again; a lasting database failure keeps the returned receipt privately beside the store for recovery, including after a restart. Sends whose delivery is genuinely unknown remain visible.

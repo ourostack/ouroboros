@@ -1,1 +1,0 @@
-The full now board shows which steps of a person's ask have nobody linked, even when a watch is running on the same card. A session, task or watch can name the steps it has. Finish a step by its original number when two have the same name. A delivered reminder no longer closes an ask with steps left.

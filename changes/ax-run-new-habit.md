@@ -1,1 +1,0 @@
-`run_habit_now` reads the habit's file first, so a habit can run in the same turn that wrote or changed it. Before, a new one was "not found in synced habits" until the next turn, and a changed one ran its old text.

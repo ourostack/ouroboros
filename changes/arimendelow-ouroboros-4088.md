@@ -1,1 +1,0 @@
-When an agent watches a background job for a line and the job ends without printing one, the wake now says first that no line matched, so a job that ended well no longer reads as the failure the agent was watching for. The `shell` tool also says that such a job wakes the agent when it exits.

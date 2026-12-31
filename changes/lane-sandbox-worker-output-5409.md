@@ -1,1 +1,0 @@
-Sandbox cleanup tests now wait for their sleeper to report that it has started, rather than signalling between its fork and exec. This prevents a ready worker from waiting on a sleeper that missed SIGTERM, while retaining the cleanup-output, launcher-status and stopped-worker checks.
