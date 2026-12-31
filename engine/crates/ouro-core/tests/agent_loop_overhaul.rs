@@ -1515,6 +1515,33 @@ fn words_before_a_tool_call_and_an_empty_ending_are_labelled_too() {
     assert_eq!(saved.as_deref(), Some(whole.as_str()));
 }
 
+#[test]
+fn a_file_the_older_model_sends_is_labelled_and_a_call_with_nothing_to_send_is_left_alone() {
+    let send = |id: &str, chat: &str, rest: Value| {
+        let mut to = json!({"sense": "teams", "conversation_id": chat});
+        to.as_object_mut()
+            .unwrap()
+            .extend(rest.as_object().unwrap().clone());
+        Ok(calls(&[(id, "send_message", to)]))
+    };
+    let file = json!([{"path": "/tmp/a.png"}]);
+    let rig = Rig::new(Scripted::with_replies(vec![
+        blocked(),
+        send("s1", "chat-1", json!({"text": "", "attachments": file})),
+        send("s2", "chat-2", json!({"attachments": file})),
+        send("s3", "chat-3", json!({"text": "", "attachments": []})),
+        send("s4", "chat-4", json!({"text": 7, "attachments": file})),
+        Ok(say("Sent.")),
+    ]));
+    let mut history = Vec::new();
+    run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("go")).unwrap();
+    let sent: Vec<_> = (history.iter())
+        .flat_map(Message::tool_uses)
+        .map(|(_, _, input)| input["text"].clone())
+        .collect();
+    assert_eq!(sent, [json!(LABEL), json!(LABEL), json!(""), json!(7)]);
+}
+
 /// Sends messages, except those that say "fail".
 struct Post;
 

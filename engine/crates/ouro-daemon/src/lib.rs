@@ -1980,7 +1980,12 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
                     };
                 }
                 answer => {
-                    if answer.is_ok() && sent > 0 {
+                    // A blocked request goes to the older model with no more images than it had.
+                    let fits = matches!(
+                        answer,
+                        Ok(_) | Err(ModelError::Refused(_) | ModelError::RefusedForNow { .. })
+                    );
+                    if fits && sent > 0 {
                         self.image_bytes.store(limit, Ordering::SeqCst);
                     }
                     return answer;

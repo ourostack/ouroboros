@@ -305,11 +305,13 @@ impl ModelExecutor for FailoverChain {
             )));
         }
         let mut last: Option<ModelError> = None;
+        // Told only when nobody could be asked: it says nothing about the ones that were.
+        let mut skipped: Option<ModelError> = None;
         for (i, entry) in self.state.entries.iter().enumerate() {
             let mut req = request.clone();
             req.model = entry.model.clone();
             if let Err(why) = req.may_ask(&entry.model) {
-                last.get_or_insert(why);
+                skipped.get_or_insert(why);
                 continue;
             }
             let asked = Some(self.state.clock.now_ms());
@@ -344,6 +346,8 @@ impl ModelExecutor for FailoverChain {
                 Err(other) => return Err(other),
             }
         }
-        Err(last.unwrap_or_else(|| ModelError::Invalid("failover chain has no entries".into())))
+        Err(last
+            .or(skipped)
+            .unwrap_or_else(|| ModelError::Invalid("failover chain has no entries".into())))
     }
 }
