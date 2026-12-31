@@ -754,11 +754,12 @@ pub fn recovery(
                  If an update of the agent is running there, let it finish and check again. If not, \
                  find out what removed the file, only by reading: on a Mac, \
                  `/var/log/com.apple.xpc.launchd/launchd.log` says what killed the daemon, and \
-                 `mdatp threat list` what Microsoft Defender removed. If security software removed \
-                 it, or you can't tell what did, don't put it back, install it again, or change \
-                 that software: that is for the machine's owner to decide, so tell your owner what \
-                 you found and ask. Only if you have seen that something else removed it, install \
-                 `ouro-v2` there again."
+                 `mdatp threat list` what Microsoft Defender removed. Don't use `mdatp threat get` \
+                 or `mdatp exclusion list` there: they wait for an admin password on that Mac's \
+                 screen. If security software removed it, or you can't tell what did, don't put it \
+                 back, install it again, or change that software: that is for the machine's owner to \
+                 decide, so tell your owner what you found and ask. Only if you have seen that \
+                 something else removed it, install `ouro-v2` there again."
             );
         }
         Fault::Link => {

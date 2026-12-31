@@ -915,6 +915,8 @@ fn a_peer_whose_program_is_gone_is_left_to_its_machines_owner() {
     let text = &wake().prompt;
     for want in [
         "`wdavdaemon` (Microsoft Defender) killed the daemon",
+        "`mdatp threat list`",
+        "Don't use `mdatp threat get` or `mdatp exclusion list` there",
         "don't put it back",
         "for the machine's owner to decide",
     ] {
