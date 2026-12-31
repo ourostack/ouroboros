@@ -41,11 +41,11 @@ use std::sync::Arc;
 pub(crate) const SESSIONS_DEFAULT_LIMIT: usize = 20;
 /// The most `--limit` may ask `sessions` for.
 pub(crate) const SESSIONS_MAX_LIMIT: usize = 200;
-// The existing 2026-12-27 memory-search cap kept replies to the first 30 hits; its size was not measured.
+// 30 hits: maintainer 12-27, preserve the existing memory-search cap; guess, not measured.
 pub(crate) const MEMORY_SEARCH_MAX_LIMIT: usize = 30;
-// The 2026-12-30 CLI review asked for 100 and 200; cap output at 200 until pagination exists.
+// 200 promises: reviewer 12-30, support the requested sizes without unbounded output; documented.
 pub(crate) const OBLIGATIONS_MAX_LIMIT: usize = 200;
-// Preserve the 30-promise default that preceded the 2026-12-30 review.
+// 30 promises: maintainer 12-27, preserve the previous list default; guess, not measured.
 const OBLIGATIONS_DEFAULT_LIMIT: usize = 30;
 /// Characters of one message `sessions --show` gives before cutting it.
 const MESSAGE_CHARS: usize = 2_000;

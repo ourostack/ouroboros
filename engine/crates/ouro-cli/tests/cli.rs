@@ -159,7 +159,7 @@ fn refusals_offer_help_for_the_command() {
                 .contains("help --json")
         );
         assert_eq!(result["next"][0]["command"], command);
-        assert!(call(&args).stderr.contains(&command));
+        assert!(call(args).stderr.contains(&command));
     }
 }
 

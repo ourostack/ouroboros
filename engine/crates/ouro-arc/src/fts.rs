@@ -36,8 +36,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 pub const DEFAULT_MEMORY_LIMIT: usize = 10;
-/// The 2026-12-30 CLI review requested lists of 200 promises. One extra lets the CLI
-/// establish whether more exist; this bound limits recall output, not the underlying records.
+/// 201 hits: Copilot 12-30, one beyond the review's 200-promise list to detect more; derived.
 pub const MAX_MEMORY_LIMIT: usize = 201;
 
 pub const KIND_DIARY: &str = "diary";
