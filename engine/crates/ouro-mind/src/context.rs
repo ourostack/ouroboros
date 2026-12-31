@@ -7,7 +7,7 @@
 use crate::budget::ContextBudget;
 use ouro_core::message::media_note;
 use ouro_core::{ContentBlock, Message, Role, ToolDescriptor, estimate_tokens};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Saved session history names each image by a `session-media:<sha256 hex>` handle for a
@@ -52,6 +52,8 @@ pub fn estimate_sent_tokens(messages: &[Message]) -> usize {
 struct SchemaCost {
     outputs: HashMap<String, usize>,
     call: usize,
+    /// A later old result can outlive this call if replacing it saves nothing yet.
+    shared: Vec<(usize, String, usize)>,
 }
 
 impl SchemaCost {
@@ -116,13 +118,18 @@ fn schema_costs(sent: &[Message], tools: &[ToolDescriptor], keep_from: usize) ->
             continue;
         }
         let schema = tool.input_schema.to_string().len().div_ceil(4);
-        // Reserve the shared copy on the last thing to leave: protected
-        // calls, protected search results, older calls, then older results.
+        // Protected references outlive older calls. Otherwise the call needs
+        // the last copy even if the output pass removes every reference.
         if let Some(&at) = call {
             costs[at].call += tool.description.len().div_ceil(4);
             if at >= keep_from || results.last().is_none_or(|(i, _)| *i < keep_from) {
                 costs[at].call += schema;
-                results.pop();
+                if let Some((later, id)) = results.pop()
+                    && later > at
+                    && later < keep_from
+                {
+                    costs[at].shared.push((later, id, schema));
+                }
             }
         }
         for (at, id) in results {
@@ -203,6 +210,12 @@ impl TrimReport {
     pub fn trimmed(&self) -> bool {
         self.messages_dropped > 0 || self.outputs_dropped > 0
     }
+
+    fn drop_output(&mut self, at: usize, id: &str) {
+        self.outputs.0.push((at, id.to_owned()));
+        self.outputs_dropped += 1;
+        self.outputs_before = self.outputs_before.max(at + 1);
+    }
 }
 
 /// Trims `messages` as [`trim_report`] says. An image that leaves is named by its path in the
@@ -282,17 +295,20 @@ pub fn trim_report_with_tools(
     let own_before = own_before.clamp(keep_from, sent.len());
     let mut remaining = measured_tokens as f64;
 
-    let schemas = schema_costs(sent, tools, keep_from);
+    let mut schemas = schema_costs(sent, tools, keep_from);
     let size = |at: usize| sent_size(&sent[at]) + schemas[at].tokens();
     let estimated = (0..sent.len()).map(size).sum::<usize>();
     // The fixed part stays whatever leaves, so nothing that leaves is credited with any of it.
     let fixed = budget.fixed_tokens as f64;
     let share = (remaining - fixed).max(0.0) / estimated.max(1) as f64;
-    let outputs = |at: usize| old_outputs(sent, at, &schemas[at]);
     // What a message still takes once its output has left.
-    let size_left = |at: usize| match size(at) {
-        0 => 0,
-        size => size.saturating_sub(outputs(at).iter().map(|(_, tokens)| tokens).sum::<usize>()),
+    let size_left = |at: usize, schema: &SchemaCost| {
+        let size = sent_size(&sent[at]) + schema.tokens();
+        let freed = old_outputs(sent, at, schema)
+            .iter()
+            .map(|(_, tokens)| tokens)
+            .sum();
+        size.saturating_sub(freed)
     };
     // What of the current turn has to stay is as fixed as the instructions are. Older messages
     // share the room beside it, or one long message would push out all of them.
@@ -302,43 +318,77 @@ pub fn trim_report_with_tools(
     let beside = budget.clone().with_fixed(if whole < budget.trims_past() {
         whole
     } else {
-        let own = (keep_from..own_before).map(size_left).sum::<usize>();
+        let own = (keep_from..own_before)
+            .map(|at| size_left(at, &schemas[at]))
+            .sum::<usize>();
         with_turn(own + (own_before..sent.len()).map(size).sum::<usize>())
     });
     let target = beside.target_tokens();
     report.target_tokens = target;
-    let take_outputs =
-        |range: std::ops::Range<usize>, remaining: &mut f64, report: &mut TrimReport| {
-            for at in range {
-                if *remaining <= target as f64 {
-                    return;
-                }
-                if sent[at].removed.is_some() {
-                    continue;
-                }
-                for (id, freed) in outputs(at) {
-                    *remaining -= share * freed as f64;
-                    report.outputs.0.push((at, id.to_owned()));
-                    report.outputs_dropped += 1;
-                    report.outputs_before = at + 1;
-                }
+    let take_outputs = |range: std::ops::Range<usize>,
+                        schemas: &[SchemaCost],
+                        remaining: &mut f64,
+                        report: &mut TrimReport| {
+        for at in range {
+            if *remaining <= target as f64 {
+                return;
             }
-        };
-    take_outputs(0..keep_from, &mut remaining, &mut report);
+            if sent[at].removed.is_some() {
+                continue;
+            }
+            for (id, freed) in old_outputs(sent, at, &schemas[at]) {
+                *remaining -= share * freed as f64;
+                report.drop_output(at, id);
+            }
+        }
+    };
+    take_outputs(0..keep_from, &schemas, &mut remaining, &mut report);
     if remaining <= target as f64 {
         return report;
     }
 
-    // Every older output has left by now, so a message frees only the rest of itself.
+    // Removing a call can make a later short reference worth trimming for
+    // the first time. Give it that chance before losing more conversation.
     let mut cut = 0;
     while cut < keep_from && remaining > target as f64 {
         let end = block_end(messages, cut).min(keep_from);
-        remaining -= share * (cut..end).map(size_left).sum::<usize>() as f64;
+        remaining -= share
+            * (cut..end)
+                .map(|at| size_left(at, &schemas[at]))
+                .sum::<usize>() as f64;
+        let (past, kept) = schemas.split_at_mut(end);
+        let mut reconsider = BTreeSet::new();
+        for &(later, ref id, tokens) in past[cut..].iter().flat_map(|cost| &cost.shared) {
+            if later < end
+                || report
+                    .outputs
+                    .0
+                    .iter()
+                    .any(|(i, key)| *i == later && key == id)
+            {
+                continue;
+            }
+            remaining += share * tokens as f64;
+            *kept[later - end].outputs.entry(id.clone()).or_default() += tokens;
+            reconsider.insert((later, id.as_str()));
+        }
+        for (later, id) in reconsider {
+            if remaining <= target as f64 {
+                break;
+            }
+            if let Some((_, freed)) = old_outputs(sent, later, &kept[later - end])
+                .into_iter()
+                .find(|(key, _)| *key == id)
+            {
+                remaining -= share * freed as f64;
+                report.drop_output(later, id);
+            }
+        }
         cut = end;
     }
     report.messages_dropped = cut;
 
-    take_outputs(keep_from..own_before, &mut remaining, &mut report);
+    take_outputs(keep_from..own_before, &schemas, &mut remaining, &mut report);
     report
 }
 

@@ -376,10 +376,11 @@ fn a_replayed_schema_counts_against_the_window_but_an_unused_one_does_not() {
 }
 
 #[test]
-fn a_protected_retry_still_pays_for_a_schema_after_its_older_call_leaves() {
+fn a_later_search_still_pays_for_a_schema_after_its_older_call_leaves() {
     use ouro_mind::context::{
         estimate_sent_tokens, replayed_schema_tokens, trim_report_with_tools,
     };
+    use ouro_providers::chat::{self, ChatOptions, MaxTokensField};
     let tools = [
         ToolDescriptor::new("find_tools", "Find", json!({})),
         ToolDescriptor::new(
@@ -424,28 +425,49 @@ fn a_protected_retry_still_pays_for_a_schema_after_its_older_call_leaves() {
         budget.fixed_tokens + estimate_sent_tokens(chat) + replayed_schema_tokens(chat, &tools)
     };
     assert!(size(&history) > 35_000);
-    let trim = trim_report_with_tools(
-        &history,
-        &history,
-        &budget,
-        size(&history),
-        keep,
-        keep,
-        &tools,
-    );
-    let fixed = size(&history[keep..]);
-    assert_eq!(trim.target_tokens, fixed + (20_000 - fixed) / 2);
-    let kept = &history[trim.messages_dropped..];
-    assert!(size(kept) <= trim.target_tokens, "{trim:?}");
-    assert!(kept.ends_with(&history[keep..]));
-    let mut req = ModelRequest::new("outward", "synthetic-1", kept.to_vec());
-    req.tools = tools.to_vec();
-    let responses = ouro_providers::responses::build_body(&req, None).unwrap();
-    assert!(
-        serde_json::to_vec(&responses).unwrap().len().div_ceil(4) + budget.fixed_tokens < 20_000
-    );
-    let native = ouro_providers::anthropic::build_body(&req).unwrap();
-    assert!(native["messages"].to_string().contains("tool_reference"));
+    // A retry protects the later search. On the following turn its short
+    // result can make room, but only once the older call no longer needs it.
+    for protected in [keep, history.len()] {
+        let trim = trim_report_with_tools(
+            &history,
+            &history,
+            &budget,
+            size(&history),
+            protected,
+            protected,
+            &tools,
+        );
+        let fixed = size(&history[protected..]);
+        assert_eq!(trim.target_tokens, fixed + (20_000 - fixed) / 2);
+        let mut kept = history.clone();
+        trim.outputs.apply(&mut kept, 0, Path::new(""));
+        kept.drain(..trim.messages_dropped);
+        assert!(size(&kept) <= trim.target_tokens, "{trim:?}");
+        assert!(kept.ends_with(&history[protected..]));
+        if protected == history.len() {
+            assert_eq!(trim.messages_dropped, 4, "keep all six later messages");
+        }
+        let mut req = ModelRequest::new("outward", "synthetic-1", kept);
+        req.tools = tools.to_vec();
+        let options = ChatOptions {
+            max_tokens_field: MaxTokensField::MaxTokens,
+            reasoning_effort: None,
+            max_output_tokens_limit: None,
+        };
+        for wire in [
+            ouro_providers::responses::build_body(&req, None).unwrap(),
+            chat::build_body(&req, &options).unwrap(),
+        ] {
+            let wire = wire.to_string();
+            assert_eq!(wire.contains("input schema:"), protected == keep);
+            assert!(wire.len().div_ceil(4) + budget.fixed_tokens < 20_000);
+        }
+        let native = ouro_providers::anthropic::build_body(&req).unwrap();
+        assert_eq!(
+            native["messages"].to_string().contains("tool_reference"),
+            protected == keep
+        );
+    }
 }
 
 #[test]
