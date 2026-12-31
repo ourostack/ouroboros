@@ -158,6 +158,7 @@ struct Rig {
     events: Vec<mpsc::Sender<EventMessage>>,
     cancel: CancelToken,
     ends_turn: EndsTurn,
+    fallback: Option<ModelFallback>,
 }
 
 impl Rig {
@@ -194,6 +195,7 @@ impl Rig {
             events,
             cancel: CancelToken::new(),
             ends_turn: EndsTurn::default(),
+            fallback: None,
         }
     }
 
@@ -221,6 +223,7 @@ impl Rig {
             ModelRequest::new("outward", "synthetic", vec![Message::user_text("hello")]);
         request.silent_chat = chat.then(|| "synthetic-chat".into());
         request.ends_turn = self.ends_turn;
+        request.fallback = self.fallback.clone();
         ask(&self.executor, request, &self.cancel)
     }
 
@@ -938,6 +941,83 @@ fn an_end_the_turn_can_mend_is_the_one_it_gets_unless_a_policy_refused_either() 
             assert!(rig.started.try_recv().is_err());
         }
     }
+}
+
+fn older(answered: bool) -> ModelFallback {
+    ModelFallback {
+        from: "synthetic".into(),
+        to: "older".into(),
+        answered,
+    }
+}
+
+fn blocked() -> ModelError {
+    ModelError::RefusedForNow {
+        category: "synthetic".into(),
+        fallback: older(false),
+    }
+}
+
+/// The older model can be asked sooner than the second request, sent to the same one, can answer.
+#[test]
+fn a_block_that_an_older_model_may_take_over_is_what_the_turn_gets_at_once() {
+    let rig = Rig::new(None);
+    let stream = rig.stream(true);
+    rig.start();
+    rig.clock.set(30_000);
+    let (_, second) = rig.start();
+    rig.events[0].send(Some(Err(blocked()))).unwrap();
+    assert_eq!(collect_response(stream), Err(blocked()));
+    assert!(second.is_cancelled());
+}
+
+/// The older model takes over once, and gets the blocked request whole or not at all.
+#[test]
+fn what_the_turn_can_mend_depends_on_whether_an_older_model_has_taken_over() {
+    let too_long = || ModelError::ContextOverflow("synthetic".into());
+    let gave_up = || ModelError::RateLimited {
+        retry_after_ms: Some(600_000),
+    };
+    for (fallback, first, second, gets_second) in [
+        (None, gave_up(), blocked(), true),
+        (None, ModelError::Refused("flat".into()), blocked(), false),
+        (Some(older(false)), blocked(), too_long(), false),
+        (Some(older(false)), gave_up(), too_long(), false),
+        (Some(older(true)), gave_up(), too_long(), true),
+        (Some(older(true)), blocked(), too_long(), false),
+    ] {
+        let mut rig = Rig::new(None);
+        rig.fallback = fallback;
+        let stream = rig.stream(true);
+        rig.start();
+        rig.clock.set(30_000);
+        rig.start();
+        // The second ends first, so that the first's end can't already be the answer.
+        rig.events[1].send(Some(Err(second.clone()))).unwrap();
+        rig.clock.settle();
+        rig.events[0].send(Some(Err(first.clone()))).unwrap();
+        let expected = if gets_second { &second } else { &first };
+        assert_eq!(collect_response(stream).as_ref(), Err(expected));
+    }
+}
+
+#[test]
+fn a_dropped_requests_usage_goes_to_the_older_model_that_took_over() {
+    let mut rig = Rig::new(None);
+    rig.fallback = Some(older(false));
+    let stream = rig.stream(true);
+    rig.start();
+    rig.clock.set(30_000);
+    let (second, _) = rig.start();
+    assert_eq!(second.fallback, rig.fallback);
+    rig.send(2, ModelEvent::TextDelta("answer".into()));
+    rig.end(2);
+    assert_eq!(collect_response(stream).unwrap().text(), "answer");
+    rig.usage(1);
+    rig.end(1);
+    let dropped = rig.discarded.recv_timeout(WATCHDOG).unwrap();
+    assert_eq!(dropped.attrs["model"], "older");
+    assert_eq!(dropped.attrs["output_tokens"], 7);
 }
 
 /// While the second only waits to try again, nobody is working on the answer.

@@ -217,7 +217,7 @@ impl FailoverStream {
             if req.may_ask(&entry.model).is_err() {
                 continue;
             }
-            self.cancel.asks_model(&entry.model);
+            self.cancel.asks_model(req.asked_model());
             let asked = Some(self.state.clock.now_ms());
             // How long the turn has stood still counts from here.
             self.cancel.beat();
@@ -319,7 +319,7 @@ impl ModelExecutor for FailoverChain {
                 skipped.get_or_insert(why);
                 continue;
             }
-            cancel.asks_model(&entry.model);
+            cancel.asks_model(req.asked_model());
             let asked = Some(self.state.clock.now_ms());
             if i > 0 {
                 // How long the turn has stood still counts from here.

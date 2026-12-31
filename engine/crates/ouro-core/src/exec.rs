@@ -1315,6 +1315,11 @@ impl ModelRequest {
         self.fallback.as_ref().is_some_and(|f| !f.answered)
     }
 
+    /// The model that is to answer this: the older one, once it took over from `model`.
+    pub fn asked_model(&self) -> &str {
+        self.fallback.as_ref().map_or(&self.model, |f| &f.to)
+    }
+
     /// Whether a lane may ask its model `model` for this. Once a turn has a fallback, only the
     /// provider that blocked it may, or the answer would carry another model's name.
     pub fn may_ask(&self, model: &str) -> Result<(), ModelError> {

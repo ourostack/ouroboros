@@ -366,7 +366,7 @@ impl RetryingStream {
                 return Err(ModelError::Cancelled);
             }
             let request = continuation.as_ref().unwrap_or(&self.request);
-            self.cancel.asks_model(&request.model);
+            self.cancel.asks_model(request.asked_model());
             let now = self.executor.clock.now_ms();
             self.tries.asked(now, self.cancel.times_heard());
             match self
