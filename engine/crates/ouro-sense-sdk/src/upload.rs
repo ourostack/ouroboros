@@ -8,12 +8,12 @@ use std::time::Duration;
 pub struct UploadTimes {
     /// To reach the service, on top of the time a file's size earns.
     pub connect: Duration,
-    /// The slowest connection waited for. On a slower one the upload is stopped partway, so the
-    /// file isn't there and the agent hears that.
+    /// The slowest connection waited for. On a slower one a large upload is stopped partway, so
+    /// the file isn't there and the agent hears that.
     pub bytes_per_second: u64,
     /// For the service to answer once it has everything.
     pub answer: Duration,
-    /// For all the parts of the text together.
+    /// Every part of the text starts within this, and then has as long again to arrive.
     pub words: Duration,
     /// What the host waits beyond all of that.
     pub spare: Duration,
