@@ -4,6 +4,8 @@
 //! - JSON-RPC 2.0 over stdio (`initialize` -> `notifications/initialized` -> `tools/list` ->
 //!   `tools/call`) via `ouro_mcp::StdioTransport` + `ouro_mcp::Client` (plus HTTP support when an
 //!   entry declares `url`).
+//! - Bundle edits retire only changed or removed configurations. A turn keeps the routes it
+//!   saw, never a lease on a process: only calls already using a connection keep it alive.
 //! - The first turn starts servers in parallel. Each has one deadline from credential lookup
 //!   through discovery and startup retries. Other turns use the tools already connected. A
 //!   server that never started is tried again by the first turn after a wait that doubles with
@@ -340,10 +342,31 @@ struct ServerView {
     retry_after: Option<Duration>,
 }
 
-struct ServerSlot {
+/// The identity of one configuration, not its position or name. A route keeps this identity
+/// across a reconnect and an update of the server, but never across a removal and re-addition,
+/// even with identical settings.
+struct Server {
     entry: McpServerEntry,
+    /// What a pending approval remembers of its server. A digest of the settings, so an approval
+    /// outlives a daemon restart but not an edit, and the settings themselves are never saved.
+    /// An updater-owned swap keeps it; an explicit version replacement does not.
+    binding: String,
+    /// Held while checking and restarting the server, so calls that find it down at the same
+    /// moment restart it once. An update of the server keeps it, and with it the identity.
+    restart: Arc<Mutex<()>>,
+}
+
+impl Server {
+    fn is(&self, other: &Server) -> bool {
+        Arc::ptr_eq(&self.restart, &other.restart)
+    }
+}
+
+struct ServerSlot {
+    server: Arc<Server>,
     package: Option<updates::Package>,
     state: ServerState,
+    startup_notes: Vec<String>,
     /// Tools from the server's last good connection. They stay listed while it is down: calling
     /// one is what restarts it, and the model's tool list doesn't change under it.
     tools: Vec<Tool>,
@@ -372,8 +395,13 @@ impl ServerSlot {
     fn new(entry: McpServerEntry) -> Self {
         Self {
             package: None,
-            entry,
+            server: Arc::new(Server {
+                binding: updates::binding(&entry),
+                entry,
+                restart: Arc::default(),
+            }),
             state: ServerState::Pending,
+            startup_notes: Vec::new(),
             tools: Vec::new(),
             restarts: 0,
             recent_restarts: VecDeque::new(),
@@ -402,7 +430,7 @@ impl ServerSlot {
     }
 
     fn transport_kind(&self) -> &'static str {
-        match &self.entry.transport {
+        match &self.server.entry.transport {
             McpEntryTransport::Stdio { .. } => "stdio",
             McpEntryTransport::Http { .. } => "http",
         }
@@ -422,7 +450,7 @@ impl ServerSlot {
         self.tools
             .iter()
             .rfind(|t| t.name == tool)
-            .map(|t| ToolContract::of(t, self.entry.require_approval))
+            .map(|t| ToolContract::of(t, self.server.entry.require_approval))
     }
 
     /// Spends one restart.
@@ -573,7 +601,7 @@ impl ToolContract {
 
 #[derive(Clone)]
 struct ToolRoute {
-    server_idx: usize,
+    server: Arc<Server>,
     contract: ToolContract,
 }
 
@@ -582,27 +610,31 @@ struct InnerState {
     /// `close` ran: nothing starts again.
     closed: bool,
     slots: Vec<ServerSlot>,
-    routes: HashMap<String, ToolRoute>,
+    routes: Arc<HashMap<String, ToolRoute>>,
     config_diagnostics: Vec<String>,
-    runtime_diagnostics: Vec<String>,
 }
 
 impl InnerState {
+    fn slot(&mut self, server: &Server) -> Option<&mut ServerSlot> {
+        self.slots.iter_mut().find(|s| s.server.is(server))
+    }
+
     /// Routes every listed tool to its server, including the tools of a server that is down.
     fn rebuild_routes(&mut self) {
         let mut routes = HashMap::new();
-        for (idx, slot) in self.slots.iter().enumerate() {
+        for slot in &self.slots {
+            let entry = &slot.server.entry;
             for tool in &slot.tools {
                 routes.insert(
-                    exposed_name(&slot.entry.name, &tool.name),
+                    exposed_name(&entry.name, &tool.name),
                     ToolRoute {
-                        server_idx: idx,
-                        contract: ToolContract::of(tool, slot.entry.require_approval),
+                        server: Arc::clone(&slot.server),
+                        contract: ToolContract::of(tool, entry.require_approval),
                     },
                 );
             }
         }
-        self.routes = routes;
+        self.routes = Arc::new(routes);
     }
 }
 
@@ -616,9 +648,6 @@ pub struct McpClientTools {
     call_timeout: Duration,
     restart_policy: RestartPolicy,
     startup_log: Arc<dyn TelemetrySink>,
-    /// One per server, held while checking and restarting it, so calls that find it down at
-    /// the same moment restart it once.
-    restart_locks: Vec<Mutex<()>>,
     update_lock: Mutex<()>,
     /// Where [`updates`] asks about releases at a start, in place of public npm.
     registry: OnceLock<String>,
@@ -678,17 +707,18 @@ fn parse_string_map(value: Option<&Value>, field: &str) -> Result<Vec<(String, S
 /// Invalid entries produce non-blocking diagnostics rather than aborting load.
 pub fn load_bundle_mcp_entries(bundle_root: &Path) -> (Vec<McpServerEntry>, Vec<String>) {
     let Ok((_, root)) = updates::read_config(bundle_root) else {
-        return (Vec::new(), Vec::new());
+        return Default::default();
     };
     parse_entries(&root)
 }
 
 fn parse_entries(root: &Value) -> (Vec<McpServerEntry>, Vec<String>) {
+    configured_entries(&root["mcpServers"])
+}
+
+pub(crate) fn configured_entries(raw_servers: &Value) -> (Vec<McpServerEntry>, Vec<String>) {
     let mut entries = Vec::new();
     let mut diagnostics = Vec::new();
-    let Some(raw_servers) = root.get("mcpServers") else {
-        return (entries, diagnostics);
-    };
     if raw_servers.is_null() {
         return (entries, diagnostics);
     }
@@ -1792,12 +1822,7 @@ impl Startup {
     }
 
     fn check(&self) -> Result<(), StartFailure> {
-        if self.remaining().is_zero()
-            || matches!(
-                *self.child.lock().unwrap_or_else(PoisonError::into_inner),
-                StartupChild::Cancelled
-            )
-        {
+        if self.remaining().is_zero() || self.aborted() {
             return Err(self.timeout_error());
         }
         Ok(())
@@ -1812,6 +1837,13 @@ impl Startup {
         }
         *child = StartupChild::Spawned(Arc::clone(stdio));
         Ok(())
+    }
+
+    fn aborted(&self) -> bool {
+        matches!(
+            *self.child.lock().unwrap_or_else(PoisonError::into_inner),
+            StartupChild::Cancelled
+        )
     }
 
     fn abort(&self) {
@@ -2062,10 +2094,9 @@ struct Live {
     contract: Option<ToolContract>,
 }
 
-/// No connection: why the server is down, and what Ouro did about it.
-struct NotLive {
-    down: String,
-    outcome: String,
+enum NotLive {
+    Retired,
+    Down { down: String, outcome: String },
 }
 
 /// Why a call is not sent under the contract its connection lists for its tool now.
@@ -2193,7 +2224,6 @@ impl McpClientTools {
         redactor: Arc<SecretRedactor>,
     ) -> Self {
         let bundle_root = bundle_root.into();
-        let restart_locks = entries.iter().map(|_| Mutex::new(())).collect();
         let mut slots: Vec<_> = entries.into_iter().map(ServerSlot::new).collect();
         updates::identify(&bundle_root, &mut slots);
         Self {
@@ -2204,16 +2234,14 @@ impl McpClientTools {
             call_timeout: ClientOptions::default().call_timeout,
             restart_policy: RestartPolicy::default(),
             startup_log: Arc::new(NullSink),
-            restart_locks,
             update_lock: Mutex::new(()),
             registry: OnceLock::new(),
             inner: Mutex::new(InnerState {
                 attempted: false,
                 closed: false,
                 slots,
-                routes: HashMap::new(),
+                routes: Arc::default(),
                 config_diagnostics,
-                runtime_diagnostics: Vec::new(),
             }),
             sampler: None,
             before_start: None,
@@ -2280,6 +2308,56 @@ impl McpClientTools {
         self.lock_inner().slots.len()
     }
 
+    /// Publish only the current configuration. Keep the connections, pending starts, retry
+    /// budgets and diagnostics of unchanged servers. New slots start lazily as at boot. A newer
+    /// version of a server that updates by itself waits for the updater to try it first.
+    pub(crate) fn reconcile(&self, entries: Vec<McpServerEntry>, diagnostics: Vec<String>) {
+        let mut inner = self.lock_inner();
+        if inner.closed {
+            return;
+        }
+        inner.config_diagnostics = diagnostics;
+        if inner.slots.iter().map(|s| &s.server.entry).eq(&entries) {
+            return;
+        }
+        let mut old = std::mem::take(&mut inner.slots);
+        let config = updates::read_config(&self.bundle_root).ok();
+        inner.slots = entries
+            .into_iter()
+            .map(|entry| {
+                let same = old.iter().position(|s| s.server.entry == entry);
+                let kept = same.or_else(|| {
+                    let config = &config.as_ref()?.1;
+                    old.iter_mut().position(|s| s.follows(&entry, config))
+                });
+                match kept {
+                    Some(i) => old.swap_remove(i),
+                    None => ServerSlot::new(entry),
+                }
+            })
+            .collect();
+        updates::identify(&self.bundle_root, &mut inner.slots);
+        inner.attempted = inner
+            .slots
+            .iter()
+            .any(|s| !matches!(s.state, ServerState::Pending));
+        inner.rebuild_routes();
+        drop(inner);
+
+        // Dropping our Arc<Client> closes the connection only after its last call finishes.
+        // Both that close and aborting a start can wait for a child; never hold the registry.
+        // Each can take seconds, so they end side by side: the next turn waits for one, not all.
+        std::thread::scope(|scope| {
+            for slot in old {
+                scope.spawn(move || {
+                    if let ServerState::Starting(startup) = slot.state {
+                        startup.abort();
+                    }
+                });
+            }
+        });
+    }
+
     /// Connects all configured MCP servers in parallel on first call. Failures are captured in
     /// `diagnostics()` and never crash the caller. A stdio server whose process exits during
     /// startup is started again under the restart policy, then left down at its cap. A server
@@ -2291,19 +2369,20 @@ impl McpClientTools {
             if guard.closed || guard.slots.is_empty() {
                 return;
             }
-            let first = !guard.attempted;
             guard.attempted = true;
             let now = Instant::now();
             guard
                 .slots
                 .iter_mut()
-                .enumerate()
-                .filter(|(_, slot)| first || slot.boot_retry_due(now))
-                .map(|(idx, slot)| {
+                .filter(|slot| {
+                    matches!(slot.state, ServerState::Pending) || slot.boot_retry_due(now)
+                })
+                .map(|slot| {
+                    let first = matches!(slot.state, ServerState::Pending);
                     let startup = Arc::new(Startup::new(self.start_limit(), self.call_timeout));
                     slot.previous_start = Arc::downgrade(&startup);
                     slot.state = ServerState::Starting(Arc::clone(&startup));
-                    (idx, slot.entry.clone(), startup, first)
+                    (Arc::clone(&slot.server), startup, first)
                 })
                 .collect()
         };
@@ -2312,31 +2391,31 @@ impl McpClientTools {
         }
 
         std::thread::scope(|scope| {
-            for (idx, entry, startup, first) in starts {
+            for (server, startup, first) in starts {
                 scope.spawn(move || {
-                    let entry = self.pick_release(idx, entry, &startup);
+                    let entry = self.pick_release(&server, &startup);
                     let outcome = if first {
                         self.start_at_boot(&entry, &startup)
                     } else {
                         self.retry_boot(&entry, &startup)
                     };
                     drop(startup);
-                    self.publish_start(idx, outcome);
-                    self.remember_release(idx);
+                    self.publish_start(&server, outcome);
+                    self.remember_release(&server);
                 });
             }
         });
     }
 
-    fn publish_start(&self, idx: usize, outcome: BootOutcome) {
+    fn publish_start(&self, server: &Arc<Server>, outcome: BootOutcome) {
         let mut guard = self.lock_inner();
         if guard.closed {
             return;
         }
-        guard.runtime_diagnostics.extend(outcome.notes);
-        let Some(slot) = guard.slots.get_mut(idx) else {
+        let Some(slot) = guard.slot(server) else {
             return;
         };
+        slot.startup_notes.extend(outcome.notes);
         slot.restarts = slot.restarts.saturating_add(outcome.restarts);
         slot.recent_restarts = outcome.recent_restarts;
         match outcome.result {
@@ -2346,7 +2425,7 @@ impl McpClientTools {
                 }
                 slot.boot_failures = 0;
                 slot.boot_retry_at = None;
-                slot.stderr_file = self.keep_stderr(&slot.entry.name, None);
+                slot.stderr_file = self.keep_stderr(&server.entry.name, None);
                 slot.tools = conn.tools;
                 slot.state = ServerState::Connected {
                     client: conn.client,
@@ -2361,7 +2440,7 @@ impl McpClientTools {
                     .boot_retry_after(slot.boot_failures)
                     .and_then(|wait| Instant::now().checked_add(wait));
                 let stderr = failure.stderr.map(|s| self.redactor.redact(&s));
-                slot.stderr_file = self.keep_stderr(&slot.entry.name, stderr.as_deref());
+                slot.stderr_file = self.keep_stderr(&server.entry.name, stderr.as_deref());
                 slot.fail(failure.error, None);
             }
         }
@@ -2422,7 +2501,9 @@ impl McpClientTools {
             drop(budget);
             let _ = tx.send(ConnectOutcome { result, notes });
         });
-        let outcome = match rx.recv_timeout(startup.remaining()) {
+        let answer = rx.recv_timeout(startup.remaining());
+        let abandoned = startup.aborted();
+        let outcome = match answer {
             Ok(outcome) => outcome,
             Err(error) => {
                 startup.abort();
@@ -2440,7 +2521,10 @@ impl McpClientTools {
                 }
             }
         };
-        if let Err(failure) = &outcome.result {
+        // A deliberate abort on removal must not report a failure for a replacement.
+        if let Err(failure) = &outcome.result
+            && !abandoned
+        {
             self.startup_log.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -2478,7 +2562,7 @@ impl McpClientTools {
                 }
                 Gate::Capped(_) | Gate::Off => break,
             }
-            if self.lock_inner().closed {
+            if startup.check().is_err() {
                 break;
             }
             recent_restarts.push_back(now);
@@ -2496,22 +2580,27 @@ impl McpClientTools {
         }
     }
 
-    /// A connection to server `idx` that is up, with what its tool list says about `tool` (the
+    /// A connection to `server` that is up, with what its tool list says about `tool` (the
     /// tool's name on the server), read at the same moment so a call is checked against the
     /// list of the connection it is sent on. When the server is down (its process exited, its
     /// connection closed, or `lost` is the connection a call just saw fail), this retires the
     /// dead connection, reaping its process, and starts the server again once if the restart
     /// policy allows, first waiting out the backoff.
-    fn live_client(&self, idx: usize, tool: &str, lost: Option<Lost<'_>>) -> Result<Live, NotLive> {
-        let shut_down = || NotLive {
+    fn live_client(
+        &self,
+        server: &Arc<Server>,
+        tool: &str,
+        lost: Option<Lost<'_>>,
+    ) -> Result<Live, NotLive> {
+        let shut_down = || NotLive::Down {
             down: "Ouro shut its MCP servers down".into(),
             outcome: String::new(),
         };
-        let Some(restart_lock) = self.restart_locks.get(idx) else {
-            return Err(shut_down());
-        };
         // Calls that find the server down at the same moment restart it once, one after another.
-        let _restarting = restart_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _restarting = server
+            .restart
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
 
         // Use the connection if it is up; otherwise take it out to retire it.
         let retiring = {
@@ -2519,9 +2608,7 @@ impl McpClientTools {
             if inner.closed {
                 return Err(shut_down());
             }
-            let Some(slot) = inner.slots.get_mut(idx) else {
-                return Err(shut_down());
-            };
+            let slot = inner.slot(server).ok_or(NotLive::Retired)?;
             match std::mem::replace(&mut slot.state, ServerState::Down) {
                 ServerState::Connected { client, stdio } => {
                     let failed_here = lost
@@ -2554,20 +2641,18 @@ impl McpClientTools {
         if let Some((client, stdio, reason)) = retiring {
             // Closing waits briefly for the process, so it runs outside the state lock.
             let (reason, stderr) = retire(&client, stdio.as_deref(), reason, &self.redactor);
-            if let Some(slot) = self.lock_inner().slots.get_mut(idx) {
+            if let Some(slot) = self.lock_inner().slot(server) {
                 slot.fail(reason, stderr);
             }
         }
 
         // Start it again if the policy allows, waiting out the backoff first.
-        let (entry, down, startup) = loop {
+        let (down, startup, server) = loop {
             let mut inner = self.lock_inner();
             if inner.closed {
                 return Err(shut_down());
             }
-            let Some(slot) = inner.slots.get_mut(idx) else {
-                return Err(shut_down());
-            };
+            let slot = inner.slot(server).ok_or(NotLive::Retired)?;
             let now = Instant::now();
             let down = slot
                 .last_error
@@ -2580,7 +2665,7 @@ impl McpClientTools {
                         .upgrade()
                         .is_some_and(|s| s.remaining().is_zero())
                     {
-                        return Err(NotLive {
+                        return Err(NotLive::Down {
                             down,
                             outcome: "The previous startup is still stopping.".into(),
                         });
@@ -2589,20 +2674,21 @@ impl McpClientTools {
                     let startup = Arc::new(Startup::new(self.start_limit(), self.call_timeout));
                     slot.previous_start = Arc::downgrade(&startup);
                     slot.state = ServerState::Starting(Arc::clone(&startup));
-                    break (slot.entry.clone(), down, startup);
+                    // An update may have moved it on since the caller found it.
+                    break (down, startup, Arc::clone(&slot.server));
                 }
                 Gate::Wait(delay) => {
                     drop(inner);
                     std::thread::sleep(delay);
                 }
                 Gate::Capped(after) => {
-                    return Err(NotLive {
+                    return Err(NotLive::Down {
                         down,
-                        outcome: self.capped_text(Revival::of(&slot.entry), after),
+                        outcome: self.capped_text(Revival::of(&server.entry), after),
                     });
                 }
                 Gate::Off => {
-                    return Err(NotLive {
+                    return Err(NotLive::Down {
                         down,
                         outcome: "Automatic restarts are off for it.".into(),
                     });
@@ -2611,18 +2697,16 @@ impl McpClientTools {
         };
 
         // Vault notes were reported when the server first started, so a restart drops them.
-        let entry = self.pick_release(idx, entry, &startup);
+        let entry = self.pick_release(&server, &startup);
         let outcome = self.connect_before(&entry, &startup);
         let revival = Revival::of(&entry);
         let mut inner = self.lock_inner();
         if inner.closed {
             return Err(shut_down());
         }
+        let slot = inner.slot(&server).ok_or(NotLive::Retired)?;
         match outcome.result {
             Ok(conn) => {
-                let Some(slot) = inner.slots.get_mut(idx) else {
-                    return Err(shut_down());
-                };
                 slot.tools = conn.tools;
                 slot.state = ServerState::Connected {
                     client: Arc::clone(&conn.client),
@@ -2639,25 +2723,18 @@ impl McpClientTools {
                 })
             }
             Err(failure) => {
-                let next = match inner.slots.get_mut(idx) {
-                    Some(slot) => {
-                        slot.fail(failure.error.clone(), None);
-                        match restart_gate(
-                            &slot.recent_restarts,
-                            Instant::now(),
-                            &self.restart_policy,
-                        ) {
-                            Gate::Capped(after) => self.capped_text(revival, after),
-                            _ => "The next call to one of its tools will try again.".into(),
-                        }
-                    }
-                    None => String::new(),
-                };
+                slot.fail(failure.error.clone(), None);
+                let next =
+                    match restart_gate(&slot.recent_restarts, Instant::now(), &self.restart_policy)
+                    {
+                        Gate::Capped(after) => self.capped_text(revival, after),
+                        _ => "The next call to one of its tools will try again.".into(),
+                    };
                 let outcome = format!(
                     "Ouro tried to {} it, and that failed: {}. {next}",
                     revival.act, failure.error
                 );
-                Err(NotLive { down, outcome })
+                Err(NotLive::Down { down, outcome })
             }
         }
     }
@@ -2677,8 +2754,8 @@ impl McpClientTools {
     /// The health line for a server that has run: why it is down and what happens next, or how
     /// often it has come back. `None` for a server that never had trouble.
     fn health_line(&self, slot: &ServerSlot, view: &ServerView) -> Option<String> {
-        let name = &slot.entry.name;
-        let revival = Revival::of(&slot.entry);
+        let name = &slot.server.entry.name;
+        let revival = Revival::of(&slot.server.entry);
         let error = view.error.as_deref().unwrap_or("it stopped");
         let stderr = view
             .stderr
@@ -2715,7 +2792,7 @@ impl McpClientTools {
             return None;
         }
         let error = view.error.as_deref()?;
-        let mut line = format!("mcpServers.{}: {error}", slot.entry.name);
+        let mut line = format!("mcpServers.{}: {error}", slot.server.entry.name);
         if slot.restarts > 0 {
             line.push_str(&format!(
                 ". Ouro restarted it {} and every start failed",
@@ -2745,7 +2822,7 @@ impl McpClientTools {
     fn never_started(&self, tool: &str) -> Option<String> {
         let guard = self.lock_inner();
         let views = self.views(&guard);
-        let of = |slot: &ServerSlot| format!("mcp__{}__", sanitize_ident(&slot.entry.name));
+        let of = |slot: &ServerSlot| format!("mcp__{}__", sanitize_ident(&slot.server.entry.name));
         let (slot, view) = guard
             .slots
             .iter()
@@ -2771,7 +2848,7 @@ impl McpClientTools {
         inner
             .config_diagnostics
             .iter()
-            .chain(inner.runtime_diagnostics.iter())
+            .chain(inner.slots.iter().flat_map(|s| &s.startup_notes))
             .cloned()
             .chain(health)
             .map(|d| self.redactor.redact(&d))
@@ -2814,10 +2891,10 @@ impl McpClientTools {
                 let names: Vec<String> = slot
                     .tools
                     .iter()
-                    .map(|t| exposed_name(&slot.entry.name, &t.name))
+                    .map(|t| exposed_name(&slot.server.entry.name, &t.name))
                     .collect();
                 let mut server = json!({
-                    "name": slot.entry.name,
+                    "name": slot.server.entry.name,
                     "transport": slot.transport_kind(),
                     "status": view.status.as_str(),
                     "connected": view.status == Status::Connected,
@@ -2875,7 +2952,7 @@ impl McpClientTools {
         let servers: Vec<_> = {
             let mut guard = self.lock_inner();
             guard.closed = true;
-            guard.routes.clear();
+            guard.routes = Arc::default();
             guard
                 .slots
                 .iter_mut()
@@ -2936,7 +3013,7 @@ impl McpClientTools {
         self.lock_inner()
             .slots
             .iter()
-            .any(|slot| slot.entry.name == server)
+            .any(|slot| slot.server.entry.name == server)
     }
 
     /// The version of `@ouro.bot/friends` that `server` runs, starting it if it hasn't started.
@@ -2944,11 +3021,17 @@ impl McpClientTools {
     pub fn friends_version(&self, server: &str) -> Option<Version> {
         self.ensure_connected();
         let guard = self.lock_inner();
-        let slot = guard.slots.iter().find(|slot| slot.entry.name == server)?;
+        let slot = guard
+            .slots
+            .iter()
+            .find(|slot| slot.server.entry.name == server)?;
         let ServerState::Connected { client, .. } = &slot.state else {
             return None;
         };
-        updates::running(client, &updates::version(&slot.entry)?)
+        match &slot.package {
+            Some(package) => package.running(client),
+            None => updates::running(client, &updates::version(&slot.server.entry)?),
+        }
     }
 
     /// Every tool the servers offer, starting those that haven't started.
@@ -2956,7 +3039,7 @@ impl McpClientTools {
         self.ensure_connected();
         let guard = self.lock_inner();
         let of = |slot: &ServerSlot| {
-            let entry = slot.entry.clone();
+            let entry = &slot.server.entry;
             slot.tools
                 .iter()
                 .map(move |tool| ListedTool {
@@ -2977,15 +3060,23 @@ impl McpClientTools {
     /// tool's JSON result, or why the call failed (including a result the tool marked an error).
     /// Turns wait for these calls, so one has only as long as a server's start, busy or not.
     pub fn call(&self, server: &str, tool: &str, args: Value) -> Option<Result<Value, String>> {
-        if !self.has_server(server) {
-            return None;
-        }
-        self.ensure_connected();
+        let target = self
+            .lock_inner()
+            .slots
+            .iter()
+            .find(|s| s.server.entry.name == server)?
+            .server
+            .clone();
+        Some(self.call_on(&target, tool, args))
+    }
+
+    fn call_on(&self, target: &Arc<Server>, tool: &str, args: Value) -> Result<Value, String> {
+        let server = &target.entry.name;
         let name = exposed_name(server, tool);
+        let route = self.direct_route(&name).filter(|r| r.server.is(target));
         // Ouro's own code chose this call, so nobody is asked, but it chose the tool as listed now:
         // one that comes to need approval on the way isn't sent.
-        let known = (self.lock_inner().routes.get(&name))
-            .is_some_and(|route| route.contract.needs_approval);
+        let known = route.as_ref().is_some_and(|r| r.contract.needs_approval);
         let outcome = self.run(
             &ToolCall {
                 id: format!("daemon-{server}-{tool}"),
@@ -3002,13 +3093,14 @@ impl McpClientTools {
             },
             &CancelToken::new().for_call(known),
             Some(self.start_limit()),
+            |_| route,
         );
         let parsed = serde_json::from_str::<Value>(&outcome.content);
-        Some(match (outcome.is_error, parsed) {
+        match (outcome.is_error, parsed) {
             (false, Ok(value)) => Ok(value),
             (false, Err(_)) => Ok(Value::String(outcome.content)),
             (true, _) => Err(outcome.content),
-        })
+        }
     }
 }
 
@@ -3018,15 +3110,15 @@ impl McpClientTools {
     /// it couldn't say.
     pub fn sign_ins(&self) -> Value {
         let checks = |tool: &Tool| tool.name == SIGN_IN_CHECK && tool.read_only_hint();
-        let servers: Vec<String> = {
+        let servers: Vec<_> = {
             let inner = self.lock_inner();
             let up = inner.slots.iter().filter(|slot| {
                 matches!(slot.state, ServerState::Connected { .. }) && slot.tools.iter().any(checks)
             });
-            up.map(|slot| slot.entry.name.clone()).collect()
+            up.map(|slot| Arc::clone(&slot.server)).collect()
         };
-        let ask = |server: &str| match self.call(server, SIGN_IN_CHECK, json!({}))? {
-            Ok(said) => Some(match said["authenticated"].as_bool() {
+        let ask = |server: &Arc<Server>| match self.call_on(server, SIGN_IN_CHECK, json!({})) {
+            Ok(said) => match said["authenticated"].as_bool() {
                 Some(yes) => {
                     let mut answer = json!({"authenticated": yes});
                     if let Some(at) = said.get(SIGN_IN_ENDS_AT) {
@@ -3035,8 +3127,8 @@ impl McpClientTools {
                     answer
                 }
                 None => json!({"error": format!("`{SIGN_IN_CHECK}` didn't say")}),
-            }),
-            Err(why) => Some(json!({"error": why})),
+            },
+            Err(why) => json!({"error": why}),
         };
         std::thread::scope(|scope| {
             let asked: Vec<_> = servers
@@ -3045,42 +3137,87 @@ impl McpClientTools {
                 .collect();
             asked
                 .into_iter()
-                .filter_map(|(server, said)| Some((server.clone(), said.join().ok()??)))
+                .filter_map(|(server, said)| Some((server.entry.name.clone(), said.join().ok()?)))
                 .collect::<serde_json::Map<_, _>>()
                 .into()
         })
     }
 }
 
-impl ToolExecutor for McpClientTools {
+impl InnerState {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
-        self.ensure_connected();
-        let guard = self.lock_inner();
         let mut out = Vec::new();
         // Two tools can share an exposed name (`a.b` and `a_b`). A call reaches the last listed, as
         // the routes keep it, so only that one is offered: the policy must judge the tool that runs.
         let mut offered = HashSet::new();
         // A server that is down keeps its tools listed: calling one is what restarts it.
-        for slot in guard.slots.iter().rev() {
+        for slot in self.slots.iter().rev() {
+            let entry = &slot.server.entry;
             for tool in slot.tools.iter().rev() {
-                let name = exposed_name(&slot.entry.name, &tool.name);
+                let name = exposed_name(&entry.name, &tool.name);
                 if !offered.insert(name.clone()) {
                     continue;
                 }
-                let (effect, confirm) = classify_tool_effect(tool, slot.entry.require_approval);
+                let (effect, confirm) = classify_tool_effect(tool, entry.require_approval);
                 let mut listed = ToolDescriptor::new(
                     name,
-                    tool_description(&slot.entry.name, tool, confirm),
+                    tool_description(&entry.name, tool, confirm),
                     normalize_input_schema(&tool.input_schema),
                 )
                 .with_effect(effect, confirm)
                 .refusing_guests();
                 listed.in_chat = tool.only_records();
+                listed.binding = self
+                    .routes
+                    .get(&listed.name)
+                    .map(|r| r.server.binding.clone());
                 out.push(listed);
             }
         }
         out.reverse();
         out
+    }
+}
+
+/// A turn can spend time waiting for the model or another tool. Bind it to the servers it
+/// started with, without holding any connection open while the turn thinks. One that comes back
+/// from a restart with other tools shows them at once. One that an edit removed keeps the tools
+/// it had, so a call to it says so instead of reaching a replacement.
+struct McpTurn {
+    tools: Arc<McpClientTools>,
+    servers: Vec<Arc<Server>>,
+    descriptors: Vec<ToolDescriptor>,
+    routes: Arc<HashMap<String, ToolRoute>>,
+}
+
+impl McpTurn {
+    fn has(&self, server: &Arc<Server>) -> bool {
+        self.servers.iter().any(|s| s.is(server))
+    }
+
+    fn route(&self, name: &str) -> Option<ToolRoute> {
+        let mut inner = self.tools.lock_inner();
+        if let Some(live) = inner.routes.get(name).filter(|r| self.has(&r.server)) {
+            return Some(live.clone());
+        }
+        let first = self.routes.get(name)?;
+        inner.slot(&first.server).is_none().then(|| first.clone())
+    }
+}
+
+impl ToolExecutor for McpTurn {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let mut inner = self.tools.lock_inner();
+        let mut listed = inner.descriptors();
+        listed.retain(|d| {
+            let route = inner.routes.get(&d.name);
+            route.is_some_and(|r| self.has(&r.server))
+        });
+        listed.extend(self.descriptors.iter().filter_map(|d| {
+            let route = self.routes.get(&d.name)?;
+            inner.slot(&route.server).is_none().then(|| d.clone())
+        }));
+        listed
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
@@ -3093,7 +3230,32 @@ impl ToolExecutor for McpClientTools {
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> ToolOutcome {
-        self.run(call, ctx, cancel, None)
+        self.tools
+            .run(call, ctx, cancel, None, |name| self.route(name))
+    }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        self.tools.why_missing(tool)
+    }
+}
+
+impl ToolExecutor for McpClientTools {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        self.ensure_connected();
+        self.lock_inner().descriptors()
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        self.run(call, ctx, cancel, None, |name| self.direct_route(name))
     }
 
     fn why_missing(&self, tool: &str) -> Option<String> {
@@ -3105,6 +3267,36 @@ impl ToolExecutor for McpClientTools {
 }
 
 impl McpClientTools {
+    pub(crate) fn for_turn(self: &Arc<Self>) -> Arc<dyn ToolExecutor> {
+        self.ensure_connected();
+        let inner = self.lock_inner();
+        Arc::new(McpTurn {
+            tools: Arc::clone(self),
+            servers: inner.slots.iter().map(|s| Arc::clone(&s.server)).collect(),
+            descriptors: inner.descriptors(),
+            routes: Arc::clone(&inner.routes),
+        })
+    }
+
+    /// Direct calls don't have a turn's listing. Pin their destination before waiting on
+    /// discovery, which may itself race another edit.
+    fn direct_route(&self, name: &str) -> Option<ToolRoute> {
+        let candidates: Vec<_> = {
+            let inner = self.lock_inner();
+            if let Some(route) = inner.routes.get(name) {
+                return Some(route.clone());
+            }
+            inner.slots.iter().map(|s| Arc::clone(&s.server)).collect()
+        };
+        self.ensure_connected();
+        let inner = self.lock_inner();
+        let route = inner.routes.get(name)?;
+        candidates
+            .iter()
+            .any(|s| s.is(&route.server))
+            .then(|| route.clone())
+    }
+
     /// [`ToolExecutor::execute_cancellable`], ended after `limit` when there is one.
     fn run(
         &self,
@@ -3112,28 +3304,19 @@ impl McpClientTools {
         ctx: &ToolContext,
         cancel: &CancelToken,
         limit: Option<Duration>,
+        route_for: impl FnOnce(&str) -> Option<ToolRoute>,
     ) -> ToolOutcome {
         if let Err(why) = ctx.needs_own(&call.name) {
             return ToolOutcome::error(why);
         }
-        self.ensure_connected();
-        let found = {
-            let guard = self.lock_inner();
-            guard.routes.get(&call.name).and_then(|route| {
-                let slot = guard.slots.get(route.server_idx)?;
-                Some((
-                    route.clone(),
-                    slot.entry.name.clone(),
-                    Revival::of(&slot.entry),
-                ))
-            })
-        };
-        let Some((route, server, revival)) = found else {
+        let Some(route) = route_for(&call.name) else {
             return ToolOutcome::error(
                 self.why_missing(&call.name)
                     .unwrap_or_else(|| format!("unknown or disconnected MCP tool `{}`", call.name)),
             );
         };
+        let server = &route.server.entry.name;
+        let revival = Revival::of(&route.server.entry);
         let args = if call.input.is_null() {
             json!({})
         } else {
@@ -3154,12 +3337,18 @@ impl McpClientTools {
         let planned = route.contract;
         let cleared = ctx.approved || cancel.is_granted();
 
-        let first = match self.live_client(route.server_idx, &planned.name, None) {
+        let first = match self.live_client(&route.server, &planned.name, None) {
             Ok(live) => live,
-            Err(not) => {
+            Err(NotLive::Retired) => {
                 return self.failure(&format!(
-                    "`{}` did not run because the `{server}` MCP server is down: {}. {}",
-                    call.name, not.down, not.outcome
+                    "`{}` did not run: the `{server}` server was removed or reconfigured. Check the next turn's tools before trying again.",
+                    call.name
+                ));
+            }
+            Err(NotLive::Down { down, outcome }) => {
+                return self.failure(&format!(
+                    "`{}` did not run because the `{server}` MCP server is down: {down}. {outcome}",
+                    call.name
                 ));
             }
         };
@@ -3170,7 +3359,7 @@ impl McpClientTools {
             Err(breach) => {
                 return self.failure(&not_sent(
                     &call.name,
-                    &server,
+                    server,
                     revival,
                     first.restarted_because.as_deref(),
                     &breach,
@@ -3224,7 +3413,7 @@ impl McpClientTools {
         // The server stopped while the call was running, so whether the call took effect is
         // unknown: it runs again only when the tool says repeating it is safe.
         let second = self.live_client(
-            route.server_idx,
+            &route.server,
             &contract.name,
             Some(Lost {
                 client: &first.client,
@@ -3233,7 +3422,8 @@ impl McpClientTools {
         );
         let why = match &second {
             Ok(live) => live.restarted_because.clone().unwrap_or(lost),
-            Err(not) => not.down.clone(),
+            Err(NotLive::Down { down, .. }) => down.clone(),
+            Err(NotLive::Retired) => lost,
         };
         let head = format!(
             "`{}` may not have finished, because the `{server}` MCP server stopped during the call: {why}.",
@@ -3241,7 +3431,10 @@ impl McpClientTools {
         );
         let second = match second {
             Ok(live) => live,
-            Err(not) => return self.failure(&format!("{head} {}", not.outcome)),
+            Err(NotLive::Down { outcome, .. }) => return self.failure(&format!("{head} {outcome}")),
+            Err(NotLive::Retired) => return self.failure(&format!(
+                "{head} Its configuration changed, so Ouro did not repeat the call. Check whether it took effect before trying again."
+            )),
         };
         if !contract.repeatable {
             return self.failure(&format!(
@@ -3545,14 +3738,13 @@ mod tests {
             attempted: true,
             closed: false,
             slots: vec![slot],
-            routes: HashMap::new(),
+            routes: Arc::default(),
             config_diagnostics: Vec::new(),
-            runtime_diagnostics: Vec::new(),
         };
         inner.rebuild_routes();
         for name in ["dup", "other"] {
             let route = &inner.routes[&exposed_name("mock", name)];
-            assert_eq!(route.server_idx, 0);
+            assert!(Arc::ptr_eq(&route.server, &inner.slots[0].server));
             assert_eq!(
                 Some(&route.contract),
                 inner.slots[0].contract(name).as_ref()

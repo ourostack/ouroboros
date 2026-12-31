@@ -2336,10 +2336,10 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
             }
             let fix = match s["stderr_file"].as_str() {
                 Some(file) => format!(
-                    "read all it printed in {file}, fix the cause or `mcpServers.{name}` in agent.json, then run `ouro-v2 restart` to try it at once"
+                    "read all it printed in {file}, then fix it: an edit to `mcpServers.{name}` in agent.json is tried on the next turn, and `ouro-v2 restart` tries any other fix at once"
                 ),
                 None => format!(
-                    "run the `mcpServers.{name}` command from agent.json by hand to see why it fails, fix it, then run `ouro-v2 restart`"
+                    "run the `mcpServers.{name}` command from agent.json by hand to see why it fails, then fix it: an edit to it there is tried on the next turn, and `ouro-v2 restart` tries any other fix at once"
                 ),
             };
             Line {

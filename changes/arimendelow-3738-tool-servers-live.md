@@ -1,0 +1,3 @@
+You can add, change or remove a tool server in `agent.json` and use the new settings on the next turn or independent delegation without restarting Ouro. Running calls finish on their original server. A replacement never receives a call that was waiting for approval on the old server. If a server cannot start, `sense_status` and `ouro-v2 doctor` say why and the other servers keep working.
+
+Manually replacing a Friends version, including a rollback, requires pending calls to be approved again. Automatic updates keep approvals while Ouro runs; restarting after an update requires approvals from before it to be asked again.

@@ -28,7 +28,7 @@ use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use crate::waiting::{NOT_SENT, Wait, Waiting};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -1625,6 +1625,7 @@ pub fn resume_turn_durable_with_liveness(
                         start: checkpoint.call_index,
                         results: checkpoint.completed.clone(),
                         forced: Some((checkpoint.tool_call.clone(), answer.approved)),
+                        bindings: checkpoint.bindings(),
                         assistant_message: history.last(),
                         assistant_message_id,
                         assistant_message_index,
@@ -6338,6 +6339,7 @@ fn drive(
             start: 0,
             results: Vec::new(),
             forced: None,
+            bindings: None,
             assistant_message: history.last(),
             assistant_message_id,
             assistant_message_index: Some(assistant_message_index),
@@ -6917,6 +6919,7 @@ struct CallBatch<'a> {
     start: usize,
     results: Vec<ContentBlock>,
     forced: Option<(ToolCall, bool)>,
+    bindings: Option<&'a BTreeMap<String, String>>,
     assistant_message: Option<&'a Message>,
     assistant_message_id: Option<&'a str>,
     assistant_message_index: Option<usize>,
@@ -6955,6 +6958,7 @@ fn process_calls(
         start,
         mut results,
         mut forced,
+        bindings,
         assistant_message,
         assistant_message_id,
         assistant_message_index,
@@ -6965,6 +6969,27 @@ fn process_calls(
         wrote,
     } = batch;
     let descriptors = deps.tools.descriptors();
+    let binding = |name: &str| {
+        descriptors
+            .iter()
+            .find(|d| d.name == name)
+            .and_then(|d| d.binding.as_ref())
+    };
+    let changed = |call: &ToolCall| {
+        let original = bindings?;
+        (original.get(&call.name) != binding(&call.name)).then(|| format!(
+            "`{}` did not run: its server isn't available now, or its settings changed while approval was pending. Check the available tools and request the call again.",
+            call.name
+        ))
+    };
+    let prepare = |call: &ToolCall| match changed(call) {
+        Some(why) => Gate::Ready(Prepared {
+            call: call.clone(),
+            action: Err(why),
+            context: Vec::new(),
+        }),
+        None => preflight(deps, cfg, &descriptors, call),
+    };
     // Unknown tools group with reads: policy refuses them before anything runs.
     let is_read = |name: &str| {
         descriptors
@@ -7037,7 +7062,7 @@ fn process_calls(
         if let Some((call, approved)) = forced.take() {
             group_forced = Some(approved);
             let action = if approved {
-                Ok(Cleared::Approved)
+                changed(&call).map_or(Ok(Cleared::Approved), Err)
             } else {
                 Err("denied by the approver".to_string())
             };
@@ -7052,7 +7077,7 @@ fn process_calls(
                 if group.len() >= width || !is_read(&next.name) || alone {
                     break;
                 }
-                match preflight(deps, cfg, &descriptors, next) {
+                match prepare(next) {
                     Gate::Ready(prepared) => group.push(prepared),
                     Gate::Approval(call) => {
                         approval = Some(call);
@@ -7083,7 +7108,7 @@ fn process_calls(
                     forced_disposition,
                 };
             }
-            match preflight(deps, cfg, &descriptors, &calls[i]) {
+            match prepare(&calls[i]) {
                 Gate::Ready(prepared) => group.push(prepared),
                 Gate::Approval(call) => approval = Some(call),
             }
@@ -7196,6 +7221,18 @@ fn process_calls(
         );
         cp.asker_trust = cfg.trust;
         cp.words_unsent = unsent;
+        // A pending spawn may inherit tools not named by any call in the batch. Carry the
+        // original view through successor approvals, never the replacements seen on resume.
+        cp.tool_bindings = match bindings {
+            Some(original) => original.clone(),
+            None => descriptors
+                .iter()
+                .filter_map(|d| Some((d.name.clone(), d.binding.clone()?)))
+                .collect(),
+        };
+        if !cp.tool_bindings.is_empty() {
+            cp.digest = cp.recompute_digest();
+        }
         // Answered by someone with at least the trust of the turn that asked, and enough that the
         // tool won't refuse the call they approved.
         let refuses_guests = (descriptors.iter()).any(|d| d.name == call.name && d.refuses_guests);

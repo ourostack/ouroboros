@@ -5,7 +5,7 @@ use crate::message::{ContentBlock, Effect, Message, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
 /// `SHA-256(canonical_json({bundle_id, session_id, tool_id, canonical_args, nonce}))`.
@@ -17,13 +17,35 @@ pub fn approval_digest(
     args: &Value,
     nonce: &str,
 ) -> String {
-    let doc = json!({
+    bound_digest(
+        bundle_id,
+        session_id,
+        tool_id,
+        args,
+        nonce,
+        &BTreeMap::new(),
+    )
+}
+
+fn bound_digest(
+    bundle_id: &str,
+    session_id: &str,
+    tool_id: &str,
+    args: &Value,
+    nonce: &str,
+    bindings: &BTreeMap<String, String>,
+) -> String {
+    let mut doc = json!({
         "bundle_id": bundle_id,
         "session_id": session_id,
         "tool_id": tool_id,
         "canonical_args": args,
         "nonce": nonce,
     });
+    // Keep the original digest for checkpoints with no replaceable destinations.
+    if !bindings.is_empty() {
+        doc["tool_bindings"] = json!(bindings);
+    }
     let digest = Sha256::digest(doc.to_string().as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -387,6 +409,9 @@ pub struct ApprovalCheckpoint {
     pub bundle_id: String,
     pub session_id: String,
     pub tool_call: ToolCall,
+    /// Replaceable tools in this turn's view, including what a pending child can inherit.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_bindings: BTreeMap<String, String>,
     pub nonce: String,
     pub digest: String,
     /// Creation timestamp in ms recorded alongside `expires_at_ms` for causal ordering.
@@ -467,6 +492,7 @@ impl ApprovalCheckpoint {
             bundle_id: bundle_id.into(),
             session_id: session_id.into(),
             tool_call: call.clone(),
+            tool_bindings: BTreeMap::new(),
             nonce,
             digest,
             created_at_ms: Some(now_ms),
@@ -495,13 +521,21 @@ impl ApprovalCheckpoint {
         self
     }
 
+    /// The tool servers this approval was asked under. `None` when it names none: no server's
+    /// tools were offered, or it was saved before approvals named them, so there is nothing to
+    /// compare.
+    pub fn bindings(&self) -> Option<&BTreeMap<String, String>> {
+        (!self.tool_bindings.is_empty()).then_some(&self.tool_bindings)
+    }
+
     pub fn recompute_digest(&self) -> String {
-        approval_digest(
+        bound_digest(
             &self.bundle_id,
             &self.session_id,
             &self.tool_call.name,
             &self.tool_call.input,
             &self.nonce,
+            &self.tool_bindings,
         )
     }
 

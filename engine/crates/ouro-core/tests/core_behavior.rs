@@ -500,6 +500,48 @@ fn digest_changes_with_any_argument_or_context() {
 }
 
 #[test]
+fn approval_covers_the_destinations_of_unfinished_siblings() {
+    let call = ToolCall {
+        id: "first".into(),
+        name: "confirm".into(),
+        input: json!({}),
+    };
+    let mut checkpoint = ApprovalCheckpoint::new(
+        &SeqRng::default(),
+        "bundle",
+        "session",
+        &call,
+        0,
+        cfg().approval_ttl_ms,
+        0,
+        vec![],
+    );
+    let legacy = checkpoint.digest.clone();
+    assert_eq!(checkpoint.recompute_digest(), legacy);
+    assert_eq!(checkpoint.bindings(), None);
+    checkpoint
+        .tool_bindings
+        .insert("sibling".into(), "original".into());
+    checkpoint.digest = checkpoint.recompute_digest();
+    assert_ne!(checkpoint.digest, legacy);
+    assert!(checkpoint.bindings().is_some());
+    let answer = ApprovalAnswer {
+        checkpoint_id: checkpoint.id.clone(),
+        digest: checkpoint.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    validate_answer_against_checkpoint(&answer, &checkpoint).unwrap();
+    checkpoint
+        .tool_bindings
+        .insert("sibling".into(), "replacement".into());
+    assert_eq!(
+        validate_answer_against_checkpoint(&answer, &checkpoint),
+        Err(ApprovalError::DigestMismatch)
+    );
+}
+
+#[test]
 fn standing_grant_allows_in_scope_and_expires() {
     let mut rig = Rig::new(vec![
         call(
