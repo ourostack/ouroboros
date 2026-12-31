@@ -805,6 +805,23 @@ describe("fitRequestBytes", () => {
     expect(bytes(fitted.messages)).toBeLessThanOrEqual(1_000)
   })
 
+  it.each([
+    { what: "cuts the longest result, though a shorter one has a long note", first: `ok\n\n[about this call] ${"n".repeat(1_000)}`, second: "r".repeat(900), limit: 1_600, whole: true },
+    { what: "cuts a note too when nothing else would fit", first: `ok\n\n[about this call] ${"n".repeat(1_000)}`, second: "ok", limit: 800, whole: false },
+    { what: "cuts a tool's own text that looks like a note", first: `ok\n\n[about this call] ${"n".repeat(1_900)}`, second: "r".repeat(900), limit: 1_000, whole: false },
+  ])("$what", async ({ first, second, limit, whole }) => {
+    const { fitRequestBytes } = await import("../../heart/core")
+    const messages: OpenAI.ChatCompletionMessageParam[] = [
+      { role: "user", content: "now" },
+      { role: "tool", tool_call_id: "t1", content: first },
+      { role: "tool", tool_call_id: "t2", content: second },
+    ]
+    const fitted = fitRequestBytes(messages, limit, 0)
+    expect(bytes(fitted.messages)).toBeLessThanOrEqual(limit)
+    expect(fitted.messages[1]!.content === first).toBe(whole)
+    expect(JSON.stringify(fitted.messages)).toContain("result cut here")
+  })
+
   it("stops when nothing is left to drop, sending what it must", async () => {
     const { fitRequestBytes } = await import("../../heart/core")
     const messages: OpenAI.ChatCompletionMessageParam[] = [

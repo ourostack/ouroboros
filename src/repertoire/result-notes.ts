@@ -1,12 +1,14 @@
 /** Starts the notes in a tool message, so that shortening the result can leave them whole. */
 const NOTES_START = "\n\n[about this call] "
-const LONGEST_KEPT = 4_000
+const LONGEST_NOTE = 1_000
+/** Room for a note and the engine's own line about the step budget after it. */
+const LONGEST_NOTES = 2_000
 
 /** A tool message split into its result and the notes after it, which are empty when there are none. */
 export function splitResultNotes(message: string): { result: string; notes: string } {
   const start = message.lastIndexOf(NOTES_START)
   // A result can hold the same words by chance; what follows them is then as long as anything else.
-  if (start === -1 || message.length - start > LONGEST_KEPT) return { result: message, notes: "" }
+  if (start === -1 || message.length - start > LONGEST_NOTES) return { result: message, notes: "" }
   return { result: message.slice(0, start), notes: message.slice(start) }
 }
 
@@ -24,7 +26,7 @@ export interface ResultNotes {
 export function collectResultNotes(): ResultNotes {
   const notes: string[] = []
   return {
-    attach: (note) => { notes.push(note) },
+    attach: (note) => { notes.push(note.length > LONGEST_NOTE ? `${note.slice(0, LONGEST_NOTE)}…` : note) },
     after: (result) => notes.length === 0 ? result : `${result.trim() ? result : "(no output)"}${NOTES_START}${notes.join("\n\n")}`,
   }
 }

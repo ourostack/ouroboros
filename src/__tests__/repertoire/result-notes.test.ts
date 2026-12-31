@@ -14,6 +14,12 @@ describe("notes on a tool's result", () => {
     expect(notes.after("ok")).toBe("ok\n\n[about this call] The release owns it.\n\nIt is old.")
   })
 
+  it("are cut at a thousand characters each", () => {
+    const notes = collectResultNotes()
+    notes.attach("n".repeat(1_001))
+    expect(notes.after("ok")).toBe(`ok\n\n[about this call] ${"n".repeat(1_000)}…`)
+  })
+
   it("can be told apart from the result again, unless what follows is too long to be notes", () => {
     const notes = collectResultNotes()
     notes.attach("The release owns it.")

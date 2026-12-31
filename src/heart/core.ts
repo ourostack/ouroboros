@@ -1734,24 +1734,28 @@ export function fitRequestBytes(
   dropImages(current, messages.length)
 
   // Last: the current turn's own tool results, longest first, cut to what fits.
-  while (bytes > budget) {
-    let longest = -1
-    for (let index = current; index < messages.length; index++) {
-      const message = messages[index]
-      if (message.role !== "tool" || typeof message.content !== "string") continue
-      if (longest === -1 || (message.content.length > (messages[longest].content as string).length)) longest = index
+  // The product's notes after them stay whole, unless the request can't fit with them.
+  const shortenResults = (split: (content: string) => { result: string; notes: string }): void => {
+    while (bytes > budget) {
+      let longest = -1
+      let parts = { result: "", notes: "" }
+      for (let index = current; index < messages.length; index++) {
+        const message = messages[index]
+        if (message.role !== "tool" || typeof message.content !== "string") continue
+        const candidate = split(message.content)
+        if (longest === -1 || candidate.result.length > parts.result.length) [longest, parts] = [index, candidate]
+      }
+      if (longest === -1) break
+      const { result, notes } = parts
+      const keep = Math.max(0, result.length - (bytes - budget) - 200)
+      const shortened = `${result.slice(0, keep)}\n[result cut here: the rest was ${result.length - keep} characters, over the provider's request size limit]`
+      if (shortened.length >= result.length) break
+      replace(longest, { ...messages[longest], content: `${shortened}${notes}` } as OpenAI.ChatCompletionToolMessageParam)
+      fitted.resultsShortened += 1
     }
-    if (longest === -1) break
-    const message = messages[longest] as OpenAI.ChatCompletionToolMessageParam & { content: string }
-    const over = bytes - budget
-    const { result, notes } = splitResultNotes(message.content)
-    const keep = Math.max(0, result.length - over - 200)
-    if (keep >= result.length) break
-    const content = `${result.slice(0, keep)}\n[result cut here: the rest was ${result.length - keep} characters, over the provider's request size limit]${notes}`
-    if (content.length >= message.content.length) break
-    replace(longest, { ...message, content })
-    fitted.resultsShortened += 1
   }
+  shortenResults(splitResultNotes)
+  shortenResults((content) => ({ result: content, notes: "" }))
   return done()
 }
 
