@@ -1,0 +1,1 @@
+`ouro-v2 doctor --tell` no longer tells an agent that a tool server's problem has cleared, such as a sign-in about to end, only because it ran while the agent's daemon was starting or not answering. Doctor now says it couldn't check those tool servers, and tells the agent once the server answers that the problem is gone.
