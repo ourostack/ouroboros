@@ -519,6 +519,40 @@ mod tests {
     }
 
     #[test]
+    fn a_send_says_how_soon_it_must_start_and_a_recovery_does_not()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct Wire(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Wire {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                lock(&self.0).extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let wire = Arc::new(Mutex::new(Vec::new()));
+        let link = SenseLink::new(
+            "telegram",
+            Capabilities::default(),
+            Limits::default(),
+            "test".into(),
+            FrameWriter::new(Box::new(Wire(Arc::clone(&wire)))),
+            Arc::new(|| {}),
+            false,
+        );
+        let asked = |method: &str| {
+            lock(&wire).clear();
+            let send = json!({"conversation_id": "c1"});
+            link.begin_request(method, &send, Duration::from_secs(60), None, None)?;
+            Ok::<_, LinkError>(String::from_utf8_lossy(&lock(&wire)).contains(START_WITHIN))
+        };
+        assert!(asked(method::OUTBOUND)?);
+        assert!(!asked(method::RECOVER_OUTBOUND)?);
+        Ok(())
+    }
+
+    #[test]
     fn a_busy_imessage_connection_preserves_the_original_late_refusal()
     -> Result<(), Box<dyn std::error::Error>> {
         let link = SenseLink::new(

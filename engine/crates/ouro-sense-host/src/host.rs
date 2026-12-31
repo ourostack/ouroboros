@@ -6964,7 +6964,7 @@ impl Host {
                 );
                 let unsure = match &e {
                     LinkError::Timeout | LinkError::Disconnected => true,
-                    LinkError::Rejected(r) => r.code == code::UNCONFIRMED && e.partial().is_none(),
+                    LinkError::Rejected(r) => r.code == code::UNCONFIRMED,
                 };
                 if unsure {
                     return Err(format!(

@@ -1900,21 +1900,28 @@ fn a_resume_noticed_at_a_heartbeat_lets_a_held_reply_go() {
 fn a_send_that_may_still_arrive_is_not_called_failed() {
     let rig = rig_with(FnRunner::new(|_, _| TurnReply::Silent), |_| {});
     let sense = Scripted::new(|p, _| {
-        Err(if p.text == ANSWER {
-            RpcError::new(code::UNCONFIRMED, "no answer")
-        } else {
-            RpcError::new(code::RETRYABLE, "refused")
+        Err(match p.text.as_str() {
+            ANSWER => RpcError::new(code::UNCONFIRMED, "no answer"),
+            "Long" => {
+                let mut e = RpcError::new(code::UNCONFIRMED, "Part 1 of 2 arrived.");
+                e.data = Some(serde_json::json!({"partial": true}));
+                e
+            }
+            _ => RpcError::new(code::RETRYABLE, "refused"),
         })
     });
     let client = connect_as(&rig, "chat", sense);
     let send = |text: &str, key: &str| {
         rig.host
-            .send_proactive("chat-dm", "room", text, key)
+            .send_proactive("chat", "room", text, key)
             .unwrap_err()
     };
     let unsure = send(ANSWER, "tool:send_message:trip:1:d");
     assert!(unsure.contains("Delivery unconfirmed"), "{unsure}");
     assert!(!unsure.contains("failed"), "{unsure}");
+    let partly = send("Long", "tool:send_message:trip:3:d");
+    assert!(partly.contains("Delivery unconfirmed"), "{partly}");
+    assert!(partly.contains("Part 1 of 2 arrived"), "{partly}");
     let refused = send("Another", "tool:send_message:trip:2:d");
     assert!(refused.contains("failed to deliver"), "{refused}");
     client.shutdown();

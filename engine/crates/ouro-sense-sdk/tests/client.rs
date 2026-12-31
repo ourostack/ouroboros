@@ -701,25 +701,39 @@ fn immediate_shutdown_racing_mock_host_handshake_completes_promptly() {
     }
 }
 
-/// Holds every send to the chat "held" until let go, and keeps the words of every send it began.
+/// Holds typing, a pause and every send to the chat "held" until let go, and keeps the words of every send it began.
 struct HeldChat {
     began: Mutex<Vec<String>>,
     started: Mutex<Sender<()>>,
     go: Mutex<Receiver<()>>,
 }
 
+impl HeldChat {
+    fn hold(&self) {
+        self.started.lock().unwrap().send(()).unwrap();
+        let _ = self.go.lock().unwrap().recv();
+    }
+}
+
 impl SenseHandler for HeldChat {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         self.began.lock().unwrap().push(p.text.clone());
         if p.conversation_id == "held" {
-            self.started.lock().unwrap().send(()).unwrap();
-            let _ = self.go.lock().unwrap().recv();
+            self.hold();
         }
         Ok(DeliveryReceipt {
             external_message_id: p.text,
             delivered_at: 1,
             other_message_ids: vec![],
         })
+    }
+
+    fn typing(&self, _: TypingParams) {
+        self.hold();
+    }
+
+    fn pause(&self, _: bool) {
+        self.hold();
     }
 }
 
@@ -806,6 +820,34 @@ fn a_send_whose_turn_comes_too_late_is_refused_and_never_made() {
     let late = c.host.recv_response(2, T).unwrap().unwrap_err();
     assert_eq!(late.data, Some(json!({"nothing_sent": true})));
     assert_eq!(c.began(), ["first", "other"]);
+}
+
+#[test]
+fn the_time_a_send_waits_to_be_handed_over_counts() {
+    let c = Chats::start();
+    assert!(c.host.push(method::PAUSE, &json!({"paused": true}), None));
+    c.started.recv_timeout(T).unwrap();
+    c.send(1, "free", "late", Some(1));
+    // Its ack is read after the send.
+    let read = c.client.send_inbound(&inbound("m1"));
+    std::thread::sleep(Duration::from_millis(20));
+    c.go.send(()).unwrap();
+    read.unwrap();
+    let late = c.host.recv_response(1, T).unwrap().unwrap_err();
+    assert_eq!(late.data, Some(json!({"nothing_sent": true})));
+    assert!(c.began().is_empty());
+}
+
+#[test]
+fn a_slow_typing_call_holds_up_no_message_in_its_chat() {
+    let c = Chats::start();
+    let typing = json!({"transport": "voice", "conversation_id": "free", "state": "start"});
+    assert!(c.host.push(method::TYPING, &typing, None));
+    c.started.recv_timeout(T).unwrap();
+    c.send(1, "free", "words", None);
+    let sent = c.host.recv_response(1, T);
+    c.go.send(()).unwrap();
+    assert!(matches!(sent, Some(Ok(_))), "{sent:?}");
 }
 
 #[test]

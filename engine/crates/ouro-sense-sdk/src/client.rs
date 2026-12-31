@@ -769,7 +769,12 @@ fn parse<T: DeserializeOwned>(params: &Value) -> Result<T, RpcError> {
 
 /// Reads until the connection ends. Answers go straight to whoever waits for them; what the host
 /// asks or tells the sense goes to [`handle_loop`].
-fn read_loop(shared: &Shared, conn: &Conn, frames: &mut FrameReader, hand_over: &Sender<Frame>) {
+fn read_loop(
+    shared: &Shared,
+    conn: &Conn,
+    frames: &mut FrameReader,
+    hand_over: &Sender<(Instant, Frame)>,
+) {
     while !shared.stop.load(Ordering::SeqCst) {
         let frame = match frames.next_frame() {
             Ok(Some(f)) => f,
@@ -803,7 +808,7 @@ fn read_loop(shared: &Shared, conn: &Conn, frames: &mut FrameReader, hand_over: 
             // Hearing it was all it is for, and a busy handler would let them pile up.
             _ if beat => {}
             asked => {
-                if hand_over.send(asked).is_err() {
+                if hand_over.send((Instant::now(), asked)).is_err() {
                     return;
                 }
             }
@@ -812,11 +817,12 @@ fn read_loop(shared: &Shared, conn: &Conn, frames: &mut FrameReader, hand_over: 
 }
 
 /// Tells the sense's handler of the pause or resume it starts with, if any, then runs it for each
-/// frame, in the order the host sent them.
+/// frame, in the order the host sent them. Each comes with when it was read, since what this loop is
+/// busy with counts towards how long a send waited.
 fn handle_loop(
     shared: &Arc<Shared>,
     conn: &Arc<Conn>,
-    to_handle: &Receiver<Frame>,
+    to_handle: &Receiver<(Instant, Frame)>,
     guard: &Mutex<ReplayGuard>,
     tell_pause: Option<bool>,
 ) {
@@ -833,7 +839,7 @@ fn handle_loop(
         shared.handler.pause(paused);
     }
     let gate = Mutex::new(ActionGate::default());
-    for frame in to_handle {
+    for (read_at, frame) in to_handle {
         if shared.stop.load(Ordering::SeqCst) {
             return;
         }
@@ -846,7 +852,7 @@ fn handle_loop(
                 {
                     let start_by = params[START_WITHIN]
                         .as_u64()
-                        .map(|ms| Instant::now() + Duration::from_millis(ms));
+                        .map(|ms| read_at + Duration::from_millis(ms));
                     let job = in_line(shared, conn, move |shared, conn| {
                         let outcome = if start_by.is_some_and(|by| Instant::now() > by) {
                             shared.bump("waited_too_long");
@@ -885,7 +891,8 @@ fn handle_loop(
     }
 }
 
-/// The chat whose line `method` waits in, when chats have their own.
+/// The line `method` waits in, when chats have their own. Typing has one beside its chat's, so a
+/// slow typing call never makes a message miss its time.
 fn own_line(shared: &Shared, method: &str, params: &Value) -> Option<String> {
     let of_a_chat = matches!(
         method,
@@ -899,7 +906,13 @@ fn own_line(shared: &Shared, method: &str, params: &Value) -> Option<String> {
     if !shared.config.chats_beside || !of_a_chat {
         return None;
     }
-    params["conversation_id"].as_str().map(str::to_string)
+    let chat = params["conversation_id"].as_str()?;
+    let beside = if method == method::TYPING {
+        "typing:"
+    } else {
+        "chat:"
+    };
+    Some(format!("{beside}{chat}"))
 }
 
 /// `run` as a job that is dropped if `conn` ends before its turn, since the host was told by then
