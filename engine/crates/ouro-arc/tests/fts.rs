@@ -706,3 +706,81 @@ fn a_secret_wrapped_over_a_notes_lines_is_hidden_and_the_rest_reads_as_written()
         assert_eq!((&hit.title, &hit.snippet), (&raw.title, &raw.snippet));
     }
 }
+
+/// What a listing or search shows of the bundle in `root`, before and after its secrets are hidden.
+fn before_and_after(
+    root: &Path,
+    kind: &str,
+    query: Option<&str>,
+    redactor: &ouro_core::redact::SecretRedactor,
+) -> (ouro_arc::MemoryHit, ouro_arc::MemoryHit) {
+    let store = ArcStore::open(&root.join("ouro.db")).unwrap();
+    store.sync_memory_index(Some(root), 0).unwrap();
+    let options = MemorySearchOptions {
+        kinds: vec![kind.into()],
+        ..MemorySearchOptions::default()
+    };
+    let mut hits = store.recall_memory(query, &options, &|_| true).unwrap();
+    let raw = hits[0].clone();
+    ouro_arc::hide_secrets(&mut hits, redactor);
+    (raw, hits.swap_remove(0))
+}
+
+#[test]
+fn no_cut_of_a_notes_text_shows_part_of_a_secret() {
+    let key = format!("aws_secret_access_key =\n{}", "Zq7".repeat(13) + "Z");
+    for (secret, query, start) in [
+        (PASSPHRASE, None, "zebra"),
+        (PASSPHRASE, Some("lantern"), "zebra"),
+        // One that only shows once the lines are joined.
+        (key.as_str(), None, "= Zq7"),
+    ] {
+        let mut cut_inside = 0;
+        for length in (225..320).step_by(3) {
+            let dir = tempfile::tempdir().unwrap();
+            let text = format!("lantern {} {secret} and more\n", "x".repeat(length));
+            write(dir.path(), "desk/_record/notes/attic.md", &text);
+            let (raw, hit) =
+                before_and_after(dir.path(), KIND_NOTES, query, &knows_the_passphrase());
+            let whole = secret.replace('\n', " ");
+            let inside = raw.snippet.contains(start) && !raw.snippet.contains(&whole);
+            cut_inside += usize::from(inside);
+            for piece in PIECES.iter().chain(&["Zq7", "q7Z"]) {
+                assert!(!hit.snippet.contains(piece), "{length}: {}", hit.snippet);
+            }
+        }
+        assert!(cut_inside > 0, "{secret} {query:?}");
+    }
+}
+
+#[test]
+fn a_title_shows_no_part_of_a_secret() {
+    let redactor = knows_the_passphrase();
+    redactor.add_vault_value("#Kelp-quartz-77");
+    redactor.add_vault_value("copper #kettle 31-moss");
+    let long = format!("{} {PASSPHRASE}", "x".repeat(165));
+    let titled = |file: &str, text: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), file, text);
+        let kind = match file.starts_with("friends/") {
+            true => KIND_FRIENDS,
+            false => KIND_NOTES,
+        };
+        before_and_after(dir.path(), kind, None, &redactor).1.title
+    };
+    let note = |text: &str| titled("desk/_record/notes/attic.md", text);
+    assert_eq!(note("#Kelp-quartz-77\nlantern"), "[REDACTED:vault]");
+    assert_eq!(note("copper\n#kettle 31-moss\nhi"), "[REDACTED:vault]");
+    assert_eq!(note("# Attic\n#Kelp-quartz-77"), "Attic");
+    assert_eq!(note("no heading: zebra quartz 77-kelp"), "attic");
+    let file = titled(&format!("desk/_record/notes/{long}.md"), "lantern");
+    assert_eq!(file, format!("{} [REDACTED:vault]...", "x".repeat(165)));
+    for (name, title) in [
+        (long.as_str(), file.as_str()),
+        ("zebra quartz 77-kelp\nJordan", "[REDACTED:vault] Jordan"),
+        ("Jordan", "Jordan"),
+    ] {
+        let friend = json!({"id": "f-1", "name": name}).to_string();
+        assert_eq!(titled("friends/f-1.json", &friend), title);
+    }
+}

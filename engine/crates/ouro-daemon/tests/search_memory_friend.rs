@@ -397,7 +397,17 @@ fn recall_memory_shows_no_part_of_a_secret_it_cut() {
     let (reply, is_err) = last_tool_result_for_session(&root, "cli_cut");
     assert!(!is_err, "{reply}");
     assert!(reply.contains("obl-lantern"), "{reply}");
+    let close = r#"/tool track_promise {"action":"close","id":"obl-lantern","outcome":"moot"}"#;
+    let mut turn = TurnRequest::new("cli:close", close);
+    turn.trust = Trust::Own;
+    d.run_turn(&turn, &SyntheticModel).unwrap();
+    let (closed, is_err) = last_tool_result_for_session(&root, "cli_close");
+    assert!(
+        !is_err && closed.contains("xxx [REDACTED:vault]"),
+        "{closed}"
+    );
     for piece in ["zeb", "quar", "77-"] {
         assert!(!reply.contains(piece), "{piece}: {reply}");
+        assert!(!closed.contains(piece), "{piece}: {closed}");
     }
 }

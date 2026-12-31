@@ -964,7 +964,7 @@ impl MemoryTools {
         let id = record.id.clone();
         let note = optional_str(input, "note")?;
         let now_ms = self.clock.now_ms();
-        let current = self
+        let mut current = self
             .store
             .recall_memory(
                 None,
@@ -976,6 +976,7 @@ impl MemoryTools {
                 &|hit: &MemoryHit| hit.id == id,
             )
             .map_err(|e| e.to_string())?;
+        hide_secrets(&mut current, &self.redactor);
         // What a promise already closed was closed as, so a correction shows what it replaced.
         let was = (ouro_arc::lifecycle_open(kind, &record.body) == Some(false)).then(|| {
             record.body["status"]

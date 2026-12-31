@@ -1265,9 +1265,8 @@ impl Masked {
     /// `shown`, a part of the text, as the masked text has it; `None` when it isn't from this text.
     /// What is in more than one place is hidden if any of them is in a secret.
     fn part(&self, shown: &str) -> Option<String> {
-        let core = shown.trim_start_matches("...").trim_start();
-        let start = shown.len() - core.len();
-        let core = core.trim_end_matches("...").trim_end();
+        let core = uncut(shown);
+        let start = core.as_ptr() as usize - shown.as_ptr() as usize;
         let one = core.chars().next()?.len_utf8();
         let mut masked: Vec<char> = core.chars().collect();
         let (mut from, mut chars, mut found) = (0, 0, false);
@@ -1287,6 +1286,12 @@ impl Masked {
         let end = &shown[start + core.len()..];
         found.then(|| format!("{}{masked}{end}", &shown[..start]))
     }
+}
+
+/// `shown` without the dots that say it was cut.
+fn uncut(shown: &str) -> &str {
+    let shown = shown.trim_start_matches("...").trim_start();
+    shown.trim_end_matches("...").trim_end()
 }
 
 /// `value` with the secrets in its strings masked; `found` says whether there were any.
@@ -1338,35 +1343,29 @@ pub fn hide_secrets(hits: &mut [MemoryHit], redactor: &SecretRedactor) {
         let text = &*texts
             .entry(hit.source.text.as_ptr())
             .or_insert_with(|| Masked::new(redactor, &hit.source.text, is_file(&hit.kind)));
-        if let Some(text) = text
-            && hit.source.record.is_none()
-        {
-            let title = match hit.kind.as_str() {
-                KIND_FRIENDS => text
-                    .text
-                    .lines()
-                    .next()
-                    .and_then(|l| l.strip_prefix("name: ")),
-                _ => None,
-            };
-            let title = title.map_or_else(
-                || extract_markdown_title(&text.text, &hit.id),
-                str::to_string,
-            );
-            if redactor.marked(&title) != title {
-                let shown = bundle_hit(
-                    &hit.kind,
-                    &hit.id,
-                    &truncate_chars(&title, MAX_TITLE_CHARS),
-                    0,
-                );
+        if hit.source.record.is_none() {
+            // A title is part of the text, or the name of its file or friend.
+            let name = [&extract_markdown_title("", &hit.id), &hit.id]
+                .into_iter()
+                .find(|name| truncate_chars(name, MAX_TITLE_CHARS) == hit.title)
+                .and_then(|name| redactor.masked(name, false))
+                .map(|name| truncate_chars(&name, MAX_TITLE_CHARS));
+            let title = name.or_else(|| text.as_ref()?.part(&collapse_ws(&hit.title)));
+            if let Some(title) = title.filter(|title| redactor.marked(title) != *title) {
+                let shown = bundle_hit(&hit.kind, &hit.id, &title, 0);
                 hit.title = redactor.marked(&shown.title);
                 hit.people = marked(shown.people);
             }
         }
         let sources: Vec<&Masked> = text.iter().chain(&full_title).collect();
         let hidden = |shown: &str| {
-            let masked = sources.iter().find_map(|source| source.part(shown));
+            let on_a_line = |line: &str| collapse_ws(line).contains(uncut(shown));
+            let joined = match is_file(&hit.kind) && !hit.source.text.lines().any(on_a_line) {
+                true => Masked::new(redactor, &hit.source.text, false),
+                false => None,
+            };
+            let mut sources = joined.iter().chain(sources.iter().copied());
+            let masked = sources.find_map(|source| source.part(shown));
             masked.map_or_else(|| shown.to_string(), |masked| redactor.marked(&masked))
         };
         let (above, line) = hit.snippet.split_at(hit.source.above);
