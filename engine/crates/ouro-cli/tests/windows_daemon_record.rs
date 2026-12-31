@@ -214,3 +214,59 @@ fn up_starts_nothing_beside_a_daemon_whose_record_cannot_place_it() {
     assert_eq!(again["data"]["pid"], first["data"]["pid"], "{again}");
     assert_eq!(read_descriptor(&root).unwrap().pid, unplaced["pid"]);
 }
+
+/// Builds before `follows_links` recorded the id of the link they were started through, which no
+/// other path to the folder matches.
+#[test]
+fn up_starts_nothing_beside_a_daemon_an_earlier_build_started_through_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let link = dir.path().join("link.ouro");
+    let linked = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([&link, &root])
+        .output()
+        .unwrap();
+    assert!(linked.status.success(), "{linked:?}");
+    let socket = dir.path().join("elsewhere.sock");
+    let socket = socket.to_str().unwrap();
+    let mut down = Down(root.clone(), None);
+    let first = call(&link, &["up", "--synthetic", "--sense-socket", socket]);
+    assert_eq!(first["data"]["already_running"], false, "{first}");
+    let path = DaemonDescriptor::path_for(&root);
+    let record = std::fs::read_to_string(&path).unwrap();
+    down.1 = Some(record.clone());
+    let mut earlier: Value = serde_json::from_str(&record).unwrap();
+    let process = earlier["windows_process"].as_object_mut().unwrap();
+    let link_id = ouro_sandbox::windows_file(&link).unwrap().id_text();
+    let real_id = process["bundle_id"].as_str().unwrap().to_owned();
+    assert_ne!(real_id, link_id);
+    process.insert("bundle_id".into(), json!(link_id));
+    process.remove("follows_links");
+    std::fs::write(&path, earlier.to_string()).unwrap();
+
+    let again = call(&root, &["up", "--synthetic"]);
+    assert_eq!(again["data"]["already_running"], true, "{again}");
+    assert_eq!(again["data"]["pid"], first["data"]["pid"], "{again}");
+    assert_eq!(read_descriptor(&root).unwrap().pid, earlier["pid"]);
+
+    // Copied to another folder, it still isn't that folder's, whether it has the link's id or
+    // the folder's own.
+    // The build folder is on another drive than the temporary one on GitHub's machines.
+    let elsewhere = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    for copy in [dir.path().join("copy"), elsewhere.path().join("copy")] {
+        let copy = bundle(&copy);
+        for id in [&link_id, &real_id] {
+            earlier["windows_process"]["bundle_id"] = json!(id);
+            std::fs::write(DaemonDescriptor::path_for(&copy), earlier.to_string()).unwrap();
+            let status = call(&copy, &["status"]);
+            let running = &status["data"]["daemon_running"];
+            assert_eq!(running, false, "{} {id}: {status}", copy.display());
+        }
+    }
+
+    // With the link gone nothing shows whose it is, so it may be this folder's.
+    std::fs::remove_dir(&link).unwrap();
+    let again = call(&root, &["up", "--synthetic"]);
+    assert_eq!(again["data"]["pid"], first["data"]["pid"], "{again}");
+}

@@ -10,18 +10,22 @@ use crate::winjob::Boot;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+    DELETE, ExtendedFileIdType, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
-    FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, GetFileInformationByHandleEx,
+    FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, GetDriveTypeW,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, OpenFileById,
     SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Threading::{
@@ -94,6 +98,80 @@ pub(crate) fn facts(file: &File) -> io::Result<WindowsFile> {
 /// What the file at `path` is (the file itself, not what a reparse point there leads to).
 pub fn windows_file(path: &Path) -> io::Result<WindowsFile> {
     facts(&open(path, FILE_READ_ATTRIBUTES)?)
+}
+
+/// The roots of this computer's fixed drives. Network drives and empty card readers are left out,
+/// since opening one can hang or ask for a disk.
+fn fixed_drives() -> impl Iterator<Item = PathBuf> {
+    const DRIVE_FIXED: u32 = 3;
+    ('A'..='Z')
+        .map(|letter| format!("{letter}:\\"))
+        .filter(|root| {
+            let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+            // SAFETY: `wide` is a null-terminated string that outlives the call.
+            #[allow(unsafe_code)]
+            let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+            kind == DRIVE_FIXED
+        })
+        .map(PathBuf::from)
+}
+
+/// Where the file or link whose [`WindowsFile::id_text`] is `id` is now, looked for on the volume
+/// that `near` is on and on the fixed drives.
+pub fn windows_path_of(id: &str, near: &Path) -> io::Result<PathBuf> {
+    let (volume, number) = id.split_once(':').ok_or(io::ErrorKind::InvalidInput)?;
+    let volume = u64::from_str_radix(volume, 16).map_err(io::Error::other)?;
+    let number = u128::from_str_radix(number, 16).map_err(io::Error::other)?;
+    let near = std::iter::once(near.to_path_buf())
+        .chain(fixed_drives())
+        .filter_map(|place| open(&place, FILE_READ_ATTRIBUTES).ok())
+        .find(|place| facts(place).is_ok_and(|found| found.volume == volume))
+        .ok_or(io::ErrorKind::NotFound)?;
+    let wanted = FILE_ID_DESCRIPTOR {
+        dwSize: u32::try_from(std::mem::size_of::<FILE_ID_DESCRIPTOR>())
+            .map_err(io::Error::other)?,
+        Type: ExtendedFileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            ExtendedFileId: FILE_ID_128 {
+                Identifier: number.to_le_bytes(),
+            },
+        },
+    };
+    // SAFETY: `near` is open for the length of this call, `wanted` is a complete descriptor of
+    // the size it names, and null security attributes are allowed.
+    #[allow(unsafe_code)]
+    let handle = unsafe {
+        OpenFileById(
+            near.as_raw_handle(),
+            &wanted,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `handle` was just opened and nothing else owns it.
+    #[allow(unsafe_code)]
+    let found = unsafe { File::from_raw_handle(handle) };
+    let mut path = vec![0u16; 1024];
+    loop {
+        let room = u32::try_from(path.len()).map_err(io::Error::other)?;
+        // SAFETY: `found` is open, and `path` has `room` writable units.
+        #[allow(unsafe_code)]
+        let len =
+            unsafe { GetFinalPathNameByHandleW(found.as_raw_handle(), path.as_mut_ptr(), room, 0) };
+        let len = usize::try_from(len).map_err(io::Error::other)?;
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len < path.len() {
+            return Ok(std::ffi::OsString::from_wide(&path[..len]).into());
+        }
+        path.resize(len + 1, 0);
+    }
 }
 
 /// Sets `info` (a disposition struct) on `file`, which marks it for deletion.

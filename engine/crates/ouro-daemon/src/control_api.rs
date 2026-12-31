@@ -78,6 +78,10 @@ pub struct DaemonDescriptor {
 pub struct WindowsDaemonProcess {
     identity: ouro_sandbox::WindowsProcessIdentity,
     bundle_id: Option<String>,
+    /// Whether `bundle_id` is the folder's own even when the daemon was started through a link.
+    /// Earlier builds recorded the link's.
+    #[serde(default)]
+    follows_links: bool,
 }
 
 /// The id of the folder `path` leads to, the same through a link to it.
@@ -143,11 +147,29 @@ impl DaemonDescriptor {
     #[cfg(windows)]
     fn recorded_for(&self, root: &Path) -> Option<bool> {
         if let Some(id) = self.recorded_bundle_id() {
-            // Earlier daemons started through a link recorded the link's own id.
-            return Some(
-                folder_id(root)? == id
-                    || ouro_sandbox::windows_file(root).is_ok_and(|link| link.id_text() == id),
-            );
+            let here = folder_id(root)?;
+            let is =
+                |path: &Path| ouro_sandbox::windows_file(path).is_ok_and(|f| f.id_text() == id);
+            if here == id || is(root) {
+                return Some(true);
+            }
+            if self.windows_process.as_ref()?.follows_links {
+                return Some(false);
+            }
+            // What has that id shows whose record it is: another folder, or a link and where it
+            // leads. The recorded socket's place can show one on a drive the search leaves out.
+            let leads_here = |path: &Path| Some(folder_id(path).filter(|_| is(path))? == here);
+            let near = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            return ouro_sandbox::windows_path_of(id, &near)
+                .ok()
+                .and_then(|path| leads_here(&path))
+                .or_else(|| {
+                    leads_here(
+                        Path::new(self.sense_socket.as_deref()?)
+                            .parent()?
+                            .parent()?,
+                    )
+                });
         }
         let socket = Path::new(self.sense_socket.as_deref()?);
         if socket.strip_prefix(root).is_ok_and(|relative| {
@@ -528,6 +550,7 @@ impl ControlServer {
                         crate::heart::copies::host_id(),
                     ),
                     bundle_id: folder_id(daemon.bundle().root()),
+                    follows_links: true,
                 }),
                 sense_socket_id: config.sense_socket_id.clone(),
                 sense_socket,
