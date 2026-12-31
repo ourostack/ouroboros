@@ -150,7 +150,8 @@ impl AssembledPrompt {
             effort: None,
             fallback: None,
             silent_chat: None,
-            blank_fails: false,
+            ends_turn: Default::default(),
+            beside_another: false,
         }
     }
 }
