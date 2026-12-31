@@ -257,6 +257,13 @@ pub(crate) struct MiniMaxDecoder {
 }
 
 impl MiniMaxDecoder {
+    pub(crate) fn reporting(report: ouro_core::CallReport) -> Self {
+        Self {
+            chat: ChatDecoder::reporting(report),
+            ..Default::default()
+        }
+    }
+
     fn sort(&mut self, events: Vec<ModelEvent>) -> Vec<ModelEvent> {
         let mut out = Vec::new();
         for event in events {
@@ -362,6 +369,10 @@ impl MiniMaxDecoder {
 }
 
 impl Decoder for MiniMaxDecoder {
+    fn on_json(&self, reply: &Value) {
+        self.chat.on_json(reply);
+    }
+
     fn on_event(&mut self, event: &SseEvent) -> Result<Vec<ModelEvent>, ModelError> {
         if event.data.contains("base_resp")
             && let Some(error) = serde_json::from_str(&event.data)

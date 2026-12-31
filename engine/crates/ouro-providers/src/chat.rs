@@ -8,11 +8,11 @@ use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
     DecodedStream, Decoder, ask_with_room, call_input, join_url, map_stream_error, parse_json,
-    resolved_openai_effort, send_to_model, usage_with_cache,
+    resolved_openai_effort, send_to_model,
 };
 use ouro_core::exec::{
-    CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
-    StopReason,
+    CallReport, CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason,
 };
 use ouro_core::message::{ContentBlock, Message, Role};
 use serde_json::{Value, json};
@@ -215,9 +215,18 @@ impl ModelExecutor for OpenAiCompatibleProvider {
         let ask = |request: &ModelRequest| {
             let mut body = build_body(request, &options)?;
             minimax::add_thinking(request, &mut body);
-            Ok((body, MiniMaxDecoder::default()))
+            Ok(body)
         };
-        send(transport, &url, &headers, request, None, ask, cancel)
+        send(
+            transport,
+            &url,
+            &headers,
+            request,
+            None,
+            ask,
+            MiniMaxDecoder::reporting,
+            cancel,
+        )
     }
 }
 
@@ -237,31 +246,44 @@ pub(crate) fn run(
     cancel: &CancelToken,
 ) -> Result<ModelStream, ModelError> {
     let limit = options.max_output_tokens_limit;
-    let ask = |request: &ModelRequest| Ok((build_body(request, &options)?, ChatDecoder::default()));
-    send(transport, url, headers, request, limit, ask, cancel)
+    let ask = |request: &ModelRequest| build_body(request, &options);
+    send(
+        transport,
+        url,
+        headers,
+        request,
+        limit,
+        ask,
+        ChatDecoder::reporting,
+        cancel,
+    )
 }
 
-/// Posts the body `ask` makes of `request`, and reads the reply with the decoder it gives for it.
+/// Posts the body `ask` makes of `request`, and reads the reply with the decoder `reading` makes.
+#[allow(clippy::too_many_arguments)]
 fn send<D: Decoder + 'static>(
     transport: &dyn HttpTransport,
     url: &str,
     headers: &[(String, String)],
     request: &ModelRequest,
     limit: Option<u32>,
-    ask: impl Fn(&ModelRequest) -> Result<(Value, D), ModelError>,
+    ask: impl Fn(&ModelRequest) -> Result<Value, ModelError>,
+    reading: impl Fn(CallReport) -> D,
     cancel: &CancelToken,
 ) -> Result<ModelStream, ModelError> {
+    cancel.skip_model_call();
     if cancel.is_cancelled() {
         return Err(ModelError::Cancelled);
     }
     let mut h = headers.to_vec();
     h.push(("accept".into(), "text/event-stream".into()));
     ask_with_room(request, limit, |request| {
-        let (body, decoder) = ask(request)?;
+        let body = ask(request)?;
         let post = HttpRequest::post_json(url, h.clone(), &body);
+        let call = cancel.dispatch_model(&request.model, None, None);
         let resp = send_to_model(transport, post, cancel)?;
-        let stream = DecodedStream::boxed(resp.body, decoder, cancel.clone());
-        Ok(crate::discovery::restore(request, stream))
+        let stream = DecodedStream::boxed(resp.body, reading(call.report()), cancel.clone());
+        Ok(crate::discovery::restore(request, call.stream(stream)))
     })
 }
 
@@ -439,6 +461,7 @@ struct PartialCall {
 
 #[derive(Default)]
 pub struct ChatDecoder {
+    report: CallReport,
     calls: BTreeMap<u64, PartialCall>,
     finish: Option<String>,
     flushed: bool,
@@ -451,6 +474,13 @@ pub struct ChatDecoder {
 }
 
 impl ChatDecoder {
+    pub(crate) fn reporting(report: CallReport) -> Self {
+        Self {
+            report,
+            ..Self::default()
+        }
+    }
+
     fn flush_calls(&mut self) -> Result<Vec<ModelEvent>, ModelError> {
         self.flushed = true;
         let truncated = self.finish.as_deref() == Some("length");
@@ -513,6 +543,14 @@ impl Decoder for ChatDecoder {
         self.refusing.as_deref().map(crate::wire::refused)
     }
 
+    fn on_json(&self, response: &Value) {
+        self.report.response(
+            response["id"].as_str(),
+            response["model"].as_str(),
+            crate::responses::ResponsesDecoder::usage(&response["usage"]),
+        );
+    }
+
     fn on_event(&mut self, ev: &SseEvent) -> Result<Vec<ModelEvent>, ModelError> {
         if ev.is_done() {
             return match self.refusing() {
@@ -521,6 +559,9 @@ impl Decoder for ChatDecoder {
             };
         }
         let v = parse_json(&ev.data)?;
+        self.usage = crate::responses::ResponsesDecoder::usage(&v["usage"]).or(self.usage);
+        self.report
+            .response(v["id"].as_str(), v["model"].as_str(), self.usage);
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             if let Some(error) = crate::wire::policy_error(err) {
                 return Err(error);
@@ -533,14 +574,6 @@ impl Decoder for ChatDecoder {
             return Err(map_stream_error(kind, msg));
         }
         let mut out = Vec::new();
-        if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
-            let get = |p: &str| u.pointer(p).and_then(Value::as_u64).unwrap_or(0);
-            self.usage = Some(usage_with_cache(
-                get("/prompt_tokens"),
-                get("/completion_tokens"),
-                get("/prompt_tokens_details/cached_tokens"),
-            ));
-        }
         let Some(choice) = v["choices"].get(0) else {
             return Ok(out);
         };

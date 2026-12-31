@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+mod calls;
+pub use calls::{CallReport, ModelCall, ModelCallLog, Recording};
+
 /// The longest one foreground shell command may run. A turn may make no progress for that long and
 /// still be working, so `scheduler.detachedTurnIdleMinutes` starts above it.
 pub const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
@@ -804,6 +807,10 @@ impl Default for BeatAt {
 }
 
 impl TurnSignals {
+    fn is_abandoned(&self) -> bool {
+        self.root().abandoned.load(Ordering::SeqCst)
+    }
+
     /// Counts its stillness from now.
     fn touch(&self) {
         *self
@@ -855,6 +862,7 @@ pub struct CancelToken(
     Arc<TurnSignals>,
     /// [`CancelToken::is_granted`]: what this handle says, not what the turn shares.
     bool,
+    CallReport,
     #[cfg(windows)] Option<Arc<ForegroundScope>>,
 );
 
@@ -910,6 +918,7 @@ impl CancelToken {
                 ..TurnSignals::default()
             }),
             false,
+            CallReport::default(),
             #[cfg(windows)]
             None,
         )
@@ -987,8 +996,9 @@ impl CancelToken {
                 ..TurnSignals::default()
             }),
             false,
-            #[cfg(windows)]
             self.2.clone(),
+            #[cfg(windows)]
+            self.3.clone(),
         )
     }
 
@@ -1010,6 +1020,7 @@ impl CancelToken {
         Self(
             Arc::new(turn),
             granted,
+            CallReport::default(),
             #[cfg(windows)]
             None,
         )
@@ -1030,13 +1041,13 @@ impl CancelToken {
 
     #[cfg(windows)]
     pub fn with_foreground_scope(mut self, scope: ForegroundScope) -> Self {
-        self.2 = Some(Arc::new(scope));
+        self.3 = Some(Arc::new(scope));
         self
     }
 
     #[cfg(windows)]
     pub fn foreground_scope(&self) -> Option<&ForegroundScope> {
-        self.2.as_deref()
+        self.3.as_deref()
     }
 
     /// Says when its host took the turn up, before the engine had it.
@@ -1079,7 +1090,7 @@ impl CancelToken {
     }
 
     pub fn is_abandoned(&self) -> bool {
-        self.0.root().abandoned.load(Ordering::SeqCst)
+        self.0.is_abandoned()
     }
 
     /// Marks progress, and says whether the turn is now ready to ask its model or call a tool. It

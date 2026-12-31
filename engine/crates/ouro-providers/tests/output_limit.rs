@@ -456,3 +456,19 @@ fn a_model_nobody_knows_keeps_the_default() {
     let sent: Value = body(&t, 0);
     assert_eq!(sent["max_tokens"], json!(16_384));
 }
+
+#[test]
+fn a_request_asked_again_with_less_room_is_recorded_as_two_calls() {
+    for route in routes() {
+        route.refuses(400, OVER);
+        route.answers();
+        let attempts = Arc::new(Attempts::default());
+        let cancel = CancelToken::new().with_model_calls(attempts.clone());
+        (route.provider)
+            .complete(&req(route.model), &cancel)
+            .and_then(ouro_core::collect_response)
+            .unwrap();
+        assert_eq!(route.asked().len(), 2, "{}", route.name);
+        assert_eq!(attempts.0.lock().unwrap().len(), 2, "{}", route.name);
+    }
+}

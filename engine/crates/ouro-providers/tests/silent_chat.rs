@@ -79,7 +79,7 @@ fn ask(executor: &RetryingExecutor, request: ModelRequest, cancel: &CancelToken)
     let token = cancel.clone();
     Box::new(Asked {
         asking: Some(std::thread::spawn(move || {
-            executor.complete(&request, &token)
+            token.call_model(&executor, &request, None)
         })),
         stream: None,
         cancel: cancel.clone(),
@@ -365,7 +365,9 @@ fn a_failure_before_any_output_is_what_the_request_returns() {
 #[test]
 fn a_silent_model_is_asked_again_and_the_first_answer_is_used() {
     for winner in [1, 2] {
-        let rig = Rig::new(None);
+        let mut rig = Rig::new(None);
+        let attempts = Arc::new(crate::common::Attempts::default());
+        rig.cancel = rig.cancel.with_model_calls(attempts.clone());
         let stream = rig.stream(true);
         let (initial, first_cancel) = rig.start();
         rig.clock.set(29_999);
@@ -416,6 +418,11 @@ fn a_silent_model_is_asked_again_and_the_first_answer_is_used() {
         assert_eq!(discarded.attrs["cache_read_tokens"], 3);
         assert_eq!(discarded.attrs["cache_write_tokens"], 2);
         assert_eq!(discarded.attrs["usage_complete"], true);
+        let calls = attempts.0.lock().unwrap();
+        assert_eq!(calls.len(), 2, "one call per request, none for the race");
+        assert_ne!(calls[0].id, calls[1].id);
+        assert_eq!(calls[0].usage, Some(response.usage));
+        assert_eq!(calls[1].usage, Some(response.usage));
         assert!(
             response
                 .blocks
