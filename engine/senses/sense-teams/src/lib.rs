@@ -44,9 +44,10 @@
 //!   is up, how many conversation references persist, consecutive send failures, when a send
 //!   last worked and when Teams last got through, and how many webhook deliveries were turned
 //!   away with the last one's status, path and reason, scrubbed of secrets. `200` while the link
-//!   is up and sends work, `503` otherwise. It also names the bot app id the sense serves and the
-//!   latest nonces sent with `X-Ouro-Probe` on a `GET` of the webhook, so the daemon can prove its
-//!   public address reaches this sense before it points the bot there.
+//!   is up, sends work and the model provider doesn't refuse the agent's sign-in, `503`
+//!   otherwise. It also names the bot app id the sense serves and the latest nonces sent with
+//!   `X-Ouro-Probe` on a `GET` of the webhook, so the daemon can prove its public address reaches
+//!   this sense before it points the bot there.
 //!
 //! * **Who is let in.** With `--allowed-tenant` set, Teams is a closed channel: someone the agent
 //!   has no record of is an acquaintance once this sense vouches for them (`person.vouch`),
@@ -307,6 +308,10 @@ impl TeamsSense {
                         .upgrade()
                         .is_some_and(|c| c.wait_connected(Duration::ZERO))
                 })
+            },
+            model_login_rejected: {
+                let client = Arc::downgrade(&client);
+                Box::new(move || client.upgrade().is_some_and(|c| c.model_login_rejected()))
             },
             persisted_routes: {
                 let hub = Arc::clone(&hub);

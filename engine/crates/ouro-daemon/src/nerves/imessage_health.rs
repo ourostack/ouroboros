@@ -1430,6 +1430,9 @@ impl SelfHealingScorecard {
             sense_codes::SENSE_PAUSED => format!("{} paused", senses()),
             sense_codes::SENSE_DISCONNECTED => format!("{} not connected", senses()),
             sense_codes::SENSE_REPORTS_ERROR => format!("{} reporting a problem", senses()),
+            sense_codes::SENSE_MODEL_REJECTED => {
+                format!("{}: the model provider refuses the sign-in", senses())
+            }
             sense_codes::SENSE_SENDS_UNCONFIRMED => {
                 format!("{} replies without a receipt", senses())
             }

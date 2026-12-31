@@ -4,9 +4,9 @@
 use crate::gate::{ActionGate, Admission, ReplayGuard};
 use crate::protocol::{
     ActionAuthorize, ActionCancel, ActionRequest, ActionResult, BargeIn, Capabilities,
-    DeliveryReceipt, Frame, HandshakeParams, HandshakeResult, HealthReport, HealthStatus, HostMeta,
-    InboundAck, InboundParams, OutboundParams, PROTOCOL_VERSION, PauseParams, ReactionParams,
-    RpcError, TypingParams, code, method,
+    DeliveryReceipt, Frame, HandshakeParams, HandshakeResult, HealthReport, HealthStatus,
+    HeartbeatAnswer, HostMeta, InboundAck, InboundParams, OutboundParams, PROTOCOL_VERSION,
+    PauseParams, ReactionParams, RpcError, TypingParams, code, method,
 };
 use crate::transport::{Connection, Connector, FrameReader, FrameWriter, ReadError, lock};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -225,6 +225,7 @@ struct State {
     /// Refusals in the current uninterrupted spell without a credit, not the lifetime counter.
     busy: Option<(u64, u64)>,
     paused: bool,
+    model_login_rejected: bool,
     handshake: Option<HandshakeResult>,
 }
 
@@ -288,6 +289,7 @@ impl SenseClient {
                 inflight: 0,
                 busy: None,
                 paused: false,
+                model_login_rejected: false,
                 handshake: None,
             }),
             changed: Condvar::new(),
@@ -328,6 +330,12 @@ impl SenseClient {
 
     pub fn is_paused(&self) -> bool {
         lock(&self.shared.state).paused
+    }
+
+    /// Whether the host's last heartbeat answer said that the agent's model provider refuses its
+    /// sign-in: messages sent in are taken and go unanswered.
+    pub fn model_login_rejected(&self) -> bool {
+        lock(&self.shared.state).model_login_rejected
     }
 
     pub fn handshake(&self) -> Option<HandshakeResult> {
@@ -753,8 +761,12 @@ fn read_loop(shared: &Shared, conn: &Conn, frames: &mut FrameReader, hand_over: 
                     let _ = tx.send(outcome);
                 }
             }
-            // Hearing it was all it is for, and a busy handler would let them pile up.
-            _ if beat => {}
+            // Read here, since a busy handler would let them pile up.
+            Frame::Notification { params, .. } if beat => {
+                if let Ok(answer) = parse::<HeartbeatAnswer>(&params) {
+                    lock(&shared.state).model_login_rejected = answer.model_login_rejected;
+                }
+            }
             asked => {
                 if hand_over.send(asked).is_err() {
                     return;

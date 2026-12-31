@@ -380,6 +380,8 @@ pub struct FnRunner {
     pub wrote: std::sync::atomic::AtomicBool,
     /// The one turn that did, when it matters which.
     pub wrote_as: Mutex<Option<String>>,
+    /// Whether its model's provider refuses the sign-in.
+    pub refused: std::sync::atomic::AtomicBool,
 }
 
 impl FnRunner {
@@ -397,6 +399,7 @@ impl FnRunner {
             arrived_read: Mutex::default(),
             wrote: false.into(),
             wrote_as: Mutex::default(),
+            refused: false.into(),
         })
     }
 }
@@ -404,6 +407,10 @@ impl FnRunner {
 impl TurnRunner for FnRunner {
     fn goes_on(&self, _: &str, _: &str) -> Result<bool, String> {
         Ok(self.goes_on.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn model_refused(&self) -> bool {
+        self.refused.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn already_sent(
         &self,
