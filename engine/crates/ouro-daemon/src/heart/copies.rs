@@ -56,6 +56,7 @@ pub(crate) use calls::FOR_ANOTHER;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 pub(crate) mod cancels;
 pub(crate) mod loss;
+mod parts;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 mod takeover;
@@ -178,6 +179,9 @@ struct Note {
     /// What those are for.
     #[serde(default)]
     watching: Vec<Watched>,
+    /// Which parts of a promise it has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<parts::Part>,
     /// Latest explicit declaration for each machine, including ones that have returned.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     losses: BTreeMap<String, u64>,
@@ -1049,12 +1053,10 @@ impl Copies {
             relay_answers.insert(send, outcome);
         }
         let watches = monitors::kept_here(store, &tasks);
-        let watching = monitors::watched(
-            store,
-            &self.place.bundle,
-            &tasks,
-            store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
-        );
+        let paused = store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?;
+        let watching = monitors::watched(store, &self.place.bundle, &tasks, paused);
+        let who = (&*self.place.machine, &*self.place.name);
+        let parts = parts::here(store, &tasks, who, paused, now);
         // A watch or a handed-off job is told of only by its own machine.
         tasks.retain(|t| !paused_here(t) && !crate::heart::hand_off::stays(store, &t.id));
         // Until the task is settled, how its run ended is not the last word on it.
@@ -1118,6 +1120,7 @@ impl Copies {
             answers: self.calls.made_here().then_some(here.answers),
             watches: self.calls.made_here().then_some(watches),
             watching,
+            parts,
             // Two unrelated backups can both say "machine unknown". That
             // placeholder is local evidence, not a shared machine identity.
             losses: {
@@ -1345,6 +1348,12 @@ impl Copies {
         drop(state);
         if fetched.is_ok() {
             self.tell_takeovers();
+        }
+        if let Err(error) = self.keep_parts() {
+            self.log.emit(
+                TelemetryEvent::new("copies", "parts_not_kept", Level::Warn, now)
+                    .attr("error", error.to_string()),
+            );
         }
         for (machine, send, status) in relay_answers {
             self.store

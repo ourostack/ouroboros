@@ -7259,3 +7259,69 @@ mod only_one_has {
         );
     }
 }
+
+/// Each machine keeps which parts the others have, whatever kind of work has them.
+#[test]
+fn a_copy_keeps_which_parts_the_others_have_and_when_it_last_heard_them() {
+    let w = World::new();
+    let (mini, studio) = (w.start("mini"), w.start("studio"));
+    let kept = || {
+        let rows = mini.store.list("copies_parts").unwrap();
+        assert!(rows.len() < 2);
+        rows.into_iter().next().map(|r| r.body)
+    };
+    let work = |id: &str, step: u8, more: Value| {
+        let mut task = json!({"id":id, "title":id, "prompt":format!("Do it\nPromise-Step: fair#{step}"),
+            "schedule":"once", "enabled":true, "one_shot":true, "status":"watching",
+            "created_at_ms":w.clock.now_ms()});
+        for (key, value) in more.as_object().unwrap() {
+            task[key] = value.clone();
+        }
+        studio
+            .store
+            .put_record("scheduled_tasks", id, &task)
+            .unwrap();
+    };
+    work("handoff-tents", 1, json!({}));
+    studio
+        .store
+        .put_record("hand_offs", "handoff-tents", &json!({}))
+        .unwrap();
+    let later = w.clock.now_ms() + 60 * MINUTE;
+    work(
+        "bunting",
+        2,
+        json!({"status":"active", "next_run_ms":later}),
+    );
+    work("over", 3, json!({"status":"completed", "enabled":false}));
+    work(
+        "someone-elses",
+        4,
+        json!({"status":"active", "next_run_ms":later, "machine_id":"laptop"}),
+    );
+    w.pass(2 * MINUTE, &[&mini, &studio]);
+    let body = kept().unwrap();
+    assert_eq!(body["name"], "studio");
+    assert_eq!(
+        body["parts"],
+        json!([
+            {"step":"fair#1", "now":false, "next_ms":null},
+            {"step":"fair#2", "now":false, "next_ms":later},
+        ])
+    );
+    assert!(!body.to_string().contains("Do it"));
+
+    // It goes quiet: what it had stays, with when it was last heard.
+    let heard = body["heard_ms"].as_u64().unwrap();
+    w.pass(10 * MINUTE, &[&mini]);
+    let quiet = kept().unwrap();
+    assert_eq!(quiet["parts"], body["parts"]);
+    assert!(quiet["heard_ms"].as_u64().unwrap() <= heard + MINUTE);
+
+    // Back, with nothing left to do.
+    for id in ["handoff-tents", "bunting"] {
+        studio.store.cancel_scheduled_task(id).unwrap();
+    }
+    w.pass(2 * MINUTE, &[&mini, &studio]);
+    assert_eq!(kept(), None);
+}

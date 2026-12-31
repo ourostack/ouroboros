@@ -1,0 +1,1 @@
+- An agent that runs on several machines now knows which of them has each part of what you asked for, including work it handed off there. Housesitter can use this to show you a part that a machine outside your private network has.
