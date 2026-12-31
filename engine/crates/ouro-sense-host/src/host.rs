@@ -3188,6 +3188,7 @@ impl Host {
             again: self.tried_again(&job.key),
             preface: None,
             put_back: false,
+            held: String::new(),
         };
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
@@ -3731,7 +3732,7 @@ impl Host {
         if !shows.typing || !shows.streaming_edits {
             return;
         }
-        let said = std::mem::take(stream);
+        let mut said = std::mem::take(stream);
         if !said.buffer.trim().is_empty() && !ouro_core::is_silent_reply(&said.buffer) {
             let p = &ctx.job.params;
             // A prefix like "NO" only becomes a visible message at the step boundary.
@@ -3744,12 +3745,21 @@ impl Host {
                 *active = false;
             }
             let id = said.id.unwrap_or_else(|| stream_id(ctx));
+            if !ctx.held.is_empty() {
+                said.buffer = format!("{}\n\n{}", std::mem::take(&mut ctx.held), said.buffer);
+            }
             // Not the turn's answer, so not one of the keys that say it was answered.
             self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), &said.buffer);
+            let key = notice_key(&ctx.job.key, ctx.attempt, ctx.notices);
+            let held = lock(&self.inner.taken_back).remove(&key);
             if buffered_group {
                 self.typing(ctx.link, p, TypingState::Stop);
             }
-            self.turn_spoke(&conv_key(&p.transport, &p.conversation_id));
+            if held {
+                ctx.held = said.buffer;
+            } else {
+                self.turn_spoke(&conv_key(&p.transport, &p.conversation_id));
+            }
             if group_typing.is_none() {
                 self.typing(ctx.link, p, TypingState::Start);
             }
@@ -3797,6 +3807,20 @@ impl Host {
             reply
         };
         let sent = reply == TurnReply::Sent;
+        let held = std::mem::take(&mut ctx.held);
+        let reply = match reply {
+            reply if held.is_empty() => reply,
+            TurnReply::Text(t) => TurnReply::Text(format!("{held}\n\n{t}")),
+            TurnReply::Sent => {
+                ctx.wrote = true;
+                TurnReply::Text(held.clone())
+            }
+            TurnReply::Silent if !ctx.cut_off => TurnReply::Text(held.clone()),
+            reply => {
+                self.note_held(ctx, ck, &held);
+                reply
+            }
+        };
         match reply {
             TurnReply::Deferred => {
                 if let Err(error) = self
@@ -3907,7 +3931,11 @@ impl Host {
                     && stream_id.is_none()
                     && identity::is_group(&p.transport, &p.transport_meta))
                 .then_some(p);
-                self.deliver(ctx, kind, stream_id, &t, type_in)
+                let over = self.deliver(ctx, kind, stream_id, &t, type_in);
+                if ctx.put_back && !held.is_empty() {
+                    self.note_held(ctx, ck, &held);
+                }
+                over
             }
             TurnReply::Silent | TurnReply::Sent => {
                 if let (Some(id), Some(started)) = (stream_id, stream) {
@@ -5691,14 +5719,15 @@ impl Host {
         false
     }
 
-    /// Takes back an owed replay's answer that only a pause refused, so that its turn can send it
-    /// after the resume: left as unconfirmed, it would be owed for good and never tried again.
+    /// Takes back what only a pause refused, so that its turn can send it after the resume: the
+    /// answer of `turn`, an owed replay, or words from before a tool call. An owed answer left as unconfirmed, it would be owed for good and never tried again.
     /// Nothing asks for a replay twice, unlike a message somebody is there to write again.
-    fn take_back_paused(&self, link: &SenseLink, key: &str, turn: &str) -> bool {
+    fn take_back_paused(&self, link: &SenseLink, key: &str, turn: Option<&str>) -> bool {
         let store = &self.inner.store;
         // One already over, as when the model refused it, can't send this again.
-        let open =
-            matches!(store.turn_attempt(turn), Ok(Some(t)) if t.status == TurnStatus::Running);
+        let open = turn.is_none_or(|turn| {
+            matches!(store.turn_attempt(turn), Ok(Some(t)) if t.status == TurnStatus::Running)
+        });
         if !open || !self.holds_replays(&link.sense_id) {
             // Not paused means just resumed: the next retry goes through.
             return false;
@@ -5984,10 +6013,15 @@ impl Host {
                 (k.starts_with("voice:") || owed::is_owed_replay(k)) && n.parse::<u32>().is_ok()
             })
             .map(|(k, _)| k);
-        // Whether this is an owed replay's answer that nothing but a pause has refused. An attempt
-        // from before this call may have gone out.
-        let mut only_paused =
-            retry.is_none() && turn.is_some_and(owed::is_owed_replay) && self.plain_answer(key);
+        // What the agent wrote before a tool call: the turn keeps it for its next message.
+        let step = key.starts_with("notice:")
+            && params.kind == OutboundKind::StreamFinal
+            && !params.text.trim().is_empty();
+        // Whether this can be taken back, and nothing but a pause has refused it. An attempt from
+        // before this call may have gone out.
+        let mut only_paused = retry.is_none()
+            && (step || turn.is_some_and(owed::is_owed_replay))
+            && self.plain_answer(key);
         loop {
             let error = match self.send_journaled(link, key, params, approval.clone(), retry) {
                 Ok(()) => return true,
@@ -5998,7 +6032,7 @@ impl Host {
                 return approval.is_none();
             }
             only_paused &= matches!(&error, LinkError::Rejected(e) if e.is_paused());
-            if only_paused && turn.is_some_and(|turn| self.take_back_paused(link, key, turn)) {
+            if only_paused && self.take_back_paused(link, key, turn) {
                 return false;
             }
             let refused = match &error {
@@ -6337,6 +6371,15 @@ impl Host {
         );
         let chat = conv_key(&params.transport, &params.conversation_id);
         self.leave_note(&chat, key, &note);
+    }
+
+    /// Tells the agent of words a pause kept back that no later message of the turn will carry.
+    fn note_held(&self, ctx: &Ctx<'_>, ck: &str, held: &str) {
+        let note = format!(
+            "[Ouro: a pause kept these words of yours from being sent here: \"{held}\". If they \
+             still matter, say them again.]"
+        );
+        self.leave_note(ck, &format!("held:{}:{}", ctx.job.key, ctx.attempt), &note);
     }
 
     fn leave_note(&self, ck: &str, key: &str, note: &str) {
@@ -7158,6 +7201,12 @@ impl Host {
             && ct_eq_bytes(rec.digest.as_bytes(), digest_of(&stored.payload).as_bytes())
     }
 
+    /// Whether `key` may be an approval card that a pause holds. A resend would only be refused,
+    /// and enough refusals retire the card before anyone sees it.
+    fn card_waits(&self, sense_id: &str, key: &str) -> bool {
+        !self.plain_answer(key) && self.holds_replays(sense_id)
+    }
+
     /// Why an unconfirmed send must not go out again on its own, if it must not: it kept
     /// failing (and is not resent on every reconnect forever), or it is old enough that a resend
     /// would arrive out of the blue.
@@ -7327,6 +7376,7 @@ impl Host {
             if now.saturating_sub(rec.attempted_at_ms) < in_flight_ms
                 || self.inner.recovering.load(Ordering::SeqCst) > 0
                 || self.handing_off(&link.sense_id, &params)
+                || self.card_waits(&link.sense_id, key)
             {
                 waiting = true;
                 continue;
@@ -7435,6 +7485,14 @@ impl Host {
                 if params.transport == "imessage"
                     && !self.owns_transport(sense_id, &params.transport)
                 {
+                    continue;
+                }
+                if matches!(eff.decision, RecoveryDecision::RetrySameKey)
+                    && self.owns_transport(sense_id, &params.transport)
+                    && self.card_waits(sense_id, &eff.idempotency_key)
+                {
+                    self.inner.replays.request_sweep();
+                    self.start_replay_thread();
                     continue;
                 }
                 if sense_id == "imessage" && matches!(eff.decision, RecoveryDecision::RetrySameKey)
@@ -8215,6 +8273,8 @@ struct Ctx<'a> {
     preface: Option<String>,
     /// A pause held its answer, so the turn runs again at the next resume.
     put_back: bool,
+    /// Words from before a tool call that a pause held, for the turn's next message to carry.
+    held: String,
 }
 
 #[derive(Default)]

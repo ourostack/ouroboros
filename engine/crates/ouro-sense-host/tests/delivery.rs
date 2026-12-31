@@ -100,6 +100,7 @@ fn connect_as(rig: &Rig, sense: &str, handler: Arc<dyn SenseHandler>) -> SenseCl
         Ok(plugin_end)
     };
     let caps = Capabilities {
+        typing: sense == "chat",
         streaming_edits: sense == "chat",
         media_upload: sense == "imessage",
         ..Capabilities::default()
@@ -1788,7 +1789,7 @@ impl SenseHandler for HoldsWhilePaused {
             let mut refused = self.refused.lock().unwrap();
             *refused += 1;
             (self.refusing)(*refused);
-            return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
+            return Err(RpcError::paused("sense is paused"));
         }
         self.sent.lock().unwrap().push(p.text);
         Ok(DeliveryReceipt {
@@ -1961,5 +1962,109 @@ fn a_sense_is_resumed_only_once_neither_its_own_pause_nor_the_agents_holds_it() 
     rig.store.set_flag("paused", false, 300).unwrap();
     rig.host.notify_pause(false);
     last_told(4, false);
+    client.shutdown();
+}
+
+/// A pause catches what the agent writes before a tool call, and ends while the tool runs.
+#[test]
+fn words_a_pause_held_before_a_tool_call_lead_the_turns_next_message() {
+    let answer = || TurnReply::Text("You're free.".into());
+    let cases = [
+        (answer(), "I'll check.\n\nYou're free."),
+        (TurnReply::Silent, "I'll check."),
+    ];
+    for (reply, last) in cases {
+        let slot: Arc<OnceLock<ArcStore>> = Arc::default();
+        let store = slot.clone();
+        let runner = FnRunner::new(move |_, on_delta| {
+            let store = store.get().unwrap();
+            store.set_flag("paused:chat", true, 100).unwrap();
+            on_delta("I'll check.");
+            on_delta(ouro_core::turn::STEP_END);
+            store.set_flag("paused:chat", false, 200).unwrap();
+            if let TurnReply::Text(answer) = &reply {
+                on_delta(answer);
+            }
+            reply.clone()
+        });
+        let rig = rig_with(runner, |c| c.outbound_retry_ms = vec![0]);
+        slot.set(rig.store.clone()).ok().unwrap();
+        let sense = Arc::new(HoldsWhilePaused {
+            paused: AtomicBool::new(false),
+            refusing: Box::new(|_| {}),
+            refused: Mutex::new(0),
+            sent: Mutex::new(Vec::new()),
+        });
+        let client = connect_as(&rig, "chat", sense.clone());
+        client.send_inbound(&dm("t1", "am I free?")).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let sent = sense.sent.lock().unwrap().clone();
+        assert_eq!(sent.last().map(String::as_str), Some(last), "{sent:?}");
+        let finished = sent.iter().filter(|text| text.contains("I'll check."));
+        assert_eq!(finished.count(), 1, "{sent:?}");
+        client.shutdown();
+    }
+}
+
+/// A long pause outlasts every resend of a card, which still comes at the resume. The agent hears
+/// that what it wrote ahead of the card never arrived.
+#[test]
+fn an_approval_card_waits_out_a_pause_however_long() {
+    let slot: Arc<OnceLock<ArcStore>> = Arc::default();
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let (store, texts) = (slot.clone(), heard.clone());
+    let runner = FnRunner::new(move |req, on_delta| {
+        let mut texts = texts.lock().unwrap();
+        texts.push(req.text.clone());
+        if texts.len() > 1 {
+            return TurnReply::Text(ANSWER.into());
+        }
+        let store = store.get().unwrap();
+        store.set_flag("paused:chat", true, 100).unwrap();
+        on_delta("Ready to go.");
+        on_delta(ouro_core::turn::STEP_END);
+        TurnReply::NeedsApproval(ouro_sense_host::runner::ApprovalPrompt {
+            checkpoint_id: "cp1".into(),
+            digest: "dig1".into(),
+            summary: "Run `deploy`".into(),
+            min_trust: ouro_core::exec::Trust::Friend,
+            expires_at_ms: u64::MAX,
+        })
+    });
+    let clock = Arc::new(ouro_core::ManualClock::new(1_000_000));
+    let rig = rig_on(clock.clone(), runner, |_| {});
+    slot.set(rig.store.clone()).ok().unwrap();
+    let sense = Arc::new(HoldsWhilePaused {
+        paused: AtomicBool::new(false),
+        refusing: Box::new(|_| {}),
+        refused: Mutex::new(0),
+        sent: Mutex::new(Vec::new()),
+    });
+    let client = connect_as(&rig, "chat", sense.clone());
+    client.send_inbound(&dm("t1", "ship it")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let cards = || {
+        let sent = sense.sent.lock().unwrap();
+        sent.iter().filter(|text| text.contains("deploy")).count()
+    };
+    for _ in 0..5 {
+        clock.advance(120_000);
+        rig.host.sweep_stuck_outbound();
+    }
+    assert_eq!((attempted(&rig), cards()), (1, 0));
+    client.shutdown();
+    let client = connect_as(&rig, "chat", sense.clone());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!((attempted(&rig), cards()), (1, 0));
+
+    rig.store.set_flag("paused:chat", false, 200).unwrap();
+    rig.host.notify_sense_pause("chat", false);
+    clock.advance(120_000);
+    rig.host.sweep_stuck_outbound();
+    wait_for("the card", || cards() == 1);
+    client.send_inbound(&dm("t2", "anything else?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let heard = heard.lock().unwrap();
+    assert!(heard[1].contains("\"Ready to go.\""), "{heard:?}");
     client.shutdown();
 }

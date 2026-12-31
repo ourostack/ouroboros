@@ -920,7 +920,7 @@ fn a_reply_with_nothing_on_screen_waits_for_the_resume_and_a_started_one_finishe
     r.handler.tick(now_ms() + 5_000);
     r.feed(OutboundKind::StreamFinal, "a1", "started", "All of it");
     let started = ("All of it".to_string(), false);
-    assert_eq!(r.chat(), [started.clone()]);
+    assert_eq!(r.chat(), std::slice::from_ref(&started));
 
     let finals = [("b1", "unshown", "The other one"), ("c1", "new", "A third")];
     let fin = |(key, sid, text)| params(OutboundKind::StreamFinal, key, Some(sid), text);
@@ -931,7 +931,7 @@ fn a_reply_with_nothing_on_screen_waits_for_the_resume_and_a_started_one_finishe
         }
     }
     r.handler.tick(now_ms() + 5_000);
-    assert_eq!(r.chat(), [started.clone()]);
+    assert_eq!(r.chat(), std::slice::from_ref(&started));
 
     r.handler.pause(false);
     for held in finals {
