@@ -2596,7 +2596,6 @@ mod machine_loss {
         assert_eq!(back.asked("report gone"), 0);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_returning_machine_has_the_parts_of_its_tasks_but_not_of_its_ended_watches() {
         let w = World::new();
@@ -2637,6 +2636,7 @@ mod machine_loss {
         assert_eq!(steps(), ["fair#2"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_paused_watch_ended_by_a_declaration_never_resumes_on_either_copy() {
         let w = World::new();

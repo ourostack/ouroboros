@@ -143,8 +143,12 @@ impl Copies {
     /// gone quiet.
     fn ended_here(&self, task: &str) -> ouro_arc::Result<bool> {
         let known = self.store.get_scheduled_task(task)?;
+        // Switched off or cut off here says nothing of the machine that has it.
         Ok(known.is_some_and(|t| {
-            !t.body.enabled || !matches!(t.body.status.as_str(), "active" | "running" | "watching")
+            matches!(
+                t.body.status.as_str(),
+                "completed" | "rested" | "failed" | "cancelled"
+            )
         }))
     }
 }
