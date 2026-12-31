@@ -164,7 +164,7 @@ pub(crate) fn prepare_foreground(
     let (child, job) = if launch.backend == BackendKind::Windows {
         let job = Job::create()?;
         job.set_kill_on_close(true)?;
-        let child = winlaunch::create(&launch.command, &job, observation.as_ref())?;
+        let child = winlaunch::create(launch, &job, observation.as_ref())?;
         (Prepared::Confined(child), job)
     } else {
         let (child, job) = create_suspended(
@@ -281,7 +281,7 @@ fn canary(
         .unwrap_or_default();
     let deadline = admission.map(|(_, end)| end);
     let run = |text: &str| {
-        let launch = prepare(root, &spec, &CommandSpec::new("cmd", &["/C", text], root))?;
+        let launch = prepare(root, &spec, &CommandSpec::windows_shell(text, root))?;
         let out = crate::exec::run_until(launch, false, &spec.limits, &cancel, None, deadline)?;
         if out.cancelled
             || cancel.is_cancelled()
@@ -335,13 +335,16 @@ pub(crate) fn prepare(
 ) -> Result<Launch, SandboxError> {
     let cwd =
         crate::appcontainer::real_directory(&cmd.cwd).map_err(|e| unavailable(&e.to_string()))?;
-    let [flag, text] = cmd.args.as_slice() else {
-        return Err(unavailable("expected cmd /C <command>"));
+    let ([flag, text], Some(source)) = (cmd.args.as_slice(), &cmd.windows_shell_source) else {
+        return Err(unavailable(
+            "expected explicit CommandSpec::windows_shell source",
+        ));
     };
     if cwd != root
         || cmd.program != "cmd"
         || flag != "/C"
-        || text.contains('\0')
+        || text != source
+        || source.contains('\0')
         || cmd.env.iter().any(|(_, value)| value.contains('\0'))
         || spec.network != crate::NetworkScope::Deny
         || spec.limits.memory_bytes.is_some()
@@ -353,12 +356,11 @@ pub(crate) fn prepare(
     let mut command = std::process::Command::new("cmd");
     command
         .current_dir(cwd)
-        .arg(text)
         .env_clear()
         .envs(cmd.env.iter().map(|(k, v)| (k, v)));
     Ok(Launch {
         command,
-        windows_shell_source: None,
+        windows_shell_source: Some(source.clone()),
         backend: BackendKind::Windows,
         container: None,
     })
@@ -421,7 +423,8 @@ mod tests {
         let result = std::panic::catch_unwind(|| {
             let sandbox = Sandbox::for_bundle(&root);
             let checked = &sandbox.bundle.as_ref().unwrap().checked;
-            let cmd = CommandSpec::new("cmd", &["/C", "echo ran"], &root);
+            let source = r#"echo "two words""#;
+            let cmd = CommandSpec::windows_shell(source, &root);
             let spec = SandboxSpec::locked_down("workspace");
             let cancel = CancelToken::new();
             cancel.cancel();
@@ -437,15 +440,24 @@ mod tests {
             assert!(checked.get().is_none(), "the turn expired before admission");
             assert_eq!(
                 sandbox.run(&spec, &cmd, &live, None).unwrap().stdout.trim(),
-                "ran"
+                r#""two words""#
             );
             assert!(checked.get().is_some());
+            let generic = CommandSpec::new("cmd", &["/C", source], &root);
+            let mut changed = cmd.clone();
+            changed.args[1] = "echo different".into();
+            for request in [&generic, &changed] {
+                assert!(matches!(
+                    sandbox.run(&spec, request, &live, None),
+                    Err(crate::SandboxError::Unavailable { .. })
+                ));
+            }
             assert!(sandbox.run(&expired, &cmd, &live, None).is_err());
             assert!(sandbox.run(&spec, &late, &live, None).is_err());
             assert!(sandbox.run(&spec, &cmd, &cancel, None).is_err());
             assert_eq!(
                 sandbox.run(&spec, &cmd, &live, None).unwrap().stdout.trim(),
-                "ran"
+                r#""two words""#
             );
         });
         crate::uninstall_windows_shell(&root).unwrap();
