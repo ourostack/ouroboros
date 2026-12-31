@@ -6,6 +6,7 @@ import random
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -262,9 +263,21 @@ class Pieces(unittest.TestCase):
             tried.append(1)
             raise OSError("no room")
         with mock.patch.multiple(q, look=lambda _: ([build(0, "e0", "P"), build(1, "e1")], (1, 0), True), show=lambda _: None, this_job=lambda: 7, post=lambda *_, **__: 1, clean=clean), \
-                mock.patch("time.sleep", lambda _: None), mock.patch("shutil.disk_usage", lambda *_: mock.Mock(free=2**40)), mock.patch.dict(os.environ, RUNNER_TEMP="/tmp"):
+                mock.patch("time.sleep", lambda _: None), mock.patch("shutil.which", lambda _: "there"), mock.patch("shutil.disk_usage", lambda *_: mock.Mock(free=2**40)), mock.patch.dict(os.environ, RUNNER_TEMP="/tmp"):
             self.assertRaises(OSError, q.work, 1, ["tests"])
         self.assertEqual(len(tried), 4)
+
+    def test_a_run_from_before_there_were_pieces_takes_none(self):
+        with mock.patch("shutil.which", lambda _: None), mock.patch.object(q, "look", side_effect=AssertionError):
+            q.work(1, ["tests"])
+
+    def test_a_mac_that_hangs_loses_its_piece(self):
+        for minutes, going in (5, True), (q.LONGEST + 20, False):
+            began = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - minutes * 60))
+            check = {"databaseId": 1, "externalId": f"7:1/{q.PIECES}", "status": "IN_PROGRESS", "conclusion": None, "startedAt": began, "completedAt": None, "title": ""}
+            queue = [{"number": i, "state": "", "commit": f"c{i}", "mac": [check] if i else [], "others": [], "whole": []} for i in range(2)]
+            with mock.patch.multiple(q, macs=lambda *_: [{"id": 7}], commits=lambda: queue, fetch=lambda *_: None, tested=lambda commit: commit):
+                self.assertEqual(q.read()[1]["pieces"][0]["going"], going)
 
     def test_a_check_written_twice_doesnt_keep_its_piece(self):
         """GitHub made the first and didn't say so, so a second was made, and only that one ended."""
@@ -379,9 +392,10 @@ class Pieces(unittest.TestCase):
                 os.chmod(os.path.join(temp, tool), 0o755)
             root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
             env = {k: v for k, v in os.environ.items() if k not in ("RUNNER_ENVIRONMENT", "PIECE")} | {"PATH": f"{temp}:{os.environ['PATH']}"}
-            for piece in None, *[f"{k + 1}/{q.PIECES}" for k in range(q.PIECES)]:
+            for piece in None, "1/1", *[f"{k + 1}/{q.PIECES}" for k in range(q.PIECES)]:
                 said = subprocess.run(["bash", "engine/tools/queue_macos_tests.sh"], cwd=root, env=env | ({"PIECE": piece} if piece else {}), capture_output=True, text=True, check=True).stdout
                 ran[piece] = [line for line in said.splitlines() if line.startswith("RAN cargo")]
+        self.assertEqual(ran["1/1"], ran[None])
         cut = [re.search(r"nextest run --workspace --locked .*--partition hash:(\d+)/(\d+)$", ran[f"{k + 1}/{q.PIECES}"][0]).groups() for k in range(q.PIECES - 1)]
         self.assertEqual(cut, [(str(k + 1), str(q.PIECES - 1)) for k in range(q.PIECES - 1)])
         last = ran[f"{q.PIECES}/{q.PIECES}"]
@@ -487,7 +501,7 @@ class Say(unittest.TestCase):
             posted, places = [], iter([(1, 0), None])
             with mock.patch.multiple(q, read=lambda: [build(0, "e0", "P"), build(1, "e1")], show=lambda *_: None, reconcile=lambda *_: None, clean=lambda _: None, share=lambda *_: (next(places), False), this_job=lambda: 7,
                                      test=lambda *_: passed, post=lambda commit, name, status, conclusion=None, *more, **also: posted.append((commit, name, conclusion))), \
-                    mock.patch("shutil.disk_usage", lambda *_: mock.Mock(free=2**40)), tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, RUNNER_TEMP=temp, GITHUB_RUN_ID="7"):
+                    mock.patch("shutil.which", lambda _: "there"), mock.patch("shutil.disk_usage", lambda *_: mock.Mock(free=2**40)), tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, RUNNER_TEMP=temp, GITHUB_RUN_ID="7"):
                 open(os.path.join(temp, "tests.log"), "w").close()
                 q.work(1, ["tests"])
             said[passed] = posted[-1]
