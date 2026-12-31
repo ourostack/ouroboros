@@ -4576,6 +4576,11 @@ mod reconnect {
         w.clock.advance(SECOND);
         mini.copies.beat();
         studio.copies.beat();
+        // It tells the others before it begins, which takes one more exchange of notes.
+        wait_for("Studio did not take the text at expiry", || {
+            studio.copies.beat();
+            studio.asked("question one") == 1
+        });
         until_answered(&[&studio]);
         assert!(studio.host.wait_idle(Duration::from_secs(30)));
         w.clock.advance(SECOND);
