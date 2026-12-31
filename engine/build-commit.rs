@@ -97,9 +97,13 @@ fn lineage(commit: &str) {
     let dirty = source::dirty(engine)
         .map(|b| b.to_string())
         .unwrap_or_default();
+    // A release is built before its commit is on main, and says so once it is: engine/tools/release_ahead.py
+    // writes main's commit, "true" and the base over this many commas, which every reader skips.
+    let room = if tip.is_empty() { 40 + 4 + 40 } else { 0 };
     println!(
-        "cargo:rustc-env=OURO_BUILD_LINEAGE={tip}|{on_main}|{dirty}|{tag}|{base}|{}|{}",
+        "cargo:rustc-env=OURO_BUILD_LINEAGE={tip}|{on_main}|{dirty}|{tag}|{base}|{}|{}{}",
         list(history),
-        list(missing)
+        list(missing),
+        ",".repeat(room)
     );
 }
