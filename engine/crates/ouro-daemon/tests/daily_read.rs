@@ -383,7 +383,7 @@ fn a_line_keeps_the_chat_it_came_from() {
         assert!(!elsewhere.contains("lease"), "{elsewhere}");
         for input in [json!({"kinds": ["diary"]}), json!({"friend": "nora"})] {
             let refused = w.recall(KIT, trust, input);
-            assert!(refused.contains("a guest's turn can't use it"), "{refused}");
+            assert!(refused.contains("needs Own or Family trust"), "{refused}");
         }
         // A word only the note holds, or the middle of one of Kit's, finds the line no more than a
         // word nobody wrote.

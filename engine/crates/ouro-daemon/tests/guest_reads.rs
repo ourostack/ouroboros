@@ -250,7 +250,10 @@ fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them
     );
 
     for (name, input) in [
-        ("recall_memory", json!({"query": "Robin"})),
+        (
+            "recall_memory",
+            json!({"query": "Robin", "kinds": ["diary"]}),
+        ),
         (
             "track_promise",
             json!({"action": "open", "promise": "Write"}),
