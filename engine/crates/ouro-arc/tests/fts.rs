@@ -612,6 +612,7 @@ fn no_cut_shows_part_of_a_secret() {
     let dir = tempfile::tempdir().unwrap();
     let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
     let redactor = knows_the_passphrase();
+    let mut cut_inside = 0;
     for (at, spaced) in [PASSPHRASE, "zebra\n   quartz\t77-kelp"].iter().enumerate() {
         for early in 0..=PASSPHRASE.len() + 4 {
             // A text that is cut at `limit` with `early` characters of the secret before it.
@@ -636,6 +637,7 @@ fn no_cut_shows_part_of_a_secret() {
                 ouro_arc::hide_secrets(&mut hits, &redactor);
                 assert_eq!((&hits[0].id, hits[0].open), (&raw.id, raw.open));
                 assert_eq!(texts(&hits[0]).len(), texts(&raw).len());
+                cut_inside += texts(&raw).iter().filter(|t| t.ends_with("quar...")).count();
                 for text in texts(&hits[0]) {
                     let text = text.replace("[REDACTED:vault]", "*");
                     let shown = PIECES.iter().find(|piece| text.contains(**piece));
@@ -644,6 +646,7 @@ fn no_cut_shows_part_of_a_secret() {
             }
         }
     }
+    assert!(cut_inside >= 6, "{cut_inside}");
 }
 
 #[test]
