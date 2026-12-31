@@ -1041,6 +1041,114 @@ fn a_turn_that_fills_the_window_itself_gives_up_its_older_output_and_finishes() 
     }
 }
 
+#[test]
+fn a_recovered_child_trims_old_output_but_keeps_its_task_words_and_newest_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, _) = daemon(&root);
+    let d = d.with_extra_tools(Arc::new(LongJobTools { sends: false }));
+    let id = "sub-context-recovery";
+    let asked = "Reconcile the batches, and keep the back door locked.";
+    let mut history = vec![Message {
+        id: Some(format!("turn:{id}")),
+        ..Message::user_text(asked)
+    }];
+    for step in 0..20 {
+        let mut blocks = vec![ContentBlock::text(said_at(step))];
+        blocks.extend([2 * step, 2 * step + 1].map(|batch| {
+            ContentBlock::tool_use(format!("b{batch}"), "fetch_report", json!({"batch":batch}))
+        }));
+        history.push(Message::assistant(blocks));
+        history.push(Message::user(
+            [2 * step, 2 * step + 1]
+                .map(|batch| {
+                    ContentBlock::tool_result(format!("b{batch}"), long_report(batch as u64), false)
+                })
+                .to_vec(),
+        ));
+    }
+    let store = d.arc_store().unwrap();
+    store.put_record(ouro_daemon::hands::tools::SUBAGENT_ARC_KIND, id, &json!({
+        "id": id, "parent_session": "checkpoint-chat", "state": "running",
+        "boot": "stopped-test-process", "owner_pid": std::process::id(),
+        "checkpoint": {
+            "spec": {"task": asked, "context_slice": [], "allowed_tools": ["fetch_report"],
+                "max_steps": null, "max_tokens": null, "timeout_ms": null, "sandbox_profile": "inherit"},
+            "config": {"bundle_id": "synthetic", "session_id": format!("checkpoint-chat/{id}"),
+                "lane": "inner", "model": "synthetic-1", "system": [{"text":"sense: subagent","cache_control":null}], "max_tokens": 16_384,
+                "thinking": null, "effort": null, "trust": "family", "depth": 1, "deadline_ms": null},
+            "history": history, "progress": {"steps": 20, "usage": {"input_tokens": 0, "output_tokens": 0,
+                "cache_read_tokens": 0, "cache_write_tokens": 0}},
+        },
+    })).unwrap();
+    let model = Scripted::new(|_, request| {
+        if request_bytes(request) > WINDOW_BYTES {
+            Err(overflow())
+        } else {
+            reply("All of them agree.", usage(100, 12, 0, 0))
+        }
+    });
+    d.set_lane_executors(d.lane_executors_for(
+        LaneName::Inner,
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+    ));
+    d.resume_subagents().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let saved = loop {
+        let saved = store
+            .get_record(ouro_daemon::hands::tools::SUBAGENT_ARC_KIND, id)
+            .unwrap()
+            .unwrap();
+        if saved.body["state"] == "finished" {
+            break saved.body;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the recovered child did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(
+        saved["result"]["status"], "completed",
+        "{}",
+        saved["result"]
+    );
+    assert_eq!(saved["result"]["summary"], "All of them agree.");
+    assert_eq!(
+        saved["result"]["evidence_refs"].as_array().unwrap().len(),
+        40
+    );
+    let requests = model.requests(Call::Loop);
+    assert!(
+        requests.len() >= 2,
+        "the recovered history must overflow first"
+    );
+    let sent = &requests.last().unwrap().messages;
+    assert_eq!(spoken(&sent[0]), asked);
+    let words = unmarked(sent);
+    for step in 0..20 {
+        assert!(words.contains(&said_at(step)));
+    }
+    let results = tool_results(sent);
+    assert_eq!(results.len(), 40);
+    assert_eq!(results[38].1, long_report(38));
+    assert_eq!(results[39].1, long_report(39));
+    assert!(
+        results
+            .iter()
+            .any(|(_, content)| content == ouro_mind::context::OUTPUT_LEFT)
+    );
+    let saved_history: Vec<Message> =
+        serde_json::from_value(saved["checkpoint"]["history"].clone()).unwrap();
+    assert_eq!(spoken(&saved_history[0]), asked);
+    assert!(
+        tool_results(&saved_history)
+            .iter()
+            .any(|(_, content)| content == ouro_mind::context::OUTPUT_LEFT)
+    );
+    assert!(!events(&d, "context_overflow_retry").is_empty());
+}
+
 /// The newest step's output stays even when it is larger than what the cut aims for: the model
 /// hasn't read it yet.
 #[test]
