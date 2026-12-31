@@ -1113,7 +1113,7 @@ impl DaemonTools {
         let older = more.then(|| moments.last().map(|m| m.key.clone()));
         let own: Vec<bool> = moments
             .iter()
-            .map(|m| m.session == ctx.session_id)
+            .map(|m| m.session == ctx.starting_session())
             .collect();
         let entries: Vec<Value> = moments
             .into_iter()

@@ -416,7 +416,7 @@ impl MemoryTools {
             "hits".into(),
             Value::Array(
                 hits.iter()
-                    .map(|h| self.hit_json(h, &ctx.session_id))
+                    .map(|h| self.hit_json(h, ctx.starting_session()))
                     .collect(),
             ),
         );
@@ -542,7 +542,7 @@ impl MemoryTools {
             ),
         });
         self.card_updates(&mut payload, &body, &named);
-        Ok(self.redacted_json(&payload, &body, &ctx.session_id))
+        Ok(self.redacted_json(&payload, &body, ctx.starting_session()))
     }
 
     /// The card rows that open asks other than `id` have.
@@ -726,7 +726,7 @@ impl MemoryTools {
         let seen = compared["newest"].as_u64();
         let seen = seen.filter(|_| compared["in"] == ctx.session_id.as_str());
         let now = format_iso8601_utc(self.clock.now_ms());
-        if let Some(told) = self.told_about(&body, &wanted, seen, &ctx.session_id)?
+        if let Some(told) = self.told_about(&body, &wanted, seen, ctx.starting_session())?
             && seen < Some(told.newest)
         {
             body["steps"][number - 1]["compared"] =
@@ -742,7 +742,7 @@ impl MemoryTools {
                 "you_told_them": told.said, "next": told.next,
             });
             self.card_updates(&mut reply, &body, &named);
-            return Ok(self.redacted_json(&reply, &body, &ctx.session_id));
+            return Ok(self.redacted_json(&reply, &body, ctx.starting_session()));
         }
         let on_card = rows::Cards::default().unfinished(&self.bundle_root, &body, number);
         let steps = body["steps"].as_array_mut().map_or(&mut [][..], |s| s);
@@ -755,7 +755,7 @@ impl MemoryTools {
             close_obligation(obj, &now, "kept", Some("every step is done"));
         }
         let told = if open == 0 {
-            self.told(&mut body, input, &ctx.session_id)?
+            self.told(&mut body, input, ctx.starting_session())?
         } else {
             Value::Null
         };
@@ -779,7 +779,7 @@ impl MemoryTools {
             ));
         }
         self.card_updates(&mut reply, &body, &named);
-        Ok(self.redacted_json(&reply, &body, &ctx.session_id))
+        Ok(self.redacted_json(&reply, &body, ctx.starting_session()))
     }
 
     /// The `kept_by` in `input`, once it names work that can still keep a promise or has.
@@ -874,7 +874,7 @@ impl MemoryTools {
             .map_err(|e| e.to_string())?;
         self.after_write();
         self.card_updates(&mut reply, &body, &named);
-        Ok(self.redacted_json(&reply, &body, &ctx.session_id))
+        Ok(self.redacted_json(&reply, &body, ctx.starting_session()))
     }
 
     /// The promise `id` names. Outward and inner promises close the same way; an id names one in
@@ -987,7 +987,7 @@ impl MemoryTools {
         });
         close_obligation(obj, &now, outcome, note.as_deref());
         let told = if outcome == "kept" {
-            self.told(&mut body, input, &ctx.session_id)?
+            self.told(&mut body, input, ctx.starting_session())?
         } else {
             Value::Null
         };
@@ -1032,7 +1032,7 @@ impl MemoryTools {
                 friend.display_name()
             ));
         }
-        Ok(self.redacted_json(&payload, &body, &ctx.session_id))
+        Ok(self.redacted_json(&payload, &body, ctx.starting_session()))
     }
 }
 
@@ -1211,7 +1211,7 @@ struct ToldAbout {
 /// What message `m` said, for `session` to read. Another chat may have sent it, and only that one
 /// keeps its working links.
 fn sent_text(m: &Moment, session: &str) -> String {
-    match m.session == session {
+    match is_of(&m.session, session) {
         true => m.text.clone(),
         false => ouro_core::redact::hide_link_keys(&m.text),
     }
@@ -1299,6 +1299,13 @@ fn step_number(input: &Value, id: &str, steps: &[Value]) -> Result<usize, String
     ))
 }
 
+/// Whether the session `by` is `session`, a side turn of it or a helper it started.
+fn is_of(by: &str, session: &str) -> bool {
+    by.strip_prefix(session).is_some_and(|rest| {
+        rest.is_empty() || rest == ouro_core::waiting::BESIDE || rest.starts_with("/sub-")
+    })
+}
+
 /// Whether `session` may read the links in the promise `body` whole: it made the promise, and what
 /// was written in it since, which any session may do, holds no link's key.
 fn reads_whole(body: &Value, session: &str) -> bool {
@@ -1311,7 +1318,9 @@ fn reads_whole(body: &Value, session: &str) -> bool {
     for step in steps.into_iter().flatten() {
         *step = step["done"].clone();
     }
-    body["origin"]["key"] == session && ouro_core::redact::hide_link_keys_in(&since) == since
+    let made_by = body["origin"]["key"].as_str();
+    made_by.is_some_and(|by| is_of(by, session))
+        && ouro_core::redact::hide_link_keys_in(&since) == since
 }
 
 /// The `steps` in `input`, none of them done.

@@ -1056,6 +1056,28 @@ fn only_the_session_that_made_a_promise_reads_its_private_link_whole() {
 }
 
 #[test]
+fn a_chat_and_its_side_turn_read_each_others_promised_links_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    for (maker, reader, whole) in [
+        ("cli:orchard", "cli:orchard#side", true),
+        ("cli:orchard#side", "cli:orchard", true),
+        ("cli:orchard#side", "cli:orchard2", false),
+        ("cli:orchard2", "cli:orchard", false),
+    ] {
+        let open = json!({"action": "open", "friend": "Jordan",
+                          "promise": format!("Update the plan at {link}")});
+        let id = h.call_in(maker, "track_promise", open).unwrap()["id"].clone();
+        let close = json!({"action": "close", "id": id, "outcome": "moot", "note": "over"});
+        let closed = h.call_in(reader, "track_promise", close).unwrap();
+        let shown = closed["promise"].as_str().unwrap();
+        assert_eq!(shown.contains(link), whole, "{maker} {reader}: {closed}");
+    }
+}
+
+#[test]
 fn a_promise_cut_to_length_keeps_no_part_of_a_key_that_would_show() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());

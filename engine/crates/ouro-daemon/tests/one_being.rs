@@ -2074,7 +2074,7 @@ fn a_step_they_were_told_about_stays_open_until_that_is_compared() {
 fn comparing_a_step_shows_each_chat_only_its_own_working_links() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(T1430));
-    let d = Daemon::open(&bundle(dir.path()))
+    let d = Daemon::open(bundle(dir.path()))
         .unwrap()
         .with_clock(clock.clone());
     let words = "find a way to share photos";
@@ -2098,8 +2098,11 @@ fn comparing_a_step_shows_each_chat_only_its_own_working_links() {
         "photos: https://plans.example/s/[REDACTED:link-key]"
     );
     assert!(held["hidden"].is_string(), "{held}");
-    let held = track(&format!("imessage:{OWNER_CHAT}"), step);
-    assert_eq!(held["you_told_them"][0]["text"], link);
+    // A side turn answers in the chat that sent it.
+    for turn in ["", "#side"] {
+        let held = track(&format!("imessage:{OWNER_CHAT}{turn}"), step.clone());
+        assert_eq!(held["you_told_them"][0]["text"], link, "{turn}");
+    }
 }
 
 /// The agent may leave a held step open for good, so that reply has to give the rows too.
