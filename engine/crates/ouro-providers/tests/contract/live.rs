@@ -153,8 +153,8 @@ impl HttpTransport for Recording {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Accepted,
-    /// HTTP 400 or 422. `repaired` says whether `ModelRequest::repaired()`, what a turn sends
-    /// once after a refusal, was accepted.
+    /// HTTP 400 or 422. `repaired` says whether `ModelRequest::repaired()`, the turn's
+    /// last resort after a refusal, was accepted.
     Refused {
         status: u16,
         detail: String,

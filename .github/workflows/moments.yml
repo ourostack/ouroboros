@@ -31,6 +31,7 @@ on:
     paths:
       - .github/workflows/moments.yml
       - .github/moments/**
+      - engine/crates/ouro-daemon/examples/view_image.rs
       - engine/crates/ouro-daemon/examples/moments/**
       - engine/crates/ouro-daemon/examples/tool_gap.rs
       - engine/crates/ouro-daemon/examples/on_a_call.rs
@@ -64,6 +65,7 @@ jobs:
           - { tool: restart_runtime, version: before, ref: da03a2c619c61d8dc13fd787c3c142ac6f0efb5b, insists: 0 } # before #3719
           - { tool: restart_runtime, version: after, ref: b25f4290d50c7f819dcedcae24d71a51f4a6121c, insists: 1 }
           - { tool: restart_runtime, version: now, insists: 1 }
+          - { tool: view_image, example: view_image, version: now, insists: 0 }
           - { tool: send_message, example: repeated_send, version: before, ref: a415b377d2ed209042f2f96e111629db81e52785, insists: 0 } # before #3721
           - { tool: send_message, example: repeated_send, version: after, ref: 32559795f61fdf4180a1b8c68b60b1c51952d3ce, insists: 1 }
           - { tool: send_message, example: repeated_send, version: now, insists: 1 }

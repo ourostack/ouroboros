@@ -50,7 +50,9 @@ fn family_turns_reach_any_file_and_others_are_told_why_not() {
     let elsewhere = tempfile::tempdir().unwrap();
     let outside = elsewhere.path().canonicalize().unwrap();
     std::fs::write(outside.join("note.txt"), "one\n").unwrap();
-    std::fs::write(outside.join("dot.gif"), b"GIF89a\x01\0\x01\0\0\0\0;").unwrap();
+    image::RgbImage::new(1, 1)
+        .save(outside.join("dot.gif"))
+        .unwrap();
     let (fs, patch, vision) = (
         FsTools::new(work.path()),
         PatchTools::new(work.path()),
