@@ -672,10 +672,13 @@ fn connection_ended(shared: &Shared, conn: &Arc<Conn>, beat_stop: &(Mutex<bool>,
 }
 
 fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), interval: Duration) {
+    // The host forgot the last report when this connection began, so the first goes at once.
+    let mut wait = Duration::ZERO;
     loop {
-        if !beat_due(stop, interval) {
+        if !beat_due(stop, wait) {
             return;
         }
+        wait = interval;
         let silent = lock(&conn.heard).map(|at| at.elapsed());
         if silent.is_some_and(|silent| silent > interval * crate::SILENT_BEATS) {
             // The socket is open and the daemon behind it is frozen: read as disconnected.

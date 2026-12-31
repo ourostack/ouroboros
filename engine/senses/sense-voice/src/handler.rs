@@ -1111,7 +1111,7 @@ impl SenseHandler for VoiceHandler {
     }
 
     fn live(&self) -> usize {
-        self.active_calls()
+        self.active_calls() + self.dialer().ringing(now_ms())
     }
 
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
