@@ -243,7 +243,7 @@ jobs:
   resolve-version:
     name: resolve release version
     if: ${{ !inputs.windows_startup_only }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       version: ${{ steps.resolve.outputs.version }}
@@ -282,7 +282,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-latest
+          - runner: ubuntu-26.04
             target: x86_64-unknown-linux-gnu
             format: tar.gz
             ext: ""
@@ -679,7 +679,7 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-latest
+            runner: ubuntu-26.04
           - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
@@ -710,7 +710,7 @@ jobs:
     # For the commit the Mac took, which can be another push's.
     needs: build-macos
     if: needs.build-macos.outputs.commit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: write

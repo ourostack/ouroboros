@@ -184,7 +184,7 @@ Write `scenario_<id>(ctx) -> ScenarioResult` with a `World`: script the model wi
 
 ## In CI
 
-- **Release** (`.github/workflows/rust-v2-release.yml`): for a release (an engine change landing on `main`, or a manual run, which publishes only from `main`), `build-binaries` runs the strict gate on the release binaries for `aarch64-apple-darwin` (macos-15) and `x86_64-unknown-linux-gnu` (ubuntu-latest) before they are packaged. `release` needs every build, so a failing gate stops the GitHub Release. Pull requests that touch release packaging, `Dockerfile.v2` or this gate run the self-tests and the strict gate in `pr-dry-run`, on the Linux release binaries it builds.
+- **Release** (`.github/workflows/rust-v2-release.yml`): for a release (an engine change landing on `main`, or a manual run, which publishes only from `main`), `build-binaries` runs the strict gate on the release binaries for `aarch64-apple-darwin` (macos-15) and `x86_64-unknown-linux-gnu` (ubuntu-26.04) before they are packaged. `release` needs every build, so a failing gate stops the GitHub Release. Pull requests that touch release packaging, `Dockerfile.v2` or this gate run the self-tests and the strict gate in `pr-dry-run`, on the Linux release binaries it builds.
 - **Simulator** (`.github/workflows/rust-v2-sim.yml`): the `lived-in` job runs the self-tests and the strict gate on Linux debug builds for every pull request that touches `engine/`, the merge queue and `main`.
 
 Each run writes the scorecard to the job's summary page. The release jobs upload it, with each scenario's bundle, logs and recorded traffic, as a `lived-in-…` artifact; the simulator job uploads them only when the gate fails.

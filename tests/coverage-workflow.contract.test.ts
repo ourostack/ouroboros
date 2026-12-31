@@ -24,25 +24,39 @@ describe("coverage workflow contract", () => {
         .split("\njobs:\n")[1]
         .split(/^(?=  [a-zA-Z_][\w-]*:\n)/m)
         .filter((job) => /^  \S+:\n/.test(job))
-        .map((job) => ({ name: `${file} ${job.trim().split(":")[0]}`, job }))
+        .map((job) => ({ name: `${file} ${job.trim().split(":")[0]}`, job: job.replace(/(?:^|[ \t]+)#.*$/gm, "") }))
     const everyJob = readdirSync(folder).filter((file) => file.endsWith(".yml")).flatMap(jobsIn)
-    const queueAndMain = `runs-on: \${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}\n`
-    const onlyOnPush = /^    if: github\.event_name == 'push'(?!.*\|\|)/m
+    const fromQueueOrMain = `contains(fromJSON('["merge_group", "push"]'), github.event_name)`
+    const queueAndMain = `runs-on: \${{ ${fromQueueOrMain} && 'ubuntu-26.04' || 'ubuntu-latest' }}\n`
+    const queueAndMainByMatrix = `runs-on: \${{ ${fromQueueOrMain} && matrix.os == 'ubuntu-latest' && 'ubuntu-26.04' || matrix.os }}\n`
+    const saysPushOnly = (job = "") =>
+      /^    if: (?:github\.event_name == 'push'(?:(?!.*\|\|)| \|\| github\.event_name == 'workflow_dispatch'\n)|\(github\.event_name == 'push' \|\| github\.event_name == 'workflow_dispatch'\) && (?!.*\|\|))/m.test(job)
+    // The release job runs only once the Mac job has named a commit.
+    const macJob = everyJob.find(({ name }) => name === "rust-v2-release.yml build-macos")?.job
+    const neverForPullRequests = (job: string) =>
+      saysPushOnly(job) || (/^    if: needs\.build-macos\.outputs\.commit\n/m.test(job) && saysPushOnly(macJob))
+
+    // The Linux machines a job names besides those two lines. Arm has a line of its own.
+    const otherMachines = (job: string) =>
+      job.replace(queueAndMain, "").replace(queueAndMainByMatrix, "")
+        .match(/\bubuntu-[\w.-]+/g)?.filter((machine) => !machine.endsWith("-arm")) ?? []
 
     const pullRequestsInTheLine = everyJob
-      .filter(({ job }) => !onlyOnPush.test(job))
-      .filter(({ job }) => job
-        .replace(queueAndMain, "")
-        .replace(/github\.event_name == 'merge_group' && [^|\n]*\|\|/, "")
-        .includes("ubuntu-26.04"))
+      .filter(({ job }) => !neverForPullRequests(job) && otherMachines(job).includes("ubuntu-26.04"))
     expect(pullRequestsInTheLine.map(({ name }) => name)).toEqual([])
 
-    const outsideTheLine = ["coverage.yml", "ax-xray.yml", "rust-v2-sim.yml", "v2-plugins.yml"]
+    const outsideTheLine = [
+      "coverage.yml", "ax-xray.yml", "rust-v2.yml", "rust-v2-apps.yml", "rust-v2-release.yml", "rust-v2-sim.yml", "v2-plugins.yml",
+    ]
       .flatMap(jobsIn)
-      .filter(({ job }) => !job.includes(onlyOnPush.test(job) ? "runs-on: ubuntu-26.04\n" : queueAndMain))
+      .filter(({ job }) => !/^    runs-on: (?:macos|windows)-/m.test(job))
+      .filter(({ job }) => neverForPullRequests(job)
+        ? otherMachines(job).some((machine) => machine !== "ubuntu-26.04") || !/ubuntu-26\.04$|^    runs-on: ubuntu-\S+-arm$/m.test(job)
+        : !(job.includes(queueAndMain) || job.includes(queueAndMainByMatrix)) || otherMachines(job).some((machine) => machine !== "ubuntu-latest"))
     expect(outsideTheLine.map(({ name }) => name)).toEqual([
       "coverage.yml integration-eval-sandbox", // needs ubuntu-24.04
       "coverage.yml trust-canary", // runs only on the schedule
+      "rust-v2-release.yml pr-dry-run", // runs only on pull requests
     ])
   })
 
