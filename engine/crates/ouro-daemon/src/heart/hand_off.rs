@@ -13,7 +13,7 @@ use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
 use ouro_arc::{
     ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask,
-    TASK_WATCHING,
+    TASK_PAUSED, TASK_WATCHING,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -25,7 +25,7 @@ use ouro_hands::alarms::brief;
 use ouro_mind::now::{NEWS_PREFIX, gist};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -75,6 +75,9 @@ pub(crate) struct HandOff {
     /// it can be looked up, also once the job has written more.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hidden: Vec<String>,
+    /// The tasks it scheduled: a guest's task names the chat it serves, not the job that made it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    own: Vec<String>,
     /// How its last turn ended, until the asker has been told.
     #[serde(skip_serializing_if = "Option::is_none")]
     ended: Option<Ended>,
@@ -94,6 +97,9 @@ struct Said {
     /// A turn whose prompt held it has ended without its history showing it.
     #[serde(default)]
     tried: bool,
+    /// Its own watch or one-time task woke it; otherwise the asking conversation said it.
+    #[serde(default)]
+    woke: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,15 +213,20 @@ impl HandOff {
         if self.said.is_empty() {
             return String::new();
         }
-        let said = self
-            .said
-            .iter()
-            .map(|s| format!("{}\n{}\n", mark(id, s.n), s.text));
-        format!(
-            "You have worked on this job before, in this same session: go on from there. Since \
-             then the conversation it came from told you:\n{}",
-            said.collect::<String>()
-        )
+        let mut text =
+            "You have worked on this job before, in this same session: go on from there."
+                .to_string();
+        for (woke, head) in [
+            (false, "Since then the conversation it came from told you:"),
+            (true, "What you waited for woke you:"),
+        ] {
+            let mut said = self.said.iter().filter(|s| s.woke == woke).peekable();
+            if said.peek().is_some() {
+                text.push_str(&format!(" {head}\n"));
+                text.extend(said.map(|s| format!("{}\n{}\n", mark(id, s.n), s.text)));
+            }
+        }
+        text
     }
 }
 
@@ -226,6 +237,98 @@ const PREFIX: &str = "handoff-";
 pub(crate) fn of(arc: &ArcStore, id: &str) -> Option<HandOff> {
     let rec = arc.get_record(KIND_HAND_OFFS, id).ok()??;
     serde_json::from_value(rec.body).ok()
+}
+
+/// Whether job `id` set `task` up to go on by: a watch or a task that runs once, for no chat.
+fn is_own(id: &str, job: &HandOff, task: &ScheduledTask) -> bool {
+    !is_of_one(&task.id)
+        && task.one_shot
+        && task.target_sense.is_none()
+        && (job.own.contains(&task.id)
+            || task.created_by_session.as_deref().and_then(job_in) == Some(id))
+}
+
+/// Keeps task `task_id`, about to be scheduled in `session`, with the job that runs there, if one
+/// does.
+pub(crate) fn scheduled(arc: &ArcStore, session: &str, task_id: &str) -> Result<(), String> {
+    let Some(id) = job_in(session).filter(|id| of(arc, id).is_some()) else {
+        return Ok(());
+    };
+    update(arc, id, |job, _| {
+        job.own.push(task_id.into());
+        Ok(())
+    })
+}
+
+/// The job that set `task` up to go on by, if one did.
+fn owner(arc: &ArcStore, task: &ScheduledTask) -> ouro_arc::Result<Option<(String, HandOff)>> {
+    Ok(arc.list(KIND_HAND_OFFS)?.into_iter().find_map(|rec| {
+        let job: HandOff = serde_json::from_value(rec.body).ok()?;
+        is_own(&rec.id, &job, task).then_some((rec.id, job))
+    }))
+}
+
+/// Which of `tasks` a job here set up to go on by.
+pub(crate) fn owned(arc: &ArcStore, tasks: &[ScheduledTask]) -> ouro_arc::Result<HashSet<String>> {
+    let mut owned = HashSet::new();
+    for rec in arc.list(KIND_HAND_OFFS)? {
+        let Ok(job) = serde_json::from_value::<HandOff>(rec.body) else {
+            continue;
+        };
+        let own = tasks.iter().filter(|task| is_own(&rec.id, &job, task));
+        owned.extend(own.map(|task| task.id.clone()));
+    }
+    Ok(owned)
+}
+
+/// Gives what woke `task` to the unfinished job that set it up, which goes on with `words`, and
+/// says what became of it. `None` when no job waits for it, and the task runs a turn of its own.
+pub(crate) fn woke(
+    arc: &ArcStore,
+    task: &ScheduledTask,
+    words: &str,
+) -> Result<Option<&'static str>, String> {
+    let Some((id, job)) = owner(arc, task).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let task = arc.get_scheduled_task(&id).map_err(|e| e.to_string())?;
+    if task.as_ref().is_some_and(|t| t.body.status == "cancelled") {
+        return Ok(Some("The handed-off job that set it up was cancelled."));
+    }
+    let over = job.done
+        || job.ended.is_some_and(|e| e.stopped.is_some())
+        || job.news.is_some_and(|n| n.kind == Kind::Ended)
+        || task.is_none_or(|t| arc.elsewhere()(t.body.machine_id.as_deref()));
+    if over {
+        return Ok(None);
+    }
+    update(arc, &id, |job, _| {
+        job.said_n += 1;
+        job.said.push(Said {
+            n: job.said_n,
+            text: words.into(),
+            tried: false,
+            woke: true,
+        });
+        Ok(Some("Given to the handed-off job that waits for it."))
+    })
+}
+
+/// Whether job `id` finished its turn while a watch or one-time task of its own still runs.
+fn waits(arc: &ArcStore, id: &str, job: &HandOff) -> ouro_arc::Result<bool> {
+    if job.question.is_some() || job.ended.as_ref().is_none_or(|e| e.stopped.is_some()) {
+        return Ok(false);
+    }
+    let tasks = arc.list_scheduled_tasks()?;
+    let mut own = tasks.iter().filter(|task| is_own(id, job, task));
+    Ok(own.any(|task| {
+        let status = task.status.as_str();
+        let due = matches!(status, "active" | "running");
+        match monitors::of(arc, &task.id) {
+            Some(watch) => !watch.done && (due || status == TASK_WATCHING),
+            None => due && task.enabled && task.next_run_ms.is_some(),
+        }
+    }))
 }
 
 /// Whether task `id` is a handed-off job or the wake that tells of one.
@@ -247,9 +350,14 @@ pub(crate) fn is_shown(task: &ScheduledTask, trust: Trust) -> bool {
     resolve_task_trust(task) <= trust || !is_of_one(&task.id)
 }
 
-/// Whether scheduled task `id` stays with the machine it was made on: a watch, whose job runs
-/// there, or a handed-off job, which only that machine tells the asker of.
-pub(crate) fn stays(arc: &ArcStore, id: &str) -> bool {
+/// Whether `task` stays with the machine it was made on: a watch, whose job runs there, a
+/// handed-off job, which only that machine tells the asker of, or what such a job goes on by.
+pub(crate) fn stays(arc: &ArcStore, task: &ScheduledTask) -> ouro_arc::Result<bool> {
+    Ok(keeps_record(arc, &task.id) || owner(arc, task)?.is_some())
+}
+
+/// Whether task `id` is a watch or a handed-off job of this machine's.
+pub(crate) fn keeps_record(arc: &ArcStore, id: &str) -> bool {
     monitors::of(arc, id).is_some() || of(arc, id).is_some()
 }
 
@@ -423,7 +531,10 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
              left out something this needed, report it with report_friction even if you found a \
              way round it, and say so in the result. When you can't go on without an answer, \
              call `hand_off` with `ask` and end your turn: the answer starts you again \
-             here. If you have to stop early, end with why, what is done and which parts are left.",
+             here. To wait for something such as CI, don't sit in a call: run `shell` with \
+             `wake_on`, or `schedule_task` once with no chat to send to, and end your turn; that \
+             starts you again here. Your result goes back only when none of those is left. If you \
+             have to stop early, end with why, what is done and which parts are left.",
         );
         let trust = ctx.trust.as_str();
         let mut task = store.wake_task(id.clone(), gist(job), prompt, trust, now_ms);
@@ -514,6 +625,7 @@ fn say(store: &ArcStore, input: &Value, ctx: &ToolContext) -> Result<Value, Stri
             n: job.said_n,
             text: words.into(),
             tried: false,
+            woke: false,
         });
         job.done = false;
         Ok((next, result.map(|n| n.text)))
@@ -561,6 +673,27 @@ fn saved_history(arc: &ArcStore, session: &str) -> Vec<Message> {
     saved
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
+}
+
+/// How long the commands the last step still waits for may take by their own time limits. They
+/// run one after another; a call with no limit adds nothing.
+fn held_ms(history: &[Message]) -> u64 {
+    let Some(at) = history.iter().rposition(|m| m.role == Role::Assistant) else {
+        return 0;
+    };
+    let returned = |call: &str| {
+        let mut blocks = history[at + 1..].iter().flat_map(|m| &m.content);
+        blocks.any(
+            |b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == call),
+        )
+    };
+    let open = history[at].content.iter().filter_map(|b| match b {
+        ContentBlock::ToolUse {
+            id, name, input, ..
+        } if name == "shell" && !returned(id) => Some(ouro_hands::shell::held_ms(input)),
+        _ => None,
+    });
+    open.fold(0, u64::saturating_add)
 }
 
 /// The last thing the agent wrote in `history`.
@@ -701,11 +834,36 @@ impl Row {
     fn is_over(&self) -> bool {
         self.job.done
             || self.status() == "cancelled"
-            || !matches!(self.status(), "active" | "running")
+            || !matches!(self.status(), "active" | "running" | TASK_WATCHING)
                 && self.job.ended.is_some()
                 && self.job.said.is_empty()
                 && self.job.question.is_none()
     }
+}
+
+/// Cancels what the cancelled jobs would have gone on by, which would carry on work that was
+/// stopped. A turn that was at work when its job was cancelled can still set something up after.
+fn cancel_left(arc: &ArcStore) -> ouro_arc::Result<()> {
+    let elsewhere = arc.elsewhere();
+    let mut tasks = arc.list_scheduled_tasks()?;
+    let cancelled: HashSet<String> = tasks
+        .iter()
+        .filter(|t| is_job(&t.id) && t.status == "cancelled")
+        .map(|t| t.id.clone())
+        .collect();
+    if cancelled.is_empty() {
+        return Ok(());
+    }
+    tasks.retain(|t| {
+        let left = ["active", "running", TASK_WATCHING, TASK_PAUSED];
+        left.contains(&t.status.as_str()) && !elsewhere(t.machine_id.as_deref())
+    });
+    for task in tasks {
+        if owner(arc, &task)?.is_some_and(|(id, _)| cancelled.contains(&id)) {
+            arc.cancel_scheduled_task(&task.id)?;
+        }
+    }
+    Ok(())
 }
 
 /// Starts the jobs that can go on, and wakes the chats that jobs have news for.
@@ -716,6 +874,7 @@ pub(crate) fn scan(
     quiet_after_ms: u64,
     scan: &mut Scan,
 ) -> ouro_arc::Result<()> {
+    cancel_left(arc)?;
     let elsewhere = arc.elsewhere();
     let mut rows = Vec::new();
     for rec in arc.list(KIND_HAND_OFFS)? {
@@ -892,15 +1051,21 @@ fn step(
             // claims it afresh, so the time the machine was off doesn't count.
             let since = job.moved_ms.max(task.claimed_at_ms.unwrap_or_default());
             let works = task.status == "running" || job.stuck.is_some();
-            let still = works && now_ms.saturating_sub(since) >= quiet_after_ms;
-            if still && !job.quiet && job.question.is_none() {
+            let waited = now_ms.saturating_sub(since);
+            let slow = works && waited >= quiet_after_ms && !job.quiet && job.question.is_none();
+            let history = match slow {
+                true => saved_history(arc, &session),
+                false => Vec::new(),
+            };
+            // Until its turn saves a step, the history is of the turn before it. A tick looks
+            // for new history before it claims, at the same time.
+            let saved_since = job.moved_ms > task.claimed_at_ms.unwrap_or_default();
+            let step: &[Message] = if saved_since { &history } else { &[] };
+            // A command that is still within its time limit isn't stuck yet.
+            if slow && (task.status != "running" || waited >= held_ms(step)) {
                 job.quiet = true;
-                let minutes = now_ms.saturating_sub(since) / 60_000;
-                let history = saved_history(arc, &session);
-                // Until its turn saves a step, the history is of the turn before it. A tick looks
-                // for new history before it claims, at the same time.
-                let saved_since = job.moved_ms > task.claimed_at_ms.unwrap_or_default();
-                let now = || doing(if saved_since { &history } else { &[] }, redactor);
+                let minutes = waited / 60_000;
+                let now = || doing(step, redactor);
                 let why = match &job.stuck {
                     None => now(),
                     Some(why) if task.status == "running" => {
@@ -933,6 +1098,13 @@ fn step(
             (job.began_ms, job.moved_ms) = (now_ms.max(1), now_ms);
             (job.quiet, job.stuck, job.ended) = (false, None, None);
         }
+        // What it waited for is gone, so it is over.
+        TASK_WATCHING
+            if job.question.is_none() && job.ended.is_some() && !waits(arc, &row.id, job)? =>
+        {
+            task.status = "completed".into();
+            task.enabled = false;
+        }
         TASK_WATCHING => {}
         _ if job.question.is_some() => {
             task.status = TASK_WATCHING.into();
@@ -952,6 +1124,10 @@ fn step(
                 None,
                 (status == "failed").then(|| "its turn failed".into()),
             ));
+        }
+        _ if waits(arc, &row.id, job)? => {
+            task.status = TASK_WATCHING.into();
+            task.enabled = true;
         }
         _ => {}
     }
@@ -1134,10 +1310,12 @@ fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec
         for said in &job.said {
             if heard(history, id, said.n).is_none() {
                 let mark = mark(id, said.n);
-                news.push(format!(
-                    "{NEWS_PREFIX} the conversation this job came from tells you {mark}:\n{}",
-                    said.text
-                ));
+                let from = if said.woke {
+                    "what this job waited for woke it"
+                } else {
+                    "the conversation this job came from tells you"
+                };
+                news.push(format!("{NEWS_PREFIX} {from} {mark}:\n{}", said.text));
             }
         }
     }
