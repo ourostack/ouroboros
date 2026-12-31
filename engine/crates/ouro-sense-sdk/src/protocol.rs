@@ -357,6 +357,9 @@ pub struct HealthReport {
     /// The git commit the sense binary was built from; empty from a sense built before this.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub commit: String,
+    /// Which source it was built from (`ouro_core::build::code`); empty when that isn't known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
 }
 
 fn is_zero(n: &usize) -> bool {

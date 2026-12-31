@@ -36,7 +36,10 @@ impl Default for ReconnectPolicy {
     fn default() -> Self {
         Self {
             base: Duration::from_millis(250),
-            max: Duration::from_secs(30),
+            // 1 s: ourostack/ouroboros#5962, 2026-12-31, asked for on #5945 so that people hardly
+            // notice a restart. One try at a local socket costs next to nothing, and the same
+            // failure is said only once; guess. It was 30 s.
+            max: Duration::from_secs(1),
         }
     }
 }
@@ -510,23 +513,31 @@ fn request(
 
 fn supervise(shared: &Arc<Shared>, connector: &dyn Connector) {
     let mut attempt = 0u32;
+    // Said once for as long as it stays the same: a daemon can be down for days.
+    let mut failure = None;
     while !shared.stop.load(Ordering::SeqCst) {
-        shared.emit(
-            "connect_attempt",
-            Level::Debug,
-            &[("attempt", Value::from(attempt))],
-        );
+        if failure.is_none() {
+            shared.emit(
+                "connect_attempt",
+                Level::Debug,
+                &[("attempt", Value::from(attempt))],
+            );
+        }
         match connector.connect() {
-            Ok(connection) => match run_connection(shared, connection) {
+            Ok(connection) => match run_connection(shared, connection, &mut failure) {
                 ConnectionEnd::Established => attempt = 0,
                 ConnectionEnd::Failed => attempt = attempt.saturating_add(1),
             },
             Err(e) => {
-                shared.emit(
-                    "connect_failed",
-                    Level::Warn,
-                    &[("error", Value::from(e.to_string()))],
-                );
+                let why = e.to_string();
+                if failure.as_ref() != Some(&why) {
+                    shared.emit(
+                        "connect_failed",
+                        Level::Warn,
+                        &[("error", Value::from(why.clone()))],
+                    );
+                }
+                failure = Some(why);
                 shared.set_health(HealthStatus::Error, Some(format!("connect failed: {e}")));
                 attempt = attempt.saturating_add(1);
             }
@@ -535,14 +546,16 @@ fn supervise(shared: &Arc<Shared>, connector: &dyn Connector) {
             break;
         }
         let delay = shared.config.reconnect.delay(attempt.saturating_sub(1));
-        shared.emit(
-            "reconnect_backoff",
-            Level::Info,
-            &[(
-                "delay_ms",
-                Value::from(u64::try_from(delay.as_millis()).unwrap_or(0)),
-            )],
-        );
+        if failure.is_none() {
+            shared.emit(
+                "reconnect_backoff",
+                Level::Info,
+                &[(
+                    "delay_ms",
+                    Value::from(u64::try_from(delay.as_millis()).unwrap_or(0)),
+                )],
+            );
+        }
         shared.bump("reconnects");
         if shared.back_off(delay) {
             attempt = 0;
@@ -556,7 +569,12 @@ enum ConnectionEnd {
     Failed,
 }
 
-fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd {
+/// `failure` is why the last try failed, which isn't said again.
+fn run_connection(
+    shared: &Arc<Shared>,
+    connection: Connection,
+    failure: &mut Option<String>,
+) -> ConnectionEnd {
     let Connection {
         reader,
         writer,
@@ -616,17 +634,21 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
         Ok(r) => r,
         Err(reason) => {
             if !shared.stop.load(Ordering::SeqCst) {
-                shared.emit(
-                    "handshake_rejected",
-                    Level::Error,
-                    &[("reason", Value::from(reason.clone()))],
-                );
+                if failure.as_ref() != Some(&reason) {
+                    shared.emit(
+                        "handshake_rejected",
+                        Level::Error,
+                        &[("reason", Value::from(reason.clone()))],
+                    );
+                }
+                *failure = Some(reason.clone());
                 shared.set_health(HealthStatus::Error, Some(format!("handshake: {reason}")));
             }
             (conn.closer)();
             return ConnectionEnd::Failed;
         }
     };
+    *failure = None;
     let heartbeat = result.limits.heartbeat_interval_ms;
     let agent_id = result.agent_id.clone();
     let paused = result.paused;
@@ -753,6 +775,7 @@ fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), i
                 addresses,
                 live,
                 commit: ouro_core::build::commit().into(),
+                code: ouro_core::build::code().into(),
             }
         };
         if !conn.send(&Frame::notification(method::HEALTH, &report)) {

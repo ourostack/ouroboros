@@ -1017,7 +1017,11 @@ pub fn ensure_sense_token(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                // Setting it again would make the file look changed to a restart.
+                let mode = path.metadata().map(|m| m.permissions().mode() & 0o777);
+                if !matches!(mode, Ok(0o600)) {
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
             }
             return Ok((path, trimmed.to_string()));
         }
@@ -1567,6 +1571,7 @@ pub(crate) fn senses_with_pauses(
                 "status": h.status,
                 "detail": h.detail,
                 "commit": h.commit,
+                "code": h.code,
                 "cannot": h.cannot,
                 "inbound_busy": busy,
                 "live": h.live,

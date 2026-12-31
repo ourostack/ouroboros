@@ -1,4 +1,5 @@
-//! `ouro-v2 restart`: restarts an agent's daemon and senses, from inside the agent too.
+//! `ouro-v2 restart`: restarts an agent's daemon and senses, from inside the agent too. A sense whose
+//! code and settings are as they were goes on running, so its calls and connections stay open.
 //!
 //! The daemon hands the restart to a launchd job of its own ([`launchd`]), which runs this
 //! command again with `--replacing`. For one run by hand, [`apart`] does the same.
@@ -12,17 +13,20 @@ use crate::{
 use ouro_core::ouro_cli::{agent_word, path_word, shell_word};
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::Daemon;
-use ouro_daemon::heart::launchd::{self, Runner};
+use ouro_daemon::heart::launchd::{self, Runner, Service};
 use ouro_mind::{Diagnostic, LaneName, RepairActor, Severity};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::io::Write;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How long the new daemon has to answer.
 pub(crate) const COMES_BACK: Duration = Duration::from_secs(60);
 /// Rounds of tries at the senses that will not load.
 const SENSE_ROUNDS: u32 = 10;
+// 3 daemons: ourostack/ouroboros#5962, 2026-12-31, so that one that keeps crashing doesn't hold the
+// senses on their old code; guess.
+const DAEMONS_WAITED_FOR: u32 = 3;
 
 /// When the daemon answering now started, or 0 with none.
 pub(crate) fn answering_since(bundle: &Path) -> u64 {
@@ -179,6 +183,10 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
         stop_leftover: &|| stop_leftover(&launchd::system, bundle, STOPS, Duration::from_secs(1)),
         up: &|more| up(bundle, more),
         apart: &|| apart(bundle),
+        senses: &|| {
+            let live = crate::live_status_for(bundle).status;
+            live.map(|status| status["senses"].clone())
+        },
         agents_dir: &launchd::agents_dir(),
         agent,
         bundle,
@@ -281,6 +289,61 @@ fn submit_with(
     })
 }
 
+/// What a sense writes itself, by the flag that names it: a change there is no change of settings.
+const ITS_OWN_FILES: &[&str] = &[
+    "--state-file",
+    "--offset-file",
+    "--sent-file",
+    "--conversations-file",
+];
+
+/// When the file at `path` last changed. One moved into its place can carry an old time of writing.
+fn changed(path: &Path) -> Option<SystemTime> {
+    let about = path.metadata().ok()?;
+    let written = about.modified().ok()?;
+    #[cfg(unix)]
+    let written = {
+        use std::os::unix::fs::MetadataExt;
+        let placed = Duration::from_secs(u64::try_from(about.ctime()).ok()?);
+        written.max(SystemTime::UNIX_EPOCH + placed)
+    };
+    Some(written)
+}
+
+/// Which source sense `id` is installed from, when neither its launchd job nor a file its command
+/// names has changed since its process started; `None` when one has, or that can't be told. It doesn't
+/// see a secret changed in the keychain by hand, a peers file that was deleted, or
+/// anything but the command edited in a job before its process last started: `restart --sense` is for those.
+fn unchanged(run: Runner<'_>, bundle: &Path, id: &str, service: &Service) -> Option<String> {
+    let command = service.command(run)?;
+    let (loaded, age) = service.running(run)?;
+    if loaded != command {
+        return None;
+    }
+    let started = SystemTime::now().checked_sub(age)?;
+    let flags = std::iter::once("").chain(command.iter().map(String::as_str));
+    let settings = (flags.zip(&command).skip(1))
+        .filter(|(flag, _)| !ITS_OWN_FILES.contains(flag))
+        .map(|(flag, value)| (flag, Path::new(value)))
+        // A named file that has gone stops this below. A socket or a folder is no setting.
+        .filter(|(flag, path)| path.is_file() || flag.ends_with("-file"))
+        .map(|(_, path)| path)
+        .chain([service.plist.as_path()]);
+    // sense-a2a finds these two by itself: its peers and relay, and the identity it signs as.
+    let found: Vec<PathBuf> = ["state/senses/a2a/peers.json", "a2a/public-identity.json"]
+        .map(|file| bundle.join(file))
+        .into_iter()
+        .filter(|path| id == "a2a" && path.exists())
+        .collect();
+    for path in settings.chain(found.iter().map(PathBuf::as_path)) {
+        // `ps` tells a process's age in whole seconds.
+        if changed(path)? > started + Duration::from_secs(2) {
+            return None;
+        }
+    }
+    ouro_daemon::installation::sense_code(Path::new(command.first()?), &format!("sense-{id}"))
+}
+
 struct Restart<'a> {
     run: Runner<'a>,
     /// Starts the launchd job that restarts it.
@@ -300,6 +363,8 @@ struct Restart<'a> {
     up: &'a dyn Fn(&[&str]) -> Result<(), String>,
     /// Has [`apart`] do it.
     apart: &'a dyn Fn() -> Result<(), String>,
+    /// What the daemon answering now says of its senses.
+    senses: &'a dyn Fn() -> Option<Value>,
     agents_dir: &'a Path,
     agent: &'a str,
     bundle: &'a Path,
@@ -440,9 +505,55 @@ impl Restart<'_> {
         }
     }
 
-    /// Reloads each sense, going back to those that will not load.
-    fn reload_senses(&self) -> ExecResult {
-        let mut left = launchd::senses(self.run, self.agents_dir, self.bundle);
+    /// Waits for the new daemon to hear from each of `may`, which come with the code their file has.
+    /// Each says what it runs in its first heartbeat, 15 seconds after it connects. Answers those
+    /// that go on running. The rest are reloaded as soon as that is clear, and `off` says which
+    /// didn't load.
+    fn keep(&self, mut may: Vec<(String, Service, String)>, off: &mut Vec<String>) -> Vec<String> {
+        let mut kept = Vec::new();
+        for _ in 0..DAEMONS_WAITED_FOR {
+            let daemon = (self.started)();
+            let mut look = || {
+                if may.is_empty() {
+                    return true;
+                }
+                let Some(now) = (self.senses)() else {
+                    return false;
+                };
+                let mut left = Vec::new();
+                for (id, service, code) in std::mem::take(&mut may) {
+                    let all = now["senses"].as_array().into_iter().flatten();
+                    let mut here = all.filter(|s| s["id"] == id.as_str() && s["connected"] == true);
+                    let health = here.next().map(|s| &s["health"]).filter(|h| h.is_object());
+                    let Some(health) = health else {
+                        may.push((id, service, code));
+                        continue;
+                    };
+                    let well = health["status"] == "ready" || health["status"] == "running";
+                    if well && health["code"] == code.as_str() {
+                        kept.push(id);
+                    } else {
+                        left.push((id, service));
+                    }
+                }
+                off.extend(self.reload_each(left));
+                may.is_empty()
+            };
+            // A slow reload can use the time up, so the others get one more look.
+            if !wait(self.comes_back, self.pause, &mut look) {
+                look();
+            }
+            // Another restart meanwhile gives them another daemon to come back to.
+            if may.is_empty() || (self.started)() == daemon {
+                break;
+            }
+        }
+        off.extend(self.reload_each(may.into_iter().map(|(id, job, _)| (id, job)).collect()));
+        kept
+    }
+
+    /// Reloads `left`, going back to those that will not load, and says why any is still off.
+    fn reload_each(&self, mut left: Vec<(String, Service)>) -> Vec<String> {
         let mut off = Vec::new();
         for _ in 0..SENSE_ROUNDS {
             off.clear();
@@ -460,10 +571,35 @@ impl Restart<'_> {
                 break;
             }
         }
+        off
+    }
+
+    /// Reloads each sense that can't go on running. Those that surely can't don't wait for the rest.
+    fn reload_senses(&self) -> ExecResult {
+        let all = launchd::senses(self.run, self.agents_dir, self.bundle);
+        let (mut may, mut left) = (Vec::new(), Vec::new());
+        for (id, service) in all {
+            match unchanged(self.run, self.bundle, &id, &service) {
+                Some(code) => may.push((id, service, code)),
+                None => left.push((id, service)),
+            }
+        }
+        let mut off = self.reload_each(left);
+        let kept = self.keep(may, &mut off);
         if !off.is_empty() {
             return self.failed(off.join("; "), load_by_hand());
         }
-        let summary = format!("Restarted the daemon and senses of `{}`.", self.agent);
+        let summary = if kept.is_empty() {
+            format!("Restarted the daemon and senses of `{}`.", self.agent)
+        } else {
+            let kept: Vec<String> = kept.iter().map(|id| format!("sense-{id}")).collect();
+            format!(
+                "Restarted the daemon of `{}`. Kept running, with their code and settings unchanged: {}. `{TOOL_NAME} restart --agent {} --sense <name>` restarts one anyway.",
+                self.agent,
+                kept.join(", "),
+                agent_word(self.bundle)
+            )
+        };
         self.outcome(OutcomeState::Done, summary)
     }
 
@@ -694,6 +830,7 @@ mod tests {
                     Ok(())
                 },
                 apart: &|| self.run("apart", &[]).map(drop),
+                senses: &|| None,
                 agents_dir: Path::new("/agents"),
                 agent: "slugger",
                 bundle: Path::new(BUNDLE),
@@ -1129,6 +1266,150 @@ mod tests {
             assert!(calls.contains(&bootout), "{calls:?}");
         }
         assert!(!calls.iter().any(|c| c.contains("bootout gui/501/bot.ouro")));
+    }
+
+    /// Restarts beside sense-mail, whose installed code is `aa` and whose process is `age` old by
+    /// `ps`, with the daemon saying `now` of it. Its files are made here, so an older process has
+    /// seen one of them change. `odd` says what else is wrong. Whether it was reloaded, and the result.
+    fn beside(now: Value, age: &str, odd: &str) -> (bool, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        // The sense writes one itself, and every update the other: neither is a setting.
+        for (name, text) in [
+            ("threads.json", "written by the sense"),
+            ("sense-mail", "\x1eouro-v2-code:sense-mail:aa\x1e"),
+        ] {
+            std::fs::write(at(name), text).unwrap();
+            let file = std::fs::File::options().write(true).open(at(name)).unwrap();
+            let later = SystemTime::now() + Duration::from_secs(3_600);
+            file.set_modified(later).unwrap();
+        }
+        if odd != "no token" {
+            std::fs::write(at("token"), "t").unwrap();
+            // As `cp -p` leaves one that was put in place just now.
+            let file = std::fs::File::options()
+                .write(true)
+                .open(at("token"))
+                .unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000))
+                .unwrap();
+        }
+        let args = [
+            at("sense-mail"),
+            "--sense-socket".into(),
+            format!("{BUNDLE}/state/sense.sock"),
+            "--token-file".into(),
+            at("token"),
+            "--state-file".into(),
+            at("threads.json"),
+        ];
+        std::fs::create_dir(at("jobs")).unwrap();
+        let job = json!({"Label": "mail", "ProgramArguments": args}).to_string();
+        std::fs::write(at("jobs/mail.plist"), job).unwrap();
+        let args_of_job = args;
+        let mac = Mac::new(false);
+        mac.started.set(200);
+        let run = |program: &str, args: &[&str]| match (program, args) {
+            ("plutil", [_, _, _, _, file]) if file.ends_with(".plist") => {
+                std::fs::read_to_string(file).map_err(|e| e.to_string())
+            }
+            ("launchctl", ["print", _]) => {
+                mac.run(program, args)?;
+                let mut loaded = args_of_job.to_vec();
+                if odd == "loaded before an edit" {
+                    loaded.truncate(5);
+                }
+                let loaded = loaded.join("\n\t\t");
+                Ok(format!(
+                    "\tstate = running\n\n\targuments = {{\n\t\t{loaded}\n\t}}\n\n\tpid = 42\n"
+                ))
+            }
+            ("ps", [_, "etime=", _, "42"]) => Ok(format!("   {age}\n")),
+            _ => mac.run(program, args),
+        };
+        let senses = || Some(json!({"senses": [now]}));
+        let started = || {
+            if odd == "the daemon keeps crashing" {
+                mac.started.set(mac.started.get() + 1);
+            }
+            mac.started.get()
+        };
+        let result = mac.with(|here| {
+            Restart {
+                started: &started,
+                run: &run,
+                agents_dir: &dir.path().join("jobs"),
+                senses: &senses,
+                ..*here
+            }
+            .reload_senses()
+        });
+        let reloaded = mac.launchctl().iter().any(|c| c.starts_with("bootstrap"));
+        (reloaded, said(&result).1)
+    }
+
+    #[test]
+    fn a_sense_goes_on_running_only_when_its_code_and_settings_are_the_same() {
+        let sense = |connected: bool, health: Value| json!({"id": "mail", "connected": connected, "health": health});
+        let same = || sense(true, json!({"status": "ready", "code": "aa"}));
+        let (reloaded, says) = beside(same(), "00:00", "");
+        assert!(!reloaded, "{says}");
+        assert!(says.contains("unchanged: sense-mail. "), "{says}");
+        for (why, now, age, odd) in [
+            (
+                "other code",
+                sense(true, json!({"status": "ready", "code": "bb"})),
+                "00:00",
+                "",
+            ),
+            (
+                "a sense too old to say",
+                sense(true, json!({"status": "ready"})),
+                "00:00",
+                "",
+            ),
+            (
+                "not well",
+                sense(true, json!({"status": "error", "code": "aa"})),
+                "00:00",
+                "",
+            ),
+            (
+                "never back",
+                sense(false, json!({"status": "ready", "code": "aa"})),
+                "00:00",
+                "",
+            ),
+            (
+                "connected, and silent",
+                sense(true, Value::Null),
+                "00:00",
+                "",
+            ),
+            ("a setting changed since", same(), "01:02:03", ""),
+            ("the same, days ago", same(), "02-01:02:03", ""),
+            ("a setting is gone", same(), "00:00", "no token"),
+            (
+                "its job was edited before it last started",
+                same(),
+                "00:00",
+                "loaded before an edit",
+            ),
+            (
+                "no daemon stays up",
+                sense(false, Value::Null),
+                "00:00",
+                "the daemon keeps crashing",
+            ),
+            ("`ps` says something else", same(), "a while", ""),
+        ] {
+            let (reloaded, says) = beside(now, age, odd);
+            assert!(reloaded, "{why}: {says}");
+            assert_eq!(
+                says, "Restarted the daemon and senses of `slugger`.",
+                "{why}"
+            );
+        }
     }
 
     #[test]

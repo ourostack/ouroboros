@@ -64,25 +64,44 @@ impl Record {
         } else {
             format!("\x1eouro-v2-build:{name}:")
         };
-        let file = File::open(path).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        let mut reader = BufReader::new(file.take(128 * 1024 * 1024));
-        let mut record = vec![0x1e];
-        while reader.read_until(0x1e, &mut record).ok()? > 0 {
-            if let Some(build) = Self::parse_named(&record, prefix.as_bytes()) {
-                return Some(build);
-            }
-            record.truncate(1);
-        }
-        None
+        find_in(path, |record| Self::parse_named(record, prefix.as_bytes()))
     }
 
     pub fn info(&self) -> Value {
         json!({"commit": self.commit, "main": self.main, "on_main": self.on_main,
                "dirty": self.dirty, "version": self.tag})
     }
+}
+
+/// The first record in the binary at `path` that `read` knows.
+fn find_in<T>(path: &Path, read: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+    let file = File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut reader = BufReader::new(file.take(128 * 1024 * 1024));
+    let mut record = vec![0x1e];
+    while reader.read_until(0x1e, &mut record).ok()? > 0 {
+        if let Some(found) = read(&record) {
+            return Some(found);
+        }
+        record.truncate(1);
+    }
+    None
+}
+
+/// Which source the sense binary `name` at `path` was built from (`ouro_core::build::code`), read
+/// without running it. `None` when it doesn't say.
+pub fn sense_code(path: &Path, name: &str) -> Option<String> {
+    let prefix = format!("\x1eouro-v2-code:{name}:");
+    let code = |record: &[u8]| {
+        let code = record
+            .strip_prefix(prefix.as_bytes())?
+            .strip_suffix(b"\x1e")?;
+        let known = !code.is_empty() && code.iter().all(u8::is_ascii_hexdigit);
+        known.then(|| String::from_utf8_lossy(code).into_owned())
+    };
+    find_in(path, code)
 }
 
 pub fn record(stamp: &'static str) {
@@ -207,6 +226,7 @@ impl Installation {
                 Some(record) if !record.commit.is_empty() => json!({
                     "commit": record.commit,
                     "version": record.tag,
+                    "code": sense_code(&path, name),
                     "older": record.commit != running.commit && running.history.contains(&record.commit),
                 }),
                 _ => json!({"problem": "unverified"}),

@@ -6,6 +6,7 @@
 use std::sync::OnceLock;
 
 static COMMIT: OnceLock<&'static str> = OnceLock::new();
+static CODE: OnceLock<&'static str> = OnceLock::new();
 
 /// The release workflow reads this same list for Cargo, packaging and archive verification.
 pub fn release_binaries() -> impl Iterator<Item = &'static str> {
@@ -31,6 +32,17 @@ pub fn commit() -> &'static str {
         .copied()
         .filter(|c| !c.is_empty())
         .unwrap_or("unknown")
+}
+
+/// Records which source this binary was built from (its build script's `OURO_BUILD_CODE`).
+pub fn set_code(code: &'static str) {
+    let _ = CODE.set(code);
+}
+
+/// The word for the source this binary was built from, which two builds share when they run the
+/// same code. Empty when it isn't known.
+pub fn code() -> &'static str {
+    CODE.get().copied().unwrap_or_default()
 }
 
 /// `<name> <version> (<commit>)`, the `--version` line.

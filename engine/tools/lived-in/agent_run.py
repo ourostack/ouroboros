@@ -66,7 +66,7 @@ class AgentRun:
 
     def spawn(self, command: List[str], env: Dict[str, str], log: Path) -> Child:
         index, pid = self.request("spawn", command, env, log)
-        return Child(self, index, pid)
+        return Child(self, index, pid, command)
 
     def mkdir(self, path: Path) -> None:
         self.request("mkdir", path.relative_to(self.root))
@@ -93,8 +93,8 @@ class AgentRun:
 class Child:
     """Use the owner's Popen handle, never a PID from a file or a previous run."""
 
-    def __init__(self, run: AgentRun, index: int, pid: int) -> None:
-        self.run, self.index, self.pid = run, index, pid
+    def __init__(self, run: AgentRun, index: int, pid: int, command: List[str]) -> None:
+        self.run, self.index, self.pid, self.command = run, index, pid, command
 
     def poll(self) -> Optional[int]:
         return self.run.request("poll", self.index)

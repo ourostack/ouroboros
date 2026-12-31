@@ -836,6 +836,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li.parse_scenarios(["af,ae"]), ["AE", "AF"])
         self.assertIs(li.SCENARIOS["AE"], li.scenario_ae)
         self.assertIs(li.SCENARIOS["AF"], li.scenario_af)
+        self.assertIs(li.SCENARIOS["AH"], li.scenario_ah)
         with self.assertRaises(ValueError):
             li.parse_scenarios(["Q"])
 

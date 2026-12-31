@@ -79,9 +79,29 @@ pub(crate) fn running(status: Option<&Value>) -> Vec<(String, String)> {
     let Some(status) = status else { return out };
     out.push(("daemon".into(), commit_of(&status["engine"]["commit"])));
     for s in connected(status).filter(|s| s["health"].is_object()) {
-        out.push((sense_binary(s), commit_of(&s["health"]["commit"])));
+        out.push((sense_binary(s), runs_commit(status, s)));
     }
     out
+}
+
+/// The commit whose code `sense` runs: the daemon's, when the file installed from that commit has
+/// the same code as the sense, which a restart then left running ([`crate::restart_cli`]).
+fn runs_commit(status: &Value, sense: &Value) -> String {
+    let file = &status["installed_senses"][sense_binary(sense)];
+    let same_code = file["code"].is_string() && file["code"] == sense["health"]["code"];
+    let current = file["commit"].is_string() && file["commit"] == status["engine"]["commit"];
+    commit_of(if same_code && current {
+        &file["commit"]
+    } else {
+        &sense["health"]["commit"]
+    })
+}
+
+/// Whether the running sense `name` says which source it was built from.
+fn says_code(status: &Value, name: &str) -> bool {
+    connected(status).any(|s| {
+        sense_binary(s) == name && !s["health"]["code"].is_null() && s["health"]["code"] != ""
+    })
 }
 
 /// Each connected sense that hasn't reported its health yet. The first report, which carries the
@@ -164,8 +184,9 @@ fn sense_issues(
             && live != "unknown"
             && daemon["commit"].is_string()
             && daemon["commit"] != live.as_str()
-            // The job restarts the daemon first and then each sense, so either can be ahead.
-            && moving.is_none_or(|m| ![&m.commit, &m.from].contains(&live))
+            // The job restarts the daemon first and then each sense, so either can be ahead. One that
+            // says its code may be from before both, kept because that hadn't changed.
+            && moving.is_none_or(|m| ![&m.commit, &m.from].contains(&live) && !says_code(status, name))
         {
             let problem = if older && commit == Some(live.as_str()) {
                 "older"
@@ -322,7 +343,7 @@ pub(crate) fn report(
         out["ok"] = json!(false);
         out["actor"] = json!("agent-runnable");
         let restart = format!(
-            "run `ouro-v2 restart --agent {}`, which restarts the daemon and senses on the installed build",
+            "run `ouro-v2 restart --agent {}`, which restarts the daemon, and each sense whose code changed, on the installed build",
             status["agent"]
                 .as_str()
                 .map_or("<agent>".into(), ouro_core::ouro_cli::shell_word)
@@ -514,6 +535,37 @@ mod tests {
         assert_eq!(behind(&status(&old), &new), ["daemon", "sense-mail"]);
         // Its daemon starts from another directory, which this install didn't touch.
         assert!(behind(&status(&old), &old).is_empty());
+    }
+
+    #[test]
+    fn a_sense_left_running_with_the_same_code_is_not_behind() {
+        let (kept, was, now) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let status = |daemon: &str, file: &str, code: &str| {
+            json!({"engine": {"commit": daemon}, "installed_engine": {"commit": file},
+                "installed_senses": {"sense-mail": {"commit": file, "code": "aa"}},
+                "senses": {"senses": [{"id": "mail", "connected": true,
+                    "health": {"commit": kept, "code": code}}]}})
+        };
+        assert!(behind(&status(&was, &was, "aa"), &was).is_empty());
+        assert_eq!(behind(&status(&was, &was, "bb"), &was), ["sense-mail"]);
+        let issues = |status: &Value, moving: Option<&Restarting>| {
+            sense_issues(status, &running(Some(status)), moving, &mut String::new())
+        };
+        assert!(issues(&status(&was, &was, "aa"), None).is_empty());
+        assert_eq!(
+            issues(&status(&was, &was, "bb"), None)[0]["source"],
+            "running"
+        );
+        // The next update is installed and waits to restart the agent.
+        let moving = Restarting {
+            tag: "v2-2.0.3".into(),
+            commit: now.clone(),
+            from: was.clone(),
+            at_ms: 0,
+            pid: 42,
+            ..Default::default()
+        };
+        assert!(issues(&status(&was, &now, "aa"), Some(&moving)).is_empty());
     }
 
     const MAIN: &str = "1111111111111111111111111111111111111111";
