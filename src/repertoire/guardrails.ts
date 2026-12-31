@@ -560,6 +560,11 @@ export function psycheEditNote(file: string): string {
   return `psyche edit: I changed psyche/${file}. I tell my owner in one line which file changed and why.`
 }
 
+/** The line a successful write to TACIT carries back on a person's turn, since a later turn takes a rule there at its word. */
+export function tacitEditNote(speaker: string): string {
+  return `TACIT edit: a rule I keep there says who asked for it. This turn's words came from ${speaker}, so a rule from them carries that name.`
+}
+
 function isProtectedPath(rawPath: string): boolean {
   // Read the path as the filesystem would: quotes a shell strips, then doubled slashes and dot segments collapsed, so
   // `state//letters/` or `state/./letters/` is the same folder as `state/letters/`.
