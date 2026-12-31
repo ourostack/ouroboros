@@ -2451,6 +2451,77 @@ mod machine_loss {
         assert!(old.store.machine_losses().unwrap().is_empty());
     }
 
+    /// Doctor's findings about machines it waits for, as `(message, repair)`.
+    fn waited_for(copy: &Copy) -> Vec<(String, String)> {
+        let doctor = copy.daemon.doctor();
+        let found = doctor["diagnostics"].as_array().unwrap().iter();
+        found
+            .filter(|d| d["code"] == "waiting_for_machine")
+            .map(|d| {
+                let text = |key: &str| d[key].as_str().unwrap().to_string();
+                (text("message"), text("repair"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_expired_watch_on_a_silent_machine_is_named_only_for_its_cut_off_turn() {
+        // Known from the copied database, and from the other machine's note alone.
+        for copied in [true, false] {
+            let w = World::new();
+            let old = w.start("mini");
+            if !copied {
+                w.copy_database();
+            }
+            watch(&old, "expired", T0);
+            watch(&old, "cut-off", T0);
+            watch(&old, "live", T0 + 30 * MINUTE);
+            old.copies.beat();
+            w.clock.advance(35 * MINUTE);
+            cut_off_in(
+                &old.store,
+                "scheduled:cut-off",
+                "scheduled:cut-off:1",
+                w.clock.now_ms(),
+            );
+            old.copies.beat();
+            if copied {
+                w.copy_database();
+            }
+            let new = w.start("studio");
+            w.clock.advance(20 * MINUTE);
+            new.copies.beat();
+            let before = waited_for(&new);
+            assert_eq!(before.len(), 1, "{before:?}");
+            assert!(before[0].0.contains("`expired`"), "{before:?}");
+
+            w.clock.advance(10 * MINUTE);
+            new.copies.beat();
+            let after = waited_for(&new);
+            assert_eq!(after.len(), 1, "{after:?}");
+            let (message, repair) = &after[0];
+            assert!(!message.contains("`expired`"), "{message}");
+            assert!(message.contains("watch `live`"), "{message}");
+            if copied {
+                assert!(message.contains("turn `scheduled:cut-off:1`"), "{message}");
+            }
+            assert!(repair.contains("`cancel_scheduled_task`"), "{repair}");
+            assert!(repair.contains("`declare_machine_lost`"), "{repair}");
+
+            // Once the last has expired too, only the turn is left to name.
+            w.clock.advance(30 * MINUTE);
+            new.copies.beat();
+            let last = waited_for(&new);
+            assert!(!format!("{last:?}").contains("`live`"), "{last:?}");
+            if copied {
+                assert!(last[0].0.contains("scheduled:cut-off:1"), "{last:?}");
+            }
+
+            let ended = declare(&new, "mini", Trust::Family).unwrap();
+            assert_eq!(ended["ended_watches"]["live"]["what"], "report live");
+        }
+    }
+
     #[test]
     fn only_family_can_end_earlier_watches_and_a_second_loss_covers_new_work() {
         let w = World::new();
