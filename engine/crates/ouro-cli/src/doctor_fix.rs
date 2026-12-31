@@ -876,12 +876,20 @@ fn repair_senses(daemon: &Daemon) -> Vec<Value> {
         return Vec::new();
     };
     let live = client.senses().ok();
-    repairs(
-        &ouro_daemon::nerves::sense_checks::check_senses(daemon, live.as_ref()),
-        |id| client.ask_sense(id, "repair"),
-        |id| ouro_daemon::heart::launchd::restart_sense(root, id),
-        |id| wait_connected(&client, id),
-    )
+    let mut mended = Vec::new();
+    for verdict in ouro_daemon::nerves::sense_checks::check_senses(daemon, live.as_ref()) {
+        // One slow sense can use up the time, so what the ones before it did is said first.
+        crate::doctor_progress::repaired(&receipts(&mended, sense_receipt));
+        let step = format!("what it can repair in its {} sense", verdict.sense);
+        crate::doctor_progress::checking(&step, &Value::Null);
+        mended.extend(repairs(
+            std::slice::from_ref(&verdict),
+            |id| client.ask_sense(id, "repair"),
+            |id| ouro_daemon::heart::launchd::restart_sense(root, id),
+            |id| wait_connected(&client, id),
+        ));
+    }
+    mended
 }
 
 /// One that has dropped off the daemon has its launchd job restarted (`restart`) and is given
