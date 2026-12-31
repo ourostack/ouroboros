@@ -832,13 +832,64 @@ fn a_parallel_call_cannot_have_used_its_siblings_search_result() {
     assert_eq!((used.calls, used.after_search), (1, 0));
 }
 
-#[test]
-fn a_same_key_retry_counts_the_search_once_even_after_a_restart() {
-    check_restarted_search(false);
-    check_restarted_search(true);
+fn search_beside_skipped_rest() -> Result<ModelStream, ModelError> {
+    stream(vec![
+        Ok(ModelEvent::Block(ContentBlock::tool_use(
+            "same",
+            "rest",
+            json!({"reason":"finished"}),
+        ))),
+        Ok(ModelEvent::Block(ContentBlock::tool_use(
+            "same",
+            "find_tools",
+            json!({"names":["library_queue"]}),
+        ))),
+        Ok(ModelEvent::Block(ContentBlock::tool_use(
+            "failed",
+            "house_status",
+            json!({}),
+        ))),
+        Ok(ModelEvent::Stop(StopReason::ToolUse)),
+    ])
 }
 
-fn check_restarted_search(reused: bool) {
+#[test]
+fn a_skipped_rest_cannot_take_the_search_result_with_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon(&bundle(dir.path(), json!({"desk":false})))
+        .0
+        .with_extra_tools(Arc::new(Fictional::catalog()));
+    let model = Scripted::new(|n, _| match n {
+        0 => search_beside_skipped_rest(),
+        1 | 2 => ask("same", "library_queue", json!({"record":"sample"})),
+        _ => reply("finished", Usage::default()),
+    });
+    assert_completed(
+        &d.run_turn(&turn("queue", "check progress", "first"), model.as_ref())
+            .unwrap(),
+    );
+    let report = ouro_daemon::nerves::surface_usage::usage_report(
+        &d.arc_store().unwrap(),
+        NEW_YEAR_MS,
+        1,
+        &[],
+    )
+    .unwrap();
+    let usage = |name: &str| report.iter().find(|row| row.name == name).unwrap();
+    assert_eq!(usage("find_tools").calls, 1);
+    assert_eq!(usage("house_status").errors, 1);
+    let used = usage("library_queue");
+    assert_eq!((used.calls, used.after_search), (2, 1));
+}
+
+#[test]
+fn a_same_key_retry_counts_the_search_once_even_after_a_restart() {
+    check_restarted_search(None);
+    check_restarted_search(Some("house_status"));
+    check_restarted_search(Some("rest"));
+}
+
+fn check_restarted_search(sibling: Option<&'static str>) {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({"desk":false}));
     let open = || {
@@ -847,11 +898,13 @@ fn check_restarted_search(reused: bool) {
             .with_extra_tools(Arc::new(Fictional::catalog()))
     };
     let req = turn("queue", "check progress", "first");
-    let interrupted = Scripted::new(move |n, _| match n {
-        0 if reused => stream(vec![
+    let reused = sibling.is_some();
+    let interrupted = Scripted::new(move |n, _| match (n, sibling) {
+        (0, Some("rest")) => search_beside_skipped_rest(),
+        (0, Some(read)) => stream(vec![
             Ok(ModelEvent::Block(ContentBlock::tool_use(
                 "same",
-                "house_status",
+                read,
                 json!({"record":"sample"}),
             ))),
             Ok(ModelEvent::Block(ContentBlock::tool_use(
@@ -861,13 +914,35 @@ fn check_restarted_search(reused: bool) {
             ))),
             Ok(ModelEvent::Stop(StopReason::ToolUse)),
         ]),
-        0 => ask("find", "find_tools", json!({"names":["library_queue"]})),
+        (0, None) => ask("find", "find_tools", json!({"names":["library_queue"]})),
         _ => Err(ModelError::Unavailable("synthetic outage".into())),
     });
     let err = open()
         .run_turn_unjournaled(&req, interrupted.as_ref(), CancelToken::new())
         .unwrap_err();
     assert!(err.to_string().contains("synthetic outage"));
+    if sibling == Some("rest") {
+        let saved = saved_history(&root, "queue");
+        assert_eq!(ouro_core::turn::finished_reply(&saved), None);
+        let sent = ouro_core::sendable_messages(&saved);
+        let calls = sent.iter().find(|m| m.has_tool_use()).unwrap().tool_uses();
+        let find = calls
+            .iter()
+            .find(|(_, name, _)| *name == "find_tools")
+            .unwrap()
+            .0;
+        let rest = calls.iter().find(|(_, name, _)| *name == "rest").unwrap().0;
+        assert_ne!(find, rest);
+        let results = &sent.last().unwrap().content;
+        assert!(
+            matches!(&results[0], ContentBlock::ToolResult {tool_use_id, is_error:false, media, ..}
+            if tool_use_id == find && !media.is_empty())
+        );
+        assert!(
+            matches!(&results[2], ContentBlock::ToolResult {tool_use_id, is_error:true, content, ..}
+            if tool_use_id == rest && content.contains("Call rest again"))
+        );
+    }
     let d = open();
     let run = |req: &TurnRequest| {
         let model = Scripted::new(move |n, _| match (reused, n) {

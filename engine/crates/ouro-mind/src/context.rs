@@ -453,7 +453,7 @@ fn is_send(before: &[Message], id: &str, occurrence: usize) -> bool {
     before
         .iter()
         .rev()
-        .flat_map(Message::tool_uses)
+        .flat_map(Message::tool_uses_in_execution_order)
         .filter(|(call, ..)| *call == id)
         .nth(occurrence)
         .is_some_and(|(_, name, _)| name == SENDS)

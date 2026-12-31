@@ -5688,8 +5688,8 @@ fn message_tool_calls(msg: &Message) -> Result<Vec<ToolCall>, TurnError> {
             "history does not end in tool calls".into(),
         ));
     }
-    let mut calls: Vec<ToolCall> = msg
-        .tool_uses()
+    let calls = msg
+        .tool_uses_in_execution_order()
         .into_iter()
         .map(|(id, name, input)| ToolCall {
             id: id.into(),
@@ -5697,8 +5697,25 @@ fn message_tool_calls(msg: &Message) -> Result<Vec<ToolCall>, TurnError> {
             input: input.clone(),
         })
         .collect();
-    calls.sort_by_key(|call| call.name == "rest");
     Ok(calls)
+}
+
+/// Consume each result once, in execution order, even when callers reuse ids.
+fn paired_results<'a>(
+    message: &'a Message,
+    results: &'a [ContentBlock],
+) -> Vec<(&'a str, Option<&'a ContentBlock>)> {
+    let mut answers = HashMap::<&str, Vec<_>>::new();
+    for block in results.iter().rev() {
+        if let ContentBlock::ToolResult { tool_use_id, .. } = block {
+            answers.entry(tool_use_id).or_default().push(block);
+        }
+    }
+    message
+        .tool_uses_in_execution_order()
+        .into_iter()
+        .map(|(id, name, _)| (name, answers.get_mut(id).and_then(Vec::pop)))
+        .collect()
 }
 
 fn pending_calls(history: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
@@ -6336,11 +6353,20 @@ pub fn finished_reply(turn: &[Message]) -> Option<String> {
     let mut said = turn.iter().rev().filter(|m| !m.proactive_outbound);
     let last = said.next()?;
     if last.role == Role::User {
-        let calls = said.next()?.tool_uses();
-        let rested = last.content.iter().any(|b| {
-            matches!(b, ContentBlock::ToolResult { tool_use_id, is_error: false, .. }
-                if calls.iter().any(|(id, name, _)| *name == "rest" && tool_use_id == id))
-        });
+        let rested = paired_results(said.next()?, &last.content)
+            .into_iter()
+            .any(|pair| {
+                matches!(
+                    pair,
+                    (
+                        "rest",
+                        Some(ContentBlock::ToolResult {
+                            is_error: false,
+                            ..
+                        })
+                    )
+                )
+            });
         return rested.then(|| crate::SILENT_REPLY.into());
     }
     if last.has_tool_use() {
@@ -6677,19 +6703,7 @@ fn untried_matches(
             continue;
         }
         let results = history.get(index + 1).map_or(completed, |m| &m.content[..]);
-        // Pair in call order before looking back for the latest search. A
-        // provider can give several siblings the same id, including failures.
-        let mut answers = HashMap::<&str, Vec<_>>::new();
-        for block in results.iter().rev() {
-            if let ContentBlock::ToolResult { tool_use_id, .. } = block {
-                answers.entry(tool_use_id).or_default().push(block);
-            }
-        }
-        let calls: Vec<_> = message
-            .tool_uses()
-            .into_iter()
-            .map(|(id, name, _)| (name, answers.get_mut(id).and_then(Vec::pop)))
-            .collect();
+        let calls = paired_results(message, results);
         if index + 1 < history.len()
             && let Some((_, result)) = calls.iter().rev().find(|(name, _)| *name == "find_tools")
         {
