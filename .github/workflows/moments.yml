@@ -22,7 +22,7 @@ jobs:
         run: |
           rustup show active-toolchain || rustup toolchain install
           cargo build --locked -p ouro-daemon --example files_sent
-          for set in 1 2; do target/debug/examples/files_sent --set $set --arms now,line,stands_out; done
+          for set in 1 2; do target/debug/examples/files_sent --set $set --arms now,question,different; done
       - env:
           OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
         run: |

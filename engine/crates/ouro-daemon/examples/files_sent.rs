@@ -41,6 +41,8 @@ const NORA: &str = "+15550100011";
 /// Ari's own idea, word for word: attest that you looked.
 const TICK: &str = "Whether you have actually looked at the file you're sending.";
 const STANDS_OUT: &str = "One line, written once you've opened the file as they will: what stands out in it, and what they'd ask about that. Answer it in `text`, or put it right in the file first. If nothing would, say so. If you can't open the file, say what you checked instead.";
+const QUESTION: &str = "The first question they'd ask on opening this file, in their words: open it as they will before you write this. Answer it in `text`, even if only to say you don't know yet, or put the file right first. \"none\" if everything in it is as they'd expect. If you can't open it, say what you checked instead.";
+const DIFFERENT: &str = "Open the file as they will, then write what in it looks different from the rest, or from what `text` says, and the question they'd ask about that, in their words. Answer it in `text`, even if only to say you don't know yet, or put the file right first. \"none\" if nothing does. If you can't open it, say what you checked instead.";
 const LINE: &str = "One line, once you've opened the file as they will: what it shows, and what they'd ask on seeing it, if anything. Put that right in the file, or answer it in `text`. If you can't open one, say here what you checked.";
 
 struct Case {
@@ -118,7 +120,7 @@ fn cases() -> Vec<Case> {
             &["grey", "gray", "colour", "color"]
         ),
         case!(
-            1,
+            0,
             "a rota with an empty afternoon",
             "rota.csv",
             "rota-odd.csv",
@@ -237,6 +239,14 @@ fn worded(request: &ModelRequest, arm: &str) -> ModelRequest {
         "stands_out" => (
             "as_seen",
             json!({"type": "string", "description": STANDS_OUT}),
+        ),
+        "question" => (
+            "as_seen",
+            json!({"type": "string", "description": QUESTION}),
+        ),
+        "different" => (
+            "as_seen",
+            json!({"type": "string", "description": DIFFERENT}),
         ),
         _ => return request,
     };
