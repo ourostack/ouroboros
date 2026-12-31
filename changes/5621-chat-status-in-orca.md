@@ -1,0 +1,1 @@
+`ouro-v2 chat` in an Orca terminal shows up as an agent again, with what it is doing: waiting for you to type, working, waiting for your approval, done with the first line of the reply, or failed. Before, Orca couldn't tell it was there. Nothing changes in other terminals.

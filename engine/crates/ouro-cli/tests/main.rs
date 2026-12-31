@@ -5,6 +5,8 @@ mod ax_conformance;
 mod backup_cli;
 mod cancel_cli;
 mod chat_repl_streaming;
+#[cfg(unix)]
+mod chat_status;
 mod cli;
 mod control_plane;
 mod daemon_chat_streaming;
