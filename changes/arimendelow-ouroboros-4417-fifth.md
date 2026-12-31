@@ -1,0 +1,3 @@
+More tools now cope when a model puts 0 in a number field it isn't using. `arc_query`, `recall_memory`, `peek_session`, `read_file`, `fetch_url`, `web_search` and `track_promise` (finishing a step by name, or linking a whole promise to the work that keeps it) refused such a call; `shell` stopped the command after a millisecond, a helper from `subagent_spawn` could take no steps, `subagent_wait` came back at once, `read_chat` showed one message, and `grep` dropped the `context_lines` asked for when `before_lines` and `after_lines` were both 0. Each now reads that 0 as left out, and still refuses a negative number where it did before.
+
+A helper started with an empty `allowed_tools` still has no tools, and `subagent_spawn` now says so and how to give it some.

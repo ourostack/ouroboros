@@ -54,7 +54,7 @@ use ouro_core::{
     AS_SAID, Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelExecutor,
     OsRng, Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec,
     SubagentState, SubagentStatus, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome, Trust, Usage, deed, random_hex,
+    ToolOutcome, Trust, Usage, deed, given, random_hex,
 };
 use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
@@ -1094,11 +1094,10 @@ impl DaemonTools {
                 )),
             }
         };
-        let limit = match &input["limit"] {
-            Value::Null => PEEK_DEFAULT,
-            n => n
+        let limit = match given(input, "limit") {
+            None => PEEK_DEFAULT,
+            Some(n) => n
                 .as_u64()
-                .filter(|n| *n > 0)
                 .ok_or_else(|| format!("`limit` must be a whole number above 0, not {n}"))?,
         };
         if let Some(session) = session.as_deref().filter(|s| s.starts_with("imessage:"))
@@ -1838,22 +1837,19 @@ impl DaemonTools {
             ));
         }
 
-        let max_rows = match input.get("limit") {
-            None | Some(Value::Null) => DEFAULT_QUERY_MAX_ROWS,
+        let max_rows = match given(input, "limit") {
+            None => DEFAULT_QUERY_MAX_ROWS,
             Some(v) => {
                 let raw = v
                     .as_u64()
                     .ok_or_else(|| "`limit` must be a positive integer".to_string())?;
-                if raw == 0 {
-                    return Err("`limit` must be at least 1".into());
-                }
                 usize::try_from(raw)
                     .unwrap_or(MAX_QUERY_ROWS_CAP)
                     .min(MAX_QUERY_ROWS_CAP)
             }
         };
-        let max_bytes = match input.get("max_bytes") {
-            None | Some(Value::Null) => DEFAULT_QUERY_MAX_BYTES,
+        let max_bytes = match given(input, "max_bytes") {
+            None => DEFAULT_QUERY_MAX_BYTES,
             Some(v) => {
                 let raw = v
                     .as_u64()

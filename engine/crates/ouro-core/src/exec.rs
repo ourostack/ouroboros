@@ -1928,6 +1928,17 @@ impl ToolContext {
     }
 }
 
+/// A tool's optional field, unless it is empty. Some models fill every field and put `""` or 0 in
+/// the ones they don't use, so this is for a field in which neither says anything.
+pub fn given<'a>(input: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    use serde_json::Value;
+    input.get(key).filter(|v| match v {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        v => v.as_f64() != Some(0.0),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolOutcome {
     pub content: String,

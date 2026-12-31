@@ -2062,6 +2062,9 @@ fn the_first_turn_names_the_step_nobody_has_even_on_a_busy_card() {
     assert!(finish(json!({"step_number":2})).is_string());
     assert!(finish(json!({"step":"check proof"})).is_string());
     assert_eq!(finish(json!({"step_number":1}))["status"], "kept");
+    // Some models put 0 in a number they don't use.
+    let named = finish(json!({"id":"doors", "step":"book the hall", "step_number":0}));
+    assert_eq!(named["step_number"], 2, "{named}");
 }
 
 #[test]

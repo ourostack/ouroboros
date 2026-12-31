@@ -346,7 +346,7 @@ fn schedule_task_refuses_an_event_monitor_it_cannot_keep() {
     );
     let (body, is_error) = w.call(
         "schedule_task",
-        json!({"title": "t", "prompt": "p", "on_event": "x", "max_wakes": 0}),
+        json!({"title": "t", "prompt": "p", "on_event": "x", "max_wakes": -1}),
     );
     assert!(
         is_error && body.to_string().contains("`max_wakes`"),

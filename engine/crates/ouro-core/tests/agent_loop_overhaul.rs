@@ -2192,6 +2192,9 @@ fn a_spawn_without_allowed_tools_grants_the_parents_read_only_tools() {
         json!({"task": "t", "allowed_tools": []}),
     );
     assert_eq!(json_of(&none)["tools"], json!([]));
+    let note = json_of(&none)["note"].to_string();
+    assert!(note.contains("this child has no tools"), "{note}");
+    assert!(reply.get("note").is_none(), "{reply}");
     for bad in [json!("read"), json!([1])] {
         let out = tool(
             &tools,

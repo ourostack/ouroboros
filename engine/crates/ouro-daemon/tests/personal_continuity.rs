@@ -684,7 +684,10 @@ fn a_reply_that_would_put_an_asks_words_on_a_card_says_so_every_time() {
 
     // One word is words too, and so is a name that had to be numbered again on another card.
     asks.put("word", json!([{"step":"chemotherapy"}]));
-    let word = asks.link("word", "site/launch");
+    // A step number of 0 is one left unused, so this links the whole promise.
+    let whole =
+        json!({"action":"link", "id":"word", "step":"", "step_number":0, "kept_by":"site/launch"});
+    let word = h.ok("track_promise", whole);
     assert_eq!(added(&word), ["chemotherapy"]);
     assert!(warns(&word), "{word}");
     let there = [("notify-sam", "delivered"), ("notify-sam-2", "delivered")];

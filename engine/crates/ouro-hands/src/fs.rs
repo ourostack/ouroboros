@@ -776,12 +776,14 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 fn read_range(a: &Value, total: usize) -> Result<(usize, usize), String> {
     let total_i = total as i64;
     let from_end = |n: i64| if n < 0 { total_i + n + 1 } else { n };
-    let start_arg = match int_arg(a, "start_line")? {
+    // Lines count from 1, so a 0 is a field some models fill and don't use.
+    let asked = |key| Ok::<_, String>(int_arg(a, key)?.filter(|n| *n != 0));
+    let start_arg = match asked("start_line")? {
         Some(n) => Some(n),
-        None => int_arg(a, "offset")?,
+        None => asked("offset")?,
     };
     let start = start_arg.map_or(1, from_end).max(1);
-    let end = match int_arg(a, "end_line")? {
+    let end = match asked("end_line")? {
         Some(raw) => {
             let end = from_end(raw);
             if end < start {
@@ -793,7 +795,7 @@ fn read_range(a: &Value, total: usize) -> Result<(usize, usize), String> {
             end
         }
         None => {
-            let limit = int_arg(a, "limit")?.unwrap_or(DEFAULT_READ_LINES);
+            let limit = asked("limit")?.unwrap_or(DEFAULT_READ_LINES);
             if limit < 1 {
                 return Err(format!("`limit` is 1 or more, not {limit}"));
             }
@@ -1088,7 +1090,7 @@ impl ToolExecutor for FsTools {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": grep::MAX_CONTEXT,
-                "description": format!("Lines to show {side} each match in content mode; overrides context_lines on that side.")
+                "description": format!("Lines to show {side} each match in content mode; overrides context_lines on that side, unless both sides are 0.")
             })
         };
         vec![
@@ -1339,7 +1341,12 @@ mod tests {
         );
         assert_eq!(range(json!({"start_line": 0})).unwrap(), (1, 10));
         assert!(range(json!({"start_line": 5, "end_line": 4})).is_err());
-        assert!(range(json!({"limit": 0})).is_err());
+        assert_eq!(
+            range(json!({"start_line": 0, "end_line": 0, "offset": 4, "limit": 2})).unwrap(),
+            (4, 5)
+        );
+        assert_eq!(range(json!({"offset": 0, "limit": 0})).unwrap(), (1, 10));
+        assert!(range(json!({"limit": -1})).is_err());
         assert_eq!(range(json!({"start_line": 20})).unwrap().0, 20);
     }
 }

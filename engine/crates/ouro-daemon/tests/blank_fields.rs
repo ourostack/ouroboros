@@ -1,5 +1,5 @@
-//! Some models fill in every field of a tool and put `""` in the ones they don't use. Every
-//! built-in tool reads such a field as left out. This calls the ones a daemon always lists; those
+//! Some models fill in every field of a tool and put `""` or 0 in the ones they don't use. Every
+//! tool called here reads such a field as left out. This calls the ones a daemon always lists; those
 //! a turn or a Mac's Messages adds (`rest`, `subagent_spawn`, `read_chat`) are tested with their
 //! own set-up. A call that needs a vault or a connected sense may stop there first.
 
@@ -10,14 +10,20 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 
-/// A call of each tool that has optional text, with only the fields it needs.
+/// A call of each tool that has optional text or numbers, with only the fields it needs.
 fn calls() -> Vec<(&'static str, Value)> {
     vec![
         // First, because it reads back the calls made before it.
         ("peek_session", json!({})),
         ("arc_query", json!({"table": "obligations"})),
         ("family_request", json!({})),
+        ("fetch_url", json!({"url": "http://127.0.0.1:9/"})),
         ("grep", json!({"pattern": "Keep the wor[k]"})),
+        (
+            "grep",
+            // Only notes: this chat's own log quotes the call.
+            json!({"pattern": "Keep the wor[k]", "glob": "*.md", "context_lines": 2}),
+        ),
         ("list_scheduled_tasks", json!({})),
         ("list_skills", json!({})),
         (
@@ -29,6 +35,11 @@ fn calls() -> Vec<(&'static str, Value)> {
         (
             "mail_sender",
             json!({"sender": "pat@example.com", "decision": "let_in"}),
+        ),
+        ("read_file", json!({"path": "habits/heartbeat.md"})),
+        (
+            "read_file",
+            json!({"path": "habits/heartbeat.md", "offset": 2, "limit": 2}),
         ),
         ("recall_memory", json!({})),
         ("recall_memory", json!({"query": "boat", "kinds": [""]})),
@@ -74,6 +85,26 @@ fn calls() -> Vec<(&'static str, Value)> {
     ]
 }
 
+#[test]
+fn a_negative_count_is_still_refused() {
+    let calls = [
+        ("peek_session", json!({"limit": -1})),
+        ("arc_query", json!({"table": "obligations", "limit": -1})),
+        ("recall_memory", json!({"limit": -1})),
+        (
+            "fetch_url",
+            json!({"url": "http://127.0.0.1:9/", "max_chars": -1}),
+        ),
+    ];
+    let said = answers(calls.iter().map(|(name, call)| (*name, call)));
+    for ((name, _), said) in calls.iter().zip(said) {
+        assert!(
+            said.contains("must be a positive integer") || said.contains("whole number above 0"),
+            "{name}: {said}"
+        );
+    }
+}
+
 /// `web_search` goes to the web, and on a Mac `read_chat` reads its person's real Messages, so
 /// nothing here calls them. `read_chat` has this test beside it, on a made-up Mac.
 const NOT_CALLED: [&str; 2] = ["read_chat", "web_search"];
@@ -112,12 +143,17 @@ fn bundle(dir: &Path) -> std::path::PathBuf {
     root
 }
 
-fn optional_text(schema: &Value) -> Vec<String> {
+/// Each optional text or number field, with what a model that doesn't use it puts there.
+fn optional(schema: &Value) -> Vec<(String, Value)> {
     let required = schema["required"].as_array().cloned().unwrap_or_default();
     let fields = schema["properties"].as_object().into_iter().flatten();
     fields
-        .filter(|(name, field)| field["type"] == "string" && !required.contains(&json!(name)))
-        .map(|(name, _)| name.clone())
+        .filter(|(name, _)| !required.contains(&json!(name)))
+        .filter_map(|(name, field)| match field["type"].as_str()? {
+            "string" => Some((name.clone(), json!(""))),
+            "integer" | "number" => Some((name.clone(), json!(0))),
+            _ => None,
+        })
         .collect()
 }
 
@@ -166,21 +202,21 @@ fn a_blank_optional_field_is_the_same_as_leaving_it_out() {
         .unwrap();
     let calls = calls();
     for tool in &tools {
-        let fields = optional_text(&tool.input_schema);
+        let fields = optional(&tool.input_schema);
         assert!(
             fields.is_empty()
                 || NOT_CALLED.contains(&&*tool.name)
                 || calls.iter().any(|(name, _)| *name == tool.name),
-            "`{}` has optional text ({fields:?}): add a call of it to `calls`",
+            "`{}` has optional fields ({fields:?}): add a call of it to `calls`",
             tool.name
         );
     }
     let fill = |(name, call): &(&str, Value)| {
         let tool = tools.iter().find(|t| t.name == *name);
         let mut filled = call.clone();
-        for field in optional_text(&tool.expect(name).input_schema) {
+        for (field, unused) in optional(&tool.expect(name).input_schema) {
             if filled.get(&field).is_none() {
-                filled[field] = json!("");
+                filled[field] = unused;
             }
         }
         filled
