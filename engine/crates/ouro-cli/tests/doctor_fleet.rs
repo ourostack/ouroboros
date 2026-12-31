@@ -621,6 +621,27 @@ fn progress_says_each_check_with_what_was_found_before_it() {
     assert_eq!(last["found"]["lanes"]["inner"]["model"], "m1", "{last}");
 }
 
+#[test]
+fn a_repair_is_said_before_the_bundle_is_read_again() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("AgentBundles/here.ouro");
+    let lane = json!({"provider": "synthetic", "model": "m1"});
+    let agent = json!({"name": "here", "outward": lane, "inner": lane});
+    write(&root.join("agent.json"), &agent.to_string());
+    let args = ["--bundle", root.to_str().unwrap(), "--progress", "--fix"];
+    let text = doctor(home.path(), &args).1;
+    let lines = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok());
+    let last = lines
+        .filter(|v| v["checking"] == "what else it can repair")
+        .last()
+        .unwrap();
+    let said = last["repaired"].as_array().unwrap();
+    let made = |r: &Value| r.as_str().unwrap().starts_with("created state/media");
+    assert!(said.iter().any(made), "{last}");
+}
+
 #[cfg(unix)]
 #[test]
 fn state_others_can_read_is_said_before_the_checks_that_can_run_out_of_time() {

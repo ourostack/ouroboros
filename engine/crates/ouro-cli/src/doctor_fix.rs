@@ -1009,7 +1009,12 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
     let mut failed: Vec<Value> = Vec::new();
     for repair in &scan.repairs {
         match apply(&root, repair) {
-            Ok(()) => applied.push(repair),
+            Ok(()) => {
+                applied.push(repair);
+                mended.push(repair.describe(true));
+                crate::doctor_progress::repaired(&mended);
+                crate::doctor_progress::checking("what else it can repair", &Value::Null);
+            }
             Err(e) => failed.push(failure(repair, &e.to_string())),
         }
     }
