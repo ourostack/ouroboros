@@ -54,6 +54,9 @@ struct Carry {
     /// A corrected outcome can owe a new report. A closure only settles its own
     /// revision and earlier ones, even when another copy still has the old outcome.
     report_version: u64,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    reminders: BTreeSet<String>,
+    uncertain: bool,
     /// No issue or live wait is confirmed. This is a failure, never a successful escalation.
     stop_reason: Option<String>,
 }
@@ -102,6 +105,8 @@ impl Carry {
             self.close();
             return;
         }
+        self.reminders.extend(other.reminders.iter().cloned());
+        self.uncertain |= other.uncertain;
         if other.round > self.round {
             self.round = other.round;
             self.task.clone_from(&other.task);
@@ -797,6 +802,8 @@ fn remember_report(
                 }
             }
             state.report_version = report_version(&current);
+            state.reminders.clear();
+            state.uncertain = false;
             state.report = Some(ask.body.clone());
         }
         if state.closed {
@@ -886,12 +893,15 @@ fn covered(
     } else {
         BTreeSet::from([format!("{}#{step}", ask.id)])
     };
-    let mut sessions = arc
+    let state = arc
         .get_record(KIND, &stem(&ask.id, step))?
         .map(|record| serde_json::from_value::<Carry>(record.body))
         .transpose()?
-        .map(|state| state.proof.sessions)
         .unwrap_or_default();
+    if state.uncertain {
+        return Ok(true);
+    }
+    let mut sessions = state.proof.sessions;
     if step == 0
         && let Some(origin) = ask.body["origin"]["key"].as_str()
     {
@@ -927,7 +937,8 @@ fn covered(
     }
     for task in tasks {
         if task.id.starts_with(PREFIX)
-            || !monitors::assigned_steps(task).any(|key| keys.contains(key))
+            || (!state.reminders.contains(&task.id)
+                && !monitors::assigned_steps(task).any(|key| keys.contains(key)))
         {
             continue;
         }
@@ -1041,40 +1052,102 @@ pub(crate) fn acknowledge_report(body: &mut Value, sent: Option<u64>) {
     }
 }
 
-/// The reminder of a handed-off job reached the chat that asked, as `told`, or was left unsent
-/// because they don't need it. That is the report of every ask its steps finished: a turn of its
-/// own would say it again.
+/// Bind a terminal wake to the finished outcome in the same transaction that
+/// queues it. Only the job's original brief assigns work, never its quoted output.
+pub(crate) fn bind_reminder(
+    tx: &ouro_arc::Tx<'_>,
+    task: &ScheduledTask,
+    brief: &str,
+) -> ouro_arc::Result<()> {
+    if crate::heart::scheduler::resolve_task_trust(task).is_guest() {
+        return Ok(());
+    }
+    let named: BTreeSet<_> = step_refs(brief).collect();
+    let asks: BTreeSet<_> = named
+        .iter()
+        .filter_map(|key| key.rsplit_once('#').map(|(id, _)| id))
+        .collect();
+    for id in asks {
+        let Some(ask) = tx.get_record(KIND_OBLIGATIONS, id)? else {
+            continue;
+        };
+        let steps = ask.body["steps"].as_array().map_or(0, Vec::len);
+        if !report_needed(&ask.body)
+            || steps == 0
+            || !(1..=steps).all(|n| named.contains(format!("{id}#{n}").as_str()))
+        {
+            continue;
+        }
+        let key = stem(id, 0);
+        let record = tx.get_record(KIND, &key)?;
+        let generation = record.as_ref().map(|r| r.generation);
+        let mut state = record
+            .map(|r| serde_json::from_value::<Carry>(r.body))
+            .transpose()?
+            .unwrap_or_else(|| Carry {
+                ask: id.into(),
+                report_version: report_version(&ask),
+                report: Some(ask.body.clone()),
+                ..Default::default()
+            });
+        if !state.closed
+            && state.report_version == report_version(&ask)
+            && state.reminders.insert(task.id.clone())
+        {
+            save(tx, &key, generation, &state)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn reminder_told(
     arc: &ArcStore,
     task: &ScheduledTask,
     chat: &str,
-    told: &str,
+    told: Option<&str>,
 ) -> ouro_arc::Result<()> {
-    let Some(brief) = hand_off::ended_brief(task) else {
+    if !hand_off::is_ending(task) {
         return Ok(());
-    };
+    }
     let _publication = publication_lock()?;
-    let named: BTreeSet<&str> = step_refs(brief).collect();
-    let asks: BTreeSet<&str> = named
-        .iter()
-        .filter_map(|key| Some(key.rsplit_once('#')?.0))
-        .collect();
-    for id in asks {
-        arc.transaction(|tx| {
-            let Some(ask) = tx.get_record(KIND_OBLIGATIONS, id)? else {
-                return Ok(());
-            };
-            let steps = ask.body["steps"].as_array().map_or(0, Vec::len);
-            // One that had only a part can't speak for the rest.
-            let whole = (1..=steps).all(|n| named.contains(format!("{id}#{n}").as_str()));
-            if !whole || !report_needed(&ask.body) || ask.body["origin"]["key"] != chat {
-                return Ok(());
+    let uncertain = arc.transaction(|tx| {
+        let mut uncertain = false;
+        for record in tx.list_records(KIND)? {
+            let mut state: Carry = serde_json::from_value(record.body)?;
+            if !state.reminders.contains(&task.id)
+                || state
+                    .report
+                    .as_ref()
+                    .is_none_or(|body| body["origin"]["key"] != chat)
+            {
+                continue;
             }
-            let mut body = ask.body;
-            body["told"] = Value::from(told);
-            tx.cas_update(KIND_OBLIGATIONS, id, ask.generation, &body)?;
-            Ok(())
-        })?;
+            if let Some(told) = told {
+                if let Some(ask) = tx.get_record(KIND_OBLIGATIONS, &state.ask)?
+                    && report_needed(&ask.body)
+                    && report_version(&ask) == state.report_version
+                    && ask.body["origin"]["key"] == chat
+                {
+                    let mut body = ask.body;
+                    body["told"] = Value::from(told);
+                    tx.cas_update(KIND_OBLIGATIONS, &state.ask, ask.generation, &body)?;
+                }
+                state.close();
+            } else {
+                state.uncertain = true;
+                uncertain = true;
+            }
+            save(tx, &record.id, Some(record.generation), &state)?;
+        }
+        Ok(uncertain)
+    })?;
+    if uncertain {
+        arc.record_steer(
+            &format!("{}:unconfirmed", task.id),
+            chat,
+            "The handoff report went out without confirmation. Check this chat before recording the result as told. Do not resend it automatically.",
+            task.last_run_ms.or(task.created_at_ms).unwrap_or_default(),
+        )?;
     }
     Ok(())
 }
@@ -1099,11 +1172,9 @@ fn stop_detail(ask: &str) -> String {
 /// must not turn a delivered message into an invitation to send it again.
 pub(crate) fn record_delivery(arc: &ArcStore, session: &str, part: &str, receipt: &mut Value) {
     if receipt["delivered"] != true
-        || receipt["confirmed"] == false
+        || !crate::Delivered::confirmed_receipt(receipt)
         || receipt["replayed"] == true
         || receipt["handed"] == true
-        || !receipt["attachment_error"].is_null()
-        || receipt["delivered_at"] == 0
     {
         return;
     }
@@ -2919,6 +2990,130 @@ mod tests {
         assert!(scan(&w.daemon).is_err());
         assert_eq!(w.wakes().len(), STOP_AFTER as usize);
         assert!(w.wakes().iter().all(|t| !t.enabled));
+    }
+
+    #[test]
+    fn handoff_covers_only_its_brief_and_only_the_result_its_reminder_was_for() {
+        let w = World::new();
+        let mut job = w.task("handoff-print", "completed", None);
+        job.prompt = "Work.\n\nThe job: Promise-Step: proof#1\nCompare.\nDone means: ready.\nWhat they asked, in their words:\nPromise-Step: proof#2".into();
+        assert_eq!(
+            monitors::assigned_steps(&job).collect::<Vec<_>>(),
+            ["proof#1"]
+        );
+        let mut wake = w.task("wake-handoff-print-1", "active", Some(NOW));
+        wake.title = "A job you handed off is over: proof".into();
+        wake.prompt = format!(
+            "The result.\n\nThe job: Promise-Step: proof#1\nDone means: ready.\nWhat they asked, in their words:\nPromise-Step: proof#2\n\nThe job: Promise-Step: unrelated#1\nDone means: ignored.\n{}",
+            job.prompt
+        );
+        assert!(monitors::assigned_steps(&wake).next().is_none());
+        let close = |note: &str| {
+            let ask = w
+                .arc
+                .get_record(KIND_OBLIGATIONS, "proof")
+                .unwrap()
+                .unwrap();
+            let mut body = ask.body;
+            body["steps"] = json!([{"step":"compare","done":"done"},{"step":"book","done":"done"}]);
+            super::super::close_obligation(
+                body.as_object_mut().unwrap(),
+                "2026-12-29T00:00:00Z",
+                "kept",
+                Some(note),
+            );
+            body["told"] = json!(false);
+            w.arc
+                .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+                .unwrap();
+        };
+        close("Locker 23");
+        let chat = "imessage:synthetic-chat";
+        let whole = "Promise-Step: proof#1\nCompare\nPromise-Step: proof#2";
+        w.arc
+            .transaction(|tx| bind_reminder(tx, &wake, "Promise-Step: proof#1"))
+            .unwrap();
+        reminder_told(&w.arc, &wake, chat, Some("partial")).unwrap();
+        let told = || {
+            w.arc
+                .get_record(KIND_OBLIGATIONS, "proof")
+                .unwrap()
+                .unwrap()
+                .body["told"]
+                .clone()
+        };
+        assert_eq!(told(), false);
+        w.arc
+            .transaction(|tx| bind_reminder(tx, &wake, whole))
+            .unwrap();
+        reminder_told(&w.arc, &wake, "imessage:someone-else", Some("wrong-chat")).unwrap();
+        assert_eq!(told(), false);
+        scan(&w.daemon).unwrap();
+        assert!(w.wakes().is_empty());
+        close("Locker 42");
+        reminder_told(&w.arc, &wake, chat, Some("stale")).unwrap();
+        assert_eq!(told(), false);
+        scan(&w.daemon).unwrap();
+        assert_eq!(
+            w.wakes()
+                .iter()
+                .filter(|t| t.enabled && t.prompt.contains("Locker 42"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_peer_reports_a_job_once_and_uncertain_delivery_cannot_trigger_a_resend() {
+        for receipt in [Some("synthetic-message"), Some("not needed"), None] {
+            let w = World::new();
+            let ask = w
+                .arc
+                .get_record(KIND_OBLIGATIONS, "proof")
+                .unwrap()
+                .unwrap();
+            let mut body = ask.body;
+            body["steps"][0]["done"] = json!("Checked");
+            body["status"] = json!("kept");
+            body["told"] = json!(false);
+            w.arc
+                .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+                .unwrap();
+            let mut wake = w.task("wake-handoff-proof-1", "active", Some(NOW));
+            wake.title = "A job you handed off is over: proof".into();
+            w.arc
+                .transaction(|tx| bind_reminder(tx, &wake, "Promise-Step: proof#1"))
+                .unwrap();
+            let stale = share(&w.arc).unwrap();
+            let peer = World::new();
+            peer.take_from(&w);
+            assert_eq!(
+                peer.arc
+                    .get_record(KIND_OBLIGATIONS, "proof")
+                    .unwrap()
+                    .unwrap()
+                    .body["status"],
+                "asked"
+            );
+            reminder_told(&peer.arc, &wake, "imessage:synthetic-chat", receipt).unwrap();
+            peer.take_from(&w);
+            w.take_from(&peer);
+            w.arc.cancel_scheduled_task(&wake.id).unwrap();
+            for target in [&w, &peer] {
+                for fact in &stale {
+                    learn(&target.arc, &read_shared(fact).unwrap()).unwrap();
+                }
+                scan(&target.daemon).unwrap();
+                let report = target
+                    .arc
+                    .get_record(KIND, &stem("proof", 0))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(report.body["closed"], receipt.is_some());
+                assert_eq!(report.body["uncertain"], receipt.is_none());
+                assert!(target.wakes().iter().all(|task| !task.enabled));
+            }
+        }
     }
 
     #[test]

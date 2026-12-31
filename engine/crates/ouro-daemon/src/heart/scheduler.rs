@@ -1392,10 +1392,12 @@ impl BackgroundScheduler {
         if !arc.finish_handed_reminder(claim, &receipt)? {
             return Ok(true);
         }
-        if delivered {
-            let to = format!("{sense}:{chat}");
-            super::obligations::carry::reminder_told(arc, task, &to, "the busy chat sent it")?;
-        }
+        super::obligations::carry::reminder_told(
+            arc,
+            task,
+            &format!("{sense}:{chat}"),
+            delivered.then_some("the busy chat sent it"),
+        )?;
         self.daemon.mark_snapshots_dirty();
         let now = self.daemon.clock().now_ms();
         if !delivered {
@@ -1637,13 +1639,15 @@ impl BackgroundScheduler {
         } else {
             false
         };
-        let verdict = target.as_ref().map(|(sense, conv)| {
-            // The turn may still name it by the DID its notes hold.
-            let there = |d: &Delivered| {
+        // The turn may still name it by the DID its notes hold.
+        let there = |d: &Delivered| {
+            target.as_ref().is_some_and(|(sense, conv)| {
                 d.is_to(sense, conv)
                     || address(&d.conversation_id)
                         .is_some_and(|now| d.sense == *sense && now == *conv)
-            };
+            })
+        };
+        let verdict = target.as_ref().map(|(sense, conv)| {
             if !handed && delivered.iter().any(there) {
                 return ReminderVerdict::Delivered;
             }
@@ -1728,25 +1732,28 @@ impl BackgroundScheduler {
             }
         });
 
-        if let (Some((sense, conv)), Some(verdict)) = (&target, &verdict) {
-            let sent = delivered
-                .iter()
-                .rev()
-                .find(|d| d.is_to(sense, conv))
-                .and_then(|d| d.message_id.as_deref());
+        if hand_off::is_ending(&claimed.task)
+            && let (
+                Some((sense, conv)),
+                Some(verdict @ (ReminderVerdict::Delivered | ReminderVerdict::Rested(_))),
+            ) = (&target, &verdict)
+        {
             let told = match verdict {
-                ReminderVerdict::Delivered => Some(sent.unwrap_or("the job's reminder")),
                 ReminderVerdict::Rested(_) => Some("not needed"),
-                _ => None,
+                _ => delivered.iter().filter(|d| there(d)).try_fold(
+                    "the job's reminder",
+                    |last, d| {
+                        d.confirmed
+                            .then_some(d.message_id.as_deref().unwrap_or(last))
+                    },
+                ),
             };
-            if let Some(told) = told
-                && let Err(e) = super::obligations::carry::reminder_told(
-                    arc,
-                    &claimed.task,
-                    &format!("{sense}:{conv}"),
-                    told,
-                )
-            {
+            if let Err(e) = super::obligations::carry::reminder_told(
+                arc,
+                &claimed.task,
+                &format!("{sense}:{conv}"),
+                told,
+            ) {
                 report.errors.push(e.to_string());
             }
         }
