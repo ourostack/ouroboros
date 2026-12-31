@@ -278,15 +278,18 @@ jobs:
         # Mac that the queue is waiting for. gh workflow run rust-v2.yml --ref <branch> -f system=macos
         os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || inputs.system == 'linux' && '["ubuntu-latest"]' || inputs.system == 'windows' && '["windows-latest"]' || inputs.system == 'macos' && '["macos-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         # ouro-daemon's tests run git thousands of times. On macOS and Windows, where starting a
-        # process is slow, they take longest. On Windows that is 25 to 29 minutes, so they get two jobs of
-        # their own there, and the tests named `copies::a_...` take half that time. Linux and macOS run
+        # process is slow, they take longest, so Windows gives them three jobs of their own: the tests named
+        # `copies::a_...`, the other `copies::` tests, and the rest. With those other `copies::` tests in it, the
+        # last took 26 minutes on average and was often stopped at its 30 (#3908). Linux and macOS run
         # everything in one job, with no part: Macs are scarce, and 12 tests at once fit on one (#3074).
-        part: ['', daemon-copies, daemon, rest]
+        part: ['', daemon-copies, daemon-more-copies, daemon, rest]
         exclude:
           - { os: ubuntu-latest, part: daemon-copies }
+          - { os: ubuntu-latest, part: daemon-more-copies }
           - { os: ubuntu-latest, part: daemon }
           - { os: ubuntu-latest, part: rest }
           - { os: macos-latest, part: daemon-copies }
+          - { os: macos-latest, part: daemon-more-copies }
           - { os: macos-latest, part: daemon }
           - { os: macos-latest, part: rest }
           - { os: windows-latest, part: '' }
@@ -350,7 +353,8 @@ jobs:
           cargo test --locked ${{ fromJSON('{
             "all": "--workspace",
             "daemon-copies": "-p ouro-daemon -- copies::a_",
-            "daemon": "-p ouro-daemon -- --skip copies::a_",
+            "daemon-more-copies": "-p ouro-daemon -- copies:: --skip copies::a_",
+            "daemon": "-p ouro-daemon -- --skip copies::",
             "rest": "--workspace --exclude ouro-daemon"
           }')[matrix.part || 'all'] }} ${{ matrix.os == 'ubuntu-latest' && '-- --test-threads=16' || '' }}
 
