@@ -76,9 +76,15 @@ impl LoopBreaker {
 
     /// Records that the output limit cut `what`, before the harness asks for it again.
     pub fn cut_off(&mut self, what: &str) -> Option<BreakReason> {
+        let last = self.is_last_cut(what);
         let cut = self.cut.entry(what.into()).or_default();
         *cut += 1;
-        (*cut >= CUT_OFF_LIMIT).then_some(BreakReason::CutOff)
+        last.then_some(BreakReason::CutOff)
+    }
+
+    /// Whether the turn ends if `what` is cut off once more.
+    pub(crate) fn is_last_cut(&self, what: &str) -> bool {
+        self.cut.get(what).copied().unwrap_or_default() + 1 >= CUT_OFF_LIMIT
     }
 
     /// Records a finished call that took `took`. Returns what to tell the agent beside its result, if it has made

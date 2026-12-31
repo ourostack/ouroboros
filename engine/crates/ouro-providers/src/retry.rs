@@ -12,6 +12,7 @@ use ouro_core::exec::{
 };
 use ouro_core::message::ContentBlock;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -253,8 +254,82 @@ impl ModelExecutor for RetryingExecutor {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
+        if request.silent_chat.is_some() {
+            return crate::silent_chat::start(self, request, cancel).and_then(prime_stream);
+        }
+        self.stream(request, cancel, Arc::default())
+    }
+}
+
+/// How long a request has gone unanswered, for who decides to ask beside it.
+#[derive(Default)]
+pub(crate) struct Tries {
+    asked_ms: AtomicU64,
+    /// How often the turn had heard from a provider when it was asked.
+    heard: AtomicU64,
+    out: AtomicBool,
+    /// Whether nothing came back from the last try, so its silence goes on into the next.
+    unheard: AtomicBool,
+    /// Whether a provider refused the last try and the next hasn't begun.
+    put_off: AtomicBool,
+}
+
+impl Tries {
+    fn asked(&self, now_ms: u64, heard: u64) {
+        if !self.unheard.load(Ordering::SeqCst) {
+            self.asked_ms.store(now_ms, Ordering::SeqCst);
+        }
+        self.heard.store(heard, Ordering::SeqCst);
+        self.out.store(true, Ordering::SeqCst);
+        self.unheard.store(false, Ordering::SeqCst);
+        self.put_off.store(false, Ordering::SeqCst);
+    }
+
+    /// `heard` is how often the turn has heard from a provider by now. A connection that opened
+    /// and then dropped without a word was as silent as one that never opened.
+    fn failed(&self, error: &ModelError, heard: u64) {
+        let lost = matches!(
+            error,
+            ModelError::Unreachable(_) | ModelError::Unavailable(_)
+        );
+        let unheard = lost && heard == self.heard.load(Ordering::SeqCst);
+        self.unheard.store(unheard, Ordering::SeqCst);
+        self.put_off.store(!unheard, Ordering::SeqCst);
+        self.out.store(false, Ordering::SeqCst);
+    }
+
+    /// Since when no provider has answered it, waits between lost connections included. `None`
+    /// before its first try, and while it waits to try again after a refusal.
+    pub(crate) fn unanswered_since(&self) -> Option<u64> {
+        (self.out.load(Ordering::SeqCst) || self.unheard.load(Ordering::SeqCst))
+            .then(|| self.asked_ms.load(Ordering::SeqCst))
+    }
+
+    /// Whether it only waits to try again after a refusal.
+    pub(crate) fn is_put_off(&self) -> bool {
+        self.put_off.load(Ordering::SeqCst)
+    }
+}
+
+impl RetryingExecutor {
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    pub(crate) fn emit(&self, event: TelemetryEvent) {
+        self.sink.emit(event);
+    }
+
+    /// `request` asked by itself, told in `tries`.
+    pub(crate) fn stream(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+        tries: Arc<Tries>,
+    ) -> Result<ModelStream, ModelError> {
         let mut stream = RetryingStream {
             executor: self.clone(),
+            tries,
             request: request.clone(),
             cancel: cancel.clone(),
             started: self.clock.now_ms(),
@@ -271,6 +346,7 @@ impl ModelExecutor for RetryingExecutor {
 
 struct RetryingStream {
     executor: RetryingExecutor,
+    tries: Arc<Tries>,
     request: ModelRequest,
     cancel: CancelToken,
     started: u64,
@@ -290,6 +366,9 @@ impl RetryingStream {
                 return Err(ModelError::Cancelled);
             }
             let request = continuation.as_ref().unwrap_or(&self.request);
+            self.cancel.asks_model(request.asked_model());
+            let now = self.executor.clock.now_ms();
+            self.tries.asked(now, self.cancel.times_heard());
             match self
                 .executor
                 .inner
@@ -307,10 +386,14 @@ impl RetryingStream {
 
     fn wait(&mut self, error: ModelError) -> Result<(), ModelError> {
         let exec = &self.executor;
+        self.tries.failed(&error, self.cancel.times_heard());
         if !is_retryable(&error)
             || (!exec.retry_connections && matches!(error, ModelError::Unreachable(_)))
         {
             return Err(error);
+        }
+        if self.cancel.is_cancelled() {
+            return Err(ModelError::Cancelled);
         }
         let now = exec.clock.now_ms();
         let Some(wait_ms) = exec

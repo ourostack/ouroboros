@@ -8,10 +8,10 @@
 
 use crate::breaker::{BreakReason, LoopBreaker};
 use crate::exec::{
-    Alive, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor, ModelRequest,
-    OutputOnceEnded, Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext,
-    ToolExecutor, ToolOutcome, Trust, Usage, collect_response, collect_response_streaming,
-    offered_tools, random_hex,
+    Alive, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, EndsTurn, ModelError, ModelExecutor,
+    ModelRequest, OutputOnceEnded, Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall,
+    ToolContext, ToolExecutor, ToolOutcome, Trust, Usage, collect_response,
+    collect_response_streaming, offered_tools, random_hex,
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
@@ -104,6 +104,8 @@ pub struct TurnConfig {
     pub waiting: Option<Waiting>,
     /// The address bound by the host, never taken from the model's tool input.
     pub chat: Option<serde_json::Value>,
+    /// Message-sense chats only; jobs, calls and local entry points leave this off.
+    pub hedge_silent_model: bool,
     /// Only a host providing the built-in terminal action opts in to silent completion.
     pub rest_enabled: bool,
     /// The host needs a final result, even after tools ran. A deliberate rest still ends the turn.
@@ -168,6 +170,7 @@ impl TurnConfig {
             max_parallel_reads: DEFAULT_MAX_PARALLEL_READS,
             waiting: None,
             chat: None,
+            hedge_silent_model: false,
             rest_enabled: false,
             expects_result: false,
             cause: None,
@@ -5992,6 +5995,15 @@ fn drive(
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
         request.fallback = fallback.as_ref().map(|(to, _)| to.clone());
+        request.silent_chat = cfg.hedge_silent_model.then(|| cfg.session_id.clone());
+        let answers_a_chat = cfg.rest_enabled && cfg.chat.is_some();
+        let asks_again =
+            (!ran_tool || answers_a_chat || cfg.expects_result) && !empty_retried && steps_left;
+        request.ends_turn = EndsTurn {
+            // A cut-off reply is then left at what it had said.
+            blank: continuing || !wrote && !asks_again,
+            cut_off: !steps_left || breaker.is_last_cut(""),
+        };
 
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
@@ -6179,12 +6191,7 @@ fn drive(
             // Explicit refusals have already ended the turn in the stream collector.
             let blank =
                 text.trim().is_empty() && stop != StopReason::MaxTokens && !continuing && !wrote;
-            let answers_a_chat = can_rest && cfg.chat.is_some();
-            if blank
-                && (!ran_tool || answers_a_chat || cfg.expects_result)
-                && !empty_retried
-                && steps_left
-            {
+            if blank && asks_again {
                 empty_retried = true;
                 deps.telemetry.emit(
                     event(deps, cfg, "empty_end_turn_retry", Level::Warn)
