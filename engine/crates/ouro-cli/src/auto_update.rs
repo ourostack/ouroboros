@@ -39,6 +39,9 @@ pub(crate) const QUIET_MS: u64 = 15 * 60 * 1000;
 // that day to end by themselves. A turn that is cut off goes on from its last saved step. It was 24 h, which an agent wrote in
 // #2979; Ari had said "at next lull", and an agent that works all day has none.
 pub(crate) const FALLBACK_MS: u64 = 3 * 60 * 1000;
+// 2 h: Slugger 12-31, after a release waited 24 h with nobody told. Longer than an hour's phone call and
+// the hour before the next try; guess, not measured.
+const TOO_LONG_MS: u64 = 2 * 60 * 60 * 1000;
 // 1 min: coordinating session for #2979 12-22, fine next to the 15-minute window; guess, not
 // measured.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
@@ -1011,6 +1014,8 @@ fn begin(
             let mut before = host.lines(&a).map(|l| green(&l)).unwrap_or_default();
             // `ouro` is another program: how it does says nothing about this build.
             before.remove(crate::ouro_update::AREA);
+            // This job's own line says how long a release has waited, not how this one runs.
+            before.remove("update");
             // So does a download this Mac waits for.
             before.remove("tools");
             // And a permission or an app these two need.
@@ -1394,9 +1399,22 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
         };
     }
     if on {
-        waiting(installed, state)
-            .map(|says| green(&says))
-            .unwrap_or_else(|| green("installs a newer release by itself at a lull"))
+        let Some(says) = waiting(installed, state) else {
+            return green("installs a newer release by itself at a lull");
+        };
+        if state.looked_ms.saturating_sub(state.seen_ms) < TOO_LONG_MS {
+            return green(&says);
+        }
+        // Nothing should hold one this long, so the agent is told.
+        Line {
+            area: "update".into(),
+            ok: false,
+            says,
+            fix: Some("find out why what held it at the last check doesn't end".into()),
+            actor: Some("agent-runnable".into()),
+            problem: Some("a release has waited too long".into()),
+            ..Line::default()
+        }
     } else {
         green("`autoUpdate` is off in agent.json, so this install updates only by hand")
     }
@@ -2231,6 +2249,8 @@ mod tests {
                 ),
                 // BlueBubbles updated itself at the same moment, which is no fault of the build.
                 (crate::doctor_bluebubbles::AREA.into(), !new),
+                // A newer release has waited too long by the time this one is checked.
+                ("update".into(), !new),
             ];
             if !new {
                 lines.push((crate::launchd_check::MACOS_KILLS.into(), true));
@@ -3362,6 +3382,27 @@ mod tests {
             let next = "v2-alpha.49 has waited to install since";
             assert!(red.says.contains(next), "{}", red.says);
         }
+    }
+
+    #[test]
+    fn doctor_turns_red_when_a_release_has_waited_too_long() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let waited = |ms| State {
+            candidate: Some(NEW.into()),
+            seen_ms: MIN,
+            looked_ms: MIN + ms,
+            held: Some("slugger is on 1 live call(s)".into()),
+            ..State::default()
+        };
+        assert!(line(true, Some(OLD), &waited(TOO_LONG_MS - 1), None).ok);
+        let red = line(true, Some(OLD), &waited(TOO_LONG_MS), None);
+        assert!(!red.ok);
+        assert!(red.says.contains("live call(s)"), "{}", red.says);
+        // Installed since, or not meant to install by itself.
+        assert!(line(true, Some(NEW), &waited(TOO_LONG_MS), None).ok);
+        assert!(line(false, Some(OLD), &waited(TOO_LONG_MS), None).ok);
     }
 
     #[test]
