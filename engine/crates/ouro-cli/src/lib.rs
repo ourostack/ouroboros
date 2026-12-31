@@ -3772,6 +3772,9 @@ fn auth_from_vault(
     };
     let told = ToldDaemon::tell(root, provider);
     let took = match source {
+        CredentialSource::Vault if creds.may_keep_one_unseen(provider) => {
+            "is read from the agent's vault here, because the keyring couldn't be asked; if the keyring holds one, a running agent may use that instead, and `--replace` makes it use the vault's".to_string()
+        }
         CredentialSource::Vault => "is read from the agent's vault on this machine".to_string(),
         kept => format!(
             "came from the agent's vault and is kept in {}",

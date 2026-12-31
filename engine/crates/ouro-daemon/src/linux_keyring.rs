@@ -459,6 +459,7 @@ esac
                 // A host whose keyring never works must still be able to refresh from its vault.
                 let source = take(false).unwrap();
                 assert_eq!(source, crate::credentials::CredentialSource::Vault);
+                assert!(manager.may_keep_one_unseen("anthropic"));
             }
             assert!(sealed_files(dir.path()).is_empty());
             std::fs::remove_file(&away).unwrap();

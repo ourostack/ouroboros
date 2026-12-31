@@ -2045,6 +2045,15 @@ impl CredentialManager {
         })
     }
 
+    /// Whether this machine may keep a credential for `provider` that can't be seen from here. The
+    /// agent's daemon may see it, when it runs where the keyring answers.
+    pub fn may_keep_one_unseen(&self, provider: &str) -> bool {
+        self.vault.is_none()
+            && self
+                .keychain
+                .out_of_reach(&self.service_name(), &Self::item_path(provider))
+    }
+
     /// The Copilot record `ouro` shares has no place for an integration id, so the one this machine keeps
     /// goes on with the new token.
     fn with_kept_integration(
