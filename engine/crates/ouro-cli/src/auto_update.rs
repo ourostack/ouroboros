@@ -3140,14 +3140,17 @@ mod tests {
     /// The first agent runs the new build when the second turns out busy, and has a turn of its
     /// own by the time it is put back. No build failed, so that turn ends first.
     #[test]
-    fn a_release_put_back_for_a_busy_agent_cuts_no_turn_of_another() {
+    fn a_release_put_back_for_an_agent_on_a_call_lets_the_turn_of_another_end() {
         let mut world = World::new(true);
         world.busy_neighbour = true;
         world.on_call = true;
         let Done::Waiting(why) = run(&world) else {
             panic!("a busy agent puts the release back")
         };
-        assert!(why.contains("neighbour could not be restarted"), "{why}");
+        assert!(
+            why.contains("neighbour was on a phone call for an hour"),
+            "{why}"
+        );
         assert_eq!(
             *world.steps.borrow(),
             [
@@ -3166,7 +3169,7 @@ mod tests {
             ("on the new build", "hour, so it was left on v2-alpha.48", 4),
             (
                 "the first a call",
-                "slugger could not be restarted for an hour, so it was",
+                "slugger was on a phone call for an hour, so it was",
                 3,
             ),
         ] {
@@ -3420,7 +3423,7 @@ mod tests {
         let Done::Waiting(why) = run(&busy) else {
             panic!("an agent on a call is never restarted")
         };
-        assert!(why.contains("could not be restarted"), "{why}");
+        assert!(why.contains("was on a phone call for an hour"), "{why}");
         assert_eq!(
             *busy.0.steps.borrow(),
             ["install v2-alpha.48", "put back"],
