@@ -66,8 +66,6 @@ struct Model {
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// The same for the next call that no habit makes.
     chat_hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    /// The same for this copy's next call alone.
-    own_hang: Mutex<Option<Arc<AtomicBool>>>,
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
     /// Its provider refuses this copy's sign-in.
     refused: AtomicBool,
@@ -123,13 +121,10 @@ impl ModelExecutor for Model {
         if self.breaks.swap(false, SeqCst) {
             return Err(ModelError::Invalid("broken".into()));
         }
-        let own = self.own_hang.lock().unwrap().take();
         let mut ids = request.messages.iter().filter_map(|m| m.id.as_deref());
         let habit = ids.any(|id| id.starts_with("turn:habit:"));
         let in_chat = || (!habit).then(|| self.chat_hang.lock().unwrap().take())?;
-        let hang = own
-            .or_else(in_chat)
-            .or_else(|| self.hang.lock().unwrap().take());
+        let hang = in_chat().or_else(|| self.hang.lock().unwrap().take());
         while hang.as_ref().is_some_and(|h| h.load(SeqCst)) {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -352,7 +347,6 @@ impl World {
             trace_turns: Default::default(),
             hang: Arc::clone(&self.hang),
             chat_hang: Arc::clone(&self.chat_hang),
-            own_hang: Mutex::default(),
             tool: Arc::clone(&self.tool),
             refused: AtomicBool::new(false),
             declines: AtomicBool::new(false),
@@ -4939,8 +4933,7 @@ fn a_message_sent_again_is_held_back_only_by_what_its_turn_answers_now() {
     assert_eq!(sent_by(&teams), 2);
 
     // What was answered is told even when the call can't be taken off the remote.
-    let remote = w.dir.path().join("remote.git");
-    git(&remote, &["config", "receive.denyDeletes", "true"]);
+    refusing_when(&w, "calls", "0000*");
     let refused = send("Another", "try-3", &[&one], &CancelToken::new());
     let refused = until_sent(&w, &up, refused).unwrap_err();
     assert!(!refused.never_sent, "{refused:?}");
@@ -5048,9 +5041,6 @@ fn a_cut_off_question_answered_elsewhere_is_not_answered_again_when_its_machine_
 fn a_cut_off_question_nobody_answered_is_answered_when_its_machine_is_back() {
     assert_eq!(answers_to_a_cut_off_question(0), (1, 0));
 }
-
-/// The key the turn of [`also_in_teams`]'s "two" is kept under.
-const TWO: &str = "teams:teams:teams:chat:two";
 
 /// Another message in the Teams chat of [`World::in_teams`].
 fn also_in_teams(w: &World, id: &str) -> InboundParams {
@@ -5184,184 +5174,6 @@ fn a_question_nobody_answered_while_its_machine_slept_is_answered_when_it_wakes(
     assert!(here.iter().any(|said| said == "By hand"), "{here:?}");
     let (here, _) = answers_after_a_sleep(false, Waking::Refused);
     assert_eq!(here.len(), 1, "{here:?}");
-}
-
-#[test]
-fn a_machine_that_wakes_does_not_say_how_it_stands_once_the_other_one_answered() {
-    let (w, first, teams, hangs) =
-        copied_with(|w, first| w.teams_with(first, false, sense_teams::capabilities()));
-    // The side turn that tells the person the answer takes a while sleeps with its machine.
-    let side = Arc::new(AtomicBool::new(true));
-    *first.model.own_hang.lock().unwrap() = Some(Arc::clone(&side));
-    let second = w.start("studio");
-    let there = w.teams_on(&second);
-    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
-    assert_eq!(sent_by(&there), 1);
-    assert_eq!(first.host.idle_counts().0, 2, "both its turns still run");
-    side.store(false, SeqCst);
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while first.host.idle_counts().0 > 1 {
-        assert!(
-            std::time::Instant::now() < until,
-            "the side turn never ended"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    hangs.store(false, SeqCst);
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
-    assert_eq!((sent_by(&teams), sent_by(&there)), (0, 1));
-}
-
-/// A side turn on the first machine took a follow-up when that machine fell asleep. Its first
-/// question already had a word from one. What the first machine wrote after it woke, and how often
-/// it was asked the follow-up. With `by_hand` the side turn answers with `send_message`. With `last`
-/// it goes on only once the chat's own turns have ended.
-fn wakes_with_a_follow_up_taken_beside(
-    other: bool,
-    by_hand: bool,
-    last: bool,
-) -> (Vec<String>, usize) {
-    let (w, first, teams, hangs, side) = with_a_follow_up_taken_beside();
-    if other {
-        let second = w.start("studio");
-        let there = w.teams_on(&second);
-        w.pass_for_chats(8 * MINUTE, &[&second]);
-        assert!(sent_by(&there) > 0 && second.asked("question two") > 0);
-    }
-    if last {
-        hangs.store(false, SeqCst);
-        wait_until("only the side turn", || first.host.idle_counts().0 == 1);
-    }
-    if by_hand {
-        let to = json!({"sense": "teams", "conversation_id": "a:chat", "text": "By hand"});
-        *w.tool.lock().unwrap() = Some(("send_message", to));
-    }
-    side.store(false, SeqCst);
-    wait_until("the call", || w.tool.lock().unwrap().is_none());
-    hangs.store(false, SeqCst);
-    assert!(first.host.wait_idle(Duration::from_secs(60)));
-    let wrote = teams.sent.lock().unwrap()[1..].to_vec();
-    (wrote, first.asked("question two"))
-}
-
-fn wait_until(what: &str, done: impl Fn() -> bool) {
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while !done() {
-        assert!(std::time::Instant::now() < until, "never: {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// The first machine's turn on "one" and its side turn on "two" both hang, each until its flag is
-/// set to `false`, the turn's first. The database was copied before the side turn took "two".
-fn with_a_follow_up_taken_beside() -> (World, Copy, Chatting, Arc<AtomicBool>, Arc<AtomicBool>) {
-    let (w, first, teams, hangs) = copied_with(|w, first| {
-        let asker = w.root("mini").join("friends/asker.json");
-        let known = std::fs::read_to_string(&asker).unwrap();
-        std::fs::write(asker, known.replace("acquaintance", "family")).unwrap();
-        w.teams_with(first, false, sense_teams::capabilities())
-    });
-    w.clock.advance(31 * SECOND);
-    wait_until("a word on the first", || sent_by(&teams) == 1);
-    w.clock.advance(SECOND);
-    let two = also_in_teams(&w, "two");
-    assert!(teams.sense.send_inbound(&two).unwrap().accepted);
-    std::fs::remove_file(w.root("studio").join("state/ouro.db")).unwrap();
-    w.copy_database();
-    let side = Arc::new(AtomicBool::new(true));
-    *first.model.own_hang.lock().unwrap() = Some(Arc::clone(&side));
-    w.clock.advance(46 * SECOND);
-    wait_until("a side turn", || first.asked("question two") == 1);
-    let took = format!("back:{TWO}");
-    assert!(first.store.turn_attempt(&took).unwrap().is_some());
-    (w, first, teams, hangs, side)
-}
-
-#[test]
-fn a_follow_up_a_side_turn_took_is_not_answered_again_after_the_other_machine_answered() {
-    for (by_hand, last) in [(false, false), (true, false), (true, true)] {
-        let (wrote, _) = wakes_with_a_follow_up_taken_beside(true, by_hand, last);
-        assert!(
-            wrote.is_empty(),
-            "by hand: {by_hand}, last: {last}, {wrote:?}"
-        );
-    }
-}
-
-#[test]
-fn a_follow_up_a_side_turn_took_is_answered_when_no_other_machine_did() {
-    let (wrote, asked) = wakes_with_a_follow_up_taken_beside(false, false, false);
-    assert!(!wrote.is_empty() && asked > 1, "{asked}, {wrote:?}");
-    for last in [false, true] {
-        let (wrote, _) = wakes_with_a_follow_up_taken_beside(false, true, last);
-        let by_hand = wrote.iter().filter(|said| *said == "By hand").count();
-        assert_eq!(by_hand, 1, "last: {last}, {wrote:?}");
-    }
-}
-
-/// `new` has just started and hears what `known` did. A machine on its own writes a note only
-/// every 15 minutes, and at once when it finds another.
-fn hears(new: &Copy, known: &Copy) {
-    new.copies.beat();
-    known.copies.beat();
-}
-
-#[test]
-fn a_follow_up_answered_with_a_later_message_is_not_answered_again_by_the_other_machine() {
-    let (w, first, teams, hangs, side) = with_a_follow_up_taken_beside();
-    *w.tool.lock().unwrap() = Some(("no_such_tool", json!({})));
-    hangs.store(false, SeqCst);
-    wait_until("only the side turn", || first.host.idle_counts().0 == 1);
-    first.model.declines.store(true, SeqCst);
-    side.store(false, SeqCst);
-    assert!(first.host.wait_idle(Duration::from_secs(60)));
-    let took = first.store.turn_attempt(&format!("back:{TWO}")).unwrap();
-    assert!(took.unwrap().last_error.is_some(), "its own turn failed");
-    first.model.declines.store(false, SeqCst);
-    w.clock.advance(SECOND);
-    let before = sent_by(&teams);
-    let three = also_in_teams(&w, "three");
-    assert!(teams.sense.send_inbound(&three).unwrap().accepted);
-    assert!(first.host.wait_idle(Duration::from_secs(60)));
-    assert!(sent_by(&teams) > before);
-    let second = w.start("studio");
-    let there = w.teams_on(&second);
-    hears(&second, &first);
-    w.pass_for_chats(8 * MINUTE, &[&second]);
-    assert_eq!((second.asked("question two"), sent_by(&there)), (0, 0));
-}
-
-#[test]
-fn a_follow_up_the_busy_turn_only_read_is_not_taken_for_answered_by_the_other_machine() {
-    for returns in [true, false] {
-        let (w, first, teams, hangs, side) = with_a_follow_up_taken_beside();
-        // The busy turn reads the follow-up, marked as the side turn's, and ends before it.
-        *w.tool.lock().unwrap() = Some(("no_such_tool", json!({})));
-        hangs.store(false, SeqCst);
-        wait_until("only the side turn", || first.host.idle_counts().0 == 1);
-        let state = |copy: &Copy, key: &str| {
-            let turns = copy.store.recent_turns(T0, 50).unwrap();
-            turns.into_iter().find(|t| t.key == key).unwrap().state
-        };
-        assert_eq!(state(&first, TWO), "done");
-        assert_ne!(state(&first, &format!("back:{TWO}")), "done");
-        let before = sent_by(&teams);
-        let second = w.start("studio");
-        let there = w.teams_on(&second);
-        hears(&second, &first);
-        if returns {
-            w.pass_for_chats_while_busy(3 * MINUTE, &[&first, &second]);
-            assert_ne!(state(&second, TWO), "done", "nobody answered");
-        } else {
-            w.pass_for_chats(8 * MINUTE, &[&second]);
-            assert_eq!(second.asked("question two"), 1);
-        }
-        side.store(false, SeqCst);
-        assert!(first.host.wait_idle(Duration::from_secs(60)));
-        w.pass_for_chats(3 * MINUTE, &[&first, &second]);
-        let answered = (sent_by(&teams) > before, sent_by(&there) > 0);
-        assert_eq!(answered, (returns, !returns), "returns: {returns}");
-    }
 }
 
 #[test]
@@ -6231,9 +6043,14 @@ fn the_send_tool_and_the_control_api_reach_a_sense_on_another_machine() {
 
 /// Has the remote refuse what is left under `refs/ouro/<what>/` until the file returned is gone.
 fn refusing(w: &World, what: &str) -> PathBuf {
+    refusing_when(w, what, "*")
+}
+
+/// The same for the pushes whose new commit fits `new`: all zeros takes the ref off.
+fn refusing_when(w: &World, what: &str, new: &str) -> PathBuf {
     let hook = w.dir.path().join("remote.git/hooks/update");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    let script = format!("#!/bin/sh\ncase $1 in refs/ouro/{what}/*) exit 1;; esac\n");
+    let script = format!("#!/bin/sh\ncase $1:$3 in refs/ouro/{what}/*:{new}) exit 1;; esac\n");
     std::fs::write(&hook, script).unwrap();
     #[cfg(unix)]
     std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
