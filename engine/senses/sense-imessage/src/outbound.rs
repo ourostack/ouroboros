@@ -1294,7 +1294,7 @@ mod tests {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}", server.server_addr().to_ip().unwrap());
         std::thread::spawn(move || {
-            let row = |mine: bool, at: u64, text: Value| json!({"isFromMe": mine, "dateCreated": at, "text": text});
+            let row = |mine: bool, at: u64, text: serde_json::Value| json!({"isFromMe": mine, "dateCreated": at, "text": text});
             let mut tapback = row(true, 60, json!("Loved “thanks”"));
             tapback["associatedMessageGuid"] = json!("p:0/their-1");
             let mut failed = row(true, 45, json!("this never left"));

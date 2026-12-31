@@ -233,6 +233,7 @@ impl SenseHandler for Phone {
             other_message_ids: vec![],
         })
     }
+
     fn said_after(&self, _: &str, after_ms: u64) -> Result<Vec<String>, RpcError> {
         let chat = self.chat.lock().unwrap();
         let since = chat.iter().filter(|(at, _)| *at > after_ms);
@@ -6919,7 +6920,7 @@ fn with_the_remote_out_of_reach_a_message_both_copies_hear_is_answered_by_both()
     until_answered(&[&a, &b]);
     w.pass_for_chats(6 * MINUTE, &[&a, &b]);
     assert_eq!((a.sent(), b.sent()), (1, 1));
-    let chat = w.chat.lock().unwrap().clone();
+    let chat: Vec<u64> = w.chat.lock().unwrap().iter().map(|(at, _)| *at).collect();
     assert_eq!(chat[0], lost + MINUTE, "the first in line at once");
     let (gap, after) = (chat[1] - chat[0], chat[1] - lost);
     assert!(gap >= MINUTE && after <= 4 * MINUTE, "{chat:?}");
@@ -6945,7 +6946,7 @@ fn an_answer_sent_just_before_its_copy_stops_is_given_again_by_the_other_copy() 
     drop(first);
     w.pass_for_chats(5 * MINUTE, &[&second]);
     assert_eq!((answered, second.sent()), (1, 1));
-    let chat = w.chat.lock().unwrap().clone();
+    let chat: Vec<u64> = w.chat.lock().unwrap().iter().map(|(at, _)| *at).collect();
     assert_eq!(chat.len(), 2);
     assert!(chat[1] - stopped <= 4 * MINUTE, "{chat:?}");
 }
