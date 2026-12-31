@@ -589,15 +589,17 @@ fn flatten_json_text(body: &Value) -> String {
     out.trim().to_string()
 }
 
+/// The first heading, without its `#`s.
+fn heading(markdown: &str) -> Option<&str> {
+    markdown.lines().find_map(|line| {
+        let heading = line.trim().strip_prefix('#')?;
+        Some(heading.trim_start_matches('#').trim()).filter(|clean| !clean.is_empty())
+    })
+}
+
 fn extract_markdown_title(markdown: &str, rel_path: &str) -> String {
-    for line in markdown.lines() {
-        let trimmed = line.trim();
-        if let Some(heading) = trimmed.strip_prefix('#') {
-            let clean = heading.trim_start_matches('#').trim();
-            if !clean.is_empty() {
-                return clean.to_string();
-            }
-        }
+    if let Some(heading) = heading(markdown) {
+        return heading.to_string();
     }
     Path::new(rel_path)
         .file_stem()
@@ -1254,7 +1256,13 @@ struct Masked {
 
 impl Masked {
     fn new(redactor: &SecretRedactor, text: &str, by_line: bool) -> Option<Self> {
-        let masked = redactor.masked(text, by_line)?;
+        let mut masked = redactor.masked(text, true);
+        if !by_line {
+            // A pattern can match over a line's end and miss what it would find on the next one.
+            let over = redactor.masked(masked.as_deref().unwrap_or(text), false);
+            masked = over.or(masked);
+        }
+        let masked = masked?;
         Some(Self {
             raw_line: collapse_ws(text),
             line: collapse_ws(&masked).chars().collect(),
@@ -1292,6 +1300,42 @@ impl Masked {
 fn uncut(shown: &str) -> &str {
     let shown = shown.trim_start_matches("...").trim_start();
     shown.trim_end_matches("...").trim_end()
+}
+
+/// The title of a file or friend with its secrets masked, read where the title was taken from: what
+/// it says can be in a secret elsewhere without being one.
+fn masked_title(
+    redactor: &SecretRedactor,
+    hit: &MemoryHit,
+    text: Option<&Masked>,
+) -> Option<String> {
+    let raw = &*hit.source.text;
+    let taken = match hit.kind.as_str() {
+        KIND_FRIENDS => raw.strip_prefix("name: "),
+        _ => heading(raw),
+    };
+    let title = collapse_ws(&hit.title);
+    let shown = uncut(&title);
+    if let Some(taken) = taken {
+        let start = taken.as_ptr() as usize - raw.as_ptr() as usize;
+        if collapse_ws(&raw[start..]).starts_with(shown) {
+            let masked = text?.text.chars().skip(raw[..start].chars().count());
+            let masked = collapse_ws(&masked.collect::<String>());
+            let masked: String = masked.chars().take(shown.chars().count()).collect();
+            return Some(masked + &title[shown.len()..]);
+        }
+    }
+    let names = [&extract_markdown_title("", &hit.id), &hit.id];
+    let name = names
+        .into_iter()
+        .find(|name| truncate_chars(name, MAX_TITLE_CHARS) == hit.title);
+    match name {
+        Some(name) => Some(truncate_chars(
+            &redactor.masked(name, false)?,
+            MAX_TITLE_CHARS,
+        )),
+        None => text?.part(&title),
+    }
 }
 
 /// `value` with the secrets in its strings masked; `found` says whether there were any.
@@ -1344,15 +1388,15 @@ pub fn hide_secrets(hits: &mut [MemoryHit], redactor: &SecretRedactor) {
             .entry(hit.source.text.as_ptr())
             .or_insert_with(|| Masked::new(redactor, &hit.source.text, is_file(&hit.kind)));
         if hit.source.record.is_none() {
-            // A title is part of the text, or the name of its file or friend.
-            let name = [&extract_markdown_title("", &hit.id), &hit.id]
-                .into_iter()
-                .find(|name| truncate_chars(name, MAX_TITLE_CHARS) == hit.title)
-                .and_then(|name| redactor.masked(name, false))
-                .map(|name| truncate_chars(&name, MAX_TITLE_CHARS));
-            let title = name.or_else(|| text.as_ref()?.part(&collapse_ws(&hit.title)));
+            let title = masked_title(redactor, hit, text.as_ref());
             if let Some(title) = title.filter(|title| redactor.marked(title) != *title) {
                 let shown = bundle_hit(&hit.kind, &hit.id, &title, 0);
+                // What only the title matched has the title as its snippet.
+                full_title = Some(Masked {
+                    raw_line: collapse_ws(&hit.title),
+                    line: collapse_ws(&title).chars().collect(),
+                    text: title,
+                });
                 hit.title = redactor.marked(&shown.title);
                 hit.people = marked(shown.people);
             }

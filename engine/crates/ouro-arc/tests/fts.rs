@@ -732,8 +732,13 @@ fn no_cut_of_a_notes_text_shows_part_of_a_secret() {
     for (secret, query, start) in [
         (PASSPHRASE, None, "zebra"),
         (PASSPHRASE, Some("lantern"), "zebra"),
-        // One that only shows once the lines are joined.
+        // One that only shows once the lines are joined, and one that only shows on its line.
         (key.as_str(), None, "= Zq7"),
+        (
+            "Bearer\nAuthorization=Bearer Zq7Zq7Zq7Zq7Zq7",
+            None,
+            "=Bearer Zq7",
+        ),
     ] {
         let mut cut_inside = 0;
         for length in (225..320).step_by(3) {
@@ -758,6 +763,7 @@ fn a_title_shows_no_part_of_a_secret() {
     let redactor = knows_the_passphrase();
     redactor.add_vault_value("#Kelp-quartz-77");
     redactor.add_vault_value("copper #kettle 31-moss");
+    redactor.add_vault_value("Jordan-kettle-77");
     let long = format!("{} {PASSPHRASE}", "x".repeat(165));
     let titled = |file: &str, text: &str| {
         let dir = tempfile::tempdir().unwrap();
@@ -766,6 +772,12 @@ fn a_title_shows_no_part_of_a_secret() {
             true => KIND_FRIENDS,
             false => KIND_NOTES,
         };
+        // A word that only the title has makes the title the snippet.
+        if file.contains("lantern") {
+            let hit = before_and_after(dir.path(), kind, Some("lantern"), &redactor).1;
+            let shown = PIECES.iter().find(|piece| hit.snippet.contains(**piece));
+            assert_eq!(shown, None, "{}", hit.snippet);
+        }
         before_and_after(dir.path(), kind, None, &redactor).1.title
     };
     let note = |text: &str| titled("desk/_record/notes/attic.md", text);
@@ -775,12 +787,20 @@ fn a_title_shows_no_part_of_a_secret() {
     assert_eq!(note("no heading: zebra quartz 77-kelp"), "attic");
     let file = titled(&format!("desk/_record/notes/{long}.md"), "lantern");
     assert_eq!(file, format!("{} [REDACTED:vault]...", "x".repeat(165)));
+    let named = format!("lantern {} {PASSPHRASE}", "x".repeat(157));
+    let file = titled(&format!("desk/_record/notes/{named}.md"), "the door sticks");
+    let shown = format!("lantern {} [REDACTED:vault]...", "x".repeat(157));
+    assert_eq!(file, shown);
+    // What a title says can be in a secret elsewhere.
+    assert_eq!(note("# Kelp\n#Kelp-quartz-77"), "Kelp");
+    let file = titled("desk/_record/notes/quartz.md", PASSPHRASE);
+    assert_eq!(file, "quartz");
     for (name, title) in [
-        (long.as_str(), file.as_str()),
+        (named.as_str(), shown.as_str()),
         ("zebra quartz 77-kelp\nJordan", "[REDACTED:vault] Jordan"),
         ("Jordan", "Jordan"),
     ] {
-        let friend = json!({"id": "f-1", "name": name}).to_string();
+        let friend = json!({"id": "f-1", "name": name, "notes": "Jordan-kettle-77"}).to_string();
         assert_eq!(titled("friends/f-1.json", &friend), title);
     }
 }
